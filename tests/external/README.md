@@ -491,6 +491,23 @@ same one (`backends.py`, `IDENTITIES`):
   On any other runner the native results come from the committed oracle `gvisor/oracle/x86_64+root.txt`,
   written by a full native run as root with `--update-expectations`.
 
+Whatever the identity, a case may drop to another user (gVisor's root cases do: `chown_test` to
+65534, `link_test` to its scratch uid, `proc_test`'s fdinfo children to 1000), so the run root is
+world-searchable on purpose, whatever the runner's umask (`matrix.py`, `Stage`, `open_to_all`):
+its directories are 0755 (the build, `cases/`, `cases/<cell>/` and each case's directory) and its
+files readable by all. Before 2026-12-20 only the root itself was: a runner whose service sets
+`UMask=0077` (`.github/runner/service.conf`) made `cases/` and the rest 0700, and a case that had
+dropped its capabilities failed the path lookup with `EACCES` natively and under the worker alike,
+where the oracle, recorded under umask 022, expects `EPERM` or success. Every case also
+starts with umask 022 (`backends.py`, `execute`), natively and under the worker: under the
+runner's 0077 a native `ChownFileSucceedsAsRoot` made its file 0600 and could not read it back as
+the scratch user, while the worker's guest could, since vmia gives its first guest process 022
+whatever its caller's umask. That is a difference from native Linux, where a child inherits its
+caller's umask (`runtime/refactor/31-cli.md`, "guest 的环境变量"); forcing 022 on both sides
+keeps the oracle independent of the runner and so does not test it.
+`tests/external/test_stage.py` (check A) builds a stage and runs a launch under umask 0077 and
+checks the modes and the launch's umask.
+
 The wine cell runs as the invoking user, since the guest's identity there is the worker's own, and
 takes no identity suffix. Each identity has its own native cache (`native/<suite>-<arch>+root.jsonl`)
 and its own expectation file (`expectations/<cell>.txt`, the cell id with its suffix).

@@ -11,6 +11,7 @@
 #include "fs/overlayfs.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -110,13 +111,25 @@ static const char *contents(const char *path) {
 }
 
 // The names directory `path` lists, sorted as the overlay lists them, each followed by a space.
+static int by_name(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+// The names `path` lists, in the order of their bytes ("." and ".." first): the overlay's order
+// is its names' cookies (core/fs/overlayfs.c, "Positions"), as Linux's is its own.
 static const char *listing(const char *path) {
-    static char names[1024];
+    static char names[1024], sorted[1024];
+    char *words[128];
+    size_t count = 0;
     int64_t fd = open_path(path, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
-    names[0] = 0;
+    names[0] = sorted[0] = 0;
     if (fd >= 0) list_dir(fd, names, sizeof(names), 64); // small buffers: several getdents
     close_fd(fd);
-    return names;
+    for (char *word = strtok(names, " "); word && count < 128; word = strtok(NULL, " ")) words[count++] = word;
+    qsort(words, count, sizeof(*words), by_name);
+    for (size_t index = 0, used = 0; index < count && used < sizeof(sorted); ++index)
+        used += (size_t)snprintf(sorted + used, sizeof(sorted) - used, "%s ", words[index]);
+    return sorted;
 }
 
 static int exists(const char *path) {
@@ -634,6 +647,69 @@ static void test_open_directories(void) {
     close_fd(fd);
 }
 
+// A snapshot of an earlier vmia counted a merged directory's entries (0 ".", 1 "..", then the
+// names in the order of their bytes); a position now is a cookie (core/fs/overlayfs.c,
+// "Positions"). kernel_overlayfs_position_of_entry gives the cookie that goes on from entry k
+// exactly, when there is one: when the first k - 2 names by bytes are the first k - 2 by cookie;
+// otherwise -ERANGE (core/snapshot/snapshot.c refuses the restore).
+static void test_position_of_entry(void) {
+    enum { COUNT = 12 };
+    char path[64], by_cookie[COUNT][16], by_bytes[COUNT][16];
+    CHECK_EQ(make_dir("/entries", 0755), 0);
+    for (int index = 0; index < COUNT; ++index) {
+        snprintf(path, sizeof(path), "/entries/n%02d", index);
+        make_file(path, "e");
+        snprintf(by_bytes[index], sizeof(by_bytes[index]), "n%02d", index);
+    }
+    int64_t fd = open_path("/entries", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    char names[512];
+    CHECK_EQ(list_dir(fd, names, sizeof(names), 4096), COUNT + 2);
+    int count = 0;
+    for (char *word = strtok(names, " "); word; word = strtok(NULL, " "))
+        if (strcmp(word, ".") && strcmp(word, "..") && count < COUNT) strcpy(by_cookie[count++], word);
+    CHECK_EQ(count, COUNT);
+    GuestFileDescription *file = guest_fd_acquire(&table, (int)fd);
+    CHECK(file != NULL);
+    for (int entry = 0; entry <= COUNT + 2; ++entry) {
+        int passed = entry > 2 ? entry - 2 : 0, exact = 1;
+        // Exact when the names passed by bytes are the names passed by cookie.
+        for (int index = 0; index < passed; ++index) {
+            int found = 0;
+            for (int other = 0; other < passed; ++other) found |= !strcmp(by_bytes[index], by_cookie[other]);
+            exact &= found;
+        }
+        int64_t position = kernel_overlayfs_position_of_entry(guest_file_resource(file), entry);
+        if (!exact) {
+            CHECK_EQ(position, -LINUX_ERANGE);
+            continue;
+        }
+        CHECK(position >= 0);
+        CHECK_EQ(seek(fd, position, SEEK_SET_), position);
+        char rest[512];
+        int left = list_dir(fd, rest, sizeof(rest), 4096);
+        // What is read on: from "." or "..", or the names not passed, each once.
+        CHECK_EQ(left, entry < 2 ? COUNT + 2 - entry : COUNT - passed);
+        for (int index = passed; index < COUNT; ++index) {
+            char word[16];
+            snprintf(word, sizeof(word), " %s ", by_bytes[index]);
+            char spaced[520];
+            snprintf(spaced, sizeof(spaced), " %s", rest);
+            CHECK(strstr(spaced, word) != NULL);
+        }
+    }
+    // Entries 0 to 2 and the end are always exact.
+    CHECK_EQ(kernel_overlayfs_position_of_entry(guest_file_resource(file), 2), 2);
+    CHECK(kernel_overlayfs_position_of_entry(guest_file_resource(file), COUNT + 2) > 2);
+    guest_file_release(file);
+    close_fd(fd);
+    // Not a merged directory.
+    fd = open_path("/entries/n00", KOPEN_RDONLY, 0);
+    file = guest_fd_acquire(&table, (int)fd);
+    CHECK_EQ(kernel_overlayfs_position_of_entry(guest_file_resource(file), 5), -LINUX_ENOTDIR);
+    guest_file_release(file);
+    close_fd(fd);
+}
+
 // A snapshot records an overlay by its layers; a tmpfs upper layer by its name, whose files the
 // snapshot's SNAPSHOT_TMPFS section holds.
 static void test_snapshot(void) {
@@ -736,6 +812,7 @@ int main(void) {
     test_rename();
     test_links();
     test_open_directories();
+    test_position_of_entry();
     test_snapshot();
     guest_fd_table_close_all(&table);
     return check_result();

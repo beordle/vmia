@@ -647,6 +647,27 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
         xsave_mask &= 7;
         if (with.policy.actions[X86_INSN_XGETBV] == X86_INSN_RUN) with.policy.actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
     }
+    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
+    // shared banks are the instance's, and not counted; at least 2), each with at
+    // most BYTES of code, so that a test runs out of code space soon. Its format is checked as it
+    // is set (core/util/debug_options.h); its range here, before the engine's records are taken.
+    size_t bank_limit = X86_MAX_BANKS, bank_code_limit = X86_BANK_BYTES;
+    const char *limit = debug_option("shadow-banks");
+    if (limit) {
+        char *end;
+        unsigned long long count = strtoull(limit, &end, 10);
+        unsigned long long bytes = *end == ':' ? strtoull(end + 1, NULL, 0) : bank_code_limit;
+        if (count < 2 || count > X86_MAX_BANKS || bytes < X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES ||
+            bytes > X86_BANK_BYTES) {
+            _Static_assert(X86_MAX_BANKS == 256 && X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES == 16528 &&
+                               X86_BANK_BYTES == 64u << 20,
+                           "the numbers the message says");
+            *why = "--debug shadow-banks: COUNT is from 2 to 256, and BYTES from 16528 to 64 MiB";
+            return NULL;
+        }
+        bank_limit = (size_t)count;
+        bank_code_limit = (size_t)bytes;
+    }
     // The engine's records are zero as the host hands them out: what is not set here stays so,
     // untouched until used.
     X86ShadowSpace *engine = with.allocate_tables(sizeof(X86ShadowSpace));
@@ -659,21 +680,9 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
                                          : !(host_xsave && cpu->xsave_emulated) &&
                                                (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
     engine->emulate_xsave = emulate_xsave;
-    engine->bank_limit = X86_MAX_BANKS;
-    engine->bank_code_limit = X86_BANK_BYTES;
+    engine->bank_limit = bank_limit;
+    engine->bank_code_limit = bank_code_limit;
     engine->epoch = 1;
-    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
-    // shared banks are the instance's, and not counted; at least 2), each with at
-    // most BYTES of code, so that a test runs out of code space soon.
-    const char *limit = debug_option("shadow-banks");
-    if (limit && *limit) {
-        char *end;
-        unsigned long count = strtoul(limit, &end, 0);
-        if (count >= 2 && count < X86_MAX_BANKS) engine->bank_limit = count;
-        unsigned long bytes = *end == ':' ? strtoul(end + 1, NULL, 0) : 0;
-        if (bytes >= X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES && bytes < X86_BANK_BYTES)
-            engine->bank_code_limit = bytes;
-    }
     engine->host = with;
     ShadowCodeSpaceConfig spaces = {
         .commit = commit_space,
@@ -1290,7 +1299,7 @@ static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *
             continue;
         }
         X86Decoded d;
-        if (x86_decode(bytes + pos, max_scan - pos, &d)) return 0;
+        if (x86_decode_as(bytes + pos, max_scan - pos, &d, x86_shadow_decode_mode(&engine->host, 0))) return 0;
         if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_fs_rejects;
             return 0;
@@ -1342,6 +1351,13 @@ static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *b
 }
 
 static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t guest_rip) {
+    // Native guest code is code below hybrid_arena_end: the host's signal shells switch FS back to
+    // the worker's for a PC there (above it, only for an instruction fetch's fault), its system
+    // call filter traps only calls from there, and x86_shadow_steer knows a native thread by it.
+    // A page above (a guest may map one at an address of its own: Wine maps a Windows program's
+    // image at 0x7ff7xxxxxxxx) stays in shadow: there a kick or a fault would reach the worker's
+    // handlers with the guest's FS, which then find no guest thread (refactor/44-hybrid-native.md).
+    if (page >= engine->host.hybrid_arena_end) return 0;
     HybridPage **slot = hybrid_page_slot(engine, page);
     if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
     if (!guest_memory_region_near(engine->host.memory, page, &engine->last_region)) return 0;
@@ -1718,21 +1734,44 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     // An instruction restarted after it wrote the code after it in its block: it runs alone, once.
     int single = state->single_rip == guest_rip;
     if (single) state->single_rip = 0, transient = 1;
+    // A first instruction that goes on past its region's end, into another that may be executed
+    // (a mapping of other permissions, which Linux keeps apart): the translator takes it from a
+    // copy of the bytes the CPU would fetch there, alone and transient (one that ends within its
+    // region is translated as any other, the block ending before the one that does not). Where
+    // those bytes end before the instruction does, the translation raises the page fault there
+    // (X86_SYSTEM_FETCH, which translates it again alone when the memory after it became
+    // executable since).
+    unsigned char across[X86_LONGEST_INSN];
+    size_t across_bytes = 0;
+    if (!shared && avail < X86_LONGEST_INSN) {
+        size_t reach = guest_memory_prefix(engine->host.memory, (GuestAddress){start}, sizeof(across), GUEST_EXEC);
+        if (reach > avail) {
+            guest_memory_read(engine->host.memory, start, across, reach);
+            X86Decoded first;
+            if ((x86_rip_compat(guest_rip) ? x86_decode_compat : x86_decode)(across, avail, &first) == X86_DECODE_CUT) {
+                across_bytes = reach;
+                single = transient = 1;
+            }
+        }
+    }
     X86CodeSpace *space = shared ? &state->shared_space : &state->space;
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(engine, bank_idx, space->code, guest_rip, avail, immutable, checked);
+    if (across_bytes) req.bytes = across, req.max_bytes = across_bytes;
     req.single_instruction = single;
     req.step = single && (state->guest_tf || state->guest_ac);
     req.cell_top = space->cells + share_shift(engine, bank_idx);
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
+    // The bytes it is translated from, a copy for a checked page: those of the request, the copy
+    // across into the next region included, whose block checks them all.
     if (checked) {
-        req.max_bytes = avail < sizeof(source) ? avail : sizeof(source);
+        if (req.max_bytes > sizeof(source)) req.max_bytes = sizeof(source);
         memcpy(source, req.bytes, req.max_bytes);
         req.bytes = source;
     }
     ShadowTranslation self;
-    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + avail);
+    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + (across_bytes ? across_bytes : avail));
     kernel_mutex_unlock(&engine->lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
@@ -2904,12 +2943,13 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         ++engine->stats.lookups;
         if (engine->host.safe_point && !find_block(engine, rip) &&
             !exec_region(engine, rip, &avail, &permissions)) {
-            int mapped = guest_mapped(engine, state->saved_rip);
+            int access = guest_memory_access_at(engine->host.memory, state->saved_rip);
             x86_shadow_unlock(engine);
-            // A page fault of the instruction fetch: user mode, I/D, present when mapped.
+            // A page fault of the instruction fetch: user mode, I/D, present for a mapping the guest
+            // may access somehow (x86_cpu_fetch_fault says why).
             raise_guest_signal(engine, state, (X86ShadowSignal){
-                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (mapped ? 1u : 0)});
+                .signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (access > 0 ? 1u : 0)});
             patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }
@@ -3096,7 +3136,11 @@ int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86S
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
     if (signal->signal == LINUX_SIGSEGV && finish_restore(state, regs)) return 1;
-    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
+    // Native guest code: below the arena, or wherever the host's signal shell took the thread from
+    // native code (an instruction fetch's PC is its target's, which may be above the arena).
+    int native = engine && engine->host.protect_exec &&
+                 (pc < engine->host.hybrid_arena_end || state->in_native_fs == X86_NATIVE_FS_SIGNAL);
+    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !native))
         return 0;
     state->fault_pc = pc;
     state->fault_signal = signal->signal;
@@ -3743,7 +3787,7 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
     if (length) guest_memory_read(memory, state->saved_rip, raw, length);
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     X86Decoded d;
-    if (!length || x86_decode(raw, length, &d)) return;
+    if (!length || x86_decode_as(raw, length, &d, x86_shadow_decode_mode(&engine->host, 0))) return;
     uint64_t address;
     if (!implicit_operand_address(engine, &d, raw, state, &address)) {
         if (!d.has_modrm || (d.modrm >> 6) == 3) return;
@@ -3801,10 +3845,10 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             signal.address = guest_window_guest(&engine->host.window, (uintptr_t)signal.address);
         if (by_delta && signal.signal == LINUX_SIGSEGV && signal.precise && !signal.after)
             window_fault_address(engine, state, &signal);
-        // In a guest window, what the guest has not mapped is the window's reservation, which the host
-        // reports as protected: Linux reports it as not mapped.
-        if (guest_window_active(&engine->host.window) && signal.signal == LINUX_SIGSEGV &&
-            signal.code == LINUX_SEGV_ACCERR) {
+        // What the guest has not mapped, the host may have: a guest window's reservation, or the
+        // worker's own memory above the arena, where native guest code can jump. The host reports
+        // it as protected; Linux reports it as not mapped.
+        if (signal.signal == LINUX_SIGSEGV && signal.code == LINUX_SEGV_ACCERR) {
             if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
             int mapped = guest_mapped(engine, signal.address);
             if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);

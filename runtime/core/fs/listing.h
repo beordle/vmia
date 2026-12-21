@@ -38,6 +38,11 @@ typedef struct {
     // record gives its d_type (a marker file's DT_FIFO or DT_SOCK); elsewhere the host's d_type
     // stands, and no record is read.
     int (*record)(void *object, const char *name, KernelOwner *out);
+    // Optional: the host's own position in the directory, as a cookie, where it is the open file
+    // description's that every process holding it moves (Linux: the descriptor's offset, which a
+    // fork and SCM_RIGHTS share through the host). With it the listing reads no further ahead than
+    // the guest asks, so that the host's position stays the guest's, and asks it where it is.
+    int64_t (*tell)(void *object);
 } KernelListingSource;
 
 enum { KERNEL_LISTING_BATCH = 8192, KERNEL_LISTING_ONESHOT = 2 * KERNEL_LISTING_BATCH };

@@ -22,6 +22,9 @@
 
 ## 3. 要查的
 
+- **Bambu Connect（Electron 33，Wine 12）在 vmia 下停在转圈**（要 AMD 构建机上的 Bambu 环境）。描述符表和实例容量放开之后（03-files.md「描述符表有多大」），在负载低的机器上它仍停在转圈的那一帧，原生在同一机器上 15 s 内画出欢迎页。已知：(1) 屏幕从约 60 s 起不再有新帧（转圈动画也停了），第一个 renderer 进程的主线程再忙两三分钟（宿主上约 88% 的一个核），然后空闲；browser 进程一直约 1.2 个核。(2) 在 150 s 时 `kill -9` 这个 renderer，一秒内欢迎页就出现（浏览器没有再起 renderer）；改杀 GPU 进程则画面退回更早的一帧，之后不动。旧的定长 65536 表的构建里 wineserver 因 `ENFILE` 杀掉了一个客户进程，欢迎页同样随即出现（两次都是）。所以欢迎页的帧已经做出来了，卡在呈现上，而且与第一个 renderer 的状态有关。(3) 同一时刻在实例里跑 `wine cmd /c ping -n 4` 用时 3.46 s，Wine 的定时器正常。(4) 原生在重负载下、限 1 个 CPU 时、或带 `--js-flags=--prof` 时也会停在转圈，所以「慢」本身就能触发；vmia 下 `--js-flags=--prof` 让 browser 进程的 V8 日志停在 2.1 s，原生不会，这是另一处未解释的差异。Chromium 的 `--v=1` 日志被应用关掉，`--remote-debugging-port` 让应用直接退出，宿主上的 perf 被 `perf_event_paranoid=4` 挡住。下一步：用 `--debug gdb=PORT --debug gdb-follow-fork` 在 renderer 忙的那段采样客体 RIP，或比较 renderer 与 GPU 进程之间的 Mojo 消息（帧确认、BeginFrame）。
+
+- **多进程快照恢复后，阻塞在调用里的子进程等不到别的进程的唤醒**（本机）。写 `tests/linux/snapshot.c` 的 `limits-zero` 时见到两次：子进程在 `sigwaitinfo` 里等 `SIGUSR1`（父进程恢复后 `kill` 成功），或在 `read` 里等父进程写的管道（父进程恢复后 `write` 成功），拍摄、在 `vmia restore` 下恢复之后子进程都不再醒，恢复挂住；限制改成普通的 `{64, 64}` 也一样，所以与 `RLIMIT_NOFILE` 无关。改成子进程每 10 ms 用 `sigpending` 看一次就通过了，测试现在这样做。没查：是恢复后的唤醒没送到（宿主等待、`KernelWake`），还是信号和管道各有原因；同进程里另一个线程唤醒（`state` 的 `thread read 9`）是好的。
 - **Wine 下 `wine_share` 的四个失败**（有 Wine 环境即可）。`patch`、`rejoin` 及其 `-unshared` 报 `"the thread never ran the patched code"`（`runtime/tools/wine_share.sh` 与 `tests/linux/share.c`）。
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。

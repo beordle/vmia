@@ -8,8 +8,21 @@
 #include "core/types.h"
 
 enum {
-    GUEST_FD_LIMIT = 4096,
+    // The most descriptors a table holds: Linux's fs.nr_open (1 << 20 unless the administrator
+    // changes it), above which no RLIMIT_NOFILE reaches (setrlimit: EPERM) and dup2 is EBADF.
+    // A table keeps them in chunks of GUEST_FD_CHUNK, the first in the table itself and the rest
+    // made as descriptors in them are first used, so that it costs what its process opens
+    // (refactor/03-files.md, "描述符表有多大").
+    GUEST_FD_LIMIT = 1 << 20,
+    GUEST_FD_CHUNK_SHIFT = 10,
+    GUEST_FD_CHUNK = 1 << GUEST_FD_CHUNK_SHIFT,
+    GUEST_FD_CHUNKS = GUEST_FD_LIMIT / GUEST_FD_CHUNK,
+    GUEST_FD_CHUNK_WORDS = GUEST_FD_CHUNK / 64,
     GUEST_FD_BITMAP_WORDS = GUEST_FD_LIMIT / 64,
+    // RLIMIT_NOFILE of an instance whose host has none to give (kernel_ptable_set_nofile): what
+    // Linux systems give a login since systemd 240, the kernel's INR_OPEN_CUR as the soft limit.
+    GUEST_FD_DEFAULT_SOFT = 1024,
+    GUEST_FD_DEFAULT_HARD = 524288,
     GUEST_FD_CLOEXEC = 1,
 };
 
@@ -198,6 +211,13 @@ typedef struct KernelFileOps {
     int (*get_flags)(void *obj);
     // Open a new description of the same inode through a procfs descriptor link.
     int (*reopen)(void *obj, uint64_t flags, GuestFdResource *out);
+    // The file has no fasync operation (Linux's file_operations.fasync is NULL: a directory, a
+    // generated file, an eventfd, a timerfd, an epoll file): signal-driven I/O is never set on it.
+    // F_SETFL leaves O_ASYNC clear and F_GETFL never shows it, FIOASYNC to set it fails with
+    // ENOTTY (core/fd/sys_file.c), as Linux's setfl and ioctl_fioasync, which leave FASYNC to
+    // ->fasync. 0: the file may be signal-driven (a pipe, a socket, a terminal, a host file the
+    // host watches, core/fd/fasync.h).
+    uint8_t no_fasync;
     // For shared descriptions, atomically apply the selected fields and return the current state.
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
@@ -385,11 +405,22 @@ typedef struct {
 // guest_file_release; the last reference may then go in that call. Only an open file whose
 // KernelFileOps.concurrent says so is closed under the read side (guest_fd_close_concurrent); any
 // other is closed holding the table alone.
+//
+// Descriptors are in chunks of GUEST_FD_CHUNK (fd_table.c): `first` holds 0 to GUEST_FD_CHUNK - 1,
+// `more[c]` the c-th chunk once a descriptor in it was used. A chunk is made outside `lock` and
+// published under it, and stays until the table is emptied (guest_fd_table_close_all), so that a
+// reader that loads its pointer (an acquire) may use it without the lock as it uses the entries.
+typedef struct {
+    GuestFdEntry entries[GUEST_FD_CHUNK];
+    uint64_t used[GUEST_FD_CHUNK_WORDS]; // which entries are in use; readers load the words alone
+} GuestFdChunk;
+
 struct GuestFdTable {
-    GuestFdEntry entries[GUEST_FD_LIMIT];
-    uint64_t used_bitmap[GUEST_FD_BITMAP_WORDS];
+    GuestFdChunk first;
+    GuestFdChunk *more[GUEST_FD_CHUNKS]; // [0] is never set: `first` is chunk 0
+    uint32_t chunks_end; // 1 + the highest chunk made (atomic): no descriptor lies above it
     uint32_t lock;
-    int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
+    int soft_limit; // RLIMIT_NOFILE's soft limit, 0 to GUEST_FD_LIMIT (no more than a table holds): 0 gives none
     int32_t posix_lock_pid; // the table owner, when POSIX locks may exist through this table
     int32_t shared_owner_pid; // the process retaining the table for synchronous CLONE_FILES children
     struct KernelEpollRegistry *epolls;
@@ -416,7 +447,11 @@ void guest_fd_table_init(GuestFdTable *table);
 void guest_fd_table_forked(GuestFdTable *table);
 // In a native fork's private copy, the new process starts without its parent's POSIX locks.
 void guest_fd_table_after_fork(GuestFdTable *table);
+// Sets RLIMIT_NOFILE's soft limit, brought within [0, GUEST_FD_LIMIT]: 0 is a limit (no descriptor
+// is given), not its absence.
 void guest_fd_set_limit(GuestFdTable *table, int limit);
+// RLIMIT_NOFILE's soft limit as the table keeps it: no descriptor is given at or above it.
+int guest_fd_soft_limit(const GuestFdTable *table);
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
 // Take an owned reference before dropping the lock. Release it after reacquiring the lock.
@@ -539,6 +574,10 @@ int guest_resource_open_flags(const GuestFdResource *resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);
+// 0 when guest_fd_add has a descriptor to give now, else -LINUX_EMFILE: what open asks before it
+// looks at its path, as Linux takes the descriptor first (get_unused_fd_flags), so that an open at
+// RLIMIT_NOFILE makes no file. A descriptor another thread takes meanwhile is not held for it.
+int guest_fd_can_add(GuestFdTable *table);
 // Gives the lowest free descriptor to an open file that already exists; takes over the caller's
 // reference, and releases it on failure.
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags);
@@ -555,14 +594,19 @@ int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFd
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);
-// `copy`, an empty (zeroed) table, gets the descriptors of `table`, each with a reference of its
-// own: what a new process started with vfork has, until it calls execve or exits.
-void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
+// The number above every descriptor `table` may hold now: what a walk of every number needs to
+// look at (select's nfds, close_range), as Linux's fdt->max_fds.
+int guest_fd_table_end(const GuestFdTable *table);
+// `copy`, an empty (zeroed or new) table, gets the descriptors of `table`, each with a reference
+// of its own: what a new process started with vfork has, until it calls execve or exits. 0, or
+// -LINUX_ENOMEM when a chunk could not be made, and `copy` is empty again.
+int guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
 // Consume a descriptor-table copy after applying changes while the process's
-// file table is exclusively owned. Keep locks on descriptors that stay open.
-void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
-                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]);
-// Closes every descriptor of `table`.
+// file table is exclusively owned. Keep locks on descriptors that stay open. `replaced` has a bit
+// for each of GUEST_FD_LIMIT descriptors (GUEST_FD_BITMAP_WORDS words). `copy` is empty after.
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy, const uint64_t *replaced);
+// Closes every descriptor of `table`, and frees the chunks it made: it is as new after. Only
+// where no other thread uses the table.
 void guest_fd_table_close_all(GuestFdTable *table);
 // Closes every descriptor of `table` and moves `saved` (a copy) into it.
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved);
@@ -584,6 +628,9 @@ int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource);
+// The lowest free descriptor `first` or above, below RLIMIT_NOFILE, made to name what `fd` names:
+// -LINUX_EMFILE where there is none, as dup's alloc_fd (F_DUPFD's EINVAL for a `first` at or above
+// the limit is its caller's: Linux's f_dupfd).
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);
 

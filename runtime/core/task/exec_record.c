@@ -213,7 +213,7 @@ int kernel_handoff_put_files(KernelHandoff *handoff, const KernelFiles *files, u
     } *written = NULL;
     size_t count = 0, capacity = 0;
     int error = 0;
-    for (int fd = 0; !error && fd < GUEST_FD_LIMIT; ++fd) {
+    for (int fd = guest_fd_next(table, 0); !error && fd >= 0; fd = guest_fd_next(table, fd + 1)) {
         const GuestFileDescription *file = guest_fd_file(table, fd);
         if (!file) continue;
         int flags = guest_fd_get_flags(table, fd);
@@ -552,10 +552,12 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     KernelHandoff local;
     KernelHandoff *record = start ? &start->record : &local;
     if (!start) kernel_handoff_init(record, host);
-    GuestFdTable *shared = kernel_vfork_unshare_files(child);
+    GuestFdTable *shared;
     // What can fail without the host comes first: until the point of no return, the host may still
-    // carry out the execve its own way.
-    int error = kernel_handoff_put_files(record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
+    // carry out the execve its own way. Without memory for its own table, execve is ENOMEM, as
+    // Linux's unshare_files makes it.
+    int error = kernel_vfork_unshare_files(child, &shared);
+    if (!error) error = kernel_handoff_put_files(record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
     if (!error) error = put_program(record, &child->kernel_files, &program->exec);
     if (error) {
         if (start) start = kernel_park_reclaim(task, &start_tag);
@@ -684,6 +686,9 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
     if (!error && more < 0) error = more;
     if (!error)
         files->table->posix_lock_pid = task->process->pid;
+    // execve keeps the process's limits: its RLIMIT_NOFILE is its record's, not this worker's
+    // first process's, which the table had until now.
+    if (!error) kernel_process_sync_nofile(task->process, files->table);
     if (!error && program) kernel_task_name_after(task, exec); // the program the record's execve ran
     if (!error) kernel_ptrace_program_started(task);
     return error ? error : process && program ? 0 : -LINUX_EINVAL;

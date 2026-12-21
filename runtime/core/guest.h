@@ -9,7 +9,8 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/fd_events.h"
 
-// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION): never renumber them.
+// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION), but
+// GUEST_FILE_PAGES: never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm/mm.h).
 // GUEST_LOCKED: locked memory (MAP_LOCKED, mlock, mlockall; Linux's VM_LOCKED), which
@@ -25,6 +26,11 @@ enum {
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
     GUEST_IMAGE_COPY = 32768,   // shared, immutable image bytes with no external backing to reopen
     GUEST_PERMANENT = 65536,    // permanent kernel-owned mapping (commpage/vDSO): immutable and non-unmappable
+    // A private mapping the host maps from the file itself (MmSource.host_file, no copy of its bytes),
+    // on a host whose MmHost.move grows such a mapping in the file (MmHost.move_grows_files): what
+    // mremap's growth adds reads the file already (core/mm/mm.c, fill_grown). Core's own: never
+    // written to a snapshot, never read from one (a restored mapping is the restore's own).
+    GUEST_FILE_PAGES = 131072,
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the
@@ -356,6 +362,11 @@ void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, si
 // near the last one again and again (an engine translating code, block after block of one library)
 // and keeps *index between calls. 1 with *index the region's, or 0 when no region covers it.
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index);
+// What a page fault at `address` finds there, as Linux tells the guest: -1 when no mapping covers
+// it (SEGV_MAPERR), else the mapping's GUEST_READ, GUEST_WRITE and GUEST_EXEC bits (SEGV_ACCERR;
+// 0 for PROT_NONE). An engine's instruction fetch that runs into memory the guest cannot execute
+// asks it for the signal (arch/x86_64/cpu_state.h, x86_cpu_fetch_fault).
+int guest_memory_access_at(const GuestMemory *memory, uint64_t address);
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);

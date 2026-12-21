@@ -367,7 +367,7 @@ static int evict_one_chunk(Esp32Swap *swap, GuestPaged *paged, uint64_t base, ui
 
 size_t esp32_swap_reclaim(Esp32Swap *swap, size_t target_chunks) {
     if (!swap || !swap->space || !target_chunks) return 0;
-    size_t total_bands = 1 + swap->space->high_band_count;
+    size_t total_bands = 1 + nommu_space_high_band_count(swap->space);
     size_t freed = 0;
     for (size_t bpass = 0; bpass < total_bands && freed < target_chunks; ++bpass) {
         size_t band = (swap->scan_band + bpass) % total_bands;

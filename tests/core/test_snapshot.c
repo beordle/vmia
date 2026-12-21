@@ -4,6 +4,7 @@
 
 #include "check.h"
 #include "linux_errno.h"
+#include "core/snapshot/format.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/seccomp.h"
 
@@ -297,7 +298,20 @@ static void check_missing_darwin_extension(void) {
     free(process);
 }
 
+// The sections of a mapping's bytes are of version 1 where the mapping allows no access (their bytes
+// are written there, opened meanwhile): this reader reads both, and a reader of version 0 refuses
+// version 1 rather than write into memory that allows nothing (core/snapshot/snapshot.c, begin_pages).
+static void check_page_versions(void) {
+    const uint32_t kinds[] = {SNAPSHOT_PAGES, SNAPSHOT_PAGES_COMPRESSED, SNAPSHOT_PACK_PAGES};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        CHECK(snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED));
+        CHECK(snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1)));
+        CHECK(!snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2)));
+    }
+}
+
 int main(void) {
+    check_page_versions();
     check_missing_darwin_extension();
     check_records();
     check_session_directory();

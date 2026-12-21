@@ -109,9 +109,37 @@ def components(bridge):
     return found
 
 
+def open_to_all(path):
+    """path's mode, whatever the runner's umask (a runner's service may set 0077): a directory
+    0755, a file readable by all, and executable by all when executable by anyone. The tree's
+    modes are what the oracle was recorded with (umask 022), and a case that drops to another
+    user must still look up, read and execute what it was given; chmod, not os.umask, since the
+    stage is built and used from threads. A mode that already is so is left alone: the stage's
+    build files are hard links to the suite's build output (bridge.link_file), which umask 022
+    made so, and that output may belong to another user. One that is not, and that this user may
+    not change, becomes a copy of its own (shutil.copy2) before the chmod."""
+    mode = path.stat().st_mode & 0o7777
+    if path.is_dir():
+        wanted = 0o755
+    else:
+        wanted = mode | 0o444 | (0o111 if mode & 0o111 else 0)
+    if mode == wanted:
+        return
+    try:
+        path.chmod(wanted)
+    except PermissionError:
+        if path.is_dir():
+            raise
+        copy = path.with_name(path.name + '.copy')
+        shutil.copy2(path, copy)
+        copy.chmod(wanted)
+        os.replace(copy, path)
+
+
 class Stage:
     """The run root R: the build, read-only to the guest, and one scratch directory per case, in a
-    directory every guest user can reach (the work directory need not be)."""
+    directory every guest user can reach (the work directory need not be). Every directory of it
+    is 0755 and every file readable by all (open_to_all), whatever the runner's umask."""
     active = set()
 
     def __init__(self, bridge, out, user):
@@ -131,7 +159,11 @@ class Stage:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     common.link_file(path, target)
         (self.root / 'build').mkdir(exist_ok=True)
+        for path in [self.root / 'build', *(self.root / 'build').rglob('*')]:
+            if not path.is_symlink():
+                open_to_all(path)
         (self.root / 'cases').mkdir()
+        open_to_all(self.root / 'cases')
         Stage.active.add(self)
 
     def scratch(self, cell):
@@ -140,6 +172,8 @@ class Stage:
             number = self.counter
         path = self.root / 'cases' / cell.id / str(number)
         path.mkdir(parents=True)
+        open_to_all(path.parent)
+        open_to_all(path)
         # It belongs to the host user the cell's processes run as: root for the native cell of the
         # root identity (a case that drops CAP_DAC_OVERRIDE still writes in its own directory, as in
         # gVisor's own runs), the unprivileged user for every other cell, the worker's included,

@@ -1269,35 +1269,58 @@ static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded
 // guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
 // RIP-relative address), and the instruction runs with it as its base. This works the same for
 // every encoding, EVEX's compressed displacement and VSIB's vector index included, since only the
-// base changes.
+// base changes. A 32-bit address size (67) in 64-bit code is the exception (emit_addr32_operand):
+// there the segment's base is added to the offset after it is cut to 32 bits, which the instruction
+// with a base of fs base + base would not do.
 static void emit_segment_base(X86Emit *e, const X86Decoded *d, unsigned reg) {
     if (d->has_gs) emit_mem_disp32(e, 0x8bu, reg, reg, X86_GS_BASE);
     else emit_load_mem_disp8(e, reg, reg, X86_FS_BASE);
 }
 
-// An FS or GS operand with an address-size prefix (67): the offset, base + index * scale + disp, is
-// cut to 32 bits, and the segment's base is added to it whole, as the CPU adds it (ART's
-// Thread::InitCpu reads gs:[eax]). tmp2 = the offset (emit_operand_lea keeps the 67), tmp = the base
-// + it, and the instruction addresses [tmp] alone, without the 67. The guest's RSP as the base in
-// a guest window, a host address there, is not taken back to the guest's: no compiler emits it.
-static void emit_segment_rewritten32(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
-                                     uint64_t guest_next_rip) {
+// A memory operand with a 32-bit address size (67) in 64-bit code, where the instruction cannot
+// keep its 67: an FS or GS operand, and any operand of a window that adds a delta. The offset, base
+// + index * scale + displacement or EIP + displacement, is cut to 32 bits and zero-extended, and
+// the segment's base is added to it whole (Intel SDM vol. 1, 3.3.7; x86_insn_operand_address). The
+// mingw CRT reads the TEB so (65 67 48 8B 00, mov rax, gs:[eax]), and Wine 12 puts it above 4 GiB,
+// where cutting segment base + offset as a whole faults; a window's delta, likewise, is not to be
+// cut, nor the high half of a base register to count. 32-bit code (e->compat), whose operands the
+// lowering gives a 67 each, wraps the whole linear address at 4 GiB instead: that is the
+// instruction with its 67 kept (emit_segment_rewritten). Two scratch registers: tmp2 = the offset
+// (a 67 LEA of the guest's own registers, which cuts it; RSP as a base the guest's, from the host
+// address a window keeps in it), tmp = the segment's base + tmp2, a window's delta added as
+// emit_segment_rewritten adds it, and the instruction runs on [tmp] with a 64-bit address: no
+// index, no displacement, no 67. EVEX's compressed disp8, which LEA cannot scale, stays as encoded:
+// only a 32-bit offset that it alone carries past 4 GiB is not cut. A vector index (VSIB) has an
+// offset per element, which no base register holds: a ud2 (SIGILL; compilers do not emit one so),
+// and 1, as emit_plain_body returns for one it cannot place.
+static int emit_addr32_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    if (has_vsib(d)) {
+        if (e->held_count) emit_fixup(e, 0);
+        eb(e, 0x0fu); eb(e, 0x0bu); // ud2
+        return 1;
+    }
     uint32_t avoid = named_gprs(d);
     unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
     unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
-    int chunks = x86_window_by_delta(e);
-    Scratch s = emit_scratch_save(e, d, tmp, (int)tmp2, 0);
+    int base = mem_base(d), segment = d->has_fs || d->has_gs;
+    Scratch s = emit_scratch_save(e, d, tmp, (int)tmp2, segment);
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_movabs(e, tmp2, (uint32_t)(guest_next_rip + (uint64_t)(int64_t)disp32));
+    } else if (e->window && base == 4) {
+        x86_window_guest_rsp(e, tmp2, 0);
+        emit_operand_lea(e, raw, d, tmp2, (int)tmp2);
     } else {
-        emit_operand_lea(e, raw, d, tmp2, mem_base(d));
+        emit_operand_lea(e, raw, d, tmp2, base);
     }
-    emit_load_thread_state(e, tmp);
-    emit_segment_base(e, d, tmp);
-    emit_lea_add(e, tmp, tmp2);
-    if (chunks) { // tmp is a guest address: its chunk's delta makes it the host's
+    if (segment) {
+        emit_segment_base(e, d, tmp);
+        emit_lea_add(e, tmp, tmp2);
+    } else {
+        emit_mov_rr(e, tmp, tmp2);
+    }
+    if (x86_window_by_delta(e)) {
         emit_mov_rr(e, tmp2, tmp);
         x86_window_chunk_index(e, tmp2);
         emit_scratch_fixup(e, &s, 1);
@@ -1306,19 +1329,20 @@ static void emit_segment_rewritten32(X86Emit *e, const unsigned char *raw, const
     }
     emit_scratch_restore2(e, &s);
     emit_scratch_fixup(e, &s, 0);
-    if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `tmp` is the guest's
-    int emitted = x86_window_emit_operand(e, raw, d, tmp, -1, 0, X86_OPERAND_NONE, 0);
-    assert(emitted); // tmp is r8 to r15 only where the instruction may have a REX, and it got shorter
-    (void)emitted;
+    if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in tmp is the guest's
+    int evex_disp8 = d->has_vex == 4 && d->disp_size == 1;
+    // tmp is r8 to r15 only where the instruction has a REX or a three-byte prefix, and the
+    // instruction loses its 67 and any SIB or displacement: it is placed, and no longer.
+    if (!x86_window_emit_operand(e, raw, d, tmp, -1, 0, evex_disp8 ? X86_OPERAND_KEEP : X86_OPERAND_NONE, 0))
+        e->overflow = 1;
     emit_scratch_restore(e, &s, rsp_change(d));
+    return 0;
 }
 
-static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
-                                   uint64_t guest_next_rip) {
-    if (d->has_67 && !(e->window && mem_base(d) == 4)) {
-        emit_segment_rewritten32(e, raw, d, guest_next_rip);
-        return;
-    }
+// 1 where the instruction is a ud2 (emit_addr32_operand), else 0.
+static int emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
+                                  uint64_t guest_next_rip) {
+    if (d->has_67 && !e->compat) return emit_addr32_operand(e, raw, d, guest_next_rip);
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
     if (!x86_window_by_delta(e) && d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&
@@ -1328,7 +1352,10 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_load_thread_state(e, dst);
         emit_segment_base(e, d, dst);
-        // mov dst, [dst + disp32]
+        // mov dst, [dst + disp32]. A fault there is the guest instruction's, with dst holding the
+        // segment's base rather than the guest's value (which it never keeps aside: this is every
+        // stack protector's load of fs:[0x28]).
+        emit_fixup(e, 0);
         if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u);
         eb(e, 0x48u | ((dst >> 3) << 2) | (dst >> 3));
         eb(e, 0x8bu);
@@ -1339,7 +1366,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
             eb(e, 0x80u | ((dst & 7u) << 3) | (dst & 7u));
         }
         eu32(e, (uint32_t)disp32);
-        return;
+        return 0;
     }
 
     uint32_t avoid = named_gprs(d);
@@ -1381,6 +1408,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
     emit_scratch_fixup(e, &s, 0);
     x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
+    return 0;
 }
 
 // A chunked window's instruction with a guest memory operand (window.h, X86_WINDOW_CHUNKED_OPERAND): in
@@ -1431,6 +1459,7 @@ static void emit_reg_operand(X86Emit *e, const unsigned char *raw, const X86Deco
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         target = guest_next_rip + (uint64_t)(int64_t)disp32;
+        if (d->has_67) target = (uint32_t)target; // EIP-relative
     }
     if (!d->has_67 && !has_vsib(d)) {
         // At the start of the instruction's translation a fault is the instruction's as it is; past
@@ -1492,6 +1521,10 @@ static void emit_reg_operand(X86Emit *e, const unsigned char *raw, const X86Deco
 void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     if (e->window == X86_WINDOW_REG) {
         emit_reg_operand(e, raw, d, guest_next_rip);
+        return;
+    }
+    if (d->has_67 && !has_vsib(d)) { // the delta, and a base's high half, outside the 32-bit cut
+        emit_addr32_operand(e, raw, d, guest_next_rip);
         return;
     }
     uint32_t avoid = named_gprs(d);
@@ -1618,7 +1651,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         load[n] = (uint8_t)((load[n] & 0xc7u) | reg << 3);
         n += d->len - d->modrm_pos;
         X86Decoded loaded;
-        if (n > 15 || x86_decode(load, n, &loaded) || loaded.len != n) {
+        if (n > 15 || x86_decode_like(load, n, &loaded, d) || loaded.len != n) {
             e->overflow = 1; // (never: one byte longer at most, a REX for FF's none)
             return;
         }
@@ -1835,13 +1868,11 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
 // emit_plain, but for r15 in a reg window: 1 where the window mode cannot place the instruction,
 // which then is a ud2 (SIGILL).
 static int emit_plain_body(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
-    // An fs: memory operand. On an instruction without one, the prefix does nothing
-    // (has_implicit_memory_operand rejects the ones it would apply to).
+    // An fs: memory operand. On an instruction without one, the prefix does nothing (the ones it
+    // would apply to are the engine's, X86_SYSTEM_SEGMENT_STRING, or the decoder refuses them).
     if ((d->has_fs || d->has_gs) && d->has_modrm && (d->modrm >> 6) != 3 &&
-        !(d->map == 0 && d->opcode == 0x8d)) {
-        emit_segment_rewritten(e, raw, d, guest_next_rip);
-        return 0;
-    }
+        !(d->map == 0 && d->opcode == 0x8d))
+        return emit_segment_rewritten(e, raw, d, guest_next_rip);
     // Code of a guest window (window.h): what the mode emits, or SIGILL where it cannot.
     if (e->window) {
         size_t start = e->len, fixups = e->fixup_count;
@@ -1909,7 +1940,7 @@ static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(bytes + n, raw + from, d->len - from);
     n += d->len - from;
     X86Decoded rewritten;
-    if (x86_decode(bytes, n, &rewritten)) {
+    if (x86_decode_like(bytes, n, &rewritten, d)) {
         e->overflow = 1;
         return 0;
     }
@@ -1925,16 +1956,20 @@ static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
 }
 
 // Keep only an effective FS or GS override. emit_plain rewrites those operands to the guest
-// segment bases, so guest GS accesses never reach the engine's host thread block.
+// segment bases, so guest GS accesses never reach the engine's host thread block. A REX among the
+// legacy prefixes goes too: the CPU ignores it there, and without the prefix after it, it would be
+// the instruction's (64 48 26 B8 is MOV EAX, imm32; 64 48 B8, MOV RAX, imm64).
 static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsigned char bytes[16]) {
     size_t n = 0;
     for (size_t i = 0; i < d->len; ++i) {
         unsigned char b = raw[i];
         int segment = b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu || b == 0x64u || b == 0x65u;
-        if (i < d->prefix_end && segment && !(b == 0x64u && d->has_fs) && !(b == 0x65u && d->has_gs)) continue;
+        int ignored_rex = !d->compat && (b & 0xf0u) == 0x40u;
+        if (i < d->prefix_end && (ignored_rex || (segment && !(b == 0x64u && d->has_fs) && !(b == 0x65u && d->has_gs))))
+            continue;
         bytes[n++] = b;
     }
-    return x86_decode(bytes, n, d);
+    return x86_decode_like(bytes, n, d, d);
 }
 
 // ---- 32-bit code (compat.h) --------------------------------------------------------------------
@@ -1997,7 +2032,7 @@ static int emit_operand32(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(fake + n, raw + d->disp_pos, d->disp_size);
     n += d->disp_size;
     X86Decoded fd, ld;
-    if (x86_decode_compat(fake, n, &fd) || x86_compat_lower(fake, &fd, lowered, &ld)) return -1;
+    if (x86_decode_as(fake, n, &fd, x86_decode_mode(d)) || x86_compat_lower(fake, &fd, lowered, &ld)) return -1;
     // REX.R for r8 to r15, right before the opcode.
     size_t m = 0;
     memcpy(bytes, lowered, ld.opcode_pos);
@@ -2006,7 +2041,7 @@ static int emit_operand32(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(bytes + m, lowered + ld.opcode_pos, ld.len - ld.opcode_pos);
     m += ld.len - ld.opcode_pos;
     X86Decoded bd;
-    if (x86_decode(bytes, m, &bd) || bd.len != m) return -1;
+    if (x86_decode_like(bytes, m, &bd, &ld) || bd.len != m) return -1;
     emit_plain(e, bytes, &bd, guest_next);
     return 0;
 }
@@ -2247,6 +2282,7 @@ static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Dec
                               uint64_t g_next, DirectExit *exits, size_t *exit_count) {
     uint8_t op = d->opcode, rep = 0;
     if (d->has_vex || d->map != 0 || !((op >= 0xa4u && op <= 0xa7u) || (op >= 0xaau && op <= 0xafu))) return 0;
+    if (x86_insn_system(d) != X86_SYSTEM_NONE) return 0; // with FS or GS: the engine's
     unsigned char bytes[16], lowered[16], normalized[16];
     size_t n = 0;
     for (size_t i = 0; i < d->len; ++i) {
@@ -2258,7 +2294,7 @@ static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Dec
     }
     if (!rep) return 0;
     X86Decoded once;
-    if ((e->compat ? x86_decode_compat : x86_decode)(bytes, n, &once)) return 0;
+    if (x86_decode_as(bytes, n, &once, x86_decode_mode(d))) return 0;
     assert(once.prefix_end <= once.len && once.len <= n); // the decoder reads no more than it is given
     const unsigned char *code = bytes;
     if (e->compat) {
@@ -2332,6 +2368,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .fixups = req->fixups,
         .compat = x86_rip_compat(req->guest_rip),
     };
+    // As the guest's CPU decodes: 32-bit code or 64-bit, and AMD's XOP (decode.h).
+    unsigned decode_mode = (e.compat ? X86_DECODE_AS_COMPAT : 0u) | (e.vendor_amd ? X86_DECODE_AS_AMD : 0u);
     // Where the guest's bytes are: the block's RIP, or its EIP.
     uint64_t guest_start = x86_rip_address(req->guest_rip);
 
@@ -2375,9 +2413,20 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (hit_bp) break;
         }
         X86Decoded d;
-        if ((e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d)) {
-            // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
-            if (insn_count == 0) {
+        int status = x86_decode_as(req->bytes + pos, max_bytes - pos, &d, decode_mode);
+        if (status) {
+            // Unrecognized or cut short by the bytes there are: stop block here (if we emitted
+            // anything). As the first instruction: longer than 15 bytes (#GP(0)) or cut short (a
+            // page fault where the guest's memory cannot be executed), the engine's
+            // (X86_SYSTEM_FETCH); invalid, ud2.
+            if (insn_count == 0 && (status == X86_DECODE_TOO_LONG || status == X86_DECODE_CUT)) {
+                size_t had = max_bytes < 15 ? max_bytes : 15;
+                if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
+                emit_trap_exit(&e, guest_start, x86_trap_info_system((unsigned)had, X86_SYSTEM_FETCH));
+                pos += had;
+                source_bytes = had;
+                terminated = 1;
+            } else if (insn_count == 0) {
                 // SIGILL at the guest instruction, as the CPU would raise it.
                 if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
                 eb(&e, 0x0fu); eb(&e, 0x0bu);
@@ -2451,7 +2500,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         // From here on, d.len is the length of the instruction as translated, which may be shorter
         // than the guest's (g_next is where the guest's ends).
         unsigned char normalized[16];
-        if (has_fs_gs_prefix(raw, &d)) {
+        // INT3 (CC) is copied as it is, its segment prefixes too (they do nothing there): its trap is
+        // reported after it, which the engine finds only past a translation as long as the guest's
+        // instruction (find_instruction).
+        int int3 = !d.has_vex && d.map == 0 && d.opcode == 0xccu;
+        if (!int3 && has_fs_gs_prefix(raw, &d)) {
             if (drop_segment_overrides(raw, &d, normalized)) {
                 e.overflow = 1; // cannot happen: fewer prefixes decode as well
                 break;

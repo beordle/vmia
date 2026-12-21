@@ -1047,8 +1047,11 @@ static uint32_t directory(const KernelTmpFs *fs, KernelFsNode handle) {
     return node->mount == fs->mount + 1 && node->generation == (uint32_t)(handle.handle >> 32) ? index : 0;
 }
 
+// The handle is 64 bits on every host (KernelFsNode): never through uintptr_t, which on a 32-bit
+// one (wasm32) would drop the generation, and a directory whose node was used before (a removed
+// file's) would then lead nowhere.
 static KernelFsNode handle_of_node(const KernelTmpFs *fs, uint32_t index) {
-    return (KernelFsNode){.handle = (uintptr_t)((uint64_t)node_at(fs, index)->generation << 32 | index)};
+    return (KernelFsNode){.handle = (uint64_t)node_at(fs, index)->generation << 32 | index};
 }
 
 // ---- Lookup -----------------------------------------------------------------------------------
@@ -1597,10 +1600,13 @@ static int file_get_flags(void *object) {
     return (int)flags;
 }
 
+// F_SETFL: what it can change, as Linux's setfl; the rest stays as the open left it.
 static int file_set_flags(void *object, unsigned flags) {
     TmpFile *file = object;
+    const unsigned settable = KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_NOATIME;
     lock(file->fs);
-    file_state(file)->flags = file->access_flags | (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    KernelTmpFileState *state = file_state(file);
+    state->flags = file->access_flags | (state->flags & ~settable) | (flags & settable);
     unlock(file->fs);
     return 0;
 }
@@ -3130,7 +3136,7 @@ int kernel_tmpfs_bind(KernelTmpFs *fs, KernelFsNode start, const char *path, uin
 int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle, void **out, KernelFsNode *root) {
     if (slot >= KERNEL_TMPFS_MOUNTS) return -LINUX_ESTALE;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    KernelFsNode node = {.handle = (uintptr_t)handle};
+    KernelFsNode node = {.handle = handle};
     lock(&view);
     uint32_t inode = directory(&view, node);
     if (inode) {
@@ -3207,7 +3213,7 @@ void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
 
 void kernel_tmpfs_release_bind(Instance *instance, uint32_t slot, uint64_t handle) {
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = (uintptr_t)handle}, 0);
+    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = handle}, 0);
 }
 
 static int tmp_type_keep_detached(void *object, KernelFsNode root) {
@@ -3392,7 +3398,9 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (file && !error) {
         // The text is in it: the file is the one the caller had, its access and position.
         node_at(fs, file->node)->seals |= SEAL_WRITE | SEAL_GROW | SEAL_SHRINK;
-        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        // O_DIRECTORY stays, as in file_new: F_SETFL keeps what access_flags holds, and a shared
+        // directory's text (kernel_text_share_directory) answers its F_GETFL.
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH);
         file->state.flags = flags;
         file->state.offset = offset;
         error = promote_file(file);
@@ -3404,6 +3412,67 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (error) return error;
     *out = resource;
     return 1;
+}
+
+// A write of a text's bytes from `at`, under the lock: its seals are against the guest, which never
+// holds it; its size stays.
+static int text_write_locked(TmpFile *file, size_t at, const void *bytes, size_t size) {
+    Node *node = node_at(file->fs, file->node);
+    if (!node->memfd || at > node->size || size > node->size - at) return -LINUX_EINVAL;
+    unsigned seals = node->seals;
+    node->seals &= ~(unsigned)(SEAL_WRITE | SEAL_FUTURE_WRITE);
+    int64_t written = file_pwrite_locked(file, bytes, size, (int64_t)at);
+    node->seals = seals;
+    return written < 0 ? (int)written : 0;
+}
+
+int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_write_locked(file, at, text, size);
+    unlock(file->fs);
+    return error;
+}
+
+// The count at byte `at` of the text, under the lock.
+static int text_count_locked(TmpFile *file, size_t at, uint64_t *count) {
+    int64_t read = file_pread_locked(file, count, sizeof(*count), (int64_t)at);
+    return read == (int64_t)sizeof(*count) ? 0 : read < 0 ? (int)read : -LINUX_EINVAL;
+}
+
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_count_locked(file, at, count);
+    *offset = file_state(file)->offset;
+    unlock(file->fs);
+    return error;
+}
+
+int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next) {
+    if (resource->ops != &file_ops || next < 0) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    KernelTmpFileState *state = file_state(file);
+    uint64_t now = 0; // read whole or not at all (text_count_locked)
+    int moved = text_count_locked(file, at, &now);
+    if (!moved) {
+        moved = state->offset == *offset && now == *count;
+        if (!moved) {
+            *offset = state->offset, *count = now;
+        } else if (*offset == 0) {
+            // A move from the start counts, in the same step: no two holders' moves both do.
+            ++now;
+            moved = text_write_locked(file, at, &now, sizeof(now));
+            if (!moved) state->offset = next, *count = now, moved = 1;
+        } else {
+            state->offset = next;
+        }
+    }
+    unlock(file->fs);
+    return moved;
 }
 
 int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t size, uint32_t mode,

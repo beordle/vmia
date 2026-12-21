@@ -889,7 +889,7 @@ static KernelInprocessChild child_of(WorkerProcess *self) {
 
 static WorkerProcess *make_process(void);
 static void free_process(WorkerProcess *self);
-static int open_engine(WorkerProcess *self, WindowsGuestShare share);
+static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why);
 static void close_engine(WorkerProcess *self);
 static int build_first_program(WorkerProcess *self, GuestAddress *entry, GuestAddress *sp);
 
@@ -912,7 +912,8 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
     kernel_futex_share(&child->futex, from->futex.shared);
     kernel_futex_table_words(&child->futex_words, &child->futex, &kernel_block_hooks, 1);
     child->process.futex_words = &child->futex_words;
-    if (open_engine(child, WINDOWS_GUEST_SHARE_NONE)) {
+    const char *why;
+    if (open_engine(child, WINDOWS_GUEST_SHARE_NONE, &why)) {
         windows_window_close(&child->window);
         free_process(child);
         return -LINUX_ENOMEM;
@@ -1583,9 +1584,10 @@ static void setup_vdso_clock(void) {
 }
 
 // The engine of `self`'s memory, which shares translations with the instance as `share` says.
-// 0, or -1.
-static int open_engine(WorkerProcess *self, WindowsGuestShare share) {
-    self->engine = engine->space_open(&self->process, &worker.instance, share);
+// 0, or -1 with what refused it in `*why` (or NULL).
+static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why) {
+    *why = NULL;
+    self->engine = engine->space_open(&self->process, &worker.instance, share, why);
     return self->engine ? 0 : -1;
 }
 
@@ -1605,7 +1607,13 @@ static void kick_thread(WindowsGuestThread *guest) {
 // Starts the root's engine, and, once, what every engine of the host process has (engine->start),
 // and the kicks; its first thread, the calling one, can be kicked. 0, or the worker's failure.
 static int start_engine(WorkerProcess *self) {
-    if (open_engine(self, worker.share)) return reject("cannot start the engine");
+    const char *why;
+    if (open_engine(self, worker.share, &why)) {
+        // What the engine said, as the Linux and macOS workers say it (host/linux/shadow_x86_64.c).
+        char message[256];
+        snprintf(message, sizeof(message), "cannot start the engine%s%s", why ? ": " : "", why ? why : "");
+        return reject(message);
+    }
     if (!worker.started) {
         const char *failure = engine->start(self->engine);
         if (failure) return reject(failure);

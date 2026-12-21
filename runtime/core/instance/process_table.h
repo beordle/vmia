@@ -141,6 +141,9 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
+    // Another process changed its RLIMIT_NOFILE (prlimit): the first of its threads to make a call
+    // sets its descriptors' soft limit from the record (kernel_ptable_take_nofile_change).
+    KERNEL_PID_NOFILE_CHANGED = 128,
 };
 
 // What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
@@ -539,6 +542,12 @@ typedef struct {
     uint32_t reserved_remote;
     uint32_t darwin_file_extension_next;
     KernelDarwinFileExtension darwin_file_extensions[KERNEL_DARWIN_FILE_EXTENSIONS];
+    // RLIMIT_NOFILE (soft, hard) of a process that has not set its own: the instance's first
+    // process's, which it had from whoever started the instance (kernel_ptable_set_nofile), where
+    // `nofile_given`; Linux's defaults where nobody gave one (kernel_ptable_nofile). {0, 0} is a
+    // limit like any other (a caller at {0, 0} gives it), not its absence.
+    uint64_t nofile[2];
+    uint32_t nofile_given;
 } KernelPidTable;
 
 enum {
@@ -928,6 +937,25 @@ int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, in
 // raised hard limit unless `may_raise` (CAP_SYS_RESOURCE). 0, or -ESRCH.
 int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint64_t limit[2], uint64_t old[2],
                              int may_raise);
+// RLIMIT_NOFILE the instance's processes start with: the first sets it, from what it was given
+// (a native child inherits its parent's limits), before it forks; `hard` at least `soft`.
+void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t hard);
+// What kernel_ptable_set_nofile set, or Linux's defaults (GUEST_FD_DEFAULT_SOFT and _HARD) where
+// nothing did.
+void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]);
+// RLIMIT_NOFILE (soft, hard) of process `pid`: its own where it set one (setrlimit, prlimit, or
+// inherited with its record from its parent), else the instance's. The record is where the limit
+// is: a descriptor table keeps a copy of the soft one (kernel_process_sync_nofile). 0 or -ESRCH,
+// with the instance's in `out`.
+int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
+// Whether another process changed process `pid`'s RLIMIT_NOFILE since it last asked (prlimit sets
+// KERNEL_PID_NOFILE_CHANGED): 1, the mark cleared and the limit (as kernel_ptable_process_nofile
+// gives it) in `out`; else 0.
+int kernel_ptable_take_nofile_change(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
+// The process thread `tid` belongs to (Linux's find_task_by_vpid, then its thread group): `tid`
+// itself for a process, its group's pid for another thread, a zombie's own until it is waited for.
+// -ESRCH when there is no such thread.
+int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid);
 // Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],

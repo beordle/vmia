@@ -168,6 +168,6 @@ int x86_compat_lower(const unsigned char *raw, const X86Decoded *d, unsigned cha
     }
     if (n > 15) return -1;
     memcpy(out, bytes, n);
-    if (x86_decode(out, n, lowered) || lowered->len != n) return -1;
+    if (x86_decode_like(out, n, lowered, d) || lowered->len != n) return -1;
     return 0;
 }

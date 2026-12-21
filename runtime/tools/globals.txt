@@ -82,6 +82,7 @@ host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engi
 host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
 host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
+host/linux/shadow_x86_64.c linux_hybrid_native_live host  whether guest code of this host process runs natively: the hybrid signal shells read a thread block only then
 host/linux/shadow_x86_64.c message host  why the engine of a guest process did not start, the message the caller reports
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through

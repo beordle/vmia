@@ -68,7 +68,7 @@ fi
 check_guest 0 'vDSO versioned clocks and syscall parity OK' guest vdso
 check_guest 0 'real-time signals reached local and peer guest threads' \
     guest thread_signals_x86_64
-options='--debug shadow-banks=2:16480 --debug shadow-trace'
+options='--debug shadow-banks=2 --debug shadow-trace'
 if ! guest red_zone_x86_64 2>"$out/recycle.log"; then
     cat "$out/recycle.log" >&2
     exit 1

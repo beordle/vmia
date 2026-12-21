@@ -45,7 +45,7 @@ static void check_locks_at_exit_notice(void *context, const KernelPidNotice *not
 }
 
 static void check_locks_released_before_exit_notice(void) {
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     ExitLockCheck check = {.instance = &local.instance,
                            .parent = {.file = {1, 2}, .start = 0, .end = 1, .kind = KERNEL_LOCK_POSIX, .owner = 1, .pid = 1},
                            .child = {.file = {1, 2}, .start = 8, .end = 9, .kind = KERNEL_LOCK_POSIX, .owner = 2, .pid = 2}};
@@ -84,7 +84,7 @@ static void check_objects_at_exit_notice(void *context, const KernelPidNotice *n
 // its parent is told and can wait: the parent may end as soon as its wait returns, and with it the
 // reaper thread of its host process that reports the death (tests/linux/inprocess.c, many_children).
 static void check_objects_released_before_exit_notice(void) {
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     ExitObjectCheck check = {.instance = &local.instance};
     const KernelProcessTableHost host = {.notify = check_objects_at_exit_notice};
     memset(&shared, 0, sizeof(shared));
@@ -105,7 +105,7 @@ static void check_objects_released_before_exit_notice(void) {
 }
 
 static void check_unix_lock_released_with_unread_right(void) {
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&local), 0);
     KernelUnix *unix_view = local.instance.unix_sockets;
     unix_view->table->self = 1;
@@ -141,7 +141,7 @@ static void check_unix_lock_released_with_unread_right(void) {
 }
 
 static void check_posix_cycle_across_files(void) {
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&local), 0);
     Instance *instance = &local.instance;
     KernelLockRecord first = {.file = {1, 2}, .start = 0, .end = 1, .kind = KERNEL_LOCK_POSIX, .owner = 1, .pid = 1};
@@ -174,7 +174,7 @@ static void check_posix_cycle_across_files(void) {
 // The instance's table is the memory it was given, formatted for a new instance, adopted as it is
 // for a fork child, refused when it is not a table.
 static void check_table(void) {
-    KernelLocalInstance first, child;
+    KernelLocalInstance first = {0}, child = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&first), 0);
     KernelProcessTable *table = first.instance.processes;
     CHECK(table == &first.processes);
@@ -191,7 +191,7 @@ static void check_table(void) {
 // The AF_UNIX sockets are in the shared state: a fork child's view finds what its parent made, and a
 // dead process's sockets close (core/net/unix.h; tests/core/test_unix.c has their rules).
 static void check_unix_sockets(void) {
-    KernelLocalInstance first, child;
+    KernelLocalInstance first = {0}, child = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&first), 0);
     KernelProcessTable *table = first.instance.processes;
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "init"), 1);
@@ -212,7 +212,7 @@ static void check_unix_sockets(void) {
 // The loopback network's table is in the shared state too: a fork child's instance sees the names
 // its parent bound.
 static void check_loopback(void) {
-    KernelLocalInstance first, child;
+    KernelLocalInstance first = {0}, child = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&first), 0);
     const uint8_t loopback[4] = {127, 0, 0, 1};
     KernelLoopbackName name = {.protocol = KERNEL_LOOPBACK_TCP, .guest = {kernel_net_ipv4(loopback), 80}}, other;
@@ -234,7 +234,7 @@ static void check_dns_map(void) {
         mmap(NULL, sizeof(*memory), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(memory != MAP_FAILED);
     if (memory == MAP_FAILED) return;
-    KernelLocalInstance first;
+    KernelLocalInstance first = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&first, memory, 1, NULL, NULL, NULL), 0);
     const KernelDnsMapAccess *map = first.instance.dns_map;
     CHECK(map != NULL);
@@ -249,7 +249,7 @@ static void check_dns_map(void) {
     for (int c = 0; c < CHILDREN; ++c) {
         if ((children[c] = fork())) continue;
         // A child: its own instance on the same memory, as a forked worker has.
-        KernelLocalInstance child;
+        KernelLocalInstance child = {0}; // given zeroed (core/instance/instance.h)
         int failed = kernel_local_instance_init(&child, memory, 0, NULL, NULL, NULL) != 0;
         const KernelDnsMapAccess *shared = child.instance.dns_map;
         KernelDnsMapping found = {.address = parent.address};
@@ -287,7 +287,7 @@ static void check_dns_map(void) {
 // leaves it running, and pid 1's end, which the broker reports before it ends the other members,
 // makes every later end the instance's (what vmia exec's client hears, 31-cli.md section 5.1).
 static void check_instance_ending(void) {
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&local), 0);
     KernelProcessTable *table = local.instance.processes;
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "first"), 1);
@@ -307,7 +307,7 @@ static void check_instance_ending(void) {
 static void check_clock(void) {
     const int64_t second = INT64_C(1000000000);
     int64_t before = kernel_clock_offset_ns();
-    KernelLocalInstance first, joined;
+    KernelLocalInstance first = {0}, joined = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(new_instance(&first), 0);
     CHECK(!kernel_clock_published(first.instance.clock));
     // Nothing published: a joining process keeps its own offset.

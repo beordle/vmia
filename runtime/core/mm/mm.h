@@ -229,7 +229,7 @@ typedef struct {
     // and its kind (anonymous, file, shared). `to` == `old` grows it in place, where the region
     // list shows the tail free. Otherwise [to, to + new_size) does not overlap the old range,
     // and whatever is mapped there is replaced. With MM_KEEP_OLD the old range stays mapped,
-    // zero-filled.
+    // zero-filled. What a growth adds reads zero, but where move_grows_files says otherwise.
     int (*move)(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                 unsigned flags);
     // Optional (NULL: nothing to do). msync(2) on [start, start + size), part of one shared file
@@ -244,8 +244,8 @@ typedef struct {
     int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                  uint64_t from_start);
     // Optional (NULL: mm_fork_copy copies the bytes, with `untouched` and `unwritten` below). For
-    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there,
-    // holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
+    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there
+    // with the region's own access (a host without `copy` gets it mapped writable), holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
     // (what either writes afterwards the other does not see), which the host may make as late as it
     // likes (copy on write). 0, or a negative Linux errno.
     int (*copy)(const MmSpace *space, uint64_t start, uint64_t size, const MmSpace *from);
@@ -254,6 +254,14 @@ typedef struct {
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
     // a negative Linux errno (the caller then copies every page).
     int (*untouched)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional (NULL: the pages `untouched` does not mark, read page by page; without it, none). For
+    // a snapshot of a mapping that allows no access (a reservation, of which a part was used and made
+    // PROT_NONE again: Linux keeps those bytes): the first run of pages of [start, start + size), part
+    // of that mapping, that hold bytes, in *first and *length (*length 0: none), without going
+    // through the rest page by page. A host without an MMU: the pages its tables have
+    // (host/nommu/paged_space.c, which leaves an untouched reservation out of them). 0, or a
+    // negative Linux errno.
+    int (*held)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length);
     // Optional snapshot accelerator. After copying verified bytes of a pinned
     // pack, record their provenance on the private allocation. While frozen,
     // fill only proven unchanged pages of the SAME pack into a zeroed array
@@ -265,6 +273,12 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Whether `move` grows a private mapping that `map` made of a source's host_file (no `contents`)
+    // in the file, as Linux's mremap does: what it adds reads the file's bytes on from there (zero
+    // past its end). Core marks such regions (GUEST_FILE_PAGES) and leaves what their growth adds
+    // alone; elsewhere it reads the guest's file into it (mm_remap). 0: the host copies a file's
+    // bytes (WebAssembly's), or has no move.
+    int move_grows_files;
     // Whether `map` reads the bytes of a source whose bytes last (MmSource.lasting) where they are,
     // until the guest writes them, rather than copying them (WebAssembly's): a program loader then
     // maps an image's file from them (kernel_image_fill).

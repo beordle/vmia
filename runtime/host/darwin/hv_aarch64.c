@@ -68,7 +68,7 @@
 // ---- Debug Options ------------------------------------------------------------------------------
 
 const DebugOptionInfo hv_aarch64_debug_options[] = {
-    {"engine", "VALUE", "alias for --engine (auto, shadow, or hv)"},
+    {"engine", "auto|shadow|hv", "alias for --engine"},
     {"boot-clock", NULL, "start guest monotonic and boot clocks when the instance begins"},
     {"psi-5.10", NULL, "use Linux 5.10 memory PSI trigger windows"},
     {"aarch64-4k", NULL, "use 4 KiB AArch64 guest pages with --engine hv"},

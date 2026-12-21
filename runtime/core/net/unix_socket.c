@@ -233,6 +233,7 @@ typedef struct {
     unsigned capacity;
     KernelUnixReceived info;
     KernelUnixIovec host[64];
+    unsigned nofile; // a send's RLIMIT_NOFILE, which its user's files in flight may not exceed
 } Transfer;
 
 // The host memory of what is left of the transfer, `done` bytes in, as at most 64 pieces.
@@ -279,11 +280,10 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
     if (error) return error;
     KernelUnixSendIdentity identity = {.claimed = transfer->given};
     kernel_unix_credentials(&identity.sender, 1);
-    unsigned limit = GUEST_FD_LIMIT;
     int with_rights = !transfer->rights_sent && transfer->right_count;
     int64_t result = kernel_unix_send(file->view, file->ref, transfer->to, transfer->host, count, total,
                                       with_rights ? transfer->rights : NULL, with_rights ? transfer->right_count : 0,
-                                      &identity, limit, wait);
+                                      &identity, transfer->nofile, wait);
     if (result >= 0 && with_rights && (result > 0 || file->type != KERNEL_UNIX_STREAM))
         transfer->rights_sent = transfer->rights_handed = 1;
     if (result > 0 && file->type == KERNEL_UNIX_STREAM) {
@@ -1169,7 +1169,8 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
     if (right_count && (error = collect_rights(file, sockets, instance_of(), fds, right_count, rights, source_files))) return error;
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
                          .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
-                         .right_count = right_count, .given = given_set ? &given : NULL};
+                         .right_count = right_count, .given = given_set ? &given : NULL,
+                         .nofile = sockets->files ? (unsigned)guest_fd_soft_limit(sockets->files) : GUEST_FD_LIMIT};
     int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
     if (!transfer.rights_handed) release_rights(instance_of(), rights, right_count);
     for (unsigned index = 0; index < right_count; ++index)

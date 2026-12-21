@@ -17,6 +17,8 @@
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 # LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
 # reproduction command runs one test alone (a test that reads what another wrote needs both named).
+# VMIA_PREVIOUS names the vmia of an earlier build (77d2a6b9b or before) for the snapshot tests
+# that cross versions (shadow-snapshot-listing-previous-*); without it they say that they skipped.
 # LINUX_TEST_SHARD=I/N runs only the I-th of N shards of the tests (and builds everything), so that
 # N machines share them (tests/linux/shard.sh). A test's shard follows from its family, the first
 # word of its name after the engine's prefix (shadow-compat-fuzz-smc, compat; park-native, park):
@@ -45,6 +47,28 @@ else
     trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
+# A run outside expect (a native oracle's output, a probe of what this host or the worker has, a layer
+# made for a guest) ends within LIMIT seconds too: timeout(1) ends one that has not, with its process
+# group, and it fails by NAME, in this part's verdict (hung.list, read at the end and said there too,
+# as the run's own output may go to /dev/null; a file, as the run may be in a pipeline's subshell)
+# or, in the build, as the build's failure. A hang never holds the suite: a native oracle of check
+# V's once looped for six hours (tests/wasm/run.sh). Only the limit makes a hang: a status of 124
+# or 137 (SIGKILL, the OOM killer's too) before it is the command's own, and what fails or is
+# tolerated stays the caller's.
+LIMIT=300
+limited() { # name command...: the command's status; a failure named NAME when it had to be ended
+    limited_name=$1
+    shift
+    limited_status=0 limited_start=$(date +%s)
+    timeout -k 10 "$LIMIT" "$@" || limited_status=$?
+    if { [ "$limited_status" -eq 124 ] || [ "$limited_status" -eq 137 ]; } &&
+        [ $(($(date +%s) - limited_start)) -ge "$LIMIT" ]; then
+        printf '%s: failed (hung: still running after %s s, ended)\n' "$limited_name" "$LIMIT" >&2
+        printf '%s\n' "$limited_name" >>"$out/hung.list"
+    fi
+    return "$limited_status"
+}
+rm -f "$out/hung.list"
 . "$here/shard.sh"
 linux_shard_init || exit 2
 
@@ -79,7 +103,15 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
 # SSE floating point (sse_float.c), whose native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
-"$out/sse_float" >"$out/sse_float.want"
+limited sse_float-native "$out/sse_float" >"$out/sse_float.want"
+# INT n for every n, INT3, ICEBP and INTO (int_gates.c): the signal, si_code, trap number, error code,
+# si_addr and rip the kernel gives each; the native output is what every engine must print.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/int_gates.c" -o "$out/int_gates"
+limited int_gates-native "$out/int_gates" >"$out/int_gates.want"
+# How an instruction is fetched (insn_fetch.c): one past 15 bytes is #GP(0) whatever its opcode, one
+# cut short by memory that cannot be executed a page fault at the first byte that cannot.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/insn_fetch.c" -o "$out/insn_fetch"
+limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -99,6 +131,10 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+# mremap growing a private file mapping (tests/linux/remap_file.c): what the grown part reads.
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/remap_file.c" -o "$out/remap_file"
+# A tmpfs directory made in a removed node's record, used by its handle (tests/linux/reused_node.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/reused_node.c" -o "$out/reused_node"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/file_mount.c" -o "$out/file_mount"
@@ -107,6 +143,33 @@ fi
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
+# Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c): how
+# Wine's PE ntdll reaches its dispatcher (refactor/57-windows.md). Self-checking; the native kernel
+# is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sud.c" -o "$out/sud"
+# The address-size override (0x67) with an FS/GS override: the effective address is 32 bits, the
+# segment base is added in full (mingw's TEB read under Wine 12, TEB above 4 GiB); MOV moffs, the
+# string instructions and XLAT with FS/GS (the engine's). Self-checking; the native kernel is its
+# oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/seg_addr32.c" -o "$out/seg_addr32"
+# Read-write-execute code above the worker's arena (MM_ARENA_END), as Wine maps a Windows program's
+# image, calling into its next page: the hybrid engine runs no page natively there
+# (refactor/44-hybrid-native.md). Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/hybrid_high.c" -o "$out/hybrid_high"
+# SCM_RIGHTS of the files the instance generates (/etc/hosts and the other identity files, /proc's,
+# /sys's) as of a regular file: one open file description, its offset shared. Wine's server passes
+# a program's files so. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/scm_files.c" -o "$out/scm_files"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fd_paths.c" -o "$out/fd_paths"
+# open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
+# oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
+# connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
+# getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
 # /dev/kmsg, the kernel's log (core/fs/kmsg.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/kmsg.c" -o "$out/kmsg"
 # /proc/PID/root (core/fs/procfs.c).
@@ -199,6 +262,7 @@ fi
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/binder_interrupt.c" -o "$out/android-binder-interrupt"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
@@ -644,6 +708,20 @@ expect shadow-sse-float 0 $run --root / "$out/sse_float"
 expect_same shadow-sse-float "$out/sse_float.want"
 expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
 expect_same shadow-interp-sse-float "$out/sse_float.want"
+# The gates of the IDT as Linux sets them up for a 64-bit process (int_gates.c): the shadow engine's
+# emulation of INT n and ICEBP (engine/shadow/x86_64_system.c), the IR's (arch/x86_64/lift.c and
+# cpu_state.c; runtime/refactor/37-ir.md, section 3.1).
+expect shadow-int-gates 0 $run --root / "$out/int_gates"
+expect_same shadow-int-gates "$out/int_gates.want"
+expect shadow-interp-int-gates 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/int_gates"
+expect_same shadow-interp-int-gates "$out/int_gates.want"
+# Length before validity, and the page fault of an instruction cut short (insn_fetch.c): the shadow
+# engine's fetch (engine/shadow/x86_64_system.c, fetch_instruction; x86_64.c across mappings), the IR's
+# (arch/x86_64/lift.c, x86_cpu_fetch_fault); runtime/refactor/37-ir.md, section 3.3.
+expect shadow-insn-fetch 0 timeout 120 $run --root / "$out/insn_fetch"
+expect_same shadow-insn-fetch "$out/insn_fetch.want"
+expect shadow-interp-insn-fetch 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/insn_fetch"
+expect_same shadow-interp-insn-fetch "$out/insn_fetch.want"
 # The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
 # a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
 # lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).
@@ -1207,6 +1285,167 @@ expect_line stop-stress-host stdout PASSED
 expect "shadow-stop-stress" 0 timeout 120 $run --root / "$out/stop_stress"
 expect_line "shadow-stop-stress" stdout PASSED
 
+# Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c): the
+# program arms it, then checks that an out-of-range syscall blocks with SIGSYS (si_code
+# SYS_USER_DISPATCH) while the selector reads BLOCK, that an in-range one runs, and that disarming
+# restores normal dispatch. It exits 0 only when the behaviour matches the native kernel, so it is
+# run natively first (the oracle) and then under the worker.
+expect sud-native 0 "$out/sud"
+expect_line sud-native stdout "sud ok"
+expect "shadow-sud" 0 $run --root / "$out/sud"
+expect_line "shadow-sud" stdout "sud ok"
+# 0x67 with FS/GS: native first (the oracle), then under the worker, in each window variant (the
+# segment page is at 0x6d1f6b0000: a linear window of 1 TiB holds it) and on the IR's interpreter.
+expect seg_addr32-native 0 "$out/seg_addr32"
+expect_line seg_addr32-native stdout "seg_addr32 ok"
+expect "shadow-seg_addr32" 0 $run --root / "$out/seg_addr32"
+expect_line "shadow-seg_addr32" stdout "seg_addr32 ok"
+for window in linear gs-slot gs-reg chunked interp; do
+    case $window in
+    linear) settings="--debug window=linear:1024" ;;
+    gs-slot) settings="--debug window=linear:1024 --debug window-variant=slot" ;;
+    gs-reg) settings="--debug window=linear:1024 --debug window-variant=reg" ;;
+    chunked) settings="--debug window=chunked" ;;
+    interp) settings="--debug interp" ;;
+    esac
+    expect "shadow-seg_addr32-$window" 0 $run $settings --root / "$out/seg_addr32"
+    expect_line "shadow-seg_addr32-$window" stdout "seg_addr32 ok"
+done
+# Code above the arena: native first (the oracle), then under the worker as it runs by default (hybrid
+# on, where the host's CPU passed its audit) and with hybrid asked for. A page there run natively
+# ended the worker with SIGSEGV at the call into the next page (pc == address, error 0x15).
+expect hybrid_high-native 0 "$out/hybrid_high"
+expect_line hybrid_high-native stdout "hybrid_high ok"
+expect "shadow-hybrid_high" 0 $run --root / "$out/hybrid_high"
+expect_line "shadow-hybrid_high" stdout "hybrid_high ok"
+expect "shadow-hybrid_high-hybrid" 0 $run --debug shadow-hybrid --debug shadow-stats --root / "$out/hybrid_high"
+expect_line "shadow-hybrid_high-hybrid" stdout "hybrid_high ok"
+# It tests the native path only where its page in the arena ran natively, which the engine's
+# counters say; a host CPU that fails hybrid's audit runs none, and then the check says it skipped.
+if selected shadow-hybrid_high-hybrid; then
+    if has_line shadow-hybrid_high-hybrid stderr 'vmia-x86-shadow: hybrid native_pages=.*'; then
+        expect_line shadow-hybrid_high-hybrid stderr 'vmia-x86-shadow: hybrid native_pages=[1-9].*'
+    else
+        printf 'shadow-hybrid_high-hybrid: native path skipped (this host CPU runs no guest code natively)\n'
+    fi
+fi
+# Generated files in flight: natively first (the oracle), then with the host as the root and
+# with the processes of a guest window in one host process. The worker refused
+# /etc/hosts with EOPNOTSUPP, and Wine's server then killed the process that opened it.
+expect scm_files-native 0 "$out/scm_files"
+expect_line scm_files-native stdout "scm_files ok"
+expect shadow-scm_files 0 $run --root / "$out/scm_files"
+expect_line shadow-scm_files stdout "scm_files ok"
+expect shadow-scm_files-window 0 $run --debug window=chunked --root / "$out/scm_files"
+expect_line shadow-scm_files-window stdout "scm_files ok"
+# The names /proc/PID/fd gives a file of a file mount (/etc/hosts), of /proc (text files,
+# oom_score_adj, uid_map, fdinfo/N) and of /sys: the worker named them all anon_inode:[fd-N], and
+# Wine, which finds a handle's Unix path through /proc/self/fd, got no path. The Alpine root's run
+# has the worker's own /etc/hosts and the rest. Under the worker only what the native run skipped
+# may be skipped: a path the worker cannot open is not passed over in silence.
+expect fd_paths-native 0 "$out/fd_paths"
+expect_line fd_paths-native stdout "fd_paths ok .*"
+fd_paths_skips=$(limited fd_paths-skips "$out/fd_paths" 2>/dev/null | sed -n 's/: skipped (.*)$//p' | tr '\n' ' ')
+expect shadow-fd_paths 0 $run --root / "$out/fd_paths" --skippable $fd_paths_skips
+expect_line shadow-fd_paths stdout "fd_paths ok .*"
+expect shadow-fd_paths-window 0 $run --debug window=chunked --root / "$out/fd_paths" --skippable $fd_paths_skips
+expect_line shadow-fd_paths-window stdout "fd_paths ok .*"
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    # A copy: in a shard's directory $out/fd_paths is a link to a path the guest does not have.
+    mkdir -p "$out/fd_paths-alpine" && cp "$out/fd_paths" "$out/fd_paths-alpine/fd_paths"
+    expect shadow-fd_paths-alpine 0 $run --root "$VMIA_TEST_ROOTFS" -v "$out/fd_paths-alpine:/t:ro" /t/fd_paths \
+        --skippable $fd_paths_skips
+    expect_line shadow-fd_paths-alpine stdout "fd_paths ok .*"
+fi
+# open(O_CREAT) with the descriptor table full: the worker made the file and then failed with EMFILE,
+# and each anonymous mapping Wine's server failed to make so left an empty file behind.
+expect emfile_create-native 0 "$out/emfile_create"
+expect_line emfile_create-native stdout "emfile_create ok"
+expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
+expect_line shadow-emfile_create stdout "emfile_create ok"
+expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
+expect_line shadow-emfile_create-window stdout "emfile_create ok"
+# RLIMIT_NOFILE is the caller's, and the descriptor table grows to it: the worker's was a fixed
+# 4096 entries, cur = max, and Wine's server, which holds a memfd for each section of each client,
+# ran out of descriptors under Chromium (refactor/03-files.md, "描述符表有多大"). The test is told
+# the limits this script runs with; under a hard limit too small to show the table grow, it skips.
+nofile_soft=$(ulimit -Sn) nofile_hard=$(ulimit -Hn)
+if ! { selected nofile_many-native || selected shadow-nofile_many || selected shadow-nofile_many-window; }; then
+    :
+elif limited nofile_many-probe "$out/nofile_many" "$nofile_soft" "$nofile_hard" | grep -q '^nofile_many skipped'; then
+    printf 'nofile_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect nofile_many-native 0 "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line nofile_many-native stdout "nofile_many ok"
+    expect shadow-nofile_many 0 $run --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line shadow-nofile_many stdout "nofile_many ok"
+    expect shadow-nofile_many-window 0 $run --debug window=chunked --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line shadow-nofile_many-window stdout "nofile_many ok"
+fi
+# RLIMIT_NOFILE through fork then execve, vfork then execve and posix_spawn, and set by prlimit on
+# another process: a child that execve started through the zygote (an exec record) had the
+# instance's first process's soft limit in its table, whatever getrlimit said, and prlimit on another
+# process changed what getrlimit said alone; prlimit on a thread's id (another process's second
+# thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). An unprivileged
+# process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Linux counts what is in
+# flight per user, every process of the user's on the machine at once, and others of the user's
+# (memfd_many below, a runner's other jobs) move it by thousands in a millisecond: so natively the
+# exact boundary is checked only as root, as a uid of the test's own proved free in the initial PID
+# namespace, and elsewhere (unprivileged, in a container) it says that it skipped it and why (shown
+# here); an instance counts its own processes alone, so under vmia `alone` checks it always.
+# Check V runs it in vmia.wasm too.
+if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
+    :
+elif limited nofile_inherit-probe "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
+    printf 'nofile_inherit: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect nofile_inherit-native 0 "$out/nofile_inherit"
+    expect_line nofile_inherit-native stdout "nofile_inherit ok"
+    if selected nofile_inherit-native; then
+        grep '^nofile_inherit: SCM_RIGHTS boundary skipped natively' "$out/nofile_inherit-native.out" || :
+    fi
+    expect shadow-nofile_inherit 0 $run --root / "$out/nofile_inherit" alone
+    expect_line shadow-nofile_inherit stdout "nofile_inherit ok"
+    expect shadow-nofile_inherit-window 0 $run --debug window=chunked --root / "$out/nofile_inherit" alone
+    expect_line shadow-nofile_inherit-window stdout "nofile_inherit ok"
+fi
+# Thousands of memfds sent with SCM_RIGHTS to a child that maps each shared, as Wine's server sends
+# its sections: the instance's tables of shared descriptions, objects and files in flight
+# (host/posix/host_instance_limits.h) ran out first (refactor/03-files.md, "描述符表有多大").
+if ! { selected memfd_many-native || selected shadow-memfd_many || selected shadow-memfd_many-window; }; then
+    :
+elif limited memfd_many-probe "$out/memfd_many" | grep -q '^memfd_many skipped'; then
+    printf 'memfd_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect memfd_many-native 0 "$out/memfd_many"
+    expect_line memfd_many-native stdout "memfd_many ok ([0-9]* memfds)"
+    expect shadow-memfd_many 0 $run --root / "$out/memfd_many"
+    expect_line shadow-memfd_many stdout "memfd_many ok ([0-9]* memfds)"
+    expect shadow-memfd_many-window 0 $run --debug window=chunked --root / "$out/memfd_many"
+    expect_line shadow-memfd_many-window stdout "memfd_many ok ([0-9]* memfds)"
+fi
+# An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
+# getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
+# A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:
+# the check says it skipped.
+if ! { selected udp6_mapped-native || selected shadow-udp6_mapped || selected shadow-udp6_mapped-window; }; then
+    :
+elif limited udp6_mapped-probe "$out/udp6_mapped" | grep -qx 'udp6_mapped skipped: no IPv6 sockets on this host'; then
+    printf 'udp6_mapped: skipped (no IPv6 sockets on this host)\n'
+else
+    expect udp6_mapped-native 0 "$out/udp6_mapped"
+    expect_line udp6_mapped-native stdout "udp6_mapped ok"
+    expect shadow-udp6_mapped 0 $run --root / "$out/udp6_mapped"
+    expect_line shadow-udp6_mapped stdout "udp6_mapped ok"
+    expect shadow-udp6_mapped-window 0 $run --debug window=chunked --root / "$out/udp6_mapped"
+    expect_line shadow-udp6_mapped-window stdout "udp6_mapped ok"
+fi
+# A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
+expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
+expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"
+expect shadow-seg_addr32-gather-interp 0 $run --debug interp --root / "$out/seg_addr32" gather
+expect_line shadow-seg_addr32-gather-interp stdout "seg_addr32 gather ok"
+
 # The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless --debug no-seccomp.
 expect syscall-filter 0 "$out/syscall_filter"
@@ -1368,6 +1607,46 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
 fi
+# A directory made in the record of removed ones and used by its handle (tests/linux/reused_node.c),
+# in the in-memory tmpfs over a pack root (core/fs/root.h) as vmia.wasm has it (check V runs it
+# there too), against the host kernel's lines.
+if selected shadow-reused-node; then
+    reused=$out/reused-node-root
+    rm -rf "$reused" "$out/reused-node-native" "$out/reused-node.pack"
+    mkdir -p "$reused/tmp" "$out/reused-node-native"
+    cp "$out/reused_node" "$reused/reused_node"
+    if python3 "$runtime/tools/pack_rootfs.py" "$reused" "$out/reused-node.pack" >/dev/null; then
+        expect shadow-reused-node-native 0 "$out/reused_node" "$out/reused-node-native"
+        expect shadow-reused-node 0 $run --root "$out/reused-node.pack" /reused_node
+        if ! cmp -s "$out/shadow-reused-node-native.out" "$out/shadow-reused-node.out"; then
+            printf 'shadow-reused-node: FAILED (output differs from the host kernel'"'"'s)\n'
+            diff "$out/shadow-reused-node-native.out" "$out/shadow-reused-node.out" | head -n 10 | sed 's/^/    /'
+            failed="$failed shadow-reused-node-output"
+        fi
+    else
+        printf '%s\n' 'shadow-reused-node: skipped (no python3 to make the pack root)'
+    fi
+fi
+# mremap growing a private mapping of a file, in place and moved, PROT_NONE too (tests/linux/remap_file.c;
+# core/mm/mm.c, fill_grown): the grown part reads the file, as the host kernel's does. Under --root / the
+# host maps the file and grows it so itself; over a pack root an image file's mapping is a copy of its
+# bytes, which vmia grows and fills from the file, and a file of the in-memory tmpfs is a host one.
+if selected shadow-remap-file || selected shadow-remap-file-pack; then
+    remap=$out/remap-file-root
+    rm -rf "$remap" "$out/remap-file-native" "$out/remap-file.pack"
+    mkdir -p "$remap/tmp" "$out/remap-file-native"
+    cp "$out/remap_file" "$remap/remap_file"
+    head -c 100000 "$out/remap_file" >"$remap/given"
+    limited remap-file-native "$out/remap_file" "$remap/given" "$out/remap-file-native" >"$out/remap_file.want" 2>&1 || true
+    expect shadow-remap-file 0 $run --root / "$out/remap_file" "$remap/given" "$out/remap-file-native"
+    expect_same shadow-remap-file "$out/remap_file.want"
+    if python3 "$runtime/tools/pack_rootfs.py" "$remap" "$out/remap-file.pack" >/dev/null; then
+        expect shadow-remap-file-pack 0 $run --root "$out/remap-file.pack" /remap_file /given /tmp
+        expect_same shadow-remap-file-pack "$out/remap_file.want"
+    else
+        printf '%s\n' 'shadow-remap-file-pack: skipped (no python3 to make the pack root)'
+    fi
+fi
 # How much one read or write moves where Linux moves it all (tests/linux/rw_whole.c): devices,
 # regular files and a blocking pipe write, against the host kernel's answer.
 expect shadow-rw-whole-native 0 "$out/rw_whole"
@@ -1470,7 +1749,7 @@ fi
 ia32_native=0
 if selected ia32; then
     ia32_status=0
-    "$out/ia32" >/dev/null 2>&1 || ia32_status=$?
+    limited ia32-probe "$out/ia32" >/dev/null 2>&1 || ia32_status=$?
     [ "$ia32_status" -lt 126 ] && ia32_native=1
 fi
 expect ia32 0 $run --root / "$out/ia32"
@@ -1604,7 +1883,7 @@ fi
 layers=$out/overlay-shadow
 rm -rf "$layers"
 mkdir -p "$layers/upper"
-"$out/smoke" overlay-lower "$layers/lower"
+limited overlay-lower "$out/smoke" overlay-lower "$layers/lower"
 cp "$out/smoke" "$layers/lower/bin/smoke"
 expect "shadow-overlay" 0 $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
 expect_line "shadow-overlay" stdout PASSED
@@ -1620,7 +1899,7 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
 immutable=$out/immutable-shadow
 rm -rf "$immutable"
 mkdir -p "$immutable/upper"
-"$out/smoke" overlay-lower "$immutable/lower"
+limited overlay-lower-immutable "$out/smoke" overlay-lower "$immutable/lower"
 cp "$out/smoke" "$immutable/lower/bin/smoke"
 ln -s ls "$immutable/lower/bin/sh"
 ln -s /usr/lib "$immutable/lower/etc/lib"
@@ -1649,7 +1928,7 @@ for tag in $roots; do
 done
 rm -rf "$immutable/rootfs"
 rm -rf "$immutable/overlay-lower"
-"$out/smoke" overlay-lower "$immutable/overlay-lower"
+limited overlay-lower-immutable-overlay "$out/smoke" overlay-lower "$immutable/overlay-lower"
 cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
 expect "shadow-immutable-overlay" 0 $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
 expect_line "shadow-immutable-overlay" stdout PASSED
@@ -1890,7 +2169,7 @@ if selected shadow-cred-root; then
     expect "shadow-cred-unreadable-user" 0 cred --user 1000 -- unreadable "$dir/secret"
     # The owner cache (runtime/core/fd/owner.h): another process's chown and an outside writer's
     # attribute are seen at once.
-    "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
+    limited cred-owner-attribute "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
     writer=$!
     expect "shadow-cred-owner-cache" 0 cred -- owner-cache "$dir/cached" 4321 8765
     expect_line "shadow-cred-owner-cache" stdout PASSED
@@ -2352,15 +2631,15 @@ serve_and_connect() { # guest-port host-port [publish [mode]]
     cat "$out/net-serve.log"
 }
 # Host ports are picked free at run time: other runs of these tests may be using the host's ports.
-host_port=$("$out/loopback_host" free-port)
+host_port=$(limited loopback-free-port "$out/loopback_host" free-port)
 expect net-unpublished 0 serve_and_connect "$host_port" "$host_port"
 expect_line net-unpublished stdout 'connect: refused'
-host_port=$("$out/loopback_host" free-port)
+host_port=$(limited loopback-free-port "$out/loopback_host" free-port)
 expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
 # The published port's listener takes the host's connection and the instance's own alike.
-host_port=$("$out/loopback_host" free-port)
+host_port=$(limited loopback-free-port "$out/loopback_host" free-port)
 expect net-published-both 0 serve_and_connect 8083 "$host_port" "$host_port:8083" serve-both
 expect_line net-published-both stdout 'connect: served'
 expect_line net-published-both stdout 'served 10\.0\.2\.2:[0-9]*'
@@ -2404,7 +2683,7 @@ expect "shadow-cpu-baseline-rdtscp" 132 sh -c '"$@"; exit $?' \
 # has. What it lacks raises SIGILL at the instruction, with the registers before it; LZCNT is BSR
 # on a CPU without it. The x86-64-v3 cases need a host that has x86-64-v3.
 host_v3=0
-$run --cpu x86-64-v3 --root / "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
+limited shadow-cpu-probe-v3 $run --cpu x86-64-v3 --root / "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
 for program in smoke smoke_dynamic; do
     test_name=shadow-isa-v2-$program
     expect "$test_name" 0 $run --cpu x86-64-v2 --root / "$out/$program" isa
@@ -2451,7 +2730,7 @@ fi
 # what the host kernel gives.
 expect xstate-host 0 "$out/smoke" xstate
 host_v4=0
-$run --cpu x86-64-v4 --root / "$out/smoke" exit 0 >/dev/null 2>&1 && host_v4=1
+limited shadow-cpu-probe-v4 $run --cpu x86-64-v4 --root / "$out/smoke" exit 0 >/dev/null 2>&1 && host_v4=1
 test_name=shadow-xstate-v2
 expect "$test_name" 0 $run --cpu x86-64-v2 --root / "$out/smoke" xstate
 expect_line "$test_name" stdout 'xstate minsigstksz 1440'
@@ -2479,7 +2758,7 @@ expect "$test_name" 0 $run --cpu host --root / "$out/smoke" xstate
 # The host kernel's answer, from this run's own native run: a test reads only what its part wrote.
 if ! selected "$test_name"; then
     :
-elif "$out/smoke" xstate >"$out/$test_name.expected" 2>&1 && cmp -s "$out/$test_name.expected" "$out/$test_name.out"; then
+elif limited "$test_name-native" "$out/smoke" xstate >"$out/$test_name.expected" 2>&1 && cmp -s "$out/$test_name.expected" "$out/$test_name.out"; then
     passed=$((passed + 1))
 else
     printf '%s: FAILED (not what the host kernel gives)\n' "$test_name"
@@ -2492,6 +2771,26 @@ expect default-engine 0 $run --insn-policy $emulate --root / "$out/smoke" insn
 expect_line default-engine stdout 'cpuid-1-ecx 0'
 expect bad-policy 125 $run --insn-policy rdtsc=sometimes --root / "$out/smoke" insn
 expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
+# A --debug switch vmia does not know, one without the value it takes, or with a value it does not
+# take (core/util/debug_options.h: the switch's format; a PORT is a number from 1 to 65535), is a
+# command line vmia does not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
+expect debug-unknown 2 $run --debug no-such-switch --root / "$out/smoke"
+expect_line debug-unknown stderr 'vmia: --debug no-such-switch: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
+expect debug-missing-value 2 $run --debug gdb --root / "$out/smoke"
+expect debug-not-a-port 2 $run --debug gdb=abc --root / "$out/smoke"
+expect_line debug-not-a-port stderr 'vmia: --debug gdb=abc: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
+expect debug-port-too-large 2 $run --debug gdb=99999999 --root / "$out/smoke"
+expect debug-not-bytes 2 $run --debug translation-cache-limit=abc --root / "$out/smoke"
+# Formats with brackets and alternatives are checked as the others are (window, shadow-banks); what
+# a format cannot say, a range, is the reader's, after the worker starts: 125, as -p's and --user's.
+expect debug-window-not-its-format 2 $run --debug window=bogus --root / "$out/smoke"
+expect debug-window-number-not-its-format 2 $run --debug window=linear:abc --root / "$out/smoke"
+expect debug-window-out-of-range 125 $run --debug window=linear:3 --root / "$out/smoke"
+expect_line debug-window-out-of-range stderr 'vmia: --debug window: expected linear, linear:GIB (a multiple of 4), chunked, chunked:ARENA_GIB or chunked:ARENA_GIB:SHIFT (21 to 40)'
+expect debug-banks-not-its-format 2 $run --debug shadow-banks=abc --root / "$out/smoke"
+expect debug-banks-out-of-range 125 $run --debug shadow-banks=1 --root / "$out/smoke"
+expect_line debug-banks-out-of-range stderr 'vmia: cannot start the shadow engine: --debug shadow-banks: COUNT is from 2 to 256, and BYTES from 16528 to 64 MiB'
+expect debug-banks-in-range 0 $run --debug shadow-banks=2:16528 -e SMOKE_ENV=yes --root / "$out/smoke"
 
 # Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
 # server (tests/net/run.sh).
@@ -2629,11 +2928,83 @@ if selected "$test_name"; then
         echo "$test_name: skipped (python3 is needed to pack the guest)"
     fi
 fi
+# A directory read part way when the snapshot is taken reads on from there after the restore: each
+# name once (refactor/11-snapshot.md, "FILE 记录"). An overlay's merged directory (a pack's here) is
+# at a name's cookie, which the FILE record's version 1 says. Checked on the host kernel first.
+# VMIA_PREVIOUS may name a vmia whose positions counted entries (77d2a6b9b or before): then its
+# snapshots part way are refused with the reason, those at the start or the end go on, and it refuses
+# this one's (which it would misread).
+listing_root=$out/listing-root
+listing_make() { # the directory the guest reads, 40 names, and the pack of its root
+    rm -rf "$listing_root" "$out/listing-go" "$out/listing-native"
+    mkdir -p "$listing_root/data/list" "$out/listing-go" "$out/listing-native/list"
+    cp "$out/snapshot" "$listing_root/snapshot"
+    for index in $(seq 10 49); do : >"$listing_root/data/list/f$index" && : >"$out/listing-native/list/f$index"; done
+    python3 "$runtime/tools/pack_rootfs.py" "$listing_root" "$out/listing.pack" >/dev/null
+}
+listing_snapshot() { # name count: the guest read COUNT entries in, snapshotted (it exits)
+    rm -f "$out/listing-go/go"
+    snapshot_options=--exit
+    snapshot_run "$1" ready --cpu x86-64-v2 --root "$out/listing.pack" -v "$out/listing-go:/go" /snapshot listing \
+        /data/list "$2" /go/go
+    snapshot_options=
+    touch "$out/listing-go/go"
+}
+test_name=snapshot-listing-host
+if selected "$test_name" || selected shadow-snapshot-listing; then
+    if command -v python3 >/dev/null 2>&1; then
+        listing_make
+        : >"$out/listing-native/go"
+        expect "$test_name" 0 "$out/snapshot" listing "$out/listing-native/list" 24 "$out/listing-native/go"
+        expect_line "$test_name" stdout 'listing kept'
+        test_name=shadow-snapshot-listing
+        if selected "$test_name"; then
+            listing_snapshot "$test_name" 24
+            expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" "$out/$test_name.snap"
+            expect_line "$test_name" stdout 'listing kept'
+            if [ -z "${VMIA_PREVIOUS:-}" ]; then
+                echo "$test_name-previous: skipped (VMIA_PREVIOUS names no vmia of an earlier build)"
+            else
+                ours_run=$run ours_vmia=$vmia ours_home=$VMIA_HOME
+                previous_restore="$VMIA_PREVIOUS restore --debug no-translation-cache"
+                for count in 2 24 60; do
+                    test_name=shadow-snapshot-listing-previous-$count
+                    run="$VMIA_PREVIOUS run --debug no-translation-cache" vmia=$VMIA_PREVIOUS
+                    VMIA_HOME=$out/previous-home
+                    listing_snapshot "$test_name" "$count"
+                    run=$ours_run vmia=$ours_vmia VMIA_HOME=$ours_home
+                    if [ "$count" = 24 ]; then
+                        expect "$test_name" 125 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                            "$out/$test_name.snap"
+                        expect_line "$test_name" stderr \
+                            'vmia: cannot restore .*: the directory /data/list was open part way through its listing (entry 24) .*'
+                    else
+                        expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                            "$out/$test_name.snap"
+                        expect_line "$test_name" stdout 'listing kept'
+                    fi
+                done
+                test_name=shadow-snapshot-listing-to-previous
+                VMIA_HOME=$out/previous-home
+                expect "$test_name" 125 $previous_restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                    "$out/shadow-snapshot-listing.snap"
+                VMIA_HOME=$ours_home
+                expect_line "$test_name" stderr \
+                    'vmia: cannot restore .*: the snapshot has an open file of kind 1 in a record of version 1, newer than this worker reads (0)'
+            fi
+        fi
+    else
+        echo "$test_name: skipped (python3 is needed to pack the guest)"
+    fi
+fi
 # The host processes of a run: the first and all its descendants.
 test_name=shadow-stop-continue
 if selected "$test_name"; then
     : >"$out/$test_name.out"
-    $run --cpu x86-64-v2 --root "$confined" /counter counter 100 >"$out/$test_name.out" 2>"$out/$test_name.err" </dev/null &
+    # Limited: a hang fails by name instead of holding the wait below. timeout(1) and the shell above
+    # the run are stopped and continued with it (a stopped child does not wake timeout(1)).
+    limited "$test_name" $run --cpu x86-64-v2 --root "$confined" /counter counter 100 \
+        >"$out/$test_name.out" 2>"$out/$test_name.err" </dev/null &
     guest=$!
     if wait_line "$out/$test_name.out" 'count 10'; then
         tree=$(host_tree "$guest")
@@ -2709,6 +3080,63 @@ for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5ee
         'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
     expect_line "$test_name" stdout "$line"
 done
+# Resource limits: a process's own (setrlimit) and the instance's that another keeps, on Linux as
+# they were, the hard RLIMIT_NOFILE at most what the restore's caller has. The worker restored
+# RLIMIT_NOFILE as 300/524288 where the process had 300/3000, and RLIMIT_NPROC as unlimited.
+echo 0 >"$out/snapshot-limits-native.go"
+expect snapshot-limits-native 0 "$out/snapshot" limits "$out/snapshot-limits-native.go"
+expect_line snapshot-limits-native stdout PASSED
+test_name=shadow-snapshot-limits
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+echo 200 >"$out/$test_name.go"
+expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-lower" stdout PASSED
+# prlimit of a child that waits in one call, snapshotted before it makes another: the restore kept
+# the child's old soft limit, as it had not taken the new one yet.
+echo 0 >"$out/snapshot-limits-prlimit-native.go"
+expect snapshot-limits-prlimit-native 0 "$out/snapshot" limits-prlimit "$out/snapshot-limits-prlimit-native.go"
+expect_line snapshot-limits-prlimit-native stdout PASSED
+test_name=shadow-snapshot-limits-prlimit
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-prlimit "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+# A process that never set a limit, started under lower limits (1000/4000) than the restore's: the
+# snapshot's process table is of version 9, which has no limits, and the restore gave the process
+# the restorer's hard limit. Its PROCESS section has its own, which the restore keeps now.
+test_name=shadow-snapshot-limits-none
+if [ "$(ulimit -Hn)" != unlimited ] && [ "$(ulimit -Hn)" -le 4000 ]; then
+    selected "$test_name" && printf '%s: skipped (RLIMIT_NOFILE hard limit %s, not above 4000)\n' "$test_name" "$(ulimit -Hn)"
+else
+    rm -f "$out/$test_name.go"
+    (ulimit -Sn 1000 && ulimit -Hn 4000 &&
+        snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-none "$out/$test_name.go")
+    echo 0 >"$out/$test_name.go"
+    expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
+    echo 200 >"$out/$test_name.go"
+    expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
+    expect_line "$test_name-lower" stdout PASSED
+fi
+# A soft RLIMIT_NOFILE of 0 and a hard one of 0 too (OpenSSH's preauth child sets {0, 0}): no
+# descriptor is given, before the snapshot or after. The restore refused the LIMITS section of
+# {0, 0} as damaged, and gave a process at {0, 5} {5, 5}, since a soft limit of 0 was no limit.
+echo 0 >"$out/snapshot-limits-zero-native.go"
+expect snapshot-limits-zero-native 0 "$out/snapshot" limits-zero "$out/snapshot-limits-zero-native.go"
+expect_line snapshot-limits-zero-native stdout PASSED
+test_name=shadow-snapshot-limits-zero
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-zero "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+for line in 'limits {0, 0} ok' 'limits {0, 5} ok' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
 test_name=shadow-snapshot-pipe-capacity
 rm -f "$out/$test_name.go"
 snapshot_run "$test_name" 'ready: capacity 4096' --cpu x86-64-v2 --root / "$out/snapshot" \
@@ -2717,6 +3145,34 @@ touch "$out/$test_name.go"
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
 expect_line "$test_name" stdout PASSED
+# Bytes written into memory that then allows nothing (mprotect PROT_NONE, a reservation of which a
+# part was used) are kept, as Linux keeps them (the host's run first: snapshot protnone /, no wait).
+expect protnone-host 0 "$out/snapshot" protnone /
+expect_line protnone-host stdout PASSED
+test_name=shadow-snapshot-protnone
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" protnone "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
+expect "$test_name-lazy" 0 $restore --lazy --root / "$out/$test_name.snap"
+expect_line "$test_name-lazy" stdout PASSED
+# The same under a root of its own, where the worker is confined by Landlock (where the kernel has it)
+# rather than caged: it reads its own /proc/self/pagemap (linux_memory_held without the broker), where
+# under --root / the broker reads it for the caged worker (BIO_HELD).
+protnone_root=$out/protnone-root
+rm -rf "$protnone_root" && mkdir -p "$protnone_root" && cp "$out/snapshot" "$protnone_root/snapshot"
+test_name=shadow-snapshot-protnone-confined
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root "$protnone_root" /snapshot protnone /go
+touch "$protnone_root/go"
+expect "$test_name" 0 $restore --root "$protnone_root" "$out/$test_name.snap"
+for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
+expect "$test_name-lazy" 0 $restore --lazy --root "$protnone_root" "$out/$test_name.snap"
+expect_line "$test_name-lazy" stdout PASSED
 # An open file of a host directory that the restore binds anew, as another host binds the same
 # directory: here a copy, whose files have other device and inode numbers. The file is found by its
 # path, at its offset. In the directory it was taken in, a file replaced since is refused.
@@ -2932,6 +3388,58 @@ if [ -n "${VMIA_TEST_PYROOTFS:-}" ]; then
     for line in 'demo peer child' 'demo fds fd through a pipe' 'demo echo ECHO ME' 'demo done'; do
         expect_line "shadow-unix-python" stdout "$line"
     done
+fi
+# SCM_RIGHTS of each kind of file between two processes whatever the root is
+# (tests/linux/rights.c; refactor/14-unix-sockets.md, section 6): a host directory, a rootfs pack
+# (an overlay on an index of it, and :ro the index alone), an overlay of a host directory
+# (--upper) and an immutable host directory (an index). The directory sent is the root's own; with
+# an index alone, a host directory (-v), while / is the index's. Checked on the host kernel first.
+rights=$out/rights-root
+rm -rf "$rights" "$out/rights-host-dir" "$out/rights-upper" "$out/rights-pack-upper" "$out/rights-volume"
+mkdir -p "$rights/data" "$out/rights-host-dir" "$out/rights-upper" "$out/rights-pack-upper" "$out/rights-volume"
+cp "$out/rights" "$rights/rights"
+expect rights-host 0 "$out/rights" "$out/rights-host-dir"
+expect shadow-rights 0 $run --root "$rights" /rights /data
+expect shadow-rights-upper 0 $run --root "$rights:ro" --upper "$out/rights-upper" /rights /data
+expect shadow-rights-immutable 0 $run --root "$rights:immutable" -v "$out/rights-volume:/data" /rights /data
+# The status flags the program prints are Linux's whole: those of the host kernel's run, made again
+# here, in this part's own directory. The root's (root-flags) where it is an overlay or an index; a
+# host directory's F_GETFL still differs (90-known-defects.md).
+rights_native=
+rights_any=
+for test_name in shadow-rights shadow-rights-upper shadow-rights-immutable shadow-rights-pack shadow-rights-pack-upper \
+    shadow-rights-pack-ro; do
+    selected "$test_name" && rights_any=1
+done
+if [ -n "$rights_any" ]; then
+    rm -rf "$out/rights-native-dir"
+    mkdir -p "$out/rights-native-dir"
+    limited rights-native "$out/rights" "$out/rights-native-dir" >"$out/rights-native.out" 2>&1 || :
+    rights_native=$out/rights-native.out
+fi
+rights_flags() { # name [root]: the flags lines of test NAME are the native run's
+    for kind in directory-flags ${2:-}; do
+        expect_line "$1" stdout "$(grep "^$kind " "$rights_native")"
+    done
+}
+for test_name in rights-host shadow-rights shadow-rights-upper shadow-rights-immutable; do
+    expect_line "$test_name" stdout PASSED
+done
+if [ -n "$rights_native" ]; then
+    rights_flags shadow-rights
+    rights_flags shadow-rights-upper root-flags
+    rights_flags shadow-rights-immutable root-flags
+fi
+if command -v python3 >/dev/null 2>&1 && python3 "$runtime/tools/pack_rootfs.py" "$rights" "$out/rights.pack" >/dev/null; then
+    expect shadow-rights-pack 0 $run --root "$out/rights.pack" /rights /data
+    expect shadow-rights-pack-upper 0 $run --root "$out/rights.pack:ro" --upper "$out/rights-pack-upper" /rights /data
+    expect shadow-rights-pack-ro 0 $run --root "$out/rights.pack:ro" -v "$out/rights-volume:/data" /rights /data
+    for test_name in shadow-rights-pack shadow-rights-pack-upper shadow-rights-pack-ro; do
+        expect_line "$test_name" stdout PASSED
+        [ -z "$rights_native" ] || rights_flags "$test_name" root-flags
+    done
+else
+    printf '%s\n' 'shadow-rights-pack: skipped (no python3 to make the pack)'
 fi
 # An AF_UNIX pair is saved with what is queued in it (refactor/14-unix-sockets.md, section 10):
 # the restored process reads the bytes written before the snapshot.
@@ -3190,6 +3698,10 @@ expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 
 flaky_done
+if [ -s "$out/hung.list" ]; then
+    sed "s/\$/: failed (hung: still running after $LIMIT s, ended)/" "$out/hung.list"
+    failed="$failed $(tr '\n' ' ' <"$out/hung.list" | sed 's/ $//')"
+fi
 if [ -n "$failed" ]; then
     printf 'linux engine tests failed:%s\n' "$failed"
     exit 1

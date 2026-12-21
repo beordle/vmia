@@ -1494,6 +1494,39 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(old[1], 512u);
     // Different unprivileged user cannot access child's rlimits -> EPERM.
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &other, child, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_EPERM);
+    // Its own change leaves no mark; another process's marks the target once
+    // (kernel_ptable_take_nofile_change), for its threads' next call.
+    uint64_t taken[2] = {0, 0};
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, 1, taken), 0);
+    uint64_t lower[2] = {100, 512};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, child, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 1);
+    CHECK_EQ(taken[0], 100u);
+    CHECK_EQ(taken[1], 512u);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, &user, 0, 7, low, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
+    // prlimit names a process by any of its threads (Linux's find_task_by_vpid).
+    int32_t member = kernel_ptable_add_thread(&table, child, 0, 0);
+    CHECK(member > child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, member), child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, child), child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, 1), 1);
+    CHECK_EQ(kernel_ptable_thread_group(&table, 999), -LINUX_ESRCH);
+    // A zombie has its limits until it is waited for (Linux's do_prlimit on its signal_struct).
+    int32_t ended = fork_of(&table, 1);
+    CHECK(ended > 1);
+    kernel_ptable_exit(&table, ended, EXITED_0);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), ended);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 200u);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 100u);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, ended, KERNEL_WEXITED, &got, NULL), ended);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_ESRCH);
 
     // Cross-process setpriority / getpriority (priority-other).
     CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 20); // nice 0 -> 20

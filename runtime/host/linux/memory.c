@@ -156,9 +156,18 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     return msync((void *)(uintptr_t)start, (size_t)size, (int)flags) ? -errno : 0;
 }
 
+// MmHost.held: the guest's pages are the host's, in one piece.
+static int host_held(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    uint64_t offset = 0;
+    int error = linux_memory_held((uintptr_t)guest_memory_data(space->memory, start), size, &offset, length);
+    *first = start + offset;
+    return error;
+}
+
 static const MmHost linux_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
-    .sync = host_sync, .file_granule = PAGE_BYTES,
+    .sync = host_sync, .held = host_held, .file_granule = PAGE_BYTES,
+    .move_grows_files = 1, // mremap of a mapping of the file's descriptor goes on in the file
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
@@ -223,6 +232,32 @@ int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint6
 
 int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     return pagemap(space, start, size, map, 1);
+}
+
+int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes) {
+    uint64_t first = host / PAGE_BYTES, run_first = first, run_pages = 0;
+    int caged = linux_broker_is_caged(), fd = -1, error = 0;
+    if (!caged && (fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) < 0) return pagemap_failure();
+    // A part at a time where the scan is bounded (linux_pagemap_held): the first run is the first part's
+    // that has one, and goes on into the next while that one's starts where it ended.
+    for (uint64_t at = first, left = size / PAGE_BYTES; left;) {
+        uint64_t part_first = at, part_pages = 0, looked = 0;
+        error = caged ? linux_broker_held(at, left, &part_first, &part_pages, &looked) ? pagemap_failure() : 0
+                      : linux_pagemap_held(fd, at, left, &part_first, &part_pages, &looked);
+        if (!error && (!looked || looked > left)) error = -LINUX_EIO;
+        if (error) break;
+        if (run_pages && (!part_pages || part_first != at)) break; // it ended where the last part did
+        if (!run_pages) run_first = part_first;
+        run_pages += part_pages;
+        if (part_pages && part_first + part_pages < at + looked) break; // it ended in this part
+        at += looked;
+        left -= looked;
+    }
+    if (fd >= 0) close(fd);
+    if (error) return error;
+    *offset = run_pages ? (run_first - first) * PAGE_BYTES : 0;
+    *bytes = run_pages * PAGE_BYTES;
+    return 0;
 }
 
 // The interface: each change to the address space happens whole under the write lock, which the
