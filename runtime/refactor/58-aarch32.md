@@ -1,8 +1,9 @@
 # 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
 状态：已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
-ABI 层与信号帧（5.1 节），以及接进 Linux x86-64 worker（5.2 节）：只用整数指令的 ARM 和 Thumb 静态程序
-跑起来，输出与 qemu-arm 一致（check L）。VFP/NEON 没有做，所以 armhf 的 musl、bionic 还跑不起来。照 57-ia32.md 的路子来：IA-32 怎么接进
+ABI 层与信号帧（5.1 节）、接进 Linux x86-64 worker（5.2 节），以及 VFP、NEON、ARMv8 的 AArch32 加密
+指令和 CRC32（3.5 节）：ARM 和 Thumb 的静态程序，软浮点和 armhf（硬浮点、NEON）都跑起来，输出与 qemu-arm
+一致（check L）。照 57-ia32.md 的路子来：IA-32 怎么接进
 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
@@ -135,8 +136,7 @@ SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3；NOP、YIELD 等提示，PLD/PLI。
 引擎要把两者都报成 SIGBUS（BUS_ADRALN），和 qemu-arm 一致。
 
 **没做的。**
-- VFP 和 Advanced SIMD（含其载入/存储和 VMRS/VMSR）现在一律 `IR_TRAP_UNIMPLEMENTED`（客户看到 SIGILL）。
-  第 3 步接 `advsimd.c`。
+- VFP 和 Advanced SIMD 在第 3 步做了（3.5 节）。
 - kuser helpers（0xffff0fa0 等）：属于内存布局和系统调用一侧；`MRRC` 读 CNTVCT 也还是 SIGILL。
 - SETEND（大端数据）、CPS 等特权编码是未定义。
 - STREX 不论监视器是否打开都做一次 CMPXCHG 访问（与 AArch64 的 STXR 一样）：监视器关着、地址又不可写时
@@ -148,7 +148,7 @@ SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3；NOP、YIELD 等提示，PLD/PLI。
 **测试**（check X，`tests/arch/aarch32/`，`sh tests/arch/run.sh aarch32`）。神谕是 qemu-arm（`-cpu max`）：
 `a32_oracle.c` 由 zig 编成 `arm-linux-musleabihf` 静态程序，把每个用例的代码页、数据页、寄存器和 APSR
 装好，经入口桩跳进片段（ARM 或 Thumb），片段末尾的桩保存寄存器、APSR 和数据页；信号记下帧里的寄存器。
-`test_a32_diff.c` 生成同一批用例：手挑的（读 PC、TLS、RRX、屏障、UDF、BKPT、VFP/NEON 陷阱、缺页、
+`test_a32_diff.c` 生成同一批用例：手挑的（读 PC、TLS、RRX、屏障、UDF、BKPT、缺页、
 LDRD 不对齐、跳到不对齐的 A32 地址、IT 块中间缺页、MRS/MSR）加上按指令族随机生成的编码（随机寄存器、
 特殊值、NZCV/Q/GE、条件、IT 块、内存基址、分支和交互工作、独占、TBB/TBH、CBZ），每个用例经
 `aarch32_lift_block` 跑四遍：IR 解释器（优化和不优化）、x86-64 IR JIT、每块一条指令（块从 IT 块中间开始）；
@@ -164,6 +164,74 @@ IT 块里的 SVC、ISB 的代码同步、块停在 IT 中间时键里的 ITSTATE
 
 和 qemu 对齐时修掉的不是前端的错，而是测试的：qemu 把"应为 0"字段不为 0 的编码（MOV/MVN 的 Rn、比较的
 Rd、SMULxy 的 Ra、扩展指令的第 9:8 位）当作未定义，生成器只生成合法的编码。
+
+### 3.5 已做：VFP、Advanced SIMD、加密指令和 CRC32（第 3 步）
+
+`arch/aarch32/vfp.c`（协处理器 10、11：VFP 运算、传送、VMRS/VMSR、VLDR/VSTR/VLDM/VSTM）、
+`arch/aarch32/neon.c`（Advanced SIMD 的数据处理和元素/结构载入存储），A32 和 T32 都走它们：T32 的字先换成
+A32 的字（NEON 数据处理 `0xf2000000 | hw1 第 12 位 << 24 | (hw1 & 0xff) << 16 | hw2`，NEON 载入存储
+`0xf4000000 | (hw1 & 0xff) << 16 | hw2`，VFP 就是 `hw1 << 16 | hw2`），条件和 IT 照整数前端。
+
+**不另写语义。** 3.1 节的映射下，一条 AArch32 指令就是一个或几个 AArch64 字：
+- VFP 的运算把操作数（S 是 D0–D15 的 32 位元素，S32 以上照 qemu 是 D16 的低字；D 是 V(n) 的一半）放进
+  临时寄存器 V16–V20，让 `aarch64_helper_fp_op`（`advsimd.c` 的标量浮点，看 FPCR，FPCR 就存着 FPSCR 的
+  控制位）执行对应的 AArch64 字，再把结果放回去；搬动、VABS/VNEG/VSEL 这类只动位的是 IR。
+- NEON 的运算是 AdvSIMD 的字，Q 操作数就地用 V(n)，D 操作数先放进临时寄存器；经 `AARCH32_HELPER_NEON`
+  执行：它把 FPCR 换成"标准 FPSCR 值"（FZ、DN、就近舍入，保留 AHP 和 FZ16）跑 `aarch64_advsimd_exec`，
+  再换回来，所以 NEON 不看 FPSCR 的控制位，累积标志照常记下。
+- VCVT 的定点和取整形式（VCVT{A,N,P,M}、VCVTR、定点转浮点）经 `AARCH32_HELPER_VCVT`，用 `advsimd.c` 新导出
+  的值接口 `aarch64_fp_to_fixed`/`aarch64_fixed_to_fp`（多了舍入参数：小于 4 是指定的舍入，否则看 FPCR）。
+- VLD1–4/VST1–4 的三种形式（多个结构、复制到所有元素、单个元素）用 `arch/aarch64/lift.c` 从 LDn/STn 里
+  抽出来的 `aarch64_lift_struct_multiple`/`_replicate`/`_lane`：寄存器表由调用者给（AArch32 给 D 寄存器的
+  槽，可以不连续地绕回 D0），AArch64 的 LDn/STn 现在也走它们。对齐提示先查，查过再访问，最后写回 Rn。
+- 加密（AESE/AESD/AESMC/AESIMC、SHA1C/P/M/SU0/H/SU1、SHA256H/H2/SU0/SU1、VMULL.P64）就是 AdvSIMD 的
+  加密字；CRC32/CRC32C（A32 和 T32）用 `aarch64_helper_crc32`。
+- `advsimd.c` 补了 FPCR.AHP（替代半精度：指数 31 是正规数；NaN 转成带号的 0、无穷转成 sign|0x7fff，都报
+  IOC；溢出得最大值、只报 IOC），AArch64 的 FCVT 也因此对了。
+
+**和 qemu-arm 对齐时找到的规则**（都照架构手册核过）：
+- AArch32 的 VRECPS/VRSQRTS 不是融合的（FPRecipStep/FPRSqrtStep：乘积先舍入，inf×0 得 +0），和 AArch64
+  的 FRECPS 不同，所以单独算（`neon_step`）；NEON 的 VMLA/VMLS 也是乘、加分开舍入。
+- VFP 的定点转浮点按就近舍入（`FixedToFP(..., FPRounding_TIEEVEN)`），不看 FPSCR；整数转浮点看 FPSCR。
+- 条件不成立时，未定义的编码也不报（qemu 先看条件再解码），`a32_undefined`/`a32_unimplemented` 因此
+  先跳过条件不成立的情况，整数部分一样。
+- A32 的 `1111 0100 x001` 是未分配的内存提示，当 NOP。
+- 64 位 VMOV 到两个核心寄存器而 Rt==Rt2 时得 Rt2 的值。VTRN/VUZP/VZIP 的 Dd==Dm 架构上是 UNKNOWN：这里
+  给 Dd 的那一份（先写 Dm），D 形式与 qemu 相同；Q 形式 32 位元素 qemu 是两两交换，生成器不生成 Dd==Dm。
+- FPSCR 读出来是 `(FPSR & 0xf800009f) | (FPCR & 0x07ff0000)`，与 5.1 节信号帧里的一致。
+
+**能力位**（5.2 节）：`AT_HWCAP` 加上 VFP、NEON、VFPv3、VFPv4、VFPD32；`AT_HWCAP2` 是 AES、PMULL、SHA1、
+SHA2、CRC32（0x1f）。`cross_aarch64_auxv` 把 `aarch32_hwcap2()` 也传下去。翻译的磁盘缓存版本升到 11。
+
+**测试。**
+- check X（`tests/arch/aarch32/`）：用例多了 D0–D31 和 FPSCR。入口桩 `vldmia` 装好 32 个 D 寄存器、
+  `vmsr` 装好 FPSCR，末尾的桩存回来；神谕的信号处理函数从帧的 `uc_regspace` 找 VFP 记录取 D 和 FPSCR。
+  生成器：VFP 的每类编码（数据处理，偏向 opc1 为 1x11 的两寄存器形式；ARMv8 的 VSEL/VMAXNM/VRINT/VCVT
+  {A,N,P,M}；各种传送；载入存储）、NEON 的整个数据处理空间、NEON 的载入存储（随机的基址、对齐、写回、
+  Rm）、CRC32；输入有特殊值（±0、无穷、各种 NaN、非正规数、整数边界）也有随机位；FPSCR 随机取 RMode、
+  FZ、DN、AHP、FZ16 和累积标志。`A32_DIFF_WORDS="a:XXXXXXXX t:XXXXXXXX"` 只跑给的字，查错用。以 PC 为基址
+  的 VFP 访问只生成载入：在 qemu 里，存到 PC 附近会盖掉末尾的桩，qemu 接着执行这些数据（曾因此跑出一个真的
+  setuid，神谕最后写不了 maps 文件），这里则记为"存到代码"的不确定；改了之后不确定的运行从 20 次降到 0。
+  结果：默认 18817 个用例、75268 次比较、0 处不一致、0 次不确定；种子 1–8、各 1200 轮（每个 56417 个用例）
+  0 处不一致，每个 0–12 次不确定。
+- check L：`tests/linux/cross_aarch32.c` 另以 `-target arm-linux-musleabihf -mcpu=cortex_a53`（硬浮点、NEON）
+  编 ARM 和 Thumb 两份（`irjit-aarch32-hf-arm`、`irjit-aarch32-hf-thumb`），多一节浮点和 NEON：能力位、
+  libm、舍入模式、fenv 的标志、strtod、处理函数前后的 VFP 状态和帧里的 VFP 记录、NEON 的内建函数（VLD3/4、
+  VST4、按元素、VTBL/VTBX、饱和、窄化、宽化、VEXT/VZIP/VUZP/VTRN、倒数估计和步进、VFMA、定点转换、
+  VCVTN/VRINTA/VMAXNM、半精度、比较、多项式乘法、VMULL.P64、AES、SHA1、SHA256、CRC32）。输出与 qemu-arm
+  逐行一致；`irjit-aarch64-simd` 照旧通过（LDn/STn 的重构和 AHP）。
+- 变异检查（改一处再跑 check X 默认的测试）：VFP 整数转浮点不看 FPSCR 的舍入 → 12 处不一致（生成器
+  原先几乎碰不到两寄存器形式，0 处；加了偏向才有）；VDUP（标量）丢掉元素号的最高位 → 4 处；VLDn 单个
+  16 位元素的元素号取 0 → 476 处（都在生成器最后的样子上量的）。
+
+**没做的。**
+- FP16 的运算（ARMv8.2 的 VFP/NEON 半精度算术）、RDM（VQRDMLAH/VQRDMLSH）、BF16、VJCVT、VMOVX/VINS、
+  点积和 FHM：这颗 CPU 不报这些能力位，编码是 SIGILL（生成器跳过它们，因为 qemu `-cpu max` 有）。
+- VFP 短向量（FPSCR 的 Len/Stride）：ARMv8 没有；Len/Stride 写进去照 qemu 留着，运算仍按标量做。
+- 有负数小数位的定点 VCVT（UNPREDICTABLE）在这里是未定义，qemu 会算出一个值；生成器不生成。
+- 32 字节的对齐提示：我们查 32 字节，qemu 只查 16 字节（qemu 的局限），生成器避开地址模 32 为 16 的情形。
+- 只在 x86-64 宿主（IR 解释器和 x86-64 IR JIT）上跑过；arm64 宿主的 IR JIT、WebAssembly 没跑过 AArch32
+  的 VFP/NEON 块。armhf 的动态链接程序、busybox 仍是第 2 步的事。
 
 ## 4. 系统调用：把 compat 层拆成"通用"和"各架构"
 
@@ -361,8 +429,9 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
 - **地址空间**：`linux_memory_set_narrow` 由 IA-32 专用改成按 `TASK_SIZE` 收窄（IA-32 是 `0xffffe000`，
   ARM 是 4 GiB，`LINUX_ARM32_TASK_SIZE`），栈在 4 GiB 顶上，mmap 从栈下 128 MiB 往下放。
 - **辅助向量**：指针 4 字节；`AT_HWCAP` 是前端执行得了的 compat 能力位（`aarch32_hwcap`：HALF、THUMB、
-  FAST_MULT、EDSP、TLS、IDIVA、IDIVT、LPAE，即 arm64 的 `COMPAT_ELF_HWCAP_DEFAULT`，没有 VFP、NEON），
-  `AT_HWCAP2` 为 0，`AT_PLATFORM` 是 `v8l`；没有 `AT_SYSINFO_EHDR`（arm64 不给 compat 进程 vDSO）。
+  FAST_MULT、EDSP、TLS、IDIVA、IDIVT、LPAE，即 arm64 的 `COMPAT_ELF_HWCAP_DEFAULT`，加上第 3 步的 VFP、
+  NEON、VFPv3、VFPv4、VFPD32），`AT_HWCAP2` 是 AES、PMULL、SHA1、SHA2、CRC32（`aarch32_hwcap2`，3.5 节），
+  `AT_PLATFORM` 是 `v8l`；没有 `AT_SYSINFO_EHDR`（arm64 不给 compat 进程 vDSO）。
   决定在 `cross_aarch64_auxv`，配置进程和 `show_cpu` 都走它。`/proc/cpuinfo` 仍是 AArch64 的（Linux 对
   compat 读者会改写 Features 行，没做）。
 - **sigpage**：`guest_sigpage_build_arm32`（`core/task/vdso.c`）一页，六个字：ARM 的 sigreturn、Thumb 的
@@ -381,8 +450,9 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
   `-mcpu=generic+v7a` 软浮点，ARM 和 Thumb 各编一份：64 位除法、3 MiB 堆、64 MiB 的 mmap 在 4 GiB 内、
   mremap、5 GiB 处的 pwrite64/pread64/ftruncate64（寄存器对）、stat64、`_llseek`、ARM 和 Thumb 两种
   处理函数经 sigpage 返回、SA_SIGINFO、SIGSEGV 的地址加 siglongjmp、4 个线程各自的 `__thread`、fork、
-  cacheflush 后改写的代码、时钟。输出与 qemu-arm 逐行一致；没有 qemu-arm 时只看最后一行。
-- **没做、没跑的**：VFP 和 NEON（第 3 步）；动态链接的程序、busybox（armhf 的 libc 用 VFP，要等第 3 步）；
+  cacheflush 后改写的代码、时钟。输出与 qemu-arm 逐行一致；没有 qemu-arm 时只看最后一行。另有 armhf
+  （硬浮点、NEON）的两份 `irjit-aarch32-hf-arm`、`irjit-aarch32-hf-thumb`，多一节浮点和 NEON（3.5 节）。
+- **没做、没跑的**：动态链接的程序、busybox（第 2 步；VFP 和 NEON 已在第 3 步做了）；
   ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。只在 Linux x86-64 worker 上接了：
   arm64 宿主的 worker（原生跑 AArch64）、macOS、Windows、WebAssembly 都没接 AArch32。
 
@@ -393,7 +463,7 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
 | 0 | 拆 compat 层：通用部分加 IA-32 的表，不改行为 | 现有 IA-32 测试全部照旧通过 |
 | 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | 已做（5.2 节）：`arm-linux-musleabi` 的整数静态程序，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
 | 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | 线程、futex、信号帧、cacheflush 已在第 1 步的测试里；busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
-| 3 | VFP 和 NEON，接 advsimd 的语义 | `simd` 测试的 arm 版和 qemu 一致；`tests/arch/aarch32/test_a32_diff.c`（已有，整数部分）扩展到 VFP/NEON |
+| 3 | VFP 和 NEON，接 advsimd 的语义 | 已做（3.5 节）：armhf 的 `cross_aarch32` 的 ARM 和 Thumb 两份（含浮点和 NEON 一节）输出与 qemu-arm 一致；`test_a32_diff.c` 扩展到 VFP、NEON、加密和 CRC32，0 处不一致 |
 | 4 | ptrace 视图、剩下的 compat 调用 | crash_dump32 能抓 32 位进程的栈 |
 | 5 | arm64 ReDroid 恢复成 `zygote64_32` | dex2oat 能预编译应用，量冷启动；`armeabi-v7a` 应用能跑 |
 

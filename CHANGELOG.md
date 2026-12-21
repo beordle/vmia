@@ -17,8 +17,8 @@ The first public development line. Everything below is new to users of this repo
 ### Added
 
 - 32-bit ARM (AArch32) programs on the Linux x86-64 worker, next to AArch64 ones: ARM and Thumb code,
-  ARM EABI system calls, signals and threads. Integer code only for now: VFP and NEON are not
-  translated yet (`runtime/refactor/58-aarch32.md`).
+  ARM EABI system calls, signals and threads, VFP and NEON (armhf programs), and ARMv8's AArch32
+  AES, SHA and CRC32 instructions (`runtime/refactor/58-aarch32.md`).
 - An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
   window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
   and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,
