@@ -10,6 +10,7 @@ enum { SNAPSHOT_SESSION_FLAG_ZSTD = 0x100u };
 #include <string.h>
 
 int snapshot_collect(void *context, const void *data, size_t size) {
+    if (!size) return 0;
     SnapshotBuffer *buffer = context;
     if (size > SIZE_MAX - buffer->size) return -LINUX_EFBIG;
     size_t needed = buffer->size + size;
