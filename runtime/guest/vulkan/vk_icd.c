@@ -711,6 +711,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     vk_memset(features_out, 0, 220);
     // Exact VkPhysicalDeviceFeatures (55 VkBool32 fields) required by Mesa Zink for OpenGL 3.3+ Core
     uint32_t *f = (uint32_t *)features_out;
+    f[0]  = 1; // robustBufferAccess (guaranteed by WebGPU WGSL bounds checking)
     f[1]  = 1; // fullDrawIndexUint32
     f[2]  = 1; // imageCubeArray
     f[3]  = 1; // independentBlend
@@ -821,8 +822,6 @@ static VkResult vkCreateDevice_impl(VmiaPhysDev *pd, const void *ci, const void 
                 case 1000120000u: nbools = 2; break;  // VariablePointersFeatures
                 case 1000145001u: nbools = 1; break;  // ProtectedMemoryFeatures
                 case 1000156004u: nbools = 1; break;  // SamplerYcbcrConversionFeatures
-                case 1000063000u: nbools = 1; break;  // ShaderDrawParametersFeatures
-                case 1000207000u: nbools = 1; break;  // TimelineSemaphoreFeatures
                 case 1000177000u: nbools = 3; break;  // 8BitStorageFeatures
                 case 1000082000u: nbools = 2; break;  // ShaderFloat16Int8Features
                 case 1000211000u: nbools = 1; break;  // UniformBufferStandardLayoutFeatures
@@ -833,7 +832,6 @@ static VkResult vkCreateDevice_impl(VmiaPhysDev *pd, const void *ci, const void 
                 case 1000161000u: nbools = 20; break; // DescriptorIndexingFeatures
                 case 1000197000u: nbools = 2; break;  // ShaderAtomicInt64Features
                 case 1000199000u: nbools = 3; break;  // VulkanMemoryModelFeatures
-                case 1000108000u: nbools = 1; break;  // ImagelessFramebufferFeatures
                 case 1000049000u: nbools = 12; break; // Vulkan11Features
                 case 1000051000u: nbools = 47; break; // Vulkan12Features
                 default: break;
@@ -2705,6 +2703,7 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_KHR_swapchain",
         "VK_KHR_maintenance1",
         "VK_KHR_create_renderpass2",
+        "VK_KHR_image_format_list",
         "VK_KHR_imageless_framebuffer",
         "VK_KHR_descriptor_update_template",
         "VK_KHR_timeline_semaphore",
@@ -2740,7 +2739,7 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         vk_memcpy(dst + 256u, &ver, 4u);
     }
     *pCount = copy;
-    return VK_SUCCESS;
+    return copy < n ? 5 /* VK_INCOMPLETE */ : VK_SUCCESS;
 }
 
 static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, uint32_t *pCount, void *pProps) {
@@ -2765,7 +2764,7 @@ static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, u
         vk_memcpy(dst + 256u, &ver, 4u);
     }
     *pCount = copy;
-    return VK_SUCCESS;
+    return copy < n ? 5 /* VK_INCOMPLETE */ : VK_SUCCESS;
 }
 
 static int is_webgpu_image_format(uint32_t fmt) {
@@ -3052,6 +3051,12 @@ static void vkGetPhysicalDeviceFeatures2_impl(VmiaPhysDev *pd, void *out) {
             vk_memcpy(pn + hdr + 0, &one, 4);
             vk_memcpy(pn + hdr + 4, &one, 4);
         } else if (st == 1000102000u) { // VkPhysicalDeviceDepthClipEnableFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        } else if (st == 1000108000u) { // VkPhysicalDeviceImagelessFramebufferFeatures
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        } else if (st == 1000207000u) { // VkPhysicalDeviceTimelineSemaphoreFeatures
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        } else if (st == 1000063000u) { // VkPhysicalDeviceShaderDrawParametersFeatures
             vk_memcpy(pn + hdr + 0, &one, 4);
         } else if (st == 1000221000u) { // VkPhysicalDeviceScalarBlockLayoutFeatures
             vk_memcpy(pn + hdr + 0, &one, 4);
@@ -4066,6 +4071,45 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     cb->active_rp = rp;
     cb->active_fb = fb;
     cb->active_subpass = 0;
+    // Populate framebuffer attachment slots from VK_KHR_imageless_framebuffer (VkRenderPassAttachmentBeginInfo, sType=1000108003)
+    // before multi-subpass / single-subpass dispatch so cb_emit_subpass and vkCmdNextSubpass see the attachments.
+    if (fb) {
+        size_t off_pnext0 = sizeof(void *) == 4 ? 4 : 8;
+        const unsigned char *pn0 = NULL;
+        vk_memcpy(&pn0, bi + off_pnext0, sizeof(pn0));
+        while (pn0) {
+            uint32_t st0 = 0;
+            vk_memcpy(&st0, pn0, 4);
+            if (st0 == 1000108003u) {
+                uint32_t acnt = 0;
+                const unsigned char *atts = NULL;
+                size_t off_ac = sizeof(void *) == 4 ? 8 : 16;
+                size_t off_pa = sizeof(void *) == 4 ? 12 : 24;
+                vk_memcpy(&acnt, pn0 + off_ac, 4);
+                vk_memcpy(&atts, pn0 + off_pa, sizeof(atts));
+                if (atts && acnt >= 1) {
+                    fb->att_count = acnt > 8u ? 8u : acnt;
+                    for (uint32_t a = 0; a < fb->att_count; ++a) {
+                        VkHandle64 iv_h = 0;
+                        vk_memcpy(&iv_h, atts + a * 8u, 8);
+                        VmiaImageView *iv = h64_to_ptr(iv_h);
+                        if (iv && iv->img) {
+                            fb->att_img_ids[a] = iv->img->id;
+                            fb->att_mips[a] = iv->base_mip;
+                            fb->att_layers[a] = iv->base_layer;
+                            fb->att_srgb[a] = iv->is_srgb;
+                        } else {
+                            fb->att_img_ids[a] = 0;
+                        }
+                    }
+                }
+                break;
+            }
+            const unsigned char *nx0 = NULL;
+            vk_memcpy(&nx0, pn0 + off_pnext0, sizeof(nx0));
+            pn0 = nx0;
+        }
+    }
     // Multi-subpass render pass: pre-clear any LOAD_OP_CLEAR attachment not bound in subpass 0,
     // then open subpass 0 with only subpass 0's own color/depth attachments so subsequent
     // vkCmdNextSubpass calls can cleanly switch render targets and read prior outputs as input attachments.
