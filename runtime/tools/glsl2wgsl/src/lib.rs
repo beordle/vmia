@@ -9823,6 +9823,145 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             bindings: vec![],
         };
     }
+    // Naga 24's WGSL writer ignores StructMember.offset and Struct.span, emitting no @size/@align
+    // attributes. For every struct reachable from var<uniform> or var<storage>, emit `@size(N)` on
+    // any member whose SPIR-V slot (next_offset - offset, or max(span, array_stride) - offset for
+    // the last member) exceeds its WGSL natural size so std140/std430 nested structs and struct
+    // arrays match SPIR-V byte offsets identically.
+    {
+        let mut buf_structs: std::collections::HashSet<Handle<naga::Type>> = std::collections::HashSet::new();
+        let mut struct_arr_stride: HashMap<Handle<naga::Type>, u32> = HashMap::new();
+        fn mark_buf_structs(
+            types: &naga::UniqueArena<naga::Type>,
+            th: Handle<naga::Type>,
+            buf_structs: &mut std::collections::HashSet<Handle<naga::Type>>,
+            struct_arr_stride: &mut HashMap<Handle<naga::Type>, u32>,
+        ) {
+            match &types[th].inner {
+                TypeInner::Struct { members, .. } => {
+                    if buf_structs.insert(th) {
+                        for m in members {
+                            mark_buf_structs(types, m.ty, buf_structs, struct_arr_stride);
+                        }
+                    }
+                }
+                TypeInner::Array { base, stride, .. } => {
+                    if matches!(types[*base].inner, TypeInner::Struct { .. }) {
+                        let e = struct_arr_stride.entry(*base).or_insert(0);
+                        if *stride > *e { *e = *stride; }
+                    }
+                    mark_buf_structs(types, *base, buf_structs, struct_arr_stride);
+                }
+                TypeInner::Pointer { base, .. } => {
+                    mark_buf_structs(types, *base, buf_structs, struct_arr_stride);
+                }
+                _ => {}
+            }
+        }
+        for (_, gv) in module.global_variables.iter() {
+            if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. }) {
+                mark_buf_structs(&module.types, gv.ty, &mut buf_structs, &mut struct_arr_stride);
+            }
+        }
+        fn naga_ty_wgsl_size(
+            types: &naga::UniqueArena<naga::Type>,
+            th: Handle<naga::Type>,
+            struct_arr_stride: &HashMap<Handle<naga::Type>, u32>,
+        ) -> Option<u32> {
+            match types[th].inner {
+                TypeInner::Scalar(s) | TypeInner::Atomic(s) => Some(s.width as u32),
+                TypeInner::Vector { size, scalar } => Some(size as u32 * scalar.width as u32),
+                TypeInner::Matrix { columns, rows, scalar } => {
+                    let col_sz = if rows as u32 == 3 { 16 } else { rows as u32 * scalar.width as u32 };
+                    Some(columns as u32 * col_sz)
+                }
+                TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } => {
+                    let esz = naga_ty_wgsl_size(types, base, struct_arr_stride)?;
+                    Some(n.get() * std::cmp::max(stride, esz))
+                }
+                TypeInner::Struct { span, .. } => {
+                    Some(std::cmp::max(span, struct_arr_stride.get(&th).copied().unwrap_or(0)))
+                }
+                _ => None,
+            }
+        }
+        if !buf_structs.is_empty() {
+            let emitted_structs: Vec<(Handle<naga::Type>, u32)> = module
+                .types
+                .iter()
+                .filter_map(|(th, ty)| {
+                    if let TypeInner::Struct { span, .. } = ty.inner {
+                        if !module.special_types.predeclared_types.values().any(|t| *t == th) {
+                            return Some((th, span));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            let mut out = String::with_capacity(wgsl_out.len() + 256);
+            let mut lines = wgsl_out.lines().peekable();
+            let mut s_idx = 0usize;
+            while let Some(line) = lines.next() {
+                if line.starts_with("struct ") && line.ends_with(" {") && s_idx < emitted_structs.len() {
+                    let (th, span) = emitted_structs[s_idx];
+                    s_idx += 1;
+                    out.push_str(line);
+                    out.push('\n');
+                    let is_buf = buf_structs.contains(&th);
+                    let eff_span = std::cmp::max(span, struct_arr_stride.get(&th).copied().unwrap_or(0));
+                    let members_opt = if is_buf {
+                        if let TypeInner::Struct { ref members, .. } = module.types[th].inner {
+                            Some(members)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mut mi = 0usize;
+                    while let Some(mline) = lines.next() {
+                        if mline == "}" {
+                            out.push_str("}\n");
+                            break;
+                        }
+                        let mut patched = false;
+                        if let Some(members) = members_opt {
+                            if mi < members.len() && members[mi].binding.is_none() && !mline.contains("@size(") {
+                                let next_off = if mi + 1 < members.len() {
+                                    members[mi + 1].offset
+                                } else {
+                                    eff_span
+                                };
+                                if next_off > members[mi].offset {
+                                    let slot_size = next_off - members[mi].offset;
+                                    if let Some(nat_sz) = naga_ty_wgsl_size(&module.types, members[mi].ty, &struct_arr_stride) {
+                                        if slot_size > nat_sz {
+                                            let trimmed = mline.trim_start();
+                                            let indent = &mline[..mline.len() - trimmed.len()];
+                                            out.push_str(indent);
+                                            out.push_str(&format!("@size({}) ", slot_size));
+                                            out.push_str(trimmed);
+                                            out.push('\n');
+                                            patched = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !patched {
+                            out.push_str(mline);
+                            out.push('\n');
+                        }
+                        mi += 1;
+                    }
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            wgsl_out = out;
+        }
+    }
     // Mesa Zink's frexp/ldexp lowering emits `bitcast<T>(select(ZERO_F, bitcast<FT>(INT_EXPR), COND))`
     // (for scalar and vec2/vec3/vec4) where `bitcast<f32>(-126i)` has NaN bits (0xFFFFFF82) and fails
     // Tint's compile-time const check. Rewrite to `select(ZERO_I, INT_EXPR, COND)`.
