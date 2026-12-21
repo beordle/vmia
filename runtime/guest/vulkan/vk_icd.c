@@ -2842,6 +2842,10 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
         (fmt >= 91u && fmt <= 109u) ||
         fmt == 122u;
     if (!vb_ok) buf_feats &= ~0x0040u;
+    // Per Vulkan spec, depth/stencil formats must have bufferFeatures == 0, and bufferFeatures
+    // may only contain valid buffer feature bits (TBO + vertex buffer).
+    if (fmt >= 124u && fmt <= 130u) buf_feats = 0u;
+    else buf_feats &= 0x0048u;
     // Advertise image tiling features only for formats natively mapped by vkFormatToWebGPU
     // (so unsupported packed/scaled/3-channel/64-bit/ETC2/ASTC/16-bit-norm formats report 0,
     // allowing Mesa Zink to promote them and dEQP-VK to skip unsupported formats cleanly).
@@ -4754,10 +4758,11 @@ static void vkCmdCopyImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
             op->kind = 11;
             op->src_id = src->id;
             op->dst_id = dst->id;
-            op->gx = ((src_mip & 0xFFu) << 8)
+            op->gx = 2u
+                | ((src_mip & 0xFFu) << 8)
                 | ((dst_mip & 0xFFu) << 16)
                 | (((s_base + l) & 0xFu) << 24)
-                | (((d_base + l) & 0xFu) << 28); // VK_FILTER_NEAREST + mip & layer/3D slice
+                | (((d_base + l) & 0xFu) << 28); // filt=2: bit-exact vkCmdCopyImage + mip & layer/3D slice
             op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
             op->blit_rect[2] = so[0] + (int32_t)ext[0]; op->blit_rect[3] = so[1] + (int32_t)ext[1];
             op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];

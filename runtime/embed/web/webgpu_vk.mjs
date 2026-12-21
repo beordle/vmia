@@ -3494,6 +3494,7 @@ export class WebGPUVk {
     const cw = sx1 - sx0, ch = sy1 - sy0;
     const isDepthFmt = src.format.startsWith('depth') || src.format === 'stencil8';
     const fullSubres = sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 && cw === sw && ch === sh && cw === dw && ch === dh;
+    const isRawCopy = (filt === 2);
     if (!is3dSlice && (!isDepthFmt || fullSubres) && src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
         sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
         (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
@@ -3514,6 +3515,42 @@ export class WebGPUVk {
       this.#lastRenderedImgId = dstId;
       this.#pendingBlitFlush = true;
       return 0;
+    }
+    // Cross-format bit-exact vkCmdCopyImage between same-bpp formats (e.g. r32uint <-> rgba8unorm):
+    // route through a GPU staging buffer so WebGPU preserves exact bit patterns without float conversion.
+    if (isRawCopy && !is3dSlice && !isDepthFmt && !dst.format.startsWith('depth') && dst.format !== 'stencil8' &&
+        src.sampleCount === 1 && dst.sampleCount === 1 && src.format !== dst.format &&
+        !src.format.startsWith('bc') && !dst.format.startsWith('bc') &&
+        sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
+        (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
+        sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
+        typeof this.#activeEnc.copyTextureToBuffer === 'function' &&
+        typeof this.#activeEnc.copyBufferToTexture === 'function') {
+      const srcBpp = webgpuFormatBytesPerPixel(src.format);
+      const dstBpp = webgpuFormatBytesPerPixel(dst.format);
+      if (srcBpp > 0 && srcBpp === dstBpp) {
+        const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
+          ? Math.min(srcMaxZ, dstMaxZ)
+          : 1;
+        const alignedBpr = Math.max(256, Math.ceil((cw * srcBpp) / 256) * 256);
+        const tmpBuf = this.#device.createBuffer({
+          size: alignedBpr * ch * copyDepth,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        this.#activeEnc.copyTextureToBuffer(
+          {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, srcLayer]},
+          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: ch},
+          [cw, ch, copyDepth],
+        );
+        this.#activeEnc.copyBufferToTexture(
+          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: ch},
+          {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, dstLayer]},
+          [cw, ch, copyDepth],
+        );
+        this.#lastRenderedImgId = dstId;
+        this.#pendingBlitFlush = true;
+        return 0;
+      }
     }
     let effSrc = src;
     if (src.sampleCount > 1 && dst.sampleCount > 1 && src.sampleCount === dst.sampleCount && !src.format.startsWith('depth') && !dst.format.startsWith('depth')) {
