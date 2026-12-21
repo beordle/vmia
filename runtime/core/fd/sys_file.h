@@ -100,7 +100,7 @@ int64_t kernel_call_file_park(struct KernelTask *task, int was_open, GuestFileDe
 
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
 // `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
-int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
+int kernel_file_positioned_error(GuestFileDescription *file, int writing);
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 

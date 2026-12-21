@@ -479,6 +479,10 @@ enum {
 };
 // The open file's KernelFileOps.atomic_position, asked once and kept with the description.
 unsigned guest_file_atomic_position(GuestFileDescription *file);
+// Its access mode (KOPEN_ACCMODE) and KOPEN_PATH, which a description never changes (Linux's
+// f_mode): asked of the resource once and kept with it, so a call that checks them asks the host
+// nothing. The flags that do change (O_APPEND, O_NONBLOCK) are guest_resource_open_flags'.
+int guest_file_access(GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
 // Whether the first write through the description has removed the file's set-ID bits and

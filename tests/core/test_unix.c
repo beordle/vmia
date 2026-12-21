@@ -7,6 +7,8 @@
 #include "core/fd/fd_events.h"
 #include "net/unix.h"
 
+#include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -349,6 +351,108 @@ static void check_processes(void) {
     CHECK_EQ(kernel_unix_count(&view), 0);
 }
 
+// The data path (14-unix-sockets.md, section 2) beside the area's lock: threads stream numbered
+// bytes through their own pairs, sending and receiving without the area's lock, while another
+// thread looks at those same endpoints under it (poll, options, buffer sizes) and makes, uses and
+// closes pairs of its own, closing a sender whose messages are still queued (its release and its
+// last message's receiver race to free it). Every byte arrives once, in order, and nothing leaks.
+enum { STREAMS = 2, STREAM_BYTES = 200000 };
+
+typedef struct {
+    uint32_t pair[2];
+    int failed;
+} Stream;
+
+static _Atomic int streams_running;
+
+static void *stream_writer(void *argument) {
+    Stream *stream = argument;
+    unsigned char block[37];
+    for (uint32_t sent = 0; sent < STREAM_BYTES;) {
+        size_t length = sizeof(block) < STREAM_BYTES - sent ? sizeof(block) : STREAM_BYTES - sent;
+        for (size_t index = 0; index < length; ++index) block[index] = (unsigned char)(sent + index);
+        int64_t result = send_bytes(stream->pair[0], (const char *)block, length, &alice, NULL);
+        if (result == -LINUX_EAGAIN) sched_yield();
+        else if (result <= 0) return stream->failed = 1, NULL;
+        else sent += (uint32_t)result;
+    }
+    return NULL;
+}
+
+static void *stream_reader(void *argument) {
+    Stream *stream = argument;
+    unsigned char block[53];
+    for (uint32_t got = 0; got < STREAM_BYTES;) {
+        int64_t result = receive_bytes(stream->pair[1], (char *)block, sizeof(block), 0, NULL);
+        if (result == -LINUX_EAGAIN) {
+            sched_yield();
+            continue;
+        }
+        if (result <= 0) return stream->failed = 1, NULL;
+        for (int64_t index = 0; index < result; ++index)
+            if (block[index] != (unsigned char)(got + index)) stream->failed = 1;
+        got += (uint32_t)result;
+    }
+    atomic_fetch_sub(&streams_running, 1);
+    return NULL;
+}
+
+static void *structure(void *argument) {
+    Stream *streams = argument;
+    unsigned rounds = 0;
+    while (atomic_load(&streams_running) || rounds < 100) {
+        ++rounds;
+        for (int index = 0; index < STREAMS; ++index) {
+            uint32_t ready;
+            kernel_unix_poll_state(&view, streams[index].pair[0], &ready, NULL, NULL);
+            int64_t value;
+            kernel_unix_get_option(&view, streams[index].pair[1], KERNEL_UNIX_OPTION_OUTQ, &value);
+            kernel_unix_set_option(&view, streams[index].pair[0], KERNEL_UNIX_OPTION_SNDBUF, 8192 + rounds % 4096);
+        }
+        uint32_t pair[2];
+        if (kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &bob, pair)) continue;
+        char bytes[700] = {0};
+        send_bytes(pair[0], bytes, sizeof(bytes), &bob, NULL);
+        send_bytes(pair[0], bytes, sizeof(bytes), &bob, NULL);
+        kernel_unix_drop(&view, pair[0], 1); // its messages stay queued, charged to it
+        receive_bytes(pair[1], bytes, 300, 0, NULL);
+        if (rounds % 2) receive_bytes(pair[1], bytes, sizeof(bytes), 0, NULL);
+        kernel_unix_drop(&view, pair[1], 1);
+    }
+    return NULL;
+}
+
+static void check_data_path(void) {
+    reset();
+    Stream streams[STREAMS];
+    pthread_t threads[2 * STREAMS + 1];
+    atomic_store(&streams_running, STREAMS);
+    for (int index = 0; index < STREAMS; ++index) {
+        streams[index].failed = 0;
+        CHECK_EQ(kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &alice, streams[index].pair), 0);
+        CHECK_EQ(kernel_unix_set_option(&view, streams[index].pair[0], KERNEL_UNIX_OPTION_SNDBUF, 8192), 0);
+        pthread_create(&threads[2 * index], NULL, stream_writer, &streams[index]);
+        pthread_create(&threads[2 * index + 1], NULL, stream_reader, &streams[index]);
+    }
+    pthread_create(&threads[2 * STREAMS], NULL, structure, streams);
+    for (int index = 0; index < 2 * STREAMS + 1; ++index) pthread_join(threads[index], NULL);
+    for (int index = 0; index < STREAMS; ++index) {
+        CHECK(!streams[index].failed);
+        kernel_unix_drop(&view, streams[index].pair[0], 1);
+        kernel_unix_drop(&view, streams[index].pair[1], 1);
+    }
+    CHECK_EQ(kernel_unix_count(&view), 0);
+    // Every message and chunk is back in its pool: the spares of the freed endpoints too.
+    unsigned free_messages = 0, free_chunks = 0;
+    for (uint32_t index = shared->area.free_message; index; index = shared->area.messages[index - 1].next)
+        ++free_messages;
+    for (uint32_t index = shared->area.free_chunk[KERNEL_TRANSPORT_UNIX]; index;
+         index = shared->area.chunk_next[index - 1])
+        ++free_chunks;
+    CHECK_EQ(free_messages, shared->area.messages_used);
+    CHECK_EQ(free_chunks, shared->area.chunks_used[KERNEL_TRANSPORT_UNIX]);
+}
+
 int main(void) {
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 1;
@@ -359,5 +463,6 @@ int main(void) {
     check_holders();
     check_capacity();
     check_processes();
+    check_data_path();
     return check_result();
 }

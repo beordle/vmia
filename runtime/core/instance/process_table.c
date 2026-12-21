@@ -100,41 +100,60 @@ static int holder_gone(KernelProcessTable *table, uint32_t holder) {
 // Process-local tracking of threads currently holding any shared instance lock word.
 // Before a host process exits, kernel_ptable_exit_begin() closes the gate to new outermost lock
 // acquisitions and waits for all sibling threads currently inside a critical section to unlock.
-static _Atomic uint32_t local_locks_held;
+// Only a thread's outermost lock counts (a nested one is inside it), and it counts on its thread's
+// stripe of the count, a line of its own, so that threads taking locks of different words share
+// none: the exit sums the stripes.
+enum { LOCK_STRIPES = 32 };
+static struct {
+    _Alignas(64) _Atomic uint32_t count;
+} local_locks_held[LOCK_STRIPES];
+static _Atomic uint32_t local_lock_stripes; // the next thread's stripe
 static _Atomic uint32_t local_exiting;
 static _Thread_local uint32_t thread_locks_held;
+static _Thread_local _Atomic uint32_t *thread_stripe;
+
+static _Atomic uint32_t *own_stripe(void) {
+    if (!thread_stripe)
+        thread_stripe = &local_locks_held[atomic_fetch_add_explicit(&local_lock_stripes, 1, memory_order_relaxed) %
+                                          LOCK_STRIPES].count;
+    return thread_stripe;
+}
+
+static uint32_t threads_inside(void) {
+    uint32_t sum = 0;
+    for (unsigned stripe = 0; stripe < LOCK_STRIPES; ++stripe)
+        sum += atomic_load_explicit(&local_locks_held[stripe].count, memory_order_seq_cst);
+    return sum;
+}
 
 static int enter_shared_lock(KernelProcessTable *table, int blocking) {
     if (thread_locks_held > 0) {
         // Already inside an outermost critical section: allow nested lock acquisition so this
         // thread can finish and release all held locks.
-        atomic_fetch_add_explicit(&local_locks_held, 1, memory_order_acquire);
         ++thread_locks_held;
         return 1;
     }
+    _Atomic uint32_t *stripe = own_stripe();
     for (;;) {
         if (atomic_load_explicit(&local_exiting, memory_order_acquire)) {
             if (!blocking) return 0;
             if (table && table->host && table->host->yield) table->host->yield();
             continue;
         }
-        atomic_fetch_add_explicit(&local_locks_held, 1, memory_order_seq_cst);
+        atomic_fetch_add_explicit(stripe, 1, memory_order_seq_cst);
         if (!atomic_load_explicit(&local_exiting, memory_order_seq_cst)) {
             ++thread_locks_held;
             return 1;
         }
         // Lost the race with kernel_ptable_exit_begin(): back out cleanly without touching *word.
-        atomic_fetch_sub_explicit(&local_locks_held, 1, memory_order_release);
+        atomic_fetch_sub_explicit(stripe, 1, memory_order_release);
         if (!blocking) return 0;
         if (table && table->host && table->host->yield) table->host->yield();
     }
 }
 
 static void leave_shared_lock(void) {
-    if (thread_locks_held > 0) {
-        --thread_locks_held;
-        atomic_fetch_sub_explicit(&local_locks_held, 1, memory_order_release);
-    }
+    if (thread_locks_held > 0 && !--thread_locks_held) atomic_fetch_sub_explicit(own_stripe(), 1, memory_order_release);
 }
 
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
@@ -180,7 +199,7 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) {
 void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
-        if (atomic_load_explicit(&local_locks_held, memory_order_seq_cst) <= thread_locks_held) break;
+        if (threads_inside() <= (thread_locks_held ? 1u : 0u)) break;
         if (spins >= SPINS_BEFORE_YIELD && table && table->host && table->host->yield) table->host->yield();
     }
 }
@@ -189,7 +208,8 @@ int kernel_ptable_exit_begun(void) { return atomic_load_explicit(&local_exiting,
 
 void kernel_ptable_after_fork(void) {
     thread_locks_held = 0;
-    atomic_store_explicit(&local_locks_held, 0, memory_order_relaxed);
+    for (unsigned stripe = 0; stripe < LOCK_STRIPES; ++stripe)
+        atomic_store_explicit(&local_locks_held[stripe].count, 0, memory_order_relaxed);
     atomic_store_explicit(&local_exiting, 0, memory_order_relaxed);
 }
 
