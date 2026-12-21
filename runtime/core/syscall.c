@@ -592,7 +592,7 @@ static int64_t file_vectors(KernelTask *task, GuestFileDescription *file,
     const GuestMemory *memory = task->process->memory;
     enum { MAX_VECTORS = 1024 };
     const GuestFdResource *target = guest_file_resource(file);
-    int error = offset >= 0 ? kernel_file_positioned_error(target, writing) : stream_error(target, writing);
+    int error = offset >= 0 ? kernel_file_positioned_error(file, writing) : stream_error(target, writing);
     if (error) return error;
     if (args[2] > MAX_VECTORS) return -LINUX_EINVAL;
     // Positioned I/O checks the file's capability even when there are no vectors.

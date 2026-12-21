@@ -1956,9 +1956,11 @@ static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
     return result;
 }
 
-int kernel_file_positioned_error(const GuestFdResource *resource, int writing) {
-    int flags = opened_file_flags(resource);
+int kernel_file_positioned_error(GuestFileDescription *file, int writing) {
+    int flags = guest_file_access(file);
     if (flags < 0) return flags;
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(file);
     const KernelFileOps *ops = resource->ops;
     if (!ops || (writing ? !ops->pwrite : !ops->pread)) return -LINUX_ESPIPE;
     if (ops->positioned_io) {
@@ -1990,7 +1992,8 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
     int64_t held;
     if (!writing && count == 1 && guest_read_held(memory, resource, vectors[0].base, total, offset, &held))
         return held;
-    unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    KernelTransfer taken = kernel_transfer_take(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
     int64_t result = 0;
@@ -2013,7 +2016,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
             if (result > 0) done += (size_t)result, at += (size_t)result;
         }
     }
-    free(buffer);
+    kernel_transfer_give(taken);
     return done ? (int64_t)done : result;
 }
 
@@ -2023,8 +2026,7 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
     GuestFileDescription *file;
     int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
     if (result) return result;
-    const GuestFdResource *resource = guest_file_resource(file);
-    result = kernel_file_positioned_error(resource, writing);
+    result = kernel_file_positioned_error(file, writing);
     if (!result) {
         size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
         size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
@@ -3120,7 +3122,7 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     if (out_flags < 0) result = out_flags;
     else if ((out_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
     else if (out_flags & KOPEN_APPEND) result = -LINUX_EINVAL;
-    else if ((result = kernel_file_positioned_error(in, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
+    else if ((result = kernel_file_positioned_error(in_file, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
     else if ((int64_t)args[3] < 0) result = -LINUX_EINVAL; // rw_verify_area
     else result = copy_offset(memory, args[2], &offset, -LINUX_EINVAL);
     // A directory has nothing to splice from (no splice_read): EINVAL, not read's EISDIR.

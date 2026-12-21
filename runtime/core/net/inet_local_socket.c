@@ -45,7 +45,7 @@ KernelWaiterQueue *kernel_inet_local_file_queue(KernelInetLocalFile *file) { ret
 static int64_t wait_on(KernelInetLocalFile *file, int nonblock, KernelTimeval timeout, uint32_t interest,
                        KernelTransportAttempt attempt, void *context, KernelTransportParkable parkable) {
     KernelTransportWaiter waiter = {file->view, file->ref, &file->watch};
-    return kernel_transport_wait(&waiter, nonblock, timeout, interest, attempt, context, parkable);
+    return kernel_transport_wait(&waiter, nonblock, &timeout, interest, attempt, context, parkable);
 }
 
 // The host memory of what is left of `data`, `done` bytes in, as at most VECTORS pieces.

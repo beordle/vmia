@@ -234,6 +234,10 @@ The first public development line. Everything below is new to users of this repo
   previous call now come in the order the earlier buffers were freed, as on Linux.
 - The play.wisp.me page and the installers it serves are deployed from release tags, the same
   version as the archives, no longer from `main`.
+- Threads that use their own AF_UNIX socket pairs, or `pread`/`pwrite` one file, no longer queue
+  behind each other: a stream's send and receive take only their sockets' own locks, and a
+  positioned read or write asks the host nothing but the transfer (4 threads on a 4-CPU Linux
+  host: socket pairs about 3 times, the file about 1.5 times faster than before).
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
 - A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the

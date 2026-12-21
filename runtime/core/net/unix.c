@@ -125,8 +125,12 @@ static KernelUnixEndpoint *find_name(Op *op, const KernelUnixName *name, unsigne
     return NULL;
 }
 
+// A name is set once and stays (remove_name); the kind goes last, so that a receive on the data
+// path, which reads its sender's name without the sender's lock (sender_name), sees all of it.
 static void enter_name(Op *op, KernelUnixEndpoint *endpoint, const KernelUnixName *name) {
     endpoint->name = *name;
+    endpoint->name.kind = KERNEL_UNIX_NAME_NONE;
+    __atomic_store_n(&endpoint->name.kind, name->kind, __ATOMIC_RELEASE);
     uint32_t *bucket = &op->area->names[name_hash(name)];
     endpoint->name_next = *bucket;
     *bucket = index_of(op, endpoint) + 1;
@@ -233,6 +237,7 @@ typedef void (*RightVisitor)(Op *op, KernelUnixEndpoint *target, uint16_t *stack
 static void each_right(Op *op, KernelUnixEndpoint *endpoint, RightVisitor visit, uint16_t *stack, unsigned *depth) {
     KernelUnixArea *area = op->area;
     for (KernelUnixEndpoint *queue = endpoint; queue;) {
+        kernel_transport_grab(op, queue); // a peer's data path may be adding to it
         for (uint32_t message = queue->head; message; message = area->messages[message - 1].next) {
             for (uint32_t right = area->messages[message - 1].rights; right; right = area->rights[right - 1].next) {
                 const KernelFileRight *value = &area->rights[right - 1].right;
@@ -481,6 +486,7 @@ int kernel_unix_accept(KernelUnix *view, uint32_t ref, uint32_t *accepted) {
     else if (!listener->accept_head) error = -LINUX_EAGAIN;
     if (!error) {
         KernelUnixEndpoint *embryo = &op.area->endpoints[listener->accept_head - 1];
+        kernel_transport_grab(&op, embryo); // its client's data path checks its state
         if (!(error = add_hold(&op, embryo, view->table->self))) {
             listener->accept_head = embryo->next_embryo;
             if (!listener->accept_head) listener->accept_tail = 0;
@@ -554,7 +560,7 @@ int kernel_unix_peer_credentials(KernelUnix *view, uint32_t ref, KernelUnixCrede
 // ---- Readiness and options ----------------------------------------------------------------------
 
 static int writable(const KernelUnixEndpoint *endpoint) {
-    return endpoint->state != UNIX_LISTENING && (uint64_t)endpoint->sent * 4 <= endpoint->sndbuf;
+    return endpoint->state != UNIX_LISTENING && (uint64_t)kernel_transport_sent(endpoint) * 4 <= endpoint->sndbuf;
 }
 
 uint32_t kernel_unix_ready(KernelUnixArea *area, const KernelUnixEndpoint *self) {
@@ -810,30 +816,20 @@ static void detach_rights(Op *op, KernelUnixMessage *message) {
     message->right_count = 0;
 }
 
-static const KernelUnixCredentials *capture_credentials(const KernelUnixEndpoint *sender,
-                                                        const KernelUnixEndpoint *receiver,
+static const KernelUnixCredentials *capture_credentials(int sender_passcred, const KernelUnixEndpoint *receiver,
                                                         const KernelUnixSendIdentity *identity) {
     if (identity->claimed) return identity->claimed;
     // Before accept the peer has a queue but no socket description on which to enable SO_PASSCRED.
-    return sender->passcred || receiver->passcred || receiver->state == UNIX_EMBRYO ? &identity->sender : NULL;
+    return sender_passcred || receiver->passcred || receiver->state == UNIX_EMBRYO ? &identity->sender : NULL;
 }
 
-// A stream's send: as much of `total` as the sender's buffer has room for.
-static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to, const KernelUnixIovec *vectors,
-                           size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
-                           const KernelUnixSendIdentity *identity, unsigned limit) {
-    uint32_t ref = ref_of(op, self);
-    KernelUnixEndpoint *peer = live(op, self->peer);
-    if (to) return self->state == UNIX_CONNECTED ? -LINUX_EISCONN : -LINUX_EOPNOTSUPP;
-    if (self->state != UNIX_CONNECTED) return -LINUX_ENOTCONN;
-    if ((self->shutdown & KERNEL_UNIX_SHUT_WR) || !peer || peer->peer != ref || (peer->shutdown & KERNEL_UNIX_SHUT_RD))
-        return -LINUX_EPIPE;
-    if (!total) return 0;
-    if (self->sent >= self->sndbuf) return -LINUX_EAGAIN;
-    size_t room = self->sndbuf - self->sent;
-    size_t size = total < room ? total : room;
+// The bytes of a stream's send into its peer's queue, with `ref`'s lock or the area's (a data path
+// holds the peer's alone): up to `size` of them.
+static int64_t stream_put(Op *op, KernelUnixEndpoint *self, uint32_t ref, KernelUnixEndpoint *peer,
+                          const KernelUnixCredentials *credentials, const KernelUnixIovec *vectors, size_t count,
+                          size_t size, const KernelFileRight *rights, unsigned right_count, uint32_t uid,
+                          unsigned limit) {
     Cursor cursor = {0, 0};
-    const KernelUnixCredentials *credentials = capture_credentials(self, peer, identity);
     // A send without files continues the receiver's last message when that is the caller's, has
     // the same credentials and no files: a stream reader merges such messages anyway.
     uint32_t index = peer->tail;
@@ -847,7 +843,7 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
         return (int64_t)done;
     }
     if (!(message = new_message(op, self, credentials, &index))) return -LINUX_ENOBUFS;
-    int error = attach_rights(op, message, rights, right_count, identity->sender.uid, limit);
+    int error = attach_rights(op, message, rights, right_count, uid, limit);
     size_t done = error ? 0 : append(op, self, message, vectors, count, &cursor, size);
     if (!done) {
         detach_rights(op, message);
@@ -856,6 +852,58 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
     }
     enqueue(op, peer, index);
     return (int64_t)done;
+}
+
+// What fits of `total` in a sender's buffer that is charged `sent`, or 0 when it is full.
+static size_t stream_room(const KernelUnixEndpoint *self, size_t total) {
+    uint32_t sent = kernel_transport_sent(self);
+    if (sent >= self->sndbuf) return 0;
+    size_t room = self->sndbuf - sent;
+    return total < room ? total : room;
+}
+
+// A stream's send: as much of `total` as the sender's buffer has room for.
+static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to, const KernelUnixIovec *vectors,
+                           size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
+                           const KernelUnixSendIdentity *identity, unsigned limit) {
+    uint32_t ref = ref_of(op, self);
+    KernelUnixEndpoint *peer = live(op, self->peer);
+    if (to) return self->state == UNIX_CONNECTED ? -LINUX_EISCONN : -LINUX_EOPNOTSUPP;
+    if (self->state != UNIX_CONNECTED) return -LINUX_ENOTCONN;
+    if ((self->shutdown & KERNEL_UNIX_SHUT_WR) || !peer || peer->peer != ref || (peer->shutdown & KERNEL_UNIX_SHUT_RD))
+        return -LINUX_EPIPE;
+    if (!total) return 0;
+    size_t size = stream_room(self, total);
+    if (!size) return -LINUX_EAGAIN;
+    return stream_put(op, self, ref, peer, capture_credentials(self->passcred, peer, identity), vectors, count, size,
+                      rights, right_count, identity->sender.uid, limit);
+}
+
+// What a data path returns when the call is not one it takes: the area's lock decides it.
+#define UNIX_SLOW INT64_MIN
+
+// The data path of a send of bytes alone on a connected stream (the top of transport.h): what the
+// sender checks under its own lock, then the bytes into its peer's queue under the peer's, as
+// Linux's unix_stream_sendmsg. Anything else (an error to report, files, a gone peer) is
+// UNIX_SLOW, for the area's lock to decide as it always has.
+static int64_t stream_send_one(KernelUnix *view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
+                               size_t total, const KernelUnixSendIdentity *identity) {
+    Op op;
+    KernelUnixEndpoint *self = kernel_transport_begin_one(&op, view, ref);
+    if (!self || self->type != KERNEL_UNIX_STREAM || self->state != UNIX_CONNECTED ||
+        (self->shutdown & KERNEL_UNIX_SHUT_WR) || !total) {
+        end(&op);
+        return UNIX_SLOW;
+    }
+    size_t size = stream_room(self, total);
+    int passcred = self->passcred;
+    KernelUnixEndpoint *peer = size ? kernel_transport_switch(&op, self->peer) : NULL;
+    int64_t result = !size ? -LINUX_EAGAIN : UNIX_SLOW;
+    if (peer && peer->state != UNIX_CLOSED && peer->peer == ref && !(peer->shutdown & KERNEL_UNIX_SHUT_RD))
+        result = stream_put(&op, self, ref, peer, capture_credentials(passcred, peer, identity), vectors, count, size,
+                            NULL, 0, 0, 0);
+    end(&op);
+    return result;
 }
 
 // A datagram's or seqpacket's send: all of it, or nothing.
@@ -871,7 +919,7 @@ static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixN
     if (self->sent >= self->sndbuf) return -LINUX_EAGAIN; // *wait is the sender
     if (self->passcred && (error = autobind(op, self))) return error;
     uint32_t index;
-    KernelUnixMessage *message = new_message(op, self, capture_credentials(self, other, identity), &index);
+    KernelUnixMessage *message = new_message(op, self, capture_credentials(self->passcred, other, identity), &index);
     if (!message) return -LINUX_ENOBUFS;
     error = attach_rights(op, message, rights, right_count, identity->sender.uid, limit);
     Cursor cursor = {0, 0};
@@ -890,10 +938,14 @@ int64_t kernel_unix_send(KernelUnix *view, uint32_t ref, const KernelUnixName *t
                          const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait) {
     if (right_count > KERNEL_UNIX_SCM_MAX) return -LINUX_EINVAL;
     if (total > INT32_MAX) total = INT32_MAX;
+    *wait = ref;
+    if (!right_count && !to) {
+        int64_t result = stream_send_one(view, ref, vectors, count, total, identity);
+        if (result != UNIX_SLOW) return result;
+    }
     Op op;
     begin(&op, view);
     KernelUnixEndpoint *self = live(&op, ref);
-    *wait = ref;
     int64_t result = !self                                 ? -LINUX_EBADF
                      : self->type == KERNEL_UNIX_STREAM ? stream_send(&op, self, to, vectors, count, total, rights,
                                                                       right_count, identity, limit)
@@ -960,8 +1012,89 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelFile
 static void describe_received(KernelUnixArea *area, const KernelUnixMessage *message, KernelUnixReceived *out) {
     out->has_credentials = message->has_credentials;
     out->credentials = message->has_credentials ? message->credentials : missing_message_credentials;
+    // The sender lives while its message is charged to it; its name, set once, is read as
+    // enter_name publishes it.
     const KernelUnixEndpoint *sender = lookup(area, message->sender);
-    if (sender) out->from = sender->name;
+    if (sender && __atomic_load_n(&sender->name.kind, __ATOMIC_ACQUIRE) != KERNEL_UNIX_NAME_NONE)
+        out->from = sender->name;
+}
+
+// Where a stream read is: the caller's vectors filled up to `cursor`, `done` bytes, and the first
+// message's description (`first`, the caller's `previous` or `out`).
+typedef struct {
+    Cursor cursor;
+    size_t done;
+    const KernelUnixReceived *first;
+} StreamRead;
+
+// Reads a stream's queue from its head, as both the data path and the area's lock do. The data
+// path stops before a message with files and returns UNIX_SLOW; a read that took no bytes yet
+// starts again under the area's lock, and one that did (not a peek: that took nothing, and starts
+// again) goes on there from the head, where it stopped.
+static int64_t stream_read(Op *op, KernelUnixEndpoint *self, const KernelUnixIovec *vectors, size_t count,
+                           size_t total, int peek, KernelFileRight *rights, unsigned capacity, StreamRead *read,
+                           KernelUnixReceived *out) {
+    KernelUnixArea *area = op->area;
+    uint32_t index = self->head;
+    size_t skip = 0;
+    out->low_water = self->receive_low_water > 0 ? (uint32_t)self->receive_low_water : 1;
+    // The head's ancillary data is observable even if no payload bytes fit.
+    do {
+        KernelUnixMessage *message = &area->messages[index - 1];
+        int had_rights = message->rights != 0;
+        if (had_rights && op->data_path) return UNIX_SLOW;
+        if (!read->first) {
+            describe_received(area, message, out);
+            read->first = out;
+        } else if (self->passcred &&
+                   !same_message_credentials(message, read->first->has_credentials ? &read->first->credentials : NULL)) {
+            out->stream_boundary = 1;
+            break;
+        }
+        size_t piece = copy_out(op, message, skip, vectors, count, &read->cursor, total - read->done, !peek);
+        read->done += piece;
+        if (had_rights) {
+            take_rights(op, message, peek, rights, capacity, out);
+            out->stream_boundary = 1;
+        }
+        uint32_t next = message->next;
+        if (peek) {
+            if (had_rights) break;
+            skip = 0;
+            index = next;
+            continue;
+        }
+        self->queue_bytes -= (uint32_t)piece;
+        if (message->length) break;
+        // Read whole: it goes, unless the sender is still filling it (it is the tail).
+        unlink_head(op, self);
+        index = self->head;
+        if (had_rights) break;
+    } while (index && read->done < total);
+    return (int64_t)read->done;
+}
+
+// The data path of a receive on a stream (the top of transport.h): its own lock alone, as Linux's
+// unix_stream_read_generic takes its queue's. UNIX_SLOW for what the area's lock decides: another
+// type, a listener, files.
+static int64_t stream_receive_one(KernelUnix *view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
+                                  size_t total, int peek, StreamRead *read, KernelUnixReceived *out) {
+    Op op;
+    KernelUnixEndpoint *self = kernel_transport_begin_one(&op, view, ref);
+    int64_t result = UNIX_SLOW;
+    if (!self || self->type != KERNEL_UNIX_STREAM || self->state == UNIX_CLOSED || self->state == UNIX_LISTENING) {
+    } else if (!self->head) {
+        if (self->error) {
+            result = -self->error;
+            self->error = 0;
+        } else {
+            result = (self->shutdown & KERNEL_UNIX_SHUT_RD) ? 0 : -LINUX_EAGAIN;
+        }
+    } else {
+        result = stream_read(&op, self, vectors, count, total, peek, NULL, 0, read, out);
+    }
+    end(&op);
+    return result;
 }
 
 int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
@@ -970,6 +1103,14 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
     memset(out, 0, sizeof(*out));
     int peek = (flags & KERNEL_UNIX_MSG_PEEK) != 0;
     if (total > INT32_MAX) total = INT32_MAX;
+    StreamRead read = {{0, 0}, 0, previous};
+    int64_t fast = stream_receive_one(view, ref, vectors, count, total, peek, &read, out);
+    if (fast != UNIX_SLOW) return fast;
+    if (peek || !read.done) { // start again
+        memset(out, 0, sizeof(*out));
+        read = (StreamRead){{0, 0}, 0, previous};
+    }
+    size_t taken = read.done; // the data path's bytes, which stand whatever the rest finds
     Op op;
     begin(&op, view);
     KernelUnixArea *area = op.area;
@@ -986,44 +1127,7 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
         } else if (self->shutdown & KERNEL_UNIX_SHUT_RD) result = 0;
         else result = -LINUX_EAGAIN;
     } else if (self->type == KERNEL_UNIX_STREAM) {
-        Cursor cursor = {0, 0};
-        size_t done = 0;
-        uint32_t index = self->head;
-        size_t skip = 0;
-        const KernelUnixReceived *first = previous;
-        // The head's ancillary data is observable even if no payload bytes fit.
-        do {
-            KernelUnixMessage *message = &area->messages[index - 1];
-            if (!first) {
-                describe_received(area, message, out);
-                first = out;
-            } else if (self->passcred &&
-                       !same_message_credentials(message, first->has_credentials ? &first->credentials : NULL)) {
-                out->stream_boundary = 1;
-                break;
-            }
-            size_t piece = copy_out(&op, message, skip, vectors, count, &cursor, total - done, !peek);
-            done += piece;
-            int had_rights = message->rights != 0;
-            if (had_rights) {
-                take_rights(&op, message, peek, rights, capacity, out);
-                out->stream_boundary = 1;
-            }
-            uint32_t next = message->next;
-            if (peek) {
-                if (had_rights) break;
-                skip = 0;
-                index = next;
-                continue;
-            }
-            self->queue_bytes -= (uint32_t)piece;
-            if (message->length) break;
-            // Read whole: it goes, unless the sender is still filling it (it is the tail).
-            unlink_head(&op, self);
-            index = self->head;
-            if (had_rights) break;
-        } while (index && done < total);
-        result = (int64_t)done;
+        result = stream_read(&op, self, vectors, count, total, peek, rights, capacity, &read, out);
     } else {
         uint32_t index = self->head;
         KernelUnixMessage *message = &area->messages[index - 1];
@@ -1040,7 +1144,7 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
         result = (int64_t)done;
     }
     end(&op);
-    return result;
+    return taken && result <= 0 ? (int64_t)taken : result;
 }
 
 void kernel_unix_right_drop(KernelUnix *view, const KernelFileRight *right, int hold_taken) {
