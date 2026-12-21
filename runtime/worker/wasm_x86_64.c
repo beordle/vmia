@@ -4843,6 +4843,8 @@ static const char *mount_file_systems(WasmProcess *self) {
                                       wasm_image_range_read_cb, NULL, &src);
         if (wasm_hostfs_is_available()) {
             kernel_image_block_cache_set_limit(&worker.image_cache, 1024u * 1024u);
+        } else {
+            kernel_image_block_cache_set_limit(&worker.image_cache, 16u << 20);
         }
         worker.image_lazy = 1;
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";

@@ -14,6 +14,8 @@ enum {
     NOMMU_BACKING_OBJECT = 2,
     IMAGE_OBJ_CACHE_MAX = 512,
     IMAGE_OBJ_FILE_MAX = 256u << 20,
+    IMAGE_OBJ_IDLE_CAP = 64u << 20,
+    IMAGE_OBJ_PARTIAL_MIN = 4u << 20,
 };
 
 typedef struct {
@@ -21,26 +23,56 @@ typedef struct {
     uint64_t ino;
     uint64_t size;
     WasmObject *object;
+    uint8_t is_exec;
 } ImageObjEntry;
 
 static KernelMutex image_obj_lock;
 static ImageObjEntry image_obj_cache[IMAGE_OBJ_CACHE_MAX];
 static size_t image_obj_count;
+static uint64_t image_obj_total_bytes;
+
+static void imagefs_evict_idle_nonexec(void) {
+    WasmObject *evict[64];
+    size_t nevict = 0;
+    kernel_mutex_lock(&image_obj_lock);
+    if (image_obj_total_bytes > IMAGE_OBJ_IDLE_CAP) {
+        size_t kept = 0;
+        for (size_t i = 0; i < image_obj_count; ++i) {
+            if (!image_obj_cache[i].is_exec && nevict < 64 &&
+                wasm_object_is_idle(image_obj_cache[i].object)) {
+                image_obj_total_bytes -= image_obj_cache[i].size;
+                evict[nevict++] = image_obj_cache[i].object;
+            } else {
+                image_obj_cache[kept++] = image_obj_cache[i];
+            }
+        }
+        image_obj_count = kept;
+    }
+    kernel_mutex_unlock(&image_obj_lock);
+    for (size_t i = 0; i < nevict; ++i) host_memory_close((int64_t)(uintptr_t)evict[i]);
+}
 
 // Lazily materializes an immutable imagefs file into a single shared 64 KiB-aligned WasmObject
 // so multiple processes mapping the same .so/.dll/data file share its read-only pages (lasting=1)
 // instead of duplicating every page into private per-process chunks.
-static WasmObject *imagefs_shared_object(const GuestFdResource *file, uint64_t *out_size) {
+static WasmObject *imagefs_shared_object(const GuestFdResource *file, uint64_t map_len, int is_exec,
+                                         uint64_t *out_size) {
     if (!kernel_imagefs_is_file(file) || !file->ops || !file->ops->stat || !file->ops->pread) return NULL;
     KernelStat status;
     if (file->ops->stat(file->metadata, &status) != 0 || status.size <= 0) return NULL;
     uint64_t file_size = (uint64_t)status.size;
     if (file_size > IMAGE_OBJ_FILE_MAX) return NULL;
+    // Avoid eagerly reading an entire huge data/archive/PE file when a caller only maps a small slice
+    // (e.g. Wine reading PE headers or Electron reading a small chunk of resources.asar).
+    if (!is_exec && file_size > IMAGE_OBJ_PARTIAL_MIN && map_len < file_size / 2) return NULL;
+
+    imagefs_evict_idle_nonexec();
 
     kernel_mutex_lock(&image_obj_lock);
     for (size_t i = 0; i < image_obj_count; ++i) {
         if (image_obj_cache[i].dev == status.dev && image_obj_cache[i].ino == status.ino &&
             image_obj_cache[i].size == file_size) {
+            if (is_exec) image_obj_cache[i].is_exec = 1;
             WasmObject *hit = image_obj_cache[i].object;
             kernel_mutex_unlock(&image_obj_lock);
             *out_size = file_size;
@@ -69,6 +101,7 @@ static WasmObject *imagefs_shared_object(const GuestFdResource *file, uint64_t *
     for (size_t i = 0; i < image_obj_count; ++i) {
         if (image_obj_cache[i].dev == status.dev && image_obj_cache[i].ino == status.ino &&
             image_obj_cache[i].size == file_size) {
+            if (is_exec) image_obj_cache[i].is_exec = 1;
             WasmObject *hit = image_obj_cache[i].object;
             kernel_mutex_unlock(&image_obj_lock);
             host_memory_close(handle);
@@ -78,8 +111,9 @@ static WasmObject *imagefs_shared_object(const GuestFdResource *file, uint64_t *
     }
     if (image_obj_count < IMAGE_OBJ_CACHE_MAX) {
         image_obj_cache[image_obj_count++] = (ImageObjEntry){
-            .dev = status.dev, .ino = status.ino, .size = file_size, .object = obj,
+            .dev = status.dev, .ino = status.ino, .size = file_size, .object = obj, .is_exec = (uint8_t)(is_exec != 0),
         };
+        image_obj_total_bytes += file_size;
         kernel_mutex_unlock(&image_obj_lock);
         *out_size = file_size;
         return obj;
@@ -169,7 +203,7 @@ static int64_t map_shared_file(MmFileMap *call, const GuestFdResource *file, con
     }
     if (args[2] & LINUX_PROT_WRITE) return -LINUX_ENODEV;
     uint64_t shared_size = 0;
-    WasmObject *shared_obj = imagefs_shared_object(file, &shared_size);
+    WasmObject *shared_obj = imagefs_shared_object(file, args[1], (args[2] & 4) != 0, &shared_size);
     if (shared_obj) {
         MmSource source = {
             .host_file = -1, .contents = shared_obj->bytes, .length = shared_size, .lasting = 1, .shared_no_write = 1,
@@ -224,7 +258,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
     }
 
     uint64_t shared_size = 0;
-    WasmObject *shared_obj = imagefs_shared_object(file, &shared_size);
+    WasmObject *shared_obj = imagefs_shared_object(file, args[1], (args[2] & 4) != 0, &shared_size);
     if (shared_obj) {
         NommuBacking backing = {
             .kind = NOMMU_BACKING_OBJECT,
