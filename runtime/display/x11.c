@@ -4678,3 +4678,29 @@ int x11_server_snapshot_restore(X11Server *srv, SnapshotReader *in, const X11Sna
     }
     return 0;
 }
+
+void x11_present_gpu_windows(X11Server *srv) {
+    if (!srv || !srv->hal.win_create || !srv->hal.win_present_gpu) return;
+    for (int i = 1; i < srv->win_hi; ++i) {
+        X11Window *w = &srv->windows[i];
+        if (!w->used || !w->mapped || !w->gpu_res || w->cls == 2) continue;
+        if (w->w <= 0 || w->h <= 0) continue;
+        if (!w->host_win_id && w->parent_id != X11_ROOT_WIN) {
+            int ox = 0, oy = 0;
+            X11Window *host = find_parent_host(srv, w, &ox, &oy);
+            if (host && host->host_win_id) {
+                uint32_t hwid = X11_WIN_ID_FLAG | (uint32_t)(i + 1);
+                HostPopupPlacement popup = {host->host_win_id, ox, oy};
+                HostWindowPolicy policy = {0};
+                if (srv->hal.win_create(srv->hal.ctx, hwid, w->w, w->h, "", 1, popup, policy) == 0) {
+                    w->host_win_id = hwid;
+                    w->gpu_pos_set = 0;
+                }
+            }
+        }
+        if (w->host_win_id) {
+            sync_gpu_window_pos(srv, w);
+            srv->hal.win_present_gpu(srv->hal.ctx, w->host_win_id, w->gpu_res, w->w, w->h, 1, 0);
+        }
+    }
+}
