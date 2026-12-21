@@ -2634,34 +2634,38 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
         (fmt >= 91u && fmt <= 109u) ||
         fmt == 122u;
     if (!vb_ok) buf_feats &= ~0x0040u;
-    // WebGPU core does not support 16-bit packed (4444/565/5551 = 1..8), 16-bit UNORM/SNORM
-    // (70..92), or ETC2/EAC/ASTC compressed (147..184) textures without optional features;
-    // advertise 0 image tiling features so Mesa Zink promotes/decompresses them to RGBA8.
-    if ((fmt >= 1u && fmt <= 8u) ||
-        (fmt >= 147u && fmt <= 184u) ||
-        fmt == 70u || fmt == 71u || fmt == 77u || fmt == 78u ||
-        fmt == 84u || fmt == 85u || fmt == 91u || fmt == 92u) {
+    // Advertise image tiling features only for formats natively mapped by vkFormatToWebGPU
+    // (so unsupported packed/scaled/3-channel/64-bit/ETC2/ASTC/16-bit-norm formats report 0,
+    // allowing Mesa Zink to promote them and dEQP-VK to skip unsupported formats cleanly).
+    int img_ok =
+        fmt == 9u || fmt == 10u || fmt == 13u || fmt == 14u ||
+        fmt == 16u || fmt == 17u || fmt == 20u || fmt == 21u ||
+        fmt == 37u || fmt == 38u || fmt == 41u || fmt == 42u || fmt == 43u ||
+        fmt == 44u || fmt == 50u || fmt == 51u || fmt == 57u ||
+        fmt == 64u || fmt == 68u ||
+        fmt == 74u || fmt == 75u || fmt == 76u ||
+        fmt == 81u || fmt == 82u || fmt == 83u ||
+        (fmt >= 95u && fmt <= 103u) ||
+        (fmt >= 107u && fmt <= 109u) ||
+        (fmt >= 122u && fmt <= 146u);
+    if (!img_ok) {
         p[0] = 0u;
         p[1] = 0u;
         p[2] = buf_feats;
         return;
     }
-    // WebGPU core forbids RENDER_ATTACHMENT on *SNORM textures (R8/RG8/RGB8/BGR8/RGBA8/BGRA8/ABGR8 SNORM).
+    // WebGPU core forbids RENDER_ATTACHMENT (and thus shader-based BLIT_DST) on *SNORM,
+    // E5B9G9R9_UFLOAT (123), and BC* compressed (131..146) textures.
     uint32_t img_feats = all;
-    if (fmt == 10u || fmt == 17u || fmt == 24u || fmt == 31u ||
-        fmt == 38u || fmt == 45u || fmt == 52u) {
-        img_feats &= ~0x0180u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT
+    if (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u)) {
+        img_feats &= ~0x0980u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT | BLIT_DST_BIT
     }
     // Vulkan spec forbids linear filtering (0x1000) and blending (0x0100) on integer formats (*_UINT / *_SINT).
     if (fmt == 13u || fmt == 14u || fmt == 20u || fmt == 21u ||
-        fmt == 27u || fmt == 28u || fmt == 34u || fmt == 35u ||
-        fmt == 41u || fmt == 42u || fmt == 48u || fmt == 49u ||
-        fmt == 55u || fmt == 56u || fmt == 62u || fmt == 63u ||
-        fmt == 68u || fmt == 69u || fmt == 74u || fmt == 75u ||
-        fmt == 81u || fmt == 82u || fmt == 88u || fmt == 89u ||
+        fmt == 41u || fmt == 42u || fmt == 68u ||
+        fmt == 74u || fmt == 75u || fmt == 81u || fmt == 82u ||
         fmt == 95u || fmt == 96u || fmt == 98u || fmt == 99u ||
-        fmt == 101u || fmt == 102u || fmt == 104u || fmt == 105u ||
-        fmt == 107u || fmt == 108u) {
+        fmt == 101u || fmt == 102u || fmt == 107u || fmt == 108u) {
         img_feats &= ~0x1100u;
     }
     p[0] = img_feats; // linearTilingFeatures
