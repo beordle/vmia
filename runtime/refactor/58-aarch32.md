@@ -1,8 +1,8 @@
 # 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
-状态：第 0 步（拆 compat 层，4.1 节）与 ARM EABI 的系统调用表（4.2 节）已做；其余是调研，写怎么做、
-复用什么、分几步。照 57-ia32.md 的
-路子来：IA-32 怎么接进 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
+状态：已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
+ABI 层与信号帧（5.1 节）；还没接进 worker，VFP/NEON 没有做。照 57-ia32.md 的路子来：IA-32 怎么接进
+x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
 
@@ -86,6 +86,83 @@ ARMv8 定义了 AArch32 寄存器在 AArch64 寄存器上的位置，arm64 Linux
 AArch64 前端：`lift.c` 2210 行，`advsimd.c` 2081 行，`decode.c` 392 行。AArch32 的整数部分要同时覆盖
 A32 和 T32 两种编码，条件执行也多一层，估计 4000–6000 行；VFP/NEON 主要是解码，再接到已有的语义上，
 估计 2000–3000 行。
+
+### 3.4 已经做了的：整数前端（A32 和 T32）
+
+代码在 `arch/aarch32/`（`lift.c` 共用的语义和块循环，`decode_a32.c`、`decode_t32.c` 两种编码，
+`guest.c` 的 `aarch32_ir_guest` 和 DSP 辅助函数），编进 `sources.txt` 的 `[ir-aarch64]` 段：AArch64
+前端在哪里，它就在哪里。`arch/aarch64` 对它一无所知，只多了状态里的几个字段和保存/加载。
+
+**状态。** `AArch64CpuState` 只加了 AArch64 没有位置的东西：`tpidrro_el0`（TPIDRURO，MRC p15 c13 c0 3；
+TPIDRURW 就是 `tpidr_el0`）、`aarch32`（线程在 AArch32 里时为 1）、`ge`（GE[3:0]）、`q`，另有一个保留字。
+R0–R12 是 `x[0..12]` 的低半，高半保持 0；SP 是 `x[13]`，LR 是 `x[14]`；NZCV 就是 `n/z/c/v`。T 位和
+ITSTATE 没有单独的字段，都在 pc 里（见下）。槽位宏 `AARCH64_SLOT_TPIDRRO/GE/Q`；状态布局变了，
+`IR_JIT_SHARE_DISK_VERSION` 从 9 升到 10。
+
+**`GuestContext` 里的样子**（信号帧、快照、调试器用它）：`aarch32` 时 `pstate` 是 arm64 Linux 给 compat
+任务的 CPSR：M[4:0] = 0x10（User，带 `PSR_MODE32_BIT`），T 在第 5 位，IT[1:0] 在 26:25、IT[7:2] 在 15:10，
+GE 在 19:16，Q 在 27，NZCV 在 31:28；`pc` 是不带 T 位的地址。`aarch64_cpu_state_save` 这样写，
+`aarch64_cpu_state_load` 见到第 4 位就切到 AArch32（重新拼出带 T 和 ITSTATE 的键），否则是 AArch64。
+`tpidrro_el0` 不在 `GuestContext` 里，留在 CPU 状态。
+
+**入口和块的键。** `aarch32_lift_block(b, key, src, options)`，签名同 `aarch64_lift_block`。键
+（`arch/aarch32/lift.h` 的 `aarch32_key`）= 地址 | T（第 0 位，和交互工作地址一样）| ITSTATE << 32
+（只在 Thumb、且下一条在 IT 块里时非 0）。按 pc 记块的 JIT 因此自然把 ARM 块、Thumb 块、IT 块中间
+开始的块分开，块可以停在 IT 块中间，信号也能精确地打断在 IT 块里（指令的 `insn_pc` 就是它的键）。
+块读写 64 位槽里的 32 位值，出口的 pc 都是带 T（和 ITSTATE）的键。`b->compat = 1`；`ranges` 是真实地址。
+
+**条件执行。** 只写寄存器和标志的指令用 select（新值、旧值）；访存、间接跳转、系统指令在开头
+`EXIT_IF(!cond)` 跳到下一条的键；条件 B 用 `ir_term_branch`。A32 的 cond 字段和 T32 的 IT 块走同一套。
+
+**覆盖的指令**（用户态整数部分）：带移位器和进位输出的全部数据处理（含 RRX、按寄存器移位、写 PC 的
+ALU 指令和交互工作）、ADC/SBC/RSC；MUL/MLA/MLS/UMULL/SMULL/UMLAL/SMLAL/UMAAL；SMULxy/SMLAxy/SMULWy/
+SMLAWy/SMLALxy/SMUAD/SMUSD/SMLAD/SMLSD/SMLALD/SMLSLD/SMMUL/SMMLA/SMMLS（含 R）；SDIV/UDIV（除以 0 得 0，
+如 Linux 所设）；CLZ/RBIT/REV/REV16/REVSH；UBFX/SBFX/BFI/BFC；UXT*/SXT*（含 A 和 16 形式）、PKHBT/PKHTB；
+SSAT/USAT/SSAT16/USAT16、QADD/QSUB/QDADD/QDSUB（Q）；并行加减六族（S/Q/SH/U/UQ/UH × ADD16/ASX/SAX/
+SUB16/ADD8/SUB8，GE）、SEL、USAD8/USADA8（这些在纯函数辅助 `aarch32_dsp` 里，结果 | GE<<32 | Q<<36）；
+MOVW/MOVT；全部寻址方式的 LDR/STR（B/H/SB/SH/D；LDRT 等非特权形式在 EL0 与普通形式相同）、LDM/STM 四种、PUSH/POP（含 PC 和交互
+工作）；LDREX/STREX（B/H/D）、LDA/STL/LDAEX/STLEX、CLREX——复用 AArch64 的独占监视器（同一组槽，
+STREX 用 CMPXCHG）；B/BL/BX/BLX（立即数和寄存器）、CBZ/CBNZ、TBB/TBH、IT；读 PC（A32 +8，T32 +4，
+ADR/LDR 字面量等按 ARM ARM 取 Align(PC,4)）；MRS/MSR APSR；DMB/DSB/ISB 以及 CP15 的三个屏障；
+SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3；NOP、YIELD 等提示，PLD/PLI。
+
+**出口。** SVC 和 AArch64 的一样作为系统调用离开块，pc 是它后面那条的键。DSB/ISB 照 `IrGuest.code_sync_offset`
+的协议：`sync_hi` 非 0 时离开块到下一条（`cacheflush` 调用要像 IC IVAU 一样扩大 `sync_nlo/sync_hi`，
+这在系统调用那边做）。BKPT 是 `IR_TRAP_BREAKPOINT`，pc 是下一条的键（同 BRK）；UDF 和未定义的编码是
+`IR_TRAP_ILLEGAL`，info 是编码。LDRD/LDM 用 `IR_MEM_ALIGNED` 的 32 位访问；STRD/STM 先查地址低两位，
+不对齐时 `IR_TRAP_GENERAL`。跳到第 1 位为 1 的 A32 地址（BX）也是 `IR_TRAP_GENERAL`（PC 对齐错误）：
+引擎要把两者都报成 SIGBUS（BUS_ADRALN），和 qemu-arm 一致。
+
+**没做的。**
+- VFP 和 Advanced SIMD（含其载入/存储和 VMRS/VMSR）现在一律 `IR_TRAP_UNIMPLEMENTED`（客户看到 SIGILL）。
+  第 3 步接 `advsimd.c`。
+- kuser helpers（0xffff0fa0 等）：属于内存布局和系统调用一侧；`MRRC` 读 CNTVCT 也还是 SIGILL。
+- SETEND（大端数据）、CPS 等特权编码是未定义。
+- STREX 不论监视器是否打开都做一次 CMPXCHG 访问（与 AArch64 的 STXR 一样）：监视器关着、地址又不可写时
+  会报 SEGV，而 qemu 先看监视器。架构允许两种行为。
+- 块不可重定位（`relocatable = 0`）；没有 superblock、`stop_at_call`。
+- 还没接进 worker（ELF 加载、`svc` 入口、信号帧在第 4、5 节）；arm64 宿主的 IR JIT（`emit_aarch64.c`）
+  和 WebAssembly 没跑过 AArch32 块。
+
+**测试**（check X，`tests/arch/aarch32/`，`sh tests/arch/run.sh aarch32`）。神谕是 qemu-arm（`-cpu max`）：
+`a32_oracle.c` 由 zig 编成 `arm-linux-musleabihf` 静态程序，把每个用例的代码页、数据页、寄存器和 APSR
+装好，经入口桩跳进片段（ARM 或 Thumb），片段末尾的桩保存寄存器、APSR 和数据页；信号记下帧里的寄存器。
+`test_a32_diff.c` 生成同一批用例：手挑的（读 PC、TLS、RRX、屏障、UDF、BKPT、VFP/NEON 陷阱、缺页、
+LDRD 不对齐、跳到不对齐的 A32 地址、IT 块中间缺页、MRS/MSR）加上按指令族随机生成的编码（随机寄存器、
+特殊值、NZCV/Q/GE、条件、IT 块、内存基址、分支和交互工作、独占、TBB/TBH、CBZ），每个用例经
+`aarch32_lift_block` 跑四遍：IR 解释器（优化和不优化）、x86-64 IR JIT、每块一条指令（块从 IT 块中间开始）；
+比较 r0–r14、NZCV/Q/GE、数据页，或信号、信号的 pc、T 和 IT。另有不经 qemu 的出口检查（SVC 是系统调用、
+IT 块里的 SVC、ISB 的代码同步、块停在 IT 中间时键里的 ITSTATE、`GuestContext` 里 CPSR 的保存和加载）。qemu-arm 或 zig 不在时说 SKIPPED。
+片段把地址算到 qemu 自己映射的地方（它的程序、栈）时，这里缺页而 qemu 不缺：这样的运行记为"不确定"，
+不算失败（qemu 的 /proc/self/maps 由神谕在最后写出）。
+
+结果：默认（种子 0x41334132，400 轮）10817 个用例、43268 次比较、0 处不一致，3 秒多；另用种子 1–23、
+每个 800 轮（每个约 21600 个用例）跑过，全部 0 处不一致，每个种子 0–12 次"不确定"。
+变异检查（每次改 `lift.c` 一处再跑默认的测试）：LSL #imm 的进位取错一位 → 160 处不一致；A32 读 PC 改成
++4 → 580 处；ROR #imm 的进位取第 0 位 → 64 处；ITSTATE 不前进 → 出口检查失败。
+
+和 qemu 对齐时修掉的不是前端的错，而是测试的：qemu 把"应为 0"字段不为 0 的编码（MOV/MVN 的 Rn、比较的
+Rd、SMULxy 的 Ra、扩展指令的第 9:8 位）当作未定义，生成器只生成合法的编码。
 
 ## 4. 系统调用：把 compat 层拆成"通用"和"各架构"
 
@@ -277,7 +354,7 @@ AArch32 不能直接复用这个文件：
 | 0 | 拆 compat 层：通用部分加 IA-32 的表，不改行为 | 现有 IA-32 测试全部照旧通过 |
 | 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | zig 编译的 `arm-linux-musleabihf` 静态 hello，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
 | 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
-| 3 | VFP 和 NEON，接 advsimd 的语义 | `simd` 测试的 arm 版和 qemu 一致；IR 指令对拍（同 check X）扩展到 AArch32 |
+| 3 | VFP 和 NEON，接 advsimd 的语义 | `simd` 测试的 arm 版和 qemu 一致；`tests/arch/aarch32/test_a32_diff.c`（已有，整数部分）扩展到 VFP/NEON |
 | 4 | ptrace 视图、剩下的 compat 调用 | crash_dump32 能抓 32 位进程的栈 |
 | 5 | arm64 ReDroid 恢复成 `zygote64_32` | dex2oat 能预编译应用，量冷启动；`armeabi-v7a` 应用能跑 |
 
