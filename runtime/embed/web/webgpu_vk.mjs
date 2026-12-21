@@ -1064,6 +1064,7 @@ export class WebGPUVk {
     const img = this.#images.get(imgId);
     if (!buf || !img) return -22;
     const isStencilOnlyCopy = (mipLevel & (1 << 24)) !== 0;
+    const isD16DepthCopy = (mipLevel & (1 << 26)) !== 0;
     const rawMip = (mipLevel & 0xFFFFFF) >>> 0;
     if (isStencilOnlyCopy) {
       if (!img.format.includes('stencil')) return 0;
@@ -1083,7 +1084,7 @@ export class WebGPUVk {
       return 0;
     }
     if (img.format.startsWith('depth')) {
-      return this.#uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX >>> 0, dstY >>> 0, dstZ >>> 0, rawMip);
+      return this.#uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX >>> 0, dstY >>> 0, dstZ >>> 0, rawMip, isD16DepthCopy);
     }
     if (img.sampleCount > 1) {
       // WebGPU forbids COPY_DST on multisampled textures; upload to a 1x staging texture and
@@ -3659,7 +3660,7 @@ export class WebGPUVk {
     return 0;
   }
 
-  #uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX, dstY, dstZ, mipLevel) {
+  #uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX, dstY, dstZ, mipLevel, isD16DepthCopy = false) {
     if (!buf.shadow || width <= 0 || height <= 0) return 0;
     const mip = Math.min(mipLevel, Math.max(0, (img.mipLevelCount || 1) - 1));
     const layer = Math.min(dstZ, Math.max(0, (img.arrayLayers || 1) - 1));
@@ -3670,9 +3671,10 @@ export class WebGPUVk {
     if (w <= 0 || h <= 0) return 0;
     let f32Data;
     if (img.format === 'depth32float' || img.format === 'depth32float-stencil8') {
-      const bpp = img.format === 'depth32float-stencil8' ? 8 : 4;
+      // Vulkan VkBufferImageCopy copies only the depth aspect (4B f32/px), never interleaved stencil.
+      const bpp = 4;
       const bpr = Math.max(bytesPerRow || 0, width * bpp);
-      if (bpp === 4 && bpr === w * 4 && w * h * 4 <= buf.shadow.byteLength) {
+      if (bpr === w * 4 && w * h * 4 <= buf.shadow.byteLength) {
         f32Data = buf.shadow.subarray(0, w * h * 4);
       } else {
         const out = new Float32Array(w * h);
@@ -3686,7 +3688,7 @@ export class WebGPUVk {
         }
         f32Data = new Uint8Array(out.buffer);
       }
-    } else if (img.format === 'depth16unorm') {
+    } else if (img.format === 'depth16unorm' || isD16DepthCopy) {
       const bpr = Math.max(bytesPerRow || 0, width * 2);
       const out = new Float32Array(w * h);
       const dv = new DataView(buf.shadow.buffer, buf.shadow.byteOffset, buf.shadow.byteLength);

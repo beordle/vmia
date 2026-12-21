@@ -4033,7 +4033,12 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             vk_memcpy(&ed, r + 52, 4);
             if (ew) w = ew;
             if (eh) h = eh;
-            uint32_t eff_bpp = (aspect_mask == 4u && dst->format >= 127u && dst->format <= 130u) ? 1u : bpp;
+            // Per Vulkan spec, VkBufferImageCopy copies a single depth or stencil aspect:
+            // STENCIL_BIT -> 1B/px; D16_UNORM_S8_UINT (128) DEPTH_BIT -> 2B/px; D32_SFLOAT_S8_UINT (130) DEPTH_BIT -> 4B/px.
+            uint32_t eff_bpp = bpp;
+            if (aspect_mask == 4u && dst->format >= 127u && dst->format <= 130u) eff_bpp = 1u;
+            else if (aspect_mask == 2u && dst->format == 128u) eff_bpp = 2u;
+            else if (aspect_mask == 2u && dst->format == 130u) eff_bpp = 4u;
             if (dst->format >= 131u && dst->format <= 146u) {
                 uint32_t blk_bytes = (dst->format <= 134u || dst->format == 139u || dst->format == 140u) ? 8u : 16u;
                 uint32_t bw = ((row_len ? row_len : w) + 3u) / 4u;
@@ -4048,6 +4053,7 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             if (nlayers == 0u || nlayers > 256u) nlayers = 1u;
         }
         uint32_t is_stencil_copy = (aspect_mask == 4u && dst->format >= 127u && dst->format <= 130u) ? (1u << 24) : 0u;
+        uint32_t is_d16_depth_copy = (aspect_mask == 2u && dst->format == 128u) ? (1u << 26) : 0u;
         uint32_t rows_per_img = (dst->format >= 131u && dst->format <= 146u)
             ? (((img_h ? img_h : h) + 3u) / 4u)
             : (img_h ? img_h : h);
@@ -4065,7 +4071,7 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             op->img_dst_x = dst_x;
             op->img_dst_y = dst_y;
             op->img_dst_z = dst_z + layer;
-            op->img_mip = mip | is_stencil_copy;
+            op->img_mip = mip | is_stencil_copy | is_d16_depth_copy;
         }
     }
 }
