@@ -214,63 +214,196 @@ int wasm_space_init(WasmSpace *space, size_t page_size) {
 #ifdef __wasm_atomics__
 // Zig's wasm32-wasi emmalloc only enables internal locking under __EMSCRIPTEN_PTHREADS__,
 // leaving malloc/free/realloc completely unsynchronized in -pthread -matomics builds.
-// Override the standard libc heap entrypoints (resolved before libc.a via --allow-multiple-definition)
-// and serialize all calls into emmalloc_* across M:N workers with a reentrant mutex.
-extern void *emmalloc_malloc(size_t size);
-extern void *emmalloc_calloc(size_t nmemb, size_t size);
-extern void *emmalloc_realloc(void *ptr, size_t size);
-extern void emmalloc_free(void *ptr);
-extern void *emmalloc_memalign(size_t alignment, size_t size);
+// Provide a self-contained thread-safe segregated free-list allocator on top of
+// wasm_memory_fresh() so libc.a's emmalloc.o is never pulled in.
+enum {
+    HEAP_HDR_BYTES = 16,
+    HEAP_MAGIC_DIRECT = 0x564D4850u,
+    HEAP_MAGIC_ALIGNED = 0x564D414Cu,
+    HEAP_LARGE_BIN = 0xFFFFFFFFu,
+    HEAP_SLAB_BYTES = 1u << 20,
+};
+
+typedef struct HeapBlock {
+    uint32_t size;
+    uint32_t bin;
+    struct HeapBlock *next;
+    uint32_t magic;
+} HeapBlock;
+_Static_assert(sizeof(HeapBlock) == HEAP_HDR_BYTES, "HeapBlock must be 16 bytes for max_align_t");
+
+static const uint32_t heap_bin_sizes[] = {
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144,
+};
+enum { HEAP_NUM_BINS = (int)(sizeof(heap_bin_sizes) / sizeof(heap_bin_sizes[0])) };
 
 static KernelMutex heap_lock;
-static _Thread_local int heap_lock_depth;
+static HeapBlock *heap_bins[HEAP_NUM_BINS];
+static HeapBlock *heap_large_free;
+static unsigned char *heap_slab_cur;
+static size_t heap_slab_rem;
 
-static inline void heap_enter(void) {
-    if (heap_lock_depth++ == 0) kernel_mutex_lock(&heap_lock);
+static int heap_find_bin(size_t size) {
+    for (int i = 0; i < HEAP_NUM_BINS; ++i)
+        if (size <= heap_bin_sizes[i]) return i;
+    return -1;
 }
-static inline void heap_leave(void) {
-    if (--heap_lock_depth == 0) kernel_mutex_unlock(&heap_lock);
+
+static void *heap_alloc_locked(size_t size) {
+    if (size == 0) size = 16;
+    int b = heap_find_bin(size);
+    if (b >= 0) {
+        HeapBlock *blk = heap_bins[b];
+        if (blk) {
+            heap_bins[b] = blk->next;
+            blk->next = NULL;
+            return (unsigned char *)blk + HEAP_HDR_BYTES;
+        }
+        size_t need = HEAP_HDR_BYTES + (size_t)heap_bin_sizes[b];
+        if (heap_slab_rem < need) {
+            size_t slab = need > HEAP_SLAB_BYTES ? need : HEAP_SLAB_BYTES;
+            unsigned char *fresh = wasm_memory_fresh(slab);
+            if (!fresh) {
+                fresh = wasm_memory_fresh(need);
+                if (!fresh) return NULL;
+                slab = need;
+            }
+            heap_slab_cur = fresh;
+            heap_slab_rem = slab;
+        }
+        blk = (HeapBlock *)heap_slab_cur;
+        heap_slab_cur += need;
+        heap_slab_rem -= need;
+        blk->size = heap_bin_sizes[b];
+        blk->bin = (uint32_t)b;
+        blk->next = NULL;
+        blk->magic = HEAP_MAGIC_DIRECT;
+        return (unsigned char *)blk + HEAP_HDR_BYTES;
+    }
+
+    // Large allocation (> 256 KiB): first-fit within 2x size from recycled large blocks.
+    size_t want = (size + 15u) & ~(size_t)15u;
+    if (want < size) return NULL;
+    HeapBlock **pp = &heap_large_free;
+    while (*pp) {
+        HeapBlock *blk = *pp;
+        if (blk->size >= want && blk->size <= want * 2u) {
+            *pp = blk->next;
+            blk->next = NULL;
+            return (unsigned char *)blk + HEAP_HDR_BYTES;
+        }
+        pp = &blk->next;
+    }
+    size_t total = HEAP_HDR_BYTES + want;
+    if (total < want) return NULL;
+    unsigned char *fresh = wasm_memory_fresh(total);
+    if (!fresh) return NULL;
+    size_t actual = ((total + 65535u) & ~(size_t)65535u) - HEAP_HDR_BYTES;
+    HeapBlock *blk = (HeapBlock *)fresh;
+    blk->size = (uint32_t)actual;
+    blk->bin = HEAP_LARGE_BIN;
+    blk->next = NULL;
+    blk->magic = HEAP_MAGIC_DIRECT;
+    return fresh + HEAP_HDR_BYTES;
+}
+
+static HeapBlock *heap_block_of(void *ptr) {
+    unsigned char *p = (unsigned char *)ptr;
+    uint32_t tag = *(uint32_t *)(p - 4);
+    if (tag == HEAP_MAGIC_DIRECT) return (HeapBlock *)(p - HEAP_HDR_BYTES);
+    if (tag == HEAP_MAGIC_ALIGNED) {
+        uint32_t off = *(uint32_t *)(p - 8);
+        return (HeapBlock *)(p - off);
+    }
+    return NULL;
+}
+
+static void heap_free_locked(void *ptr) {
+    if (!ptr) return;
+    HeapBlock *blk = heap_block_of(ptr);
+    if (!blk || blk->magic != HEAP_MAGIC_DIRECT) return;
+    if (blk->bin < (uint32_t)HEAP_NUM_BINS) {
+        blk->next = heap_bins[blk->bin];
+        heap_bins[blk->bin] = blk;
+    } else if (blk->bin == HEAP_LARGE_BIN) {
+        blk->next = heap_large_free;
+        heap_large_free = blk;
+    }
 }
 
 void *malloc(size_t size) {
-    heap_enter();
-    void *p = emmalloc_malloc(size);
-    heap_leave();
+    kernel_mutex_lock(&heap_lock);
+    void *p = heap_alloc_locked(size);
+    kernel_mutex_unlock(&heap_lock);
     return p;
 }
+
 void *calloc(size_t nmemb, size_t size) {
-    heap_enter();
-    void *p = emmalloc_calloc(nmemb, size);
-    heap_leave();
+    if (nmemb && size > (size_t)-1 / nmemb) return NULL;
+    size_t total = nmemb * size;
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
     return p;
 }
-void *realloc(void *ptr, size_t size) {
-    heap_enter();
-    void *p = emmalloc_realloc(ptr, size);
-    heap_leave();
-    return p;
-}
+
 void free(void *ptr) {
     if (!ptr) return;
-    heap_enter();
-    emmalloc_free(ptr);
-    heap_leave();
+    kernel_mutex_lock(&heap_lock);
+    heap_free_locked(ptr);
+    kernel_mutex_unlock(&heap_lock);
 }
+
+void *realloc(void *ptr, size_t size) {
+    if (!ptr) return malloc(size);
+    if (size == 0) {
+        free(ptr);
+        return NULL;
+    }
+    kernel_mutex_lock(&heap_lock);
+    HeapBlock *blk = heap_block_of(ptr);
+    if (!blk) {
+        kernel_mutex_unlock(&heap_lock);
+        return NULL;
+    }
+    size_t avail = blk->size - (size_t)((unsigned char *)ptr - ((unsigned char *)blk + HEAP_HDR_BYTES));
+    if (size <= avail) {
+        kernel_mutex_unlock(&heap_lock);
+        return ptr;
+    }
+    void *fresh = heap_alloc_locked(size);
+    if (fresh) {
+        memcpy(fresh, ptr, avail);
+        heap_free_locked(ptr);
+    }
+    kernel_mutex_unlock(&heap_lock);
+    return fresh;
+}
+
 void *aligned_alloc(size_t alignment, size_t size) {
-    heap_enter();
-    void *p = emmalloc_memalign(alignment, size);
-    heap_leave();
-    return p;
+    if (alignment <= 16) return malloc(size);
+    if ((alignment & (alignment - 1)) != 0) return NULL;
+    size_t extra = alignment + 16u;
+    if (size > (size_t)-1 - extra) return NULL;
+    unsigned char *raw = malloc(size + extra);
+    if (!raw) return NULL;
+    uintptr_t base = (uintptr_t)raw;
+    uintptr_t aligned = (base + 16u + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
+    unsigned char *out = (unsigned char *)aligned;
+    uint32_t off = (uint32_t)(aligned - (base - HEAP_HDR_BYTES));
+    *(uint32_t *)(out - 8) = off;
+    *(uint32_t *)(out - 4) = HEAP_MAGIC_ALIGNED;
+    return out;
 }
+
 int posix_memalign(void **memptr, size_t alignment, size_t size) {
-    if (!memptr || alignment < sizeof(void *) || (alignment & (alignment - 1))) return LINUX_EINVAL;
-    heap_enter();
-    void *p = emmalloc_memalign(alignment, size);
-    heap_leave();
+    if (!memptr || alignment < sizeof(void *) || (alignment & (alignment - 1)) != 0) return LINUX_EINVAL;
+    void *p = aligned_alloc(alignment, size);
     if (!p && size) return LINUX_ENOMEM;
     *memptr = p;
     return 0;
 }
+
 void *__libc_malloc(size_t size) { return malloc(size); }
 void *__libc_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
 void __libc_free(void *ptr) { free(ptr); }
