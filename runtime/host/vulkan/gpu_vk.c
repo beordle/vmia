@@ -3661,6 +3661,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         pc_dirty = 0;
                     }
                     c->cmd_dispatch(cb, d.gx ? d.gx : 1, d.gy ? d.gy : 1, d.gz ? d.gz : 1);
+                    if (c->cmd_barrier) {
+                        VkMemoryBarrier mb = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = 0x00000040u, // VK_ACCESS_SHADER_WRITE_BIT
+                            .dstAccessMask = 0x00000020u | 0x00000004u | 0x00000002u, // SHADER_READ | VERTEX_ATTR | INDEX
+                        };
+                        c->cmd_barrier(cb, 0x00000800u, // VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                       0x00000004u | 0x00000008u | 0x00000080u | 0x00000800u, // VERTEX_INPUT|VS|FS|COMPUTE
+                                       0, 1, &mb, 0, NULL, 0, NULL);
+                    }
                 }
             } else if (g_vk_trace && hdr.op != VMIA_GPU_CMD_SET_RENDER_PIPELINE &&
                        hdr.op != VMIA_GPU_CMD_SET_VERTEX_BUFFER && hdr.op != VMIA_GPU_CMD_SET_VERTEX_BUFFER_OFFSET &&

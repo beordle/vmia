@@ -1354,6 +1354,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_ptr_fn_vec4 = need_fn_ptrs ? next_id++ : 0;
 
     SpvVal *ssa_vals = calloc(ssa_cap, sizeof(SpvVal));
+    uint8_t buf_is_writable[VMIA_VK_MAX_BUFFERS];
+    memset(buf_is_writable, 0, sizeof(buf_is_writable));
     SpvBuf extra_consts = {0};
     SpvBuf extra_decs = {0};
     SpvBuf fn_vars = {0};
@@ -1817,6 +1819,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         }
         for (uint32_t bi = 0; bi < mod->binding_count; ++bi) {
             const AirBindingDesc *b = &mod->bindings[bi];
+            if (b->kind == AIR_BIND_BUFFER && b->addr_space == 1u) {
+                buf_is_writable[b->location_index & 15u] = 1u;
+            }
             if (b->arg_index == UINT32_MAX || ssa_base_arg + b->arg_index >= ssa_cap || !ssa_vals) continue;
             uint32_t slot_val = (uint32_t)(ssa_base_arg + b->arg_index);
             if (b->kind == AIR_BIND_BUFFER) {
@@ -1879,7 +1884,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     // early returns, discard_fragment, irreducible CFGs) with guaranteed SPIR-V 1.3 validity.
     uint32_t entry_scalar = cur_scalar;
     uint32_t entry_vec4 = cur_vec4;
-    uint32_t cur_ptr = 0;
+    uint32_t cur_ptr = 0; (void)cur_ptr;
     uint32_t cur_bool_cond = 0;
     SpvVal ret_val;
     memset(&ret_val, 0, sizeof(ret_val));
@@ -2387,24 +2392,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->translated_insts++;
                 }
             } else if (ins->op == AIR_OP_STORE && has_buf && stage == AIR_FUNC_KERNEL) {
+                // Only emit OpStore to a verified writable device (addr_space == 1) SSBO pointer.
+                // Never fall back to cur_ptr or buffer(0) for threadgroup/alloca/constant pointers,
+                // which would corrupt read-only constant/vertex ring buffers shared with graphics passes.
                 const SpvVal *pv = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
-                uint32_t ptr_id = (pv && pv->kind == SPV_VAL_PTR && pv->spv_id &&
-                                   (!use_cfg || pv->def_bb == cur_bb_tag)) ? pv->spv_id : cur_ptr;
-                if (!ptr_id) {
-                    ptr_id = next_id++;
-                    spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
-                    spv_push(&body, id_ptr_ssbo_f32);
-                    spv_push(&body, ptr_id);
-                    spv_push(&body, id_var_ssbo);
-                    spv_push(&body, id_c_u32_zero);
-                    spv_push(&body, id_c_u32_zero);
-                    cur_ptr = ptr_id;
+                int slot_ok = (pv && pv->kind == SPV_VAL_PTR && pv->spv_id &&
+                               (!use_cfg || pv->def_bb == cur_bb_tag) &&
+                               pv->res_slot >= 0 && pv->res_slot < VMIA_VK_MAX_BUFFERS &&
+                               (mod->binding_count == 0 || buf_is_writable[pv->res_slot]));
+                if (slot_ok) {
+                    const SpvVal *vv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
+                    uint32_t val_id = spv_as_f32(&ctx, vv, cur_scalar);
+                    spv_op(&body, SPV_OP_STORE, 3);
+                    spv_push(&body, pv->spv_id);
+                    spv_push(&body, val_id);
                 }
-                const SpvVal *vv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
-                uint32_t val_id = spv_as_f32(&ctx, vv, cur_scalar);
-                spv_op(&body, SPV_OP_STORE, 3);
-                spv_push(&body, ptr_id);
-                spv_push(&body, val_id);
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_CAST) {
                 const SpvVal *sv = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
