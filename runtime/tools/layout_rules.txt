@@ -67,6 +67,8 @@ vendored third_party/zstd/lib
 # compiled through vmia/units/.
 vendored third_party/virglrenderer/src third_party/virglrenderer/vmia/generated
 from arch/aarch64: arch/aarch64 arch/ir arch/*.h abi third_party/softfloat3
+# The AArch32 front end runs over the AArch64 state and uses its lift interface (58-aarch32.md).
+from arch/aarch32: arch/aarch32 arch/aarch64/cpu_state.h arch/aarch64/lift.h arch/ir arch/*.h abi
 # The GDB server pokes guest memory for the debugger through the ptrace FOLL_FORCE path
 # (core/task/remote.h), so it may write a read-only page and read a guard page. The access needs a
 # host, so engine/shadow/gdb_rsp_remote.c, linked only by a build with one (sources.txt

@@ -57,6 +57,9 @@ target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_6
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
 target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 softfloat3 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
+# tests/arch/aarch32/test_*.c: the AArch32 front end (in ir-aarch64), run by the IR interpreter and
+# the x86-64 IR JIT against qemu-arm (test_a32_diff.c; run.sh builds its ARM oracle with zig).
+target arch-aarch32-tests: ir ir-aarch64 softfloat3 ir-emit-x86_64 abi test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -550,6 +553,11 @@ arch/x86_64/x87_math.c
 arch/aarch64/advsimd.c
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
+# AArch32 (A32, T32) code of compat programs over the same state (refactor/58-aarch32.md).
+arch/aarch32/lift.c
+arch/aarch32/decode_a32.c
+arch/aarch32/decode_t32.c
+arch/aarch32/guest.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and

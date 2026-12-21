@@ -276,9 +276,21 @@ void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env) {
 
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env) { s->env = env; }
 
+// The AArch32 CPSR bits (arm64 Linux's compat_psr): mode User with PSR_MODE32_BIT, T, Q, GE and
+// ITSTATE split in two.
+enum {
+    A32_PSR_USR = 0x10u,
+    A32_PSR_T = 1u << 5,
+    A32_PSR_Q = 1u << 27,
+};
+
 uint64_t aarch64_cpu_state_pstate(const AArch64CpuState *s) {
-    return (s->n ? AARCH64_FLAG_N : 0) | (s->z ? AARCH64_FLAG_Z : 0) |
-           (s->c ? AARCH64_FLAG_C : 0) | (s->v ? AARCH64_FLAG_V : 0);
+    uint64_t nzcv = (s->n ? AARCH64_FLAG_N : 0) | (s->z ? AARCH64_FLAG_Z : 0) |
+                    (s->c ? AARCH64_FLAG_C : 0) | (s->v ? AARCH64_FLAG_V : 0);
+    if (!s->aarch32) return nzcv;
+    uint32_t it = (uint32_t)(s->pc >> 32) & 0xffu;
+    return nzcv | A32_PSR_USR | ((s->pc & 1u) ? A32_PSR_T : 0) | (s->q ? A32_PSR_Q : 0) |
+           (uint64_t)(s->ge & 0xfu) << 16 | (uint64_t)(it & 3u) << 25 | (uint64_t)(it >> 2) << 10;
 }
 
 void aarch64_cpu_state_set_pstate(AArch64CpuState *s, uint64_t pstate) {
@@ -286,12 +298,16 @@ void aarch64_cpu_state_set_pstate(AArch64CpuState *s, uint64_t pstate) {
     s->z = (pstate & AARCH64_FLAG_Z) != 0;
     s->c = (pstate & AARCH64_FLAG_C) != 0;
     s->v = (pstate & AARCH64_FLAG_V) != 0;
+    if (s->aarch32) {
+        s->q = (pstate & A32_PSR_Q) != 0;
+        s->ge = (uint32_t)(pstate >> 16) & 0xfu;
+    }
 }
 
 void aarch64_cpu_state_save(const AArch64CpuState *s, GuestContext *ctx) {
     memcpy(ctx->x, s->x, sizeof s->x);
     ctx->sp = s->sp;
-    ctx->pc = s->pc;
+    ctx->pc = s->aarch32 ? (uint64_t)((uint32_t)s->pc & ~1u) : s->pc;
     ctx->pstate = aarch64_cpu_state_pstate(s);
     ctx->fpcr = s->fpcr;
     ctx->fpsr = s->fpsr;
@@ -301,7 +317,16 @@ void aarch64_cpu_state_save(const AArch64CpuState *s, GuestContext *ctx) {
 void aarch64_cpu_state_load(AArch64CpuState *s, const GuestContext *ctx) {
     memcpy(s->x, ctx->x, sizeof s->x);
     s->sp = ctx->sp;
-    s->pc = ctx->pc;
+    s->aarch32 = (ctx->pstate & A32_PSR_USR) != 0; // PSR_MODE32_BIT
+    if (s->aarch32) {
+        // The key of arch/aarch32/lift.h: the address, T in bit 0, ITSTATE in bits 32..39.
+        uint32_t it = (uint32_t)((ctx->pstate >> 25) & 3u) | (uint32_t)((ctx->pstate >> 10) & 0x3fu) << 2;
+        int thumb = (ctx->pstate & A32_PSR_T) != 0;
+        // An A32 address with bit 1 set stays so: its block is a PC alignment fault.
+        s->pc = ((uint32_t)ctx->pc & ~1u) | (thumb ? 1u | (uint64_t)it << 32 : 0);
+    } else {
+        s->pc = ctx->pc;
+    }
     aarch64_cpu_state_set_pstate(s, ctx->pstate);
     s->fpcr = ctx->fpcr;
     s->fpsr = ctx->fpsr;

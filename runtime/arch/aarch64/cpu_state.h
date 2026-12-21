@@ -59,6 +59,16 @@ typedef struct AArch64CpuState {
     // The code IC IVAU named since the IR JIT last took it (IrGuest.code_sync_offset): the NOT of
     // the lowest line, the end of the highest; 0, 0 for none.
     uint64_t sync_nlo, sync_hi;
+    // AArch32 (A32/T32) code of a compat program (arch/aarch32/, refactor/58-aarch32.md section 3)
+    // runs over this same state, as the architecture maps it: R0..R12 are the low halves of
+    // x[0..12] (the upper halves kept 0), SP is x[13], LR x[14]; NZCV are n, z, c, v. pc is then a
+    // key (arch/aarch32/lift.h): the address, the T bit in bit 0, ITSTATE in bits 32..39 when an
+    // instruction inside an IT block comes next. What AArch64 has no place for is here.
+    uint64_t tpidrro_el0; // TPIDRURO (MRC p15, 0, Rt, c13, c0, 3), set by the ARM set_tls call
+    uint32_t aarch32;     // 1 while the thread is in AArch32: pc is a key, save/load use the CPSR
+    uint32_t ge;          // APSR.GE[3:0] (parallel add/sub, SEL)
+    uint32_t q;           // APSR.Q, 0 or 1 (sticky saturation)
+    uint32_t a32_reserved;
     const AArch64CpuEnv *env;
 } AArch64CpuState;
 
@@ -80,6 +90,9 @@ typedef struct AArch64CpuState {
 #define AARCH64_SLOT_SCRATCH ((uint32_t)offsetof(AArch64CpuState, scratch))
 #define AARCH64_SLOT_SYNC_NLO ((uint32_t)offsetof(AArch64CpuState, sync_nlo))
 #define AARCH64_SLOT_SYNC_HI ((uint32_t)offsetof(AArch64CpuState, sync_hi))
+#define AARCH64_SLOT_TPIDRRO ((uint32_t)offsetof(AArch64CpuState, tpidrro_el0))
+#define AARCH64_SLOT_GE ((uint32_t)offsetof(AArch64CpuState, ge))
+#define AARCH64_SLOT_Q ((uint32_t)offsetof(AArch64CpuState, q))
 
 enum {
     AARCH64_HELPER_MRS = 0,
@@ -94,8 +107,14 @@ extern const IrGuest aarch64_ir_guest;
 
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env);
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env);
+// PSTATE as GuestContext keeps it: NZCV for AArch64; for AArch32 (s->aarch32) the CPSR as arm64
+// Linux gives a compat task: M[4:0] = 0x10 (User, PSR_MODE32_BIT), T at bit 5, IT[1:0] at 26:25
+// and IT[7:2] at 15:10, GE at 19:16, Q at 27, NZCV at 31:28.
 uint64_t aarch64_cpu_state_pstate(const AArch64CpuState *s);
 void aarch64_cpu_state_set_pstate(AArch64CpuState *s, uint64_t pstate);
+// Save writes the AArch32 CPSR into ctx->pstate and the address without the T bit into ctx->pc
+// when the state is AArch32; load switches the state to AArch32 (pc a key again, T, IT, GE, Q)
+// when bit 4 of ctx->pstate is set, else to AArch64. tpidrro_el0 is not in GuestContext.
 void aarch64_cpu_state_save(const AArch64CpuState *s, GuestContext *ctx);
 void aarch64_cpu_state_load(AArch64CpuState *s, const GuestContext *ctx);
 

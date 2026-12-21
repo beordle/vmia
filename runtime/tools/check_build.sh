@@ -63,7 +63,9 @@
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
 #    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
-#    other machines
+#    other machines. On x86-64 also the AArch32 front end (arch/aarch32/) against qemu-arm, through
+#    the IR interpreter and the x86-64 IR JIT (tests/arch/aarch32/test_a32_diff.c; it says SKIPPED
+#    without zig or qemu-arm)
 # J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
@@ -370,6 +372,7 @@ runtime/arch/x86_64/*               CJLRVX
 runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIJLX
+runtime/arch/aarch32/*              BDGIJLX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
@@ -1007,6 +1010,7 @@ check_X() {
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch32 "$out/X/aarch32" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
@@ -1018,6 +1022,7 @@ check_X() {
         # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
         # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
+        echo "    aarch32 front end against qemu-arm: skipped (it runs the x86-64 IR JIT: needs an x86-64 Linux host)"
         if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
