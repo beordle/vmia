@@ -272,6 +272,12 @@ size_t darwin_secinitd_handle_xpc(KernelTask *task, const DarwinHost *darwin,
     }
 
     const char *container_path = req_home[0] ? req_home : (home && home[0] ? home : "/Users/root");
+    if (task && task->process && task->process->files) {
+        (void)kernel_files_mkdir_path(task->process->files, container_path, 0755u);
+        char ctmp[300];
+        if (snprintf(ctmp, sizeof(ctmp), "%s/tmp", container_path) < (int)sizeof(ctmp))
+            (void)kernel_files_mkdir_path(task->process->files, ctmp, 0755u);
+    }
     char container_id[128] = "com.apple.app";
     if (task && task->process) {
         KernelDarwinEntitlements ent = {0};
@@ -296,17 +302,18 @@ size_t darwin_secinitd_handle_xpc(KernelTask *task, const DarwinHost *darwin,
     static const unsigned char kDummyProfile[16] = {0};
     DarwinXpcWriter xw = {.buf = (unsigned char *)out_buf, .cap = out_cap};
     darwin_xpc_write_header(&xw);
-    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 8u);
-    darwin_xpc_write_kv_i64(&xw, "SECINITD_REPLY_MESSAGE_VERSION_NUMBER_KEY", 2);
+    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 9u);
+    darwin_xpc_write_kv_u64(&xw, "SECINITD_MESSAGE_TYPE_KEY", 2u);
+    darwin_xpc_write_kv_u64(&xw, "SECINITD_REPLY_MESSAGE_VERSION_NUMBER_KEY", 2u);
     darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ID_KEY", container_id);
     darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ROOT_PATH_KEY", container_path);
-    darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ROOT_EXTENSION_KEY", "");
+    darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ROOT_EXTENSION_KEY", "vmia-container-ext");
     darwin_xpc_write_kv_data(&xw, "SECINITD_REPLY_MESSAGE_SANDBOX_PROFILE_DATA_KEY",
                              kDummyProfile, sizeof(kDummyProfile));
     darwin_xpc_write_kv_u64(&xw, "SECINITD_REPLY_MESSAGE_QTN_PROC_FLAGS_KEY", 0u);
     darwin_xpc_write_kv_bool(&xw, "SECINITD_REPLY_MESSAGE_REQUIRES_MIGRATION_KEY", 0);
     darwin_xpc_write_kv_empty_array(&xw, "SECINITD_REPLY_MESSAGE_TOKENS_KEY");
-    darwin_xpc_end_container(&xw, root, 8u);
+    darwin_xpc_end_container(&xw, root, 9u);
     return xw.overflow ? 0 : xw.pos;
 }
 

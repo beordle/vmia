@@ -4993,6 +4993,25 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return DARWIN_MACH_SEND_INVALID_DEST;
     }
     if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_REMOTE) {
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+            darwin->service_trace_enabled()) {
+            unsigned char rmsg[256];
+            size_t rcopy = sent < sizeof(rmsg) ? sent : sizeof(rmsg);
+            char rtr[360];
+            int rtn = snprintf(rtr, sizeof(rtr), "vmia darwin-remote-send pid=%d ch=%u id=0x%x sent=%u opt=0x%x ",
+                               task && task->process ? task->process->pid : 0, server->channel, id, sent, options);
+            if (!guest_copy_in(memory, send_address, rmsg, rcopy)) {
+                for (size_t ri = sizeof(DarwinMachHeader); ri < rcopy && rtn > 0 && (size_t)rtn + 4 < sizeof(rtr); ++ri) {
+                    unsigned char ch = rmsg[ri];
+                    if (ch >= 0x20 && ch < 0x7f) rtr[rtn++] = (char)ch;
+                    else if (ch == 0 && rtn > 0 && rtr[rtn - 1] != ' ') rtr[rtn++] = ' ';
+                }
+            }
+            if (rtn > 0 && (size_t)rtn + 2 < sizeof(rtr)) {
+                rtr[rtn++] = '\n';
+                darwin->trace_stderr(rtr, (size_t)rtn);
+            }
+        }
         DarwinMachHeader header = {.bits = bits, .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
         int result = darwin_mach_send_wait(task, darwin, server, send_address, header, options, (uint32_t)args[7]);
@@ -5123,6 +5142,31 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
             darwin_xpc_write_header(&w);
             size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 1u);
             darwin_xpc_write_kv_empty_array(&w, "events");
+            darwin_xpc_end_container(&w, root, 1u);
+            if (!w.overflow && sizeof(DarwinMachHeader) + w.pos + 52u <= DARWIN_BOOTSTRAP_MESSAGE_MAX) {
+                unsigned char rmsg[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                memset(rmsg, 0, sizeof(rmsg));
+                DarwinMachHeader hdr = {
+                    .bits = 18u << 8,
+                    .size = (uint32_t)(sizeof(DarwinMachHeader) + w.pos),
+                    .local_port = reply->name,
+                    .id = 0x20000000u, /* XPC_REPLY */
+                };
+                memcpy(rmsg, &hdr, sizeof(hdr));
+                memcpy(rmsg + sizeof(hdr), xpc_body, w.pos);
+                const uint32_t trailer[13] = {0, 52, reply->sequence, 0, 0, UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
+                memcpy(rmsg + hdr.size, trailer, sizeof(trailer));
+                return darwin_bootstrap_deliver_reply(task, darwin, reply, receive_address, capacity, options, rmsg);
+            }
+        }
+        if (id == 0x400002c8u /* _xpc_connection_copy_attrs */) {
+            unsigned char xpc_body[128];
+            DarwinXpcWriter w = {.buf = xpc_body, .cap = sizeof(xpc_body), .pos = 0, .overflow = 0};
+            darwin_xpc_write_header(&w);
+            size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 1u);
+            darwin_xpc_write_key(&w, "attrs");
+            size_t attrs = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 0u);
+            darwin_xpc_end_container(&w, attrs, 0u);
             darwin_xpc_end_container(&w, root, 1u);
             if (!w.overflow && sizeof(DarwinMachHeader) + w.pos + 52u <= DARWIN_BOOTSTRAP_MESSAGE_MAX) {
                 unsigned char rmsg[DARWIN_BOOTSTRAP_MESSAGE_MAX];

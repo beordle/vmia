@@ -878,9 +878,27 @@ static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *
     snprintf(info->identity, sizeof(info->identity), "%s", sig->identity);
     snprintf(info->team_id, sizeof(info->team_id), "%s", sig->team_id);
     if (info->platform_exec && prog->exec.contents.data) {
-        // Portable Linux host has no Seatbelt kernel policy (darwin_sandbox_schema == 0),
-        // so only expose non-sandboxed entitlements unless secinitd/Seatbelt is active.
-        (void)sig;
+        size_t total = prog->exec.contents.size;
+        if (sig->der_entitlements_size > 0 &&
+            sig->der_entitlements_offset <= total &&
+            sig->der_entitlements_size <= total - sig->der_entitlements_offset) {
+            info->der_ent = malloc(sig->der_entitlements_size);
+            if (info->der_ent) {
+                memcpy(info->der_ent, prog->exec.contents.data + sig->der_entitlements_offset,
+                       sig->der_entitlements_size);
+                info->der_size = sig->der_entitlements_size;
+            }
+        }
+        if (sig->xml_entitlements_size > 0 &&
+            sig->xml_entitlements_offset <= total &&
+            sig->xml_entitlements_size <= total - sig->xml_entitlements_offset) {
+            info->xml_ent = malloc(sig->xml_entitlements_size);
+            if (info->xml_ent) {
+                memcpy(info->xml_ent, prog->exec.contents.data + sig->xml_entitlements_offset,
+                       sig->xml_entitlements_size);
+                info->xml_size = sig->xml_entitlements_size;
+            }
+        }
     }
 }
 
