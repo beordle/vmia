@@ -78,6 +78,14 @@ async function webgpuScreen(canvas) {
   if (adapter.limits?.maxComputeWorkgroupSizeZ) requiredLimits.maxComputeWorkgroupSizeZ = adapter.limits.maxComputeWorkgroupSizeZ;
   if (adapter.limits?.maxComputeWorkgroupStorageSize) requiredLimits.maxComputeWorkgroupStorageSize = adapter.limits.maxComputeWorkgroupStorageSize;
   if (adapter.limits?.maxComputeWorkgroupsPerDimension) requiredLimits.maxComputeWorkgroupsPerDimension = adapter.limits.maxComputeWorkgroupsPerDimension;
+  if (adapter.limits?.maxStorageBuffersPerShaderStage) requiredLimits.maxStorageBuffersPerShaderStage = adapter.limits.maxStorageBuffersPerShaderStage;
+  if (adapter.limits?.maxStorageTexturesPerShaderStage) requiredLimits.maxStorageTexturesPerShaderStage = adapter.limits.maxStorageTexturesPerShaderStage;
+  if (adapter.limits?.maxSampledTexturesPerShaderStage) requiredLimits.maxSampledTexturesPerShaderStage = adapter.limits.maxSampledTexturesPerShaderStage;
+  if (adapter.limits?.maxSamplersPerShaderStage) requiredLimits.maxSamplersPerShaderStage = adapter.limits.maxSamplersPerShaderStage;
+  if (adapter.limits?.maxUniformBuffersPerShaderStage) requiredLimits.maxUniformBuffersPerShaderStage = adapter.limits.maxUniformBuffersPerShaderStage;
+  if (adapter.limits?.maxBindingsPerBindGroup) requiredLimits.maxBindingsPerBindGroup = adapter.limits.maxBindingsPerBindGroup;
+  if (adapter.limits?.maxDynamicUniformBuffersPerPipelineLayout) requiredLimits.maxDynamicUniformBuffersPerPipelineLayout = adapter.limits.maxDynamicUniformBuffersPerPipelineLayout;
+  if (adapter.limits?.maxDynamicStorageBuffersPerPipelineLayout) requiredLimits.maxDynamicStorageBuffersPerPipelineLayout = adapter.limits.maxDynamicStorageBuffersPerPipelineLayout;
   const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
   device.addEventListener('uncapturederror', event => console.error(`screen (WebGPU): ${event.error.message}`));
   const context = canvas.getContext('webgpu');

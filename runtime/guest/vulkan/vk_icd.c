@@ -1834,7 +1834,7 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
                 uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
-                if (e->desc_type == 4 && bv->format != 0u && bv->format < 256u &&
+                if ((e->desc_type == 4 || e->desc_type == 5) && bv->format != 0u && bv->format < 256u &&
                     bv->format != 107u && bv->format != 108u && bv->format != 109u) {
                     off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
                 }
@@ -1917,7 +1917,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
                 uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
-                if (dtype == 4 && bv->format != 0u && bv->format < 256u &&
+                if ((dtype == 4 || dtype == 5) && bv->format != 0u && bv->format < 256u &&
                     bv->format != 107u && bv->format != 108u && bv->format != 109u) {
                     off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
                 }
@@ -1955,13 +1955,14 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
             VmiaDescSet *src = h64_to_ptr(src_h);
             VmiaDescSet *dst = h64_to_ptr(dst_h);
             if (!src || !dst) continue;
+            VmiaDescSet src_snap = *src;
             for (uint32_t j = 0; j < cnt; ++j) {
                 uint32_t sslot = vk_flat_binding(sb, sae + j) & 0xffffu;
-                for (uint32_t k = 0; k < src->count; ++k) {
-                    if ((src->bindings[k].binding & 0xffffu) == sslot) {
-                        VkWireBinding wb = src->bindings[k];
+                for (uint32_t k = 0; k < src_snap.count; ++k) {
+                    if ((src_snap.bindings[k].binding & 0xffffu) == sslot) {
+                        VkWireBinding wb = src_snap.bindings[k];
                         wb.binding = (wb.binding & 0x80000000u) | vk_flat_binding(db, dae + j);
-                        ds_set_binding(dst, wb, src->is_dynamic[k]);
+                        ds_set_binding(dst, wb, src_snap.is_dynamic[k]);
                         break;
                     }
                 }

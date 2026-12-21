@@ -1214,9 +1214,10 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut buf_img_types: HashMap<u32, u32> = HashMap::new(); // img_ty -> sampled_ty
+    let mut buf_img_types: HashMap<u32, (u32, bool)> = HashMap::new(); // img_ty -> (sampled_ty, is_storage)
+    let mut dead_arr_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
-    let mut tbo_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new(); // var_id -> (ptr_ty, img_ty, sampled_ty)
+    let mut tbo_vars: HashMap<u32, (u32, u32, u32, bool)> = HashMap::new(); // var_id -> (ptr_ty, img_ty, sampled_ty, is_storage)
     let mut existing_u32_ty: Option<u32> = None;
 
     let mut pc = 5usize;
@@ -1235,8 +1236,11 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             25 if len >= 9 && words[pc + 3] == 5 => {
-                // OpTypeImage [res, sampled_ty, Dim=Buffer(5), ...]
-                buf_img_types.insert(words[pc + 1], words[pc + 2]);
+                // OpTypeImage [res, sampled_ty, Dim=Buffer(5), ..., Sampled(words[pc+7])]
+                buf_img_types.insert(words[pc + 1], (words[pc + 2], words[pc + 7] == 2));
+            }
+            28 if len >= 4 && buf_img_types.contains_key(&words[pc + 2]) => {
+                dead_arr_types.insert(words[pc + 1]);
             }
             32 if len >= 4 => {
                 ptr_to_pointee.insert(words[pc + 1], (words[pc + 2], words[pc + 3]));
@@ -1247,8 +1251,8 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 let sc = words[pc + 3];
                 if sc == 0 {
                     if let Some(&(0, img_ty)) = ptr_to_pointee.get(&ptr_ty) {
-                        if let Some(&sampled_ty) = buf_img_types.get(&img_ty) {
-                            tbo_vars.insert(var_id, (ptr_ty, img_ty, sampled_ty));
+                        if let Some(&(sampled_ty, is_storage)) = buf_img_types.get(&img_ty) {
+                            tbo_vars.insert(var_id, (ptr_ty, img_ty, sampled_ty, is_storage));
                         }
                     }
                 }
@@ -1275,24 +1279,24 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     };
     let const_0 = alloc();
 
-    // Per TBO variable: (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty)
-    let mut tbo_plan: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new();
+    // Per TBO variable: (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, is_storage)
+    let mut tbo_plan: HashMap<u32, (u32, u32, u32, u32, u32, u32, bool)> = HashMap::new();
     let mut sorted_vars: Vec<u32> = tbo_vars.keys().copied().collect();
     sorted_vars.sort_unstable();
     for var_id in sorted_vars {
-        let &(_, _, sampled_ty) = &tbo_vars[&var_id];
+        let &(_, _, sampled_ty, is_storage) = &tbo_vars[&var_id];
         let vec4_ty = alloc();
         let rta_ty = alloc();
         let struct_ty = alloc();
         let struct_ptr_ty = alloc();
         let elem_ptr_ty = alloc();
-        tbo_plan.insert(var_id, (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty));
+        tbo_plan.insert(var_id, (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, is_storage));
     }
 
     let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64 * tbo_plan.len());
     out.extend_from_slice(&words[0..5]);
     let mut emitted_decs = false;
-    let mut emitted_types = false;
+    let mut emitted_const0 = false;
     let mut loaded_tbo: HashMap<u32, u32> = HashMap::new(); // load_res_id -> var_id
 
     let mut pc = 5usize;
@@ -1308,7 +1312,8 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         if (op == 25 && len >= 2 && buf_img_types.contains_key(&inst[1]))
-            || (op == 32 && len >= 4 && buf_img_types.contains_key(&inst[3]))
+            || (op == 28 && len >= 2 && dead_arr_types.contains(&inst[1]))
+            || (op == 32 && len >= 4 && (buf_img_types.contains_key(&inst[3]) || dead_arr_types.contains(&inst[3])))
         {
             pc += len;
             continue;
@@ -1320,46 +1325,59 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let mut ks: Vec<u32> = tbo_plan.keys().copied().collect();
             ks.sort_unstable();
             for var_id in ks {
-                let &(_, rta_ty, struct_ty, _, _, _) = &tbo_plan[&var_id];
+                let &(_, rta_ty, struct_ty, _, _, _, is_storage) = &tbo_plan[&var_id];
                 out.extend_from_slice(&[(4 << 16) | 71, rta_ty, 6, 16]);       // OpDecorate ArrayStride 16
                 out.extend_from_slice(&[(3 << 16) | 71, struct_ty, 3]);        // OpDecorate BufferBlock
                 out.extend_from_slice(&[(5 << 16) | 72, struct_ty, 0, 35, 0]); // OpMemberDecorate 0 Offset 0
-                out.extend_from_slice(&[(4 << 16) | 72, struct_ty, 0, 24]);    // OpMemberDecorate 0 NonWritable
+                if !is_storage {
+                    out.extend_from_slice(&[(4 << 16) | 72, struct_ty, 0, 24]); // OpMemberDecorate 0 NonWritable
+                }
             }
         }
 
-        // Emit u32_ty / const_0 once and each TBO's storage buffer types right before that TBO's
-        // own OpVariable, where `sampled_ty` (from OpTypeImage) is guaranteed already defined
-        // (Mesa Zink often places vertex-input OpVariables before OpTypeFloat).
-        if op == 59 && len >= 4 && tbo_plan.contains_key(&inst[2]) {
-            if !emitted_types {
-                emitted_types = true;
-                if need_u32_ty {
-                    out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
-                }
-                out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
+        // Emit u32_ty (if needed) and const_0 right before the first OpFunction, where any
+        // existing OpTypeInt 32 0 in the module is guaranteed to have already been emitted.
+        if !emitted_const0 && op == 54 {
+            emitted_const0 = true;
+            if need_u32_ty {
+                out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
             }
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
+        }
+
+        // Emit each TBO's storage buffer types right before that TBO's own OpVariable,
+        // where `sampled_ty` (from OpTypeImage) is guaranteed already defined.
+        if op == 59 && len >= 4 && tbo_plan.contains_key(&inst[2]) {
             let var_id = inst[2];
-            let &(vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty) = &tbo_plan[&var_id];
+            let &(vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, _) = &tbo_plan[&var_id];
             out.extend_from_slice(&[(4 << 16) | 23, vec4_ty, sampled_ty, 4]);       // OpTypeVector
             out.extend_from_slice(&[(3 << 16) | 29, rta_ty, vec4_ty]);              // OpTypeRuntimeArray
             out.extend_from_slice(&[(3 << 16) | 30, struct_ty, rta_ty]);            // OpTypeStruct
             out.extend_from_slice(&[(4 << 16) | 32, struct_ptr_ty, 2, struct_ty]);  // OpTypePointer Uniform
             out.extend_from_slice(&[(4 << 16) | 32, elem_ptr_ty, 2, vec4_ty]);      // OpTypePointer Uniform
-            out.extend_from_slice(&[(4 << 16) | 59, struct_ptr_ty, var_id, 2]); // Uniform (BufferBlock -> storage read)
+            out.extend_from_slice(&[(4 << 16) | 59, struct_ptr_ty, var_id, 2]); // Uniform (BufferBlock -> storage)
         } else if op == 61 && len >= 4 && tbo_plan.contains_key(&inst[3]) {
             // OpLoad of TBO variable -> record alias and omit
             loaded_tbo.insert(inst[2], inst[3]);
-        } else if op == 95 && len >= 5 && loaded_tbo.contains_key(&inst[3]) {
-            // OpImageFetch [res_ty, res_id, img_val, coord, ...] -> OpAccessChain + OpLoad
+        } else if (op == 95 || op == 98) && len >= 5 && loaded_tbo.contains_key(&inst[3]) {
+            // OpImageFetch(95) / OpImageRead(98) [res_ty, res_id, img_val, coord, ...] -> OpAccessChain + OpLoad
             let res_ty = inst[1];
             let res_id = inst[2];
             let var_id = loaded_tbo[&inst[3]];
             let coord = inst[4];
-            let &(_, _, _, _, elem_ptr_ty, _) = &tbo_plan[&var_id];
+            let &(_, _, _, _, elem_ptr_ty, _, _) = &tbo_plan[&var_id];
             let ptr_id = alloc();
             out.extend_from_slice(&[(6 << 16) | 65, elem_ptr_ty, ptr_id, var_id, const_0, coord]); // OpAccessChain
             out.extend_from_slice(&[(4 << 16) | 61, res_ty, res_id, ptr_id]);                       // OpLoad
+        } else if op == 99 && len >= 4 && loaded_tbo.contains_key(&inst[1]) {
+            // OpImageWrite(99) [img_val, coord, texel, ...] -> OpAccessChain + OpStore
+            let var_id = loaded_tbo[&inst[1]];
+            let coord = inst[2];
+            let texel = inst[3];
+            let &(_, _, _, _, elem_ptr_ty, _, _) = &tbo_plan[&var_id];
+            let ptr_id = alloc();
+            out.extend_from_slice(&[(6 << 16) | 65, elem_ptr_ty, ptr_id, var_id, const_0, coord]); // OpAccessChain
+            out.extend_from_slice(&[(3 << 16) | 62, ptr_id, texel]);                                // OpStore
         } else if op == 104 && len >= 4 && loaded_tbo.contains_key(&inst[3]) {
             // OpImageQuerySize [res_ty, res_id, img_val] -> OpArrayLength (u32) + OpBitcast to res_ty if needed
             let res_ty = inst[1];
@@ -2406,7 +2424,7 @@ fn lower_storage_image_arrays_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         }
         if op == 21 && wc >= 4 && words[pc0 + 2] == 32 {
             int_tys.push(words[pc0 + 1]);
-        } else if op == 25 && wc >= 9 && words[pc0 + 7] == 2 {
+        } else if op == 25 && wc >= 9 && (words[pc0 + 7] == 2 || words[pc0 + 3] == 5) {
             img_tys.push(words[pc0 + 1]);
         } else if op == 43 && wc >= 4 && int_tys.contains(&words[pc0 + 1]) {
             const_u32.insert(words[pc0 + 2], words[pc0 + 3]);
@@ -5012,8 +5030,10 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let after0 = step0.as_deref().unwrap_or(after_msb);
     let step1 = split_combined_image_samplers(after0);
     let after1 = step1.as_deref().unwrap_or(after0);
-    let step2 = lower_texel_buffers(after1);
-    let after2 = step2.as_deref().unwrap_or(after1);
+    let step1b = lower_storage_image_arrays_spirv(after1);
+    let after1b = step1b.as_deref().unwrap_or(after1);
+    let step2 = lower_texel_buffers(after1b);
+    let after2 = step2.as_deref().unwrap_or(after1b);
     let step3 = lower_image_query_lod(after2);
     let after3 = step3.as_deref().unwrap_or(after2);
     let step4 = lower_image_gather(after3);
@@ -5025,8 +5045,7 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let after6 = step6.as_deref().unwrap_or(after5);
     let step7 = ensure_array_image_coord_types(after6);
     let after7 = step7.as_deref().unwrap_or(after6);
-    let step8 = lower_storage_image_arrays_spirv(after7);
-    let after8 = step8.as_deref().unwrap_or(after7);
+    let after8 = after7;
     // Strip SPIR-V OpNop (opcode 0), OpLine (8), and OpNoLine (317), which Naga 24.0.0 rejects
     // (UnsupportedInstruction(Function, Nop) / UnsupportedInstruction(Type, Line)),
     // and simplify OpBranchConditional %cond %L %L (true_label == false_label) -> OpBranch %L
