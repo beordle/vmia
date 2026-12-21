@@ -1288,7 +1288,6 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     WasmProcess *self = context;
     aot_mt_lock();
     uint64_t end = start + size;
-    aot_mt_lock();
     if (start < self->musl_text + worker.musl.size && end > self->musl_text) self->musl_text = 0;
     size_t kept = 0;
     for (size_t i = 0; i < self->aot_map_count; ++i) {
