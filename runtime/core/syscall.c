@@ -24,6 +24,7 @@
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
+#include "core/syscall_arm32.h"
 #include "core/syscall_ia32.h"
 #include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
@@ -1971,6 +1972,16 @@ GuestSyscallResult linux_ia32_syscall(KernelTask *task, const GuestSyscall *call
     return run_any(task, call, GUEST_I386, kernel_ia32_dispatch);
 }
 
+// AArch32's svc #0 (core/syscall_arm32.c): ARM's EABI numbers, under the locks of the AArch64 calls
+// they are.
+GuestSyscallResult linux_arm32_syscall(KernelTask *task, const GuestSyscall *call) {
+    return run_any(task, call, GUEST_ARM, kernel_arm32_dispatch);
+}
+
 GuestSyscallResult kernel_x86_64_dispatch(KernelTask *task, const GuestSyscall *call) {
     return dispatch_x86_64(task, call);
+}
+
+GuestSyscallResult kernel_aarch64_dispatch(KernelTask *task, const GuestSyscall *call) {
+    return dispatch_aarch64(task, call);
 }

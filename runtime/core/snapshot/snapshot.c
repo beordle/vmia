@@ -2075,6 +2075,8 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     // yet (refactor/57-ia32.md).
     if (process->abi->machine == GUEST_I386)
         return FAIL(save, -LINUX_ENOTSUP, "an IA-32 program runs in the instance, which a snapshot does not save yet");
+    if (process->abi->machine == GUEST_ARM)
+        return FAIL(save, -LINUX_ENOTSUP, "an AArch32 program runs in the instance, which a snapshot does not save yet");
     // A perf event counts and samples live tasks into host memory: nothing a restore could make
     // again (refactor/perf-events.md).
     if (kernel_perf_busy(process))

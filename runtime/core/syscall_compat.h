@@ -127,6 +127,7 @@ struct CompatAbi {
 // core/syscall.c's calls of each native machine, without the locks, seccomp and tracing around
 // them: the caller holds what the call's entry asks for (CompatAbi.dispatch).
 GuestSyscallResult kernel_x86_64_dispatch(struct KernelTask *task, const GuestSyscall *call);
+GuestSyscallResult kernel_aarch64_dispatch(struct KernelTask *task, const GuestSyscall *call);
 
 // Answers compat call `call` of `abi` (number and arguments the ABI's, the arguments the low 32
 // bits of each register): its converter or its native call, with KernelTask.compat_call set.

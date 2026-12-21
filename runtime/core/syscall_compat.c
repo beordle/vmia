@@ -5,6 +5,7 @@
 // (COMPAT_NATIVE_CALLS), which the ABI numbers. refactor/57-ia32.md says what each converts.
 
 #include "syscall_compat.h"
+#include "syscall_arm32.h"
 #include "syscall_ia32.h"
 
 #include "abi_wire.h"
@@ -33,6 +34,7 @@ const uint16_t compat_native_aarch64[COMPAT_NATIVE_COUNT] = {COMPAT_NATIVE_CALLS
 static const CompatAbi *abi_of(GuestMachine machine) {
     switch (machine) {
     case GUEST_I386: return &kernel_compat_ia32;
+    case GUEST_ARM: return &kernel_compat_arm32;
     default: return NULL;
     }
 }

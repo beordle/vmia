@@ -26,6 +26,11 @@ typedef struct ExecHooks {
     // write code the backend translated from another view of the object, which invalidate's range
     // does not name. Optional: NULL calls invalidate with the new view's range.
     void (*shared_view)(void *backend, uint64_t start, size_t size);
+    // The guest says that it wrote code in [start, start + size) and will run it: ARM's cacheflush
+    // (core/syscall_arm32.c), as AArch64's dc cvau / ic ivau would. A backend that keeps translations
+    // of writable code until told (arch/ir/ir_cache.h, IrCodeSync: ir_code_sync_note) drops them.
+    // Optional: NULL calls invalidate with the range.
+    void (*code_sync)(void *backend, uint64_t start, size_t size);
     // The current thread is about to block in the host, and has stopped blocking. Called with the
     // process lock held. Between the two the backend must not rely on host scopes that the
     // blocked thread would otherwise keep open (for example writable code pages).
@@ -57,6 +62,11 @@ static inline void exec_invalidate(const GuestMemory *memory, uint64_t start, si
 static inline void exec_shared_view(const GuestMemory *memory, uint64_t start, size_t size) {
     if (!memory->exec) return;
     if (memory->exec->shared_view) memory->exec->shared_view(memory->exec_backend, start, size);
+    else memory->exec->invalidate(memory->exec_backend, start, size);
+}
+static inline void exec_code_sync(const GuestMemory *memory, uint64_t start, size_t size) {
+    if (!memory->exec) return;
+    if (memory->exec->code_sync) memory->exec->code_sync(memory->exec_backend, start, size);
     else memory->exec->invalidate(memory->exec_backend, start, size);
 }
 static inline void exec_host_block(const GuestMemory *memory) {

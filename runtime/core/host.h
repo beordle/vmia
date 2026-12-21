@@ -205,6 +205,13 @@ typedef struct HostTask {
     // IA-32's set_thread_area (`set`) and get_thread_area on the calling thread's TLS entries, the
     // descriptor copied in by core/ (core/syscall_ia32.c). Returns what the call returns. Optional.
     int64_t (*tls_area)(struct KernelTask *task, int set, LinuxUserDesc *desc);
+    // AArch32's set_tls (ARM's private call 0x0f0005, core/syscall_arm32.c): `value` becomes the
+    // calling thread's TPIDRRO_EL0, AArch32's TPIDRURO (mrc p15, 0, Rt, c13, c0, 3), where the
+    // AArch32 front end reads it (AArch64CpuState). A thread an AArch32 clone makes with
+    // CLONE_SETTLS gets its tls argument there too, not in TPIDR_EL0 (arm64's copy_thread for a
+    // compat task): the worker's clone does that. Returns 0. Optional: without it set_tls is ENOSYS
+    // (refactor/58-aarch32.md section 4).
+    int64_t (*arm_set_tls)(struct KernelTask *task, uint64_t value);
     // The calling process's local descriptor table (modify_ldt; core/syscall.c checks the call and
     // copies guest memory): read up to `size` bytes of its descriptors into `bytes` and return how
     // many it has (`desc` NULL), or write `desc`, in the old mode (`old_mode`) or the new. Optional:

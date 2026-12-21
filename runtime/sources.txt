@@ -80,6 +80,7 @@ core/task/exec_hooks.c
 core/syscall.c
 core/syscall_compat.c
 core/syscall_ia32.c
+core/syscall_arm32.c
 core/syscall_fast.c
 core/trace.c
 core/instance/record.c

@@ -1,6 +1,7 @@
 # 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
-状态：第 0 步（拆 compat 层，4.1 节）已做；其余是调研，写怎么做、复用什么、分几步。照 57-ia32.md 的
+状态：第 0 步（拆 compat 层，4.1 节）与 ARM EABI 的系统调用表（4.2 节）已做；其余是调研，写怎么做、
+复用什么、分几步。照 57-ia32.md 的
 路子来：IA-32 怎么接进 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
@@ -149,6 +150,81 @@ AArch32 不能直接复用这个文件：
 - 行为不变：check A、E、X 与 check L 里 IA-32 的那些（`ia32*`、`ldt`、`ptrace-views-*`、`personality`、
   `escape`、`shadow-ia32-android-devices`）照旧通过。
 
+### 4.2 已做：ARM EABI 的表（`core/syscall_arm32.c`）
+
+- `GuestMachine` 加 `GUEST_ARM = 40`（`EM_ARM`）。入口 `linux_arm32_syscall`（`core/guest.h`）：
+  `GuestSyscall.number` 是 r7 原样（含 0x0f0000 起的私有调用），参数是 r0..r5 零扩展；`run_any(GUEST_ARM,
+  kernel_arm32_dispatch)`，锁类别、`--trace` 的类别和重启方式都取它所落到的 AArch64 调用
+  （`core/syscall_table.c` 经 `kernel_compat_native_number`）。seccomp 的 arch 是 `AUDIT_ARCH_ARM`
+  （0x40000028），TRAP 和 syscall user dispatch 回滚的是 r0（同 arm64 的 `syscall_rollback`）；ptrace 的
+  `PTRACE_EVENT_EXIT` 认 ARM 的 exit（1）和 exit_group（248）；robust list、`PTRACE_PEEKUSER` 的字宽对
+  每个 compat ABI 都是 4；快照拒绝 AArch32 程序。
+- `kernel_compat_arm32`：`native` 是 AArch64，`dispatch` 是 `kernel_aarch64_dispatch`（`dispatch_aarch64`
+  不带锁的那层），`numbers` 是 `compat_native_aarch64`，`pair_aligned = 1`，`flock64_packed = 0`，
+  `stat64_encode` 写 ARM 的 104 字节 `struct stat64`（`arch/arm/include/uapi/asm/stat.h`：`__st_ino`
+  在 12，`st_size` 在 48，`st_blocks` 在 64，`st_ino` 在 96，填充清零），`beyond` 是私有调用。
+- 表按 `arch/arm/tools/syscall.tbl` 的 EABI 编号（zig 带的 `arm-linux-any/asm/unistd-eabi.h`）逐个写到
+  asm-generic 的编号上；IA-32 表里有的同名调用沿用它的符号扩展掩码和共有转换函数。ARM 自己的：
+  - asm-generic 没有、ARM 保留的路径调用由 `*at` 调用拼出：`open`、`creat`、`link`、`unlink`、`mknod`、
+    `chmod`、`access`、`rename`、`mkdir`、`rmdir`、`symlink`、`readlink`、`chown32`、`lchown32`；`dup2`
+    （同一个描述符时用 `fcntl(F_GETFD)` 查它开着）、`pipe`、`poll`（`ppoll`，毫秒换 timespec）、
+    `epoll_create`、`epoll_wait`（`epoll_pwait`；EABI 的 `epoll_event` 与 AArch64 的一样是 16 字节）、
+    `signalfd`、`eventfd`、`inotify_init`、`fork`/`vfork`（`clone`）、`pause`（当前掩码的
+    `rt_sigsuspend`）、`getpgrp`、`nice`（`getpriority`/`setpriority`，EACCES 换 EPERM）、`send`/`recv`。
+  - arm64 `sys32.c` 的参数顺序：`arm_fadvise64_64(fd, advice, offset, len)`、
+    `sync_file_range2(fd, flags, offset, nbytes)`；`statfs64`/`fstatfs64` 的大小 88 当 84 收。
+  - 64 位参数在偶数寄存器对里：`pread64`、`pwrite64`、`truncate64`、`ftruncate64`、`readahead`、
+    `fallocate` 经共有转换函数的 `compat_arg64`；`preadv`/`pwritev`、`_llseek` 是拆开的两个字，不对齐。
+  - `mmap2` 的偏移以 4096 字节为单位；`fcntl64` 的 `struct flock64` 是 32 字节的自然对齐布局。
+  - 没有 `socketcall`、`ipc`、旧 `mmap`、旧 `select`、`time` 这些 OABI 调用；socket 与 SysV IPC 各有编号
+    （`semop` 直接是 AArch64 的）。`clone` 是 `CLONE_BACKWARDS`，与 AArch64 的参数顺序相同，原样转。
+  - 信号：`sigaction`/`rt_sigaction`/`sigaltstack`/`sigsuspend`（`OLD_SIGSUSPEND3`）等用共有的转换函数，
+    ARM 的 `old_sigaction`、`compat_sigaction` 与 i386 的相同。
+  - 时间：32 位 timespec 的调用走共有转换函数；`clock_gettime64` 一族（403 起）直接是 AArch64 的调用。
+- 私有调用（`beyond`）：`cacheflush`（0x0f0002）与 `set_tls`（0x0f0005），同 arm64 的
+  `compat_arm_syscall`；`breakpoint`、`usr26`、`usr32`、`get_tls` 在 arm64 上是 ENOSYS，这里也是。
+  - `cacheflush(start, end, flags)`：`end < start` 或 `flags` 非 0 为 EINVAL；区间里有一个字节没映射或不
+    可读为 EFAULT；否则调 `exec_code_sync`（`ExecHooks.code_sync`，新加的可选钩子，没有时退回
+    `invalidate`）。**要 worker 接上的**：AArch32 的执行后端把 `code_sync` 接到 IR 的代码同步
+    （`arch/ir/ir_cache.h` 的 `IrCodeSync`、`ir_code_sync_note`），同 AArch64 的 `ic ivau`。锁类别取 msync
+    的（读 mm）。
+  - `set_tls(value)`：调 `HostTask.arm_set_tls(task, value)`（新加的可选钩子，`core/host.h`）。**要 worker
+    接上的**：把值写进 `AArch64CpuState.tpidrro_el0`（AArch32 的 TPIDRURO，`mrc p15, 0, Rt, c13, c0, 3`
+    读它）；没有这个钩子时 set_tls 是 ENOSYS。带 `CLONE_SETTLS` 的 AArch32 clone 也要把 tls 放进子线程的
+    TPIDRRO_EL0 而不是 TPIDR_EL0（arm64 的 `copy_thread` 对 compat 任务如此），这在 worker 的 clone 里做。
+  - `sigreturn`/`rt_sigreturn` 走 `kernel_sigreturn_legacy`/`kernel_sigreturn`，即 `GuestAbi` 的
+    `signal_frame_pop_legacy`/`signal_frame_pop`。**要 ABI 层给的**：ARM 的 `GuestAbi`（`machine =
+    GUEST_ARM`）的信号帧压入与弹出（第 5 节）；在它之前这两个调用没有帧可弹。
+- 检查：`tests/core/test_syscall_arm32.c`（check E，AddressSanitizer 与 UBSan 下）。没有 AArch32 执行器，
+  调用是合成的 `GuestSyscall`：经 ARM 的表、用记录器代替 AArch64 的调用（`CompatAbi.dispatch`），逐个核对
+  落到的 AArch64 调用和参数（寄存器对的 64 位参数、`arm_fadvise64_64` 和 `sync_file_range2` 的顺序、
+  `mmap2`、`clone`、`poll`、`dup2`、`nice`、socket 与 IPC 的直接调用、`clock_gettime64`），以及 `stat64`
+  的每个字段偏移、`statfs64` 的 84/88、`fcntl64` 的 32 字节 `flock64`；再经 `linux_arm32_syscall`
+  本身：`set_tls` 到钩子（没有钩子时 ENOSYS）、`cacheflush` 到 `code_sync`（EINVAL、EFAULT、退回
+  `invalidate`）、其他私有调用与表外编号的 ENOSYS、锁类别。期望值取自 Linux 的 ARM 头文件与 arm64 的
+  `sys32.c`、`sys_compat.c`（测试里逐处注明）。把 `pair_aligned` 改成 0，这个测试会失败。
+
+没有做的：
+
+- 0x0f0800 以上的私有调用在 arm64 上是 SIGILL，这里是 ENOSYS。
+- 16 位 uid/gid 的调用（`getuid`、`chown`、`setresuid` 等，ARM 的 16、23、24……）没有接，是 ENOSYS：
+  bionic 和 musl 都用 `*32` 的版本。`mq_*` 没有接（`compat_mq_attr` 要转换，IA-32 也没有）。
+  `ustat`、`adjtimex`、`clock_adjtime`、`io_*`、`kexec`、`bpf`、`fanotify`、`*_module`、keyring、新挂载
+  API、landlock、`futex_waitv` 等 AArch64 的表也没有的，照旧 ENOSYS。
+- `sync`、`sync_file_range`、`acct`、`vmsplice`、`sched_rr_get_interval`、`execveat`、`syncfs`、`setns`、
+  `kcmp`、`vhangup`、`pivot_root`、`sethostname`、`setdomainname`、`swapon`/`swapoff` 已在表里，落到
+  AArch64 的编号上，但 `dispatch_aarch64` 还没有它们，所以是 ENOSYS，同 AArch64 程序。
+- `ptrace` 直接是 AArch64 的 `ptrace`：ARM 的 `PTRACE_GETREGS`、`GETVFPREGS` 等 32 位请求（arm64 的
+  `compat_arm_ptrace`）要等第 5 节的 ptrace 视图。`ioctl` 与 IA-32 一样原样转，没有逐个 ioctl 的 compat 转换。
+- 旧 `stat`/`lstat`/`fstat`（106–108）用共有的 `compat_stat` 写法，32 位的 `st_dev`；arm64 的
+  `compat_stat` 的 `st_dev` 只有 16 位，设备号大于 0xffff 时两者不同（C 库都用 `stat64`/`fstatat64`）。
+- `--record` 把 ARM 的调用记成 x86 的（`REC_LINUX_X86`，IA-32 也是），记录格式还没有 AArch32。
+- `poll` 被信号打断后按 `ppoll` 的方式重启（`ERESTARTNOHAND`），Linux 的 `poll` 用 restart block 记住剩余时间。
+
+没有跑的：没有 AArch32 执行器，任何真正的 ARM 程序都没有经过这张表；`HostTask.arm_set_tls`、
+`ExecHooks.code_sync` 还没有 worker 实现它们，只有单元测试的替身。表的编号与转换逐条对照了 Linux 的头文件，
+但没有和真机（或 qemu-arm）对拍。
+
 ## 5. 进程、信号、调试
 
 - **地址空间**：4 GiB 窗口（`linux_memory_set_ia32` 推广成通用的 32 位窗口）。0xffff0000 是 `[vectors]`
@@ -171,7 +247,7 @@ AArch32 不能直接复用这个文件：
 | 步 | 内容 | 能看到的结果 |
 | --- | --- | --- |
 | 0 | 拆 compat 层：通用部分加 IA-32 的表，不改行为 | 现有 IA-32 测试全部照旧通过 |
-| 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口、ARM EABI 表的基本部分；A32/T32 整数指令 | zig 编译的 `arm-linux-musleabihf` 静态 hello，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
+| 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | zig 编译的 `arm-linux-musleabihf` 静态 hello，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
 | 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
 | 3 | VFP 和 NEON，接 advsimd 的语义 | `simd` 测试的 arm 版和 qemu 一致；IR 指令对拍（同 check X）扩展到 AArch32 |
 | 4 | ptrace 视图、剩下的 compat 调用 | crash_dump32 能抓 32 位进程的栈 |
