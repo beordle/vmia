@@ -286,6 +286,7 @@ typedef struct VmiaDevice {
     VmiaImage *img_list;
     uint32_t push_buf_id;
     uint32_t push_ring_off;
+    uint32_t ext_mask;
 } VmiaDevice;
 
 struct VmiaBuffer {
@@ -855,6 +856,22 @@ static VkResult vkCreateDevice_impl(VmiaPhysDev *pd, const void *ci, const void 
     dev->inst = pd->inst;
     dev->queue.loader_magic = VK_ICD_LOADER_MAGIC;
     dev->queue.dev = dev;
+    if (ci) {
+        const unsigned char *c = (const unsigned char *)ci;
+        size_t off_ecnt = sizeof(void *) == 4 ? 36 : 48;
+        size_t off_exts = sizeof(void *) == 4 ? 40 : 56;
+        uint32_t ecnt = 0;
+        const char *const *enames = NULL;
+        vk_memcpy(&ecnt, c + off_ecnt, 4);
+        vk_memcpy(&enames, c + off_exts, sizeof(enames));
+        if (enames) {
+            for (uint32_t i = 0; i < ecnt; ++i) {
+                if (!enames[i]) continue;
+                if (vk_streq(enames[i], "VK_KHR_bind_memory2")) dev->ext_mask |= 1u;
+                else if (vk_streq(enames[i], "VK_KHR_get_memory_requirements2")) dev->ext_mask |= 2u;
+            }
+        }
+    }
     *out = dev;
     return VK_SUCCESS;
 }
@@ -2731,6 +2748,63 @@ static VkResult vkGetSemaphoreCounterValue_impl(VmiaDevice *d, VkHandle64 sem, u
 static VkResult vkSignalSemaphore_impl(VmiaDevice *d, const void *si) {
     (void)d; (void)si;
     return VK_SUCCESS;
+}
+
+static VkResult vkEnumeratePhysicalDeviceGroups_impl(VmiaInstance *inst, uint32_t *pCount, void *pGroups) {
+    if (!pCount) return VK_SUCCESS;
+    if (!pGroups) { *pCount = 1u; return VK_SUCCESS; }
+    if (*pCount == 0u) return (VkResult)5; // VK_INCOMPLETE
+    // VkPhysicalDeviceGroupProperties: sType(0), pNext(8/4), physicalDeviceCount(16/8), physicalDevices[32](24/12), subsetAllocation(280/140)
+    unsigned char *g = (unsigned char *)pGroups;
+    uint32_t one = 1u;
+    if (sizeof(void *) == 8) {
+        vk_memset(g + 16, 0, 272);
+        vk_memcpy(g + 16, &one, 4);
+        void *pd = &inst->phys;
+        vk_memcpy(g + 24, &pd, 8);
+    } else {
+        vk_memset(g + 8, 0, 140);
+        vk_memcpy(g + 8, &one, 4);
+        void *pd = &inst->phys;
+        vk_memcpy(g + 12, &pd, 4);
+    }
+    *pCount = 1u;
+    return VK_SUCCESS;
+}
+
+static void vkGetDeviceGroupPeerMemoryFeatures_impl(VmiaDevice *d, uint32_t heapIndex, uint32_t localIdx, uint32_t remoteIdx, uint32_t *pFeatures) {
+    (void)d; (void)heapIndex; (void)localIdx; (void)remoteIdx;
+    if (pFeatures) *pFeatures = 0;
+}
+
+static VkResult vkCreateSamplerYcbcrConversion_impl(VmiaDevice *d, const void *ci, const void *alloc, VkHandle64 *out) {
+    (void)d; (void)ci; (void)alloc;
+    if (out) *out = 0x59434243ull;
+    return VK_SUCCESS;
+}
+
+static void vkDestroySamplerYcbcrConversion_impl(VmiaDevice *d, VkHandle64 conv, const void *alloc) {
+    (void)d; (void)conv; (void)alloc;
+}
+
+static VkResult vkGetDeviceGroupPresentCapabilitiesKHR_impl(VmiaDevice *d, void *pCaps) {
+    (void)d;
+    if (pCaps) {
+        unsigned char *p = (unsigned char *)pCaps;
+        size_t off = sizeof(void *) == 4 ? 8 : 16;
+        vk_memset(p + off, 0, 132);
+        uint32_t one = 1u;
+        vk_memcpy(p + off, &one, 4); // presentMask[0] = 1
+        vk_memcpy(p + off + 128, &one, 4); // modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR
+    }
+    return VK_SUCCESS;
+}
+
+static void vkCmdDrawIndirectByteCountEXT_impl(VmiaCmdBuf *cb, uint32_t inst_cnt, uint32_t first_inst,
+                                               VkHandle64 counter_buf, VkDeviceSize counter_off,
+                                               uint32_t counter_offset, uint32_t vertex_stride) {
+    (void)cb; (void)inst_cnt; (void)first_inst; (void)counter_buf; (void)counter_off;
+    (void)counter_offset; (void)vertex_stride;
 }
 
 // ---- Vulkan 1.1 Graphics & Properties2 ICD entrypoints ------------------------------------------
@@ -5963,10 +6037,57 @@ VK_EXPORT VkResult vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupported
     return VK_SUCCESS;
 }
 
+static int is_instance_or_physdev_proc(const char *n) {
+    if (!n) return 1;
+    // Prefix check for "vkGetPhysicalDevice" (19 chars) and "vkEnumerateInstance" (19 chars)
+    static const char p1[] = "vkGetPhysicalDevice";
+    static const char p2[] = "vkEnumerateInstance";
+    int m1 = 1, m2 = 1;
+    for (int i = 0; i < 19; ++i) {
+        if (n[i] != p1[i]) m1 = 0;
+        if (n[i] != p2[i]) m2 = 0;
+        if (!n[i]) break;
+    }
+    if (m1 || m2) return 1;
+    return vk_streq(n, "vkGetInstanceProcAddr")
+        || vk_streq(n, "vkCreateInstance")
+        || vk_streq(n, "vkDestroyInstance")
+        || vk_streq(n, "vkEnumeratePhysicalDevices")
+        || vk_streq(n, "vkEnumeratePhysicalDeviceGroups")
+        || vk_streq(n, "vkEnumeratePhysicalDeviceGroupsKHR")
+        || vk_streq(n, "vkCreateDevice")
+        || vk_streq(n, "vkEnumerateDeviceExtensionProperties")
+        || vk_streq(n, "vkEnumerateDeviceLayerProperties")
+        || vk_streq(n, "vkCreateWaylandSurfaceKHR")
+        || vk_streq(n, "vkDestroySurfaceKHR");
+}
+
+VK_EXPORT void *vkGetDeviceProcAddr(void *device, const char *pName) {
+    if (!device || !pName) return NULL;
+    if (vk_streq(pName, "vkGetDeviceProcAddr")) return (void *)vkGetDeviceProcAddr;
+    if (is_instance_or_physdev_proc(pName)) return NULL;
+    VmiaDevice *dev = (VmiaDevice *)device;
+    if (vk_streq(pName, "vkCreateSamplerYcbcrConversionKHR") ||
+        vk_streq(pName, "vkDestroySamplerYcbcrConversionKHR")) return NULL;
+    if ((vk_streq(pName, "vkBindBufferMemory2KHR") || vk_streq(pName, "vkBindImageMemory2KHR")) &&
+        !(dev->ext_mask & 1u)) return NULL;
+    if ((vk_streq(pName, "vkGetBufferMemoryRequirements2KHR") || vk_streq(pName, "vkGetImageMemoryRequirements2KHR")) &&
+        !(dev->ext_mask & 2u)) return NULL;
+    return lookup_proc(pName);
+}
+
 VK_EXPORT void *vk_icdGetInstanceProcAddr(void *instance, const char *pName) {
-    (void)instance;
+    if (!pName) return NULL;
     if (vk_streq(pName, "vkGetInstanceProcAddr")) return (void *)vk_icdGetInstanceProcAddr;
-    if (vk_streq(pName, "vkGetDeviceProcAddr")) return (void *)vk_icdGetInstanceProcAddr;
+    if (!instance) {
+        if (vk_streq(pName, "vkCreateInstance") ||
+            vk_streq(pName, "vkEnumerateInstanceExtensionProperties") ||
+            vk_streq(pName, "vkEnumerateInstanceLayerProperties") ||
+            vk_streq(pName, "vkEnumerateInstanceVersion"))
+            return lookup_proc(pName);
+        return NULL;
+    }
+    if (vk_streq(pName, "vkGetDeviceProcAddr")) return (void *)vkGetDeviceProcAddr;
     return lookup_proc(pName);
 }
 
@@ -5996,8 +6117,4 @@ VK_EXPORT int vmia_vk_export_last_image_dmabuf(int32_t w, int32_t h) {
     struct { uint32_t handle, flags; int32_t fd; } prime = {blob.bo_handle, 02000000 /* CLOEXEC */, -1};
     if (sys_ioctl(t->fd, 0xc00c642du /* DRM_IOCTL_PRIME_HANDLE_TO_FD */, &prime) < 0) return -1;
     return prime.fd;
-}
-
-VK_EXPORT void *vkGetDeviceProcAddr(void *device, const char *pName) {
-    return vk_icdGetInstanceProcAddr(device, pName);
 }
