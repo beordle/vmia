@@ -46,6 +46,7 @@ Linux 早就把这件事统一了：5.11 起的 generic entry（`kernel/entry/co
 | 本进程开始或不再映射环（`views_changed`） | 本进程的线程 |
 | seccomp 装过滤器（含 TSYNC 给兄弟线程） | 拿到过滤器的那个线程 |
 | 线程加入进程、tid 改变 | 自己（`kernel_observe_bind`） |
+| `prlimit` 改了别的进程的 `RLIMIT_NOFILE`（`prlimit_guest`） | 那个进程的线程（`kernel_ptable_observe(table, pid)`）。`prlimit` 还在目标的记录上做标记（`KERNEL_PID_NOFILE_CHANGED`），重算时第一个看到标记的线程取走它、按进程表的记录重设描述符表的软限制（`kernel_process_take_nofile`，`kernel_ptable_take_nofile_change`）；没有标记时重算不碰软限制，别的原因的重算（perf、新线程）因此不会改掉宿主自己定的（macOS 的 Darwin guest 的 4096 不在记录里）。那个进程在 `prlimit` 返回之后的下一次调用就用新限制分配描述符，和 Linux 下一次分配读 `rlimit()` 一样；还没取走标记时被拍摄的，写快照前自己取走（11-snapshot.md“进程表和身份”）；字在共享的进程表里，每个宿主都一样，WebAssembly 的 M:1 worker 也是（它没有中继请求要用的传输块）。已经在一次调用里等着的线程，这次调用仍用旧的软限制（Linux 的会用新的），见 03-files.md“描述符表有多大” |
 
 ### 2.3 入口和慢路径
 

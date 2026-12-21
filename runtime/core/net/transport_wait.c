@@ -66,15 +66,29 @@ static int park_try(const KernelTransportWaiter *waiter, KernelWakePoint *point,
     return outcome;
 }
 
-int64_t kernel_transport_wait(const KernelTransportWaiter *waiter, int nonblock, KernelTimeval timeout,
+// When a call that must wait gives up: 0 never waits, -1 waits for ever. A parked call that runs
+// again keeps the deadline it began with (kernel_park_fixed).
+static int64_t deadline_of(const KernelTransportWaiter *waiter, int nonblock, const KernelTimeval *timeout,
+                           uint32_t interest, int parking) {
+    if (nonblock) return 0;
+    KernelTimeval own;
+    if (!timeout) {
+        own = kernel_transport_timeout(waiter->view, waiter->ref, interest == GUEST_EVENT_OUT);
+        timeout = &own;
+    }
+    int64_t deadline = guest_socket_timeout_deadline(*timeout);
+    return parking && deadline > 0 ? kernel_park_fixed(kernel_current, deadline) : deadline;
+}
+
+int64_t kernel_transport_wait(const KernelTransportWaiter *waiter, int nonblock, const KernelTimeval *timeout,
                               uint32_t interest, KernelTransportAttempt attempt, void *context,
                               KernelTransportParkable parkable) {
     int parking = kernel_park_may(kernel_current);
-    int64_t deadline = nonblock ? 0 : guest_socket_timeout_deadline(timeout);
-    if (parking && deadline > 0) deadline = kernel_park_fixed(kernel_current, deadline);
     uint32_t wait = waiter->ref;
     int64_t result = attempt(context, &wait);
-    if (result != -LINUX_EAGAIN || !deadline) return result;
+    if (result != -LINUX_EAGAIN) return result;
+    int64_t deadline = deadline_of(waiter, nonblock, timeout, interest, parking);
+    if (!deadline) return result;
     KernelTransport *view = waiter->view;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);

@@ -7,6 +7,7 @@
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "host/posix/cache_directory.h"
 #include "host/posix/serial.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -289,6 +291,7 @@ enum {
     BIO_CACHE = 21,
     BIO_XATTR = 22,
     BIO_REOPEN = 23,
+    BIO_HELD = 24,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -784,6 +787,77 @@ int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
     return 0;
 }
 
+int linux_broker_held(uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages, uint64_t *looked) {
+    BrokerIoReply rep;
+    uint64_t range[2] = {first_page, pages}, run[3];
+    if (bio_call(BIO_HELD, 0, 0, 0, range, sizeof(range), NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
+    if (rep.data_len != sizeof(run)) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(run, rep.data, sizeof(run));
+    *run_first = run[0];
+    *run_pages = run[1];
+    *looked = run[2];
+    return 0;
+}
+
+// PAGEMAP_SCAN's argument and what it fills (linux/fs.h, Linux 6.7), which the C libraries' headers
+// may not have yet.
+typedef struct {
+    uint64_t start, end, categories;
+} PagemapRegion;
+typedef struct {
+    uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages, category_inverted, category_mask,
+        category_anyof_mask, return_mask;
+} PagemapScan;
+enum { PAGEMAP_PAGE = 4096, PAGE_IS_PRESENT = 1 << 3, PAGE_IS_SWAPPED = 1 << 4 };
+
+// What the entries read a batch at a time look at, at most, in one call: 1 GiB of address space, about
+// 0.7 ms (linux_pagemap_held).
+enum { PAGEMAP_HELD_LOOK = 1 << 18 };
+
+int linux_pagemap_held(int map, uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages,
+                       uint64_t *looked) {
+    *run_first = first_page;
+    *run_pages = 0;
+    *looked = pages;
+    if (!pages || first_page > UINT64_MAX / PAGEMAP_PAGE - pages) return pages ? -LINUX_EINVAL : 0;
+    // One region, of pages that are either (any of the mask), which ends where one is neither: the
+    // first run. No category is returned, so that present and swapped pages make one run.
+    PagemapRegion region = {0};
+    PagemapScan scan = {.size = sizeof(scan), .start = first_page * PAGEMAP_PAGE,
+                        .end = (first_page + pages) * PAGEMAP_PAGE, .vec = (uintptr_t)&region, .vec_len = 1,
+                        .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED};
+    long found = ioctl(map, _IOWR('f', 16, PagemapScan), &scan); // PAGEMAP_SCAN
+    if (found >= 0) {
+        if (found) *run_first = region.start / PAGEMAP_PAGE, *run_pages = (region.end - region.start) / PAGEMAP_PAGE;
+        return 0;
+    }
+    // Before Linux 6.7 (ENOTTY), or refused: the entries, of PAGEMAP_HELD_LOOK pages at most; the
+    // caller asks again from where this stopped.
+    uint64_t entries[512];
+    if (pages > PAGEMAP_HELD_LOOK) *looked = pages = PAGEMAP_HELD_LOOK;
+    for (uint64_t done = 0; done < pages;) {
+        size_t count = pages - done < 512 ? (size_t)(pages - done) : 512;
+        ssize_t got;
+        do got = pread(map, entries, count * sizeof(uint64_t), (off_t)((first_page + done) * sizeof(uint64_t)));
+        while (got < 0 && errno == EINTR);
+        if (got < 0) return linux_error(errno);
+        if ((size_t)got != count * sizeof(uint64_t)) return -LINUX_EIO;
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i] >> 62) { // bit 62 swapped, 63 present
+                if (!*run_pages) *run_first = first_page + done + i;
+                ++*run_pages;
+            } else if (*run_pages) {
+                return 0;
+            }
+        }
+        done += count;
+    }
+    return 0;
+}
+
 ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap) {
     BrokerIoReply rep;
     if (bio_call(BIO_FDLOCKS, fd, 0, 0, NULL, 0, NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
@@ -1248,19 +1322,21 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 // The directory is the broker's: a worker in its sandbox has no path into the state directory
 // (enter_linux_sandbox), and opens nothing there itself. The instance's first process names its file
 // once, before it runs anything, and then reads that file and writes a new one through descriptors
-// the broker gives it; the broker renames, touches, removes and sweeps.
+// the broker gives it; the broker renames, touches, and holds the directory to its budget.
 
-enum { CACHE_DAYS = 30, CACHE_NAME_BYTES = 16 };
+enum { CACHE_NAME_BYTES = 16 };
 
 static struct {
     char directory[4096];                // "": nothing is kept
     char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
     char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
 } cache;
 
-void linux_broker_set_translation_cache(const char *directory) {
+void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
     if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
     else cache.directory[0] = 0;
+    cache.budget = budget;
 }
 
 // Makes `path` a directory, with the ones it is in: 0, or -1.
@@ -1273,28 +1349,6 @@ static int make_directories(char *path) {
         if (error) return -1;
     }
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
-
-// Files of the directory no instance took for CACHE_DAYS go (a take touches its file), and files
-// half written by an instance that ended a day ago.
-static void cache_sweep(int directory) {
-    int listed = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = listed < 0 ? NULL : fdopendir(listed);
-    if (!dir) {
-        if (listed >= 0) close(listed);
-        return;
-    }
-    time_t now = time(NULL);
-    for (struct dirent *entry; (entry = readdir(dir));) {
-        struct stat status;
-        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(status.st_mode))
-            continue;
-        time_t age = now - status.st_mtime;
-        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
-            unlinkat(dirfd(dir), entry->d_name, 0);
-    }
-    closedir(dir);
 }
 
 static int cache_name_valid(const char *name, size_t length) {
@@ -1329,7 +1383,7 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
-        // Taken now (cache_sweep).
+        // Taken now: the least recently taken go first (posix_cache_directory_trim).
         if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
@@ -1352,7 +1406,8 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
         if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
         cache.temporary[0] = 0;
-        if (!error) cache_sweep(directory);
+        // The directory held to its budget, which this file alone may be over: then it goes too.
+        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:
@@ -1486,7 +1541,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
-             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_XATTR)
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
@@ -1496,8 +1551,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
-        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE &&
-        req.subop != BIO_REOPEN) {
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_HELD && req.subop != BIO_SERIAL &&
+        req.subop != BIO_CACHE && req.subop != BIO_REOPEN) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -1744,6 +1799,26 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         if (got < 0) err = got;
         else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_HELD: {
+        // The first run of the sender's own pages that it holds: first page and count in d1, read only.
+        // The reply: the run, and how many pages were looked at (a bounded part, before Linux 6.7).
+        uint64_t range[2], run[3];
+        err = -LINUX_EINVAL;
+        if (req.len1 == sizeof(range) && !req.len2) {
+            memcpy(range, d1, sizeof(range));
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%lld/pagemap", (long long)sender);
+            int map = open(path, O_RDONLY | O_CLOEXEC);
+            err = map < 0 ? linux_error(errno)
+                          : linux_pagemap_held(map, range[0], range[1], &run[0], &run[1], &run[2]);
+            if (map >= 0) close(map);
+        }
+        if (!err) {
+            memcpy(rep.data, run, sizeof(run));
+            rep.data_len = sizeof(run);
+        }
         break;
     }
     case BIO_CACHE:
@@ -2099,7 +2174,7 @@ static void reap_children(void) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
-        if (kernel_broker_gone(&role, pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
+        if (kernel_broker_gone(&role, pid, &status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
             end_instance(status);
     }
 }
@@ -2119,23 +2194,55 @@ static void follow_first(void) {
 // yet (host/posix/control.h): the broker never waits for one.
 static PosixControlClients control_clients;
 
-// The command `line` of `client` is whole: `stop` the broker carries out itself, as the instance
-// must end whatever its first process is doing; any other goes to the first process with the
-// connection.
+// When the broker ends the instance itself after a `stop` it handed the first process, should
+// that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
+static uint64_t stop_deadline;
+
+// How long the first process has to keep what the instance shared and end, after `stop`: the
+// translations it writes are tens of MiB at most (refactor/30-persistent-translations.md).
+enum { STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull };
+
+static uint64_t monotonic_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+// As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
+static void kill_first(void) { kill(broker.first, SIGKILL); }
+
+// The command `line` of `client` is whole: it goes to the first process with the connection.
+// `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
+// worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
+// the broker ends it itself when it cannot hand the command over or pid 1 is still there at the
+// deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
-    if (kernel_control_is_stop(line)) {
+    int stop = kernel_control_is_stop(line);
+    int error = posix_control_hand(control_pair, client, line);
+    if (stop && error) {
         kernel_control_answer(&stream, 0, "");
-        // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
-        kill(broker.first, SIGKILL);
-    } else {
-        int error = posix_control_hand(control_pair, client, line);
-        if (error)
-            kernel_control_answer(&stream, error,
-                                  error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
-                                                         : "the instance's first process takes no commands");
+        kill_first();
+    } else if (stop) {
+        if (!stop_deadline) stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+    } else if (error) {
+        kernel_control_answer(&stream, error,
+                              error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
+                                                     : "the instance's first process takes no commands");
     }
     close(client);
+}
+
+// The poll's timeout: until the stop's deadline, if one is set; at it, pid 1 ends.
+static int stop_wait_ms(void) {
+    if (!stop_deadline) return -1;
+    uint64_t now = monotonic_now();
+    if (now >= stop_deadline) {
+        kill_first();
+        stop_deadline = 0; // the reap ends the instance
+        return -1;
+    }
+    return (int)((stop_deadline - now + 999999) / 1000000);
 }
 
 static int watch_realtime(void) {
@@ -2183,7 +2290,7 @@ static _Noreturn void serve(int realtime) {
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
                 .fd = (int)dials[i].socket, .events = dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN};
-        if (poll(pollers, FIXED + count, -1) < 0) {
+        if (poll(pollers, FIXED + count, stop_wait_ms()) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
         }

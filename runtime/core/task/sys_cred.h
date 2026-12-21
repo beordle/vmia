@@ -36,8 +36,31 @@ void kernel_cred_start(KernelTask *task);
 void kernel_cred_adopt(KernelTask *task);
 
 // The thread's credentials for the program execve starts, once past the point of no return: the
-// set-ID bits of `file` (the program's stat) and the capability sets (kernel_cred_exec).
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, const KernelFileCaps *fcaps, int nosuid);
+// set-ID bits of `file` (the program's stat), its file capabilities `caps` (NULL: none) and the
+// capability sets (kernel_cred_exec). kernel_cred_exec_check has said they may be computed.
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps);
+// Before the point of no return: 0, or the error execve fails with (-LINUX_EPERM: the file's
+// effective bit asks for capabilities the bounding set withholds).
+int kernel_cred_exec_check(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps);
+// The file capabilities execve gives the program whose `security.capability` attribute is
+// `value` (`size` bytes) as the file system keeps it: 1 with *out, 0 when they do not count for
+// `task` (their root is not root of its user namespace or an ancestor's: get_vfs_caps_from_disk's
+// -ENODATA), or -LINUX_EINVAL for a value Linux does not read (execve fails).
+int kernel_cred_file_caps(KernelTask *task, const void *value, size_t size, KernelFileCaps *out);
+
+// The attribute calls on `security.capability` (security/commoncap.c), for the file with stat
+// `file`: setxattr's value (`*size` bytes in `value`, which has room for
+// KERNEL_FCAPS_MAX) as the file system is to keep it (cap_convert_nscap: revision 2, or
+// 3 with the canonical rootid outside the initial user namespace): 0, -LINUX_EINVAL for a value
+// of no revision setxattr takes or a rootid not mapped, -LINUX_EPERM without CAP_SETFCAP over the
+// file (capable_wrt_inode_uidgid).
+int kernel_cred_file_caps_set(KernelTask *task, const KernelStat *file, unsigned char *value, size_t *size);
+// removexattr: 0 or -LINUX_EPERM, as for a set.
+int kernel_cred_file_caps_remove(KernelTask *task, const KernelStat *file);
+// getxattr: the kept value (`size` bytes in `value`, which has room for KERNEL_FCAPS_MAX)
+// rewritten as `task` sees it (cap_inode_getsecurity): its size, -LINUX_EINVAL for a value of
+// revision 1 or none, -LINUX_EOVERFLOW when its root is no root of `task`'s.
+int64_t kernel_cred_file_caps_get(KernelTask *task, unsigned char *value, size_t size);
 
 enum { KERNEL_GETUID, KERNEL_GETEUID, KERNEL_GETGID, KERNEL_GETEGID };
 int64_t kernel_sys_getid(KernelTask *task, int which);

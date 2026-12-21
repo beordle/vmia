@@ -688,7 +688,10 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (saved) return saved;
     WorkerProcess *self = worker_process(task->process);
     WindowsImage *image = &self->image;
-    KernelFiles *kernel_files = task->process->files;
+    // Linux gives the child a copy of the forking thread's files, which are its own, not its
+    // process's, once it unshared them (CLONE_FS, CLONE_FILES, a mount namespace: sys_task.h): the
+    // child's descriptors, cwd, umask and namespace are written from those.
+    KernelFiles *kernel_files = kernel_task_files(task);
     WindowsSnapshot *snapshot = windows_snapshot_new();
     static ForkProcess process; // big, and only the forking thread writes it, under KSYS_LOCK_ALL
     int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;
@@ -886,7 +889,7 @@ static KernelInprocessChild child_of(WorkerProcess *self) {
 
 static WorkerProcess *make_process(void);
 static void free_process(WorkerProcess *self);
-static int open_engine(WorkerProcess *self, WindowsGuestShare share);
+static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why);
 static void close_engine(WorkerProcess *self);
 static int build_first_program(WorkerProcess *self, GuestAddress *entry, GuestAddress *sp);
 
@@ -909,7 +912,8 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
     kernel_futex_share(&child->futex, from->futex.shared);
     kernel_futex_table_words(&child->futex_words, &child->futex, &kernel_block_hooks, 1);
     child->process.futex_words = &child->futex_words;
-    if (open_engine(child, WINDOWS_GUEST_SHARE_NONE)) {
+    const char *why;
+    if (open_engine(child, WINDOWS_GUEST_SHARE_NONE, &why)) {
         windows_window_close(&child->window);
         free_process(child);
         return -LINUX_ENOMEM;
@@ -1202,10 +1206,27 @@ static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint6
 
 // Futex waiters on memory that is unmapped or moved keep waiting until they are woken or time out,
 // as on Linux: the futex table is keyed by address.
-static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
-    WorkerProcess *self = process_of(task);
+static int64_t unmap_now(WorkerProcess *self, uint64_t address, uint64_t size) {
     memory_change(self, address, size);
     return windows_munmap(&self->image.memory, &self->image.allocations, address, size);
+}
+
+// A thread may unmap the stack it runs on and then end without touching it, as musl's
+// __unmapself and bionic's __exit_with_stack_teardown do (munmap, then exit). On Windows the
+// thread's next system call is an exception, which Windows delivers on the thread's stack: with
+// none there, it ends the whole process, with status 0. So a munmap whose range holds the calling
+// thread's stack (the bytes just below its stack pointer, which an exception pushes) is put off until the thread ends (exit_guest_thread), and reports
+// success; until then the pages stay mapped, where Linux would fault on them.
+static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
+    WorkerProcess *self = process_of(task);
+    WindowsThread *thread = active;
+    if (thread && &thread->guest.task == task && size && !(address & (self->image.memory.page_size - 1)) &&
+        thread->call_sp > address && thread->call_sp - address <= size && !thread->unmap_size) {
+        thread->unmap_start = address;
+        thread->unmap_size = size;
+        return 0;
+    }
+    return unmap_now(self, address, size);
 }
 
 static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
@@ -1459,6 +1480,9 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     windows_record_exit_usage(&self->process);
     kernel_lock_release(task);
     win_pty_bridge_flush();
+    // What other threads of the worker hold of the instance's table, or are telling others of
+    // under it, is let go and sent before the worker goes (core/instance/process_table.h).
+    kernel_ptable_exit_begin(&worker.instance.local.processes);
     ExitProcess(status & 0xff);
 }
 
@@ -1470,6 +1494,12 @@ static _Noreturn void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
     KernelTask *task = &thread->guest.task;
     WorkerProcess *self = worker_process(task->process);
+    if (thread->unmap_size) { // its own stack, which it unmapped (mem_unmap): it runs no more guest code
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+        unmap_now(self, thread->unmap_start, thread->unmap_size);
+        kernel_lock_release(task);
+        thread->unmap_size = 0;
+    }
     int alone = ends_alone(self);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     task->exit_code = (int32_t)status;
@@ -1518,11 +1548,8 @@ void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t p
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
+    thread->call_sp = engine->call_stack_pointer ? engine->call_stack_pointer(call) : 0;
     GuestSyscallResult result = engine->syscall(task, call);
-    const GuestMemory *memory = task->process->memory;
-    if (!result.exited && !result.seccomp_blocked && engine->call_exits_thread &&
-        engine->call_exits_thread(memory, call, result.value))
-        result.exited = GUEST_EXIT_THREAD;
     if (worker.trace) {
         const char *origin =
             guest_vdso_trap(worker_process(task->process)->image.vdso, engine->machine, pc) ? " [vDSO]" : "";
@@ -1557,9 +1584,10 @@ static void setup_vdso_clock(void) {
 }
 
 // The engine of `self`'s memory, which shares translations with the instance as `share` says.
-// 0, or -1.
-static int open_engine(WorkerProcess *self, WindowsGuestShare share) {
-    self->engine = engine->space_open(&self->process, &worker.instance, share);
+// 0, or -1 with what refused it in `*why` (or NULL).
+static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why) {
+    *why = NULL;
+    self->engine = engine->space_open(&self->process, &worker.instance, share, why);
     return self->engine ? 0 : -1;
 }
 
@@ -1579,7 +1607,13 @@ static void kick_thread(WindowsGuestThread *guest) {
 // Starts the root's engine, and, once, what every engine of the host process has (engine->start),
 // and the kicks; its first thread, the calling one, can be kicked. 0, or the worker's failure.
 static int start_engine(WorkerProcess *self) {
-    if (open_engine(self, worker.share)) return reject("cannot start the engine");
+    const char *why;
+    if (open_engine(self, worker.share, &why)) {
+        // What the engine said, as the Linux and macOS workers say it (host/linux/shadow_x86_64.c).
+        char message[256];
+        snprintf(message, sizeof(message), "cannot start the engine%s%s", why ? ": " : "", why ? why : "");
+        return reject(message);
+    }
     if (!worker.started) {
         const char *failure = engine->start(self->engine);
         if (failure) return reject(failure);
@@ -1737,6 +1771,18 @@ static const char *publish_ports(const WindowsWorkerOptions *options) {
 }
 
 // Continues the process the snapshot `options->snapshot` holds. Returns only if it cannot.
+// --gui: the display (display/gui_win32.h), once the process is the instance's: the instance's
+// screen (core/instance/screen.h) and the compositor's socket are the instance's, before the guest
+// runs. NULL, or what is wrong.
+static const char *start_display(WorkerProcess *self, const WindowsWorkerOptions *options) {
+    static char why[160];
+    if (!options->start.gui) return NULL;
+    snprintf(why, sizeof(why), "cannot initialize display");
+    worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
+                                 debug_option("wayland") != NULL, why, sizeof(why));
+    return worker.gui ? NULL : why;
+}
+
 static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
     process_record(self);
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
@@ -1745,6 +1791,8 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
         .futex_words = &self->futex_words, .mounts = &worker.mounts, .files = &self->kernel_files};
     if (windows_instance_open(&worker.instance, options->instance, options->broker, &member, &kernel_block_hooks))
         return reject("cannot set up the process's instance");
+    const char *display = start_display(self, options);
+    if (display) return reject(display);
     // A snapshot keeps no published ports: the restore publishes what its command line names.
     const char *ports = publish_ports(options);
     if (ports) return reject(ports);
@@ -1862,6 +1910,8 @@ static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options)
     // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(self, options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
+    const char *display = start_display(self, options);
+    if (display) return reject(display);
     const char *ports = publish_ports(options); // before the program, and so before any fork
     if (ports) return reject(ports);
     worker.share = WINDOWS_GUEST_SHARE_CREATE;
@@ -2074,12 +2124,6 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         if (!audio) return reject(why);
         worker.instance.local.instance.audio = kernel_audio_new(win32_audio_host(audio));
         if (!worker.instance.local.instance.audio) return reject("cannot initialize /dev/dsp");
-    }
-    if (options->start.gui) {
-        char why[160] = "cannot initialize display";
-        worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
-        if (!worker.gui) return reject(why);
     }
     if (!restoring) {
         if (options->start.tty) {

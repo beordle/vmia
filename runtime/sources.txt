@@ -74,9 +74,11 @@ core/instance/record_mm.c
 core/mm/guest_window.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
+core/syscall_ia32.c
 core/syscall_fast.c
 core/trace.c
 core/instance/record.c
@@ -103,6 +105,7 @@ core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
 core/event/park.c
+core/event/wake_wait.c
 core/event/point_sleep.c
 core/event/pipe.c
 core/event/shared_pipe.c
@@ -133,6 +136,7 @@ core/fs/filemount.c
 core/fs/namecodec.c
 core/util/sha256.c
 core/util/debug_options.c
+core/util/cache_budget.c
 core/instance/run_spec.c
 core/instance/worker_start.c
 core/instance/window_setting.c
@@ -143,11 +147,17 @@ core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
+core/fs/proc_mount.c
 core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
+core/fs/kmsg.c
+core/fs/trace.c
+core/fs/rtc.c
 core/fs/binder.c
 core/fs/camera.c
+core/fs/fbdev.c
+core/fs/evdev.c
 core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
@@ -162,6 +172,8 @@ core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
 core/net/netlink.c
+core/net/genetlink.c
+core/net/sock_diag.c
 core/net/routing.c
 core/net/identity.c
 core/net/accounting.c
@@ -174,6 +186,7 @@ core/net/inet_local_socket.c
 core/net/inet_local_udp.c
 core/net/unix.c
 core/net/unix_socket.c
+core/net/file_right.c
 core/net/sockopt.c
 # TCP and UDP over the host's sockets: Linux's semantics here, the host's primitives behind
 # core/net/host_net.h (host/posix/host_net.c, host/win32/host_net.c, host/wasm/host_net.c, and
@@ -193,7 +206,9 @@ core/task/ptrace.c
 core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
+core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
+core/fs/cgroup.c
 core/fs/cloudfs.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
@@ -206,6 +221,7 @@ core/fd/fd_events.c
 core/net/socket_state.c
 core/instance/process_table.c
 core/task/cred.c
+core/task/group_lists.c
 core/fs/posix_acl.c
 core/instance/user_namespace.c
 core/task/sys_cred.c
@@ -241,8 +257,11 @@ abi/darwin/sandbox.c
 # core/ headers that the tests include need a host_sync_host.h (core/host_sync.h).
 include host/posix
 core/util/sha256.c
-# The region readers core/guest.h declares, which the shadow engines call.
+# The region readers core/guest.h declares, which the shadow engines call, and the object counts
+# (guest_object_refs) the write watch reads, with the counters they keep.
 core/mm/region_read.c
+core/mm/region_refs.c
+core/instance/record_mm.c
 
 # The external kernel controls process and memory policy. Link just the sparse window and engine.
 [external-aarch64]
@@ -251,6 +270,7 @@ worker/external_aarch64.c
 host/nommu/paged_space.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 
 # What a test built for wasm32 needs beyond the sections it tests (tests/wasm/ir_diff.sh).
 [wasm-test-support]
@@ -267,6 +287,7 @@ core/mm/guest_memory.c
 core/instance/record_mm.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 core/mm/guest_window.c
 core/mm/mm.c
 core/mm/placement.c
@@ -294,6 +315,7 @@ core/task/clock.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
+core/task/syscall_user_dispatch.c
 core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
@@ -314,6 +336,7 @@ host/posix/pty_bridge.c
 host/posix/snapshot_lazy.c
 host/posix/snapshot_session.c
 host/common/postcopy_tcp.c
+host/posix/cache_directory.c
 
 [host-linux]
 host/posix/record_file.c
@@ -341,6 +364,7 @@ host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
+host/posix/cache_directory.c
 
 [host-nommu]
 include host/nommu
@@ -437,6 +461,7 @@ arch/aarch64/threaded_exec.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/x86_64/ia32.c
 abi/x86_64/ptrace.c
 
 [abi-aarch64]
@@ -1237,6 +1262,8 @@ worker/wasm_aarch64.c
 [display-kernel]
 display/wayland.c
 display/wayland_kernel.c
+display/screen.c
+display/gui.c
 
 # The WebAssembly host's display: windows and pixels to the embedder, input from it.
 [display-wasm]
@@ -1245,6 +1272,7 @@ display/display_wasm.c
 # OS-independent offscreen display (--gui=headless / --gui=headless-once).
 [display-headless]
 display/display_headless.c
+display/png.c
 
 # macOS --gui runner (display/gui_darwin.c) and native Cocoa display (display/display_cocoa.m,
 # linked on macOS builds with Xcode SDK).

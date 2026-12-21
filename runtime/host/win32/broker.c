@@ -550,6 +550,7 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *s
         return GetLastError();
     if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), kernel_wake_host(), NULL))
         return ERROR_INVALID_DATA;
+    broker.instance.processes.lock_host = (int32_t)GetCurrentProcessId(); // as a worker's (children.c)
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;
     kernel_broker_init(&role, &broker.instance.instance, &host, NULL, host_socket_close, GetCurrentProcessId());

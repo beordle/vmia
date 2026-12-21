@@ -2,11 +2,13 @@
 
 #include "core/task/observe.h"
 
+#include "core/fd/files.h"
 #include "core/guest.h"
 #include "core/instance/instance.h"
 #include "core/perf/perf.h"
 #include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_task.h"
 
 void kernel_observe_bind(KernelTask *task) {
     KernelProcessTable *table = task->process ? kernel_process_table(task->process) : NULL;
@@ -43,7 +45,14 @@ uint32_t kernel_observe_refresh(KernelTask *task) {
     if (linux_trace_mask() || task->record.log) work |= KERNEL_WORK_TRACE;
     if (kernel_perf_observes(task)) work |= KERNEL_WORK_PERF;
     if (kernel_ptrace_traced(task)) work |= KERNEL_WORK_PTRACE;
-    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE;
+    if (task->sud_on) work |= KERNEL_WORK_SYSCALL_USER_DISPATCH;
+    // RLIMIT_NOFILE, when another process changed it (prlimit): its descriptors take the soft limit
+    // its record has before this call gives one. The first thread to look takes it for the table its
+    // threads share; one that unshared its descriptors (unshare(CLONE_FILES)) may miss it.
+    KernelFiles *files = task->process ? kernel_task_files(task) : NULL;
+    if (files && files->table) kernel_process_take_nofile(task->process, files->table);
+    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE |
+                          KERNEL_WORK_SYSCALL_USER_DISPATCH;
     uint32_t old = atomic_load_explicit(task->work, memory_order_relaxed);
     while (!atomic_compare_exchange_weak_explicit(task->work, &old, (old & ~mine) | work, memory_order_acq_rel,
                                                   memory_order_relaxed)) {}

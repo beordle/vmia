@@ -12,7 +12,8 @@ static void lock(KernelObjects *view) { kernel_ptable_lock_word(view->processes,
 static void unlock(KernelObjects *view) { kernel_ptable_unlock_word(&view->table->lock); }
 
 void kernel_object_table_format(KernelObjectTable *table) {
-    memset(table, 0, sizeof(*table));
+    // Zeroed is empty (instance.h): the lists, the key chains and the records read so, and a page
+    // of them is first touched when something is put in it. memset would touch them all.
     table->records_used = 1; // record 0 is "none"
 }
 

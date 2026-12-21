@@ -6,6 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 import { WASI } from 'node:wasi';
+import { JIT_GATE } from '../../runtime/embed/js/vmia.mjs';
 
 const [wasmPath, ...args] = process.argv.slice(2);
 const wasi = new WASI({ version: 'preview1', args: ['ir_wasm_diff', ...args], env: process.env, preopens: { '/host': '/' }, returnOnExit: true });
@@ -47,7 +48,7 @@ function tableMinimum(bytes) {
     }
     return 0;
 }
-let base = -1;
+let base = -1, gate;
 const imports = {
     ...wasi.getImportObject(),
     vmia_test: {
@@ -56,7 +57,7 @@ const imports = {
             const bytes = new Uint8Array(e.memory.buffer, ptr, size).slice();
             try {
                 const module = new WebAssembly.Module(bytes);
-                new WebAssembly.Instance(module, {
+                const own = new WebAssembly.Instance(module, {
                     vmia: {
                         memory: e.memory,
                         table: e.__indirect_function_table,
@@ -64,8 +65,15 @@ const imports = {
                         helper: e.ir_wasm_diff_helper,
                         op: e.ir_wasm_diff_op,
                         access: e.ir_wasm_diff_access,
+                        tail: gate.tail,
+                        jump: gate.jump,
                     },
-                });
+                }).exports.t;
+                // A detached module (IR_WASM_F_DETACHED): its blocks into the table as vmia.mjs puts them.
+                if (own) {
+                    if (own.length !== count) throw new Error(`a table of ${own.length} blocks, not ${count}`);
+                    for (let i = 0; i < count; ++i) table.set(at + i, own.get(i));
+                }
                 return 0;
             } catch (error) {
                 console.error(String(error));
@@ -79,6 +87,7 @@ const imports = {
 const bytes = readFileSync(wasmPath);
 table = new WebAssembly.Table({ element: 'anyfunc', initial: tableMinimum(bytes) });
 imports.env = { ...imports.env, __indirect_function_table: table };
+gate = new WebAssembly.Instance(new WebAssembly.Module(JIT_GATE), { vmia: { table } }).exports;
 instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
 base = table.grow(blocksPerModule);
 instance.exports.ir_wasm_diff_table(base);

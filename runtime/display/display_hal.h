@@ -62,6 +62,14 @@ enum {
     DISPLAY_PHASE_MAY_BEGIN = 128,
 };
 
+// A finger's phase for on_touch
+enum {
+    DISPLAY_TOUCH_DOWN   = 0,
+    DISPLAY_TOUCH_MOTION = 1,
+    DISPLAY_TOUCH_UP     = 2,
+    DISPLAY_TOUCH_CANCEL = 3, // the host took the finger away (a gesture of its own, the window lost it)
+};
+
 typedef struct {
     void *ctx;
     void (*on_pointer_motion)(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
@@ -74,6 +82,11 @@ typedef struct {
     void (*on_consumer_key)(void *ctx, uint32_t win_id, uint16_t usage_page, uint16_t usage,
                             uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_leave)(void *ctx, uint32_t win_id);
+    // A finger on a touchscreen of the host's (not a trackpad): `touch_id` names it from DOWN to UP
+    // or CANCEL, at (x, y) in the window's logical pixels. A host without touch input never calls it;
+    // one that has it calls it instead of making a pointer of the finger itself.
+    void (*on_touch)(void *ctx, uint32_t win_id, uint32_t touch_id, uint32_t phase, double x, double y,
+                     uint32_t time_ms);
     void (*on_key)(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
                    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);
     void (*on_ime_preedit)(void *ctx, uint32_t win_id, const char *utf8, int32_t cursor_begin, int32_t cursor_end);

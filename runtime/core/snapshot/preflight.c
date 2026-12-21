@@ -4,6 +4,7 @@
 #include "lazy.h"
 #include "core/util/sha256.h"
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,10 +18,14 @@ typedef struct {
 typedef struct {
     SnapshotInventory *inventory;
     const SnapshotSession *session;
-    unsigned pid, mounts;
+    unsigned pid, mounts; // mounts: how many of the inventory's this member listed
+    bool mount_seen[KERNEL_MOUNT_MAX];
     int process;
-    Description files[GUEST_FD_LIMIT];
-    unsigned char descriptors[GUEST_FD_LIMIT];
+    // The member's open file descriptions by index, as many as it named, and a bit for each
+    // descriptor it named (GUEST_FD_LIMIT of them).
+    Description *files;
+    unsigned file_count, file_capacity;
+    uint64_t *descriptors;
     SnapshotUse *pending; // regions precede the process and mounts
 } Member;
 
@@ -46,6 +51,25 @@ static int use(Member *m, const char *kind, const char *path, int fd, const Desc
     strcpy(u->path, path);
     m->pending = u;
     return 1;
+}
+
+// Description `index`, made (zeroed) when `grow` and it is new: NULL past GUEST_FD_LIMIT, or not there.
+static Description *file_at(Member *m, unsigned index, int grow) {
+    if (index >= GUEST_FD_LIMIT) return NULL;
+    if (index >= m->file_count) {
+        if (!grow) return NULL;
+        if (index >= m->file_capacity) {
+            unsigned capacity = m->file_capacity ? m->file_capacity : 64;
+            while (capacity <= index) capacity *= 2;
+            Description *grown = realloc(m->files, (size_t)capacity * sizeof(*grown));
+            if (!grown) return NULL;
+            m->files = grown;
+            m->file_capacity = capacity;
+        }
+        memset(m->files + m->file_count, 0, (size_t)(index + 1 - m->file_count) * sizeof(*m->files));
+        m->file_count = index + 1;
+    }
+    return &m->files[index];
 }
 
 static int process(Member *m, SnapshotReader in) {
@@ -132,8 +156,9 @@ static int mount_record(Member *m, SnapshotReader in, unsigned version) {
     if (!snapshot_read_mount(&in, version, entry.prefix, sizeof(entry.prefix), &entry.flags, &entry.fs)) return 0;
     unsigned i = 0;
     while (i < inv->count && strcmp(inv->mounts[i].prefix, entry.prefix)) ++i;
-    if (i == KERNEL_MOUNT_MAX || (m->mounts & (1u << i))) return 0;
-    m->mounts |= 1u << i;
+    if (i == KERNEL_MOUNT_MAX || m->mount_seen[i]) return 0;
+    m->mount_seen[i] = true;
+    ++m->mounts;
     if (i == inv->count) {
         if (inv->members) return 0;
         inv->mounts[inv->count++] = entry;
@@ -146,8 +171,8 @@ static int mount_record(Member *m, SnapshotReader in, unsigned version) {
 
 static int description(Member *m, SnapshotReader in, int reference) {
     unsigned index = snapshot_get_u32(&in);
-    if (index >= GUEST_FD_LIMIT || m->files[index].seen) return 0;
-    Description *file = &m->files[index];
+    Description *file = file_at(m, index, 1);
+    if (!file || file->seen) return 0;
     file->seen = 1;
     if (reference) {
         unsigned id = snapshot_get_u32(&in);
@@ -160,9 +185,10 @@ static int description(Member *m, SnapshotReader in, int reference) {
     }
     unsigned kind = snapshot_get_u32(&in);
     file->image = kind == KERNEL_SNAPSHOT_FILE_IMAGE;
-    if (!file->image && (kind & 0xffff) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
+    if (!file->image && kernel_snapshot_kind_id(kind) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
+    // A path's record: version 0, or 1, whose fields are the same (core/snapshot/snapshot.c, path_kind).
     char path[KERNEL_PATH_MAX];
-    if ((!file->image && kind != KERNEL_SNAPSHOT_FILE_PATH) || !string(&in, path, sizeof(path))) return 0;
+    if ((!file->image && kernel_snapshot_kind_version(kind) > 1) || !string(&in, path, sizeof(path))) return 0;
     snapshot_get_view(&in, 20); // flags, offset, mode
     file->dev = snapshot_get_u64(&in);
     file->ino = snapshot_get_u64(&in);
@@ -200,17 +226,18 @@ static int inspect(Member *m, unsigned type, unsigned version, SnapshotReader in
     case SNAPSHOT_FILE_REFERENCE: return description(m, in, type == SNAPSHOT_FILE_REFERENCE);
     case SNAPSHOT_FILE_LOCK: {
         unsigned index = snapshot_get_u32(&in), count = snapshot_get_u32(&in);
-        if (!count || length != 8 + (uint64_t)count * 18 || index >= GUEST_FD_LIMIT ||
-            !m->files[index].seen || m->files[index].used || m->files[index].locks) return 0;
-        m->files[index].locks = count;
+        Description *file = file_at(m, index, 0);
+        if (!count || length != 8 + (uint64_t)count * 18 || !file || !file->seen || file->used || file->locks)
+            return 0;
+        file->locks = count;
         return 1;
     }
     case SNAPSHOT_DESCRIPTOR: {
         unsigned fd = snapshot_get_u32(&in), index = snapshot_get_u32(&in);
-        if (length != (version ? 24u : 12u) || index >= GUEST_FD_LIMIT || fd >= GUEST_FD_LIMIT ||
-            m->descriptors[fd] || !m->files[index].seen) return 0;
-        m->descriptors[fd] = 1;
-        Description *file = &m->files[index];
+        Description *file = file_at(m, index, 0);
+        if (length != (version ? 24u : 12u) || !file || fd >= GUEST_FD_LIMIT ||
+            (m->descriptors[fd / 64] & (UINT64_C(1) << (fd % 64))) || !file->seen) return 0;
+        m->descriptors[fd / 64] |= UINT64_C(1) << (fd % 64);
         file->used = 1;
         return !file->path || use(m, "fd", file->path, (int)fd, file);
     }
@@ -233,7 +260,7 @@ static int walk(Member *m, const SnapshotSource *src) {
         pos += 16;
         if (length > src->size - pos) return 0;
         if (type == SNAPSHOT_END) return !length && pos == src->size && m->process && m->mounts &&
-                                         m->mounts == (1u << m->inventory->count) - 1;
+                                         m->mounts == m->inventory->count;
         if (!snapshot_section_supported(type, flags)) return 0;
         uint64_t take = length;
         switch (type) {
@@ -247,7 +274,7 @@ static int walk(Member *m, const SnapshotSource *src) {
             if (take < 16 || src->read(src->context, pos, 16, header)) return 0;
             in.position = 12;
             unsigned kind = snapshot_get_u32(&in);
-            if (kind != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
+            if (kernel_snapshot_kind_id(kind) != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
             break;
         case SNAPSHOT_FILE_LOCK: take = 8; break;
         case SNAPSHOT_PROCESS:
@@ -292,11 +319,14 @@ static int collect(SnapshotInventory *inv, const SnapshotSession *session, unsig
     m->inventory = inv;
     m->session = session;
     m->pid = pid;
-    int ok = walk(m, src);
-    for (unsigned i = 0; i < GUEST_FD_LIMIT; ++i) {
+    m->descriptors = calloc(GUEST_FD_BITMAP_WORDS, sizeof(*m->descriptors));
+    int ok = m->descriptors && walk(m, src);
+    for (unsigned i = 0; i < m->file_count; ++i) {
         if (m->files[i].seen && !m->files[i].used) ok = 0;
         free(m->files[i].path);
     }
+    free(m->files);
+    free(m->descriptors);
     while (ok && m->pending) {
         SnapshotUse *u = m->pending;
         SnapshotMount *best = NULL;

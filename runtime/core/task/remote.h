@@ -12,6 +12,7 @@
 // KERNEL_TRANSFER_BLOCK of them at a time.
 
 #include "core/instance/process_table.h"
+#include "core/task/sys_signal.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,7 +30,9 @@ enum {
     KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
                                // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
-    KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
+    KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process, from `address` up, into output
+    KERNEL_REMOTE_MM_AREAS,    // its arguments' and environment's addresses (KernelMmAreas)
+    KERNEL_REMOTE_STATUS,      // what thread `address` shows in /proc/PID/status (KernelTaskStatus)
     KERNEL_REMOTE_PROC_FILE,   // private /proc file (KernelProcPrivate, the input) from byte `address`
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
@@ -52,7 +55,31 @@ int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space,
 int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
                             const void *buffer, size_t size, int force);
 int64_t kernel_remote_fd_link(struct KernelTask *task, int32_t pid, int fd, char *out, size_t capacity);
-int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
+
+// Where process `pid`'s memory holds its arguments and environment, as Linux's mm has them
+// (GuestMemory.program: arg_start and the rest): its own, or what its relay answers. 0, or a negative Linux
+// errno. All four are 0 where they are not known (a memory restored from a snapshot).
+typedef struct {
+    uint64_t arg_start, arg_end, env_start, env_end;
+} KernelMmAreas;
+int kernel_remote_mm_areas(struct KernelTask *task, int32_t pid, KernelMmAreas *out);
+// What /proc/PID/status shows of a thread that only its own host process knows: its signals
+// (core/task/sys_signal.h), its process's umask and the size of its address space, the mlock'ed
+// part of it, its seccomp mode and filters.
+typedef struct {
+    KernelSignalStatus signals;
+    uint64_t vm_size, vm_locked;
+    uint32_t umask; // UINT32_MAX: no file state (Linux shows no Umask line then)
+    uint32_t seccomp, seccomp_filters;
+} KernelTaskStatus;
+// Of thread `tid` of process `pid`: its own process's, or what its relay answers. 0, or a
+// negative Linux errno (-ESRCH: no such thread or process).
+int kernel_remote_task_status(struct KernelTask *task, int32_t pid, int32_t tid, KernelTaskStatus *out);
+
+// The open descriptors of process `pid` from `first` up, at most `max_fds` (and at most a transfer
+// block's worth) in one call: their count, or a negative errno. A caller that wants them all calls
+// again from the last one + 1 while a call fills what it may hold.
+int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int first, int32_t *fds, size_t max_fds);
 // Up to `capacity` (at most KERNEL_TRANSFER_BLOCK) bytes of process `pid`'s private /proc file `what`
 // (core/fs/kernfs.h, KernelProcPrivate), from byte `offset`: the bytes, 0 past its end, or a
 // negative errno. Its relay renders the file anew for each piece.

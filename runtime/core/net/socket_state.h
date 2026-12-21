@@ -149,7 +149,26 @@ typedef struct {
     uint8_t dns_data[KERNEL_UDP_DNS_SLOTS][KERNEL_DNS_MESSAGE_MAX];
 } KernelSharedSockets;
 
+// What sock_diag (core/net/sock_diag.c) reports of an internet socket: Linux's sk_family, the
+// transport (6 TCP, 17 UDP), sk_state (TCP_ESTABLISHED 1, TCP_SYN_SENT 2, TCP_CLOSE 7,
+// TCP_CLOSE_WAIT 8, TCP_LISTEN 10), sk_shutdown, its names, owner, bound device, mark and inode.
+typedef struct KernelSocketDiag {
+    uint8_t family, protocol, state, shutdown, v6only, userlocks;
+    KernelNetSockaddr local, peer;
+    uint32_t uid, ifindex, mark, rqueue, wqueue;
+    uint64_t inode;
+} KernelSocketDiag;
+
 struct Instance;
+// From the socket's state, and its endpoint's on the instance's transport: 0, or -ENOENT for a socket Linux's tables do not hold (a TCP
+// socket that neither listens nor connects, a UDP socket without a port, unless `has_port`).
+int kernel_socket_state_diag(struct Instance *instance, const KernelSocketState *state, int has_port,
+                             KernelSocketDiag *out);
+// Every published socket of the instance (one whose state is in its table) that some process
+// still holds, in turn: `visit` returns nonzero to stop.
+void kernel_socket_state_each(struct Instance *instance,
+                              int (*visit)(void *context, struct Instance *instance, const KernelSocketState *state),
+                              void *context);
 KernelSocketState *kernel_socket_state_init(struct Instance *instance, KernelObjectId id,
                                             const KernelSocketState *initial);
 KernelSocketState *kernel_socket_state_of(struct Instance *instance, KernelObjectId id);

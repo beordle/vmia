@@ -369,7 +369,7 @@ static const KernelThreadHost thread_host = {.inprocess = &no_inprocess,
 static MmSpace guest_space(void) { return darwin_x86_memory_view(&worker.space); }
 
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
-    return darwin_x86_map(&worker.space, kernel_process_fds(task->process), args);
+    return darwin_x86_map(&worker.space, kernel_task_files(task)->table, args);
 }
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     (void)task;
@@ -497,7 +497,7 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
                                .cache_policy = true, .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_screen = true, .gpu = true, .audio = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //

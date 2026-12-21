@@ -441,7 +441,7 @@ static void check_epoll_queue_lifetime(void) {
     KernelInstanceShared *shared = test_instance_map();
     if (!shared) return;
     static GuestFdTable table;
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
     kernel_host_ready_set_poll(&local.host_ready, host_events_poll_ready);
     local.processes.self = 1;
@@ -479,7 +479,7 @@ static void check_epoll_queue_lifetime(void) {
     KernelUnix *unix_view = local.instance.unix_sockets;
     uint32_t pair[2], wait;
     CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
-    KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_EVENT, .description = id};
+    KernelFileRight right = {.kind = KERNEL_FILE_RIGHT_EVENT, .description = id};
     char byte = 'e';
     const KernelUnixIovec data = {&byte, 1};
 

@@ -96,11 +96,14 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 // - What the guest leaves to the kernel goes in the arena, top-down from its end, in the order it
 //   is asked for: the stack, then whatever the loader places without an address of its own (the
 //   interpreter, the vDSO), then mmap without MAP_FIXED, and mremap's moves. A hint is taken
-//   when its range is free and in the arena, or above it in the part of the window the host
-//   shares (MmSpace.shared_low), where the host may still have memory: the mapping then goes where
-//   the layout puts it. Below the arena a hint is not taken: the hosts' own memory is there on
-//   Windows, and the layout is the same on every host. MAP_32BIT memory goes below 2 GiB instead,
-//   where the worker's window has room for it (Linux; none on Windows).
+//   as Linux takes one, when its range is free anywhere in the worker's window (MmSpace), below
+//   the arena too: ART maps its boot image at the address it was linked for, 0x70000000 on
+//   Android's x86-64. In the parts of the window the host shares (MmSpace.shared_high,
+//   shared_low) the host's own memory may be there, and refuses it; a refused hint goes where the
+//   layout puts it. A hint is the guest's own choice, so where it lands still depends only on
+//   what the guest did, but a host whose memory lies at the hint (Windows below the arena) puts
+//   it elsewhere. MAP_32BIT memory goes below 2 GiB instead, where the worker's window has room
+//   for it (Linux; none on Windows).
 // - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
 //   grows from its end. In a guest window's arena it goes two thirds of the way up the window, as
 //   Linux puts one (ELF_ET_DYN_BASE), its heap growing up into the room that what is placed
@@ -163,6 +166,10 @@ typedef struct MmSource {
     unsigned mapping_flags; // additional GuestRegion flags set by a device
     unsigned forbidden_access; // device protection bits mprotect cannot add
     int shared_no_write; // a shared view may never gain write access (e.g. a sealed memfd)
+    // `host_file` is a memory object (core/host_memory.h: a section on Windows), not a host file's
+    // handle, though no tmpfs file holds it (`object`): a device's own memory (Binder's buffer).
+    // A host maps it as itself, as a tmpfs file's.
+    int memory_object;
     // What the file is (core/instance/object.h), for a shared mapping: a tmpfs file, whose bytes are a
     // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is
     // `length` (a section on Windows, which a host maps as itself rather than as a file's), or a
@@ -222,7 +229,7 @@ typedef struct {
     // and its kind (anonymous, file, shared). `to` == `old` grows it in place, where the region
     // list shows the tail free. Otherwise [to, to + new_size) does not overlap the old range,
     // and whatever is mapped there is replaced. With MM_KEEP_OLD the old range stays mapped,
-    // zero-filled.
+    // zero-filled. What a growth adds reads zero, but where move_grows_files says otherwise.
     int (*move)(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                 unsigned flags);
     // Optional (NULL: nothing to do). msync(2) on [start, start + size), part of one shared file
@@ -237,8 +244,8 @@ typedef struct {
     int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                  uint64_t from_start);
     // Optional (NULL: mm_fork_copy copies the bytes, with `untouched` and `unwritten` below). For
-    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there,
-    // holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
+    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there
+    // with the region's own access (a host without `copy` gets it mapped writable), holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
     // (what either writes afterwards the other does not see), which the host may make as late as it
     // likes (copy on write). 0, or a negative Linux errno.
     int (*copy)(const MmSpace *space, uint64_t start, uint64_t size, const MmSpace *from);
@@ -247,6 +254,14 @@ typedef struct {
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
     // a negative Linux errno (the caller then copies every page).
     int (*untouched)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional (NULL: the pages `untouched` does not mark, read page by page; without it, none). For
+    // a snapshot of a mapping that allows no access (a reservation, of which a part was used and made
+    // PROT_NONE again: Linux keeps those bytes): the first run of pages of [start, start + size), part
+    // of that mapping, that hold bytes, in *first and *length (*length 0: none), without going
+    // through the rest page by page. A host without an MMU: the pages its tables have
+    // (host/nommu/paged_space.c, which leaves an untouched reservation out of them). 0, or a
+    // negative Linux errno.
+    int (*held)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length);
     // Optional snapshot accelerator. After copying verified bytes of a pinned
     // pack, record their provenance on the private allocation. While frozen,
     // fill only proven unchanged pages of the SAME pack into a zeroed array
@@ -258,6 +273,12 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Whether `move` grows a private mapping that `map` made of a source's host_file (no `contents`)
+    // in the file, as Linux's mremap does: what it adds reads the file's bytes on from there (zero
+    // past its end). Core marks such regions (GUEST_FILE_PAGES) and leaves what their growth adds
+    // alone; elsewhere it reads the guest's file into it (mm_remap). 0: the host copies a file's
+    // bytes (WebAssembly's), or has no move.
+    int move_grows_files;
     // Whether `map` reads the bytes of a source whose bytes last (MmSource.lasting) where they are,
     // until the guest writes them, rather than copying them (WebAssembly's): a program loader then
     // maps an image's file from them (kernel_image_fill).

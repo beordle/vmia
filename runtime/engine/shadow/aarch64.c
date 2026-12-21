@@ -745,8 +745,8 @@ static void invalidate_copy_aliases(AArch64ShadowSpace *engine, const GuestMemor
     uint64_t bytes = size - (base - start);
     uint64_t available = dst.size - (base - dst.start.value);
     if (bytes > available) bytes = available;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion alias = *guest_region_at(memory, i);
+    for (const GuestRegion *view = guest_region_next(memory, NULL); view; view = guest_region_next(memory, view)) {
+        GuestRegion alias = *view;
         if ((alias.permissions & (GUEST_SHARED | GUEST_EXEC)) != (GUEST_SHARED | GUEST_EXEC)) continue;
         if (!kernel_object_valid(dst.object) || !kernel_object_valid(alias.object)) {
             // Without an object identity these views may overlap anywhere.
@@ -862,8 +862,10 @@ static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memo
     // Shared code can change through another mapping, which the engine watches for only with
     // protect_shared.
     unsigned shared = engine->host->protect_shared ? GUEST_SHARED : 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = *guest_region_at(memory, i);
+    uint64_t end = guest_page == UINT64_MAX ? guest_page : guest_page + 1;
+    for (const GuestRegion *held = guest_region_overlapping(memory, guest_page, end, NULL); held;
+         held = guest_region_overlapping(memory, guest_page, end, held)) {
+        GuestRegion r = *held;
         uint64_t off = guest_page - r.start.value;
         if (off < r.size && FN_CODE_SIZE <= r.size - off) {
             // A code digest alone does not grant a data read. Reject

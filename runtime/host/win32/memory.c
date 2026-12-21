@@ -777,9 +777,9 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
                                            (DWORD)(view->mapped >> 32), (DWORD)view->mapped, NULL);
         return view->section ? 0 : -LINUX_ENOMEM;
     }
-    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE ||
+    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE || source->memory_object ||
         (view->copy && source->object.kind == KERNEL_OBJECT_NONE)) {
-        // A memory object's section (a tmpfs file's, a program image's): a copy of the handle,
+        // A memory object's section (a tmpfs file's, a program image's, a device's): a copy of the handle,
         // which fork children inherit; its pages are committed as far as the file reaches
         // (core/host_memory.h).
         HANDLE process = GetCurrentProcess();
@@ -1013,10 +1013,65 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 }
 
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                    const MmSource *source, uint64_t offset);
+
+// Whether a private mapping of `source` at [start, start + size), from `offset`, can be a view of
+// its section (map_view): its offset is as far into a granule as `start` is, and the granules the
+// view covers hold no other guest memory.
+static int private_view_fits(const MmSpace *space, uint64_t start, uint64_t size, uint64_t offset) {
+    uint64_t lead = start & (MM_GRANULE - 1);
+    return (offset & (MM_GRANULE - 1)) == lead &&
+           !holds_mapping(space->memory, start - lead, granule_up(start + size), start, start + size);
+}
+
+// A private mapping of a file the host maps only as a view (a host file's, a memory object's
+// section) where no view fits (private_view_fits): Linux places a private file mapping at any page,
+// such as ART's boot image at the address the image names. The mapping is a copy of the file's bytes
+// then, as a private mapping of a file the host keeps no handle of is (MmSource.contents): what the
+// file holds now, which later writes to the file do not change. 0 or a negative Linux errno.
+static int map_private_copy(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                            const MmSource *source, uint64_t offset) {
+    HANDLE handle = (HANDLE)(uintptr_t)source->host_file, section = handle;
+    uint64_t length = source->length;
+    // Which a handle is, as open_section tells them apart for a copy-on-write view.
+    int file = source->object.kind != KERNEL_OBJECT_TMPFS_NODE && source->object.kind != KERNEL_OBJECT_NONE &&
+               !source->memory_object;
+    if (file) {
+        LARGE_INTEGER bytes;
+        if (!GetFileSizeEx(handle, &bytes)) return -LINUX_EACCES;
+        length = (uint64_t)bytes.QuadPart;
+        section = length > offset ? CreateFileMappingW(handle, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+        if (length > offset && !section) return -LINUX_EACCES;
+    }
+    uint64_t available = length > offset ? lesser(length - offset, size) : 0, from = granule_down(offset);
+    unsigned char *view = NULL;
+    if (available) {
+        view = MapViewOfFile(section, FILE_MAP_READ, (DWORD)(from >> 32), (DWORD)from, (SIZE_T)(offset - from + available));
+        if (!view) {
+            if (file) CloseHandle(section);
+            return -LINUX_ENOMEM;
+        }
+    }
+    MmSource copy = *source;
+    copy.host_file = -1;
+    copy.contents = view ? view + (offset - from) : (const void *)"";
+    copy.length = available;
+    int error = host_map(space, start, size, access, flags, &copy, 0);
+    if (view) UnmapViewOfFile(view);
+    if (file && section) CloseHandle(section);
+    return error;
+}
+
+static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     if (flags & MM_SHARED) return map_view(space, start, size, access, flags, source, offset, 0);
-    // A private mapping of a memory object (core/task/image.h); any other file's is a copy.
-    if (source && !source->contents) return map_view(space, start, size, access, flags, source, offset, 1);
+    // A private mapping of a memory object (core/task/image.h) or a host file is a copy-on-write
+    // view of its section where one fits, else a copy; any other file's is a copy.
+    if (source && !source->contents) {
+        if (private_view_fits(space, start, size, offset))
+            return map_view(space, start, size, access, flags, source, offset, 1);
+        return map_private_copy(space, start, size, access, flags, source, offset);
+    }
     const GuestWindow *window = space_window(space);
     uint64_t end = start + size;
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;

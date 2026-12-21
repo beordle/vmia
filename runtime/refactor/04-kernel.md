@@ -218,7 +218,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 | 操作 | 现状 | 做什么 |
 | --- | --- | --- |
-| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit` |
+| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit`（别的进程的：给它的线程加 `KERNEL_WORK_REFRESH`，下一次调用时按记录重设，33-task-observe.md 第 2.2 节；execve 之后按进程表的记录重设）；它的初值和描述符表的大小见 03-files.md“描述符表有多大” |
 | `CAPGET`、`CAPSET` | 只有 macOS（2495、2496） | 移到 `core/`，状态在 `KernelProcess.cap_*` |
 | `GETRUSAGE` | 只有 macOS（2494 → 2396） | 结构体编码移到 `core/`，新增宿主原语取 CPU 时间和最大驻留集；Windows 实现可以只填时间 |
 | `TIMERFD_*` | macOS 用 kqueue（`macos/fd_events.c:580`、`647`、`637`）；Windows 用 `core/epoll.c` 的 `kernel_timerfd_*`，另有 `windows_timerfd_settime_guest` 等做 guest 内存拷贝（`win_hal.c:93`、`108`） | guest 内存拷贝和参数校验移到 `core/`。两种后端按决策 D2 保留：`core/` 通过 `GuestFdEventOps` 之类的接口调用 |
@@ -312,6 +312,12 @@ typedef struct KernelCloneArgs {
 
 **进展。** `core/mm/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
+**`mremap` 增长私有文件映射（`core/mm/mm.c` 的 `fill_grown`）。** Linux 上增长的部分接着映射文件（从旧部分结束处的文件偏移起），不是零。哪些宿主的增长本来就是文件，由宿主说：`MmHost.move_grows_files` 表示它的 `move` 增长一个按 `MmSource.host_file` 映射（没有 `contents` 拷贝）的私有映射时，新部分就是文件（Linux 的两个宿主：`mremap` 接着映射同一个描述符的文件）。core 在登记这样的映射时给区域打上 `GUEST_FILE_PAGES`（`mm_record_map_file`、`record_source`；跨地址空间 fork 按子进程自己的映射重新判断；不写进快照，恢复出来的区域是恢复自己的），增长时对它一个字节都不读、不写：写了这些页就成了进程自己的，`mprotect` 再把那一段 VMA 切开，之后对整个映射的 `mremap` 会 `EFAULT`。其他情况新部分是零：增长的是字节的拷贝（WebAssembly 和 ESP32 的私有文件映射全是拷贝，Linux 上镜像（pack）里的文件也是），或者宿主没有 `move`（core 映射新区拷贝）。这时 core 经客户文件的 `pread` 按 `GuestMapping` 读出新部分对应的文件字节（每次 64 KiB），把不全是零的页写进去，要写时先把新部分临时改成可读写，完了恢复原来的权限（`PROT_NONE` 的映射在 WebAssembly 上因此进表，字节留着）。原地增长和搬移都是在登记之前填：填失败（缓冲区或拷贝没有内存、宿主拒绝改权限）时映射保持原样，像 Linux 的 `mremap` 失败那样——原地增长的新部分拆掉、不再改为搬移；拷贝的目标拆掉、旧区没动；宿主搬走的映射搬回原处（`MREMAP_FIXED` 的目标留空，与 Linux 相同）；只有搬回也失败时映射留在新地址、新部分是零、`mremap` 成功。`tests/core/test_mm.c` 的 `grown_files` 用一个拒绝加写权限的宿主检查这几种失败，并检查 `move_grows_files` 的宿主不读文件。
+
+代价：`--root /` 下 Linux worker 增长按句柄映射的宿主文件，什么也不做（x86-64 容器，4 核 Intel Xeon 2.30GHz，交替 3 次，每次 3 轮取最好：4 KiB 增长到 512 MiB，原生 2 µs，`fill_grown` 不分宿主时 0.21 s，现在 3–4 µs；到 4096 MiB，原生 2–3 µs，之前 1.70 s，现在 4 µs）。pack 里的镜像文件仍要读：64 MiB 的增长 25 ms（之前逐字节比较 33 ms），与文件大小成正比，原生是按需缺页的 0。
+
+不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空，快照恢复出来的映射也是）；`pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零，见 90-known-defects.md）；文件结尾之后（Linux 访问那里是 `SIGBUS`，这里是零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、`PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较（`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前 vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
+
 **Darwin 工作队列。** `core/task/darwin_workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
 
 **Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
@@ -327,7 +333,7 @@ typedef struct KernelCloneArgs {
 
 **区域查询索引（[`region_index.h`](../core/mm/region_index.h)）。** 合并时校验区域有序、不重叠、长度非零且末端不回绕。验证通过的区域按末端严格递增。`region_bound` 一次查找首个末端大于目标地址的区域及其序号，调用方再核对起点和权限。独立栈先单独检查。重叠的加载器条目仍逐项检查，前一项权限不足时后面可能有可用映射。
 
-小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。
+小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。按地址找区域用 `guest_region_find`，找与一段范围相交的区域用 `guest_region_overlapping`（`core/mm/region_read.c`）：表有序时先经 `region_bound` 下降一次，之后沿后继逐项，到范围末端为止，代价是 O(log n + 命中数)；无序表（部分 Darwin 与 wasm32 空间）逐项检查，结果相同。core 之外（影子引擎的写监视、失效、故障报告）不再自己按序号扫描整个表：以前 `for (i < region_count) guest_region_at(i)` 在树上每取一项就是一次 O(log n) 下降，ReDroid 开机时（ART 进程有两千多个映射）这一项占实例 CPU 的 13.6%，主要来自每次学习共享代码块时的 `shadow_watch_arm_shared` 和每次 `mprotect`/`munmap`/`mmap` 的失效；换成上面两个查询后降到 1.2%（`perf record -a` 全系统采样，4 核共用机器）。共享代码页找对象的可写视图前，先看 core 的对象引用计数（`guest_object_refs`，哈希表）：没有可能可写的视图就不遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。 每次 mprotect、munmap、madvise、msync 都要问"范围内有没有带某标志的区域"（`core/mm/mm.c` 的 `touches`，以及 msync 找共享文件映射），原先遍历全部区域；ART 进程有几千个映射，这一问就是每次调用约 60 µs。现在只走范围内的区域：一个有 6000 个区域的进程里 mprotect/madvise 从每次约 67 µs 降到约 2 µs（原生约 0.7 µs，本容器，x86-64 Linux 宿主）。
 
 **通用虚拟地址分配器（[`placement.h`](../core/mm/placement.h)、[`placement.c`](../core/mm/placement.c)）。** `mm_allocate` 在调用方持有的地址空间锁下读取区域表和独立栈。它只分配虚拟地址范围，物理页、页表和批量映射由后端管理。
 
@@ -359,8 +365,9 @@ typedef struct KernelCloneArgs {
 - 匿名共享内存和 rootfs 镜像（imagefs）里的文件映射为页文件的 section；后者是内容的拷贝（镜像里的文件不会变，拷贝与文件一致），只能只读，`PROT_WRITE` 是 `EACCES`，同 Linux 上只读打开的文件。tmpfs、overlay 上层和其他不在宿主上的文件：`ENODEV`。`O_WRONLY` 的文件 `EACCES`；`O_RDONLY` 的文件可以只读共享映射，`PROT_WRITE` 是 `EACCES`（`mprotect` 加写同样）。
 - `msync`：`MS_SYNC` 是 `FlushViewOfFile` 加 `FlushFileBuffers`；`MS_ASYNC`、`MS_INVALIDATE` 不用做事（视图和文件缓存是同一份页）。
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
-- `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
+- `mremap`：缩小原地进行；共享映射的增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。私有映射的增长和搬移由 core 映射新区、拷贝、解除旧区（`core/mm/mm.c` 的 `relocate`），能成功；增长宿主文件（`KERNEL_POSITION_PREAD`）的私有映射时新部分仍是零，见上面的“`mremap` 增长私有文件映射”和 90-known-defects.md。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
+- `fork` 的私有内存只拷贝不全为零的页：可读的私有区域在映射时整片提交（`host/win32/memory.c`），原先快照逐字节拷贝整片，子进程再整片写回，于是 ART 的堆（数百 MiB 的预留，几乎没写过）在 zygote 的每个子进程里都占满工作集，ReDroid 在 wine 下 system_server 常驻 3.7 GiB，被宿主的内存上限杀掉。现在 `CONTENTS` 和 `HIDDEN` 一样是 `{offset, size}` 加字节的一串（`host/win32/fork.c` 的 `each_written`、`prepare_contents`），子进程提交整片（读为零）后只写这些。测试 `smoke fork-sparse`（L 原生与 Linux worker 检查内容；S 在 wine 下看子进程的常驻大小：旧 worker 约 565 MiB，现在约 32 MiB，界限 256 MiB）。父进程仍要读一遍整片（原先的拷贝也读）：在真正的 Windows 上读一个从未写过的已提交页会给它分配一个零页（Linux 映射共享零页，wine 因此不显示这一点），所以那里父进程自己的工作集仍会长到它的提交量，只有一次；要免掉它，得知道哪些页写过（`MEM_WRITE_WATCH`），未做。没有在真正的 Windows 上运行。
 - 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。
 - 与粒度不兼容的组合是 `EINVAL`：`MAP_FIXED` 的共享映射与已有视图共用一个粒度但不在同一个视图里的位置；地址与偏移对 64K 不同余；私有映射放进有共享视图的粒度。

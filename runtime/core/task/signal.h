@@ -60,6 +60,25 @@ _Static_assert(sizeof(LinuxSigInfo) == 128, "Linux siginfo_t");
 void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out);
 // Decodes siginfo_t. A trusted sender can identify child payloads on signals other than SIGCHLD.
 void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out, int child_event);
+// IA-32's siginfo_t (Linux's compat_siginfo_t): the union at byte 12, its pointers, longs and
+// clock_t 32 bits wide (refactor/57-ia32.md).
+typedef struct {
+    int32_t signo, error, code;
+    union {
+        struct { int32_t pid; uint32_t uid; } kill;
+        struct { int32_t pid; uint32_t uid; int32_t status, utime, stime; } child;
+        struct { int32_t pid; uint32_t uid; uint32_t value; } queue;
+        struct { int32_t timer; int32_t overrun; uint32_t value; } timer;
+        struct { uint32_t address; } fault;
+        struct { uint32_t address; int32_t nr; uint32_t arch; } sigsys;
+        struct { int32_t band; int32_t fd; } poll;
+        unsigned char bytes[116];
+    };
+} LinuxSigInfo32;
+_Static_assert(sizeof(LinuxSigInfo32) == 128, "Linux compat_siginfo_t");
+// The same siginfo_t in IA-32's layout, and back (the member by the signal and code, as above).
+void kernel_siginfo_to_ia32(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event);
+void kernel_siginfo_from_ia32(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event);
 // The code to use for an I/O event when the chosen signal has its own positive codes.
 int32_t kernel_siginfo_poll_code(int signal, int32_t poll_code);
 
@@ -113,6 +132,9 @@ int kernel_signal_queue_post(KernelSignalQueue *queue, const LinuxSignalfdSiginf
 int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out);
 // Drops every pending signal. Only while nothing posts or takes (fork, setup).
 void kernel_signal_queue_clear(KernelSignalQueue *queue);
+// How many signals are pending, each queued one counted: what Linux's sigqueue count for the
+// queue is. A look, without a turn: a signal posted or taken meanwhile may or may not be counted.
+unsigned kernel_signal_queue_count(const KernelSignalQueue *queue);
 // Calls `each` for every pending signal, with when it was posted (smaller is older) and its info,
 // in no particular order. Only while nothing posts or takes (a snapshot).
 void kernel_signal_queue_each(const KernelSignalQueue *queue,
