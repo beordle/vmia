@@ -5171,6 +5171,8 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_configd_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_FSEVENTS && server->send_refs)
         return darwin_fsevents_rpc(task, receive_address, local, id, capacity);
+    if (server && server->kind == DARWIN_PORT_DIRHELPER && server->send_refs)
+        return darwin_dirhelper_rpc(task, receive_address, local, id, capacity);
     if (server && server->kind == DARWIN_PORT_WINDOWSERVER && server->send_refs) {
         if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
             char line[128];

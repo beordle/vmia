@@ -874,6 +874,29 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
     return error;
 }
 
+int kernel_files_mkdir_path(KernelFiles *files, const char *path, uint32_t mode) {
+    if (!files || !path || path[0] != '/') return -LINUX_EINVAL;
+    char buf[KERNEL_PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf)) return -LINUX_ENAMETOOLONG;
+    memcpy(buf, path, len + 1u);
+    for (size_t i = 1u; i <= len; ++i) {
+        if (buf[i] != '/' && buf[i] != '\0') continue;
+        char saved = buf[i];
+        buf[i] = '\0';
+        char step[KERNEL_PATH_MAX];
+        memcpy(step, buf, i + 1u);
+        KernelPath kp = {0};
+        int err = kernel_path_resolve(files, KERNEL_AT_FDCWD, step, KERNEL_PATH_ENTRY, &kp);
+        if (!err) {
+            (void)kernel_files_mkdir(&kp, mode & 07777u);
+            kernel_path_release(&kp);
+        }
+        buf[i] = saved;
+    }
+    return 0;
+}
+
 static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);

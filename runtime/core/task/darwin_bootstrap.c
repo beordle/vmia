@@ -684,6 +684,74 @@ static int darwin_configd_map_ool(KernelTask *task, const char *data, size_t len
     return 0;
 }
 
+static uint32_t darwin_dirhelper_port(DarwinAbiState *state) {
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    DarwinPort *port = darwin_port(state, name);
+    if (!port) return 0;
+    port->kind = DARWIN_PORT_DIRHELPER;
+    port->send_refs = 1;
+    return name;
+}
+
+int darwin_dirhelper_rpc(KernelTask *task, uint64_t receive_address,
+                         uint32_t local, uint32_t id, uint32_t capacity) {
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    if (task && task->process && task->process->files) {
+        kernel_darwin_abi_unlock(task->process);
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        (void)kernel_files_mkdir_path(task->process->files,
+                                      "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0", 0700u);
+        (void)kernel_files_mkdir_path(task->process->files,
+                                      "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C", 0700u);
+        (void)kernel_files_mkdir_path(task->process->files,
+                                      "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T", 0700u);
+        kernel_lock_narrow(task, held);
+        kernel_darwin_abi_lock(task->process);
+    }
+    unsigned char reply[256];
+    memset(reply, 0, sizeof(reply));
+    uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+    uint32_t trailer[2] = {0, 8};
+    size_t msg_size = 36u;
+    if (id != 47213u && capacity >= 128u) {
+        // __dirhelper_internal_server: NDR(8) + RetCode(4) + offset(4) + count(4) + path(aligned) + err(4)
+        static const char kDirPath[] = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/";
+        uint32_t plen = (uint32_t)sizeof(kDirPath);
+        uint32_t aligned = (plen + 3u) & ~3u;
+        msg_size = 0x30u + aligned;
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = (uint32_t)msg_size,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, ndr, sizeof(ndr));
+        // offset 32: RetCode = 0, offset 36: path_offset = 0
+        memcpy(reply + 40, &plen, 4);
+        memcpy(reply + 44, kDirPath, plen);
+        // offset 44 + aligned: err = 0
+    } else {
+        // __dirhelper_create_user_local (47213 -> 47313): 36-byte MIG reply
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 36u,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, ndr, sizeof(ndr));
+    }
+    memcpy(reply + msg_size, trailer, sizeof(trailer));
+    if (capacity < msg_size + sizeof(trailer)) return MACH_RECEIVE_TOO_LARGE;
+    (void)state;
+    return guest_copy_out(memory, receive_address, reply, msg_size + sizeof(trailer))
+               ? MACH_RECEIVE_INVALID_DATA
+               : DARWIN_KERN_SUCCESS;
+}
+
 static uint32_t darwin_fsevents_port(DarwinAbiState *state) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
@@ -1242,6 +1310,7 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         {"com.apple.secinitd", ROUTE_BOTH, DARWIN_PORT_SECINITD, 1u, NULL},
         {"com.apple.containermanagerd", ROUTE_BOTH, DARWIN_PORT_CONTAINERMANAGERD, 1u, NULL},
         {"com.apple.containermanagerd.system", ROUTE_BOTH, DARWIN_PORT_CONTAINERMANAGERD, 1u, NULL},
+        {"com.apple.bsd.dirhelper", ROUTE_MACH, 0, 0, darwin_dirhelper_port},
         {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
         {"com.apple.coreservices.launchservicesd", ROUTE_BOTH | ROUTE_FALLBACK_NO_HOST_GFX, DARWIN_PORT_LSD, DARWIN_LSD_LAUNCHSERVICESD, NULL},
         {"com.apple.windowserver.active", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_windowserver_port},

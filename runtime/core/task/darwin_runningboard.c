@@ -1,5 +1,6 @@
 #include "core/task/darwin_runningboard.h"
 
+#include "core/fd/sys_file.h"
 #include "core/task/darwin_internal.h"
 #include "core/task/darwin_syscall.h"
 #include "core/task/darwin_xpc.h"
@@ -414,6 +415,9 @@ size_t darwin_containermanagerd_handle_xpc(KernelTask *task, const DarwinHost *d
         snprintf(rel_path, sizeof(rel_path), "Library/Containers/%s/Data", ident);
     }
     snprintf(cpath, sizeof(cpath), "%s/%s", base_home, rel_path);
+    if (task && task->process && task->process->files) {
+        (void)kernel_files_mkdir_path(task->process->files, cpath, 0755u);
+    }
 
     if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
         darwin->service_trace_enabled()) {

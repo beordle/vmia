@@ -184,6 +184,7 @@ int darwin_clock_time_rpc(const GuestMemory *memory, uint64_t address, uint32_t 
 int darwin_configd_rpc(KernelTask *task, uint64_t send_address, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity);
 int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint32_t sent, uint32_t bits, uint32_t id, uint32_t local);
 int darwin_fsevents_rpc(KernelTask *task, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t capacity);
+int darwin_dirhelper_rpc(KernelTask *task, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t capacity);
 int darwin_libinfo_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 int darwin_lsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t request_address, uint64_t response_address, uint32_t local, uint32_t sent, uint32_t capacity);
