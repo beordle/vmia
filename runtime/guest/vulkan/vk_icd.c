@@ -2906,6 +2906,9 @@ static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
             vk_memcpy(pn + hdr + 260, di, vk_strlen(di));
             unsigned char cv[4] = {1, 1, 0, 0};
             vk_memcpy(pn + hdr + 516, cv, 4);
+        } else if (st == 1000117000u) { // VkPhysicalDevicePointClippingProperties
+            uint32_t pcb = 1u; // VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY
+            vk_memcpy(pn + hdr + 0, &pcb, 4);
         }
         unsigned char *next = NULL;
         vk_memcpy(&next, pn + off_pnext, sizeof(next));
@@ -3630,7 +3633,10 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                             uint32_t pv_mode = 0;
                             vk_memcpy(&pv_mode, rs_pnext + (sizeof(void *) == 4 ? 8 : 16), 4);
                             if (pv_mode == 1u) desc.flags |= 65536u; // bit16 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
-                            break;
+                        } else if (stype == 1000102001u) { // VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+                            uint32_t dclip = 1;
+                            vk_memcpy(&dclip, rs_pnext + (sizeof(void *) == 4 ? 12 : 20), 4);
+                            if (!dclip) desc.flags |= 1024u; else desc.flags &= ~1024u;
                         }
                         vk_memcpy(&rs_pnext, rs_pnext + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
                     }
