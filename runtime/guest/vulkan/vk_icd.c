@@ -731,7 +731,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[19] = 1; // samplerAnisotropy
     f[22] = 1; // textureCompressionBC
     f[23] = 0; // occlusionQueryPrecise (WebGPU occlusion queries are conservative boolean)
-    f[25] = 1; // vertexPipelineStoresAndAtomics
+    f[25] = 0; // vertexPipelineStoresAndAtomics (WebGPU 1.0 forbids writable storage in vertex stage)
     f[26] = 1; // fragmentStoresAndAtomics
     f[28] = 1; // shaderImageGatherExtended
     f[29] = 1; // shaderStorageImageExtendedFormats
@@ -1415,6 +1415,35 @@ static void vkUnmapMemory_impl(VmiaDevice *dev, VkHandle64 mh) {
     if (!m) return;
     m->is_mapped = 0;
     sync_memory_bindings(dev, m);
+}
+
+static VkResult vkMapMemory2_impl(VmiaDevice *dev, const void *info, void **out) {
+    if (!info) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const unsigned char *p = info;
+    VkFlags flags = 0;
+    VkHandle64 mh = 0;
+    VkDeviceSize off = 0, size = 0;
+    if (sizeof(void *) == 8) {
+        vk_memcpy(&flags, p + 16, 4);
+        vk_memcpy(&mh, p + 24, 8);
+        vk_memcpy(&off, p + 32, 8);
+        vk_memcpy(&size, p + 40, 8);
+    } else {
+        vk_memcpy(&flags, p + 8, 4);
+        vk_memcpy(&mh, p + 16, 8);
+        vk_memcpy(&off, p + 24, 8);
+        vk_memcpy(&size, p + 32, 8);
+    }
+    return vkMapMemory_impl(dev, mh, off, size, flags, out);
+}
+
+static VkResult vkUnmapMemory2_impl(VmiaDevice *dev, const void *info) {
+    if (!info) return VK_SUCCESS;
+    const unsigned char *p = info;
+    VkHandle64 mh = 0;
+    vk_memcpy(&mh, p + (sizeof(void *) == 8 ? 24 : 16), 8);
+    vkUnmapMemory_impl(dev, mh);
+    return VK_SUCCESS;
 }
 
 static VkResult vkFlushMappedMemoryRanges_impl(VmiaDevice *dev, uint32_t count, const void *ranges) {
@@ -2736,6 +2765,7 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_KHR_external_semaphore_fd",
         "VK_KHR_driver_properties",
         "VK_KHR_bind_memory2",
+        "VK_KHR_map_memory2",
         "VK_KHR_get_memory_requirements2",
         "VK_KHR_dedicated_allocation",
         "VK_EXT_scalar_block_layout",
