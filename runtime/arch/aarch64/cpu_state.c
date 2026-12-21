@@ -111,14 +111,18 @@ const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_CRC32] = &helper_crc32_def,
 };
 
-// The vector floating point a back end may run itself, guarded (IrSimdCall, ir.h): FADD, FSUB,
-// FMUL, FDIV, FCMEQ, FCMGE, FCMGT (and against zero, with FCMLE and FCMLT), SCVTF and FCVTZS, of
-// 2S, 4S and 2D (Arm ARM, "Advanced SIMD three same", "two-register miscellaneous"). Their
-// results are the host's only under FPCR's defaults (round to nearest, no FZ, no DN, no trap
-// enabled) and, where they round, when FPSR.IXC is already set: an inexact result raises
-// nothing new then; the back end's guard rules out operands and results that would raise any
-// other flag (NaNs, infinities, subnormals, overflow, underflow, a zero divisor).
-enum { FPCR_DEFAULTS = 0x03c09f00u, FPSR_IXC = 0x10u };
+// The vector floating point a back end may run itself, guarded (IrSimdCall, ir.h), of 2S, 4S and 2D
+// (Arm ARM, "Advanced SIMD three same", "two-register miscellaneous", "vector x indexed element",
+// "shift by immediate"): FADD, FSUB, FMUL, FMULX, FDIV, FMLA, FMLS, FMAX, FMIN, FMAXNM, FMINNM,
+// FCMEQ, FCMGE, FCMGT (and against zero, with FCMLE and FCMLT); FMUL, FMULX, FMLA and FMLS by
+// element; SCVTF, UCVTF, FCVTZS and FCVTZU of 32-bit lanes, integer and fixed-point. Their results
+// are the host's only under FPCR's defaults (round to nearest, no FZ, no DN, no trap enabled) and,
+// where they round, when FPSR.IXC is already set: an inexact result raises nothing new then; the
+// back end's guard rules out operands and results that would raise any other flag (NaNs,
+// infinities, subnormals, overflow, underflow, a zero divisor). FMULX differs from FMUL only for
+// an infinity times a zero, which the guard rules out. The maximum and minimum of numbers neither
+// round nor raise a flag when FZ is clear (no input is flushed): they need no FPSR.IXC.
+enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPSR_IXC = 0x10u };
 
 static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
     (void)b;
@@ -145,7 +149,6 @@ static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall
         *out = v;
         return 1;
     }
-    if (sz && !q) return 0; // .1D: unallocated for these
     IrSimdCall v = {.dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn), .src = AARCH64_SLOT_VREG(rm),
                     .control = AARCH64_SLOT_FPCR, .mask = FPCR_DEFAULTS, .expected = 0,
                     .lane64 = (uint8_t)sz, .half = (uint8_t)!q};
@@ -154,9 +157,20 @@ static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall
         unsigned opcode = (insn >> 11) & 0x1fu;
         if (!u && !hi && opcode == 0x1au) v.op = IR_SIMD_ADD;
         else if (!u && hi && opcode == 0x1au) v.op = IR_SIMD_SUB;
-        else if (u && !hi && opcode == 0x1bu) v.op = IR_SIMD_MUL;
+        else if (!hi && opcode == 0x1bu) v.op = IR_SIMD_MUL; // FMUL (U 1), FMULX (U 0)
         else if (u && !hi && opcode == 0x1fu) v.op = IR_SIMD_DIV;
-        else if (opcode == 0x1cu && !(hi && !u)) { // FCMEQ (U 0), FCMGE (U 1), FCMGT (U 1, a 1)
+        else if (!u && opcode == 0x19u) { // FMLA (a 0), FMLS (a 1): Vd = Vd +- Vn * Vm, fused
+            v.op = IR_SIMD_FMA;
+            v.mask_reg = v.lhs;
+            v.lhs = v.dst;
+            v.fma_order = 2; // dst = mask_reg * src + dst
+            v.fma_kind = hi ? 2 : 0; // FMLS: -(Vn * Vm) + Vd
+        } else if (!u && (opcode == 0x18u || opcode == 0x1eu)) { // FMAXNM, FMINNM, FMAX, FMIN (a 1: min)
+            v.op = hi ? IR_SIMD_MIN : IR_SIMD_MAX;
+            v.signed_zero = 1;
+            v.mask = FPCR_FZ;
+            rounds = 0;
+        } else if (opcode == 0x1cu && !(hi && !u)) { // FCMEQ (U 0), FCMGE (U 1), FCMGT (U 1, a 1)
             v.op = IR_SIMD_CMP;
             v.predicate = !u ? 0 : hi ? 6 : 5; // EQ, NLE (>), NLT (>=) on ordered operands
             rounds = 0;
@@ -173,19 +187,54 @@ static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall
             v.rhs_zero = 1;
             v.predicate = pred[opcode - 0x0cu][u];
             rounds = 0;
-        } else if (!u && !hi && opcode == 0x1du && !sz) { // SCVTF (vector, integer), 32-bit lanes
+        } else if (!hi && opcode == 0x1du && !sz) { // SCVTF (U 0), UCVTF (U 1) (vector, integer), 32-bit lanes
             v.op = IR_SIMD_FROM_INT;
+            v.int_unsigned = (uint8_t)u;
             v.lhs = v.dst;
-        } else if (!u && hi && opcode == 0x1bu && !sz) { // FCVTZS (vector, integer), 32-bit lanes
+        } else if (hi && opcode == 0x1bu && !sz) { // FCVTZS (U 0), FCVTZU (U 1) (vector, integer), 32-bit lanes
             v.op = IR_SIMD_TO_INT;
             v.truncate = 1;
+            v.int_unsigned = (uint8_t)u;
             v.lhs = v.dst;
         } else {
             return 0;
         }
+    } else if ((insn & 0x9f000400u) == 0x0f000000u && hi) { // vector x indexed element, single or double
+        unsigned opcode = (insn >> 12) & 0xfu, l = (insn >> 21) & 1u, h = (insn >> 11) & 1u;
+        if (sz && l) return 0;
+        v.src = AARCH64_SLOT_VREG(rm); // M:Rm, the whole register whatever Q
+        v.src_lane = (uint8_t)(1u + (sz ? h : (h << 1) | l));
+        if (opcode == 9u) { // FMUL (U 0), FMULX (U 1)
+            v.op = IR_SIMD_MUL;
+        } else if (!u && (opcode == 1u || opcode == 5u)) { // FMLA, FMLS
+            v.op = IR_SIMD_FMA;
+            v.mask_reg = v.lhs;
+            v.lhs = v.dst;
+            v.fma_order = 2;
+            v.fma_kind = opcode == 5u ? 2 : 0;
+        } else {
+            return 0;
+        }
+    } else if ((insn & 0x9fe00400u) == 0x0f200400u) { // shift by immediate, immh 01xx: 32-bit lanes
+        unsigned opcode = (insn >> 11) & 0x1fu, fbits = 32u - ((insn >> 16) & 0x1fu); // 64 - immh:immb: 1..32
+        v.src = v.lhs;
+        v.lhs = v.dst;
+        v.lane64 = 0;
+        v.fbits = (uint8_t)fbits;
+        v.int_unsigned = (uint8_t)u;
+        if (opcode == 0x1cu) { // SCVTF, UCVTF (vector, fixed-point)
+            v.op = IR_SIMD_FROM_INT;
+        } else if (opcode == 0x1fu) { // FCVTZS, FCVTZU (vector, fixed-point)
+            v.op = IR_SIMD_TO_INT;
+            v.truncate = 1;
+        } else {
+            return 0;
+        }
+        sz = 0;
     } else {
         return 0;
     }
+    if (sz && !q) return 0; // .1D: unallocated for these
     if (rounds) {
         v.control2 = AARCH64_SLOT_FPSR;
         v.mask2 = FPSR_IXC;

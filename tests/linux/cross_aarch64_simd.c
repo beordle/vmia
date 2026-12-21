@@ -7,7 +7,7 @@
 // It runs every word of the data-processing SIMD and FP space (bits 28:25 = x111) with Rd = 0 and
 // Rn = 1, and every load/store single and multiple structure word with Rt = 0, Rn = x1 and Rm in
 // {x2, x3, post-index immediate}: each word is placed in an executable slot of its own and run on
-// eight sets of inputs (random lanes and the special values of half, single and double precision,
+// ten sets of inputs (random lanes and the special values of half, single and double precision,
 // under each FPCR rounding mode, FZ and DN), all 32 vector registers, x0, x1, FPSR and NZCV
 // hashed after it; a word that raises SIGILL hashes as such. It prints one hash per 64 words and
 // one of them all ("all words"), so the two runs are compared by their output, and without qemu
@@ -164,7 +164,8 @@ static const uint64_t special64[] = {0x0000000000000000ull, 0x8000000000000000ul
                                      0x433fffffffffffffull, 0x400921fb54442d18ull, 0x36a0000000000000ull,
                                      0x47efffffe0000000ull, 0x3810000000000000ull, 0x380fffffffffffffull};
 
-// A lane of a flavour: 0 single, 1 double, 2 half precision, 3 integers.
+// A lane of a flavour: 0 single, 1 double, 2 half precision, 3 integers; 4 single, 5 double precision
+// mostly of moderate magnitude (2^-7 to 2^8) and small integers, with a special value now and then.
 static void fill(unsigned char *dst, unsigned flavour) {
     for (unsigned at = 0; at < 16;) {
         uint64_t r = next();
@@ -196,6 +197,38 @@ static void fill(unsigned char *dst, unsigned flavour) {
             at += 2;
             break;
         }
+        case 4: { // single precision that a back end may run itself: mostly moderate, some exact
+            uint32_t v;
+            unsigned kind = (unsigned)(r >> 57) & 7u;
+            if (kind == 0) {
+                v = special32[(r >> 8) % (sizeof special32 / sizeof *special32)];
+            } else if (kind == 1) { // +-0, +-1, 1.5, 2, 3
+                v = (uint32_t)((r >> 8) & 1u) << 31;
+                if ((r >> 9) & 1u) v |= 0x3f800000u + ((uint32_t)((r >> 10) & 3u) << 22);
+            } else {
+                v = (uint32_t)((r >> 12) % 4u == 0) << 31 | (uint32_t)(120 + (r >> 40) % 16) << 23 |
+                    ((uint32_t)r & 0x7fffffu);
+            }
+            memcpy(dst + at, &v, 4);
+            at += 4;
+            break;
+        }
+        case 5: { // the same of double precision
+            uint64_t v;
+            unsigned kind = (unsigned)(r >> 57) & 7u;
+            if (kind == 0) {
+                v = special64[(r >> 8) % (sizeof special64 / sizeof *special64)];
+            } else if (kind == 1) {
+                v = ((r >> 8) & 1u) << 63;
+                if ((r >> 9) & 1u) v |= 0x3ff0000000000000ull + (((r >> 10) & 3u) << 51);
+            } else {
+                v = (uint64_t)((r >> 12) % 4u == 0) << 63 | (uint64_t)(1016 + (r >> 40) % 16) << 52 |
+                    (next() & 0xfffffffffffffull);
+            }
+            memcpy(dst + at, &v, 8);
+            at += 8;
+            break;
+        }
         default: {
             static const unsigned char edge[] = {0x00, 0x7f, 0x80, 0xff, 0x01, 0xfe};
             dst[at] = pick == 0 ? edge[(r >> 8) % sizeof edge] : (unsigned char)r;
@@ -206,14 +239,17 @@ static void fill(unsigned char *dst, unsigned flavour) {
     }
 }
 
-// The eight input sets: flavour rotation, FPCR (RMode 23:22, FZ 24, DN 25) and FPSR. The last two
-// start with FPSR.IXC set and FPCR at its defaults, where a back end may run the floating point
-// itself (IrSimdCall, ir.h); their rotation puts doubles, then singles, in v1.
-#define ROUNDS 8
+// The ten input sets: flavour rotation (or one flavour for every register), FPCR (RMode 23:22, FZ 24,
+// DN 25) and FPSR. The last four start with FPSR.IXC set and FPCR at its defaults, where a back end
+// may run the floating point itself (IrSimdCall, ir.h): the rotation of the first two puts doubles,
+// then singles, in v1; the last two have moderate singles, then doubles, in every register, so that
+// whole vectors of them (fused products, conversions, minima) take that path.
+#define ROUNDS 10
 static const uint64_t round_fpcr[ROUNDS] = {0, 1u << 22, (2u << 22) | (1u << 24), (3u << 22) | (1u << 25),
-                                            (1u << 24) | (1u << 25), 0, 0, 0};
-static const uint64_t round_fpsr[ROUNDS] = {0, 0, 0, 0, 0, 0, 0x10, 0x10};
-static const unsigned round_rotation[ROUNDS] = {0, 1, 2, 3, 4, 5, 0, 3};
+                                            (1u << 24) | (1u << 25), 0, 0, 0, 0, 0};
+static const uint64_t round_fpsr[ROUNDS] = {0, 0, 0, 0, 0, 0, 0x10, 0x10, 0x10, 0x10};
+static const unsigned round_rotation[ROUNDS] = {0, 1, 2, 3, 4, 5, 0, 3, 0, 0};
+static const int round_flavour[ROUNDS] = {-1, -1, -1, -1, -1, -1, -1, -1, 4, 5};
 static State inputs[ROUNDS];
 static unsigned char memory[ROUNDS][1024] __attribute__((aligned(64)));
 static unsigned char scratch[1024] __attribute__((aligned(64)));
@@ -222,7 +258,8 @@ static void make_inputs(void) {
     for (unsigned r = 0; r < ROUNDS; ++r) {
         State *st = &inputs[r];
         memset(st, 0, sizeof *st);
-        for (unsigned i = 0; i < 32; ++i) fill(st->v[i], (i + round_rotation[r]) % 4u);
+        for (unsigned i = 0; i < 32; ++i)
+            fill(st->v[i], round_flavour[r] >= 0 ? (unsigned)round_flavour[r] : (i + round_rotation[r]) % 4u);
         uint64_t x = next();
         st->x[0] = r % 2 ? x : (uint64_t)(int64_t)(int32_t)(x >> 40);
         st->x[1] = r % 3 == 0 ? special64[next() % (sizeof special64 / sizeof *special64)] : next();
@@ -314,6 +351,7 @@ struct Known {
     uint64_t fpcr;
     uint64_t v1[2], v2[2], v0[2]; // inputs v1, v2 and v0
     uint64_t want[2], want_fpsr;  // v0 and FPSR after
+    uint64_t fpsr;                // FPSR before
 };
 static const struct Known known[] = {
     {"uaddlv h0, v1.8b", 0x2e303820, 0, {~0ull, 0}, {0, 0}, {~0ull, ~0ull}, {0x7f8, 0}, 0},
@@ -332,7 +370,22 @@ static const struct Known known[] = {
     {"aese v0.16b, v1.16b", 0x4e284820, 0, {0, 0}, {0, 0}, {0, 0}, {0x6363636363636363ull, 0x6363636363636363ull},
      0},
     {"pmull v0.1q, v1.1d, v2.1d", 0x0ee2e020, 0, {0x8000000000000001ull, 0}, {3, 0}, {0, 0},
-     {0x8000000000000003ull, 1}, 0},
+     {0x8000000000000003ull, 1}, 0, 0},
+    // The forms a back end may run itself (IrSimdCall), with FPSR.IXC already set: zeros of both signs
+    // in FMAX and FMIN, a fused product that a separate one would round to 1, fixed-point FCVTZU of
+    // what is in (-1, 0), UCVTF of what is above 2^31 and of 2^24 + 1.
+    {"fmax v0.4s, v1.4s, v2.4s (zeros)", 0x4e22f420, 0, {0x8000000000000000ull, 0x8000000000000000ull},
+     {0x0000000080000000ull, 0x8000000000000000ull}, {0, 0}, {0, 0x8000000000000000ull}, 0x10, 0x10},
+    {"fmin v0.4s, v1.4s, v2.4s (zeros)", 0x4ea2f420, 0, {0x8000000000000000ull, 0x8000000000000000ull},
+     {0x0000000080000000ull, 0x8000000000000000ull}, {0, 0}, {0x8000000080000000ull, 0x8000000000000000ull}, 0x10,
+     0x10},
+    {"fmla v0.4s, v1.4s, v2.4s (fused)", 0x4e22cc20, 0, {0x3f8000013f800001ull, 0x3f8000013f800001ull},
+     {0x3f7ffffe3f7ffffeull, 0x3f7ffffe3f7ffffeull}, {0xbf800000bf800000ull, 0xbf800000bf800000ull},
+     {0xa8800000a8800000ull, 0xa8800000a8800000ull}, 0x10, 0x10},
+    {"fcvtzu v0.4s, v1.4s, #16", 0x6f30fc20, 0, {0xb58000003fc00000ull, 0x3e80000040400000ull}, {0, 0}, {0, 0},
+     {0x0000000000018000ull, 0x0000400000030000ull}, 0x10, 0x10},
+    {"ucvtf v0.4s, v1.4s", 0x6e21d820, 0, {0x80000001ffffffffull, 0x0000000301000001ull}, {0, 0}, {0, 0},
+     {0x4f0000004f800000ull, 0x404000004b800000ull}, 0x10, 0x10},
 };
 
 static int check_known(void) {
@@ -350,6 +403,7 @@ static int check_known(void) {
         memcpy(st.v[1], t->v1, 16);
         memcpy(st.v[2], t->v2, 16);
         st.fpcr = t->fpcr;
+        st.fpsr = t->fpsr;
         uint32_t *saved = slots;
         slots = slot;
         int ill = run_word(0, &st);

@@ -234,6 +234,13 @@ The first public development line. Everything below is new to users of this repo
   the host's own SHA extensions on an x86-64 host that has them (and as the same instructions on an
   AArch64 host) instead of a call into the instruction interpreter each: a loop of them runs about
   eight times faster; this is what Android's `system_server` spends installing an APK.
+- AArch64 guests on an x86-64 host: fused multiply-add (`FMLA`, `FMLS`, also by element), `FMUL` by
+  element, `FMAX`/`FMIN`(`NM`), `UCVTF`, `FCVTZU` and the fixed-point conversions run as host vector
+  code under the same exactness guard; the widening adds, subtracts and absolute differences, the
+  narrowing high halves (`ADDHN` ..), the accumulating, rounding and inserting shifts (`USRA`, `URSHR`,
+  `SLI`, `SRI` ..), the saturating narrowings of 8- and 16-bit elements (`SQXTN`, `UQSHRN` .., with
+  FPSR.QC) and the comparisons with zero are translated instead of interpreted. Loops of them run
+  twenty to forty times faster.
 
 - The translations kept between runs are held to one budget for the whole cache directory, a tenth
   of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used

@@ -651,6 +651,9 @@ static inline void x64_addp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse
 static inline void x64_mulp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x59u, d, s); }
 static inline void x64_subp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5cu, d, s); }
 static inline void x64_divp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5eu, d, s); }
+// MINPx 5D, MAXPx 5F: d = d < s ? d : s (d > s ? d : s); s when they are equal or either is a NaN.
+static inline void x64_minp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5du, d, s); }
+static inline void x64_maxp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5fu, d, s); }
 // CMPPx: each lane of d = d <pred> s (0 EQ, 1 LT, 2 LE, 3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD) as a mask.
 static inline void x64_cmpp(X64Buf *b, int pd, unsigned d, unsigned s, uint8_t pred) {
     x64_sse_packed(b, pd, 0xc2u, d, s);
@@ -693,6 +696,12 @@ static inline void x64_vex128_0f38(X64Buf *b, int w, uint8_t op, unsigned dst_xm
     x64_u8(b, (uint8_t)(((w != 0) << 7) | (v_inv << 3) | 0x01u));
     x64_u8(b, op);
     x64_modrm_reg(b, dst_xmm, src2_xmm);
+}
+
+// VFMADD231Px (kind 0: d = a * b + d), VFMSUB231Px (1: a * b - d), VFNMADD231Px (2: -(a * b) + d),
+// VFNMSUB231Px (3: -(a * b) - d), rounded once; VEX.128 (FMA), pd: binary64 lanes.
+static inline void x64_vfma231p(X64Buf *b, int pd, unsigned kind, unsigned d, unsigned a, unsigned s) {
+    x64_vex128_0f38(b, pd, (uint8_t)(0xb8u + 2u * (kind & 3u)), d, a, s);
 }
 
 static inline void x64_crc32(X64Buf *b, unsigned size_log2, unsigned dst_gpr, unsigned src_gpr) {

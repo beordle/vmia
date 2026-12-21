@@ -282,6 +282,70 @@ static IrValue permute_bytes(IrBlock *b, IrValue x, IrValue y, const int8_t from
     return res == IR_NONE ? ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)) : res;
 }
 
+// A v128 of value v in every lane of 1 << log2 bytes.
+static IrValue lane_const(IrBlock *b, unsigned log2, uint64_t v) {
+    unsigned bits = 8u << log2;
+    if (bits < 64u) v &= (UINT64_C(1) << bits) - 1u;
+    for (unsigned w = bits; w < 64u; w *= 2u) v |= v << w;
+    return v128_const(b, v, v);
+}
+
+static IrValue v128_zero(IrBlock *b) { return ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)); }
+
+// The low (high) 8 bytes of v as lanes of twice 1 << log2 bytes, sign- or zero-extended.
+static IrValue widen_half(IrBlock *b, IrValue v, unsigned log2, int is_signed, int high) {
+    IrValue ext = is_signed ? ir_vec(b, IR_VCMPGT, log2, v128_zero(b), v) : v128_zero(b); // each next to its sign
+    return ir_vec(b, high ? IR_VUNPCKH : IR_VUNPCKL, log2, v, ext);
+}
+
+// Each lane of twice 1 << log2 bytes of v cut to its low (high) half, in the low 8 bytes.
+static IrValue narrow_lanes(IrBlock *b, IrValue v, unsigned log2, int high) {
+    unsigned esize = 1u << log2;
+    int8_t from[16];
+    uint8_t at[16];
+    for (unsigned i = 0; i < 16; ++i) {
+        from[i] = i < 8 ? 0 : -1;
+        at[i] = (uint8_t)((i / esize) * 2u * esize + (high ? esize : 0u) + i % esize);
+    }
+    return permute_bytes(b, v, IR_NONE, from, at);
+}
+
+// Writes a narrowed result (its low 8 bytes) to Vd: the low half, the high one zeroed (q 0), or the high
+// half alone (q 1: XTN2, SHRN2, ADDHN2 ..).
+static void put_vreg_narrow(IrBlock *b, unsigned rd, unsigned q, IrValue narrow) {
+    if (q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_conv(b, IR_TRUNC, IR_I64, narrow));
+    else put_vreg_q(b, rd, 0, narrow);
+}
+
+// FPSR.QC |= sat (an i32 of 0 or 1).
+static void or_qc(IrBlock *b, IrValue sat) {
+    IrValue qc = ir_bin(b, IR_SHL, sat, ir_const(b, IR_I32, 27));
+    ir_put(b, AARCH64_SLOT_FPSR, ir_bin(b, IR_OR, ir_get(b, IR_I32, AARCH64_SLOT_FPSR), qc));
+}
+
+// Lanes of twice 1 << log2 bytes (log2 0 or 1) narrowed with saturation, in the low 8 bytes; FPSR.QC set
+// when one saturates. kind 1: signed to signed (SQXTN), 2: unsigned to unsigned (UQXTN), 3: signed to
+// unsigned (SQXTUN). A lane saturates when it is not its own narrowed value widened back: signed, when
+// shifting it up and back (arithmetically) changes it; to unsigned, when it has a bit above the narrow width.
+static IrValue narrow_sat(IrBlock *b, IrValue wide, unsigned log2, unsigned kind) {
+    unsigned wl = log2 + 1u, bits = 8u << log2;
+    IrValue n = ir_const(b, IR_I64, bits);
+    IrValue fits = kind == 1u ? ir_vec(b, IR_VSARI, wl, ir_vec(b, IR_VSHLI, wl, wide, n), n) : v128_zero(b);
+    IrValue against = kind == 1u ? wide : ir_vec(b, IR_VSHRI, wl, wide, n);
+    or_qc(b, ir_cmp(b, IR_NE, fits, against));
+    if (kind == 2u) wide = ir_vec(b, IR_VMINU, wl, wide, lane_const(b, wl, (UINT64_C(1) << bits) - 1u));
+    return ir_vec(b, kind == 1u ? IR_VPACKSS : IR_VPACKUS, wl, wide, wide);
+}
+
+// Lanes of 1 << log2 bytes of v shifted right by s (1 .. their width), arithmetically or not, and rounded
+// when `round`: (v + 2^(s-1)) >> s without overflowing the lane is (v >> s) + bit s-1 of v.
+static IrValue shift_right(IrBlock *b, IrValue v, unsigned log2, unsigned s, int is_signed, int round) {
+    IrValue r = ir_vec(b, is_signed ? IR_VSARI : IR_VSHRI, log2, v, ir_const(b, IR_I64, s));
+    if (!round) return r;
+    IrValue bit = ir_bin(b, IR_AND, ir_vec(b, IR_VSHRI, log2, v, ir_const(b, IR_I64, s - 1u)), lane_const(b, log2, 1));
+    return ir_vec(b, IR_VADD, log2, r, bit);
+}
+
 // Probe an FP/SIMD helper at lift time (its opcode dispatch depends solely on `insn`).
 // Supported encodings emit a plain VOID IR_CALL; unsupported encodings terminate the block
 // cleanly with IR_TERM_TRAP(IR_TRAP_UNIMPLEMENTED, pc, insn), satisfying ir_check's
@@ -446,21 +510,22 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
 
     // 1f. XTN / XTN2 (two-register misc, U=0, opcode 10010): each element of 2 << size bytes truncated to
     //     1 << size; XTN writes the low half and zeros the high one, XTN2 writes the high half only.
-    if ((insn & 0xbf3ffc00u) == 0x0e212800u && size < 3) {
-        unsigned esize = 1u << size;
-        int8_t from[16];
-        uint8_t at[16];
-        for (unsigned i = 0; i < 16; ++i) {
-            from[i] = i < 8 ? 0 : -1;
-            at[i] = (uint8_t)((i / esize) * 2u * esize + i % esize);
+    //     SQXTUN (U=1, 10010), SQXTN (U=0, 10100), UQXTN (U=1, 10100) saturate (and set FPSR.QC) to
+    //     elements of 1 or 2 bytes; to 4 they stay with the helper.
+    if ((insn & 0x9f3e0c00u) == 0x0e200800u && size < 3 &&
+        (((insn >> 12) & 0x1fu) == 0x12u || ((insn >> 12) & 0x1fu) == 0x14u)) {
+        unsigned u = (insn >> 29) & 1u, opcode = (insn >> 12) & 0x1fu;
+        unsigned kind = opcode == 0x12u ? (u ? 3u : 0u) : (u ? 2u : 1u);
+        if (!kind || size < 2) {
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            put_vreg_narrow(b, rd, q, kind ? narrow_sat(b, vn, size, kind) : narrow_lanes(b, vn, size, 0));
+            return 1;
         }
-        IrValue narrow = permute_bytes(b, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn)), IR_NONE, from, at);
-        if (q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_conv(b, IR_TRUNC, IR_I64, narrow));
-        else put_vreg_q(b, rd, 0, narrow);
-        return 1;
     }
 
-    // 1c. Shift by immediate: SHL (op=10,u=0), SSHR (op=0,u=0), USHR (op=0,u=1) -> native IR_VSHLI/VSARI/VSHRI
+    // 1c. Shift by immediate: SSHR, USHR (op=0), SSRA, USRA (op=2), SRSHR, URSHR (op=4), SRSRA, URSRA (op=6):
+    //     right shifts, rounded (op 4, 6) and added to Vd (op 2, 6); SHL (op=10,u=0); SLI (op=10,u=1) and
+    //     SRI (op=8,u=1), which keep the bits of Vd the shift leaves empty.
     if ((insn & 0x9f800400u) == 0x0f000400u) {
         unsigned immh = (insn >> 19) & 0xfu;
         if (immh) {
@@ -468,13 +533,27 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             unsigned immb = (insn >> 16) & 7u;
             unsigned opcode = (insn >> 11) & 0x1fu;
             unsigned log2 = (immh & 8u) ? 3u : (immh & 4u) ? 2u : (immh & 2u) ? 1u : 0u;
-            if ((log2 < 3u || q) && ((opcode == 10u && u == 0u) || opcode == 0u)) {
+            int right = opcode == 0u || opcode == 2u || opcode == 4u || opcode == 6u;
+            if ((log2 < 3u || q) && (right || opcode == 10u || (opcode == 8u && u))) {
                 unsigned ebits = 8u << log2;
                 unsigned imm = (immh << 3) | immb;
                 unsigned shift = (opcode == 10u) ? (imm - ebits) : (2u * ebits - imm);
-                IrOpcode iop = (opcode == 10u) ? IR_VSHLI : (u ? IR_VSHRI : IR_VSARI);
+                uint64_t lane_mask = ebits == 64u ? ~UINT64_C(0) : (UINT64_C(1) << ebits) - 1u;
                 IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
-                IrValue res = ir_vec(b, iop, log2, vn, ir_const(b, IR_I64, shift));
+                IrValue res;
+                if (right) {
+                    res = shift_right(b, vn, log2, shift, !u, opcode == 4u || opcode == 6u);
+                    if (opcode == 2u || opcode == 6u)
+                        res = ir_vec(b, IR_VADD, log2, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd)), res);
+                } else {
+                    res = ir_vec(b, opcode == 10u ? IR_VSHLI : IR_VSHRI, log2, vn, ir_const(b, IR_I64, shift));
+                    if (u) { // SLI keeps Vd's low `shift` bits, SRI its high ones (all of them for a shift of ebits)
+                        uint64_t keep = opcode == 10u ? (UINT64_C(1) << shift) - 1u
+                                        : shift >= ebits ? lane_mask : ~(lane_mask >> shift) & lane_mask;
+                        IrValue vd = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd));
+                        res = ir_bin(b, IR_OR, res, ir_bin(b, IR_AND, vd, lane_const(b, log2, keep)));
+                    }
+                }
                 if (q) {
                     ir_put(b, AARCH64_SLOT_VREG(rd), res);
                 } else {
@@ -494,38 +573,20 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         unsigned log2 = (immh & 4u) ? 2u : (immh & 2u) ? 1u : 0u, ebits = 8u << log2;
         unsigned imm = (immh << 3) | ((insn >> 16) & 7u);
         IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
-        if ((opcode == 16u || opcode == 17u) && u == 0) {
-            unsigned shift = 2u * ebits - imm; // 1 .. ebits
-            IrValue wide = vn;
-            if (opcode == 17u) {
-                uint64_t round = UINT64_C(1) << (shift - 1u);
-                IrValue rc = log2 == 2u ? v128_const(b, round, round)
-                                        : ir_vec(b, IR_VSPLAT, log2 + 1u, ir_const(b, IR_I32, round), IR_NONE);
-                wide = ir_vec(b, IR_VADD, log2 + 1u, wide, rc);
+        // SHRN, RSHRN (U=0, 10000, 10001), SQSHRUN, SQRSHRUN (U=1, 10000, 10001), SQSHRN, SQRSHRN (U=0,
+        // 10010, 10011), UQSHRN, UQRSHRN (U=1, 10010, 10011); the saturating ones to elements of 1 or 2 bytes.
+        if (opcode >= 16u && opcode <= 19u) {
+            unsigned kind = opcode < 18u ? (u ? 3u : 0u) : (u ? 2u : 1u);
+            if (!kind || log2 < 2u) {
+                unsigned shift = 2u * ebits - imm; // 1 .. ebits
+                IrValue wide = shift_right(b, vn, log2 + 1u, shift, kind == 1u || kind == 3u, opcode & 1u);
+                put_vreg_narrow(b, rd, q, kind ? narrow_sat(b, wide, log2, kind) : narrow_lanes(b, wide, log2, 0));
+                return 1;
             }
-            wide = ir_vec(b, IR_VSHRI, log2 + 1u, wide, ir_const(b, IR_I64, shift));
-            int8_t from[16];
-            uint8_t at[16];
-            for (unsigned i = 0; i < 16; ++i) {
-                unsigned esize = 1u << log2;
-                from[i] = i < 8 ? 0 : -1;
-                at[i] = (uint8_t)((i / esize) * 2u * esize + i % esize);
-            }
-            IrValue narrow = permute_bytes(b, wide, IR_NONE, from, at);
-            if (q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_conv(b, IR_TRUNC, IR_I64, narrow));
-            else put_vreg_q(b, rd, 0, narrow);
-            return 1;
         }
         if (opcode == 20u) {
             unsigned shift = imm - ebits; // 0 .. ebits - 1
-            IrOpcode unpack = q ? IR_VUNPCKH : IR_VUNPCKL;
-            IrValue wide;
-            if (u) {
-                wide = ir_vec(b, unpack, log2, vn, ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)));
-            } else { // each element next to its sign mask (0 > element)
-                IrValue sign = ir_vec(b, IR_VCMPGT, log2, ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)), vn);
-                wide = ir_vec(b, unpack, log2, vn, sign);
-            }
+            IrValue wide = widen_half(b, vn, log2, !u, q);
             if (shift) wide = ir_vec(b, IR_VSHLI, log2 + 1u, wide, ir_const(b, IR_I64, shift));
             ir_put(b, AARCH64_SLOT_VREG(rd), wide);
             return 1;
@@ -578,8 +639,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             IrValue wrap = ir_vec(b, opcode == 1 ? IR_VADD : IR_VSUB, size, vn, vm);
             IrValue sat = q ? ir_cmp(b, IR_NE, res, wrap)
                             : ir_cmp(b, IR_NE, ir_conv(b, IR_TRUNC, IR_I64, res), ir_conv(b, IR_TRUNC, IR_I64, wrap));
-            IrValue qc = ir_bin(b, IR_SHL, sat, ir_const(b, IR_I32, 27));
-            ir_put(b, AARCH64_SLOT_FPSR, ir_bin(b, IR_OR, ir_get(b, IR_I32, AARCH64_SLOT_FPSR), qc));
+            or_qc(b, sat);
             if (q) {
                 ir_put(b, AARCH64_SLOT_VREG(rd), res);
             } else {
@@ -657,10 +717,21 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     }
 
     // 3. Three-different widening: S/U MULL(12), MLAL(8), MLSL(10) (+ *2) via native Wasm SIMD128 extmul;
-    //    S/U ADDL(0), SUBL(2) (+ *2) for H->S / S->D via lane IR.
+    //    S/U ADDL(0), SUBL(2), ADDW(1), SUBW(3), ABAL(5), ABDL(7) (+ *2) on the widened half of each narrow
+    //    operand; ADDHN(4), SUBHN(6) and the rounding RADDHN, RSUBHN (U=1) (+ *2): the high half of each
+    //    wide sum or difference.
     if ((insn & 0x9f200c00u) == 0x0e200000u && size <= 2) {
         unsigned u = (insn >> 29) & 1u;
         unsigned opcode = (insn >> 12) & 0xfu;
+        if (opcode == 4 || opcode == 6) {
+            unsigned esize = 1u << size;
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue wide = ir_vec(b, opcode == 4 ? IR_VADD : IR_VSUB, size + 1u, vn, vm);
+            if (u) wide = ir_vec(b, IR_VADD, size + 1u, wide, lane_const(b, size + 1u, UINT64_C(1) << (8u * esize - 1u)));
+            put_vreg_narrow(b, rd, q, narrow_lanes(b, wide, size, 1));
+            return 1;
+        }
         if (opcode == 8 || opcode == 10 || opcode == 12) {
             unsigned aux = size | (u << 2) | (q << 3);
             IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
@@ -673,21 +744,22 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             ir_put(b, AARCH64_SLOT_VREG(rd), prod);
             return 1;
         }
-        if ((opcode == 0 || opcode == 2) && (size == 1 || size == 2)) {
-            unsigned sesize = 1u << size;
-            unsigned desize = sesize * 2u;
-            unsigned lanes = 8u / sesize; // 4 or 2
-            unsigned hi = q ? 8u : 0u;
-            IrType sty = size == 1 ? IR_I16 : IR_I32;
-            IrType dty = size == 1 ? IR_I32 : IR_I64;
-            IrOpcode ext = u ? IR_ZEXT : IR_SEXT;
-            IrValue res[4];
-            for (unsigned i = 0; i < lanes; ++i) {
-                IrValue a = ir_conv(b, ext, dty, ir_get(b, sty, AARCH64_SLOT_VREG(rn) + hi + i * sesize));
-                IrValue bv = ir_conv(b, ext, dty, ir_get(b, sty, AARCH64_SLOT_VREG(rm) + hi + i * sesize));
-                res[i] = ir_bin(b, opcode == 0 ? IR_ADD : IR_SUB, a, bv);
-            }
-            for (unsigned i = 0; i < lanes; ++i) ir_put(b, AARCH64_SLOT_VREG(rd) + i * desize, res[i]);
+        if (opcode <= 3) { // S/U ADDL, ADDW, SUBL, SUBW
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue a = (opcode & 1u) ? vn : widen_half(b, vn, size, !u, q);
+            IrValue res = ir_vec(b, opcode < 2 ? IR_VADD : IR_VSUB, size + 1u, a, widen_half(b, vm, size, !u, q));
+            ir_put(b, AARCH64_SLOT_VREG(rd), res);
+            return 1;
+        }
+        if (opcode == 5 || opcode == 7) { // S/U ABAL, ABDL: |a - b| = max - min, exact in the narrow lane
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue hi = ir_vec(b, u ? IR_VMAXU : IR_VMAXS, size, vn, vm);
+            IrValue lo = ir_vec(b, u ? IR_VMINU : IR_VMINS, size, vn, vm);
+            IrValue res = widen_half(b, ir_vec(b, IR_VSUB, size, hi, lo), size, 0, q);
+            if (opcode == 5) res = ir_vec(b, IR_VADD, size + 1u, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd)), res);
+            ir_put(b, AARCH64_SLOT_VREG(rd), res);
             return 1;
         }
     }
@@ -809,6 +881,24 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         ir_put(b, AARCH64_SLOT_VREG(rd), lo);
         ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
         return 1;
+    }
+
+    // 9b. CMGT (U=0), CMGE (U=1) #0 (opcode 01000); CMEQ (U=0), CMLE (U=1) #0 (01001); CMLT #0 (U=0, 01010):
+    //     signed comparisons of each element with zero, as masks.
+    if ((insn & 0x9f3e0c00u) == 0x0e200800u && (size < 3 || q)) {
+        unsigned u = (insn >> 29) & 1u, opcode = (insn >> 12) & 0x1fu;
+        if (opcode == 8u || opcode == 9u || (opcode == 10u && !u)) {
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue z = ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0));
+            IrValue res;
+            if (opcode == 10u) res = ir_vec(b, IR_VCMPGT, size, z, vn);               // 0 > x
+            else if (opcode == 9u && !u) res = ir_vec(b, IR_VCMPEQ, size, vn, z);    // x == 0
+            else if (!u) res = ir_vec(b, IR_VCMPGT, size, vn, z);                    // x > 0
+            else if (opcode == 8u) res = ir_un(b, IR_NOT, ir_vec(b, IR_VCMPGT, size, z, vn)); // x >= 0
+            else res = ir_un(b, IR_NOT, ir_vec(b, IR_VCMPGT, size, vn, z));          // x <= 0
+            put_vreg_q(b, rd, q, res);
+            return 1;
+        }
     }
 
     // 10. ABS / NEG Vd.{8B,16B,4H,8H,2S,4S}

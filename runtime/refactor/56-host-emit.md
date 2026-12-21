@@ -197,9 +197,80 @@ surfaceflinger 的 helper 调用从约 6.5 亿次降到约 4.7 亿次，剩下�
 `FCMGT`/`FSUB`/`FCVTZS`/`SCVTF` 的 `4S` 循环 2000 万次，交错两轮）：之前 13.62 s、13.65 s，之后
 2.23 s、2.23 s，输出与 qemu 相同。
 
+没做的见下一节的末尾。
+
+### 融合乘加、按元素、定点转换、最值，以及整数的三不同、移位立即数组
+
+Android 冷启动的剖析（surfaceflinger、launcher、小红书；RenderThread 里 SwiftShader 生成的光栅化例程）
+里还走 helper 的，浮点是 `FMLA`/`FMLS`（向量和按元素）、按元素的 `FMUL`、定点数的 `FCVTZS`/`FCVTZU`/
+`SCVTF`/`UCVTF`（如 `4f30fc00`）、`UCVTF`、`FMIN`/`FMAX(NM)`；整数是 `simd_three_diff`（占全部 CPU
+的 4.9%）、`simd_shift_imm`（1.5%）、`simd_two_misc`（0.8%）。浮点的仍接 `IrSimdCall`，整数的仍是
+x86 前端已有的 v128 IR，没有新的 helper：
+
+- **`IrSimdCall` 又加了四个通用字段**，都算进 `ir_simd_call_extended`（arm64 宿主的发射器和 wasm
+  后端遇到就调 helper）：`src_lane`（第二个操作数是 `src` 的某一个通道广播到每个通道：按元素的
+  形式）、`fbits`（定点数的小数位）、`int_unsigned`（无符号整数）、`signed_zero`（`MIN`/`MAX` 里
+  -0 小于 +0，与操作数次序无关：Arm 和 IEEE 754-2019 的语义；没有它就是 x86 `MINPS` 的"相等取
+  第二个"）。
+- **`FMLA`/`FMLS`** 描述成 x86 前端已有的 `IR_SIMD_FMA`（`fma_order` 2：`dst = mask_reg * src + dst`，
+  `mask_reg` 是 Vn；`FMLS` 是 `fma_kind` 2，`-(Vn * Vm) + Vd`，和 helper 的 `(-Vn) * Vm + Vd` 逐位相同），
+  x86-64 发射器用宿主的 `VFMADD231Px`/`VFNMADD231Px`（CPUID 有 FMA 且 OS 开了 AVX 状态才用，否则调
+  helper）。守卫和 arm64 发射器的 FMA 一样：三个操作数都是规格化数或零，结果是大于最小规格化数的
+  规格化数，或者是精确的零且有一个因子是零（此时结果就是加数本身，精确）。融合的结果只舍入一次，
+  宿主和 helper（SoftFloat 的 `mulAdd`）一样；不融合的乘加即使守卫证明了"不溢出"也不等于融合，
+  所以这里不用 `MULPS`+`ADDPS`。积和加数相消得到的零、以及很小的结果都交给 helper（判断不了是不是
+  下溢）。
+- **按元素的 `FMUL`/`FMULX`/`FMLA`/`FMLS`**：先 `PSHUFD` 广播 Vm 的那个元素，再做向量运算。`FMULX`
+  只在"无穷乘零"上和 `FMUL` 不同，守卫排除了无穷，所以向量和按元素的 `FMULX` 都按 `MUL` 做。
+- **转换**：`UCVTF`（32 位通道）用 `(x >> 16) * 2^16 + (x & 0xffff)`：两项都精确，只有最后的加法
+  舍入一次，所以是正确舍入的；定点数再乘 `2^-fbits`（结果的绝对值至少 `2^-32`，是规格化数，乘
+  2 的幂精确）。`FCVTZS`/`FCVTZU` 的定点形式先乘 `2^fbits`（操作数是规格化数或零，放大精确，溢出成
+  无穷的通道过不了范围检查），再 `CVTTPS2DQ`；无符号的要 `-1 < x < 2^31`（`(-1, 0)` 截成 0，Arm
+  也是 0 且只置 IXC），`[2^31, 2^32)` 交给 helper。都要 FPSR.IXC 已置。64 位通道的转换（SSE 没有
+  打包的 int64 转换）仍调 helper。
+- **`FMAX`/`FMIN`/`FMAXNM`/`FMINNM`**：没有 NaN 时四者相同，不舍入，FZ 为 0 时也不置任何标志
+  （不冲刷输入），所以只要求 FPCR.FZ 为 0、两个操作数都不是 NaN（`CMPORDPx`），不要求 IXC，
+  无穷和次正规数都可以。`MAXPx(a, b)` 和 `MAXPx(b, a)` 只在两个零时不同（各取第二个），两者按位与
+  就是 +0 除非都是 -0；`MIN` 用按位或。
+- **整数**（`lift.c`，v128 IR）：三不同组的 `S/UADDL`、`S/UADDW`、`S/USUBL`、`S/USUBW`（窄的一半用
+  `VUNPCKL/H` 加零或符号掩码扩宽，`widen_half`）、`S/UABDL`、`S/UABAL`（窄通道里 `max - min` 是精确的
+  差，再零扩展）、`ADDHN`/`SUBHN`/`RADDHN`/`RSUBHN`（宽和的高半，`narrow_lanes`）；`MULL`/`MLAL`/`MLSL`
+  原来就有。移位立即数组的 `S/USRA`、`S/URSHR`、`S/URSRA`（舍入：`(v >> s) + v 的第 s-1 位`，等于
+  `(v + 2^(s-1)) >> s` 而不会在通道里溢出，`shift_right`）、`SLI`、`SRI`（保留 Vd 被移空的位），
+  以及饱和窄化 `SQXTN`/`UQXTN`/`SQXTUN`、`SQSHRN`/`UQSHRN`/`SQSHRUN` 和它们的舍入形式（到 1 或 2 字节
+  的元素：`VPACKSS`/`VPACKUS`，`UQXTN` 先 `VMINU`；通道"缩窄再扩宽回来不等于自己"时置 FPSR.QC，
+  `narrow_sat`；到 4 字节的仍调 helper）；两寄存器杂项的 `CMGT`/`CMGE`/`CMEQ`/`CMLE`/`CMLT #0`。
+  原来的 `SQADD` 等置 QC 的代码改用同一个 `or_qc`。
+- **x86-64 发射器补了 SSE 没有的移位**：字节的 `VSHLI`/`VSHRI`（按字移位，再用一个同样移位的全 1
+  字取出每个字节自己的掩码）、字节的 `VSARI`（字节复制成字 `b << 8 | b`，算术右移 count + 8，
+  `PACKSSWB` 回去）、四字的 `VSARI`（逻辑右移，或上左移 64 - count 的符号）、字节的 `VEXTMUL`
+  （扩宽成字后 `PMULLW`）。原来这些都走 `x64_op_uses_val_helper` 的 C 调用；8/16 位通道的扩宽乘加
+  和 `USHR` 是 SwiftShader 最常见的。
+
+检验：`irjit-aarch64-simd` 又多了两组输入（FPSR.IXC 预置，每个寄存器都是"中等大小"的单精度或
+双精度：多数在 2^-7 到 2^8 之间，有小整数和 ±0，偶尔夹一个特殊值），让整条向量的融合乘加、转换、
+最值能走快路径；还加了五个已知答案（两种符号的零的 `FMAX`/`FMIN`；一个分开乘加会舍入成 1、融合
+则精确的 `FMLA`；`(-1, 0)` 的定点 `FCVTZU`；大于 2^31 和 2^24 + 1 的 `UCVTF`），都先在 qemu 上验过。
+整个编码空间对 `qemu-aarch64` 逐位比较，通过；存的 qemu 摘要更新。逐条做了变异检验（每条新路径
+故意改坏一处：FMA 的种类、广播的通道、最值的与/或、`UCVTF` 的低半、`FCVTZU` 的 -1 检查、两个
+方向的定点比例、`USRA` 的累加、舍入位、`ADDHN` 取高半、`CMLT`/`CMEQ`/`CMGE #0`、`SLI`/`SRI` 的保留
+掩码、三种饱和的 QC、`UQXTN` 的 `VMINU`、`VPACKSS`/`VPACKUS`、`ABDL` 的零扩展、`ADDL`/`ADDW` 两个
+操作数的符号、`RADDHN` 的舍入、字节乘的符号扩展、字节移位的掩码、字节算术移位的打包、四字算术
+移位的符号），每一处都让测试失败。`tests/arch/ir_jit_cross_arch.sh`，检查 A、B、C、D、E、G、W、X
+通过。
+
+微基准（这台 4 核虚拟机，x86-64 宿主、AArch64 客体，`vmia run --root /`，交错两轮，2000 万次）：
+浮点的循环（`FMLA`/`FMLS` 4S，按元素的 `FMLA`/`FMLS`/`FMUL`，定点 `FCVTZS`/`SCVTF` #16，`UCVTF`，
+`FCVTZU`，`FMAX`，`FMINNM`）之前 26.61 s、24.84 s，之后 0.77 s、1.13 s；整数的循环（`UADDL`、`UMLAL2`
+8 位通道、`UABDL`、`USRA`、`URSHR`、`ADDHN`、`UQXTN`、`SQRSHRN`、`CMLT #0`、`SLI`、`UADDW`、
+`USHR` 16B）之前 29.93 s、31.17 s，之后 0.67 s、0.90 s；输出（含 FPSR）与 qemu 相同。
+
 没做的：标量浮点的旧快速路径（`lift.c` 第 5 节，不看 FPCR、不置 FPSR，90-known-defects.md）还没有
-换成这套守卫；`FMLA`/`FMLS`、按元素的 `FMUL`、`FMIN`/`FMAX`（Arm 的 ±0 和 NaN 规则与 x86 不同）、
-定点数的转换、`UCVTF`、64 位通道的转换仍调 helper；arm64 宿主和 wasm 后端不接新字段。
+换成这套守卫；64 位通道的整数与浮点转换、`[2^31, 2^32)` 的 `FCVTZU`、成对的 `FMAXP`/`FADDP` 等、
+`FRECPS`/`FRSQRTS`、`FABD`、标量的按元素形式仍调 helper；到 4 字节元素的饱和窄化、`SQDMULL` 一族、
+`PMULL`、`SQSHL`/`UQSHL`、`SRSHL`/`URSHL` 等按寄存器的移位仍调 helper；x86-64 发射器的 `IR_SIMD_FMA`
+只接 `fma_order` 2、不接标量和 `maddsub`；arm64 宿主和 wasm 后端不接新字段（遇到就调 helper，
+只编译过）。改动之后 ReDroid 没有重新开机，Android 里的 helper 调用次数没有重新统计。
 - 半精度运算、dotprod、RDM、FHM、FCMA、JSCVT、BF16、I8MM、SHA-3、SHA-512、SM3、SM4 拒绝
   （模型不宣告）；`MRS` 读 ID 寄存器仍返回 0。
 - 只在 Linux x86-64 上跑过（B2）；wasm 的 AArch64 worker 和 Windows ARM64、macOS 的 IR 路径

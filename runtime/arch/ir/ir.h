@@ -266,13 +266,24 @@ typedef struct IrSimdCall {
     // A second guard word: (state[control2] & mask2) == expected2 as well (none when mask2 is 0).
     // AArch64 keeps its control (FPCR) and its sticky flags (FPSR) in two registers.
     uint32_t control2, mask2, expected2;
+    // The second operand is lane src_lane - 1 of src in every lane, when src_lane is not 0 (AArch64's
+    // forms "by element": FMUL, FMLA, FMLS Vd, Vn, Vm.S[i]).
+    uint8_t src_lane;
+    // FROM_INT, TO_INT: fixed point with fbits fraction bits (the float is the integer / 2^fbits),
+    // and the integer unsigned (AArch64's UCVTF, FCVTZU and their fixed-point forms).
+    uint8_t fbits, int_unsigned;
+    // MIN, MAX: -0 is below +0, whichever operand is first (AArch64's FMIN, FMAX; IEEE 754-2019's
+    // minimum and maximum of numbers). Without it equal operands give src (x86's MINPS, MAXPS).
+    uint8_t signed_zero;
 } IrSimdCall;
 
 // Whether a lowering uses a field above that a back end which predates it does not read
-// (lhs other than dst, rhs_zero, half, control2): such a back end calls the helper instead.
-// IR_SIMD_SHA256 always reads lhs: a back end that does not know the op calls the helper.
+// (lhs other than dst, rhs_zero, half, control2, src_lane, fbits, int_unsigned, signed_zero):
+// such a back end calls the helper instead. IR_SIMD_SHA256 always reads lhs: a back end that does
+// not know the op calls the helper.
 static inline int ir_simd_call_extended(const IrSimdCall *c) {
-    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->op == IR_SIMD_SHA256;
+    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->src_lane || c->fbits || c->int_unsigned ||
+           c->signed_zero || c->op == IR_SIMD_SHA256;
 }
 
 // The guest state's layout, as its front end defines it.

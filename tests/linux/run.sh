@@ -3662,7 +3662,7 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
-# Each word of the SIMD and FP data-processing space and of the structure loads and stores, on eight
+# Each word of the SIMD and FP data-processing space and of the structure loads and stores, on ten
 # sets of inputs under the FPCR modes (cross_aarch64_simd.c): the cross path computes what
 # qemu-aarch64 -cpu cortex-a53 computes, a CPU with what the default AArch64 model advertises. Without
 # qemu, the digest of every word is compared with the one qemu 8.2 printed (a change to the program
@@ -3678,7 +3678,7 @@ if [ -n "$qemu_a64" ]; then
     expect_same irjit-aarch64-simd "$out/cross_aarch64_simd.want"
 else
     selected irjit-aarch64-simd && printf 'irjit-aarch64-simd: no qemu-aarch64 on PATH: compared with the digest qemu printed, not word by word\n'
-    expect_line irjit-aarch64-simd stdout 'all words 407a03edbf2fc777'
+    expect_line irjit-aarch64-simd stdout 'all words 86ea86e988718c7a'
 fi
 # The AArch64 guests' translations are kept for later instances as the x86-64 guests' are, in a file
 # of their own (runtime/refactor/30-persistent-translations.md, section 4.4): the second run of the

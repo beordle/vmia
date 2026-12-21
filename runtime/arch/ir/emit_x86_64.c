@@ -42,6 +42,7 @@ enum {
     X64_FEAT_AES    = 1u << 5,
     X64_FEAT_AVX2   = 1u << 6,
     X64_FEAT_SHA    = 1u << 7,
+    X64_FEAT_FMA    = 1u << 8,
 };
 
 static uint32_t g_x64_host_feats;
@@ -71,6 +72,7 @@ static uint32_t x64_host_features(void) {
             uint32_t xcr0_lo = 0, xcr0_hi = 0;
             __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
             if ((xcr0_lo & 6u) == 6u) {
+                if (ecx & (1u << 12)) f |= X64_FEAT_FMA;
                 eax = 7u;
                 ecx = 0u;
                 __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
@@ -561,10 +563,8 @@ static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
         return 0;
     case IR_ADD: case IR_SUB: case IR_MUL:
         return ty == IR_V128;
-    case IR_VSHLI: case IR_VSHRI:
-        return op->aux == 0 || op->aux > 3;
-    case IR_VSARI:
-        return op->aux < 1 || op->aux > 2;
+    case IR_VSHLI: case IR_VSHRI: case IR_VSARI:
+        return op->aux > 3;
     case IR_VSHLV: case IR_VSHRV: case IR_VSARV:
         return op->aux < 2 || op->aux > 3;
     case IR_VPACKSS: case IR_VPACKUS:
@@ -579,7 +579,7 @@ static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_VMUL:
         return op->aux != 1 && op->aux != 2;
     case IR_VEXTMUL:
-        return (op->aux & 3u) != 1 && ((op->aux & 3u) != 2 || ((op->aux >> 2) & 1u) == 0);
+        return (op->aux & 3u) > 1u && ((op->aux & 3u) != 2 || ((op->aux >> 2) & 1u) == 0);
     case IR_VSWIZZLE:
         return !x64_host_has_ssse3();
     case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES:
@@ -1056,6 +1056,66 @@ static void emit_x64_simd_store_q(const X64EmitState *st, X64Buf *b, uint32_t of
     }
 }
 
+// ---- Shifts SSE has no instruction for: bytes (VSHLI, VSHRI, VSARI aux 0), VSARI of quadwords ----
+// The count (op->b, any i64) past the lane gives 0 (or the sign), as ir_ops.h says. Uses XMM0..XMM3,
+// RAX, RCX (scratch for a vector operation: the pool starts at XMM4).
+static void emit_x64_vshift_wide(X64EmitState *st, uint32_t i, const IrOp *op) {
+    X64Buf *b = &st->buf;
+    emit_load_val_st(st, X64_RAX, op->b);
+    emit_x64_load_v128(st, 0, op->a);
+    if (op->op == IR_VSARI) { // count clamped to the lane's width, which shifts in only the sign
+        unsigned width = op->aux == 0 ? 8u : 64u;
+        x64_cmp_ri(b, 1, X64_RAX, (int32_t)width);
+        X64Fixup in = x64_jcc_placeholder(b, X64_BE);
+        x64_mov_ri32(b, X64_RAX, width);
+        x64_patch_fixup(b, in, x64_pos(b));
+    }
+    if (op->aux == 0 && op->op == IR_VSARI) {
+        // Each byte doubled into a word (b << 8 | b), shifted arithmetically by count + 8 (16: all
+        // sign), packed back: every word is in [-128, 127], so PACKSSWB keeps it.
+        x64_add_ri(b, 1, X64_RAX, 8);
+        x64_mov_to_xmm(b, 1, 1, X64_RAX);
+        x64_movdqa_rr(b, 2, 0);
+        x64_sse_pbin(b, 0x60u, 2, 2); // punpcklbw
+        x64_sse_pbin(b, 0x68u, 0, 0); // punpckhbw
+        x64_sse_pbin(b, 0xe1u, 2, 1); // psraw
+        x64_sse_pbin(b, 0xe1u, 0, 1);
+        x64_sse_pbin(b, 0x63u, 2, 0); // packsswb
+        emit_x64_store_v128(st, i, 2);
+        return;
+    }
+    x64_mov_to_xmm(b, 1, 1, X64_RAX);
+    if (op->aux == 0) {
+        // Words shifted, then each byte masked to what its own shift keeps: the low (left) or high
+        // (right) byte of an all-ones word shifted the same way, copied to both bytes of the word.
+        int left = op->op == IR_VSHLI;
+        x64_sse_pbin(b, left ? 0xf1u : 0xd1u, 0, 1); // psllw / psrlw
+        x64_sse_pbin(b, 0x74u, 2, 2);                // pcmpeqb: all ones
+        x64_sse_pbin(b, left ? 0xf1u : 0xd1u, 2, 1);
+        x64_mov_ri32(b, X64_RCX, 8);
+        x64_mov_to_xmm(b, 1, 3, X64_RCX);
+        if (left) x64_sse_pbin(b, 0xf1u, 2, 3);      // the low byte to the high one, then back
+        x64_sse_pbin(b, 0xd1u, 2, 3);                // the mask's byte in the low byte of each word
+        x64_movdqa_rr(b, 1, 2);
+        x64_sse_pbin(b, 0xf1u, 1, 3);
+        x64_sse_pbin(b, 0xebu, 2, 1);                // por: in both bytes
+        x64_sse_pbin(b, 0xdbu, 0, 2);                // pand
+        emit_x64_store_v128(st, i, 0);
+        return;
+    }
+    // VSARI of quadwords: the logical shift ORed with the sign shifted left by 64 - count.
+    x64_mov_ri32(b, X64_RCX, 64);
+    x64_sub_rr(b, 1, X64_RCX, X64_RAX);
+    x64_movdqa_rr(b, 2, 0);
+    x64_pshift_imm(b, 0, 4, 2, 31);     // psrad 31: each dword's sign
+    x64_pshufd(b, 2, 2, 0xf5u);         // the high dword's in the whole quadword
+    x64_mov_to_xmm(b, 1, 3, X64_RCX);
+    x64_sse_pbin(b, 0xf3u, 2, 3);       // psllq
+    x64_sse_pbin(b, 0xd3u, 0, 1);       // psrlq
+    x64_sse_pbin(b, 0xebu, 0, 2);       // por
+    emit_x64_store_v128(st, i, 0);
+}
+
 // ---- Packed floating point of a guest SIMD helper (IrSimdCall) --------------------------------
 // The same guard as emit_aarch64.c's and wasm.c's: the host's result, rounded to nearest, is the
 // guest's and raises no flag the guest's sticky ones do not have already. The control words hold
@@ -1107,22 +1167,43 @@ static void x64_control_check(const X64EmitState *st, X64Buf *b, uint32_t off, u
     slow[(*nslow)++] = x64_jcc_placeholder(b, X64_NE);
 }
 
+// The lane of a 4-byte (or 8-byte, pd) element of xmm in every lane.
+static void x64_broadcast_lane(X64Buf *b, int pd, unsigned xmm, unsigned lane) {
+    x64_pshufd(b, xmm, xmm, pd ? (lane ? 0xeeu : 0x44u) : (uint8_t)(lane * 0x55u));
+}
+
+// out_gpr = the lanes of x (one bit each) that are not NaN, and of y when y is not x. Uses XMM3.
+static void x64_lane_ordered(X64Buf *b, int pd, unsigned x, unsigned y, unsigned out_gpr) {
+    x64_movdqa_rr(b, 3, x);
+    x64_cmpp(b, pd, 3, y, 7); // ORD
+    x64_movmskp(b, pd, out_gpr, 3);
+}
+
 static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
                                const IrSimdCall *sc) {
     const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
     int pd = sc->lane64 != 0;
     int conv = sc->op == IR_SIMD_FROM_INT || sc->op == IR_SIMD_TO_INT;
+    int product = sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_FMA;
     if (sc->scalar) return 0;
     switch (sc->op) {
     case IR_SIMD_ADD: case IR_SIMD_SUB: case IR_SIMD_MUL: case IR_SIMD_DIV: case IR_SIMD_CMP: break;
+    case IR_SIMD_MIN: case IR_SIMD_MAX: if (!sc->signed_zero) return 0; break; // x86's MINPS order: not yet
+    case IR_SIMD_FMA:
+        // VFMADD231 and the rest (host FMA); dst = mask_reg * src + dst is the only order taken.
+        if (!(x64_host_features() & X64_FEAT_FMA) || sc->fma_order != 2u || sc->fma_kind > 3u) return 0;
+        break;
     case IR_SIMD_FROM_INT: if (pd) return 0; break;
     case IR_SIMD_TO_INT: if (pd || !sc->truncate) return 0; break;
     default: return 0;
     }
     if (sc->half && pd) return 0;
+    if (sc->src_lane > (pd ? 2u : 4u) || sc->fbits > 32u || (sc->fbits && !conv) || (sc->int_unsigned && !conv))
+        return 0;
     if (has_partial_vpin_overlap(st, sc->dst, 16u) || has_partial_vpin_overlap(st, sc->src, 16u) ||
         has_partial_vpin_overlap(st, sc->lhs, 16u) || has_any_vpin_overlap(st, sc->control, 4u) ||
-        (sc->mask2 && has_any_vpin_overlap(st, sc->control2, 4u)))
+        (sc->mask2 && has_any_vpin_overlap(st, sc->control2, 4u)) ||
+        (sc->op == IR_SIMD_FMA && has_partial_vpin_overlap(st, sc->mask_reg, 16u)))
         return 0;
     X64Buf *b = &st->buf;
     IrType ty = (IrType)op->ty;
@@ -1136,50 +1217,112 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
         if (sc->mask2) x64_control_check(st, b, sc->control2, sc->mask2, sc->expected2, slow, &nslow);
     }
     if (conv) {
+        // 2^-fbits (FROM_INT) or 2^fbits (TO_INT): scaling by it is exact for what the guard lets by.
+        uint32_t scale = sc->op == IR_SIMD_FROM_INT ? 0x3f800000u - ((uint32_t)sc->fbits << 23)
+                                                    : 0x3f800000u + ((uint32_t)sc->fbits << 23);
         emit_x64_simd_load_q(st, b, 1, sc->src);
         if (sc->op == IR_SIMD_FROM_INT) {
             x64_mov_ri32(b, X64_RAX, lanes); // every int32 converts; nearest rounding and IXC are checked
+            if (sc->int_unsigned) {
+                // (x >> 16) * 2^16 + (x & 0xffff): both terms exact, the sum the only rounding.
+                x64_movdqa_rr(b, 3, 1);
+                x64_pshift_imm(b, 0, 2, 3, 16);
+                x64_cvtdq2ps(b, 3, 3);
+                x64_bcast(b, 0, 4, UINT64_C(0x4780000047800000));
+                x64_mulp(b, 0, 3, 4);
+                x64_movdqa_rr(b, 2, 1);
+                x64_pshift_imm(b, 0, 6, 2, 16);
+                x64_pshift_imm(b, 0, 2, 2, 16);
+                x64_cvtdq2ps(b, 2, 2);
+                x64_addp(b, 0, 2, 3);
+            } else {
+                x64_cvtdq2ps(b, 2, 1);
+            }
+            if (sc->fbits) {
+                x64_bcast(b, 0, 4, (uint64_t)scale * UINT64_C(0x100000001));
+                x64_mulp(b, 0, 2, 4);
+            }
         } else {
-            // A normal number or a zero below 2^31 in magnitude truncates to an int32.
+            // A normal number or a zero that truncates to an int32: |x| below 2^31, or for an
+            // unsigned result x in (-1, 2^31) (CVTTPS2DQ makes 0 of what is in (-1, 0)).
             x64_lane_class(b, 0, 1, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RAX);
+            if (sc->fbits) {
+                x64_bcast(b, 0, 4, (uint64_t)scale * UINT64_C(0x100000001));
+                x64_mulp(b, 0, 1, 4);
+            }
             x64_movdqa_rr(b, 3, 1);
-            x64_pshift_imm(b, 0, 6, 3, 1);
-            x64_pshift_imm(b, 0, 2, 3, 1);
+            if (!sc->int_unsigned) {
+                x64_pshift_imm(b, 0, 6, 3, 1);
+                x64_pshift_imm(b, 0, 2, 3, 1);
+            }
             x64_bcast(b, 0, 4, UINT64_C(0x4f0000004f000000));
-            x64_cmpp(b, 0, 3, 4, 1); // |x| < 2^31
+            x64_cmpp(b, 0, 3, 4, 1); // |x| < 2^31 (x < 2^31)
             x64_movmskp(b, 0, X64_RDX, 3);
             x64_and_rr(b, 0, X64_RAX, X64_RDX);
+            if (sc->int_unsigned) {
+                x64_bcast(b, 0, 4, UINT64_C(0xbf800000bf800000));
+                x64_cmpp(b, 0, 4, 1, 1); // -1 < x
+                x64_movmskp(b, 0, X64_RDX, 4);
+                x64_and_rr(b, 0, X64_RAX, X64_RDX);
+            }
+            x64_cvttps2dq(b, 2, 1);
         }
-        x64_movdqa_rr(b, 2, 1);
-        if (sc->op == IR_SIMD_FROM_INT) x64_cvtdq2ps(b, 2, 1);
-        else x64_cvttps2dq(b, 2, 1);
-    } else {
+    } else if (sc->op == IR_SIMD_MIN || sc->op == IR_SIMD_MAX) {
+        // Of numbers (NaNs go to the helper) MAXPS(a, b) and MAXPS(b, a) differ only for two zeros,
+        // where each gives its second operand: their AND is +0 unless both are -0 (MINPS: OR).
         emit_x64_simd_load_q(st, b, 0, sc->lhs);
+        emit_x64_simd_load_q(st, b, 1, sc->src);
+        if (sc->src_lane) x64_broadcast_lane(b, pd, 1, sc->src_lane - 1u);
+        x64_lane_ordered(b, pd, 0, 1, X64_RAX);
+        x64_movdqa_rr(b, 2, 0);
+        x64_movdqa_rr(b, 3, 1);
+        if (sc->op == IR_SIMD_MAX) {
+            x64_maxp(b, pd, 2, 1);
+            x64_maxp(b, pd, 3, 0);
+            x64_sse_pbin(b, 0xdbu, 2, 3); // pand
+        } else {
+            x64_minp(b, pd, 2, 1);
+            x64_minp(b, pd, 3, 0);
+            x64_sse_pbin(b, 0xebu, 2, 3); // por
+        }
+    } else {
+        // FMA: xmm0 * xmm1 + xmm2 (the multiplicands mask_reg and src, the addend dst), else
+        // xmm0 op xmm1 (lhs and src).
+        int fma = sc->op == IR_SIMD_FMA;
+        emit_x64_simd_load_q(st, b, 0, fma ? sc->mask_reg : sc->lhs);
         if (sc->rhs_zero) x64_sse_pbin(b, 0xefu, 1, 1);
         else emit_x64_simd_load_q(st, b, 1, sc->src);
+        if (sc->src_lane) x64_broadcast_lane(b, pd, 1, sc->src_lane - 1u);
         x64_lane_class(b, pd, 0, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RAX);
         x64_lane_class(b, pd, 1, sc->op == IR_SIMD_DIV ? X64_LANE_NORMAL : X64_LANE_ZERO | X64_LANE_NORMAL, X64_RSI);
         x64_and_rr(b, 0, X64_RAX, X64_RSI);
-        // Zero operands, for the results that may be an exact zero: a product's factor, a dividend.
-        if (sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV) {
+        if (fma) {
+            emit_x64_simd_load_q(st, b, 2, sc->dst);
+            x64_lane_class(b, pd, 2, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RSI);
+            x64_and_rr(b, 0, X64_RAX, X64_RSI);
+        }
+        // Zero operands, for the results that may be an exact zero: a product's factor (a fused
+        // sum with one is the addend, exactly), a dividend.
+        if (product || sc->op == IR_SIMD_DIV) {
             x64_lane_class(b, pd, 0, X64_LANE_ZERO, X64_RDI);
-            if (sc->op == IR_SIMD_MUL) {
+            if (product) {
                 x64_lane_class(b, pd, 1, X64_LANE_ZERO, X64_RSI);
                 x64_or_rr(b, 0, X64_RDI, X64_RSI);
             }
         }
-        x64_movdqa_rr(b, 2, 0);
+        if (!fma) x64_movdqa_rr(b, 2, 0);
         switch (sc->op) {
         case IR_SIMD_ADD: x64_addp(b, pd, 2, 1); break;
         case IR_SIMD_SUB: x64_subp(b, pd, 2, 1); break;
         case IR_SIMD_MUL: x64_mulp(b, pd, 2, 1); break;
         case IR_SIMD_DIV: x64_divp(b, pd, 2, 1); break;
+        case IR_SIMD_FMA: x64_vfma231p(b, pd, sc->fma_kind, 2, 0, 1); break;
         default: x64_cmpp(b, pd, 2, 1, (uint8_t)(sc->predicate & 7u)); break;
         }
         if (sc->op != IR_SIMD_CMP) {
             x64_lane_class(b, pd, 2, X64_LANE_BIG, X64_RSI);
             x64_lane_class(b, pd, 2, X64_LANE_ZERO, X64_R9);
-            if (sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV) x64_and_rr(b, 0, X64_R9, X64_RDI);
+            if (product || sc->op == IR_SIMD_DIV) x64_and_rr(b, 0, X64_R9, X64_RDI);
             x64_or_rr(b, 0, X64_RSI, X64_R9);
             x64_and_rr(b, 0, X64_RAX, X64_RSI);
         }
@@ -2425,8 +2568,12 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         case IR_VSHLI:
         case IR_VSHRI:
         case IR_VSARI: {
-            if (op->aux == 0 || op->aux > 3 || (op->op == IR_VSARI && op->aux == 3)) {
+            if (op->aux > 3) {
                 emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
+            if (op->aux == 0 || (op->op == IR_VSARI && op->aux == 3)) {
+                emit_x64_vshift_wide(&st, i, op);
                 break;
             }
             emit_load_val(b, X64_RAX, op->b);
@@ -2560,13 +2707,20 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             unsigned sl = op->aux & 3u;
             unsigned is_u = (op->aux >> 2) & 1u;
             unsigned is_hi = (op->aux >> 3) & 1u;
-            if (sl != 1u && !(sl == 2u && is_u)) {
+            if (sl != 0u && sl != 1u && !(sl == 2u && is_u)) {
                 emit_call_op_helper(&st, block, i, 0);
                 break;
             }
             emit_x64_load_v128(&st, 0, op->a);
             emit_x64_load_v128(&st, 1, op->b);
-            if (sl == 1u) {
+            if (sl == 0u) { // each half's bytes widened (zero or sign) to words, then PMULLW
+                for (unsigned k = 0; k < 2u; ++k) {
+                    x64_sse_pbin(b, 0xefu, 2, 2); // pxor xmm2, xmm2
+                    if (!is_u) x64_sse_pbin(b, 0x64u, 2, k); // pcmpgtb: 0 > x
+                    x64_sse_pbin(b, is_hi ? 0x68u : 0x60u, k, 2); // punpckhbw / punpcklbw
+                }
+                x64_sse_pbin(b, 0xd5u, 0, 1); // pmullw
+            } else if (sl == 1u) {
                 if (is_hi) {
                     x64_pshufd(b, 0, 0, 0xeeu);
                     x64_pshufd(b, 1, 1, 0xeeu);
