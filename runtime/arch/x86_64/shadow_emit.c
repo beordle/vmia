@@ -7,6 +7,9 @@
 
 #include <assert.h>
 #include <cpuid.h>
+#ifndef bit_BMI2
+#define bit_BMI2 (1u << 8)
+#endif
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -268,6 +271,13 @@ static void patch_rel8(X86Emit *e, size_t at) {
     else if (!e->overflow) e->buf[at] = (uint8_t)distance;
 }
 
+static void emit_jmp_rel8_back(X86Emit *e, size_t target) {
+    eb(e, 0xebu);
+    ptrdiff_t distance = (ptrdiff_t)target - (ptrdiff_t)(e->len + 1);
+    if (distance < -128 || distance > 127) e->overflow = 1;
+    else eb(e, (uint8_t)(int8_t)distance);
+}
+
 // The counting build (shadow_emit.h): adds one to the count of `kind` found `way`, where rcx is
 // free; leaves every other register and RFLAGS as they were.
 static void emit_count(X86Emit *e, X86SiteKind kind, X86FoundWay way) {
@@ -304,9 +314,10 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
 X86TableHash x86_table_hash = X86_TABLE_HASH_SWAP;
 
 void x86_64_table_hash_select(int allow_crc32c) {
-    unsigned eax, ebx, ecx = 0, edx;
+    unsigned eax, ebx = 0, ecx = 0, edx;
     int crc32c = allow_crc32c && __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2);
-    x86_table_hash = crc32c ? X86_TABLE_HASH_CRC32C : X86_TABLE_HASH_SWAP;
+    int bmi2 = crc32c && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_BMI2);
+    x86_table_hash = bmi2 ? X86_TABLE_HASH_CRC32C_18 : crc32c ? X86_TABLE_HASH_CRC32C : X86_TABLE_HASH_SWAP;
 }
 
 // An indirect branch whose lookup missed (emit_indirect_jump) goes on in the dispatcher, with its
@@ -354,17 +365,25 @@ static void emit_lookup_miss(X86Emit *e) {
 // Way `way` of the table's entry for the target in rax: rdx = the header it leads to, rcx = 0 when
 // its key is the target's.
 static size_t emit_table_probe(X86Emit *e, unsigned way) {
-    emit_rip_mem(e, 0x8bu, 2, e->table_slot);          // rdx = table
-    if (x86_table_hash == X86_TABLE_HASH_CRC32C) {
-        eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);  // mov ecx, seed
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C_18) {
+        eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);          // mov ecx, seed
         eb(e, 0xf2u); eb(e, 0x0fu); eb(e, 0x38u); eb(e, 0xf1u); eb(e, 0xc8u); // crc32 ecx, eax
+        eb(e, 0xb2u); eb(e, (uint8_t)(32 - X86_TABLE_BITS));   // mov dl, 32 - X86_TABLE_BITS
+        eb(e, 0xc4u); eb(e, 0xe2u); eb(e, 0x6bu); eb(e, 0xf7u); eb(e, 0xc9u); // shrx ecx, ecx, edx (no RFLAGS)
+        emit_rip_mem(e, 0x8bu, 2, e->table_slot);              // rdx = table
     } else {
-        eb(e, 0x89u); eb(e, 0xc1u);                    // mov ecx, eax
-        eb(e, 0x0fu); eb(e, 0xc9u);                    // bswap ecx
-        eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);      // movzx ecx, cx
-        eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);      // lea ecx, [rcx + rax]
+        emit_rip_mem(e, 0x8bu, 2, e->table_slot);              // rdx = table
+        if (x86_table_hash == X86_TABLE_HASH_CRC32C) {
+            eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);      // mov ecx, seed
+            eb(e, 0xf2u); eb(e, 0x0fu); eb(e, 0x38u); eb(e, 0xf1u); eb(e, 0xc8u); // crc32 ecx, eax
+        } else {
+            eb(e, 0x89u); eb(e, 0xc1u);                        // mov ecx, eax
+            eb(e, 0x0fu); eb(e, 0xc9u);                        // bswap ecx
+            eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
+            eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
+        }
+        eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);              // movzx ecx, cx: 16-bit index
     }
-    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
     _Static_assert(X86_TABLE_WAYS == 2, "an index's ways are 16 bytes");
     eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x4cu); eb(e, 0xcau); eb(e, (uint8_t)(X86_TABLE_ENTRIES + 8 * way)); // mov rcx, [rdx + rcx * 8 + 16 + 8 * way]
@@ -408,6 +427,22 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     size_t miss_jump = e->len;
     eu32(e, 0);
 
+    // Hit: rdx = the block's header. Placed before table_hit_fill so cell_hit's jrcxz only spans
+    // the table probes (~95 bytes, well within rel8) and table_hit_fill jumps back here.
+    size_t hit_label = e->len;
+    if (X86_SHADOW_COUNTERS) {
+        int32_t rel = (int32_t)(hit_label - (cell_counted + 4));
+        if (!e->overflow) memcpy(e->buf + cell_counted, &rel, 4);
+    } else {
+        patch_rel8(e, cell_hit);
+    }
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
+    stage_store(e, 2, STAGE_TARGET);
+    stage_load(e, 0, STAGE_RAX);
+    stage_load(e, 1, STAGE_RCX);
+    stage_load(e, 2, STAGE_RDX);
+    emit_staging_jump(e);
+
     // Table hit, rax and rcx free: the cell takes the block while one thread runs, or when it
     // holds none (the key of its header is empty; both are in the cache, the cell's lookup read
     // them). One 8-byte store, so other threads see the old header or the new one.
@@ -419,28 +454,11 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x08u);          // mov rcx, [rax]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x49u); eb(e, (uint8_t)-X86_TABLE_EMPTY_KEY); // lea rcx, [rcx - empty]
     size_t empty = emit_jrcxz(e);
-    eb(e, 0xebu);                                      // jmp hit, the cell kept
-    size_t kept = e->len;
-    eb(e, 0);
+    emit_jmp_rel8_back(e, hit_label);
     patch_rel8(e, alone);
     patch_rel8(e, empty);
     emit_rip_mem(e, 0x89u, 2, cell);
-
-    // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
-    // entry through the target's slot.
-    patch_rel8(e, kept);
-    if (X86_SHADOW_COUNTERS) {
-        int32_t rel = (int32_t)(e->len - (cell_counted + 4));
-        if (!e->overflow) memcpy(e->buf + cell_counted, &rel, 4);
-    } else {
-        patch_rel8(e, cell_hit);
-    }
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
-    stage_store(e, 2, STAGE_TARGET);
-    stage_load(e, 0, STAGE_RAX);
-    stage_load(e, 1, STAGE_RCX);
-    stage_load(e, 2, STAGE_RDX);
-    emit_staging_jump(e);
+    emit_jmp_rel8_back(e, hit_label);
 
     int32_t rel = (int32_t)(e->len - (miss_jump + 4));
     if (!e->overflow) memcpy(e->buf + miss_jump, &rel, 4);
@@ -1948,6 +1966,53 @@ static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded
     return 1;
 }
 
+// MOV r/m, CS and MOV r/m, SS (8C /1, /2) in 64-bit code, as the move of a constant: 64-bit code
+// runs with Linux's __USER_CS, and SS is always __USER_DS (the engine loads no other: MOV SS and
+// POP SS take only it, sigreturn and ptrace keep it; engine/shadow/x86_64_system.c,
+// load_segment). Wine's system call dispatcher stores both on every call, each a trap of the
+// engine's before (05-engine.md, "段寄存器的读"). A register takes the selector as MOV r, imm
+// of the operand size (16 bits keep the rest of the register, 32 and 64 bits clear it); memory
+// takes 16 bits whatever the operand size, as MOV r/m16, imm16 (66 C7 /0) with the guest's
+// prefixes, REX (without W) and address, which then faults as the guest's would. A LOCK (#UD),
+// F2 or F3 prefix goes to the engine as before. Returns 0 with `out` and `out_d`, or -1.
+static int lower_segment_read(const unsigned char *raw, const X86Decoded *d, unsigned char out[16], X86Decoded *out_d) {
+    enum { USER_CS = 0x33, USER_DS = 0x2b }; // engine/shadow/x86_64_internal.h: X86_USER_CS, X86_USER_DS
+    unsigned segment = (d->modrm >> 3) & 7u;
+    if (d->compat || d->has_vex || d->map != 0 || d->opcode != 0x8cu || !d->has_modrm || (segment != 1 && segment != 2))
+        return -1;
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (raw[i] == 0xf0u || raw[i] == 0xf2u || raw[i] == 0xf3u) return -1;
+    uint16_t selector = segment == 1 ? USER_CS : USER_DS;
+    size_t n = 0;
+    if (d->modrm >> 6 == 3) {
+        unsigned target = (d->modrm & 7u) | (d->ext & 1u) << 3;
+        int narrow = d->has_66 && !(d->ext & 8u);
+        if (narrow) out[n++] = 0x66u;
+        if (target >= 8) out[n++] = 0x41u;
+        out[n++] = (unsigned char)(0xb8u + (target & 7u));
+        out[n++] = (unsigned char)selector;
+        out[n++] = (unsigned char)(selector >> 8);
+        if (!narrow) {
+            out[n++] = 0;
+            out[n++] = 0;
+        }
+    } else {
+        for (size_t i = 0; i < d->prefix_end; ++i)
+            if (raw[i] != 0x66u) out[n++] = raw[i];
+        out[n++] = 0x66u;
+        if (d->has_rex) out[n++] = (unsigned char)(d->rex & ~8u);
+        out[n++] = 0xc7u;
+        out[n++] = (unsigned char)(d->modrm & 0xc7u);
+        size_t rest = d->len - d->modrm_pos - 1; // SIB and displacement: 8C has no immediate
+        if (n + rest + 2 > 15) return -1;
+        memcpy(out + n, raw + d->modrm_pos + 1, rest);
+        n += rest;
+        out[n++] = (unsigned char)selector;
+        out[n++] = (unsigned char)(selector >> 8);
+    }
+    return x86_decode(out, n, out_d) || out_d->len != n ? -1 : 0;
+}
+
 // Whether the instruction names the fs or gs segment among its prefixes.
 static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
     for (size_t i = 0; i < d->prefix_end; ++i)
@@ -2339,7 +2404,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t cap = req->max_code_bytes && req->max_code_bytes < X86_MAX_BLOCK_BYTES ? req->max_code_bytes
                                                                                   : X86_MAX_BLOCK_BYTES;
     if (cap < X86_MIN_CODE_BYTES) return -1;
-    unsigned char *buf = malloc(cap);
+    unsigned char *buf = req->code_buf ? req->code_buf : malloc(cap);
     if (!buf) return -1;
 
     X86Emit e = {
@@ -2496,9 +2561,15 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
             raw = lowered;
             d = lowered_d;
+        } else {
+            X86Decoded lowered_d;
+            if (!lower_segment_read(raw, &d, lowered, &lowered_d)) { // MOV r/m, CS or SS: a constant
+                raw = lowered;
+                d = lowered_d;
+            }
         }
-        // From here on, d.len is the length of the instruction as translated, which may be shorter
-        // than the guest's (g_next is where the guest's ends).
+        // From here on, d.len is the length of the instruction as translated, which may differ
+        // from the guest's (g_next is where the guest's ends).
         unsigned char normalized[16];
         // INT3 (CC) is copied as it is, its segment prefixes too (they do nothing there): its trap is
         // reported after it, which the engine finds only past a translation as long as the guest's
@@ -2749,27 +2820,25 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         emit_source_check(&e, check_entry, guest_start, req->bytes, source_bytes, &check_offset, &check_end);
 
     if (e.overflow) {
-        free(buf);
+        if (!req->code_buf) free(buf);
         return -1;
     }
 
-    *out = (X86TranslateResult){
-        .code = buf,
-        .code_bytes = e.len,
-        .guest_bytes = pos,
-        .exit_count = exit_count,
-        .return_rip = return_rip,
-        .cell_count = e.cell_count,
-        .boundary_count = boundary_count,
-        .fixup_count = e.fixup_count,
-        .lookup_offset = e.lookup_offset,
-        .stub_offset = stub_offset,
-        .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,
-        .inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0,
-        .inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0,
-        .check_offset = check_offset,
-        .check_end = check_end,
-    };
+    out->code = buf;
+    out->code_bytes = e.len;
+    out->guest_bytes = pos;
+    out->exit_count = exit_count;
+    out->return_rip = return_rip;
+    out->cell_count = e.cell_count;
+    out->boundary_count = boundary_count;
+    out->fixup_count = e.fixup_count;
+    out->lookup_offset = e.lookup_offset;
+    out->stub_offset = stub_offset;
+    out->inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0;
+    out->inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0;
+    out->inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0;
+    out->check_offset = check_offset;
+    out->check_end = check_end;
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
                                        .patch_offset = exits[i].rel_pos - X86_BLOCK_HEADER_BYTES,

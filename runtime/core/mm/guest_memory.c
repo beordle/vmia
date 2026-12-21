@@ -53,16 +53,43 @@ static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region
     return bytes < end - at ? bytes : end - at;
 }
 
+typedef struct {
+    const GuestMemory *mem;
+    uint64_t gen;
+    const GuestRegion *regions[4];
+    unsigned next;
+} AccessHint;
+
+static _Thread_local AccessHint tls_access;
+
 static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned required,
                            const GuestRegion **region) {
     *region = &memory->stack;
     uint64_t bytes = available(**region, address, required);
     if (!bytes && region_indexed(memory)) {
+        if (memory->region_root && memory->region_gen) {
+            if (tls_access.mem == memory && tls_access.gen == memory->region_gen) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    const GuestRegion *cached = tls_access.regions[i];
+                    if (cached && (bytes = available(*cached, address, required))) {
+                        *region = cached;
+                        bytes = within_file(memory, cached, address, bytes);
+                        mm_measure(MM_ACCESS, memory->region_count, 0, !bytes);
+                        return bytes;
+                    }
+                }
+            } else {
+                tls_access = (AccessHint){.mem = memory, .gen = memory->region_gen};
+            }
+        }
         size_t probes = 0;
         const GuestRegion *found = region_bound(memory, address, NULL, &probes);
         if (found) {
             *region = found;
             bytes = within_file(memory, found, address, available(*found, address, required));
+            if (bytes && memory->region_root && memory->region_gen) {
+                tls_access.regions[tls_access.next++ & 3u] = found;
+            }
         }
         mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
         return bytes;

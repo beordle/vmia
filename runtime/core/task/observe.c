@@ -42,7 +42,7 @@ uint32_t kernel_observe_refresh(KernelTask *task) {
     atomic_fetch_and_explicit(task->work, ~(uint32_t)KERNEL_WORK_REFRESH, memory_order_acq_rel);
     uint32_t work = 0;
     if (atomic_load_explicit(&task->seccomp, memory_order_acquire)) work |= KERNEL_WORK_SECCOMP;
-    if (linux_trace_mask() || task->record.log) work |= KERNEL_WORK_TRACE;
+    if (linux_trace_mask() || task->record.log || linux_syscall_stats_period()) work |= KERNEL_WORK_TRACE;
     if (kernel_perf_observes(task)) work |= KERNEL_WORK_PERF;
     if (kernel_ptrace_traced(task)) work |= KERNEL_WORK_PTRACE;
     if (task->sud_on) work |= KERNEL_WORK_SYSCALL_USER_DISPATCH;

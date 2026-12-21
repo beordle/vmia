@@ -218,6 +218,14 @@ The first public development line. Everything below is new to users of this repo
   ELF executable whose header has no size or version, or whose program headers lie outside its
   loaded segments, as Linux does.
 
+- `--debug syscall-stats=SECONDS`: each guest thread counts its system calls and the time spent
+  in them, and prints the most frequent every SECONDS and as it ends, as `strace -c` does for a
+  process.
+- `--debug shadow-trap-sites=SECONDS` (x86-64 guests): which instructions the worker executes for
+  the guest, and how often, per guest address, with the instruction's bytes; also where signals
+  stopped threads and where self-modifying code wrote. Printed when a process ends, and every
+  SECONDS (`0`: only then).
+
 ### Changed
 
 - The translations kept between runs are held to one budget for the whole cache directory, a tenth
@@ -258,6 +266,49 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `mmap`, `mprotect`, `madvise` and `munmap` in a process with tens of thousands of mappings now
+  cost about what they cost with a few, as on Linux: each looked at every mapping the process had,
+  twice in the kernel's checks and once more, through a search per mapping, in the translator's,
+  and took milliseconds. A Windows program under Wine makes that many (Chromium's renderer in Bambu
+  Connect spent most of its time there): with 32768 mappings a change took about 17 ms and now takes
+  about 17 us, against about 14 us with 64 (`tests/linux/regions_many.c`, in a 4-vCPU container).
+- `epoll_wait` in a process that watches hundreds of idle pipes and sockets now costs about what
+  it costs with a few, as on Linux: every wait looked at every watched descriptor, under two
+  instance-wide locks, and every wake from another process looked at every wait point the process
+  had ever watched. A Windows program's server under Wine (wineserver) watches each client's pipes
+  and sockets: with 1050 idle descriptors a round trip through a server's epoll took 6 to 28 times
+  what it took with 12, and now takes the same. A wake no longer polls every host descriptor the
+  process holds, one system call each.
+- A program no longer gets a `SIGTRAP` it never asked for when a signal comes while it runs
+  `PUSHF`: the worker single-steps a thread to a safe point to deliver a signal, and the flags a
+  `PUSHF` saved then had the worker's trap flag, so a later `POPF` of them turned single-stepping
+  on. Wine's system call dispatcher restores flags so, and a Windows program under Wine ended with
+  `Unhandled exception 0x80000004` (`EXCEPTION_SINGLE_STEP`) now and then (`tests/linux/pushf_steer.c`).
+- `/proc/PID/syscall` and `/proc/PID/task/TID/syscall` say which system call a sleeping thread
+  is in, with its arguments, stack pointer and program counter, as on Linux ("running" for one
+  that runs): how to find what a hung program waits for, from `vmia exec`. A process stopped by
+  `SIGSTOP` while in a call shows that call, one stopped just after a signal handler's frame was
+  set up shows the handler's registers, one stopped while it ran shows where it was, and a zombie
+  (also a process whose first thread exited while others run) reads `-1 0x0 0x0`, as on Linux.
+- `mov %cs, ...` and `mov %ss, ...` in 64-bit code run at native speed: each was executed by the
+  worker, about 500 times slower than the instruction. Wine stores both on every Windows system
+  call, so a Windows program under Wine spends less time in the worker (`tests/linux/segment_read.c`).
+- A program started by another program of the same instance (a shell's commands, every process
+  of Wine or of a Chromium-based application) no longer calls functions of libraries that an
+  earlier process ran through the worker each time: such a call took about 90 times as long as
+  natively, for good, and now runs linked as in the first process (`tests/linux/shared_link.c`).
+- A thread that waits for a pipe or a socket whose other end another process of the instance
+  writes (a blocking `read`, `epoll_wait`, `poll`) is woken by that process itself on Linux, not
+  through a helper thread of its own process: a round trip between two processes took about 2.5
+  times as long as natively and now about 1.2 to 1.4 times. Wine's calls to its server are such
+  round trips (`tests/linux/pipe_wake.c`).
+- Pipes of different processes of an instance are written and read at once, each under a lock of
+  its own: they took turns under one lock for the whole instance, so four processes using pipes of
+  their own at the same time each took about 5 times as long as one alone, and now 1.3 times (natively
+  1.0; `tests/linux/pipe_parallel.c`). A Wine program's threads in several processes all talk to
+  the Wine server through pipes.
+- `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
+  filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
 - An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
   262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends

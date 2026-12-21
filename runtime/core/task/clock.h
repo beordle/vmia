@@ -209,6 +209,8 @@ void kernel_cpu_forked(struct KernelProcess *process);
 void kernel_cpu_carry(struct KernelProcess *to, struct KernelProcess *from);
 // The CPU time `process` has used: 0, or -ENOSYS where the host does not count its threads'.
 int kernel_process_cpu(struct KernelProcess *process, KernelCpuTime *out);
+// The CPU time thread `tid` of `process` has used: 0, -ENOENT, or -ENOSYS.
+int kernel_process_task_cpu(struct KernelProcess *process, int32_t tid, KernelCpuTime *out);
 // clock_gettime (resolution 0) and clock_getres (1) of the CPU clocks the kernel answers: the
 // calling process's (CLOCK_PROCESS_CPUTIME_ID, and the clock of its own pid that
 // clock_getcpuclockid makes) and its threads' by tid (pthread_getcpuclockid's). 0 with value[0]

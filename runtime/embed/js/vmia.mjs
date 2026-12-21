@@ -2833,7 +2833,7 @@ export class Vmia {
     // #guestPool (native_wasm_mt_worker.mjs) for full multi-core guest pthreads.
     const kernelWorkers = (this.#output.hostfs && !hostfsConfig) ? 1 : count;
     this.#exports.vmia_mt_set_workers?.(kernelWorkers);
-    const stackSize = 256 * 1024;
+    const stackSize = 2 * 1024 * 1024;
     const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {

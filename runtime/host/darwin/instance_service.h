@@ -17,22 +17,14 @@
 #include "serial.h"
 
 #include <poll.h>
+#include "host/posix/direct_channel.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <sys/types.h>
 
-enum { INSTANCE_DIRECT_LIMIT = 256, INSTANCE_FS_SHARDS = 8, INSTANCE_SHARD_LIMIT = 256 };
+enum { INSTANCE_DIRECT_LIMIT = 256, INSTANCE_FS_SHARDS = 8, INSTANCE_SHARD_LIMIT = POSIX_DIRECT_SHARD_LIMIT };
 
-typedef struct InstanceFsShard {
-    const Rootfs *root;
-    pthread_mutex_t lock;
-    pthread_t thread;
-    int started;
-    int stop;
-    int wake[2];
-    int pending[INSTANCE_SHARD_LIMIT];
-    size_t pending_count;
-} InstanceFsShard;
+typedef PosixDirectShard InstanceFsShard;
 
 typedef struct InstanceService {
     Rootfs root;

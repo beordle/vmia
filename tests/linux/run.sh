@@ -167,6 +167,21 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
+# mmap, mprotect, madvise and munmap among 32768 mappings cost what they cost among 64: the region
+# list's and the engine's hooks find the mappings a change touches, not all of them. Self-checking
+# (a ratio of its own times); the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/regions_many.c" -o "$out/regions_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/epoll_many.c" -o "$out/epoll_many"
+# /proc/PID/syscall and /proc/PID/task/TID/syscall: the call a sleeping thread is in, with its
+# arguments, stack pointer and program counter, of this process's threads and of another
+# process's; "running" for one that runs. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/proc_syscall.c" -o "$out/proc_syscall"
+# PUSHF while signals come: the engine's TF of a step to a safe point is not in its image.
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/shared_link.c" -o "$out/shared_link"
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pipe_wake.c" -o "$out/pipe_wake"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_parallel.c" -o "$out/pipe_parallel"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -524,6 +539,20 @@ expect_line() { # name stdout|stderr pattern
         printf '%s: attempt 1 failed (no %s line "%s")\n' "$1" "$2" "$3"
         sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
         recheck "$1" "$1-$2" has_line "$@"
+    fi
+}
+# Whether the last run of test NAME wrote no line matching PATTERN.
+lacks_line() { # name stdout|stderr pattern
+    ! has_line "$@"
+}
+expect_no_line() { # name stdout|stderr pattern
+    selected "$1" || return 0
+    if lacks_line "$@"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: attempt 1 failed (a %s line "%s")\n' "$1" "$2" "$3"
+        grep -x -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)" | sed 's/^/    /' | head -n 10
+        recheck "$1" "$1-$2" lacks_line "$@"
     fi
 }
 
@@ -1430,6 +1459,72 @@ else
     expect shadow-memfd_many-window 0 $run --debug window=chunked --root / "$out/memfd_many"
     expect_line shadow-memfd_many-window stdout "memfd_many ok ([0-9]* memfds)"
 fi
+# Tens of thousands of mappings, as a Windows program under Wine makes: each change of memory walked
+# them all, in core (touches) and in the engine (holds_code), and cost milliseconds
+# (refactor/04-kernel.md, "区域查询索引").
+expect regions_many-native 0 "$out/regions_many"
+expect_line regions_many-native stdout "regions_many ok"
+expect shadow-regions_many 0 $run --root / "$out/regions_many"
+expect_line shadow-regions_many stdout "regions_many ok"
+expect shadow-regions_many-window 0 $run --debug window=chunked --root / "$out/regions_many"
+expect_line shadow-regions_many-window stdout "regions_many ok"
+expect epoll_many-native 0 "$out/epoll_many"
+expect_line epoll_many-native stdout "epoll_many ok"
+expect shadow-epoll_many 0 $run --root / "$out/epoll_many"
+expect_line shadow-epoll_many stdout "epoll_many ok"
+expect proc_syscall-native 0 "$out/proc_syscall"
+expect_line proc_syscall-native stdout "proc_syscall ok"
+expect shadow-proc_syscall 0 $run --root / "$out/proc_syscall"
+expect_line shadow-proc_syscall stdout "proc_syscall ok"
+expect pushf_steer-native 0 "$out/pushf_steer"
+expect_line pushf_steer-native stdout "pushf_steer ok"
+expect shadow-pushf_steer 0 $run --root / "$out/pushf_steer"
+expect_line shadow-pushf_steer stdout "pushf_steer ok"
+expect segment_read-native 0 "$out/segment_read"
+expect_line segment_read-native stdout "segment_read ok"
+expect shadow-segment_read 0 $run --root / "$out/segment_read"
+expect_line shadow-segment_read stdout "segment_read ok"
+# ... as constant moves, not the engine's traps (05-engine.md, "段寄存器的读").
+expect shadow-segment_read-traps 0 $run --debug shadow-stats --root / "$out/segment_read" bench 1000
+expect_line shadow-segment_read-traps stderr "vmia-x86-shadow: stats .* traps=0 .*"
+# A branch to a block another process translated, which the lookup table had from a prefill: it is
+# linked once, not left to the engine each time (05-engine.md, "预填的共享块"). No engine exit is
+# taken a million times; a million calls took 90 ns each before (1 ns natively).
+expect shared_link-native 0 "$out/shared_link" 1000000
+expect_line shared_link-native stdout "shared_link ok"
+expect shadow-shared_link 0 $run --debug shadow-trap-sites=0 --root / "$out/shared_link" 1000000
+expect_line shadow-shared_link stdout "shared_link ok"
+expect_no_line shadow-shared_link stderr ".* exit:[a-z:]* *[0-9]\{6,\} .*"
+# A thread asleep for a pipe another process writes is woken by that process itself, not by its
+# own process's relay thread (14-unix-sockets.md, 7.1): many sleepers, epoll and poll, signals,
+# timeouts, stops; and round trips between two processes (about 2.5 times native's before, 1.2
+# after; the Wine server's calls are such).
+expect pipe_wake-native 0 "$out/pipe_wake" all
+expect_line pipe_wake-native stdout "pipe_wake ok"
+expect shadow-pipe_wake 0 $run --root / "$out/pipe_wake" all
+expect_line shadow-pipe_wake stdout "pipe_wake ok"
+expect shadow-pipe_wake-rt 0 $run --root / "$out/pipe_wake" rt 5000
+# A child's epoll of a host pipe only this process holds, while this process polls two pipes in a
+# direct sleep: the child's request for a new sample reaches this process's service through the
+# sleep that takes it (14-unix-sockets.md, 7.1). Before, the sleep swallowed it and the child's
+# epoll_wait timed out.
+expect pipe_wake-host-service-native 0 sh -c '(sleep 0.5; echo x) | "$@"' sh "$out/pipe_wake" host-service
+expect_line pipe_wake-host-service-native stdout "pipe_wake host-service ok"
+expect shadow-pipe_wake-host-service 0 sh -c '(sleep 0.5; echo x) | "$@"' sh $run --root / "$out/pipe_wake" host-service
+expect_line shadow-pipe_wake-host-service stdout "pipe_wake host-service ok"
+expect_line shadow-pipe_wake-rt stdout "rt epoll [0-9]* ns"
+# Pipes of different processes of the instance are used at once, each under a lock of its own,
+# not one at a time under the instance's (21-object-scope.md, "Each pipe its own lock"): four
+# processes at once were 5.2 times as slow as one before, 1.3 times after; natively 1.0.
+expect pipe_parallel-native 0 "$out/pipe_parallel"
+expect_line pipe_parallel-native stdout "pipe_parallel ok"
+expect shadow-pipe_parallel 0 $run --root / "$out/pipe_parallel"
+expect_line shadow-pipe_parallel stdout "pipe_parallel ok"
+# --debug syscall-stats: each thread's calls, as strace -c (tracing.md); 0: as the thread ends.
+expect shadow-syscall-stats 0 $run --debug syscall-stats=0 --root / "$out/segment_read"
+expect_line shadow-syscall-stats stderr "vmia-syscalls: pid [0-9]* tid [0-9]* in [0-9.]* s: [0-9]* calls; .*writev 1 .*"
+expect shadow-segment_read-window 0 $run --debug window=linear --root / "$out/segment_read"
+expect_line shadow-segment_read-window stdout "segment_read ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:

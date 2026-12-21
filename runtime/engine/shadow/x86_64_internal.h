@@ -6,6 +6,7 @@
 
 #include "x86_64.h"
 #include "code_space.h"
+#include "slab.h"
 #include "translation.h"
 #include "watch.h"
 #include "share.h"
@@ -196,6 +197,13 @@ enum {
 // The engine of one guest address space (x86_64.h): everything it keeps of the code it translated
 // from that memory, and the threads that run it. Each thread's state points to its own
 // (X86ThreadState.engine).
+// A count of --debug shadow-trap-sites (x86_shadow_print_trap_sites): key 0 is a free slot.
+enum { X86_TRAP_SITES = 65536 };
+typedef struct X86TrapSite {
+    uint64_t key; // guest RIP (48 bits), kind, operation
+    uint64_t count;
+} X86TrapSite;
+
 struct X86ShadowSpace {
     X86ShadowHost host;
     KernelMutex lock;
@@ -247,6 +255,8 @@ struct X86ShadowSpace {
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     // The guest region exec_region found last, where it looks first (guest_memory_region_near).
     size_t last_region;
+    uint64_t last_region_gen;
+    const GuestRegion *last_region_ptr;
     // Set while a write fault holds the engine's lock without the memory's (memory_now): the
     // guest's memory map, which another thread may be changing, is not read (forget_block).
     int map_unlocked;
@@ -273,6 +283,8 @@ struct X86ShadowSpace {
     ShadowTranslations translations;
     KernelCond translated;
     DirectPatch *bank_out_patches[X86_MAX_BANKS];
+    // Slab pools for X86Block and DirectPatch (freed wholesale in reset_all_locked).
+    ShadowSlab block_pool, patch_pool;
     uint64_t code_region_bits[64]; // 4096-bit 1 MiB region bloom bitmap for O(1) data-range skip
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
     HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];
@@ -288,6 +300,13 @@ struct X86ShadowSpace {
 
     X86ShadowStats stats;
     int trace_faults; // --debug shadow-faults (trace_fault)
+    // --debug shadow-trap-sites (x86_shadow_print_trap_sites): an open-addressed table of
+    // X86_TRAP_SITES counts, NULL without the switch; how often to print it (0: at the end only),
+    // when next, and the sites that found no room.
+    struct X86TrapSite *trap_sites;
+    int64_t trap_sites_every_ns;
+    int64_t trap_sites_next_ns;
+    uint64_t trap_sites_lost;
     // The changes of the memory below COMPAT_ADDRESS_LIMIT that the compatibility CPU caches
     // (x86_shadow_compat_mapping_changes): a ring of the last ones, and how many there were.
     uint64_t compat_memory_epoch;

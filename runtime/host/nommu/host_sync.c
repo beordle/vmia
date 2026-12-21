@@ -160,22 +160,26 @@ static WasmFreeNode *wasm_free_lists[WASM_ALLOC_CLASSES];
 static uintptr_t wasm_bump_cur, wasm_bump_end;
 
 static void *wasm_grow_locked(size_t bytes) {
+    if (bytes > SIZE_MAX - 15u) return NULL;
     size_t aligned = (bytes + 15u) & ~(size_t)15u;
-    if (wasm_bump_cur + aligned <= wasm_bump_end) {
+    if (aligned <= (size_t)(wasm_bump_end - wasm_bump_cur)) {
         void *p = (void *)wasm_bump_cur;
         wasm_bump_cur += aligned;
         return p;
     }
     size_t want = aligned < (256u << 10) ? (256u << 10) : aligned;
+    if (want > SIZE_MAX - 65535u) return NULL;
     size_t pages = (want + 65535u) >> 16;
     size_t prev = __builtin_wasm_memory_grow(0, pages);
     if (prev == (size_t)-1) return NULL;
-    uintptr_t start = (uintptr_t)prev << 16;
-    uintptr_t end = start + (pages << 16);
-    if (aligned <= end - start) {
-        wasm_bump_cur = start + aligned;
-        wasm_bump_end = end;
-        return (void *)start;
+    uint64_t start64 = (uint64_t)prev << 16;
+    uint64_t end64 = start64 + ((uint64_t)pages << 16);
+    // Keep bump end strictly below 4 GiB wraparound in wasm32 linear memory.
+    if (end64 > UINT32_MAX) end64 = UINT32_MAX & ~(uint64_t)15u;
+    if (start64 + aligned <= end64) {
+        wasm_bump_cur = (uintptr_t)(start64 + aligned);
+        wasm_bump_end = (uintptr_t)end64;
+        return (void *)(uintptr_t)start64;
     }
     return NULL;
 }

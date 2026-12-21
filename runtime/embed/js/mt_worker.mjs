@@ -23,7 +23,25 @@ const nextTurn = typeof setImmediate === 'function'
   ? () => new Promise(resolve => setImmediate(resolve))
   : () => new Promise(resolve => setTimeout(resolve, 0));
 
-function makeSyncRangeReader(url, totalSize, blockBytes = 65536, maxBlocks = 256) {
+let nodeFs = null;
+if (typeof process !== 'undefined' && process.versions?.node) {
+  nodeFs = await import('node:fs');
+}
+
+function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 128) {
+  if (nodeFs && url.startsWith('file://')) {
+    const fd = nodeFs.openSync(new URL(url), 'r');
+    return (offset, length, dst) => {
+      let done = 0;
+      const base = Number(offset);
+      while (done < length) {
+        const n = nodeFs.readSync(fd, dst, done, length - done, base + done);
+        if (n <= 0) return -5;
+        done += n;
+      }
+      return 0;
+    };
+  }
   const cache = new Map();
   const fetchBlock = (idx) => {
     if (cache.has(idx)) {

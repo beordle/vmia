@@ -859,6 +859,7 @@ static void open_instance(WorkerProcess *self) {
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
+    kernel_host_ready_set_poll_many(&worker.instance.host_ready, host_events_poll_ready_many);
     if (worker.multi) {
         linux_broker_start_inprocess(&worker.instance.instance, worker.spec->egress, linux_signals_stop_host);
     } else {
@@ -3558,6 +3559,8 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"syscall-stats", "SECONDS",
+     "each guest thread counts its system calls and their time, and says which every SECONDS (0: as it ends; as strace -c)"},
     {"attach-kick", NULL, "for tests: kick each guest thread once it is attached to the engine, before it has its registers"},
     {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
     {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
@@ -3618,6 +3621,8 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .fchmod = linux_broker_fchmod,
     .forget_dir = linux_broker_forget_dir,
     .link_file = linux_broker_link_file,
+    .open_no_links = linux_broker_open_no_links,
+    .stat_whole = linux_broker_stat_whole,
 };
 
 static void enter_worker_cage(const RunSpec *spec, int restore) {
@@ -3727,6 +3732,11 @@ int instance_run(const RunSpec *spec) {
     int waiting_for_cut = spec->handoff && spec->standby && !strcmp(spec->standby, "-");
     if (spec->handoff && !waiting_for_cut) open_handoff(spec);
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
+    const char *stats = debug_option("syscall-stats");
+    if (stats) { // 0: only as each thread ends
+        double seconds = strtod(stats, NULL);
+        linux_syscall_stats_set(seconds > 0 && seconds < 9e9 ? (int64_t)(seconds * 1e9) : INT64_MAX);
+    }
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");

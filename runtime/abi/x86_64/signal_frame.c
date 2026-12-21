@@ -76,6 +76,15 @@ static int64_t syscall_value(const GuestContext *regs) { return (int64_t)regs->r
 
 static void syscall_return(GuestContext *regs, int64_t value) { regs->rax = (uint64_t)value; }
 
+static void syscall_arguments(const GuestContext *regs, uint64_t args[6]) {
+    args[0] = regs->rdi;
+    args[1] = regs->rsi;
+    args[2] = regs->rdx;
+    args[3] = regs->r10;
+    args[4] = regs->r8;
+    args[5] = regs->r9;
+}
+
 static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->rip -= SYSCALL_BYTES;
     regs->rax = number;
@@ -537,6 +546,7 @@ const GuestAbi guest_abi_x86_64 = {
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
+    .syscall_arguments = syscall_arguments,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
     .context_save = guest_x86_context_save,
