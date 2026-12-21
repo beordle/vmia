@@ -2899,8 +2899,8 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
                                                               uint32_t tiling, uint32_t usage, uint32_t flags, void *out) {
     (void)pd; (void)type; (void)tiling; (void)flags;
     if (fmt && !is_webgpu_image_format(fmt)) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
-    // WebGPU core forbids BC* compressed formats on 3D textures (requires texture-compression-bc-sliced-3d).
-    if (type == 2u && fmt >= 131u && fmt <= 146u) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
+    // WebGPU core forbids depth-stencil (124..130) and BC* compressed (131..146) formats on 3D textures.
+    if (type == 2u && fmt >= 124u && fmt <= 146u) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
     if ((usage & 0x10u) && (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u))) {
         return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
     }
