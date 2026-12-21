@@ -251,6 +251,10 @@ typedef struct {
     void (*unsupported_compat_mode)(uint64_t guest_rip);
     // Run a bounded slice of guest compatibility-mode code on the dispatch stack.
     void (*run_compat)(X86ThreadState *state);
+    // Nonzero: the host answers int $0x80 as Linux does, as IA-32's system call of any process
+    // (x86_shadow_host_syscall with X86ThreadState.ia32_call set; refactor/57-ia32.md). Zero: the
+    // engine answers set_thread_area alone and every other number with ENOSYS (x86_shadow_compat_syscall).
+    int ia32_syscalls;
     // A safe point (signal NULL) or a synchronous signal of the guest instruction at
     // state->saved_rip, on the thread's dispatch stack with every guest register in `state`: the
     // host delivers its signals there, changing the state, or ends the thread and does not
@@ -343,6 +347,27 @@ const char *x86_shadow_configure(const char *insn_policy, const char *cpu, X86In
 // (core/syscall_fast.h), for the thread's kernel task (X86ThreadState.task) when the host gave it
 // one.
 uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip);
+// A Linux IA-32 TLS descriptor: struct user_desc, its flag bits as Linux packs them after base_addr
+// and limit (seg_32bit, contents, read_exec_only, limit_in_pages, seg_not_present, useable).
+typedef struct {
+    int32_t entry;
+    uint32_t base, limit, flags;
+} X86TlsDescriptor;
+// set_thread_area (`set`) and get_thread_area on the thread's GDT TLS entries, without guest
+// memory: the caller copied the descriptor in and copies it out. Entry -1 allocates a free entry,
+// whose number set_thread_area writes back to desc->entry. 0, -EINVAL or -ESRCH.
+int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc);
+// modify_ldt(2) on the local descriptor table of the thread's address space, as Linux's
+// arch/x86/kernel/ldt.c, without guest memory. Reading (`desc` NULL) copies up to `size` bytes of
+// the table's descriptors to `bytes` and returns how many there are (0 for no table); the caller
+// fills the rest of the guest's buffer with zeros. Writing installs `desc` (a user_desc, flags as
+// X86TlsDescriptor's, bit 7 `lm`), in the old mode (func 1) or the new (0x11): 0 or -EINVAL. An FS
+// or GS that selects the entry keeps its base until it is loaded again, as on Linux.
+int64_t x86_shadow_modify_ldt(X86ThreadState *state, const X86TlsDescriptor *desc, int old_mode, void *bytes,
+                              size_t size);
+// The guest of the space runs a new program (execve): its translations go, and its LDT, which
+// Linux's new mm does not have.
+void x86_shadow_exec(X86ShadowSpace *engine);
 // The translation of the block at state->saved_rip, translating it first if needed, for the thread
 // to go on there, as after a system call or when it starts: where the guest cannot execute, the
 // host's safe_point gets SIGSEGV for it (when there is one). From then on the engine lists the
@@ -385,6 +410,9 @@ int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64
 // the program's.
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp);
+// The thread set up by x86_shadow_thread_init starts an IA-32 program: in compatibility mode, with
+// the selectors Linux's start_thread_ia32 loads (CS 0x23; DS, ES and SS 0x2b; FS and GS 0).
+void x86_shadow_thread_ia32(X86ThreadState *state);
 // Guest memory [start, start + size) of `engine`, page aligned, is now a new private mapping of
 // `file`, a host file (its stat the host's, the same in every instance), from `offset` on,
 // executable and not writable: code whose translations the processes of the instance may share

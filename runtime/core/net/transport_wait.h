@@ -25,7 +25,10 @@ typedef struct {
 
 // Tries until completion, an error, a signal (-EINTR), or the deadline the timeout sets (none when
 // `nonblock`: one try). -EAGAIN when the time ran out; KERNEL_PARK when the call parked.
-int64_t kernel_transport_wait(const KernelTransportWaiter *waiter, int nonblock, KernelTimeval timeout,
+// `timeout` NULL: the waiter's endpoint's own (SO_SNDTIMEO when `interest` is GUEST_EVENT_OUT, else
+// SO_RCVTIMEO), read only once the first try found it must wait, so that a call that need not wait
+// takes the transport's lock once.
+int64_t kernel_transport_wait(const KernelTransportWaiter *waiter, int nonblock, const KernelTimeval *timeout,
                               uint32_t interest, KernelTransportAttempt attempt, void *context,
                               KernelTransportParkable parkable);
 

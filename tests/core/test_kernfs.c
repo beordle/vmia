@@ -331,7 +331,7 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(kernel_ptable_add_process(&processes, 43, 42, 17, 0, 0, NULL), 43);
     char *argv[] = {"sleep", "30", NULL};
     CHECK_EQ(kernel_ptable_set_program(&processes, 43, "/bin/sleep", "/bin/busybox", 2, argv, NULL), 0);
-    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0);
+    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0, 0);
     CHECK(thread > 0);
     CHECK_EQ(kernel_ptable_add_process(&processes, 45, 42, 17, 0, 0, NULL), 45);
     kernel_ptable_exit(&processes, 45, 3 << 8);

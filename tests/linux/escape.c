@@ -185,7 +185,7 @@ static void expect_survival(const char *name, long (*fn)(void)) {
     run(fn, &result);
 }
 
-enum { SI_KERNEL_CODE = 0x80, SEGV_MAPERR_CODE = 1, ILL_ILLOPN_CODE = 2, ENOSYS_CODE = 38 };
+enum { SI_KERNEL_CODE = 0x80, SEGV_MAPERR_CODE = 1, ILL_ILLOPN_CODE = 2 };
 
 static int has_ospke(void) {
     unsigned a, b, c, d;
@@ -200,9 +200,12 @@ static void test_int(const char *name) {
     if (!strcmp(name, "int_4")) expect_signal(name, case_int_4, SIGSEGV, SI_KERNEL_CODE, at_int_4 + 2, -1);
     if (!strcmp(name, "int_0x81")) expect_signal(name, case_int_0x81, SIGSEGV, SI_KERNEL_CODE, at_int_0x81, 0);
     if (!strcmp(name, "int1")) expect_signal(name, case_int1, SIGTRAP, -1, at_int1 + 1, -1);
+    // A 64-bit process's int $0x80 is a call of the IA-32 table, as Linux's IA32_EMULATION has it
+    // (refactor/57-ia32.md): getpid. A host kernel built without it answers -ENOSYS, so natively only
+    // that the process survives.
     if (!strcmp(name, "int_0x80")) {
         if (host) expect_survival(name, case_int_0x80);
-        else expect_result(name, case_int_0x80, -ENOSYS_CODE);
+        else expect_result(name, case_int_0x80, (long)getpid());
     }
     if (!strcmp(name, "sysenter")) {
         if (host) expect_survival(name, case_sysenter);
@@ -364,6 +367,21 @@ static long read_gs_8(void) {
     return value;
 }
 
+// gs:[eax] and gs:[eax + ecx * 4 + disp8]: an address-size prefix (67) cuts the offset to 32 bits,
+// and the segment's base is then added whole. ART's Thread::InitCpu checks its thread pointer so
+// (mov r14, gs:[eax]) after ARCH_SET_GS, with the base far above 4 GiB.
+static long read_gs_eax(unsigned offset) {
+    long value;
+    __asm__ volatile(".byte 0x65, 0x67, 0x48, 0x8b, 0x00" : "=a"(value) : "a"(offset)); // mov rax, gs:[eax]
+    return value;
+}
+static long read_gs_eax_ecx4(unsigned offset, unsigned index) {
+    long value;
+    // mov rdx, gs:[eax + ecx * 4 + 8]
+    __asm__ volatile(".byte 0x65, 0x67, 0x48, 0x8b, 0x54, 0x88, 0x08" : "=d"(value) : "a"(offset), "c"(index));
+    return value;
+}
+
 static void test_arch_gs(const char *name) {
     enum { SET_GS = 0x1001, GET_GS = 0x1004 };
     static long block[2] = {0, 0x5a5a1234};
@@ -376,6 +394,20 @@ static void test_arch_gs(const char *name) {
     if (syscall(158, GET_GS, &base) || base != (unsigned long)block)
         fail(name, "ARCH_GET_GS gave %#lx, expected %p", base, (void *)block);
     if (value != 0x5a5a1234) fail(name, "gs:8 read %#lx, expected 0x5a5a1234", value);
+    // A base above 4 GiB (mmap's, natively and in the arena), where cutting it to 32 bits shows.
+    long *high = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (high == MAP_FAILED || (unsigned long)high >> 32 == 0) {
+        fail(name, "no page above 4 GiB for gs:[eax]");
+    } else {
+        high[1] = 0x5a5a5678;
+        if (syscall(158, SET_GS, (unsigned long)high)) fail(name, "ARCH_SET_GS to %p failed", (void *)high);
+        if ((value = read_gs_eax(8)) != 0x5a5a5678) fail(name, "gs:[eax] read %#lx, expected 0x5a5a5678", value);
+        // eax + ecx * 4 + 8 wraps to 8 in 32 bits: 0xfffffffc + 1 * 4 + 8.
+        if ((value = read_gs_eax_ecx4(0xfffffffcu, 1)) != 0x5a5a5678)
+            fail(name, "gs:[eax + ecx * 4 + 8] read %#lx, expected 0x5a5a5678", value);
+        syscall(158, SET_GS, (unsigned long)block);
+        munmap(high, 4096);
+    }
     pid_t child = fork();
     if (!child) _exit(read_gs_8() == 0x5a5a1234 ? 0 : 1);
     int status = 0;

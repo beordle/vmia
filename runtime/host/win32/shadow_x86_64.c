@@ -1178,18 +1178,8 @@ static void thread_bases(WindowsEngineThread *thread, int set, uint64_t bases[2]
     x86_shadow_thread_bases(&thread->shadow, set, bases);
 }
 
-// Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
-// exit(0) without touching it.
-static int call_exits_thread(const GuestMemory *memory, const GuestSyscall *call, int64_t result) {
-    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
-    if (call->number != 11 || result) return 0;
-    const GuestContext *regs = call->regs;
-    size_t mask = memory->page_size - 1;
-    size_t size = (call->args[1] + mask) & ~mask;
-    return regs->rsp - call->args[0] < size &&
-           guest_memory_prefix(memory, (GuestAddress){regs->rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
-           !memcmp(guest_memory_data(memory, regs->rip), tail, sizeof(tail));
-}
+// WindowsGuestEngine.call_stack_pointer
+static uint64_t call_stack_pointer(const GuestSyscall *call) { return call->regs->rsp; }
 
 // The engine's settings, from the worker's options (--insn-policy, --cpu), as every x86-64 worker
 // of the shadow engine reads them (x86_shadow_configure): its instruction policy, and the CPU the
@@ -1222,7 +1212,7 @@ const WindowsGuestEngine windows_guest_engine_x86_64 = {
     .thread_snapshot = thread_snapshot, .run = run, .thread_exit = thread_exit, .kick = kick_thread,
     .fork_thread_bytes = sizeof(ForkRegisters), .fork_thread_save = fork_thread_save,
     .fork_thread_load = fork_thread_load, .space_fork = space_fork, .thread_fork = thread_fork,
-    .arch_prctl = arch_prctl, .thread_bases = thread_bases, .call_exits_thread = call_exits_thread,
+    .arch_prctl = arch_prctl, .thread_bases = thread_bases, .call_stack_pointer = call_stack_pointer,
 };
 
 // The debugging switches (core/util/debug_options.h): the engine's, the host's, the guest window's
@@ -1241,6 +1231,6 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/amd64", .sandboxes = sandboxes,
-    .empty_root = true, .pack_root = true, .detach = true, .gui = true, .audio = true, .serial = true, .names = true,
+    .empty_root = true, .pack_root = true, .detach = true, .gui = true, .gui_screen = true, .audio = true, .serial = true, .names = true,
     .exec = true, .snapshot = true, .publish = true, .gpu = true,
 };

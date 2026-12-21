@@ -5,6 +5,7 @@
 #include "core/instance/record.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
+#include "core/syscall_ia32.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -177,6 +178,11 @@ static const char *trace_cat_tag(unsigned cat) {
 }
 
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category) {
+    if (machine == GUEST_I386) { // IA-32's name, in the category of the x86-64 call it is
+        const char *name = kernel_ia32_syscall_name(number);
+        linux_syscall_name(GUEST_X86_64, kernel_ia32_x86_number(number), category);
+        return name ? name : "unknown";
+    }
     unsigned cat = TRACE_CAT_SYS;
     const char *name = "unknown";
     if (machine == GUEST_AARCH64) {
@@ -254,6 +260,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 156: name = "getsid"; cat = TRACE_CAT_PROC; break;
         case 157: name = "setsid"; cat = TRACE_CAT_PROC; break;
         case 160: name = "uname"; cat = TRACE_CAT_SYS; break;
+        case 92:  name = "personality"; cat = TRACE_CAT_PROC; break;
         case 163: name = "getrlimit"; cat = TRACE_CAT_PROC; break;
         case 166: name = "umask"; cat = TRACE_CAT_FS; break;
         case 167: name = "prctl"; cat = TRACE_CAT_PROC; break;
@@ -372,6 +379,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 61:  name = "wait4"; cat = TRACE_CAT_PROC; break;
         case 62:  name = "kill"; cat = TRACE_CAT_SIG; break;
         case 63:  name = "uname"; cat = TRACE_CAT_SYS; break;
+        case 135: name = "personality"; cat = TRACE_CAT_PROC; break;
         case 72:  name = "fcntl"; cat = TRACE_CAT_FS; break;
         case 73:  name = "flock"; cat = TRACE_CAT_FS; break;
         case 74:  name = "fsync"; cat = TRACE_CAT_FS; break;
@@ -417,6 +425,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 138: name = "fstatfs"; cat = TRACE_CAT_FS; break;
         case 157: name = "prctl"; cat = TRACE_CAT_PROC; break;
         case 158: name = "arch_prctl"; cat = TRACE_CAT_PROC; break;
+        case 154: name = "modify_ldt"; cat = TRACE_CAT_MEM; break;
         case 186: name = "gettid"; cat = TRACE_CAT_PROC; break;
         case 132: name = "utime"; cat = TRACE_CAT_FS; break;
         case 201: name = "time"; cat = TRACE_CAT_SYS; break;
@@ -498,8 +507,11 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
         unsigned cat = TRACE_CAT_SYS;
         const char *name = linux_syscall_name(machine, call->number, &cat);
         if (mask & cat) {
-            fprintf(stderr, "[trace:%s] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
-                    trace_cat_tag(cat), name, (unsigned long long)call->number,
+            // The calling thread's guest id, as strace -f shows it: an instance's processes and
+            // threads write to the same stream.
+            fprintf(stderr, "[trace:%s %d] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
+                    trace_cat_tag(cat), kernel_current ? (int)kernel_current->tid : 0, name,
+                    (unsigned long long)call->number,
                     (unsigned long long)call->args[0], (unsigned long long)call->args[1],
                     (unsigned long long)call->args[2], (unsigned long long)call->args[3],
                     (unsigned long long)call->args[4], (unsigned long long)call->args[5],

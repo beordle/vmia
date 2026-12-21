@@ -31,6 +31,9 @@ struct KernelSignalDispositions;
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
+    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
+    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
+    uint8_t ia32;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -68,6 +71,9 @@ typedef struct KernelProcess {
     struct KernelSignalDispositions *shared_dispositions;
     struct KernelProcess *disposition_next;
     uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
+    // An IA-32 program's handler without SA_SIGINFO, whose frame is the old one, returns to the
+    // vDSO's __kernel_sigreturn instead (refactor/57-ia32.md); 0 for the others.
+    uint64_t vdso_sigreturn_legacy;
     // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
     // default model's: guest_cpu_model_default).
     GuestSignalLayout signal_layout;
@@ -255,6 +261,9 @@ typedef struct KernelTask {
     // --debug syscall-stats: what the thread's calls were since its last line (core/trace.c), or NULL.
     struct KernelSyscallStats *syscall_stats;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
+    // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
+    uint8_t compat_call;
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
@@ -364,6 +373,21 @@ extern _Thread_local KernelTask *kernel_current;
 
 // Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
 // taken: a worker asks at a system call's return, where it can end the slice.
+// Linux's in_compat_syscall(): the thread is in an IA-32 system call (KernelTask.compat_call).
+static inline int kernel_compat_call(const KernelTask *task) { return task && task->compat_call; }
+
+// What a new process (fork, vfork) is as its parent is: the architecture it runs, its ABI, what
+// else it can run, and its vDSO's signal return.
+static inline void kernel_process_inherit_kind(KernelProcess *child, const KernelProcess *parent) {
+    child->machine = parent->machine;
+    child->abi = parent->abi;
+    child->dual_isa = parent->dual_isa;
+    child->ia32 = parent->ia32;
+    child->vdso_sigreturn = parent->vdso_sigreturn;
+    child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
+    child->signal_layout = parent->signal_layout;
+}
+
 static inline int kernel_task_take_yield(KernelTask *task) {
     int asked = task->yield_slice;
     task->yield_slice = 0;

@@ -20,25 +20,54 @@ out=$(CDPATH= cd -- "$1" && pwd)
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 runtime=$repo/runtime
 
+# Every run of a guest, every native run that is an oracle, and every script that runs guests ends
+# within a limit: one that has not ended by then is ended, with what it started (its process group),
+# and fails by name ("wasm: NAME: did not end in N s, ended"). A hang fails the check; it never holds
+# the suite until the job's own limit (a native run of big_reservation once looped for six hours, on a
+# kernel whose mremap it did not expect). The limits are far above any run's time: a native program
+# takes seconds, a guest's run minutes.
+native_limit=300 guest_limit=1800 script_limit=3600
+failures=0
+exec 3>&1 # the log, whatever the command's output is redirected to
+bounded() { # seconds name command...: the command's status; 124 and a failure when it had to be ended
+    bounded_limit=$1 bounded_name=$2 bounded_ended=
+    shift 2
+    rm -f "$out/.ended"
+    bounded_status=0
+    python3 "$repo/tests/wasm/bounded.py" "$bounded_limit" "$out/.ended" "$@" || bounded_status=$?
+    if [ -e "$out/.ended" ]; then
+        rm -f "$out/.ended"
+        bounded_ended=1
+        printf 'wasm: %s: did not end in %s s, ended\n' "$bounded_name" "$bounded_limit" >&3
+        failures=$((failures + 1))
+    fi
+    return "$bounded_status"
+}
+
 sh "$runtime/tools/build_wasm.sh" "$out"
 node=${NODE:-$(command -v node || :)}
 if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'wasm: no Node (NODE): built vmia.wasm, ran nothing'
     exit 0
 fi
-python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
-"$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
-"$node" "$repo/tests/wasm/native_wasm_threads_eh_simd.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-threads-eh-simd"
+bounded "$script_limit" image_tool.py python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
+bounded "$script_limit" native_wasm_guest.mjs \
+    "$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
+bounded "$script_limit" native_wasm_threads_eh_simd.mjs "$node" "$repo/tests/wasm/native_wasm_threads_eh_simd.mjs" \
+    "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-threads-eh-simd"
 python3 "$runtime/tools/build_guest_musl_sdk.py" "$out/musl-sdk"
-"$node" "$repo/tests/wasm/native_wasm_dylink_advanced.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
-"$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
+bounded "$script_limit" native_wasm_dylink_advanced.mjs "$node" "$repo/tests/wasm/native_wasm_dylink_advanced.mjs" \
+    "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
+bounded "$script_limit" native_wasm_sjlj_signal.mjs "$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" \
+    "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
 root=${VMIA_TEST_ROOTFS:-}
 if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran nothing'
     exit 0
 fi
 if [ -x "$root/sbin/apk" ]; then
-    "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$root" "$out/native-wasm-apk"
+    bounded "$script_limit" native_wasm_apk_overlay.mjs "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" \
+        "$out/vmia.wasm" "$out/musl-sdk" "$root" "$out/native-wasm-apk"
 fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$root" "$out/rootfs.pack"
@@ -46,12 +75,12 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 for test_name in jit_policy direct_span; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$runtime" -I"$runtime/host/nommu" -I"$runtime/host/wasm" \
         "$repo/tests/wasm/$test_name.c" -o "$out/$test_name"
-    "$out/$test_name"
+    bounded "$native_limit" "$test_name" "$out/$test_name"
 done
-"$node" "$repo/tests/wasm/snapshot_digest.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
-"$node" "$repo/tests/snapshot-lazy/test_wasm_aot_47bit.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+bounded "$script_limit" snapshot_digest.mjs "$node" "$repo/tests/wasm/snapshot_digest.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+bounded "$script_limit" test_wasm_aot_47bit.mjs \
+    "$node" "$repo/tests/snapshot-lazy/test_wasm_aot_47bit.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 
-failures=0
 # How the checks run (refactor/39-aot.md, section 8): in the interpreter (""), recording a profile
 # of what ran ("profile"), and with the image of code made ahead of time of those profiles ("aot").
 mode= image=alpine pack=$out/rootfs.pack profiles=0
@@ -70,9 +99,15 @@ check() {
         *) set -- run "$@" ;;
     esac
     status=0
-    "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image "$image=$pack" "$@" \
-        <"$input" >"$out/got" 2>&1 || status=$?
-    if [ "$status" -ne "$want_status" ] || ! cmp -s "$out/got" "$want"; then
+    bounded "$guest_limit" "$name" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+        --image "$image=$pack" "$@" <"$input" >"$out/got" 2>&1 || status=$?
+    if [ -n "$check_drop" ]; then # lines the oracle cannot have (written_check)
+        grep -Ev "$check_drop" "$out/got" >"$out/got.kept" || :
+        mv "$out/got.kept" "$out/got"
+    fi
+    if [ -n "$bounded_ended" ]; then
+        sed 's/^/    /' "$out/got" | tail -n 5
+    elif [ "$status" -ne "$want_status" ] || ! cmp -s "$out/got" "$want"; then
         printf 'wasm: %s: status %s (want %s)\n' "$name" "$status" "$want_status"
         diff "$want" "$out/got" | sed 's/^/    /' | head -n 20
         failures=$((failures + 1))
@@ -81,6 +116,7 @@ check() {
     fi
 }
 
+check_drop= # an extended regular expression: the module's lines that match it are not compared
 checks() {
     # The acceptance command: a pipeline of two processes, fork and exec in the module.
     ( cd "$root" && LC_ALL=C ls | wc -l | tr -d ' ' ) >"$out/want"
@@ -139,8 +175,9 @@ build_image() { # NAME ROOT
     name=$1 tree=$2
     shift 2
     for profile do set -- "$@" -p "$profile"; shift; done
-    "$out/aot-tool/vmia-aot-build" -o "$out/aot/$name.idx" --target wasm32 --guest x86_64 --root "$tree" "$@" \
-        >"$out/aot/$name.log" 2>&1 || { cat "$out/aot/$name.log"; failures=$((failures + 1)); }
+    bounded "$script_limit" "vmia-aot-build $name" "$out/aot-tool/vmia-aot-build" -o "$out/aot/$name.idx" \
+        --target wasm32 --guest x86_64 --root "$tree" "$@" >"$out/aot/$name.log" 2>&1 ||
+        { cat "$out/aot/$name.log"; failures=$((failures + 1)); }
 }
 mode=profile
 checks
@@ -149,9 +186,9 @@ mode=aot
 checks
 
 # The image's code ran, and the interpreter ran less: --debug aot=stats.
-"$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image alpine="$out/rootfs.pack" \
-    --aot "$out/aot/alpine.idx" run --debug aot=stats alpine /bin/busybox sh -c 'cd / && md5sum bin/busybox' \
-    >/dev/null 2>"$out/got" || :
+bounded "$guest_limit" 'ahead of time: stats' "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+    --image alpine="$out/rootfs.pack" --aot "$out/aot/alpine.idx" run --debug aot=stats alpine /bin/busybox \
+    sh -c 'cd / && md5sum bin/busybox' >/dev/null 2>"$out/got" || :
 if grep -Eq '^vmia: aot: [1-9][0-9]* blocks run made ahead of time' "$out/got"; then
     printf 'wasm: %s\n' "$(sed -n 's/^vmia: aot: /ahead of time: /p' "$out/got")"
 else
@@ -174,8 +211,8 @@ if [ -f "$loader" ]; then
     python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/musl" "$out/musl.pack"
     musl_run() {
-        "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image "musl=$out/musl.pack" \
-            "$@" musl "/$guest" </dev/null
+        bounded "$guest_limit" "musl $guest" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+            --image "musl=$out/musl.pack" "$@" musl "/$guest" </dev/null
     }
     for guest in decimal libc simd; do
         musl_run run --debug aot=off >"$out/$guest.off"
@@ -184,14 +221,15 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
         musl_run --aot-profile "$out/aot/musl.$guest" run --debug aot-profile >"$out/$guest.record"
         diff -u "$out/$guest.off" "$out/$guest.record"
         if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
-            "$out/musl/lib/ld-musl-x86_64.so.1" "$out/musl/$guest" >"$out/$guest.native"
+            bounded "$native_limit" "native $guest" "$out/musl/lib/ld-musl-x86_64.so.1" "$out/musl/$guest" \
+                >"$out/$guest.native"
             diff -u "$out/$guest.native" "$out/$guest.off"
         else
             echo "wasm: $guest native comparison requires Linux x86-64, skipped"
         fi
     done
-    "$out/aot-tool/vmia-aot-build" -o "$out/aot/musl.idx" --target wasm32 --guest x86_64 \
-        --root "$out/musl" -p "$out/aot/musl.decimal" -p "$out/aot/musl.libc" -p "$out/aot/musl.simd"
+    bounded "$script_limit" 'vmia-aot-build musl' "$out/aot-tool/vmia-aot-build" -o "$out/aot/musl.idx" \
+        --target wasm32 --guest x86_64 --root "$out/musl" -p "$out/aot/musl.decimal" -p "$out/aot/musl.libc" -p "$out/aot/musl.simd"
     for guest in decimal libc simd; do
         musl_run --aot "$out/aot/musl.idx" run --debug aot=stats --debug aot-profile \
             >"$out/$guest.aot" 2>"$out/$guest.aot.log" || { cat "$out/$guest.aot.log"; exit 1; }
@@ -236,7 +274,7 @@ mkdir -p "$out/written"
 # error code as the kernel sends them (refactor/37-ir.md, section 3.1).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/int_gates.c" -o "$out/written/int_gates"
 # Length before validity, and an instruction cut short by a page (tests/linux/insn_fetch.c;
-# refactor/37-ir.md, section 3.2): #GP(0) past 15 bytes, the page fault at the first byte not executable.
+# refactor/37-ir.md, section 3.3): #GP(0) past 15 bytes, the page fault at the first byte not executable.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/insn_fetch.c" -o "$out/written/insn_fetch"
 # Page protection and the kernel's copies across chunks (tests/linux/page_protection.c; refactor/34-wasm.md,
 # section 4.4): what each access did, as Linux does it.
@@ -267,38 +305,74 @@ python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(ra
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/written" "$out/written.pack"
 image=written pack=$out/written.pack
-"$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
-"$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
+bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
+bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
-if "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then churn_want=$out/want-churn; else churn_want=-; fi
-"$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
+if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then
+    churn_want=$out/want-churn
+else
+    churn_want=-
+fi
+bounded "$script_limit" jit_churn.mjs "$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
 # Each program runs natively first, the oracle: what vmia.wasm must print. One that does not run
-# natively here is skipped, by its own name; the others run all the same.
+# natively here is skipped, by its own name and with why (its status and last line; written_check);
+# the others run all the same. One that does not end fails (bounded).
 written_native() { # want program [argument...]: the oracle in `want`, and `want`.ran once it ran
     written_want=$1
     shift
-    rm -f "$written_want.ran"
-    if "$@" >"$written_want" 2>&1; then : >"$written_want.ran"; fi
+    rm -f "$written_want.ran" "$written_want.why" "$written_want.hung" "$written_want.drop" "$written_want.kept"
+    written_status=0
+    bounded "$native_limit" "native ${1##*/}" "$@" >"$written_want" 2>&1 || written_status=$?
+    if [ "$written_status" -eq 0 ]; then
+        : >"$written_want.ran"
+    elif [ -n "$bounded_ended" ]; then
+        : >"$written_want.hung"
+    else
+        printf 'does not run natively here: status %s, last line: %s' "$written_status" "$(tail -n 1 "$written_want")" \
+            >"$written_want.why"
+    fi
 }
 written_check() { # name want program [argument...]: vmia.wasm, in this $mode, against the oracle
     written_name=$1 written_want=$2
     shift 2
-    if [ -e "$written_want.ran" ]; then
+    # Named as check names it, its mode's suffix included (the loop over '' and profile leaves
+    # mode=profile for written_others' first run).
+    case $mode in
+        profile) written_shown="$written_name (profile)" ;;
+        aot) written_shown="$written_name (ahead of time)" ;;
+        *) written_shown=$written_name ;;
+    esac
+    if [ -e "$written_want.ran" ] && [ -e "$written_want.drop" ]; then
+        # What the native run could not measure here (the reason in `want`.why) is left out of the
+        # module's output; the rest is compared, line for line.
+        printf 'wasm: %s: %s; the rest compared\n' "$written_shown" "$(cat "$written_want.why")"
+        check_drop=$(cat "$written_want.drop")
+        check "$written_name" 0 "$written_want.kept" /dev/null -- run written "$@"
+        check_drop=
+    elif [ -e "$written_want.ran" ]; then
         check "$written_name" 0 "$written_want" /dev/null -- run written "$@"
+    elif [ -e "$written_want.hung" ]; then
+        printf 'wasm: %s: not run, its native run did not end (a failure, above)\n' "$written_shown"
     else
-        # Named as check would name it, its mode's suffix included (the loop over '' and profile
-        # leaves mode=profile for written_others' first run).
-        case $mode in
-            profile) written_name="$written_name (profile)" ;;
-            aot) written_name="$written_name (ahead of time)" ;;
-        esac
-        printf 'wasm: %s: does not run natively here, skipped\n' "$written_name"
+        printf 'wasm: %s: skipped (%s)\n' "$written_shown" "$(cat "$written_want.why")"
     fi
 }
 written_native "$out/want" "$out/written/written"
 written_native "$out/want-sse" "$out/written/sse_float"
 written_native "$out/want-gates" "$out/written/int_gates"
 written_native "$out/want-fetch" "$out/written/insn_fetch"
+# The lengths of refused encodings are measured on Intel's CPUs (tests/linux/insn_fetch.c): on another
+# vendor's the native run skips those lines (the "Nx cs" ones, and the cut lengths of d4, 0f a6, 62 f1
+# and 8F with a byte after it), while vmia.wasm shows its guest an Intel CPU and prints them. There they
+# are left out of the module's output and its other lines are compared with the native run's, which do
+# not depend on the vendor: the page faults of a cut instruction, across into another mapping, jumps
+# into one (on the project's AMD runner, 105 of the 345 lines).
+if [ -e "$out/want-fetch.ran" ] && grep -q '^refused encodings and their cut lengths: skipped' "$out/want-fetch"; then
+    printf 'the refused encodings and their cut lengths not compared: the native run skipped them, %s, and vmia.wasm shows its guest GenuineIntel' \
+        "$(sed -n 's/^refused encodings and their cut lengths: skipped, //p' "$out/want-fetch")" >"$out/want-fetch.why"
+    grep -v '^refused encodings and their cut lengths: skipped' "$out/want-fetch" >"$out/want-fetch.kept" || :
+    printf '%s' '^[0-9]+x cs |^end, next [a-z ]+: (d4|0f a6|62 f1|8f( [0-9a-f]{2})+): ' >"$out/want-fetch.drop"
+fi
 written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
@@ -332,9 +406,9 @@ written_others
 # Bytes written into memory that then allows nothing (mprotect PROT_NONE, a terabyte-sized reservation's
 # part that was used) through a snapshot, restored at once and lazily (refactor/34-wasm.md, section
 # 4.0, "快照"): what the native run printed after "ready".
-if "$out/written/snapshot" protnone @0 >"$out/want-protnone" 2>&1; then
-    "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" "$out/written.pack" "$out/want-protnone" \
-        /snapshot protnone @300 || failures=$((failures + 1))
+if bounded "$native_limit" 'native snapshot protnone' "$out/written/snapshot" protnone @0 >"$out/want-protnone" 2>&1; then
+    bounded "$script_limit" snapshot_ready.mjs "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" \
+        "$out/written.pack" "$out/want-protnone" /snapshot protnone @300 || failures=$((failures + 1))
 else
     printf '%s\n' 'wasm: memory that allows nothing, through a snapshot: does not run natively here, skipped'
 fi
@@ -350,24 +424,29 @@ mkdir -p "$out/shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/chain_owner.c" -o "$out/shared/chain_owner"
 # RLIMIT_NOFILE kept through fork, vfork and posix_spawn, and set by prlimit on another process, or
 # on a thread of one (tests/linux/nofile_inherit.c; refactor/03-files.md, "描述符表有多大"): the
-# processes of the module are scheduled M:1, with no transfer blocks between them.
+# processes of the module are scheduled M:1, with no transfer blocks between them. `alone`: the
+# instance counts the descriptors in flight of its own processes only, so SCM_RIGHTS's exact
+# boundary is checked there always; the native run checks it only as root, and unprivileged says
+# that it skipped it (shown here, and not part of what the module's run must print).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/nofile_inherit.c" -o "$out/shared/nofile_inherit"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/shared" "$out/shared.pack"
 image=shared pack=$out/shared.pack mode=
-if "$out/shared/shared_memory" >"$out/want" 2>&1; then
+if bounded "$native_limit" 'native shared_memory' "$out/shared/shared_memory" >"$out/want" 2>&1; then
     check 'shared mappings' 0 "$out/want" /dev/null -- run shared /shared_memory
 else
     printf '%s\n' 'wasm: shared mappings: does not run natively here, skipped'
 fi
-if ! "$out/shared/nofile_inherit" >"$out/want" 2>&1; then
+if ! bounded "$native_limit" 'native nofile_inherit' "$out/shared/nofile_inherit" >"$out/want" 2>&1; then
     printf '%s\n' 'wasm: RLIMIT_NOFILE: does not run natively here, skipped'
 elif grep -q '^nofile_inherit skipped' "$out/want"; then
     printf 'wasm: RLIMIT_NOFILE: skipped natively (%s)\n' "$(cat "$out/want")"
 else
-    check 'RLIMIT_NOFILE through exec and prlimit' 0 "$out/want" /dev/null -- run shared /nofile_inherit
+    sed -n 's/^nofile_inherit: \(SCM_RIGHTS boundary skipped natively\)/wasm: RLIMIT_NOFILE: \1/p' "$out/want"
+    grep -v '^nofile_inherit: SCM_RIGHTS boundary skipped natively' "$out/want" >"$out/want.nofile" || :
+    check 'RLIMIT_NOFILE through exec and prlimit' 0 "$out/want.nofile" /dev/null -- run shared /nofile_inherit alone
 fi
-if "$out/shared/chain_owner" >"$out/want" 2>&1; then
+if bounded "$native_limit" 'native chain_owner' "$out/shared/chain_owner" >"$out/want" 2>&1; then
     check 'links between blocks, other code at one address (aot=off)' 0 "$out/want" /dev/null -- \
         run --debug aot=off shared /chain_owner
     check 'links between blocks, other code at one address' 0 "$out/want" /dev/null -- run shared /chain_owner
@@ -383,7 +462,7 @@ mkdir -p "$out/reused/tmp" "$out/reused-native"
     -o "$out/reused/reused_node"
 python3 "$runtime/tools/pack_rootfs.py" "$out/reused" "$out/reused.pack" >/dev/null
 image=reused pack=$out/reused.pack mode=
-if "$out/reused/reused_node" "$out/reused-native" >"$out/want" 2>&1; then
+if bounded "$native_limit" 'native reused_node' "$out/reused/reused_node" "$out/reused-native" >"$out/want" 2>&1; then
     check 'a directory in a reused tmpfs node' 0 "$out/want" /dev/null -- run reused /reused_node
 else
     printf '%s\n' 'wasm: a directory in a reused tmpfs node: does not run natively here, skipped'
@@ -397,7 +476,7 @@ mkdir -p "$out/rights/data" "$out/rights-native"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/rights" "$out/rights.pack"
 image=rights pack=$out/rights.pack mode=
-if "$out/rights/rights" "$out/rights-native" >"$out/want" 2>&1; then
+if bounded "$native_limit" 'native rights' "$out/rights/rights" "$out/rights-native" >"$out/want" 2>&1; then
     check 'SCM_RIGHTS of each kind of file' 0 "$out/want" /dev/null -- run rights /rights /data
 else
     printf '%s\n' 'wasm: SCM_RIGHTS of each kind of file: does not run natively here, skipped'
@@ -413,8 +492,8 @@ check_tty() {
     name=$1
     shift
     status=0
-    "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image alpine="$out/rootfs.pack" "$@" \
-        <"$out/input" >"$out/got.raw" 2>&1 || status=$?
+    bounded "$guest_limit" "$name" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+        --image alpine="$out/rootfs.pack" "$@" <"$out/input" >"$out/got.raw" 2>&1 || status=$?
     tr -d '\r' <"$out/got.raw" | grep -vx hello >"$out/got" || :
     if [ "$status" -ne 0 ] || ! cmp -s "$out/got" "$out/want" || [ "$(grep -c "$(printf '\r$')" "$out/got.raw")" -ne 5 ]; then
         printf 'wasm: %s: status %s\n' "$name" "$status"
@@ -438,7 +517,8 @@ across_step() { # program across.py-argument...
     shift
     report=
     [ "$step_program" = vector ] && report=--no-cpu-report
-    if python3 "$repo/tests/migrate/across.py" "$@" $report >"$across/step.log" 2>&1; then
+    if bounded "$script_limit" "$step_program: across.py $1 $2" python3 "$repo/tests/migrate/across.py" "$@" $report \
+            >"$across/step.log" 2>&1; then
         sed "s/^/wasm: $step_program: /" "$across/step.log"
     else
         sed "s/^/wasm: $step_program: FAILED: /" "$across/step.log"
@@ -459,7 +539,8 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
             -Wl,-z,max-page-size=4096 "$source" -o "$across/$program/usr/bin/counter"
         python3 "$runtime/tools/pack_rootfs.py" "$across/$program" "$across/$program.pack"
     done
-    if [ -x "$across/linux/vmia" ] && "$across/vector/usr/bin/counter" >"$across/native.out" 2>&1 &&
+    if [ -x "$across/linux/vmia" ] &&
+            bounded "$native_limit" 'native vector_counter' "$across/vector/usr/bin/counter" >"$across/native.out" 2>&1 &&
             grep -qx 'vector: avx2 fma aes' "$across/native.out"; then
         for program in counter vector; do
             for host in linux wasm wasm-v3; do
@@ -485,10 +566,12 @@ else
 fi
 
 # The network through a Wisp relay (refactor/40-wisp.md): tests/wisp/run.sh, on this vmia.wasm.
-NODE=$node sh "$repo/tests/wisp/run.sh" "$out" || failures=$((failures + 1))
+bounded "$script_limit" tests/wisp/run.sh env NODE="$node" sh "$repo/tests/wisp/run.sh" "$out" ||
+    failures=$((failures + 1))
 
 # Native wasm32 dynamic linking (dylink.0, dlopen/dlsym/dlclose, C++17+EH .so, fork, libc stress).
 ZIG="${ZIG:-zig}" sh "$runtime/tools/build_guest_wasm_sdk.sh" "$out/wasm-sdk" >/dev/null && \
-    "$node" "$repo/tests/wasm/native_wasm_dylink.mjs" "$out/vmia.wasm" "$out/wasm-sdk" "$out/native-dylink" || failures=$((failures + 1))
+    bounded "$script_limit" native_wasm_dylink.mjs "$node" "$repo/tests/wasm/native_wasm_dylink.mjs" "$out/vmia.wasm" \
+        "$out/wasm-sdk" "$out/native-dylink" || failures=$((failures + 1))
 
 [ "$failures" -eq 0 ]

@@ -44,7 +44,7 @@
 | 块：1 KiB，两个池：AF_UNIX 的 16 MiB（不变），回环的 64 MiB | `KERNEL_UNIX_CHUNKS` = 16384，`KERNEL_INET_CHUNKS` = 65536 | AF_UNIX：`ENOBUFS`；TCP：当作没有空间，等（第 4.4 节）；UDP：丢弃 |
 | 持有（端点，guest pid，次数）：只有 AF_UNIX 用 | `KERNEL_UNIX_HOLDS` = 4096 | 同 14-unix-sockets.md |
 
-记录区仍是一个锁字保护（`kernel_ptable_lock_word`，持有者死了可接管），仍是"字节在锁下拷"，从不在锁下睡、调宿主或发通知；唤醒在放锁之后（`end`）。Linux worker 上共享内存是 `MAP_SHARED | MAP_ANONYMOUS`，没用到的块不占内存；Windows 的 section 按提交收费，回环池多 64 MiB 的提交。单进程宿主（wasm、iOS）把同一个结构放在自己的内存里，锁从不被争用。
+记录区由锁字保护（`kernel_ptable_lock_word`，持有者死了可接管；区域锁管结构，AF_UNIX 已连接 stream 的收发只拿端点锁，见 14-unix-sockets.md 第 2 节），仍是"字节在锁下拷"，从不在锁下睡、调宿主或发通知；唤醒在放锁之后（`end`）。Linux worker 上共享内存是 `MAP_SHARED | MAP_ANONYMOUS`，没用到的块不占内存；Windows 的 section 按提交收费，回环池多 64 MiB 的提交。单进程宿主（wasm、iOS）把同一个结构放在自己的内存里，锁从不被争用。
 
 **两个池**：回环的大流量（一个 TCP 连接默认能攒到 4 MiB，第 4.4 节）不该挤掉 AF_UNIX 的消息，反过来也一样。池由端点的域决定，块分配、释放和记账都按池。
 

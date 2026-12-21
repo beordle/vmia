@@ -127,6 +127,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 
 统一为 macOS 的做法：guest 从一份固定的默认值开始（`PATH`、`HOME`、`TERM` 取调用者的、`LANG`），`-e NAME=VALUE` 设置，`-e NAME` 从调用者传入，`--env-host` 传入全部。理由是宿主的环境变量对 Linux 程序大多没有意义（Windows 的 `Path`、macOS 的 `DYLD_*`），而且会泄漏进快照。
 
+umask 也不取调用者的：guest 的第一个进程从 022 开始（`core/fd/files.c` 的 `kernel_files_init`；Linux worker 自己的 umask 是 0，`worker/linux_x86_64.c`，guest 的 umask 由 core 扣），每个宿主都一样。这和原生不同：原生的子进程继承调用者的 umask，umask 为 077 的用户在原生下建的文件是 0600，在 vmia 下是 0644。是否改为继承（`RunSpec` 带上调用者的 umask，快照照旧记 guest 自己的）还没有定，没有实现。`tests/external` 的每个用例原生和 worker 下都以 022 启动（`backends.py` 的 `execute`），所以 U 看不出这个差别。
+
 ## 3. 环境变量的去向
 
 `VMIA_HOME` 保留：它决定状态放在哪里，要在解析任何命令之前知道。其余全部删除。
@@ -152,9 +154,9 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
 **调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表。未知的键、缺了值或不要值却给了值，是 vmia 看不懂的命令行：说出是哪个开关，以 2 结束（`cli/main.c`、`vmia.wasm` 的 `cli/embed.c`；起初是 125，与宿主不接受一个设置时混在一起，检查 L 的 `debug-unknown`、`debug-missing-value` 和检查 V 的同名两项）。值写错了也是：开关表里每一项的值的写法（`DebugOptionInfo.value`）就是它的格式，`debug_options_set` 在解析时按它查，
-各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`
-和 `:` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
-`:` 或结尾：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
+各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`、
+`:` 和 `,` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
+`:`、`,` 或结尾（`gui-tap` 的 `X,Y` 是两个十进制数；合并 main 之前 `,` 不是分隔，`gui-tap=10,20` 被当作一个不是数的值拒绝，检查 L 的 `shadow-android-screen` 因此失败）：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
 `FILE`、`PATH`、`DIR` 是任意文本（值余下的全部），别的名字（`N`、`MIB`、`COUNT`、`GIB`、`SHIFT`……）是十进制数；
 数都不带符号、空格和后缀，超过 64 位的拒。同一个键在两张表里时（macOS 的 `engine`：`jit|threaded|threaded-only`
 和 `auto|shadow|hv`）两种写法都收。表里所有的开关都是这样查的，没有留给读者查格式的。
@@ -291,7 +293,7 @@ $VMIA_HOME/
 
 - Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。`exec`（5.1）、`shell`（2.1）和 `-d`（5.2）后来实现了。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 和 macOS 的传输在 `host/posix/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
-- **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`posix_control_hand`/`posix_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
+- **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 不管 guest 在做什么都要结束实例：broker 把它交给第一个进程，由它先存下共享的翻译（30-persistent-translations.md 第 4.1 节）再像 SIGKILL 那样结束 pid 1；交不过去，或 10 秒后 pid 1 还在，broker 自己杀。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`posix_control_hand`/`posix_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
 - 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_interp_debug_options`（`interp`、`interp-stats`，37 第 9 节）、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
 - 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
 

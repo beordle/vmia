@@ -30,7 +30,10 @@
 // shared description ID), or an AF_UNIX socket (by endpoint). The parent reserves the child's
 // holds before it starts (kernel_files_fork_prepare). Other tmpfs files travel by mount, inode
 // and position. Descriptors that share an open file description share the new worker's wrapper.
-// The Windows fork snapshot carries its descriptors the same way.
+// The Windows fork snapshot carries its descriptors the same way. A file of a mount travels by the
+// mount's key (kernel_files_mount_key), so the stream starts with the process's mount namespace:
+// the new worker joins it and attaches its run-time mounts (kernel_mount_space_join) before it
+// adopts a descriptor or a working directory.
 //
 // The stream is core/snapshot/snapshot.h's format with sections of its own. It never outlives the start of
 // the worker that reads it, which is the same build: it has no versions.

@@ -108,6 +108,10 @@ int main(void) {
     // Not grown enough beyond what a file held.
     CHECK_EQ(shadow_cache_save(&old, 5, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_UNCHANGED);
     CHECK_EQ(shadow_cache_save(&old, 0, 4095, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
+    // More than half of what the banks could hold: the next instance would start with them that full.
+    ShadowCacheBanks cramped = old;
+    cramped.layout.code_end = SHADOW_SHARED_HEADER_BYTES + 4096;
+    CHECK_EQ(shadow_cache_save(&cramped, 0, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
     CHECK_EQ(shadow_cache_save(&old, 0, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_SAVED);
 
     // Back in a new instance's banks: the host file's blocks, their code where it was, and what each

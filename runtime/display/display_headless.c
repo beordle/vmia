@@ -1,5 +1,7 @@
 #include "display_headless.h"
 
+#include "png.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +13,9 @@ struct HeadlessDisplay {
     uint32_t frames;
     char *clipboard;
     size_t clipboard_len;
+    FILE *dump_png;       // --debug gui-dump-png: each frame presented, as PNG
+    int tap_pending;      // --debug gui-tap: a click still to make, at (tap_x, tap_y)
+    double tap_x, tap_y;
 };
 
 static int hl_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t height,
@@ -58,6 +63,24 @@ static void hl_win_present_argb(void *ctx, uint32_t win_id, const void *pixels,
                 win_id, width, height, center, d->frames);
         fflush(stderr);
     }
+    if (d->dump_png && pixels) (void)display_png_write(d->dump_png, pixels, width, height, stride);
+    if (d->tap_pending && pixels && width > 0 && height > 0 && stride >= width * 4) {
+        // The first frame that shows something (a pixel not black) is what a user would click on.
+        int shown = 0;
+        for (int32_t y = 0; y < height && !shown; ++y) {
+            const unsigned char *row = (const unsigned char *)pixels + (size_t)y * (size_t)stride;
+            for (int32_t x = 0; x < width && !shown; ++x) shown = row[x * 4] | row[x * 4 + 1] | row[x * 4 + 2];
+        }
+        if (shown) {
+            d->tap_pending = 0;
+            fprintf(stderr, "vmia gui headless: tap win=%u at %.0f,%.0f\n", win_id, d->tap_x, d->tap_y);
+            if (d->cb.on_pointer_motion) d->cb.on_pointer_motion(d->cb.ctx, win_id, d->tap_x, d->tap_y, 1);
+            if (d->cb.on_pointer_button) {
+                d->cb.on_pointer_button(d->cb.ctx, win_id, DISPLAY_BTN_LEFT, 1, 2);
+                d->cb.on_pointer_button(d->cb.ctx, win_id, DISPLAY_BTN_LEFT, 0, 3);
+            }
+        }
+    }
     if (d->auto_close && !d->closed_sent) {
         d->closed_sent = 1;
         if (d->cb.on_focus) d->cb.on_focus(d->cb.ctx, win_id, 1);
@@ -102,6 +125,20 @@ HeadlessDisplay *headless_display_create(int auto_close_after_frame) {
     HeadlessDisplay *d = calloc(1, sizeof(*d));
     if (d) d->auto_close = auto_close_after_frame;
     return d;
+}
+
+void headless_display_set_dump(HeadlessDisplay *d, FILE *png) {
+    if (d) d->dump_png = png;
+}
+
+int headless_display_set_tap(HeadlessDisplay *d, const char *at) {
+    double x, y;
+    char end;
+    if (!d || !at || sscanf(at, "%lf,%lf%c", &x, &y, &end) != 2 || x < 0 || y < 0) return -1;
+    d->tap_x = x;
+    d->tap_y = y;
+    d->tap_pending = 1;
+    return 0;
 }
 
 void headless_display_set_callbacks(HeadlessDisplay *d, const HostDisplayCallbacks *cb) {

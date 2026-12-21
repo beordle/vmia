@@ -122,10 +122,9 @@ static void trim_records(ShadowShare *share, uint64_t start, uint64_t end) {
 // The images in [start, end) as the loader laid them out, which nothing has changed since: each
 // region of a private mapping of an image that is executable and not writable.
 static void add_images(ShadowShare *share, const GuestMemory *memory, uint64_t start, uint64_t end) {
-    for (size_t i = 0; memory->objects && i < memory->region_count; ++i) {
-        const GuestRegion *r = guest_region_at(memory, i);
+    for (const GuestRegion *r = memory->objects ? guest_region_overlapping(memory, start, end, NULL) : NULL; r;
+         r = guest_region_overlapping(memory, start, end, r)) {
         uint64_t image[2];
-        if (r->start.value >= end || r->start.value + r->size <= start) continue;
         if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED)) ||
             !guest_region_image(memory, r, image))
             continue;

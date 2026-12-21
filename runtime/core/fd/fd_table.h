@@ -474,8 +474,15 @@ enum {
 };
 // The open file's KernelFileOps.atomic_position, asked once and kept with the description.
 unsigned guest_file_atomic_position(GuestFileDescription *file);
+// Its access mode (KOPEN_ACCMODE) and KOPEN_PATH, which a description never changes (Linux's
+// f_mode): asked of the resource once and kept with it, so a call that checks them asks the host
+// nothing. The flags that do change (O_APPEND, O_NONBLOCK) are guest_resource_open_flags'.
+int guest_file_access(GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// Whether the first write through the description has removed the file's set-ID bits and
+// capabilities already (core/fd/sys_file.c, file_remove_privs), marking it so: 0 the first time.
+int guest_file_privileges_removed(GuestFileDescription *file);
 // The process that set a lease on it last (core/instance/lease.h), whose lease goes with it; NULL
 // while none did. A host fork child's copy names the process at the same address: the child's own.
 const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file);

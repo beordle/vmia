@@ -12,8 +12,9 @@ typedef struct {
     uint64_t orig_rax, rip, cs, eflags, rsp, ss, fs_base, gs_base, ds, es, fs, gs;
 } LinuxX86PtraceRegs;
 
-// struct user_fpregs_struct; struct user, and where its u_debugreg are.
-enum { LINUX_X86_FPREGS_BYTES = 512, LINUX_X86_USER_BYTES = 912, LINUX_X86_USER_DEBUGREG = 848 };
+// struct user_fpregs_struct; the kernel's struct user (asm/user_64.h: u_debugreg[8], then
+// error_code and fault_address, which read 0), and where its u_debugreg are.
+enum { LINUX_X86_FPREGS_BYTES = 512, LINUX_X86_USER_BYTES = 928, LINUX_X86_USER_DEBUGREG = 848 };
 
 void guest_x86_ptrace_regs_get(const GuestContext *regs, const uint64_t bases[2], int64_t syscall, void *out);
 int guest_x86_ptrace_regs_set(GuestContext *regs, uint64_t bases[2], int64_t *syscall, const void *in);

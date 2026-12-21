@@ -175,6 +175,9 @@ int64_t mm_allocate(const GuestMemory *memory, MmPlacement request, MmTake take,
             uint64_t address = base + request.lead;
             if (address > INT64_MAX) return -LINUX_ENOMEM;
             int error = take ? take(context, address, request.size) : 0;
+            // At the hint the host may also have no memory to give (a host whose guest memory is
+            // in bands, host/nommu): the hint is refused, and the layout places the mapping.
+            if (error == -LINUX_ENOMEM && base == hint) error = -LINUX_EEXIST;
             if (error != -LINUX_EEXIST) return error ? error : (int64_t)address;
         }
         // The first refusal discards the preference, not the range above

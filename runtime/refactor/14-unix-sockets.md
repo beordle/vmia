@@ -29,7 +29,7 @@ of their host names) until it had the instance's shared memory; they are gone, a
         v
  core/net/transport.c     the instance's local transport (38-loopback.md): endpoints, queues of
         |                 messages in chunks, accounting, holders, release, a dead process
-        |                 (pointer-free; every operation under the area's lock word)
+        |                 (pointer-free; the area's lock word, and each endpoint's for the data path)
         +------------------------------+
         v                              v
  core/wake.c              one cross-process wait/wake primitive: wake points in shared memory,
@@ -48,7 +48,8 @@ of their host names) until it had the instance's shared memory; they are gone, a
 | `core/wake.{h,c}` | `KernelWakePoint`, `KernelWakeArea` (doorbells), `KernelWake` (a process's view: its doorbell, its relay, its local watches) | sockets, files |
 | `core/net/transport.{h,c}` | `KernelTransportArea` and `KernelTransportData` (`KernelUnixArea`, `KernelUnixData` by AF_UNIX's names): endpoints, messages, chunks, holds, the lock and the wakes; `KernelTransport` (`KernelUnix`), a process's view | names, rights, guest memory |
 | `core/net/unix.{h,c}` | AF_UNIX on the transport: names, listeners, rights, credentials, the collector | guest memory, descriptors, the broker's wire |
-| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
+| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages | how queues are stored |
+| `core/net/file_right.{h,c}` | a file in flight (`KernelFileRight`): taking a descriptor's file as one and installing one as a descriptor, for every kind of file; shared by `SCM_RIGHTS` and Binder (`core/fs/binder.c`) | what keeps it alive in flight (the carrier's) |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 
 `core/net/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
@@ -67,10 +68,34 @@ it is now the same Windows worker as x64, with its instance: refactor/06-hosts.m
 Two members of `KernelInstanceShared`: the records `KernelUnixArea` (before the transient
 channel payloads) and the bytes `KernelUnixData` (last). Both are pointer-free; every reference
 is an index, and every endpoint reference carries a generation (`index | generation << 16`) so
-that a stale reference never reaches a reused slot. One lock word guards the area
-(`kernel_ptable_lock_word`, recovered from a dead holder). It is held while records change and
-while bytes are copied between a queue and the caller's memory (a copy is a `memcpy` of at most
-the socket's buffer), never across a sleep, a broker call or a notification.
+that a stale reference never reaches a reused slot. Lock words (`kernel_ptable_lock_word`,
+recovered from a dead holder) guard it, held while records change and while bytes are copied
+between a queue and the caller's memory (a copy is a `memcpy` of at most the socket's buffer),
+never across a sleep, a broker call or a notification:
+
+- the area's lock: the structure (endpoints made and freed, names, connect, listen, accept,
+  shutdown, holds, files in flight, the collector) and every call but the data path below;
+- each endpoint's lock: its receive queue and the messages and chunks on it, its pending error,
+  and what a send or a receive checks (state, shutdown, peer, buffer sizes, SO_PASSCRED, the
+  SIGIO owner). A send or a receive of bytes alone on a connected stream (the data path,
+  `stream_send_one` and `stream_receive_one`, Linux's `unix_stream_sendmsg` and
+  `unix_stream_read_generic`) takes no area lock: the sender's lock to check, then the peer's to
+  queue; the receiver's own to read. Anything else it meets (files in flight, an error to report,
+  a gone peer) it leaves, untouched, to the area's lock. A call under the area's lock takes the
+  lock of each endpoint whose queue or error it touches or whose checked fields it changes
+  (`kernel_transport_grab`), in any order: only one such call grabs at a time, and the data path,
+  which holds one endpoint's lock at a time, waits for nothing but the pool while it does;
+- the pool's lock, innermost: the free lists of messages and chunks. Each endpoint keeps up to 4 of
+  each its data path freed (its spares) for its queue's next messages, so a stream's ping-pong
+  takes no shared lock at all; when a pool runs dry it takes the spares back from every endpoint
+  whose lock is free (a try).
+
+A sender's `sent` and `charged` are atomics: its message's receiver uncharges it under the
+receiver's lock. A closed sender is freed by whichever of its release and its last message's
+receiver sees the other (sequentially consistent: release closes then looks at `charged`, the
+receiver uncharges then looks at the state); the data path leaves that to the area's lock at its
+end. A name is set once and published with its kind last, so the receiver reads its sender's name
+without the sender's lock (`refactor/perf-locks.md`, "AF_UNIX 按端点加锁").
 
 | Record | Count (`core/instance_limits.h`) | Exhausted |
 | --- | --- | --- |
@@ -201,6 +226,19 @@ a sender claims. (Until the credentials work merged, uid and gid were the proces
 
 A right is a reference to an open file description, moved into the queue at send and out of it
 at receive.
+
+What a right is, and how each kind of file is taken from the sender and installed in the
+receiver, is `core/net/file_right.{h,c}` (`KernelFileRight`, `kernel_file_right_take`,
+`kernel_file_right_install`), not AF_UNIX's: Binder's `BINDER_TYPE_FD` and `BINDER_TYPE_FDA`
+carry the same rights (refactor/43-android-devices.md), as Linux's binder and `SCM_RIGHTS` both
+carry a `struct file`. What keeps a right alive while it travels stays the carrier's. Here it is
+the queue: the endpoint's in-flight count and the collector, `kernel_object_inflight_take` of the
+description at send, the receiver's receipt while it installs (`kernel_unix_right_drop` lets go
+of it, and of the broker's hold unless the install's fetch took it). A Binder transaction holds
+each right by itself from the send to the delivery (`kernel_file_right_hold`: the endpoint for
+`KERNEL_TRANSPORT_OWNER_PID`, the description in flight), installs it while that hold stands and
+then lets go (`kernel_file_right_release`, which reaps a description that ended in flight as a
+dropped queue does).
 An `SCM_RIGHTS` header with fewer bytes than one descriptor contributes an empty list. The
 payload is sent normally and an empty list does not end a stream read.
 
@@ -317,11 +355,34 @@ description or opens a local wrapper by ID. After the last open, queued or tempo
 goes, the broker releases a socket's pins, epoll frees the description's interest slots, or
 tmpfs reaps a regular description's inode and directory entry references on its next operation.
 
-**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already
-has more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own
-rights are counted after the check, so a sender at a soft limit of 0 still sends one message, and
-one at 1 sends two rights in one message (`attach_rights`; `tests/linux/nofile_inherit.c`,
-`rights`).
+**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already has
+more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own rights
+are counted after the check, so a sender at a soft limit of 0 still sends one message, and one at 1
+sends two rights in one message (`attach_rights`). The count is per user within the instance
+(`users` of the area), and falls when a message is received (`take_rights`), as Linux's falls in
+`recvmsg` (`unix_detach_fds`), not when the receiver closes what it got. Linux's is per user on the
+whole machine: every process of the user shares it, and others of the user's (a CI runner's other
+jobs, check L's other tests such as `memfd_many`) move it by thousands within a millisecond, so
+`tests/linux/nofile_inherit.c` (`rights`) checks the boundary only where the count is its own.
+Natively that is as root: a child takes a uid no process has (47731 on, found free in `/proc` once
+it has it), and senders at `{0, 0}` and `{1, 1}` must get exactly Linux's answers (at `{0, 0}` one
+goes and the next is refused; at `{1, 1}` two go, in one message or two, and the next is refused;
+a descriptor another process of the user left in flight before it ended counts against the next
+sender; after a message of two is received a sender at `{0, 0}` sends one again), while the
+receiver keeps everything it got open. Linux's count is the kernel's uid's, and `/proc` shows only
+its PID namespace's processes and those below it, so the uid is proved free only in the initial
+PID namespace (`/proc/self/ns/pid` is `PROC_PID_INIT_INO`'s; `NSpid` and `/proc/1/ns/pid` are seen
+from the namespace `/proc` was mounted for and do not tell), with `/proc` that namespace's and not
+hiding other users' processes. Where the uid cannot be taken (unprivileged, or unmapped in a user
+namespace) or proved free (in a container), the native run says that it skipped the boundary and
+why (an earlier form measured the user's count and checked relative to it, in up to 8 attempts:
+interference comes in bursts of about a millisecond, which fail all 8 together). Under vmia
+(`alone`: check L's `shadow-nofile_inherit`, check V) it is checked always, as a uid of its own
+where the guest is root (root is not bounded), else as the caller. A count refused at the limit
+rather than above it, one refused only one above, one never lowered at receipt, one lowered only
+when the receiver closes what it got, one lowered once a message rather than once a descriptor and
+one kept per sending process each fail it. The exact boundary is also pinned by
+`tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as

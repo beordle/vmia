@@ -118,7 +118,6 @@ typedef struct GuestMemory {
     struct MmGapNode *region_root;
     struct MmRegionRefs *region_refs;
     uint64_t region_tail;
-    uint64_t region_gen; // bumped on every tree edit; validates cached GuestRegion* pointers under MM lock
     unsigned regions_indexed;
     // Set before installing the first mapping if another writer can
     // mutate flat storage outside MM. Survives storage disposal.
@@ -140,20 +139,16 @@ static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size
 // Start with NULL. Do not keep a cursor across an edit.
 const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
 
-// Where a walk of the regions that overlap [start, end) begins, as Linux finds a change's VMAs in its
-// tree rather than in a walk of them all: in a list MM has verified (in address order), the first
-// region that ends above `start`, found by a search, and *ordered is 1: the walk goes on with
-// guest_region_next and ends at the first region that starts at `end` or above. In a list in no
-// known order (a loader's, small or unverified: region_index.h), the first region of all, and
-// *ordered is 0: the walk looks at every region. GUEST_REGIONS_OVERLAPPING is that walk.
-const GuestRegion *guest_region_from(const GuestMemory *memory, uint64_t start, int *ordered);
-#define GUEST_REGIONS_OVERLAPPING(memory, p, from, to, ordered)                                                  \
-    for (const GuestRegion *p = guest_region_from((memory), (from), &(ordered));                                   \
-         p && (!(ordered) || p->start.value < (to)); p = guest_region_next((memory), p))                           \
-        if (p->start.value < (to) && (from) < p->start.value + p->size)
-
-// The region that holds `address`, or NULL; the stack (GuestMemory.stack) is not one.
-const GuestRegion *guest_region_holding(const GuestMemory *memory, uint64_t address);
+// The regions that meet [start, end), one after another: start with NULL, pass the last one back,
+// NULL when there are no more. Where MM keeps the regions ordered (every Linux and Windows worker)
+// they come in address order, the first found by a descent of the tree (or a binary search of the
+// flat list) and each next one in a step, so a range costs its own regions and a logarithm, not the
+// whole list; an unordered list (some Darwin and wasm32 spaces) is walked whole. Under the MM
+// lock, as guest_region_next; do not keep a cursor across an edit.
+const GuestRegion *guest_region_overlapping(const GuestMemory *memory, uint64_t start, uint64_t end,
+                                            const GuestRegion *current);
+// The region that holds `address`, or NULL (guest_region_overlapping of its byte).
+const GuestRegion *guest_region_find(const GuestMemory *memory, uint64_t address);
 
 // VMA counts, not process holds. An inherited writable view must
 // satisfy both conditions on the same mapping.
@@ -183,6 +178,7 @@ typedef struct GuestSwapOps {
 } GuestSwapOps;
 
 typedef struct {
+    GuestMachine machine; // the file's e_machine: GUEST_I386 for an ELFCLASS32 IA-32 file
     GuestAddress entry;
     GuestAddress phdr;
     uint64_t load_alignment;
@@ -231,6 +227,9 @@ int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
 typedef struct {
     uint64_t number;
     uint64_t args[6];
+    // GUEST_I386 for an IA-32 system call (int $0x80), whose number and arguments are IA-32's
+    // (refactor/57-ia32.md); 0 for one of the process's own ABI.
+    GuestMachine abi;
     // The guest's registers, where the engine hands them over for the call (abi/guest_abi.h):
     // what the call returns, restarts and signal delivery change there. NULL otherwise.
     struct GuestContext *regs;
@@ -387,26 +386,14 @@ int guest_memory_plain_stores(const GuestMemory *memory);
 // region. For an engine that shares the code of images (refactor/27-shared-translations.md).
 int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
-int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
-                             char **cursor, size_t *remaining, size_t *count);
+// A NULL-terminated vector of `pointer_bytes`-wide pointers (8, or IA-32's 4) to strings.
+int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t pointer_bytes, char **vector,
+                             size_t slots, char **cursor, size_t *remaining, size_t *count);
 // The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys, binder),
 // which the worker gives linux_trace_set_mask before any guest thread runs; no trace until then.
 unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
-// --debug syscall-stats=SECONDS (the worker's switch): each thread counts its system calls and the
-// time they took, by number, and every `period_ns` says so on stderr, one line for the period
-// (linux_syscall_stats_note), and once more as it goes (INT64_MAX: only then). 0, the default:
-// none. Set before any guest thread runs.
-void linux_syscall_stats_set(int64_t period_ns);
-int64_t linux_syscall_stats_period(void);
-struct KernelTask;
-// A call of `task` that took `ns` ended (not one that parked: its run again ends it).
-void linux_syscall_stats_note(struct KernelTask *task, GuestMachine machine, uint64_t number, int64_t ns);
-void linux_syscall_stats_release(struct KernelTask *task); // as the thread goes
-// A call of `task` waiting for its process's address-space lock (counted from 1 us).
-int64_t linux_syscall_stats_mm_wait_begin(const struct KernelTask *task);
-void linux_syscall_stats_mm_wait_end(struct KernelTask *task, int64_t began);
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
@@ -424,5 +411,7 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
 // thread next.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
+// IA-32's int $0x80 in an x86-64 process that runs IA-32 code (GuestSyscall.abi GUEST_I386).
+GuestSyscallResult linux_ia32_syscall(struct KernelTask *task, const GuestSyscall *call);
 
 #endif

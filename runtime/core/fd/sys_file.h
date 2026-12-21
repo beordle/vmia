@@ -100,7 +100,7 @@ int64_t kernel_call_file_park(struct KernelTask *task, int was_open, GuestFileDe
 
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
 // `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
-int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
+int kernel_file_positioned_error(GuestFileDescription *file, int writing);
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 
@@ -159,9 +159,10 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
-// The file capabilities of `file` (security.capability, core/task/cred.h): 0 with *out, or a
-// negative Linux errno (-LINUX_ENODATA: none, -LINUX_EINVAL: a value that is not one).
-int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out);
+// The file capabilities of `file` (security.capability, core/task/cred.h) as its file system keeps
+// them: their size in `value`, or a negative Linux errno (-LINUX_ENODATA: none, -LINUX_ERANGE: a
+// value larger than any revision).
+int64_t kernel_file_caps_value(const GuestFileDescription *file, unsigned char value[KERNEL_FCAPS_MAX]);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,

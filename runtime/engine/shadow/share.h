@@ -159,8 +159,8 @@ enum {
     SHADOW_SHARE_FINGERPRINTS = 16, // fewer than 2^8 (ShadowShareEntry.fingerprint)
     SHADOW_SHARE_REGIONS = 8192,    // fewer than 2^24 (ShadowShareEntry.region)
     SHADOW_SHARE_REGION_BUCKETS = 4096,
-    SHADOW_SHARE_ENTRIES = 1 << 20,
-    SHADOW_SHARE_ENTRY_BUCKETS = 1 << 19,
+    SHADOW_SHARE_ENTRIES = 1 << 21,
+    SHADOW_SHARE_ENTRY_BUCKETS = 1 << 20,
     SHADOW_SHARE_PAGES = SHADOW_SHARED_MAX_BANKS * (SHADOW_SHARED_BANK_BYTES / SHADOW_SHARE_PAGE),
 };
 
@@ -175,7 +175,7 @@ enum {
 // (a host file's stat, a content digest), so that the region's translations may be kept for later
 // instances (refactor/30-persistent-translations.md). Flags are not part of what a region is: two
 // keys of the same identity have the same.
-enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2, SHADOW_SHARE_CONTENT = 3, SHADOW_SHARE_ANON = 4 };
+enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2, SHADOW_SHARE_CONTENT = 3 };
 enum { SHADOW_SHARE_PERSISTENT = 1 };
 typedef struct {
     uint32_t kind;
@@ -450,10 +450,6 @@ void shadow_share_mapped_images(ShadowShare *share, const GuestMemory *memory, u
 // Guest memory [start, start + size) changes: 1 when the engine joined a region there (it is to
 // leave sharing, and then clears its records), else 0, the records' parts there gone.
 int shadow_share_changed(ShadowShare *share, uint64_t start, uint64_t size);
-// Like shadow_share_changed, but collects the joined region numbers overlapping [start, start + size)
-// into `evicted[0..cap-1]` and removes only the overlapping records, returning the number of joined
-// regions found (> cap if too many overlapped and the caller should leave sharing instead).
-size_t shadow_share_evict_joined(ShadowShare *share, uint64_t start, uint64_t size, uint32_t *evicted, size_t cap);
 // Whether the code at `rip` may be shared, and if so its region (joined now when it was not yet:
 // all of it is mapped as it was recorded, `hint` a guest_memory_region_near hint) in *region, the
 // region's end in *end, and the engine's fingerprint numbered. 0 when it is not, or the engine does

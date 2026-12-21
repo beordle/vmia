@@ -1209,7 +1209,7 @@ static int set_mode(Node *node, uint32_t mode) {
 // A write or a change of size by a caller without CAP_FSETID takes a regular file's privileges
 // (kernel_mode_without_privs), in the same change, under the lock chmod takes: Linux's
 // file_remove_privs and ATTR_KILL_SUID. Under the lock, from the guest's calls only (file_pwrite,
-// file_write, file_ftruncate): a file core/ fills for itself (kernfs text, a restored unlinked
+// file_write, file_ftruncate, an O_TRUNC open): a file core/ fills for itself (kernfs text, a restored unlinked
 // file) keeps its mode.
 // The file capabilities go too, whoever the caller (Linux's ATTR_KILL_PRIV: security_inode_killpriv),
 // as they do with a chown of anything but a directory (set_owner).
@@ -1983,6 +1983,8 @@ enum {
     ASHMEM_SET_PROT = 0x40087705, ASHMEM_GET_PROT = 0x7706,
     ASHMEM_PIN = 0x40087707, ASHMEM_UNPIN = 0x40087708,
     ASHMEM_GET_PIN_STATUS = 0x7709, ASHMEM_PURGE = 0x770a,
+    // A 32-bit process's numbers for the two whose size is a long (Linux's compat_ashmem_ioctl).
+    ASHMEM_SET_SIZE_COMPAT = 0x40047703, ASHMEM_SET_PROT_COMPAT = 0x40047705,
 };
 
 void kernel_ashmem_stat(KernelStat *out) {
@@ -2067,6 +2069,9 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
                             uint32_t request, uint64_t argument) {
     TmpFile *file = resource->metadata;
     KernelTmpFs *fs = file->fs;
+    if (kernel_compat_call(kernel_current))
+        request = request == ASHMEM_SET_SIZE_COMPAT ? ASHMEM_SET_SIZE
+                : request == ASHMEM_SET_PROT_COMPAT ? ASHMEM_SET_PROT : request;
     // Guest memory is copied before the lock is taken and after it is let go, never under it: a page
     // of a shared mapping of a tmpfs file may be one that is held only once touched, whose fault
     // takes this lock (kernel_tmpfs_touch).
@@ -2316,7 +2321,7 @@ static int file_reopen(void *object, uint64_t flags, GuestFdResource *out) {
                 kernel_cred_permission(kernel_cred_current(), node->mode, node->uid, node->gid, access);
         if (!error && (flags & KOPEN_TRUNC)) {
             error = node->size && (node->seals & SEAL_SHRINK) ? -LINUX_EPERM : resize(fs, file->node, 0);
-            if (!error) changed(node);
+            if (!error) remove_privs(fs, file->node), changed(node); // do_truncate's ATTR_KILL_*
         }
         if (!error) {
             KernelOpened opened;
@@ -2414,7 +2419,7 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         if (is_type(node, MODE_CHARACTER)) return kernel_chrdev_open(node->rdev_major, node->rdev_minor, kflags, out);
         if (is_type(node, MODE_BLOCK)) return -LINUX_ENXIO;
         if (truncates && (error = resize(fs, index, 0))) return error;
-        if (truncates) changed(node);
+        if (truncates) remove_privs(fs, index), changed(node); // do_truncate's ATTR_KILL_*
     }
     return file_new(fs, index, entry, kflags, out);
 }
@@ -3084,7 +3089,8 @@ static int tmp_type_busy(Instance *instance, const KernelMountRecord *record) {
 }
 
 static int tmp_type_attach(Instance *instance, const KernelMountRecord *record, void **out,
-                           const KernelFsOps **ops, KernelFsNode *root) {
+                           const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
     int error = -LINUX_ESTALE;

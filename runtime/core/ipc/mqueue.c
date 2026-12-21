@@ -1180,8 +1180,9 @@ static void mqueue_unmount(Instance *instance, const KernelMountRecord *record, 
 }
 
 static int mqueue_attach(Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                         KernelFsNode *root) {
+                         KernelFsNode *root, const struct KernelFiles *files) {
     (void)record;
+    (void)files;
     *fs = instance;
     *ops = &mqueue_fs_ops;
     *root = (KernelFsNode){0};

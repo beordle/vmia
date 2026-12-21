@@ -1,5 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/clock.h"
+#include "core/syscall_ia32.h"
 #include "core/sched/sched.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
@@ -18,6 +19,7 @@
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -619,6 +621,23 @@ static KernelTask *thread_of(KernelProcess *process, int32_t tid) {
     return NULL;
 }
 
+KernelTask *kernel_signal_thread(KernelProcess *process, int32_t tid) { return thread_of(process, tid); }
+
+void kernel_signal_status(const KernelTask *task, KernelSignalStatus *out) {
+    *out = (KernelSignalStatus){0};
+    const KernelProcess *owner = task->process; // a vfork child's thread is its own process's
+    out->pending = kernel_signal_queue_pending(&task->pending);
+    out->shared = kernel_signal_queue_pending(&owner->shared_pending);
+    out->blocked = atomic_load(&task->signal_mask);
+    out->queued = kernel_signal_queue_count(&task->pending) + kernel_signal_queue_count(&owner->shared_pending);
+    // As Linux's collect_sigign_sigcatch.
+    for (int signal = 1; signal <= 64; ++signal) {
+        uint64_t handler = __atomic_load_n(&kernel_signal_action(owner, signal)->handler, __ATOMIC_ACQUIRE);
+        if (handler == KERNEL_SIG_IGN) out->ignored |= signal_bit(signal);
+        else if (handler != KERNEL_SIG_DFL) out->caught |= signal_bit(signal);
+    }
+}
+
 int kernel_signal_trap(KernelProcess *process, int32_t tid) {
     KernelTask *task = thread_of(process, tid);
     if (!task) return -LINUX_ESRCH;
@@ -794,7 +813,9 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
         .signal = signal,
         .action = *action,
         .info = *info,
-        .restorer = action->flags & LINUX_SA_RESTORER ? action->restorer : process->vdso_sigreturn,
+        .restorer = action->flags & LINUX_SA_RESTORER ? action->restorer
+                    : !(action->flags & LINUX_SA_SIGINFO) && process->vdso_sigreturn_legacy ? process->vdso_sigreturn_legacy
+                                                                                            : process->vdso_sigreturn,
         .saved_mask = task->has_saved_mask ? task->saved_mask : task->signal_mask,
         .altstack = task->altstack,
         .layout = signal_layout(process),
@@ -808,7 +829,15 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     // The frame must stay on the alternate stack it goes on (or is on already).
     if (delivery.stack || on_stack) delivery.stack_base = task->altstack.ss_sp;
     int error = process->abi->signal_frame_push(process->memory, regs, &delivery);
-    if (error) return error;
+    if (error) {
+        // Why the thread is about to end with SIGSEGV (force_sigsegv), which nothing else says.
+        if (linux_trace_mask() & TRACE_CAT_SIG)
+            fprintf(stderr, "[trace:sig %d] no frame for signal %d (error %d, sp %#llx, altstack %#llx+%#llx%s): SIGSEGV\n",
+                    task->tid, signal, error, (unsigned long long)process->abi->stack_pointer(regs),
+                    (unsigned long long)task->altstack.ss_sp, (unsigned long long)task->altstack.ss_size,
+                    delivery.stack || on_stack ? ", on it" : "");
+        return error;
+    }
     task->call_pc = 0; // the registers are the handler's now, what /proc/ID/syscall shows
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
@@ -1007,7 +1036,10 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         if (!kernel_ptrace_before_call(task, regs, number)) deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
         return;
     }
-    GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(number);
+    // An IA-32 call restarts as the x86-64 call it runs as (core/syscall_ia32.c); its sigreturn is
+    // rt_sigreturn there, which never does.
+    uint64_t restart_number = abi->machine == GUEST_I386 ? kernel_ia32_x86_number(number) : number;
+    GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(restart_number);
     if (result == -LINUX_ERESTARTNOINTR) {
         // Started again in any case: with a handler after it, or at once (deliver).
         restart = GUEST_RESTART_ALWAYS;
@@ -1374,13 +1406,16 @@ int64_t kernel_sigaltstack(KernelTask *task, uint64_t ss, uint64_t old_ss) {
     return 0;
 }
 
-int64_t kernel_sigreturn(KernelTask *task) {
+static int64_t sigreturn(KernelTask *task, int legacy) {
     KernelProcess *process = task->process;
     GuestContext *regs = task->regs;
     if (!delivers(process) || !regs) return -LINUX_ENOSYS;
+    if (legacy && !process->abi->signal_frame_pop_legacy) return -LINUX_ENOSYS;
     uint64_t mask;
-    LinuxStackT altstack;
-    if (process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack)) {
+    LinuxStackT altstack = {0};
+    int failed = legacy ? process->abi->signal_frame_pop_legacy(process->memory, signal_layout(process), regs, &mask, &altstack)
+                        : process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack);
+    if (failed) {
         // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
         // what it says of the mask and the alternate stack is not to be trusted either.
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -1389,9 +1424,12 @@ int64_t kernel_sigreturn(KernelTask *task) {
         return process->abi->syscall_value(regs);
     }
     kernel_signal_swap_mask(task, mask);
-    set_altstack(task, &altstack, process->abi->stack_pointer(regs)); // as Linux: errors are ignored
+    if (!legacy) set_altstack(task, &altstack, process->abi->stack_pointer(regs)); // as Linux: errors are ignored
     return process->abi->syscall_value(regs);
 }
+
+int64_t kernel_sigreturn(KernelTask *task) { return sigreturn(task, 0); }
+int64_t kernel_sigreturn_legacy(KernelTask *task) { return sigreturn(task, 1); }
 
 // The parked wait's sleep on the process's signal_events (KernelParkWordWait): the host's
 // (HostThread.wait_signal), until `deadline_ns`.

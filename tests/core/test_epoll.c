@@ -479,7 +479,7 @@ static void check_epoll_queue_lifetime(void) {
     KernelUnix *unix_view = local.instance.unix_sockets;
     uint32_t pair[2], wait;
     CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
-    KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_EVENT, .description = id};
+    KernelFileRight right = {.kind = KERNEL_FILE_RIGHT_EVENT, .description = id};
     char byte = 'e';
     const KernelUnixIovec data = {&byte, 1};
 

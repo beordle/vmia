@@ -9,6 +9,7 @@
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"
+#include "core/event/wake_wait.h"
 #include "core/ipc/mqueue.h"
 #include "core/ipc/sysvipc.h"
 #include "core/mm/mm.h"
@@ -23,6 +24,7 @@
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
+#include "core/syscall_ia32.h"
 #include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "syscall_table.h"
@@ -199,8 +201,45 @@ static int64_t execve_guest(KernelTask *task, const uint64_t args[6]) {
 }
 
 static int64_t arch_prctl_guest(KernelTask *task, const uint64_t args[6]) {
+    // do_arch_prctl_common's CPUID codes, the same for every engine: CPUID always executes, as on a
+    // CPU without CPUID faulting, which cannot turn it off (ENODEV). The FS and GS bases are the
+    // engine's (HostTask.arch_prctl).
+    enum { ARCH_GET_CPUID = 0x1011, ARCH_SET_CPUID = 0x1012 };
+    if (args[0] == ARCH_GET_CPUID) return 1;
+    if (args[0] == ARCH_SET_CPUID) return args[1] ? 0 : -LINUX_ENODEV;
     const HostTask *tasks = tasks_of(task);
     return tasks->arch_prctl ? tasks->arch_prctl(task, args[0], args[1]) : -LINUX_ENOSYS;
+}
+
+// modify_ldt(func, ptr, bytecount), as Linux's arch/x86/kernel/ldt.c: the table is the host's
+// (HostTask.modify_ldt), the checks of the call and guest memory core's. Its result is an int in
+// the register's low half, not sign-extended (Linux's `return (unsigned int)ret`).
+static int64_t modify_ldt_guest(KernelTask *task, const uint64_t args[6]) {
+    enum { LDT_ENTRY_SIZE = 8, LDT_ENTRIES = 8192, READ = 0, WRITE_OLD = 1, READ_DEFAULT = 2, WRITE = 0x11 };
+    const HostTask *tasks = tasks_of(task);
+    const GuestMemory *memory = task->process->memory;
+    int func = (int)(uint32_t)args[0];
+    uint64_t ptr = args[1], count = args[2];
+    int64_t result;
+    if (!tasks->modify_ldt) result = -LINUX_ENOSYS;
+    else if (func == READ) {
+        if (count > LDT_ENTRY_SIZE * LDT_ENTRIES) count = LDT_ENTRY_SIZE * LDT_ENTRIES;
+        unsigned char *table = count ? calloc(1, (size_t)count) : NULL; // what the table lacks reads as zeros
+        int64_t have = count && !table ? -LINUX_ENOMEM : tasks->modify_ldt(task, NULL, 0, table, (size_t)count);
+        if (have <= 0) result = have; // no table: 0, and nothing written
+        else result = guest_copy_out(memory, ptr, table, (size_t)count) ? -LINUX_EFAULT : (int64_t)count;
+        free(table);
+    } else if (func == READ_DEFAULT) {
+        static const unsigned char zeros[128];
+        if (count > sizeof(zeros)) count = sizeof(zeros);
+        result = guest_copy_out(memory, ptr, zeros, (size_t)count) ? -LINUX_EFAULT : (int64_t)count;
+    } else if (func == WRITE_OLD || func == WRITE) {
+        LinuxUserDesc desc;
+        if (count != sizeof(desc)) result = -LINUX_EINVAL;
+        else if (guest_copy_in(memory, ptr, &desc, sizeof(desc))) result = -LINUX_EFAULT;
+        else result = tasks->modify_ldt(task, &desc, func == WRITE_OLD, NULL, 0);
+    } else result = -LINUX_ENOSYS;
+    return (int64_t)(uint32_t)result;
 }
 
 // getrlimit, setrlimit and prlimit64 (`args` as prlimit64's), the worker's where it keeps limits
@@ -553,7 +592,7 @@ static int64_t file_vectors(KernelTask *task, GuestFileDescription *file,
     const GuestMemory *memory = task->process->memory;
     enum { MAX_VECTORS = 1024 };
     const GuestFdResource *target = guest_file_resource(file);
-    int error = offset >= 0 ? kernel_file_positioned_error(target, writing) : stream_error(target, writing);
+    int error = offset >= 0 ? kernel_file_positioned_error(file, writing) : stream_error(target, writing);
     if (error) return error;
     if (args[2] > MAX_VECTORS) return -LINUX_EINVAL;
     // Positioned I/O checks the file's capability even when there are no vectors.
@@ -836,6 +875,54 @@ static int64_t setpriority_guest(KernelTask *task, const uint64_t args[6]) {
     if (!table) return 0;
     return kernel_ptable_setpriority(table, task->tid, kernel_task_cred(task), (int)(int32_t)args[0],
                                      (int32_t)args[1], (int)(int32_t)args[2]);
+}
+
+// syslog(2) on the instance's log (core/fs/kmsg.h). READ waits for a record, as Linux's.
+typedef struct {
+    Instance *instance;
+    char *buffer;
+    size_t length;
+} SyslogRead;
+
+static int64_t syslog_read_attempt(void *context) {
+    SyslogRead *read = context;
+    return kernel_kmsg_syslog(read->instance, KERNEL_SYSLOG_READ, read->buffer, read->length, 0);
+}
+
+static int64_t syslog_guest(KernelTask *task, const uint64_t args[6]) {
+    Instance *instance = task->process->instance;
+    if (!instance || !instance->kmsg) return -LINUX_ENOSYS;
+    int action = (int)(int32_t)args[0];
+    int32_t length = (int32_t)args[2];
+    const KernelCredentials *cred = kernel_task_cred(task);
+    int privileged = kernel_cred_capable(cred, KERNEL_CAP_SYSLOG) || kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN);
+    int error = kernel_kmsg_syslog_allowed(instance, action, privileged, 0);
+    if (error) return error;
+    if (action != KERNEL_SYSLOG_READ && action != KERNEL_SYSLOG_READ_ALL && action != KERNEL_SYSLOG_READ_CLEAR)
+        return kernel_kmsg_syslog(instance, action, NULL, length < 0 ? 0 : (size_t)length, 0);
+    if (!args[1] || length < 0) return -LINUX_EINVAL;
+    if (!length) return 0;
+    const GuestMemory *memory = task->process->memory;
+    // No formatting of the log is longer: a record of n bytes is at most n + 1 lines, each with a
+    // prefix shorter than the record's header in the ring.
+    size_t room = (size_t)length < 32u * KERNEL_KMSG_BYTES ? (size_t)length : 32u * KERNEL_KMSG_BYTES;
+    SyslogRead read = {instance, malloc(room), room};
+    if (!read.buffer) return -LINUX_ENOMEM;
+    int64_t result = action == KERNEL_SYSLOG_READ
+                         ? kernel_wake_wait(instance->wake, kernel_kmsg_point(instance), syslog_read_attempt, &read)
+                         : kernel_kmsg_syslog(instance, action, read.buffer, room, 0);
+    // What was read is gone even when it cannot be copied, as Linux's copy_to_user after the read.
+    if (result > 0 && guest_memory_prefix(memory, (GuestAddress){args[1]}, (size_t)result, GUEST_WRITE) != (size_t)result)
+        result = -LINUX_EFAULT;
+    if (result > 0) guest_memory_write(memory, args[1], read.buffer, (size_t)result);
+    free(read.buffer);
+    return result;
+}
+
+static GuestSyscallResult reboot_guest(KernelTask *task, const uint64_t args[6]) {
+    int64_t result = kernel_reboot(task, args);
+    if (result == KERNEL_REBOOT_EXIT) return (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    return (GuestSyscallResult){.value = result};
 }
 
 static int64_t epoll_control(KernelTask *task,
@@ -1226,6 +1313,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
+    case 116: return (GuestSyscallResult){.value = syslog_guest(task, args)};
+    case 142: return reboot_guest(task, args);
+    case 112: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};
@@ -1293,6 +1383,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 277: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
     case 168: return (GuestSyscallResult){.value = kernel_getcpu(task, args)};
     case 169: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
+    case 170: return (GuestSyscallResult){.value = kernel_settimeofday_guest(task, args)};
     case 172: return (GuestSyscallResult){.value = kernel_getpid(task)};
     case 173: return (GuestSyscallResult){.value = kernel_getppid(task)};
     case 174: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETUID)};
@@ -1521,6 +1612,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2], KERNEL_AT_SYMLINK_NOFOLLOW})}; // lchown
     case 95: return (GuestSyscallResult){.value = file_call(task, KFILE_UMASK, args)};
     case 96: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
+    case 164: return (GuestSyscallResult){.value = kernel_settimeofday_guest(task, args)};
     case 97: { // getrlimit
         const uint64_t limits[6] = {0, args[0], 0, args[1]};
         return (GuestSyscallResult){.value = prlimit_guest(task, limits)};
@@ -1594,6 +1686,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 187: return (GuestSyscallResult){.value = file_call(task, KFILE_READAHEAD, args)};
     case 135: return (GuestSyscallResult){.value = personality_guest(task, args[0])};
     case 158: return (GuestSyscallResult){.value = arch_prctl_guest(task, args)};
+    case 154: return (GuestSyscallResult){.value = modify_ldt_guest(task, args)};
     case 165: return (GuestSyscallResult){.value = file_call(task, KFILE_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = file_call(task, KFILE_UMOUNT, args)};
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
@@ -1612,6 +1705,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, table_of(task), args)};
+    case 227: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
+    case 103: return (GuestSyscallResult){.value = syslog_guest(task, args)};
+    case 169: return reboot_guest(task, args);
     case 228: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};
@@ -1836,7 +1932,7 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
         // seccomp, as the kernel checks it in syscall entry before the filters (57-windows.md).
     } else if ((work & KERNEL_WORK_SECCOMP) && !call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
         result.seccomp_blocked = 1;
-    } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, call->number, call->args)) {
+    } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, machine, call->number, call->args)) {
         return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
     } else {
         int counted = (work & KERNEL_WORK_PERF) != 0;
@@ -1876,4 +1972,13 @@ GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestSyscall *c
 
 GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestSyscall *call) {
     return run_any(task, call, GUEST_X86_64, dispatch_x86_64);
+}
+
+// IA-32's int $0x80 (core/syscall_ia32.c): its numbers, under the locks of the x86-64 calls they are.
+GuestSyscallResult linux_ia32_syscall(KernelTask *task, const GuestSyscall *call) {
+    return run_any(task, call, GUEST_I386, kernel_ia32_dispatch);
+}
+
+GuestSyscallResult kernel_x86_64_dispatch(KernelTask *task, const GuestSyscall *call) {
+    return dispatch_x86_64(task, call);
 }

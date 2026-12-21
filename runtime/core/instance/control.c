@@ -87,7 +87,8 @@ void kernel_control_serve_command(const ControlStream *stream, const char *line,
         // A process that runs is answered for when it ends.
         if (error) answer(stream, error, message);
     } else if (kernel_control_is_stop(line) && host->stop) {
-        // The answer first: the process that serves may be one of those that end.
+        if (host->keep) host->keep(host->host);
+        // The answer before the end: the process that serves may be one of those that end.
         answer(stream, 0, message);
         host->stop(host->host);
     } else {

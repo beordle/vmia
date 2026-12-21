@@ -160,6 +160,21 @@ The table lock is separate from the process's kernel locks (`core/kernel_lock.h`
 calls take only MMR in `core/syscall_table.c` (getpid, getppid and gettid none), and wait4 and
 waitid are marked BLOCK, so their sleep lets go of what the caller holds (`kernel_block_begin`).
 
+**A reaper that ends while reaping.** A host process learns of its host child's end from
+`waitid(WNOWAIT)`, reaps it with `wait4` and then reports it (`kernel_instance_process_gone`,
+`kernel_ptable_host_exited`). Killed between the two (a cgroup's processes are killed together:
+Android's `KillProcessGroup` kills the service, its children and their reapers at once), it used to
+take the report with it: the child's record stayed alive forever, listed in `cgroup.procs` and never
+reaped by its guest parent, and init waited out its whole retry window. Before `wait4` the reaper
+now writes on its own record which child it is reaping (`kernel_ptable_reap_begin`: the child's guest
+pid and host identity, with the wait status of `waitid`) and clears it once the report is made
+(`kernel_ptable_reap_end`). When the reaper's own end is reported, the marker is handed back as
+unfinished (`kernel_ptable_host_exited`'s last argument) and the child's end is finished as if it had
+been reported (`kernel_ptable_reaped_exited`), and so on down a chain of reapers that ended together.
+The record is matched by pid and identity, not by host pid, which the host may have given again.
+Linux host only (`host/linux/host_process.c` `linux_reap_child`); the Darwin and Windows reapers do
+not mark yet. Unit test: `tests/core/test_process_table.c` (reaper, child, grandchild).
+
 **Wakeups.** Each process record has an event counter, bumped whenever something its waits
 care about changes (a child exits, stops or continues; an orphan is reparented to it). wait4 and
 waitid look at the table, then sleep until the counter moves (`KernelProcessTableHost.wait`) or

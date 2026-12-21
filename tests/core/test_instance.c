@@ -124,7 +124,7 @@ static void check_unix_lock_released_with_unread_right(void) {
     KernelLockRecord pipe_lock = {.file = locked.file, .end = 0, .owner = 1, .pid = 1, .kind = KERNEL_LOCK_POSIX};
     CHECK_EQ(kernel_instance_file_lock(&local.instance, &pipe_lock, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL), 0);
 
-    KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = target};
+    KernelFileRight right = {.kind = KERNEL_FILE_RIGHT_ENDPOINT, .endpoint = target};
     KernelUnixIovec data = {"r", 1};
     const KernelUnixSendIdentity identity = {.sender = credentials};
     CHECK_EQ(kernel_unix_send(unix_view, queue[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait), 1);

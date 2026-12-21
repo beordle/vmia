@@ -49,7 +49,14 @@ _Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a share
 _Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
 _Static_assert((size_t)X86_BANK_EMPTY_HEADER == (size_t)X86_SHADOW_EMPTY_HEADER, "the empty header a shared bank's cells hold");
 
-enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
+enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12, X86_LDT_ENTRIES = 8192 };
+// The base of the data segment LDT entry `index` of the thread's address space gives, as a load of
+// a selector with the table bit sets it: 0, or -1 when the entry is past the table, not present, or
+// not a data (or readable code) segment of privilege 3, which the load faults on.
+int x86_shadow_ldt_base(const X86ThreadState *state, unsigned index, uint64_t *base);
+// The base a load of `selector` into FS or GS gives: 0 for a null or flat selector, a GDT TLS
+// entry's or an LDT entry's; -1 for one the load faults on.
+int x86_shadow_selector_base(const X86ThreadState *state, uint16_t selector, uint64_t *base);
 
 int64_t x86_shadow_compat_syscall(X86ThreadState *state);
 enum { X86_COMPAT_MAPPING_HISTORY = 32 };
@@ -239,6 +246,11 @@ struct X86ShadowSpace {
     // may run code of (X86ThreadState.epoch, .running, set under the lock); retiring code
     // advances the epoch, and its space is reused once no thread runs code of an epoch that saw it.
     X86ThreadState *threads; // every thread that ran translated code, until x86_shadow_thread_exit
+    // The address space's local descriptor table (modify_ldt; Linux's mm->context.ldt): NULL until
+    // the first write, then X86_LDT_ENTRIES descriptors, of which the first ldt_entries are in use.
+    // Written under the lock; load_segment reads it without (x86_shadow_ldt_base).
+    uint64_t *ldt;
+    uint32_t ldt_entries;
     uint64_t epoch;
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     // The guest region exec_region found last, where it looks first (guest_memory_region_near).

@@ -28,6 +28,7 @@
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
 #include "../../engine/shadow/share_cache.h"
+#include "core/util/cache_budget.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
@@ -519,8 +520,6 @@ static int sparse_memfd(const char *name, size_t size) {
 
 // ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
 
-#define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
-
 static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
     return hash;
@@ -607,8 +606,10 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 void linux_shadow_share_keep(void) {
     if (!shared.base || !shared.area || !shared.keeping) return;
     shared.keeping = 0; // once
+    // No more than any budget of the directory: the broker holds the directory to its own
+    // (core/util/cache_budget.h), and drops this file if it alone is larger.
     const char *setting = debug_option("translation-cache-limit");
-    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
+    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
     // A new file, which the broker puts in the old one's place (linux_broker_cache).
     int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
     ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
@@ -619,7 +620,8 @@ void linux_shadow_share_keep(void) {
     }
     LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED ? LINUX_BROKER_CACHE_KEEP
                             : saved == SHADOW_CACHE_TOO_LARGE ? LINUX_BROKER_CACHE_DROP : LINUX_BROKER_CACHE_DISCARD;
-    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED) saved = SHADOW_CACHE_FAILED;
+    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED)
+        saved = errno == EFBIG ? SHADOW_CACHE_TOO_LARGE : SHADOW_CACHE_FAILED;
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
                 saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
@@ -635,7 +637,7 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
     {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
-    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
     {"shadow-hybrid", NULL, "experimental: run baseline-clean pages natively via 3-insn seccomp-bpf + NX fallback"},
     {NULL, NULL, NULL},
@@ -1186,31 +1188,31 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     // the host faulted (its PC, the address, the CPU's trap and error code) and whether the
     // faulting thread runs a guest, to find the fault in the worker's binary (addr2line).
     if (engine.trace_faults && signal == SIGSEGV) {
+        // "... at host PC 0x... (0x... into the worker's image), address 0x..., code 0x..., trap
+        // 0x..., error 0x..., in a guest thread": formatted by hand. The image's offset is what
+        // addr2line takes.
+        // The linker defines it (the image's ELF header); its name is the linker's, not one to choose.
+        extern const char __ehdr_start[]; // NOLINT(bugprone-reserved-identifier): defined by the linker
         const ucontext_t *uc = context;
-        char line[320];
+        char message[320];
         size_t n = 0;
-        static const char head[] = "vmia-x86-shadow: unhandled host SIGSEGV";
-        for (const char *c = head; *c; ++c) line[n++] = *c;
-        const struct { const char *name; uint64_t value; } fields[] = {
-            {" pc=", (uint64_t)uc->uc_mcontext.gregs[REG_RIP]},
-            {" address=", (uint64_t)(uintptr_t)info->si_addr},
-            {" code=", (uint64_t)(uint32_t)info->si_code},
-            {" trap=", (uint64_t)uc->uc_mcontext.gregs[REG_TRAPNO]},
-            {" error=", (uint64_t)uc->uc_mcontext.gregs[REG_ERR]},
-            {" guest_thread=", state != NULL},
-            // This handler's own address: pc minus it, plus its address in the binary, is the pc's.
-            {" handler=", (uint64_t)(uintptr_t)&linux_hybrid_on_fault_c},
-        };
-        for (size_t f = 0; f < sizeof fields / sizeof fields[0]; ++f) {
-            for (const char *c = fields[f].name; *c; ++c) line[n++] = *c;
-            line[n++] = '0';
-            line[n++] = 'x';
+        const char *parts[] = {"vmia-x86-shadow: unhandled host SIGSEGV at host PC ", " (", " into the image), address ",
+                               ", code ", ", trap ", ", error ",
+                               state ? ", in a guest thread\n" : ", in no guest thread\n"};
+        uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+        uint64_t values[] = {pc, pc - (uint64_t)(uintptr_t)__ehdr_start, (uint64_t)(uintptr_t)info->si_addr,
+                             (uint64_t)(uint32_t)info->si_code, (uint64_t)uc->uc_mcontext.gregs[REG_TRAPNO],
+                             (uint64_t)uc->uc_mcontext.gregs[REG_ERR]};
+        enum { VALUES = sizeof(values) / sizeof(values[0]) };
+        for (int part = 0; part <= VALUES; ++part) {
+            for (const char *c = parts[part]; *c; ++c) message[n++] = *c;
+            if (part == VALUES) break;
+            message[n++] = '0', message[n++] = 'x';
             int digits = 1;
-            while (digits < 16 && fields[f].value >> (4 * digits)) ++digits;
-            for (int d = digits - 1; d >= 0; --d) line[n++] = "0123456789abcdef"[(fields[f].value >> (4 * d)) & 15];
+            while (digits < 16 && values[part] >> (4 * digits)) ++digits;
+            for (int d = digits - 1; d >= 0; --d) message[n++] = "0123456789abcdef"[(values[part] >> (4 * d)) & 15u];
         }
-        line[n++] = '\n';
-        (void)write(STDERR_FILENO, line, n);
+        (void)write(STDERR_FILENO, message, n);
     }
     // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -1258,8 +1260,9 @@ static void worker_context(GuestContext *regs, LinuxGuestThread *thread, X86Thre
 }
 
 static void engine_context(X86ThreadState *state, LinuxGuestThread *thread, const GuestContext *regs) {
-    x86_shadow_load_context(state, regs);
     state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
+    x86_shadow_load_context(state, regs); // an FS selector the context changes brings its base
+    thread->guest_fs = state->fs_base;
 }
 
 static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
@@ -1279,6 +1282,19 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
                 lazy ? atomic_load_explicit(&lazy->missing_count, memory_order_acquire) : (size_t)0,
                 lazy ? snapshot_lazy_chunk_ready(lazy, signal->address) : 0,
                 retry->retried && retry->address == signal->address);
+        // The file the faulting code is in, as /proc/PID/maps would name it: its device, inode and
+        // the offset of rip in it. Read without the memory's lock: a report, not a decision.
+        const GuestMemory *memory = &shadow_space_of(state)->space->memory;
+        for (const GuestRegion *region = guest_region_next(memory, NULL); region;
+             region = guest_region_next(memory, region)) {
+            if (regs.rip < region->start.value || regs.rip - region->start.value >= region->size) continue;
+            fprintf(stderr, "vmia-x86-shadow: rip in %#llx-%#llx dev=%#llx ino=%llu offset=%#llx\n",
+                    (unsigned long long)region->start.value,
+                    (unsigned long long)(region->start.value + region->size),
+                    (unsigned long long)region->mapping.dev, (unsigned long long)region->mapping.ino,
+                    (unsigned long long)(region->mapping.offset + regs.rip - region->start.value));
+            break;
+        }
     }
     KernelGuestFault fault;
     if (signal)
@@ -1466,6 +1482,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .hybrid_all = debug_option("shadow-hybrid") && !strcmp(debug_option("shadow-hybrid"), "all"),
         .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
+        .ia32_syscalls = 1, // core/syscall_ia32.c
         .safe_point = engine.safe_point ? safe_point : NULL,
         .kick = engine.safe_point ? shadow_kick_state : NULL,
         .policy = engine.insn_policy,
@@ -1606,6 +1623,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (program->ia32) x86_shadow_thread_ia32(&shadow->state);
     if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
@@ -1678,6 +1696,16 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
+    if (state->ia32_call) { // int $0x80: IA-32's number in eax, its arguments in ebx, ecx, edx, esi, edi, ebp
+        state->ia32_call = 0;
+        call = (GuestSyscall){
+            .number = (uint32_t)state->saved_rax,
+            .args = {(uint32_t)state->saved_rbx, (uint32_t)state->saved_rcx, (uint32_t)state->saved_rdx,
+                     (uint32_t)state->saved_rsi, (uint32_t)state->saved_rdi, (uint32_t)state->saved_rbp},
+            .abi = GUEST_I386,
+            .regs = &regs,
+        };
+    }
     if (call.number == SYS_exit_group) {
         if (engine.print_stats) x86_shadow_print_stats(state->engine); // with the trap sites
         else x86_shadow_print_trap_sites(state->engine);
@@ -1714,6 +1742,25 @@ static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64
     return result;
 }
 
+static int64_t shadow_tls_area(LinuxGuestThread *thread, int set, LinuxUserDesc *desc) {
+    X86TlsDescriptor tls = {.entry = desc->entry, .base = desc->base, .limit = desc->limit, .flags = desc->flags};
+    int64_t result = x86_shadow_tls_area(&shadow_of(thread)->state, set, &tls);
+    *desc = (LinuxUserDesc){.entry = tls.entry, .base = tls.base, .limit = tls.limit, .flags = tls.flags};
+    return result;
+}
+
+static int64_t shadow_modify_ldt(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes,
+                                 size_t size) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    X86TlsDescriptor ldt = desc ? (X86TlsDescriptor){.entry = desc->entry, .base = desc->base, .limit = desc->limit,
+                                                      .flags = desc->flags}
+                                : (X86TlsDescriptor){0};
+    state->fs_base = thread->guest_fs;
+    int64_t result = x86_shadow_modify_ldt(state, desc ? &ldt : NULL, old_mode, bytes, size);
+    thread->guest_fs = state->fs_base;
+    return result;
+}
+
 static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
     X86ThreadState *state = &shadow_of(thread)->state;
     state->fs_base = thread->guest_fs;
@@ -1727,7 +1774,7 @@ void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t 
 }
 
 // LinuxEngine.exec: the program the engine translated goes.
-static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_reset_all(space->shadow); }
+static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_exec(space->shadow); }
 
 const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
@@ -1748,6 +1795,8 @@ const LinuxEngine linux_shadow_engine = {
     .signal_frame = shadow_signal_frame,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .tls_area = shadow_tls_area,
+    .modify_ldt = shadow_modify_ldt,
     .mapped_file = linux_shadow_mapped_file,
 };
 

@@ -44,6 +44,11 @@ typedef struct KernelMountSpace {
     uint32_t last_group;
     uint32_t last_inode;
     uint32_t inode, refs;
+    // `refs` counts the file system contexts of live processes that take it; a process that ends
+    // gives back none of its own (a host exit runs no guest code). What keeps a namespace is a
+    // task in it (KernelPidRecord.mount_ns_inode) or, until it has one, the process that made it,
+    // `creator` (kernel_mount_space_process_gone).
+    int32_t creator;
     KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
     KernelMountPeer peers[KERNEL_MOUNT_MAX];
 } KernelMountSpace;
@@ -52,8 +57,10 @@ typedef struct KernelMountSpace {
 // string), makes what the mount needs in the instance (FUSE: takes the connection of the
 // descriptor "fd=" names, in the caller's `files`) and fills in record->key and
 // record->options; `unmount` gives that back once umount took the record away (`force`:
-// MNT_FORCE, which aborts what is in flight). `attach` builds this process's file system for a
-// record (an owned `fs`, its ops and root); `detach` gives one back once its mount is gone from
+// MNT_FORCE, which aborts what is in flight). `attach` builds the file system of a record for the
+// process whose file state is `files` (an owned `fs`, its ops and root), which need not be the
+// calling task's: a new worker attaches the mounts of the process it becomes before it runs it
+// (kernel_mount_space_join); `detach` gives one back once its mount is gone from
 // this process (the file system counts its own users, the open files among them, and goes when
 // the last one does). A type with `user_mountable` may be mounted by users other than root, when
 // its `mount` agrees (core/fs/sys_mount.h).
@@ -65,11 +72,14 @@ typedef struct KernelFsType {
                  KernelMountRecord *record);
     void (*unmount)(struct Instance *instance, const KernelMountRecord *record, int force);
     int (*attach)(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                  KernelFsNode *root);
+                  KernelFsNode *root, const struct KernelFiles *files);
     void (*detach)(void *fs);
     void (*root_reference)(void *fs, KernelFsNode node, int retain);
     int (*busy)(struct Instance *instance, const KernelMountRecord *record);
     int (*keep_detached)(void *fs, KernelFsNode root);
+    // This process's file system of a record a remount changed (kernel_mount_space_remount), as it
+    // next brings its view up to date (kernel_files_sync). Optional.
+    void (*reconfigure)(void *fs, const KernelMountRecord *record);
 } KernelFsType;
 
 // Formats zeroed memory as an empty table: writes its generation only (core/instance/instance.h, "Zeroed is
@@ -80,8 +90,20 @@ enum { KERNEL_MOUNT_NAMESPACES = 128 };
 void kernel_mount_space_format(KernelMountSpace *space);
 uint32_t kernel_mount_space_inode(const KernelFiles *files);
 int kernel_mount_space_clone(struct KernelFiles *files, struct Instance *instance);
+// The namespace `files` is in, as another worker of the instance finds it (an exec record's or a
+// fork's handoff, core/task/exec_record.h): its place in the instance's table (0: the first) and
+// its inode, which says that the place still holds it.
+uint32_t kernel_mount_space_index(const struct KernelFiles *files, uint32_t *inode);
+// In a new worker, before it adopts descriptors or a working directory: `files` joins the namespace
+// at `index` (a hold of its own), if it is still the one of `inode`, and attaches its mounts
+// (kernel_files_sync). 0, or -ESTALE when that namespace is gone.
+int kernel_mount_space_join(struct KernelFiles *files, struct Instance *instance, uint32_t index, uint32_t inode);
 void kernel_mount_space_retain(KernelFsContext *files);
 void kernel_mount_space_release(KernelFsContext *files);
+// Process `pid` ended (core/instance/instance_local.c, release_process): each namespace but the
+// first that no other live task is in, and that no other live process made, goes, as Linux's
+// exit_task_namespaces puts the last reference of a namespace nobody is in.
+void kernel_mount_space_process_gone(struct Instance *instance, int32_t pid);
 
 // The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index);
@@ -93,9 +115,12 @@ const KernelFsType *kernel_fs_registered_type_at(uint32_t index);
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source);
 int kernel_mount_space_has_namespaces(struct Instance *instance);
 void kernel_mount_bind_cancel(struct Instance *instance, const KernelMountRecord *record);
-// Gives mount `id` the flags KERNEL_MOUNT_* (mount(MS_REMOUNT)); with `bind`, only a bind mount's
-// (MS_REMOUNT | MS_BIND), and a host directory's bind stays read-only (EROFS).
-int kernel_mount_space_remount(struct Instance *instance, uint32_t id, unsigned flags, int bind);
+// Gives mount `id` the flags KERNEL_MOUNT_* (mount(MS_REMOUNT)), and, unless `options` is NULL, the
+// `size` bytes of `options` as its file system's options (a procfs's, core/fs/proc_mount.c); with
+// `bind`, only a bind mount's (MS_REMOUNT | MS_BIND), and a host directory's bind stays read-only
+// (EROFS). 0, -EINVAL or -EROFS.
+int kernel_mount_space_remount(struct Instance *instance, uint32_t id, unsigned flags, int bind, const void *options,
+                               size_t size);
 
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.

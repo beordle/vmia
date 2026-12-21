@@ -4,34 +4,78 @@
 #include <stdlib.h>
 #include <string.h>
 
-// ELFCLASS64, little-endian: the one layout of every guest ABI.
-static int elf_header_is_ours(const ElfHeader *header) {
-    return !memcmp(header->ident, "\177ELF\2\1", 6);
+// An ELFCLASS32 file's header and program headers, as ELF32 lays them out (IA-32's).
+typedef struct {
+    unsigned char ident[16];
+    uint16_t type, machine;
+    uint32_t version, entry, phoff, shoff, flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} Elf32Header;
+
+typedef struct {
+    uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+} Elf32ProgramHeader;
+
+_Static_assert(sizeof(Elf32Header) == 52, "ELF32 header layout");
+_Static_assert(sizeof(Elf32ProgramHeader) == 32, "ELF32 program header layout");
+
+enum { ELFCLASS32 = 1, ELFCLASS64 = 2 };
+
+// The class of the file at `bytes` (ELFCLASS32 or ELFCLASS64) and its header in the ELF64 form the
+// planner reads, or 0 for no little-endian ELF header. EI_VERSION is not read, as Linux does not.
+static int read_header(const unsigned char *bytes, size_t size, ElfHeader *header) {
+    if (size < 16 || memcmp(bytes, "\177ELF", 4) || bytes[5] != 1) return 0;
+    if (bytes[4] == ELFCLASS64) {
+        if (size < sizeof(*header)) return 0;
+        memcpy(header, bytes, sizeof(*header));
+        return ELFCLASS64;
+    }
+    if (bytes[4] != ELFCLASS32 || size < sizeof(Elf32Header)) return 0;
+    Elf32Header h;
+    memcpy(&h, bytes, sizeof(h));
+    *header = (ElfHeader){.type = h.type, .machine = h.machine, .version = h.version, .entry = h.entry,
+                          .phoff = h.phoff, .shoff = h.shoff, .flags = h.flags, .ehsize = h.ehsize,
+                          .phentsize = h.phentsize, .phnum = h.phnum, .shentsize = h.shentsize,
+                          .shnum = h.shnum, .shstrndx = h.shstrndx};
+    memcpy(header->ident, h.ident, sizeof(h.ident));
+    return ELFCLASS32;
 }
 
-static const char *check_dynamic(const unsigned char *bytes, size_t size,
+// Program header `index` of a file whose table the caller checked, in the ELF64 form.
+static ElfProgramHeader read_segment(const unsigned char *bytes, const ElfHeader *header, int class, size_t index) {
+    ElfProgramHeader segment;
+    if (class == ELFCLASS64) {
+        memcpy(&segment, bytes + header->phoff + index * sizeof(segment), sizeof(segment));
+        return segment;
+    }
+    Elf32ProgramHeader s;
+    memcpy(&s, bytes + header->phoff + index * sizeof(s), sizeof(s));
+    return (ElfProgramHeader){.type = s.type, .flags = s.flags, .offset = s.offset, .vaddr = s.vaddr,
+                              .paddr = s.paddr, .filesz = s.filesz, .memsz = s.memsz, .align = s.align};
+}
+
+static const char *check_dynamic(const unsigned char *bytes, size_t size, int class,
                                  const ElfProgramHeader *segment, int *has_dependencies) {
-    enum { DT_NULL = 0, DT_NEEDED = 1, DYNAMIC_ENTRY_SIZE = 16 };
-    if (segment->offset > size || segment->filesz > size - segment->offset ||
-        segment->filesz % DYNAMIC_ENTRY_SIZE)
+    enum { DT_NULL = 0, DT_NEEDED = 1 };
+    size_t entry_size = class == ELFCLASS64 ? 16 : 8; // d_tag and d_val, each a word of the class
+    if (segment->offset > size || segment->filesz > size - segment->offset || segment->filesz % entry_size)
         return "invalid PT_DYNAMIC extent";
-    for (uint64_t offset = 0; offset < segment->filesz; offset += DYNAMIC_ENTRY_SIZE) {
-        uint64_t tag;
-        memcpy(&tag, bytes + segment->offset + offset, sizeof(tag));
+    for (uint64_t offset = 0; offset < segment->filesz; offset += entry_size) {
+        uint64_t tag = 0;
+        memcpy(&tag, bytes + segment->offset + offset, entry_size / 2);
         if (tag == DT_NULL) return NULL;
         if (tag == DT_NEEDED) *has_dependencies = 1;
     }
     return "unterminated PT_DYNAMIC";
 }
 
-static const char *plan_segments(const unsigned char *bytes, size_t size,
+static const char *plan_segments(const unsigned char *bytes, size_t size, int class,
                                  const ElfHeader *header, ElfImage *image, int library) {
-    uint64_t table_size = (uint64_t)header->phnum * sizeof(ElfProgramHeader);
+    uint64_t table_size = (uint64_t)header->phnum * header->phentsize;
     int found_phdr = 0;
     int has_dependencies = 0;
     for (size_t index = 0; index < header->phnum; ++index) {
-        ElfProgramHeader segment;
-        memcpy(&segment, bytes + header->phoff + index * sizeof(segment), sizeof(segment));
+        ElfProgramHeader segment = read_segment(bytes, header, class, index);
         // A library's PT_INTERP says nothing about loading it, as on Linux: glibc's libc.so.6 has
         // one, to run as a program.
         if (segment.type == PT_INTERP && !library) {
@@ -46,7 +90,7 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
             memcpy(image->interpreter, path, (size_t)segment.filesz);
         }
         if (segment.type == PT_DYNAMIC) {
-            const char *error = check_dynamic(bytes, size, &segment, &has_dependencies);
+            const char *error = check_dynamic(bytes, size, class, &segment, &has_dependencies);
             if (error) return error;
         }
         if (segment.type == PT_GNU_STACK && (segment.flags & GUEST_EXEC))
@@ -100,23 +144,27 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
                               ElfImage *image, int library, int fixed_allowed) {
     *image = (ElfImage){0};
     ElfHeader header;
-    if (size < sizeof(header)) return "truncated ELF header";
-    memcpy(&header, bytes, sizeof(header));
+    int class = read_header(bytes, size, &header);
+    // An IA-32 file is ELFCLASS32, every other machine's ELFCLASS64.
+    int expected = machine == GUEST_I386 ? ELFCLASS32 : ELFCLASS64;
+    size_t segment_size = class == ELFCLASS32 ? sizeof(Elf32ProgramHeader) : sizeof(ElfProgramHeader);
     // What Linux's load_elf_binary checks of the header: the magic, the class and byte order this
     // ABI has, the type and the machine. e_version, EI_VERSION and e_ehsize are not read by Linux,
     // and a program that leaves them 0 runs. One more: an AArch64 entry that is not a whole
     // instruction, which Linux lets fault at the first fetch, is refused here, before the
     // translator would have to decode it.
-    if (!elf_header_is_ours(&header) || header.machine != machine ||
+    if (class != expected || header.machine != machine ||
         (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
         (machine == GUEST_AARCH64 && (header.entry & 3)))
         return machine == GUEST_AARCH64 ? "expected a little-endian AArch64 PIE"
+               : machine == GUEST_I386  ? "expected a little-endian IA-32 executable"
                                         : "expected a little-endian x86-64 PIE";
-    if (header.phentsize != sizeof(ElfProgramHeader) || !header.phnum ||
+    if (header.phentsize != segment_size || !header.phnum ||
         header.phnum == UINT16_MAX || header.phoff > size ||
-        header.phnum > (size - header.phoff) / sizeof(ElfProgramHeader))
+        header.phnum > (size - header.phoff) / segment_size)
         return "invalid ELF program header table";
 
+    image->machine = machine;
     image->fixed = header.type == ELF_EXEC;
     image->entry.value = header.entry;
     image->phnum = header.phnum;
@@ -125,17 +173,18 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     image->file_segments = calloc(header.phnum, sizeof(*image->file_segments));
     const char *error = "cannot allocate ELF load plan";
     if (image->regions && image->file_segments)
-        error = plan_segments(bytes, size, &header, image, library);
+        error = plan_segments(bytes, size, class, &header, image, library);
     if (error) elf_plan_destroy(image);
     return error;
 }
 
 int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) {
     ElfHeader header;
-    if (size < sizeof(header)) return -1;
-    memcpy(&header, bytes, sizeof(header));
-    if (!elf_header_is_ours(&header)) return -1;
-    if (header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64) return -1;
+    int class = read_header(bytes, size, &header);
+    if (!class) return -1;
+    if (class == ELFCLASS64 ? header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64
+                            : header.machine != GUEST_I386)
+        return -1;
     *machine = (GuestMachine)header.machine;
     return 0;
 }

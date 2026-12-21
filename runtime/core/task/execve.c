@@ -16,9 +16,10 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
     int64_t error = 0;
     // A: prepared now, or taken back from B's park.
     if (!kernel_exec_prepared(task, &program)) {
-        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
+        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], kernel_compat_call(task) ? 4 : 8,
+                                 &program.exec);
         if (!error) error = host->prepare ? host->prepare(context, files, &program)
-                                          : kernel_program_prepare(files, task->process->dual_isa ? GUEST_ANY : task->process->machine, &program);
+                                          : kernel_program_prepare(files, kernel_program_machine(task->process, &program.exec), &program);
         if (!error && host->check) error = host->check(context, &program);
     }
     if (!error && kernel_vfork_active(task->process)) {
@@ -43,6 +44,7 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
     guest_fd_close_on_exec(files->table);
     kernel_signal_on_exec(task);
     task->process->vdso_sigreturn = 0; // the new program's vDSO's, which the host sets
+    task->process->vdso_sigreturn_legacy = 0;
     if (task->process->dual_isa && program.machine) {
         task->process->machine = program.machine;
         files->machine = program.machine;

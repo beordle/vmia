@@ -4,6 +4,7 @@
 #include "lazy.h"
 #include "core/util/sha256.h"
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,7 +18,8 @@ typedef struct {
 typedef struct {
     SnapshotInventory *inventory;
     const SnapshotSession *session;
-    unsigned pid, mounts;
+    unsigned pid, mounts; // mounts: how many of the inventory's this member listed
+    bool mount_seen[KERNEL_MOUNT_MAX];
     int process;
     // The member's open file descriptions by index, as many as it named, and a bit for each
     // descriptor it named (GUEST_FD_LIMIT of them).
@@ -154,8 +156,9 @@ static int mount_record(Member *m, SnapshotReader in, unsigned version) {
     if (!snapshot_read_mount(&in, version, entry.prefix, sizeof(entry.prefix), &entry.flags, &entry.fs)) return 0;
     unsigned i = 0;
     while (i < inv->count && strcmp(inv->mounts[i].prefix, entry.prefix)) ++i;
-    if (i == KERNEL_MOUNT_MAX || (m->mounts & (1u << i))) return 0;
-    m->mounts |= 1u << i;
+    if (i == KERNEL_MOUNT_MAX || m->mount_seen[i]) return 0;
+    m->mount_seen[i] = true;
+    ++m->mounts;
     if (i == inv->count) {
         if (inv->members) return 0;
         inv->mounts[inv->count++] = entry;
@@ -257,7 +260,7 @@ static int walk(Member *m, const SnapshotSource *src) {
         pos += 16;
         if (length > src->size - pos) return 0;
         if (type == SNAPSHOT_END) return !length && pos == src->size && m->process && m->mounts &&
-                                         m->mounts == (1u << m->inventory->count) - 1;
+                                         m->mounts == m->inventory->count;
         if (!snapshot_section_supported(type, flags)) return 0;
         uint64_t take = length;
         switch (type) {

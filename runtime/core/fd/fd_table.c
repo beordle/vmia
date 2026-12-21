@@ -22,14 +22,19 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    // guest_file_access: 0 not asked yet, else ACCESS_KNOWN and its KOPEN_ACCMODE and KOPEN_PATH,
+    // which an open file description never changes (Linux's f_mode), alike asked once.
+    uint8_t access; // atomic
     // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
     uint8_t guard_flags;
     uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
+    uint8_t privileges_removed; // atomic: guest_file_privileges_removed
     uint64_t guard;
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
-enum { POSITION_KNOWN = 0x80 };
+enum { POSITION_KNOWN = 0x80, ACCESS_KNOWN = 0x80, ACCESS_PATH = 0x40 };
+_Static_assert(!(KOPEN_ACCMODE & (ACCESS_KNOWN | ACCESS_PATH)), "the access byte holds KOPEN_ACCMODE beside them");
 
 static inline int in_range(int fd) {
     return fd >= 0 && fd < GUEST_FD_LIMIT;
@@ -192,6 +197,17 @@ unsigned guest_file_atomic_position(GuestFileDescription *file) {
     return rules;
 }
 
+int guest_file_access(GuestFileDescription *file) {
+    unsigned known = __atomic_load_n(&file->access, __ATOMIC_RELAXED);
+    if (!known) {
+        int flags = guest_resource_open_flags(&file->resource);
+        if (flags < 0) return flags; // asked again next time
+        known = ACCESS_KNOWN | ((unsigned)flags & KOPEN_ACCMODE) | (flags & KOPEN_PATH ? ACCESS_PATH : 0);
+        __atomic_store_n(&file->access, (uint8_t)known, __ATOMIC_RELAXED);
+    }
+    return (int)(known & KOPEN_ACCMODE) | (known & ACCESS_PATH ? KOPEN_PATH : 0);
+}
+
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
@@ -220,6 +236,10 @@ void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled) {
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
+int guest_file_privileges_removed(GuestFileDescription *file) {
+    return __atomic_exchange_n(&file->privileges_removed, 1, __ATOMIC_RELAXED);
+}
 
 const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file) {
     return __atomic_load_n(&file->lease_holder, __ATOMIC_ACQUIRE);

@@ -34,7 +34,8 @@ core/fs/overlayfs.c next_device host  device numbers this process hands out, uni
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time
 core/instance/process_table.c local_exiting host  set once this host process has begun to exit: its threads take no new outermost lock of the instance's shared table
-core/instance/process_table.c local_locks_held host  how many of this host process's threads are inside a lock of the instance's shared table, which its exit waits to drain
+core/instance/process_table.c local_locks_held host  how many of this host process's threads, by stripe, are inside a lock of the instance's shared table, which its exit waits to drain
+core/instance/process_table.c local_lock_stripes host  the stripe of local_locks_held the next thread of this host process counts on
 core/ipc/ipc_area.c claimed host  who makes the host process's own System V records (own)
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
@@ -43,8 +44,11 @@ core/mm/guest_window.c kept host  closed guest windows this host process keeps f
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c prior_suspend instance  host sleep before the instance's monotonic origin
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
+core/task/clock.c own_wall instance  the instance's wall clock offsets (settimeofday, clock_settime, the RTC) when no shared table holds them
+core/task/clock.c wall instance  where the instance's wall clock offsets are: own_wall, or the instance's shared table's
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
+core/task/cred.c group_lists instance  the instance's group lists, which credentials of more than 32 groups name (in its shared memory)
 core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the run (vmia run --trace)
@@ -73,6 +77,7 @@ host/linux/broker.c posix_direct_key_error host  error creating posix_direct_key
 host/linux/broker.c posix_direct_once host  once-control for posix_direct_key
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
+host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)

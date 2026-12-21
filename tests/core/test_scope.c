@@ -30,6 +30,8 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
+    {"core/fs/cgroup.c:cgroup_file_ops", "the cgroups belong to the instance; only the read position and text are copied"},
+    {"core/fs/trace.c:trace_file_ops", "the ring belongs to the instance; only the read position and text are copied"},
     {"core/fs/procfs.c:proc_sysctl_ops", "the setting belongs to the instance; only the read position is copied"},
     {"core/fs/procfs.c:oom_ops", "the same task identity in the shared process table; only the read position is copied"},
     {"core/fs/procfs.c:qtag_ops", "writes resolve descriptors in the caller's table and update instance accounting"},
@@ -39,7 +41,6 @@ static const char *const exemptions[][2] = {
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
                                    "the parent's table"},
-    {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"host/nommu/guest_stdio.c:wasm_stream_ops", "Wasm and ESP32 fork guests within one host process; "
                                                 "the description and its wrapped pipe stay shared"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "

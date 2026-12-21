@@ -7,6 +7,8 @@
 
 #include "display_hal.h"
 
+#include <stdio.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +16,12 @@ extern "C" {
 typedef struct HeadlessDisplay HeadlessDisplay;
 
 HeadlessDisplay *headless_display_create(int auto_close_after_frame);
+// --debug gui-dump-png=FILE: each frame presented is written to `png`, open for writing (display/png.h).
+void headless_display_set_dump(HeadlessDisplay *d, FILE *png);
+// --debug gui-tap=X,Y: once a window shows a frame that is not all black, the pointer clicks (left
+// button down and up) at X,Y of it, as a user's click comes from a window system. 0, or -1 for a
+// setting that is not two numbers.
+int headless_display_set_tap(HeadlessDisplay *d, const char *at);
 void headless_display_set_callbacks(HeadlessDisplay *d, const HostDisplayCallbacks *cb);
 HostDisplayHal headless_display_hal(HeadlessDisplay *d);
 void headless_display_destroy(HeadlessDisplay *d);
