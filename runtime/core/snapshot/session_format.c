@@ -97,7 +97,7 @@ static int cold_pool_intern(ColdPool *p, const unsigned char *data, uint32_t len
     size_t j = (size_t)h & p->mask;
     while (p->slots[j].hash) {
         if (p->slots[j].hash == h && p->slots[j].comp_len == len &&
-            !memcmp(p->buf.data + p->slots[j].pool_off, data, len)) {
+            (len == 0 || (p->buf.data && !memcmp(p->buf.data + p->slots[j].pool_off, data, len)))) {
             *out_off = p->slots[j].pool_off;
             return 0;
         }
