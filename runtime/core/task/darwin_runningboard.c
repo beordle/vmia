@@ -175,8 +175,10 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         if (tn > 0) darwin->trace_stderr(trace, (size_t)tn);
     }
 
-    // Empty-selector connection-init/ping messages and async one-way methods expect no reply.
-    if (!selector[0] || strncmp(selector, "void_", 5) == 0 || strncmp(selector, "async_", 6) == 0) return 0;
+    // Empty-selector connection-init/ping messages and async_* one-way methods expect no reply.
+    // Note: void_* selectors (e.g. void_subscribeToProcessStateChangesWithConfiguration:error:)
+    // are synchronous XPC calls (id=0x40000000) that block waiting for an empty reply dict.
+    if (!selector[0] || strncmp(selector, "async_", 6) == 0) return 0;
 
     uint32_t audit[8] = {0};
     darwin_audit_token(task, audit);
