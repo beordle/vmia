@@ -623,11 +623,12 @@ static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
     u32 = 0x14;   memcpy(out + 0x44, &u32, 4);
     u32 = 0x0610; memcpy(out + 0x54, &u32, 4); // vendor (Apple)
     u32 = 0xa04e; memcpy(out + 0x58, &u32, 4); // model
+    u32 = 1;      memcpy(out + 0x5c, &u32, 4); // serial
     static const unsigned char kUuid[16] = {
         0x56, 0x4d, 0x49, 0x41, 0x00, 0x01, 0x40, 0x00,
         0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
     };
-    memcpy(out + 0x5c, kUuid, 16);
+    memcpy(out + 0x60, kUuid, 16);
 
     uint32_t scale = (uint32_t)kernel_darwin_windowserver_scale();
     uint32_t pix_w = width * scale;
