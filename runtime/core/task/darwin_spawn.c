@@ -324,13 +324,29 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         struct { uint64_t handle, reserved[2]; } request;
         if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
         if (request.reserved[0] || request.reserved[1]) return -LINUX_ENOSYS;
+        if (request.handle & (UINT64_C(1) << 62)) return 0; // app-sandbox file extension handle
         return kernel_ptable_release_darwin_container(table, pid, request.handle);
     }
     if (!darwin->entropy) return -LINUX_ENOSYS;
     if (op == DARWIN_SANDBOX_EXTENSION_CONSUME) {
         struct { uint64_t text, length, output; } request;
         if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-        if (request.length != sizeof(token)) return -LINUX_ENOSYS;
+        if (request.length != sizeof(token)) {
+            if (request.length > 0 && request.length <= 2048) {
+                char ext_buf[2048];
+                if (guest_copy_in(memory, request.text, ext_buf, (size_t)request.length)) return -LINUX_EFAULT;
+                ext_buf[request.length - 1] = 0;
+                if (strstr(ext_buf, ";com.apple.app-sandbox.read")) {
+                    uint64_t handle;
+                    if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(handle), GUEST_WRITE) != sizeof(handle))
+                        return -LINUX_EFAULT;
+                    darwin->entropy(&handle, sizeof(handle));
+                    handle = (handle & INT64_MAX) | (UINT64_C(1) << 62) | 1u;
+                    return guest_copy_out(memory, request.output, &handle, sizeof(handle));
+                }
+            }
+            return -LINUX_ENOSYS;
+        }
         if (guest_copy_in(memory, request.text, token, sizeof(token))) return -LINUX_EFAULT;
         if (token[sizeof(token) - 1]) return -LINUX_EINVAL;
         uint64_t handle;
@@ -345,11 +361,34 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     }
     struct { uint64_t name, kind, path, flags, output, pid, version; } request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    if (request.kind || request.flags != 0x30020) return -LINUX_ENOSYS;
-    if (!request.pid || request.pid > INT32_MAX || !request.version || request.version > INT32_MAX) return -LINUX_EINVAL;
     char name[128], path[DARWIN_PATH_MAX];
     int error = guest_copy_string(memory, request.name, name, sizeof(name));
     if (error) return error;
+    if (request.kind == 0 &&
+        (!strcmp(name, "com.apple.app-sandbox.read") || !strcmp(name, "com.apple.app-sandbox.read-write"))) {
+        error = guest_copy_string(memory, request.path, path, sizeof(path));
+        if (error) return error;
+        const char *digits = "0123456789abcdef";
+        uint8_t bytes[32];
+        char hex[65];
+        darwin->entropy(bytes, sizeof(bytes));
+        for (size_t i = 0; i < sizeof(bytes); ++i) {
+            hex[i * 2] = digits[bytes[i] >> 4];
+            hex[i * 2 + 1] = digits[bytes[i] & 15];
+        }
+        hex[64] = 0;
+        char ext_tok[DARWIN_PATH_MAX + 192];
+        int n = snprintf(ext_tok, sizeof(ext_tok),
+                         "%s;00;00000000;00000000;00000000;000000000000001a;%s;01;00000000;0000000000000000;03;%s",
+                         hex, name, path);
+        if (n < 0 || (size_t)n >= sizeof(ext_tok)) return -LINUX_ENAMETOOLONG;
+        size_t out_len = (size_t)n + 1u;
+        if (guest_memory_prefix(memory, (GuestAddress){request.output}, out_len, GUEST_WRITE) != out_len)
+            return -LINUX_EFAULT;
+        return guest_copy_out(memory, request.output, ext_tok, out_len);
+    }
+    if (request.kind || request.flags != 0x30020) return -LINUX_ENOSYS;
+    if (!request.pid || request.pid > INT32_MAX || !request.version || request.version > INT32_MAX) return -LINUX_EINVAL;
     if (strcmp(name, "com.apple.sandbox.container")) return -LINUX_ENOSYS;
     if (!darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority")) return -LINUX_EPERM;
     error = guest_copy_string(memory, request.path, path, sizeof(path));

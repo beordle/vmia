@@ -203,6 +203,9 @@ static CALayer *vmia_find_layer_host(CALayer *layer, Class hostCls, int depth) {
 }
 
 static uint64_t vmia_hash_sample(const uint8_t *buf, uint32_t bpr, uint32_t w, uint32_t h);
+static BOOL vmia_has_metal_rt_surfs(void);
+static void vmia_blit_metal_layers(CALayer *rootLayer, VmiaWindowSlot *slot,
+                                   CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph, BOOL force);
 
 // Composite Mac Catalyst UIWindowScene windows into a local CALayer placed at the
 // CALayerHost position inside UINSWindow, so CARenderer composites UIKit/SwiftUI
@@ -394,6 +397,7 @@ static BOOL vmia_render_gpu(CALayer *rootLayer, VmiaWindowSlot *slot,
         [syncCb commit];
         [syncCb waitUntilCompleted];
         if (IOSurfaceLock(slot->surface, 0, NULL) == kIOReturnSuccess) {
+            vmia_blit_metal_layers(rootLayer, slot, lw, lh, pw, ph, YES);
             ++slot->rendered_frames;
             IOSurfaceUnlock(slot->surface, 0, NULL);
         }
@@ -555,6 +559,9 @@ static void vmia_compositor_tick(void) {
                 }
                 if (!vmia_render_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                     vmia_render_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
+                }
+                if (rootView.layer && vmia_has_metal_rt_surfs()) {
+                    vmia_blit_metal_layers(rootView.layer, slot, b.size.width, b.size.height, pw, ph, NO);
                 }
             }
             // Reap slots for closed/hidden windows so their host popup/secondary window closes immediately.
@@ -1086,6 +1093,275 @@ _vmia_interpose_CGSGetOnScreenWindowList __attribute__((section("__DATA,__interp
 // 4. Bootstrap
 // ============================================================================
 
+static IMP g_orig_cgl_size = NULL;
+static IMP g_orig_cgl_colorSpace = NULL;
+static IMP g_orig_metal_nextDrawable = NULL;
+static IMP g_orig_drawable_present = NULL;
+static IMP g_orig_drawable_presentAtTime = NULL;
+static IMP g_orig_drawable_presentAfterDur = NULL;
+
+enum { VMIA_MAX_METAL_SURFS = 16, VMIA_MAX_METAL_BUFS = 16 };
+typedef struct {
+    const uint8_t *pixels;
+    uint32_t w, h, bpr;
+} VmiaMetalRtBuf;
+static IOSurfaceRef g_metal_rt_surfs[VMIA_MAX_METAL_SURFS];
+static uint32_t g_metal_rt_surf_count = 0;
+static VmiaMetalRtBuf g_metal_rt_bufs[VMIA_MAX_METAL_BUFS];
+static uint32_t g_metal_rt_buf_count = 0;
+static uint64_t g_metal_overlay_last_hash = 0;
+static BOOL vmia_has_metal_rt_surfs(void) { return g_metal_rt_surf_count > 0 || g_metal_rt_buf_count > 0; }
+
+__attribute__((visibility("default")))
+void vmia_compositor_note_metal_surface(IOSurfaceRef surf) {
+    if (!surf) return;
+    CFRetain(surf);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        int found = -1;
+        for (uint32_t k = 0; k < g_metal_rt_surf_count; ++k) {
+            if (g_metal_rt_surfs[k] == surf) { found = (int)k; break; }
+        }
+        if (found >= 0) {
+            CFRelease(surf);
+            IOSurfaceRef tmp = g_metal_rt_surfs[found];
+            for (int k = found; k > 0; --k) g_metal_rt_surfs[k] = g_metal_rt_surfs[k - 1];
+            g_metal_rt_surfs[0] = tmp;
+        } else {
+            if (g_metal_rt_surf_count >= VMIA_MAX_METAL_SURFS) {
+                CFRelease(g_metal_rt_surfs[VMIA_MAX_METAL_SURFS - 1]);
+                g_metal_rt_surf_count = VMIA_MAX_METAL_SURFS - 1;
+            }
+            for (int k = (int)g_metal_rt_surf_count; k > 0; --k) g_metal_rt_surfs[k] = g_metal_rt_surfs[k - 1];
+            g_metal_rt_surfs[0] = surf;
+            g_metal_rt_surf_count++;
+        }
+        g_force_redraw = YES;
+    });
+}
+
+@interface VMIACompositorBridge : NSObject
++ (void)noteMetalSurface:(id)surfObj;
++ (void)noteMetalPixels:(NSUInteger)addr width:(NSUInteger)w height:(NSUInteger)h bpr:(NSUInteger)bpr;
++ (void)forgetMetalPixels:(NSUInteger)addr;
+@end
+@implementation VMIACompositorBridge
++ (void)noteMetalSurface:(id)surfObj {
+    if (surfObj) vmia_compositor_note_metal_surface((__bridge IOSurfaceRef)surfObj);
+}
++ (void)noteMetalPixels:(NSUInteger)addr width:(NSUInteger)w height:(NSUInteger)h bpr:(NSUInteger)bpr {
+    if (!addr || !w || !h || !bpr) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+        int found = -1;
+        for (uint32_t k = 0; k < g_metal_rt_buf_count; ++k) {
+            if (g_metal_rt_bufs[k].pixels == p) { found = (int)k; break; }
+        }
+        VmiaMetalRtBuf entry = {p, (uint32_t)w, (uint32_t)h, (uint32_t)bpr};
+        if (found >= 0) {
+            for (int k = found; k > 0; --k) g_metal_rt_bufs[k] = g_metal_rt_bufs[k - 1];
+            g_metal_rt_bufs[0] = entry;
+        } else {
+            if (g_metal_rt_buf_count >= VMIA_MAX_METAL_BUFS) g_metal_rt_buf_count = VMIA_MAX_METAL_BUFS - 1;
+            for (int k = (int)g_metal_rt_buf_count; k > 0; --k) g_metal_rt_bufs[k] = g_metal_rt_bufs[k - 1];
+            g_metal_rt_bufs[0] = entry;
+            g_metal_rt_buf_count++;
+        }
+        g_force_redraw = YES;
+    });
+}
++ (void)forgetMetalPixels:(NSUInteger)addr {
+    if (!addr) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (uint32_t k = 0; k < g_metal_rt_buf_count; ++k) {
+            if (g_metal_rt_bufs[k].pixels == p) {
+                for (uint32_t j = k; j + 1 < g_metal_rt_buf_count; ++j)
+                    g_metal_rt_bufs[j] = g_metal_rt_bufs[j + 1];
+                g_metal_rt_buf_count--;
+                break;
+            }
+        }
+    });
+}
+@end
+
+static CALayer *vmia_find_metal_layer(CALayer *layer, Class mlCls, int depth) {
+    if (!layer || !mlCls || depth > 24) return nil;
+    if ([layer isKindOfClass:mlCls]) return layer;
+    for (CALayer *sub in layer.sublayers) {
+        CALayer *found = vmia_find_metal_layer(sub, mlCls, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void vmia_register_metal_drawable(id drawable) {
+    if (!drawable) return;
+    SEL texSel = @selector(texture);
+    if (![drawable respondsToSelector:texSel]) return;
+    id<MTLTexture> dtex = ((id<MTLTexture> (*)(id, SEL))objc_msgSend)(drawable, texSel);
+    if (!dtex || ![dtex respondsToSelector:@selector(iosurface)]) return;
+    IOSurfaceRef surf = [dtex iosurface];
+    if (surf) vmia_compositor_note_metal_surface(surf);
+}
+
+static void vmia_blit_raw_to_slot(const uint8_t *sbase, size_t sw, size_t sh, size_t sbpr,
+                                  CALayer *mlayer, CALayer *rootLayer, VmiaWindowSlot *slot,
+                                  CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph, BOOL dstLocked) {
+    uint64_t hv = vmia_hash_sample(sbase, (uint32_t)sbpr, (uint32_t)sw, (uint32_t)sh);
+    if (!dstLocked && hv == g_metal_overlay_last_hash) return;
+    g_metal_overlay_last_hash = hv;
+    BOOL needUnlockDst = NO;
+    if (!dstLocked) {
+        if (IOSurfaceLock(slot->surface, 0, NULL) != kIOReturnSuccess) return;
+        needUnlockDst = YES;
+    }
+    size_t dbpr = IOSurfaceGetBytesPerRow(slot->surface);
+    uint8_t *dbase = (uint8_t *)IOSurfaceGetBaseAddress(slot->surface);
+    CGRect r = [mlayer convertRect:mlayer.bounds toLayer:rootLayer];
+    CGFloat sx = (CGFloat)pw / lw;
+    CGFloat sy = (CGFloat)ph / lh;
+    int dx0 = (int)llround(r.origin.x * sx);
+    int dy0 = (int)llround((lh - (r.origin.y + r.size.height)) * sy);
+    int dw = (int)llround(r.size.width * sx);
+    int dh = (int)llround(r.size.height * sy);
+    if (dbase && dbpr >= (size_t)pw * 4 && dw > 0 && dh > 0) {
+        int min_y = (!slot->is_borderless && !slot->is_popup) ? (int)llround(28.0 * sy) : 0;
+        int cx0 = dx0 < 0 ? 0 : dx0;
+        int cy0 = dy0 < min_y ? min_y : dy0;
+        int cx1 = (dx0 + dw) > (int)pw ? (int)pw : (dx0 + dw);
+        int cy1 = (dy0 + dh) > (int)ph ? (int)ph : (dy0 + dh);
+        for (int y = cy0; y < cy1; ++y) {
+            size_t src_y = (size_t)((int64_t)(y - dy0) * (int64_t)sh / (int64_t)dh);
+            if (src_y >= sh) src_y = sh - 1;
+            const uint32_t *srow = (const uint32_t *)(sbase + src_y * sbpr);
+            uint32_t *drow = (uint32_t *)(dbase + (size_t)y * dbpr);
+            for (int x = cx0; x < cx1; ++x) {
+                uint32_t dst_a = drow[x] >> 24;
+                if (dst_a == 0u) continue;
+                size_t src_x = (size_t)((int64_t)(x - dx0) * (int64_t)sw / (int64_t)dw);
+                if (src_x >= sw) src_x = sw - 1;
+                drow[x] = (srow[src_x] & 0x00FFFFFFu) | (dst_a << 24);
+            }
+        }
+    }
+    if (needUnlockDst) {
+        ++slot->rendered_frames;
+        IOSurfaceUnlock(slot->surface, 0, NULL);
+    }
+}
+
+static int vmia_buf_has_rgb(const uint8_t *base, size_t w, size_t h, size_t bpr) {
+    if (!base || !w || !h || bpr < w * 4) return 0;
+    size_t sy_step = h > 16 ? h / 16 : 1;
+    size_t sx_step = w > 16 ? w / 16 : 1;
+    for (size_t yy = 0; yy < h; yy += sy_step) {
+        const uint32_t *row = (const uint32_t *)(base + yy * bpr);
+        for (size_t xx = 0; xx < w; xx += sx_step) {
+            if ((row[xx] & 0x00FFFFFFu) != 0u) return 1;
+        }
+    }
+    return 0;
+}
+
+static void vmia_blit_metal_layers(CALayer *rootLayer, VmiaWindowSlot *slot,
+                                   CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph, BOOL dstLocked) {
+    if (!rootLayer || !slot || !slot->surface || !vmia_has_metal_rt_surfs() ||
+        lw <= 0.0 || lh <= 0.0 || pw == 0 || ph == 0) return;
+    Class mlCls = NSClassFromString(@"CAMetalLayer");
+    CALayer *mlayer = vmia_find_metal_layer(rootLayer, mlCls, 0);
+    if (!mlayer) return;
+    CGSize dsz = CGSizeZero;
+    if ([mlayer respondsToSelector:@selector(drawableSize)]) {
+        dsz = ((CGSize (*)(id, SEL))objc_msgSend)(mlayer, @selector(drawableSize));
+    }
+    // 1. Prefer IOSurface-backed CAMetalLayer drawables.
+    for (uint32_t si = 0; si < g_metal_rt_surf_count; ++si) {
+        IOSurfaceRef srcSurf = g_metal_rt_surfs[si];
+        if (!srcSurf || srcSurf == slot->surface) continue;
+        size_t sw = IOSurfaceGetWidth(srcSurf);
+        size_t sh = IOSurfaceGetHeight(srcSurf);
+        if (sw < 32 || sh < 32) continue;
+        size_t sbpr = IOSurfaceGetBytesPerRow(srcSurf);
+        const uint8_t *sbase = (const uint8_t *)IOSurfaceGetBaseAddress(srcSurf);
+        if (vmia_buf_has_rgb(sbase, sw, sh, sbpr)) {
+            vmia_blit_raw_to_slot(sbase, sw, sh, sbpr, mlayer, rootLayer, slot, lw, lh, pw, ph, dstLocked);
+            return;
+        }
+    }
+    // 2. Fallback: offscreen render-target textures matching CAMetalLayer.drawableSize.
+    for (uint32_t bi = 0; bi < g_metal_rt_buf_count; ++bi) {
+        const VmiaMetalRtBuf *b = &g_metal_rt_bufs[bi];
+        if (!b->pixels || b->w < 32 || b->h < 32) continue;
+        if (dsz.width > 0 && dsz.height > 0 &&
+            (labs((long)b->w - (long)dsz.width) > 2 || labs((long)b->h - (long)dsz.height) > 2)) {
+            continue;
+        }
+        if (vmia_buf_has_rgb(b->pixels, b->w, b->h, b->bpr)) {
+            vmia_blit_raw_to_slot(b->pixels, b->w, b->h, b->bpr, mlayer, rootLayer, slot, lw, lh, pw, ph, dstLocked);
+            return;
+        }
+    }
+}
+
+static void vmia_drawable_present(id self, SEL _cmd) {
+    vmia_register_metal_drawable(self);
+    if (g_orig_drawable_present) ((void (*)(id, SEL))g_orig_drawable_present)(self, _cmd);
+}
+
+static void vmia_drawable_presentAtTime(id self, SEL _cmd, CFTimeInterval t) {
+    vmia_register_metal_drawable(self);
+    if (g_orig_drawable_presentAtTime) ((void (*)(id, SEL, CFTimeInterval))g_orig_drawable_presentAtTime)(self, _cmd, t);
+}
+
+static void vmia_drawable_presentAfterDur(id self, SEL _cmd, CFTimeInterval d) {
+    vmia_register_metal_drawable(self);
+    if (g_orig_drawable_presentAfterDur) ((void (*)(id, SEL, CFTimeInterval))g_orig_drawable_presentAfterDur)(self, _cmd, d);
+}
+
+static id vmia_metal_nextDrawable(id self, SEL _cmd) {
+    id dr = g_orig_metal_nextDrawable ? ((id (*)(id, SEL))g_orig_metal_nextDrawable)(self, _cmd) : nil;
+    if (dr) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            Class dc = object_getClass(dr);
+            Method m;
+            if ((m = class_getInstanceMethod(dc, @selector(present))))
+                g_orig_drawable_present = method_setImplementation(m, (IMP)vmia_drawable_present);
+            if ((m = class_getInstanceMethod(dc, @selector(presentAtTime:))))
+                g_orig_drawable_presentAtTime = method_setImplementation(m, (IMP)vmia_drawable_presentAtTime);
+            if ((m = class_getInstanceMethod(dc, @selector(presentAfterMinimumDuration:))))
+                g_orig_drawable_presentAfterDur = method_setImplementation(m, (IMP)vmia_drawable_presentAfterDur);
+        });
+        vmia_register_metal_drawable(dr);
+    }
+    return dr;
+}
+
+static CGSize vmia_cgl_size(id self, SEL _cmd) {
+    if (g_orig_cgl_size) {
+        @try {
+            return ((CGSize (*)(id, SEL))g_orig_cgl_size)(self, _cmd);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    return CGSizeMake(1, 1);
+}
+
+static CGColorSpaceRef vmia_cgl_colorSpace(id self, SEL _cmd) {
+    if (g_orig_cgl_colorSpace) {
+        @try {
+            return ((CGColorSpaceRef (*)(id, SEL))g_orig_cgl_colorSpace)(self, _cmd);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    static CGColorSpaceRef srgb = NULL;
+    if (!srgb) srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return srgb;
+}
+
 static void vmia_compositor_start(void) {
     if (g_started) return;
     g_started = YES;
@@ -1122,6 +1398,16 @@ static void vmia_compositor_start(void) {
     Class scCls = NSClassFromString(@"SCScreenshotManager");
     if (scCls && (m = class_getClassMethod(scCls, NSSelectorFromString(@"captureScreenshotWithRect:configuration:completionHandler:"))))
         method_setImplementation(m, (IMP)vmia_captureScreenshotWithRect);
+    Class cglCls = NSClassFromString(@"NSCGLSurface");
+    if (cglCls) {
+        if ((m = class_getInstanceMethod(cglCls, @selector(size))))
+            g_orig_cgl_size = method_setImplementation(m, (IMP)vmia_cgl_size);
+        if ((m = class_getInstanceMethod(cglCls, @selector(colorSpace))))
+            g_orig_cgl_colorSpace = method_setImplementation(m, (IMP)vmia_cgl_colorSpace);
+    }
+    Class mlCls = NSClassFromString(@"CAMetalLayer");
+    if (mlCls && (m = class_getInstanceMethod(mlCls, @selector(nextDrawable))))
+        g_orig_metal_nextDrawable = method_setImplementation(m, (IMP)vmia_metal_nextDrawable);
 
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification

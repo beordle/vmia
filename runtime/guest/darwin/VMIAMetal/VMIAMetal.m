@@ -13,6 +13,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -405,6 +406,15 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 @implementation VMIAMetalTexture
 VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (void)dealloc {
+    if (_pixels) {
+        Class bridgeCls = NSClassFromString(@"VMIACompositorBridge");
+        if (bridgeCls) {
+            SEL sel = NSSelectorFromString(@"forgetMetalPixels:");
+            if ([bridgeCls respondsToSelector:sel]) {
+                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(bridgeCls, sel, (NSUInteger)(uintptr_t)_pixels);
+            }
+        }
+    }
     if (_handle) [_device destroyHandle:_handle];
     if (_surface) CFRelease(_surface);
     if (_pixels) free(_pixels);
@@ -1159,6 +1169,7 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 // MTLHeapSPI
 - (NSString *)formattedDescription:(NSUInteger)indent { (void)indent; return [self description]; }
 - (MTLResourceOptions)unfilteredResourceOptions { return _resourceOptions; }
+- (NSUInteger)protectionOptions { return 0; }
 - (id)newAccelerationStructureWithSize:(NSUInteger)size resourceIndex:(NSUInteger)idx { (void)size; (void)idx; return nil; }
 - (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset resourceIndex:(NSUInteger)idx { (void)size; (void)offset; (void)idx; return nil; }
 - (NSUInteger)memoryPoolId { return 0; }
@@ -2346,12 +2357,12 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
     [self encodeWaitForEvent:event value:value];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+    [self addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         if (!buffer.error) [drawable present];
     }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
-    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+    [self addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         if (!buffer.error) [drawable presentAtTime:presentationTime];
     }];
 }
@@ -2360,7 +2371,7 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
         [self presentDrawable:drawable];
         return;
     }
-    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+    [self addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         if (!buffer.error) [(id<VMIADurationDrawable>)drawable presentAfterMinimumDuration:duration];
     }];
 }
@@ -2543,6 +2554,10 @@ static void vmia_adopt_metal_protocols(void) {
 - (BOOL)supportsFamily:(MTLGPUFamily)family {
     BOOL has_apple_tbdr = (_caps.flags & 0x10u) == 0;
     if (has_apple_tbdr && family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple7) return YES;
+    // Desktop Vulkan backends still support baseline Apple1..Apple3 capabilities (incl. sRGB shader writes
+    // needed by MPSImageUnaryKernel and Metal renderer capability checks), while withholding Apple4+ TBDR
+    // tile-shader / programmable-blending families.
+    if (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple3) return YES;
     return family == MTLGPUFamilyMac1 || family == MTLGPUFamilyMac2 ||
            (family >= MTLGPUFamilyCommon1 && family <= MTLGPUFamilyCommon3) ||
            family == MTLGPUFamilyMetal3;
@@ -2667,6 +2682,17 @@ static void vmia_adopt_metal_protocols(void) {
     tex->_desc = [desc copy];
     tex->_bytesPerRow = bpr;
     tex->_pixels = pixels;
+    if ((desc.usage & MTLTextureUsageRenderTarget) && desc.width >= 128 && desc.height >= 128 &&
+        (desc.pixelFormat == MTLPixelFormatBGRA8Unorm || desc.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)) {
+        Class bridgeCls = NSClassFromString(@"VMIACompositorBridge");
+        if (bridgeCls) {
+            SEL sel = NSSelectorFromString(@"noteMetalPixels:width:height:bpr:");
+            if ([bridgeCls respondsToSelector:sel]) {
+                ((void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                    bridgeCls, sel, (NSUInteger)(uintptr_t)pixels, desc.width, desc.height, bpr);
+            }
+        }
+    }
     tex->_pixelsSize = psize;
     return (id<MTLTexture>)tex;
 }
@@ -2735,6 +2761,15 @@ static void vmia_adopt_metal_protocols(void) {
     tex->_plane = plane;
     tex->_bytesPerRow = bpr;
     tex->_pixelsSize = psize;
+    if ((desc.usage & MTLTextureUsageRenderTarget) && plane == 0) {
+        Class bridgeCls = NSClassFromString(@"VMIACompositorBridge");
+        if (bridgeCls) {
+            SEL sel = NSSelectorFromString(@"noteMetalSurface:");
+            if ([bridgeCls respondsToSelector:sel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(bridgeCls, sel, (__bridge id)iosurface);
+            }
+        }
+    }
     return (id<MTLTexture>)tex;
 }
 

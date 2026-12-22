@@ -25,6 +25,11 @@ enum {
     WS_MIG_GET_PORT_B = 0x7728,        // 30504 -> 30604
     WS_MIG_NEW_CONNECTION = 0x7d00,    // 32000 -> 32100
     WS_MIG_NEW_WINDOW = 0x7637,        // 30263 -> 30363
+    WS_MIG_ADD_SURFACE = 0x758a,       // 30090 -> 30190 (CGSAddSurface / SLSAddSurface)
+    WS_MIG_GET_SURFACE_BOUNDS = 0x7595, // 30101 -> 30201 (CGSGetSurfaceBounds / SLSGetSurfaceBounds)
+    WS_MIG_GET_SURFACE_COLOR_PROFILE = 0x762f, // 30255 -> 30355 (SLSCopySurfaceColorSpace)
+    WS_MIG_ADD_COLOR_SPACE = 0x7d35,   // 32053 -> 32153 (CGSColorSpaceRegistryAddColorSpace)
+    WS_MIG_COPY_COLOR_SPACE = 0x7d36,  // 32054 -> 32154 (CGSColorSpaceRegistryCopyColorSpace)
     WS_MIG_DISPLAY_SHMEM = 0x7d06,     // 32006 -> 32106
     WS_MIG_GLOBAL_SHMEM = 0x84d6,      // 34006 -> 34106
     WS_MIG_DISPLAY_LIST = 0x84d3,      // 34003 -> 34103
@@ -57,6 +62,15 @@ typedef struct {
 static WsWindow ws_windows[WS_MAX_WINDOWS];
 static CaClientMap ca_clients[CA_MAX_CLIENTS];
 static uint32_t ws_next_wid = 1000;
+static uint32_t ws_next_surface_id = 1;
+static uint32_t ws_last_cs_id = 0xdf7d28d9u; // CGColorSpaceGetIdentifier(kCGColorSpaceSRGB)
+typedef struct {
+    uint32_t id;
+    uint32_t len;
+    unsigned char *bytes;
+} WsColorSpaceEntry;
+enum { WS_MAX_COLOR_SPACES = 16 };
+static WsColorSpaceEntry ws_color_spaces[WS_MAX_COLOR_SPACES];
 static uint32_t ws_active_wid = 1000;
 static uint32_t ws_event_port = 0;
 static double ws_win_x = 0.0;
@@ -767,6 +781,135 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         put_ndr(reply + 52);
         memcpy(reply + 60, &cid, sizeof(cid));
         msg_size = 64;
+    } else if (id == WS_MIG_ADD_SURFACE) {
+        // CGSAddSurface / SLSAddSurface (30090 -> 30190, 40 bytes): NDR + RetCode(0) + surfaceID.
+        uint32_t sid = ws_next_surface_id++;
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 40,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &sid, sizeof(sid));
+        msg_size = 40;
+    } else if (id == WS_MIG_GET_SURFACE_BOUNDS) {
+        // CGSGetSurfaceBounds / SLSGetSurfaceBounds (30101 -> 30201, 52 bytes):
+        // NDR + RetCode(0) + 16-byte bounds rect (zeroed; AppKit updates via CGSSetSurfaceBounds).
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 52,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        msg_size = 52;
+    } else if (id == WS_MIG_ADD_COLOR_SPACE) {
+        // CGSColorSpaceRegistryAddColorSpace (32053 -> 32153, 40 bytes):
+        // Request is a 56-byte complex Mach message with 1 OOL descriptor (serialized CGColorSpace plist).
+        // Return kCGColorSpaceSRGB's CoreGraphics identifier (0xdf7d28d9) so CGSColorSpaceRegistryCopyColorSpace's
+        // CGColorSpaceGetIdentifier(cs) == cs_id check succeeds.
+        uint32_t cs_id = 0xdf7d28d9u;
+        ws_last_cs_id = cs_id;
+        if (sent >= 44) {
+            DarwinMachOolDescriptor ool_in;
+            if (!guest_copy_in(memory, send_address + 28, &ool_in, sizeof(ool_in)) &&
+                ool_in.address && ool_in.size > 0 && ool_in.size <= (1u << 20)) {
+                unsigned char *copy = malloc(ool_in.size);
+                if (copy && !guest_copy_in(memory, ool_in.address, copy, ool_in.size)) {
+                    size_t slot = cs_id % WS_MAX_COLOR_SPACES;
+                    free(ws_color_spaces[slot].bytes);
+                    ws_color_spaces[slot].id = cs_id;
+                    ws_color_spaces[slot].len = ool_in.size;
+                    ws_color_spaces[slot].bytes = copy;
+                } else {
+                    free(copy);
+                }
+            }
+        }
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 40,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &cs_id, sizeof(cs_id));
+        msg_size = 40;
+    } else if (id == WS_MIG_COPY_COLOR_SPACE) {
+        // CGSColorSpaceRegistryCopyColorSpace (32054 -> 32154, 56 bytes):
+        // 1 OOL descriptor holding the serialized CGColorSpace plist + NDR + uint32_t byte_len.
+        uint32_t req_id = 0;
+        if (sent >= 36) (void)guest_copy_in(memory, send_address + 32, &req_id, sizeof(req_id));
+        const WsColorSpaceEntry *ent = NULL;
+        for (size_t i = 0; i < WS_MAX_COLOR_SPACES; ++i) {
+            if (ws_color_spaces[i].bytes && ws_color_spaces[i].id == req_id) {
+                ent = &ws_color_spaces[i];
+                break;
+            }
+        }
+        if (!ent) {
+            for (size_t i = 0; i < WS_MAX_COLOR_SPACES; ++i) {
+                if (ws_color_spaces[i].bytes) { ent = &ws_color_spaces[i]; break; }
+            }
+        }
+        static const unsigned char kDefaultSrgbPlist[61] = {
+            0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0x5f, 0x10, 0x11, 0x6b,
+            0x43, 0x47, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x53, 0x70, 0x61, 0x63, 0x65,
+            0x53, 0x52, 0x47, 0x42, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x1c,
+        };
+        const unsigned char *src_bytes = (ent && ent->bytes && ent->len > 0) ? ent->bytes : kDefaultSrgbPlist;
+        uint32_t ool_size = (ent && ent->bytes && ent->len > 0) ? ent->len : (uint32_t)sizeof(kDefaultSrgbPlist);
+        uint64_t ool_addr = 0;
+        if (ool_size > 0) {
+            uint64_t alloc_len = (ool_size + memory->page_size - 1) & ~(memory->page_size - 1);
+            GuestSyscall map = {.number = 222, .args = {0, alloc_len, 3, 0x22, UINT64_MAX, 0}};
+            int64_t base = kernel_darwin_linux_syscall(task, &map).value;
+            if (base > 0 && !guest_copy_out(memory, (uint64_t)base, src_bytes, ool_size)) {
+                ool_addr = (uint64_t)base;
+            } else {
+                ool_size = 0;
+            }
+        }
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 56,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachOolDescriptor ool = {
+            .address = ool_addr,
+            .deallocate = 0,
+            .copy = 1,
+            .type = 1,
+            .size = ool_size,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &ool, sizeof(ool));
+        put_ndr(reply + 44);
+        memcpy(reply + 52, &ool_size, sizeof(ool_size));
+        msg_size = 56;
+    } else if (id == WS_MIG_GET_SURFACE_COLOR_PROFILE) {
+        // SLSCopySurfaceColorSpace (30255 -> 30355, 40 bytes): NDR + RetCode(0) + colorSpaceID.
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 40,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t cs_id = ws_last_cs_id;
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &cs_id, sizeof(cs_id));
+        msg_size = 40;
     } else if (id == WS_MIG_NEW_WINDOW) {
         // SLSNewWindowWithOpaqueShapeAndContext (30263 -> 30363, 68 bytes):
         // 1 window shmem port + NDR + wid + cid + flags(0x00030007, 1, token).

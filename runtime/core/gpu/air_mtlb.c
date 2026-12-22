@@ -92,9 +92,11 @@ int air_mtlb_parse(AirMtlb *out, const void *data, size_t size, int copy_buf) {
     out->bitcode_total = bc_sz;
 
     const uint8_t *p = slice + fl_off;
-    const uint8_t *end = p + fl_sz;
     uint32_t count = rd_u32_le(p);
     p += 4;
+    // In Apple's MTLB format, func_list_sz counts the function entries following the 4-byte count.
+    size_t max_rem = slice_sz - (size_t)(p - slice);
+    const uint8_t *end = p + (fl_sz <= max_rem ? fl_sz : max_rem);
     if (count > 65536) {
         air_mtlb_destroy(out);
         return -8;
