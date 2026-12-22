@@ -606,37 +606,16 @@ static void emit_lookup_miss(EmitCtx *c, uint32_t insn) {
 // rare case next to it.
 static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64CountKind found) {
     const unsigned s0 = FN_SCRATCH0 / 8;
-    const uint32_t fold_shift = FN_CODE_SHIFT + FN_TABLE_BITS;
-    const uint32_t page_mask_imm = logical_imm64(FN_CODE_SHIFT, 66 - FN_CODE_SHIFT);
     emit(c, 0xa9000000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // stp x16, x17, [x28, #S0]
-    // Way 0 probe (XOR-folded 16-bit bucket index, 16 bytes per 2-way bucket)
     emit(c, ldr_x28(16, FN_TABLE_BASE));
     emit(c, ubfx64(17, 26, FN_CODE_SHIFT, FN_TABLE_BITS));
-    emit(c, 0xca400000u | 26u << 16 | fold_shift << 10 | 17u << 5 | 17u);    // eor x17, x17, x26, lsr #fold_shift
-    emit(c, ubfx64(17, 17, 0, FN_TABLE_BITS));
-    emit(c, 0x8b000000u | 17u << 16 | 4u << 10 | 16u << 5 | 16u);            // add x16, x16, x17, lsl #4
-    emit(c, 0xf9400000u | 16u << 5 | 16u);                                   // ldr x16, [x16]
-    size_t try_way1_null = c->len;
-    emit(c, FN_NOP);                                                         // cbz x16, way1
+    emit(c, 0xf8607800u | 17u << 16 | 16u << 5 | 16u);                       // ldr x16, [x16, x17, lsl #3]
+    emit_lookup_miss(c, 0xb4000000u | 16u);                                  // cbz x16
     emit(c, 0xf9400000u | (FN_PAGE_GUEST / 8) << 10 | 16u << 5 | 17u);       // ldr x17, [x16, #GUEST]
     emit(c, 0xca000000u | 26u << 16 | 17u << 5 | 17u);                       // eor x17, x17, x26
-    emit(c, 0x92000000u | page_mask_imm | 17u << 5 | 17u);
-    size_t hit_way0 = c->len;
-    emit(c, FN_NOP);                                                         // cbz x17, hit
-    // Way 1 probe (same 64-byte cache line as way 0)
-    patch(c, try_way1_null, 0xb4000000u | (((uint32_t)(c->len - try_way1_null) & 0x7ffffu) << 5) | 16u);
-    emit(c, ldr_x28(16, FN_TABLE_BASE));
-    emit(c, ubfx64(17, 26, FN_CODE_SHIFT, FN_TABLE_BITS));
-    emit(c, 0xca400000u | 26u << 16 | fold_shift << 10 | 17u << 5 | 17u);    // eor x17, x17, x26, lsr #fold_shift
-    emit(c, ubfx64(17, 17, 0, FN_TABLE_BITS));
-    emit(c, 0x8b000000u | 17u << 16 | 4u << 10 | 16u << 5 | 16u);            // add x16, x16, x17, lsl #4
-    emit(c, 0xf9400000u | 1u << 10 | 16u << 5 | 16u);                        // ldr x16, [x16, #8]
-    emit_lookup_miss(c, 0xb4000000u | 16u);                                  // cbz x16, miss
-    emit(c, 0xf9400000u | (FN_PAGE_GUEST / 8) << 10 | 16u << 5 | 17u);       // ldr x17, [x16, #GUEST]
-    emit(c, 0xca000000u | 26u << 16 | 17u << 5 | 17u);                       // eor x17, x17, x26
-    emit(c, 0x92000000u | page_mask_imm | 17u << 5 | 17u);
-    emit_lookup_miss(c, 0xb5000000u | 17u);                                  // cbnz x17, miss
-    patch(c, hit_way0, 0xb4000000u | (((uint32_t)(c->len - hit_way0) & 0x7ffffu) << 5) | 17u);
+    // Mask to bits [63:FN_CODE_SHIFT] and [1:0]: misalignment misses with a tag mismatch.
+    emit(c, 0x92000000u | logical_imm64(FN_CODE_SHIFT, 66 - FN_CODE_SHIFT) | 17u << 5 | 17u);
+    emit_lookup_miss(c, 0xb5000000u | 17u);                                  // cbnz x17
     emit(c, 0xf9400000u | (FN_PAGE_LOOKUP_GEN / 8) << 10 | 16u << 5 | 17u);  // ldr x17, [x16, #LOOKUP_GEN]
     emit(c, ldr_x28(26, FN_SEEN_GEN));
     emit(c, 0xcb000000u | 17u << 16 | 26u << 5 | 26u);                       // sub x26, x26, x17

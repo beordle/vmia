@@ -1093,6 +1093,59 @@ static void cb_gesture_smart_magnify(void *ctx, uint32_t win_id, uint32_t time_m
         vdisp.inner_cb.on_gesture_smart_magnify(vdisp.inner_cb.ctx, win_id, time_ms);
 }
 
+static void cb_pointer_relative(void *ctx, uint32_t win_id, double dx, double dy, uint32_t time_ms) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_pointer_relative)
+        vdisp.inner_cb.on_pointer_relative(vdisp.inner_cb.ctx, win_id, dx, dy, time_ms);
+}
+
+static void cb_scroll_precise(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
+                              uint32_t momentum_phase, int is_precise, uint32_t time_ms) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_scroll_precise)
+        vdisp.inner_cb.on_scroll_precise(vdisp.inner_cb.ctx, win_id, dx, dy, phase, momentum_phase,
+                                         is_precise, time_ms);
+}
+
+static void cb_gesture(void *ctx, uint32_t win_id, uint32_t kind, double value, uint32_t mask,
+                       uint32_t phase, uint32_t time_ms) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_gesture)
+        vdisp.inner_cb.on_gesture(vdisp.inner_cb.ctx, win_id, kind, value, mask, phase, time_ms);
+}
+
+static void cb_consumer_key(void *ctx, uint32_t win_id, uint16_t usage_page, uint16_t usage,
+                            uint32_t pressed, uint32_t time_ms) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_consumer_key)
+        vdisp.inner_cb.on_consumer_key(vdisp.inner_cb.ctx, win_id, usage_page, usage, pressed, time_ms);
+}
+
+static void cb_touch(void *ctx, uint32_t win_id, uint32_t touch_id, uint32_t phase, double x, double y,
+                     uint32_t time_ms) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_touch)
+        vdisp.inner_cb.on_touch(vdisp.inner_cb.ctx, win_id, touch_id, phase, x, y, time_ms);
+}
+
+static void cb_drop_files(void *ctx, uint32_t win_id, double x, double y, const char *uri_list) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_drop_files)
+        vdisp.inner_cb.on_drop_files(vdisp.inner_cb.ctx, win_id, x, y, uri_list);
+}
+
+static void cb_scale_changed(void *ctx, int32_t scale, int32_t width, int32_t height) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_scale_changed)
+        vdisp.inner_cb.on_scale_changed(vdisp.inner_cb.ctx, scale, width, height);
+}
+
+static void cb_webview_event(void *ctx, const char *json, size_t len) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_webview_event)
+        vdisp.inner_cb.on_webview_event(vdisp.inner_cb.ctx, json, len);
+}
+
 void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, HostDisplayCallbacks *out) {
     if (!out) return;
     vdisp_lock();
@@ -1107,9 +1160,14 @@ void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, Ho
     *out = (HostDisplayCallbacks){
         .ctx = NULL,
         .on_pointer_motion = cb_pointer_motion,
+        .on_pointer_relative = cb_pointer_relative,
         .on_pointer_button = cb_pointer_button,
         .on_pointer_axis = cb_pointer_axis,
+        .on_scroll_precise = cb_scroll_precise,
+        .on_gesture = cb_gesture,
+        .on_consumer_key = cb_consumer_key,
         .on_pointer_leave = cb_pointer_leave,
+        .on_touch = cb_touch,
         .on_key = cb_key,
         .on_ime_preedit = cb_ime_preedit,
         .on_ime_commit = cb_ime_commit,
@@ -1122,5 +1180,8 @@ void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, Ho
         .on_gesture_magnify = cb_gesture_magnify,
         .on_gesture_rotate = cb_gesture_rotate,
         .on_gesture_smart_magnify = cb_gesture_smart_magnify,
+        .on_drop_files = cb_drop_files,
+        .on_scale_changed = cb_scale_changed,
+        .on_webview_event = cb_webview_event,
     };
 }

@@ -122,11 +122,6 @@ void kernel_lock_narrow(struct KernelTask *task, unsigned held);
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);
 
-// Notes that the calling thread holds/released its process's mm read lock directly outside
-// task->locks_held (e.g. a shadow engine's host lock), so the automatic guest_memory_* read
-// guard does not recursively re-acquire mm on a writer-preferring rwlock.
-void kernel_mm_external_held(int delta);
-
 // The locks a task holds, taken off it so that its record can go while they are still held: a
 // host lets go of a thread that ended under the locks a fork takes, its record last, and only then
 // of the locks (kernel_lock_drop). Not between kernel_block_begin and kernel_block_end.

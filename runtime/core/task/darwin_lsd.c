@@ -872,7 +872,7 @@ static size_t lsd_collect_running_apps(struct KernelTask *task, LsdDynamicApp *o
         snprintf(a->exec_rel, sizeof(a->exec_rel), "%s", app_end + 5u);
         const char *base = strrchr(bpath, '/');
         base = base ? base + 1 : bpath;
-        snprintf(a->app_base, sizeof(a->app_base), "%s", base);
+        snprintf(a->app_base, sizeof(a->app_base), "%.*s", (int)(sizeof(a->app_base) - 1), base);
         lsd_tolower_copy(a->lower_app, sizeof(a->lower_app), base);
         size_t nlen = strlen(base);
         if (nlen > 4u) nlen -= 4u;
@@ -1127,8 +1127,10 @@ static size_t cs_build_minimal_store(struct KernelTask *task, unsigned char *out
         dbd[0x164 / 4] = dyn_lapp_sid[i];
         if (task && task->process && task->process->files) {
             KernelStat bst = {0};
+            char bpath_full[KERNEL_PATH_MAX];
+            snprintf(bpath_full, sizeof(bpath_full), "%s", dyn_apps[i].bundle_path);
             if (kernel_files_stat_named(task->process->files, KERNEL_AT_FDCWD,
-                                        dyn_apps[i].bundle_path, 0, &bst, NULL, NULL, 0) == 0) {
+                                        bpath_full, 0, &bst, NULL, NULL, 0) == 0) {
                 uint64_t dino = (bst.file_flags & KERNEL_FILE_BACKING_ID) ? bst.backing_ino : bst.ino;
                 dbd[0x0bc / 4] = (uint32_t)(dino & 0xffffffffu);
                 dbd[0x0c0 / 4] = (uint32_t)(dino >> 32);

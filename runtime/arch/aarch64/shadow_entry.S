@@ -57,36 +57,19 @@ FN_SYM(aarch64_shadow_enter_asm):
     mov x26, x1
     b L_fn_restore_and_go
 
-// Find the page for guest PC x26 with the acquire side of cache publication (XOR-folded 2-way).
-// Clobbers x16/x17.
+// Find the page for guest PC x26 with the acquire side of cache publication. Clobbers x16/x17.
 .macro fn_bank_lookup miss
     tbnz x26, #0, \miss
     tbnz x26, #1, \miss
     ldr x16, [x28, #FN_TABLE_BASE]
     ubfx x17, x26, #FN_CODE_SHIFT, #FN_TABLE_BITS
-    eor x17, x17, x26, lsr #(FN_CODE_SHIFT + FN_TABLE_BITS)
-    ubfx x17, x17, #0, #FN_TABLE_BITS
-    add x16, x16, x17, lsl #4
-    ldar x16, [x16]
-    cbz x16, 8f
-    ldr x17, [x16, #FN_PAGE_GUEST]
-    eor x17, x17, x26
-    lsr x17, x17, #FN_CODE_SHIFT
-    cbz x17, 9f
-8:
-    ldr x16, [x28, #FN_TABLE_BASE]
-    ubfx x17, x26, #FN_CODE_SHIFT, #FN_TABLE_BITS
-    eor x17, x17, x26, lsr #(FN_CODE_SHIFT + FN_TABLE_BITS)
-    ubfx x17, x17, #0, #FN_TABLE_BITS
-    add x16, x16, x17, lsl #4
-    add x16, x16, #8
+    add x16, x16, x17, lsl #3
     ldar x16, [x16]
     cbz x16, \miss
     ldr x17, [x16, #FN_PAGE_GUEST]
     eor x17, x17, x26
     lsr x17, x17, #FN_CODE_SHIFT
     cbnz x17, \miss
-9:
 .endm
 
 // Read the translated word offset into x17. x15 is already saved.

@@ -24,7 +24,7 @@ enum {
 static struct {
     unsigned char *bank;
     size_t bank_used;
-    _Atomic(AArch64ShadowPage *) table[FN_TABLE_SLOTS];
+    _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *all_pages;
     uint64_t next_gen;
     uint64_t invalidation_generation;
@@ -53,8 +53,7 @@ void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTa
 void kernel_debug_resume_others(KernelTask *task) { (void)task; }
 
 static size_t table_index(uint64_t guest_pc) {
-    uint64_t u = guest_pc >> FN_CODE_SHIFT;
-    return (size_t)((u ^ (u >> FN_TABLE_BITS)) & (FN_TABLE_SIZE - 1));
+    return (size_t)((guest_pc >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1));
 }
 
 static uintptr_t translation_of(const AArch64ShadowPage *page, uint64_t guest_pc) {
@@ -241,9 +240,8 @@ static void invalidate_locked(uint64_t start, size_t size) {
     uint64_t first = start & ~mask;
     uint64_t last = (start + size - 1) & ~mask;
     for (uint64_t unit = first; unit <= last; unit += FN_CODE_SIZE) {
-        size_t base = table_index(unit) * FN_TABLE_WAYS;
-        for (size_t w = 0; w < FN_TABLE_WAYS; ++w)
-            if (g_dbt.table[base + w] && g_dbt.table[base + w]->guest_page == unit) g_dbt.table[base + w] = NULL;
+        size_t idx = table_index(unit);
+        if (g_dbt.table[idx] && g_dbt.table[idx]->guest_page == unit) g_dbt.table[idx] = NULL;
     }
     ++g_dbt.invalidation_generation;
 }
@@ -262,9 +260,8 @@ void vtrace_dbt_invalidate(uint64_t start, size_t size) {
 
 static AArch64ShadowPage *find_or_translate_locked(uint64_t guest_pc) {
     uint64_t unit = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
-    size_t base = table_index(unit) * FN_TABLE_WAYS;
-    for (size_t w = 0; w < FN_TABLE_WAYS; ++w)
-        if (g_dbt.table[base + w] && g_dbt.table[base + w]->guest_page == unit) return g_dbt.table[base + w];
+    size_t idx = table_index(unit);
+    if (g_dbt.table[idx] && g_dbt.table[idx]->guest_page == unit) return g_dbt.table[idx];
 
     if (g_dbt.bank_used + FN_MAX_TRANSLATION_WORDS * 4 > VTRACE_BANK_BYTES) {
         // A different pthread may still execute any published translation.
@@ -305,10 +302,7 @@ static AArch64ShadowPage *find_or_translate_locked(uint64_t guest_pc) {
     aarch64_page_take_offsets(page, res.offsets, ++g_dbt.next_gen);
     page->next_in_bank = g_dbt.all_pages;
     g_dbt.all_pages = page;
-    size_t pbase = table_index(unit) * FN_TABLE_WAYS;
-    if (g_dbt.table[pbase] && g_dbt.table[pbase]->guest_page != unit)
-        g_dbt.table[pbase + 1] = g_dbt.table[pbase];
-    g_dbt.table[pbase] = page;
+    g_dbt.table[idx] = page;
     return page;
 }
 

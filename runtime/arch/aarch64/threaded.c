@@ -206,25 +206,15 @@ static inline void link_call(State *s, const Op *op, uint64_t pc) {
 // Keep the existing pin across a hit. It protects every bank published since entry,
 // including the page read below. Never dereference a cached address before validating
 // the live slot: an earlier pin may have been dropped and its bank reclaimed.
-static inline AArch64ShadowPage *threaded_published_page(const State *s, uint64_t pc) {
-    _Atomic(AArch64ShadowPage *) *table = (_Atomic(AArch64ShadowPage *) *)s->table_base;
-    uint64_t u = pc >> FN_CODE_SHIFT;
-    size_t base = (size_t)((u ^ (u >> FN_TABLE_BITS)) & (FN_TABLE_SIZE - 1)) * FN_TABLE_WAYS;
-    uint64_t guest_page = pc & ~(uint64_t)(FN_CODE_SIZE - 1);
-    for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
-        AArch64ShadowPage *page = atomic_load_explicit(&table[base + w], memory_order_acquire);
-        if (page && page->guest_page == guest_page) return page;
-    }
-    return NULL;
-}
-
 static inline const Op *published_target(State *s, uint64_t pc, const AArch64ThreadedTarget *hint) {
     AArch64ThreadedCache *cache = &s->threaded.cache;
     if ((pc & 3) || s->sync_hi ||
         atomic_load_explicit(&s->threaded.interrupt_pending, memory_order_relaxed) ||
         atomic_load_explicit(&s->shadow_reentry, memory_order_relaxed)) return NULL;
-    AArch64ShadowPage *page = threaded_published_page(s, pc);
-    if (!page) return NULL;
+    _Atomic(AArch64ShadowPage *) *table = (_Atomic(AArch64ShadowPage *) *)s->table_base;
+    AArch64ShadowPage *page = atomic_load_explicit(&table[(pc >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1)],
+                                                  memory_order_acquire);
+    if (!page || page->guest_page != (pc & ~(uint64_t)(FN_CODE_SIZE - 1))) return NULL;
     cache->generation = page->generation;
     if (hint && hint->pc == pc && hint->generation && page->generation == hint->generation)
         return (const Op *)hint->op;
@@ -515,7 +505,9 @@ GADGET(g_read_value) {
 // Even within the same unit a thread may still be running a retired
 // translation. Re-enter at the load if the source publication changed.
 GADGET(g_constant) {
-    AArch64ShadowPage *page = threaded_published_page(s, pc);
+    _Atomic(AArch64ShadowPage *) *table = (_Atomic(AArch64ShadowPage *) *)s->table_base;
+    AArch64ShadowPage *page = atomic_load_explicit(&table[(pc >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1)],
+                                                  memory_order_acquire);
     if (!page || page->generation != s->threaded.cache.generation) {
         s->threaded.pc = pc;
         return 0;

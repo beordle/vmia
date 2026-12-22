@@ -28,6 +28,7 @@ enum {
     PORTABLE_MNT_LOCAL = 0x00001000,
 };
 
+#if defined(__aarch64__)
 static uint64_t portable_gcd_u64(uint64_t a, uint64_t b) {
     while (b) {
         uint64_t t = a % b;
@@ -36,6 +37,7 @@ static uint64_t portable_gcd_u64(uint64_t a, uint64_t b) {
     }
     return a ? a : 1;
 }
+#endif
 
 static int portable_timebase(uint32_t result[2]) {
 #if defined(__aarch64__)

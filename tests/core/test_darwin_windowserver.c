@@ -801,7 +801,7 @@ static void test_slider_drag_smooth_coalescing_and_deltas(void) {
 
 static void test_trackpad_momentum_scroll_and_cancel_phase(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
     const uint32_t phases[4] = {1u /* Began */, 4u /* Changed */, 8u /* Ended */, 16u /* Cancelled */};
     for (int i = 0; i < 4; ++i) {
         DarwinVirtualEvent sc = {

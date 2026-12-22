@@ -57,18 +57,14 @@
 #define FN_OFFSET_GROUP_COUNT (FN_CODE_WORDS / FN_OFFSET_GROUP_WORDS)
 #define FN_OFFSET_DELTA_START (2 * FN_OFFSET_GROUP_COUNT)
 // Keep the fast lookup's alias distance at 64 MiB as translation regions shrink.
-// 65,536-bucket x 2-way set-associative translation table (131,072 slots = 1 MiB) indexed by
-// XOR-folding high PC bits into the 16-bit bucket index so power-of-2 address strides never alias.
 #define FN_TABLE_BITS (26 - FN_CODE_SHIFT)
-#define FN_TABLE_WAYS 2
 #define FN_TABLE_SIZE (1 << FN_TABLE_BITS)
-#define FN_TABLE_SLOTS (FN_TABLE_SIZE * FN_TABLE_WAYS)
-// The most code one region's translation takes, its stubs included: 80 words per guest
-// instruction (an LSE emulation takes at most 24 in line, a BLR's stub with its 2-way inline
-// lookup and target site ~69, ~78 in the counting build). The bank keeps this
+// The most code one region's translation takes, its stubs included: 64 words per guest
+// instruction (an LSE emulation takes at most 24 in line, a BLR's stub with its inline target site
+// 53, 62 in the counting build). The bank keeps this
 // much free for each translation, and every branch within one, down to the ±1 MiB of CBZ, CBNZ
 // and B.cond, reaches.
-#define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 80)
+#define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 64)
 
 // Offsets inside AArch64ThreadState (pointed to by host x28).
 #define FN_VIRT_X18 0

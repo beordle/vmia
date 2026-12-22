@@ -1236,7 +1236,7 @@ static int bc_parse_block(BcParser *p, uint32_t block_id, uint32_t abbrev_w, int
             continue;
         }
         if (aid == 2) { // DEFINE_ABBREV
-            BcAbbrev ab;
+            BcAbbrev ab = {0};
             if (bc_read_abbrev(&p->br, &ab) != 0) goto fail;
             if (block_id == BC_BLK_BLOCKINFO && cur_bi_bid != UINT32_MAX) {
                 BcBlockInfoEntry *e = bc_bi_get_or_add(p, cur_bi_bid, 1);

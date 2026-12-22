@@ -272,14 +272,6 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state);
 // the engine lock held before a syscall or signal handler can block. Faults that resume the host
 // PC and direct misses that still hold a patch site are still pinned.
 void aarch64_shadow_leave_locked(AArch64ThreadState *state);
-// Lock-free syscall park/unpark: marks an active thread as temporarily outside translated code
-// without taking engine_lock (paired with Dekker seq_cst checks in collect_banks, kick_stale,
-// drop_return_stacks, and rendezvous). Returns 1 if parked without the lock; caller must pair
-// with aarch64_shadow_unpark_fast (or aarch64_shadow_leave_locked on slow/exit paths).
-int aarch64_shadow_park_fast(AArch64ShadowSpace *engine, AArch64ThreadState *state);
-uintptr_t aarch64_shadow_unpark_fast(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t next_pc);
-void aarch64_shadow_slow_park_begin(AArch64ShadowSpace *engine);
-void aarch64_shadow_slow_park_end(AArch64ShadowSpace *engine);
 // Requests reentry for every active thread in `engine` (other than `caller`) for which
 // `predicate(thread)` returns non-zero (NULL: all other active threads). Returns the count of
 // matching threads still inside translated code. Caller holds the engine state lock.
