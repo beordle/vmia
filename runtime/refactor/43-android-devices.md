@@ -80,6 +80,61 @@ Binder 状态不进快照（`binder_snapshot` 返回 `ENOTSUP`），布局变化
 `KernelBinder` 增加约 226 KiB（x86-64 默认上限，约 78 MiB 中），Windows 预先提交的大小随之增加。
 macOS、Windows、WebAssembly 上只编译过。
 
+## 在途文件与 broker
+
+事务携带的描述符（`BINDER_TYPE_FD`、`BINDER_TYPE_FDA`）是在途文件（`core/net/file_right.h`，与 AF_UNIX 的
+SCM_RIGHTS 同一套）：发送时从发送方的描述符取出文件，由事务持有，投递时装成接收方的描述符，事务失败时放掉。
+这三步对宿主文件都要问 broker（宿主文件的在途形式是 broker 对它句柄的 hold：`hold_handle`、`fetch_handle`、
+`release_handle`），对实例里的描述还要拿对象表、AF_UNIX 的锁。
+
+**缺陷。** 以前这三步都在 Binder 锁里做（`hold_fd`、`receive_fd`、`release_rights`）。Linux 的 broker 是单线程：
+两次请求之间收尸（`reap_children`），收尸时 `kernel_binder_process_gone` 要拿 Binder 锁。于是一个进程结束的那一刻，
+若另一个进程正拿着 Binder 锁等 broker 回它的 fetch，broker 等锁，持锁者等 broker，两边都不动，随后实例里每个
+进程都卡在各自的下一次 broker 请求上。`vmia stop` 杀掉 pid 1 时最容易撞上（ReDroid 第二次启动后的 stop 挂住，
+broker 在 `kernel_ptable_lock_word` 里空转），平时任何进程结束都可能触发。持锁者活着，所以锁字的“持有者已死”
+接管不会、也不该生效。
+
+**规则。** 拿着 broker 进程可能要等的锁字时不向 broker 发请求（13-broker.md 第 3.1 节，那里说明为什么规则定在
+成员一侧、锁字分哪两类、哪些地方有断言）。Binder 锁是普通锁字，所以在途文件只在锁内换手、在锁外处理，
+和 Linux 的做法一致（发送时把 fd 记成 `binder_txn_fd_fixup`，在接收方任务里 `binder_apply_fd_fixups` 安装，
+都不在发送路径的锁里）：
+
+- **发送。** `queue_transaction` 在锁内解析并翻译整个事务，遇到描述符只记下编号和它在缓冲区里的位置
+  （`BinderSend`，在发送线程的栈上）。没有描述符的事务照旧在这一次持锁内入队。带描述符的事务先占住槽位、
+  状态为 `TX_TAKING`（不在任何队列里，别人不会投递它），放锁；`take_files` 在锁外逐个取文件
+  （`kernel_file_right_take` 加 `kernel_file_right_hold`）；再拿锁，`commit_transaction` 核对槽位还是它的
+  （`TX_TAKING` 期间槽位带一个只属于它的序号），把文件交给事务后入队。取文件失败、线程槽用尽时照旧回
+  `BR_FAILED_REPLY`。期间目标端点或目标线程结束：`orphan_taking` 只清掉事务占的缓冲区和引用、把目标清零，
+  槽位留给发送方自己收尾，回 `BR_DEAD_REPLY`。发送方自己的端点结束则整个放掉。
+- **接收。** `read_one` 取到带文件的事务时先让它离开队列、状态为 `TX_INSTALLING`（文件仍归事务，接收线程只拿
+  一份副本，`BinderInstall`），`read_available` 放锁，`install_files` 在锁外装描述符，再拿锁，确认事务还是那一个
+  后由 `deliver` 写缓冲区和描述符号、完成投递。投递成功，事务对文件的持有在锁内从共享记录里取走，放锁后由
+  接收线程放掉。读者的地址写不进去（`EFAULT`）：关掉已装的描述符，事务回到原来的队列（`requeue`，按序号回到
+  原位；占着单向队列的那一笔直接回进程队列），下次再读。装不上（例如描述符表满）：照旧失败，同步请求的发送方
+  得到 `BR_FAILED_REPLY`。期间接收端点结束：事务随端点结束，接收线程回来发现事务不在了，关掉已装的描述符。
+- **放掉。** 事务带着文件结束（目标端点或目标线程结束、投递失败）时不在锁内放文件：`transaction_state` 把这样的
+  槽位变成 `TX_RETIRED`，只留下文件，挂到 `KernelBinder.retired`；`unlock` 在放锁后 `drain_retired`，
+  每次持锁取下一个槽位的文件、释放槽位，放锁后再 `kernel_file_right_release`。挂链发生在共享内存里，
+  所以挂上之后进程被杀也不丢：下一个放 Binder 锁的进程（包括收尸的 broker）接着清。
+
+一个文件至多被放一次：它先在锁内离开共享记录，取走它的线程再在锁外放。因此进程恰好在两者之间被杀时，
+那个文件（broker 的 hold，或描述的在途计数）留到实例结束；发送方在取了文件、还没交给事务时被杀也一样。
+没有做成恰好一次：那需要让 broker 记下每个成员手里的在途文件（90-known-defects.md）。
+
+`in_flight` 把 `TX_INSTALLING` 算作在途（发送线程的 `outgoing` 不变）。`/proc/binder/stats` 的 `tx_states`
+不统计这三个新状态。`KernelBinder` 增加一个 `retired` 字（4 字节）。
+
+**验证。** `tests/android/binder_fd_reap.c`（check L 的 `shadow-android-binder-fd-reap`）：一个进程连续 2000 次把
+宿主文件的描述符经事务发给 context manager 并等回复，另一个进程不停制造孤儿（孤儿的宿主进程由 broker 收尸）。
+修改前的 worker 上 5 次运行 5 次挂住（10 秒超时），修改后 25 次都通过，每次约 1.5 秒。`devices.c` 原有的单个 FD、
+FD 数组、管道端往返照旧通过。`tests/core/test_process_table.c` 的 `check_broker_words` 检查两类锁字的判定和
+broker 进程等成员锁字时的断言。ReDroid（arm64 镜像，Linux x86-64 shadow，`tests/android/run_redroid_shadow.sh`）在同一状态目录反复启动、
+每次以 `vmia stop` 结束：只改 Binder 时 4 次（`sys.boot_completed` 在 43、62、72、66 秒），加上 tmpfs 的修改后
+6 次（82 到 134 秒，机器同时在跑别的检查和别的启动，负载 10 到 30），`vmia stop` 都在几秒内返回。另有 2 次
+实例启动完了而脚本一直等在它的第一个 `vmia exec` 上：那是 exec 的流描述符被 fork 出的 worker 继承
+（90-known-defects.md，与本节无关），手工 `vmia exec` 和 `vmia stop` 当时都正常。宿主内核没有 binder，这个测试没有原生对照（`devices.c` 同此）。macOS、Windows、WebAssembly 上
+只编译过。
+
 ## init 使用的文件系统
 
 `/dev` 的新目录、文件、链接和 socket 由实例共享的 tmpfs 保存，预置设备和 PTY 仍经各自的设备接口打开。`security.selinux` 随 tmpfs inode 保存，由具备 `CAP_SYS_ADMIN` 的 guest 进程写入。FD 上的扩展属性操作直接访问该 inode，硬链接、改名、解除链接和跨进程传递 FD 都不会换掉它。也支持 tmpfs 上的 `user.*` 和 `trusted.*`。标签可随 tmpfs 快照保存。VMIA 目前没有 SELinux 策略引擎。
@@ -91,6 +146,13 @@ macOS、Windows、WebAssembly 上只编译过。
 fork 出的子进程里，它的文件系统上下文（进程的，和 fork 的线程自己的）是父进程内存的副本，副本对实例共享状态的引用（挂载命名空间的 `refs`，它挂上的 tmpfs 绑定的根节点，`kernel_tmpfs_bind_reference`）是父进程持有的。子进程在 `kernel_files_after_fork_with` 里为这些上下文各取一份自己的引用（`hold_inherited`），之后它放掉的（`kernel_task_files_become_process` 放掉进程原来的上下文，umount，上下文结束）才是自己的。原先子进程放掉的是父进程的引用：Zygote 的子进程 unshare 后绑定 `/mnt/user/0` 到 `/storage/self`，再 fork 的孙进程一结束，`/mnt/user/0` 的目录节点就多减一次，最终被释放而目录项还在，槽位被下一个新文件（system_server 的 `recoverablekeystore.db`）占去，Zygote 再给 system_server 准备目录时 `fs_prepare_dir failed on /mnt/user/0`（Not a directory），system_server 起不来（`tests/linux/mount_namespace_exit.c` 第三段，L：原生通过，旧 vmia 目录变成文件，新 vmia 通过）。仍不对的：宿主进程退出或被杀时不归还它对 tmpfs 绑定根节点的引用（attach 时取的本来就是这样），这些节点不会被提前释放，只会多留到实例结束。
 
 进程结束时它的挂载命名空间在 broker 里释放（`kernel_mount_space_process_gone`），tmpfs 绑定放开对根节点的引用（`kernel_tmpfs_release_bind`）。broker 单线程地同时为各进程服务，而 worker 会拿着 tmpfs 存储的锁同步调用 broker（对象的 hold、fetch、release，`tmpfs.c` 的 `drop_object`、`handle_of`、`new_object`）：broker 这时若等那把锁，两边都不再往下走。ARM64 ReDroid 里 system_server 被杀时就这样卡住，此后所有碰 tmpfs 的进程（init、surfaceflinger、storaged……）都在锁上自旋。现在放开引用时只试一次锁（`kernel_ptable_try_lock_word`）；锁被占就把节点号放进存储里的 `deferred` 槽（64 个，`KERNEL_TMPFS_DEFERRED`），由下一个拿到锁的进程在 `locked()` 里放开（`drain_deferred`，和 `reap_mapped_nodes` 同一种"下一个拿锁的人顺手做"）。被放开的引用在那之前一直让节点保持原样，所以槽里只存节点号。64 个槽都占着时才退回等锁（没有改；同时有 64 个以上的绑定在锁被占时放开才会遇到）。存储格式因此到第 8 版。tmpfs 拿着锁调 broker 本身没有改（锁字的约定是不跨宿主调用，`process_table.h`）：要改就得在 `handle_of` 等处放锁再取，牵涉 tmpfs 的大部分路径。单元测试：`tests/core/test_tmpfs_memory.c` 的 `test_bind_release_while_locked`。
+
+后来补上的两处（13-broker.md 第 3.1 节把这条规则写成了两类锁字，并加了断言；这两处是断言在 clang 构建的 worker 上跑 check L 时找到的，都没有见过真的卡住）：
+
+- 命名空间里的 tmpfs 挂载本身（不是绑定）随命名空间释放时，broker 在 `tmp_type_unmount` 里仍然等 tmpfs 存储的锁（`shadow-mount-namespace-exit`）。
+- 挂载都是在挂载命名空间的锁（`instance->mounts->lock`）里摘掉的，而 broker 收尸时要等这把锁。worker 自己 `umount` 一个 tmpfs、或离开命名空间时，在这把锁里拿 tmpfs 的锁、放文件的对象，也就是拿着 broker 要等的锁去问 broker（`shadow-cred-filecaps` 的 umount）。
+
+现在两条路径共用 `lock_to_release`（`core/fs/tmpfs.c`）：worker 拿着 broker 会等的锁时根本不拿 tmpfs 的锁（拿到锁的人要先替别人做欠下的清理，那也会问 broker），broker 只试一次锁；做不了的留在存储里，绑定的引用进 `deferred`，挂载进 `unmounts`（16 个，`KERNEL_TMPFS_UNMOUNTS`，记挂载槽号和挂载名：到清理时槽可能已经是别的挂载的，名字对不上就什么也不做），都由下一个拿到 tmpfs 锁的进程在 `drain_deferred` 里做完，在它看任何状态之前。不拿挂载锁的路径（进程丢掉自己对已消失挂载的视图、`mount` 失败后的回退）照旧直接拿锁。槽满时仍退回原来的做法（90-known-defects.md）。存储格式到第 9 版。单元测试：`test_release_under_a_broker_word`（worker 拿着别的锁字时卸载和放绑定都留在存储里，下一次 tmpfs 操作做完；过期的记录不会退掉占了同一槽的新挂载；broker 在锁空闲时当场做，锁被占时留下）。
 
 新 worker（Windows 的 fork 子进程、任何宿主上 vfork 的 exec 记录起的 worker）收进程的描述符时，挂载的文件按挂载键找到自己的那份挂载（`kernel_files_mount_key`）：运行时挂载的键是记录号，启动挂载的是它的 mountinfo 号（每个 worker 以同样顺序建同一张启动表，号相同；以前用它在表里的下标，而运行时挂载插在较短的前缀之前，下标随进程挂过什么而变）。交接流的第一节是进程所在的挂载命名空间（`HANDOFF_MOUNTS`）：新 worker 先加入它（`kernel_mount_space_join`），接入它的运行时挂载，再收描述符和工作目录；接入时的文件系统类型拿到的是要接入的那个 `KernelFiles`，不是 `kernel_current` 的（新 worker 那时还没有当前任务）。`smoke mount-fork` 检查 fork 子进程和 exec 的新程序收到 `/dev/null` 和运行时挂载的 proc 里的文件。命名空间不由父进程替子进程预先持有：父进程在子进程加入前离开它且它再无别的进程时，子进程收不下交接（`ESTALE`）。
 

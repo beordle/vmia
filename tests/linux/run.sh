@@ -266,6 +266,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/binder_interrupt.c" -o "$out/android-binder-interrupt"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_fd_reap.c" -o "$out/android-binder-fd-reap"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_thread_files.c" -o "$out/android-clone-thread-files"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/stack_teardown.c" -o "$out/android-stack-teardown"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/thread_priority.c" -o "$out/android-thread-priority"
@@ -611,6 +612,10 @@ expect shadow-android-devices 0 timeout 30 $run --root / "$out/android-devices"
 expect shadow-ia32-android-devices 0 timeout 30 $run --root / "$out/ia32_android_devices"
 expect shadow-android-binder-interrupt 0 timeout 30 $run --root / "$out/android-binder-interrupt"
 expect shadow-android-binder-isolation 0 timeout 30 $run --root / "$out/android-binder-isolation"
+# Descriptors carried over Binder while the broker takes in the ends of orphans: no transaction
+# asks the broker with the Binder lock held, which the broker waits for as it reaps (the instance
+# stopped for good; runtime/refactor/43-android-devices.md, "在途文件与 broker").
+expect shadow-android-binder-fd-reap 0 timeout 60 $run --root / "$out/android-binder-fd-reap"
 expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/android-clone-thread-files"
 # A thread that unmaps its own stack and exits (bionic's pthread_exit): the way back from the
 # munmap writes nothing below the guest's stack pointer, or does without when it cannot.

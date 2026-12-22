@@ -157,9 +157,129 @@ and waits for the reply. Translating in the caller keeps guest ids out of the br
 safe because of rule 2: whatever host process the caller names, the broker checks it.
 
 The call waits in the host for one broker round trip. The broker never waits on a guest process
-to answer, so the wait is short and bounded; a caller that holds kernel locks may keep them, and
+to answer, so the wait is short and bounded; a caller that holds its own process's kernel locks
+may keep them (but not a lock word of the instance the broker waits for: section 3.1), and
 one in a system call that may block for other reasons brackets the whole operation with
 `kernel_block_begin`/`kernel_block_end` as usual.
+
+### 3.1 Lock words and requests: who may wait for whom
+
+"The broker never waits on a guest process" has one exception, and it decides what a member may
+hold while it asks. The broker's process maps the instance's memory and takes its lock words
+(section 8): the process table's as it serves a request (which guest process is the sender), the
+objects' for a socket request, and, as it takes in the end of a process (section 7), the word of
+everything that process could hold something under (`release_process` and `reap_released` in
+core/instance/instance_local.c: file locks, System V IPC, channels, leases, FUSE, Binder, AF_UNIX,
+shared futexes, objects, perf, the mount space, pipes, epoll, terminals, UDP). A lock word is a
+spin lock: its holder is expected to let go in a moment. On Linux the broker is one thread, which
+reaps between two requests (`serve`, host/linux/broker.c). So:
+
+> **A thread that holds a lock word the broker's process may wait for asks the broker nothing.**
+
+Otherwise the member waits for an answer while the broker waits for the word the member holds,
+and neither goes on: every other process of the instance then stops at its next request, and
+`vmia stop` never returns. It needs a process to end at that moment, so it shows once in a great
+while. It was found in Binder (43-android-devices.md, "在途文件与 broker"): a transaction's
+descriptors were taken, installed and let go of under the Binder lock, each a request (a host
+file is the broker's hold of its handle), and the broker reaped pid 1 at `vmia stop` while
+another process received a descriptor.
+
+Why the rule is the member's and not the broker's. The broker could instead reap on a thread of
+its own, as the Windows broker does in effect (the job's port and each connection have their
+threads), and that would have ended this hang too. It was not chosen as the rule because the
+words are spin locks whatever the broker does: a holder that waits for a round trip to another
+process keeps every other process of the instance spinning for it, and stalls its own host
+process's exit (`kernel_ptable_exit_begin` waits for its threads to leave their words); and
+because the requests the broker serves take words themselves, so "ask under a word" has to be
+ruled out for those in any case. One rule for all of them is the one that can be checked.
+core/instance/process_table.h has said it since the words were introduced ("never across a host
+call"); nothing checked it.
+
+Two kinds of words, so that it can be checked (core/instance/process_table.h):
+
+- An **ordinary word** (`kernel_ptable_lock_word`): the broker's process may wait for it, and its
+  holder asks nothing. This is every word but the two below.
+- A **member's word** (`kernel_ptable_lock_member_word`): state that is kept by asking the broker
+  under it, so its holder may ask, and the broker's process never waits for it. There are two:
+  a tmpfs store's lock (a file's bytes are an object the broker holds: made, fetched and let go
+  of under the store's lock, core/fs/tmpfs.c) and a socket description's status lock (the pin and
+  the export of the host socket, core/net/socket.c; only a process that has the socket open takes
+  it). The broker may *try* a member's word and leave its work for the word's next holder.
+
+The two kinds meet where mounts go. A mount leaves its last namespace under the mount space's
+lock (core/fs/mount_space.c), an ordinary word: by `umount`, by a process leaving its namespace,
+and by the broker as it reaps the last process of one. A tmpfs mount, or a bind of a tmpfs
+directory, then lets go of files, whose objects are the broker's holds, under the store's lock,
+a member's word. So there (`lock_to_release` in core/fs/tmpfs.c) a member does not take the
+store's lock at all (it holds an ordinary word: no request, and whoever takes the store's lock
+first does the others' pending work, which asks), and the broker only tries it. What is not done
+is left in the store (`KernelTmpStore.deferred` for a bind's hold, `unmounts` for a mount, by its
+name: the slot may be another mount's by then) and done by the lock's next holder
+(`drain_deferred`), before anything that holder looks at.
+
+Both halves are asserted, at every request and not only when the two would collide, so a path
+that breaks the rule fails the first time a worker that keeps its assertions runs it, instead of
+hanging one run in thousands. That is a worker built with clang or gcc (check K's two, and
+`WORKER_CC=clang sh tests/linux/run.sh`), and the core unit tests; `zig cc` defines `NDEBUG` for
+an optimized build, so the worker check L runs and the released one have no assertions. (In a
+member a failed assertion ends the process without its message: glibc's `abort` path makes a
+system call the worker's seccomp filter kills. The test fails with status 159.)
+
+- a member's request to the Linux broker asserts `kernel_ptable_may_ask_broker()`: the thread
+  holds no ordinary word (`asking` in host/linux/broker.c: the handle and socket requests, a dial,
+  an import, and the file requests of a caged worker);
+- the Linux broker's view of the process table says that it is the broker's
+  (`KernelProcessTable.broker`, set once the process only serves), and
+  `kernel_ptable_lock_member_word` asserts that the view is not that one.
+
+Not checked: the Windows broker (its requests are served on threads of their own, so a reaping
+that waits does not hold up an answer; the rule still holds for the words a request is served
+under, and nothing asserts it there), the in-process transport (a request is a call in the
+asking thread: there is no second party), and macOS (members report the deaths, the supervisor
+takes only the process table's own lock and the clipboard's, the launch database's and the
+scanout's words, and the code that holds those was read: no request under them; none of it was
+run). One breach is left, when the tmpfs store has no room for what is left in it (64 holds of
+binds, 16 mounts): the lock is then waited for (`kernel_ptable_wait_member_word`) by the broker,
+or taken by a member under the mount space's lock (90-known-defects.md).
+
+Audit of 2026-12 (what was looked at when the rule was written down). Three breaches were found
+and fixed:
+
+1. Binder took, installed and let go of a transaction's files under its lock (the hang that
+   started this; 43-android-devices.md, "在途文件与 broker").
+2. The broker waited for a tmpfs store's lock as it unmounted the tmpfs mounts of a mount
+   namespace whose last process it reaped (`tmp_type_unmount`; the bind's hold beside it already
+   only tried the lock).
+3. A member let go of a tmpfs mount's files, asking the broker, under the mount space's lock:
+   `umount` of a tmpfs, or a process leaving its namespace.
+
+2 and 3 were found by the assertions, in check L's guests run on a clang-built worker
+(`shadow-mount-namespace-exit` aborted in the broker, `shadow-cred-filecaps` ended with status
+159 at its umount); neither had been seen to hang.
+
+Read and found to keep the rule: core/net/file_right.c's callers (AF_UNIX takes a file before
+its queue's lock and installs it after, the receipt keeping the description live; a hold dropped
+under the lock is left in `KernelTransportArea.release` and let go of after it,
+core/net/transport.c), FUSE's passthrough backing ("the hold is taken first, with no lock held",
+core/fs/fuse/conn.c), perf's rings (made before the lock, released after it), shared images
+(core/task/image.c: looked up under the lock, fetched outside it), the dials and pins of
+core/net/socket.c (under the description's status lock at most, a member's word), and tmpfs's
+own operations (under its store's lock, a member's word). A worker built to log every request
+made with a word held, and every word the broker's process took, ran a ReDroid boot and stop:
+the requests under a word were tmpfs's (the store's lock), the export of a socket for
+SCM_RIGHTS (the status lock) and Binder's three, and the broker took neither of the first two
+words there.
+
+Run with the fixes: check L's guests on a clang-built worker, assertions live, with no assertion
+failing (`shadow-overlay` and `shadow-immutable-overlay` fail on such a worker, with and without
+this change: `overlay-path-chmod`, EBADF); check L on the zig-built worker; ReDroid boots with
+`vmia stop` on the zig-built worker (43-android-devices.md). A ReDroid boot on the clang-built
+worker told nothing: the script that drives it waited on its first `vmia exec` (the descriptors
+of 90-known-defects.md, "The streams of `vmia exec`").
+
+Not looked into: `fuse_type_unmount` sends FUSE_DESTROY to the daemon from under the mount
+space's lock (core/fs/fuse/conn.c, `kernel_fuse_conn_unmount`), which is no request to the broker
+but may be a wait under a lock word.
 
 ## 4. How a member reaches the broker
 

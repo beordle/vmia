@@ -72,9 +72,10 @@ enum {
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 8,
+    KERNEL_TMPFS_VERSION = 9,
     // Releases of bind mounts' roots that wait for the store's lock (kernel_tmpfs_release_bind).
     KERNEL_TMPFS_DEFERRED = 64,
+    KERNEL_TMPFS_UNMOUNTS = 16,
     KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
     KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
@@ -179,6 +180,14 @@ typedef struct KernelTmpStore {
     // held the lock: the next to take the lock unrefs it (tmpfs.c, drain_deferred).
     _Atomic uint32_t deferred_pending;
     _Atomic uint32_t deferred[KERNEL_TMPFS_DEFERRED];
+    // The same for a mount whose record left its last mount namespace while another process held
+    // the lock (tmpfs.c, tmp_type_unmount): the next to take the lock retires it, if it is still
+    // the mount of that name. state: 0 free, 1 being written, 2 to do.
+    struct {
+        _Atomic uint32_t state;
+        uint32_t key;
+        char name[KERNEL_TMPFS_MOUNT_NAME];
+    } unmounts[KERNEL_TMPFS_UNMOUNTS];
     uint64_t next_ino, next_object, next_mount;
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];

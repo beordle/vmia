@@ -57,7 +57,10 @@ enum {
     BINDER_TYPE_FDA = (uint32_t)'f' << 24 | (uint32_t)'d' << 16 | (uint32_t)'a' << 8 | 0x85u,
     BINDER_BUFFER_HAS_PARENT = 1,
     TF_ONE_WAY = 1, TF_ACCEPT_FDS = 0x10, TF_CLEAR_BUF = 0x20, FLAT_ACCEPTS_FDS = 0x100,
-    TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED,
+    // TX_TAKING: its sender is taking the files it carries, before it is queued. TX_INSTALLING:
+    // its receiver is installing them, before it is delivered. TX_RETIRED: ended, its files not
+    // let go of yet ("Files in flight", below).
+    TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED, TX_TAKING, TX_INSTALLING, TX_RETIRED,
     PROC_MAPPED = 1,
     NODE_HAS_WEAK = 1, NODE_HAS_STRONG = 2, NODE_PENDING_WEAK = 4, NODE_PENDING_STRONG = 8,
     DEATH_ARMED = 1, DEATH_QUEUED, DEATH_DELIVERED, DEATH_CLEAR_QUEUED,
@@ -133,11 +136,54 @@ static void wake_proc(KernelBinder *binder, uint32_t proc) {
     binder->wake_pending[slot / 64] |= UINT64_C(1) << (slot % 64);
 }
 
+// Files in flight. The Binder lock is one of the words the instance's broker waits for (as it
+// reaps a process: kernel_binder_process_gone), and taking a file from a descriptor, installing
+// one and letting go of one all ask the broker (a host file is the broker's hold of its handle).
+// So none of it happens under the lock (core/instance/process_table.h, kernel_ptable_may_ask_broker):
+// a thread that waited for the broker's answer with the lock held, while the broker waited for
+// the lock, would wait for good, and the instance with it. A transaction's files change hands
+// under the lock and are worked on outside it, as Linux queues a transaction's descriptors
+// (binder_txn_fd_fixup) and installs them in the receiving task, outside the locks of the send:
+//   - its sender takes them between two holds of the lock, the transaction TX_TAKING in between:
+//     a slot nobody else delivers, which the end of its target only empties (orphan_taking);
+//   - its receiver installs them the same way, the transaction TX_INSTALLING: off every list, and
+//     still the owner of the files, which the receiver has only a copy of until it is delivered;
+//   - a transaction that ends with files (its target gone, its delivery failed) is TX_RETIRED,
+//     and whoever lets go of the lock lets go of the files after it.
+// A file is let go of at most once: it leaves the shared records, under the lock, before the
+// thread that took it out lets go of it. A process killed in between leaves that file held
+// until the instance ends (refactor/90-known-defects.md).
+static void drain_retired(Instance *instance) {
+    KernelBinder *binder = instance->binder;
+    for (;;) {
+        KernelBinderFd files[KERNEL_BINDER_FDS];
+        unsigned count = 0;
+        kernel_ptable_lock_word(instance->processes, &binder->lock);
+        uint32_t slot = binder->retired;
+        if (slot) {
+            KernelBinderTransaction *tx = &binder->transactions[slot - 1];
+            binder->retired = tx->link.next;
+            count = tx->fd_count;
+            memcpy(files, tx->fds, count * sizeof(*files));
+            tx->fd_count = 0;
+            tx->link = (KernelBinderLink){0};
+            tx->state = 0;
+            binder->transaction_live[(slot - 1) / 64] &= ~(UINT64_C(1) << ((slot - 1) & 63));
+        }
+        kernel_ptable_unlock_word(&binder->lock);
+        if (!slot) return;
+        for (unsigned i = 0; i < count; ++i) kernel_file_right_release(instance, &files[i].right);
+    }
+}
+
 static void unlock(Instance *instance) {
     KernelBinder *binder = instance->binder;
     uint64_t pending[(KERNEL_BINDER_PROCS + 63) / 64];
     memcpy(pending, binder->wake_pending, sizeof(pending));
     memset(binder->wake_pending, 0, sizeof(pending));
+    // Looked at under the lock: what this hold retired, and what a process that died before it
+    // could drain left.
+    int retired = binder->retired != 0;
     kernel_ptable_unlock_word(&binder->lock);
     // Never enter a wait queue with the Binder lock held. Readers register
     // before rechecking under the lock, so coalescing per endpoint is safe.
@@ -148,6 +194,7 @@ static void unlock(Instance *instance) {
                 record_ipc(kernel_current, REC_BINDER_NOTIFY, slot + 1, 0, 0, 0, 0, 0, 0, 0);
             kernel_wake_notify(instance->wake, &binder->changed[slot], GUEST_EVENT_IN);
         }
+    if (retired) drain_retired(instance);
 }
 
 // Called with the Binder lock. The shared ring is the trace sink for every
@@ -826,11 +873,6 @@ static KernelBinderNode *lookup_node(KernelBinder *binder, uint32_t owner, uint6
     return NULL;
 }
 
-static void release_rights(Instance *instance, KernelBinderTransaction *tx) {
-    for (unsigned i = 0; i < tx->fd_count; ++i) kernel_file_right_release(instance, &tx->fds[i].right);
-    tx->fd_count = 0;
-}
-
 // The calling process's descriptors and mounts, where a file is taken from or installed.
 static KernelFilePlace file_place(Instance *instance, GuestSockets *sockets) {
     KernelTask *task = kernel_current;
@@ -841,29 +883,60 @@ static KernelFilePlace file_place(Instance *instance, GuestSockets *sockets) {
     return (KernelFilePlace){.instance = instance, .sockets = sockets, .unix_view = instance->unix_sockets};
 }
 
-// A descriptor the transaction carries, as SCM_RIGHTS would carry it: the file is taken from the
-// sender now and held by the transaction (Linux's binder_translate_fd takes the struct file).
-static int hold_fd(BinderFile *file, KernelBinderTransaction *tx, uint32_t offset, int fd, int array) {
-    if (tx->fd_count == KERNEL_BINDER_FDS) return -LINUX_EMFILE;
+// The descriptors a transaction being sent carries, from its parcel (queue_transaction) until
+// their files are the transaction's (commit_transaction): the sender's own, on its stack.
+typedef struct {
+    uint32_t slot;      // the transaction's, plus one; 0: nothing waits for its files
+    uint64_t token;     // its sequence while it is TX_TAKING
+    uint64_t parent;    // a reply's request, by its sequence
+    unsigned count, taken;
+    struct {
+        int32_t fd;
+        uint32_t offset;
+        uint8_t array;
+    } wanted[KERNEL_BINDER_FDS];
+    KernelFileRight rights[KERNEL_BINDER_FDS]; // the first `taken`: held by this thread
+} BinderSend;
+
+// A descriptor the transaction carries: noted under the lock, taken once the lock is let go of.
+static int note_fd(BinderSend *send, uint32_t offset, int fd, int array) {
+    if (send->count == KERNEL_BINDER_FDS) return -LINUX_EMFILE;
+    send->wanted[send->count].fd = fd;
+    send->wanted[send->count].offset = offset;
+    send->wanted[send->count++].array = (uint8_t)!!array;
+    return 0;
+}
+
+// Takes the noted descriptors' files, as SCM_RIGHTS would carry them: each is taken from the
+// sender now and held for the transaction (Linux's binder_translate_fd takes the struct file).
+// Without the lock. 0, or the first one's error, with those before it still held (send->taken).
+static int take_files(BinderFile *file, BinderSend *send) {
     Instance *instance = file->instance;
     GuestSockets sockets;
     const KernelFilePlace place = file_place(instance, &sockets);
-    GuestFileDescription *description = guest_fd_acquire(sockets.files, fd);
-    if (!description) return -LINUX_EBADF;
-    KernelBinderFd carried = {.offset = offset, .array = !!array};
-    int keep;
-    int status = kernel_file_right_take(&place, description, &carried.right, &keep);
-    if (!status) {
-        status = kernel_file_right_hold(instance, &carried.right);
-        if (status) kernel_file_right_untake(instance, &carried.right);
+    for (; send->taken < send->count; ++send->taken) {
+        GuestFileDescription *description = guest_fd_acquire(sockets.files, send->wanted[send->taken].fd);
+        if (!description) return -LINUX_EBADF;
+        KernelFileRight *right = &send->rights[send->taken];
+        int keep;
+        int status = kernel_file_right_take(&place, description, right, &keep);
+        if (!status) {
+            status = kernel_file_right_hold(instance, right);
+            if (status) kernel_file_right_untake(instance, right);
+        }
+        guest_file_release(description);
+        if (status) return status;
     }
-    guest_file_release(description);
-    if (!status) tx->fds[tx->fd_count++] = carried;
-    return status;
+    return 0;
+}
+
+// Lets go of the files the send still holds: those of a transaction that was not queued.
+static void drop_files(BinderFile *file, BinderSend *send) {
+    while (send->taken) kernel_file_right_release(file->instance, &send->rights[--send->taken]);
 }
 
 static int translate_object(BinderFile *file, KernelBinderTransaction *tx, BinderObject *object, uint32_t offset,
-                            int accept_fds) {
+                            int accept_fds, BinderSend *send) {
     KernelBinder *binder = file->instance->binder;
     uint32_t id;
     int weak, exported = 0;
@@ -885,7 +958,7 @@ static int translate_object(BinderFile *file, KernelBinderTransaction *tx, Binde
         break;
     }
     case BINDER_TYPE_FD:
-        return accept_fds ? hold_fd(file, tx, offset, (int32_t)object->value, 0) : -LINUX_EPERM;
+        return accept_fds ? note_fd(send, offset, (int32_t)object->value, 0) : -LINUX_EPERM;
     default:
         return -LINUX_EOPNOTSUPP;
     }
@@ -922,7 +995,8 @@ static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t pro
 
 static int sync_request(const KernelBinderTransaction *tx) { return !tx->one_way && !tx->response_to; }
 
-static int in_flight(uint8_t state) { return state == TX_QUEUED || state == TX_DELIVERED; }
+// Sent and not yet answered or ended: on a list, with its receiver, or between the two.
+static int in_flight(uint8_t state) { return state == TX_QUEUED || state == TX_INSTALLING || state == TX_DELIVERED; }
 
 // One-way calls to a node, or to the context manager's handle, wait in its asynchronous queue
 // while another one is queued or its buffer is live (Linux's has_async_transaction): the node's,
@@ -944,7 +1018,8 @@ static void queue_work(KernelBinder *binder, KernelBinderTransaction *tx) {
         work_insert(binder, thread_list(binder, thread), ref);
         return;
     }
-    if (tx->one_way) {
+    // The one that keeps the queue busy goes back where it was (a delivery that did not end).
+    if (tx->one_way && !tx->async_holder) {
         uint8_t *busy = async_busy(binder, tx);
         if (*busy) {
             uint32_t list = tx->node ? BINDER_REF(LIST_NODE_ASYNC, tx->node - 1) : BINDER_REF(LIST_PROC_ASYNC, tx->to - 1);
@@ -1026,6 +1101,16 @@ static void transaction_state(KernelBinder *binder, KernelBinderTransaction *tx,
         KernelBinderThread *thread = thread_of(binder, tx->to, tx->to_tid, 0);
         assert(thread); // the reader's own (read_available)
         if (thread) work_insert(binder, BINDER_REF(LIST_INCOMING, (uint32_t)(thread - binder->threads)), tx_ref(binder, tx));
+    } else if (!state && tx->fd_count) {
+        // It ended with files in flight: they are all that is left of it, and its slot is not
+        // free until they are let go of, after the lock (drain_retired).
+        uint8_t count = tx->fd_count;
+        memset(tx, 0, offsetof(KernelBinderTransaction, fds));
+        tx->fd_count = count;
+        tx->state = TX_RETIRED;
+        tx->link.next = binder->retired;
+        binder->retired = index + 1;
+        binder->transaction_live[index / 64] |= bit;
     }
 }
 
@@ -1175,7 +1260,7 @@ static int copy_buffer(KernelBinder *binder, KernelBinderTransaction *tx, const 
 }
 
 static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t index, uint64_t offset,
-                         int accept_fds) {
+                         int accept_fds, BinderSend *send) {
     BinderFdArray array;
     KernelBinder *binder = file->instance->binder;
     unsigned char *payload = transaction_payload(binder, tx);
@@ -1185,7 +1270,7 @@ static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t
     BinderBuffer parent;
     if (buffer_at(binder, tx, array.parent, &parent) || array.parent_offset > parent.length ||
         array.num_fds > (parent.length - array.parent_offset) / sizeof(int32_t) ||
-        array.num_fds > (uint64_t)(KERNEL_BINDER_FDS - tx->fd_count))
+        array.num_fds > (uint64_t)(KERNEL_BINDER_FDS - send->count))
         return -LINUX_EINVAL;
     uint64_t at = parent.buffer + array.parent_offset;
     if (at > KERNEL_BINDER_PAYLOAD || array.num_fds > (KERNEL_BINDER_PAYLOAD - at) / sizeof(int32_t))
@@ -1194,14 +1279,20 @@ static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t
         int32_t fd;
         uint32_t position = (uint32_t)(at + i * sizeof(fd));
         memcpy(&fd, payload + position, sizeof(fd));
-        int error = hold_fd(file, tx, position, fd, 1);
+        int error = note_fd(send, position, fd, 1);
         if (error) return error;
     }
     return 0;
 }
 
+static int finish_send(BinderFile *file, KernelBinderTransaction *tx, KernelBinderTransaction *pending, int reply,
+                       int error, BinderSend *send);
+
+// Parses and translates the transaction into a slot and, unless it carries descriptors, queues
+// it. With descriptors it is left TX_TAKING and send->slot says so: the caller takes their files
+// without the lock (take_files) and then ends the send (commit_transaction).
 static int queue_transaction(BinderFile *file, const GuestMemory *memory, const BinderTransaction *data, int reply,
-                             uint64_t extra) {
+                             uint64_t extra, BinderSend *send) {
     Instance *instance = file->instance;
     KernelBinder *binder = instance->binder;
     int32_t tid = kernel_current->tid;
@@ -1334,10 +1425,10 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
             previous = offset + sizeof(BinderBuffer);
         } else if (object.type == BINDER_TYPE_FDA) {
             error = data->data_size - offset < sizeof(BinderFdArray) ? -LINUX_EINVAL
-                         : copy_fd_array(file, tx, i, offset, accept_fds);
+                         : copy_fd_array(file, tx, i, offset, accept_fds, send);
             previous = offset + sizeof(BinderFdArray);
         } else {
-            error = translate_object(file, tx, &object, (uint32_t)offset, accept_fds);
+            error = translate_object(file, tx, &object, (uint32_t)offset, accept_fds, send);
             memcpy(payload + offset, &object, sizeof(object));
             previous = offset + sizeof(object);
         }
@@ -1347,6 +1438,28 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         tx->target_held = 1;
         change_local_ref(binder, &binder->nodes[node - 1], 1, 1, 0);
     }
+    if (!error && send->count) {
+        // Its files first, without the lock. Until then the slot is the sender's alone, known by
+        // a sequence of its own.
+        tx->sequence = ++binder->sequence;
+        send->slot = (uint32_t)(tx - binder->transactions) + 1;
+        send->token = tx->sequence;
+        send->parent = pending ? pending->sequence : 0;
+        transaction_state(binder, tx, TX_TAKING);
+        return 0;
+    }
+    return finish_send(file, tx, pending, reply, error, send);
+}
+
+// The end of a send, with the lock: the transaction joins its lists and its files become its
+// own, or it fails and the sender is told. `error`: what failed before.
+static int finish_send(BinderFile *file, KernelBinderTransaction *tx, KernelBinderTransaction *pending, int reply,
+                       int error, BinderSend *send) {
+    Instance *instance = file->instance;
+    KernelBinder *binder = instance->binder;
+    int32_t tid = kernel_current->tid;
+    uint32_t to = tx->to, node = tx->node;
+    KernelBinderProc *receiver = &binder->procs[to - 1];
     // The threads whose lists it joins: the receiving thread's todo, and the sender's count of
     // requests awaiting a reply.
     KernelBinderThread *sender = NULL;
@@ -1358,12 +1471,17 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, tx->code,
                     error, 0, tx->data_size, tx->offsets_size);
         release_buffer_refs(binder, tx);
-        release_rights(instance, tx);
         release_allocation(binder, tx);
         tx->buffer_reserved = 0;
+        if (tx->state) transaction_state(binder, tx, 0); // the files it would carry stay the sender's (drop_files)
         if (reply) fail_pending_reply(binder, pending);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
+    for (unsigned i = 0; i < send->taken; ++i)
+        tx->fds[i] = (KernelBinderFd){.right = send->rights[i], .offset = send->wanted[i].offset,
+                                      .array = send->wanted[i].array};
+    tx->fd_count = (uint8_t)send->taken;
+    send->taken = 0;
     tx->sequence = ++binder->sequence;
     tx->parent_sequence = pending ? pending->sequence : 0;
     tx->from_thread = sender ? (uint32_t)(sender - binder->threads) + 1 : 0;
@@ -1377,6 +1495,37 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
                 file->id, to, node, tx->code, 0, tx->sequence, tx->data_size, tx->offsets_size);
     if (reply) finish_request(binder, pending);
     return 0;
+}
+
+// What a transaction whose sender is still taking its files loses when its target, or the thread
+// it was for, goes: all but the slot, which stays the sender's to end (commit_transaction).
+static void orphan_taking(KernelBinder *binder, KernelBinderTransaction *tx) {
+    release_buffer_refs(binder, tx);
+    release_allocation(binder, tx);
+    tx->buffer_reserved = 0;
+    tx->to = 0;
+    tx->to_tid = 0;
+}
+
+// Ends the send of the transaction the caller left TX_TAKING, with the lock taken again:
+// `error` is what taking its files came to.
+static int commit_transaction(BinderFile *file, int reply, int error, BinderSend *send) {
+    KernelBinder *binder = file->instance->binder;
+    int32_t tid = kernel_current->tid;
+    KernelBinderTransaction *tx = &binder->transactions[send->slot - 1];
+    // The sender's endpoint was closed under it, and the slot with it: nobody is left to tell.
+    if (tx->state != TX_TAKING || tx->sequence != send->token || tx->from != file->id) return 0;
+    KernelBinderTransaction *pending = reply ? pending_reply(binder, file->id, tid) : NULL;
+    if (pending && pending->sequence != send->parent) pending = NULL;
+    if (!tx->to) {
+        // Its target went meanwhile (orphan_taking).
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, tx->node, tx->code, -LINUX_ESRCH, 0, 0, 0);
+        transaction_state(binder, tx, 0);
+        if (pending) finish_request(binder, pending);
+        return post(binder, file->id, tid, BR_DEAD_REPLY, 0, 0);
+    }
+    if (!error && reply && !pending) error = -LINUX_EINVAL;
+    return finish_send(file, tx, pending, reply, error, send);
 }
 
 static void free_buffer(BinderFile *file, uint64_t address) {
@@ -1408,9 +1557,13 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
          i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *tx = &binder->transactions[i];
         if (tx->to != proc || tx->to_tid != tid) continue;
+        if (tx->state == TX_TAKING) {
+            orphan_taking(binder, tx); // its sender hears of it as it ends the send
+            continue;
+        }
         if (!tx->response_to && !tx->one_way && tx->state != TX_REPLIED && tx->from)
             post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
-        release_rights(instance, tx);
+        // Its files, if it was not delivered, go with its slot (transaction_state).
         if (!tx->buffer_live) {
             release_buffer_refs(binder, tx);
             release_allocation(binder, tx);
@@ -1444,18 +1597,11 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
     thread_release(binder, thread);
 }
 
-static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, const void *data) {
+static int command(BinderFile *file, uint32_t code, const void *data) {
     KernelBinder *binder = file->instance->binder;
     int32_t tid = kernel_current->tid;
     uint64_t address;
     switch (code) {
-    case BC_TRANSACTION: case BC_REPLY: case BC_TRANSACTION_SG: case BC_REPLY_SG: {
-        BinderTransaction tx;
-        uint64_t extra = 0;
-        memcpy(&tx, data, sizeof(tx));
-        if (word_size(code) > sizeof(tx)) memcpy(&extra, (const unsigned char *)data + sizeof(tx), sizeof(extra));
-        return queue_transaction(file, memory, &tx, code == BC_REPLY || code == BC_REPLY_SG, extra);
-    }
     case BC_FREE_BUFFER:
         memcpy(&address, data, sizeof(address));
         free_buffer(file, address);
@@ -1558,6 +1704,34 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
     }
 }
 
+// BC_TRANSACTION, BC_REPLY and their _SG forms: one hold of the lock, or, for a transaction that
+// carries descriptors, two with the taking of their files between them ("Files in flight").
+static int transact(BinderFile *file, const GuestMemory *memory, uint32_t code, const void *data,
+                    const BinderWriteRead *io) {
+    BinderTransaction tx;
+    uint64_t extra = 0;
+    memcpy(&tx, data, sizeof(tx));
+    if (word_size(code) > sizeof(tx)) memcpy(&extra, (const unsigned char *)data + sizeof(tx), sizeof(extra));
+    int reply = code == BC_REPLY || code == BC_REPLY_SG;
+    Instance *instance = file->instance;
+    BinderSend send;
+    send.slot = 0;
+    send.count = send.taken = 0;
+    lock(instance);
+    int error = queue_transaction(file, memory, &tx, reply, extra, &send);
+    if (send.slot) {
+        unlock(instance);
+        int taken = take_files(file, &send);
+        lock(instance);
+        error = commit_transaction(file, reply, taken, &send);
+    }
+    if (error) trace_event(instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                           code, error, 0, io->write_consumed, io->write_size);
+    unlock(instance);
+    drop_files(file, &send);
+    return error;
+}
+
 static int write_commands(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io) {
     unsigned char payload[72];
     while (io->write_consumed < io->write_size) {
@@ -1569,11 +1743,16 @@ static int write_commands(BinderFile *file, const GuestMemory *memory, BinderWri
         uint32_t size = word_size(code);
         if (size > sizeof(payload) || available - sizeof(code) < size) goto invalid_command;
         if (size && guest_copy_in(memory, address + sizeof(code), payload, size)) goto bad_command_address;
-        lock(file->instance);
-        int error = command(file, memory, code, payload);
-        if (error) trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
-                               code, error, 0, io->write_consumed, io->write_size);
-        unlock(file->instance);
+        int error;
+        if (code == BC_TRANSACTION || code == BC_REPLY || code == BC_TRANSACTION_SG || code == BC_REPLY_SG) {
+            error = transact(file, memory, code, payload, io);
+        } else {
+            lock(file->instance);
+            error = command(file, code, payload);
+            if (error) trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                                   code, error, 0, io->write_consumed, io->write_size);
+            unlock(file->instance);
+        }
         if (error) return error;
         io->write_consumed += sizeof(code) + size;
         continue;
@@ -1622,11 +1801,61 @@ static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size
     return UINT64_MAX;
 }
 
-static int receive_fd(BinderFile *file, const KernelBinderFd *carried) {
+// The files of a transaction being received, between its leaving its list (TX_INSTALLING) and
+// its delivery: the receiver's copy of them and the descriptors it made, on its stack.
+typedef struct {
+    uint32_t slot;    // the transaction's, plus one
+    uint64_t token;   // its sequence
+    int32_t to_tid;   // the thread it was queued for, which it goes back to if it is not delivered
+    unsigned count, installed;
+    int error;        // what installing came to
+    int release;      // delivered: the files are this thread's to let go of
+    KernelBinderFd files[KERNEL_BINDER_FDS];
+    int descriptors[KERNEL_BINDER_FDS];
+} BinderInstall;
+
+// Takes the transaction off its list for the calling thread, which installs its files without
+// the lock and then delivers it (deliver). The transaction keeps the files.
+static void begin_install(BinderFile *file, KernelBinderTransaction *tx, BinderInstall *install) {
+    KernelBinder *binder = file->instance->binder;
+    install->slot = (uint32_t)(tx - binder->transactions) + 1;
+    install->token = tx->sequence;
+    install->to_tid = tx->to_tid;
+    install->count = tx->fd_count;
+    install->installed = 0;
+    install->error = 0;
+    memcpy(install->files, tx->fds, tx->fd_count * sizeof(tx->fds[0]));
+    transaction_state(binder, tx, TX_INSTALLING);
+    tx->to_tid = kernel_current->tid; // its end, if this thread's comes first (thread_exit)
+}
+
+// Without the lock: a descriptor of the calling process for each file, as far as they install.
+static void install_files(BinderFile *file, BinderInstall *install) {
     GuestSockets sockets;
     const KernelFilePlace place = file_place(file->instance, &sockets);
-    int hold_taken;
-    return kernel_file_right_install(&place, &carried->right, GUEST_FD_CLOEXEC, 0, &hold_taken);
+    while (install->installed < install->count) {
+        int hold_taken;
+        int fd = kernel_file_right_install(&place, &install->files[install->installed].right, GUEST_FD_CLOEXEC, 0,
+                                           &hold_taken);
+        if (fd < 0) {
+            install->error = fd;
+            return;
+        }
+        install->descriptors[install->installed++] = fd;
+    }
+}
+
+static void close_installed(BinderInstall *install) {
+    GuestFdTable *table = kernel_task_files(kernel_current)->table;
+    while (install->installed) guest_fd_close(table, install->descriptors[--install->installed]);
+}
+
+// The transaction the install began with, if it is still that one: its receiver's endpoint, or
+// the receiving thread, may have ended meanwhile, and its slot with it.
+static KernelBinderTransaction *installing(BinderFile *file, const BinderInstall *install) {
+    assert(install->slot && install->slot <= KERNEL_BINDER_TRANSACTIONS); // begin_install's
+    KernelBinderTransaction *tx = &file->instance->binder->transactions[install->slot - 1];
+    return tx->state == TX_INSTALLING && tx->sequence == install->token && tx->to == file->id ? tx : NULL;
 }
 
 static int32_t sender_pid(const BinderFile *file, const KernelBinderTransaction *tx) {
@@ -1650,22 +1879,39 @@ static void fixup_buffers(KernelBinder *binder, const KernelBinderTransaction *t
     }
 }
 
-static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address, KernelBinderTransaction *tx) {
+// Whether the receiver's mapping has the room the transaction reserved in it.
+static int deliverable(const BinderFile *file, const KernelBinderTransaction *tx) {
+    uint64_t length = buffer_size(tx), at = tx->buffer_offset;
+    return file->view && tx->buffer_reserved && at <= file->size && length <= file->size - at;
+}
+
+// The transaction is not delivered now (the reader's memory would not take it): it goes back to
+// the list it came from, for the next read.
+static void requeue(KernelBinder *binder, KernelBinderTransaction *tx, const BinderInstall *install) {
+    tx->to_tid = install->to_tid;
+    transaction_state(binder, tx, TX_QUEUED);
+    wake_proc(binder, tx->to);
+}
+
+// Delivers the transaction to the calling thread. `install`: the descriptors made of its files
+// (begin_install, install_files), for one that carries any; NULL for one that carries none.
+static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address, KernelBinderTransaction *tx,
+                   BinderInstall *install) {
     KernelBinder *binder = file->instance->binder;
     uint32_t code = tx->response_to ? BR_REPLY : BR_TRANSACTION;
     unsigned char output[sizeof(code) + sizeof(BinderTransaction)];
     int32_t tid = kernel_current->tid;
     uint64_t length = buffer_size(tx), at = tx->buffer_offset;
-    if (!file->view || !tx->buffer_reserved || at > file->size || length > file->size - at) {
+    if (!deliverable(file, tx)) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, tx->from, tx->node,
                     tx->code, -LINUX_ENOSPC, tx->sequence, length, file->size);
+        if (install) close_installed(install);
         if (!tx->one_way && !tx->response_to && tx->from)
             post(binder, tx->from, tx->from_tid, BR_FAILED_REPLY, 0, 0);
         release_buffer_refs(binder, tx);
-        release_rights(file->instance, tx);
         release_allocation(binder, tx);
         tx->buffer_reserved = 0;
-        transaction_state(binder, tx, 0);
+        transaction_state(binder, tx, 0); // its files with it
         code = BR_FAILED_REPLY;
         return guest_copy_out(memory, address, &code, sizeof(code)) ? -LINUX_EFAULT : (int)sizeof(code);
     }
@@ -1687,51 +1933,49 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     };
     memcpy(output, &code, sizeof(code));
     memcpy(output + sizeof(code), &data, sizeof(data));
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(output), GUEST_WRITE) != sizeof(output))
-        return -LINUX_EFAULT;
-    unsigned char *view = file->view + at;
-    if (tx->data_size || tx->offsets_size) memcpy(view, transaction_payload(binder, tx), (size_t)length);
-    else memset(view, 0, (size_t)length);
-    fixup_buffers(binder, tx, view, data.data);
-    int descriptors[KERNEL_BINDER_FDS], error = 0;
-    unsigned installed = 0;
-    while (installed < tx->fd_count) {
-        const KernelBinderFd *right = &tx->fds[installed];
-        int fd = receive_fd(file, right);
-        if (fd < 0) {
-            error = fd;
-            break;
-        }
-        descriptors[installed++] = fd;
-        if (right->array) {
-            int32_t value = fd;
-            memcpy(view + right->offset, &value, sizeof(value));
-        } else {
-            uint64_t value = (uint32_t)fd;
-            memcpy(view + right->offset + offsetof(BinderObject, value), &value, sizeof(value));
-        }
-    }
+    assert(install || !tx->fd_count); // files are installed first, without the lock (read_one)
+    int error = install ? install->error : 0;
+    if (!error && guest_memory_prefix(memory, (GuestAddress){address}, sizeof(output), GUEST_WRITE) != sizeof(output))
+        error = -LINUX_EFAULT;
     if (!error) {
+        unsigned char *view = file->view + at;
+        if (tx->data_size || tx->offsets_size) memcpy(view, transaction_payload(binder, tx), (size_t)length);
+        else memset(view, 0, (size_t)length);
+        fixup_buffers(binder, tx, view, data.data);
+        for (unsigned i = 0; install && i < install->installed; ++i) {
+            const KernelBinderFd *right = &install->files[i];
+            if (right->array) {
+                int32_t value = install->descriptors[i];
+                memcpy(view + right->offset, &value, sizeof(value));
+            } else {
+                uint64_t value = (uint32_t)install->descriptors[i];
+                memcpy(view + right->offset + offsetof(BinderObject, value), &value, sizeof(value));
+            }
+        }
         host_memory_publish(file->backing, at, length);
         error = guest_copy_out(memory, address, output, sizeof(output));
     }
     if (error) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, tx->from, tx->node,
                     tx->code, error, tx->sequence, 0, 0);
-        GuestFdTable *table = kernel_task_files(kernel_current)->table;
-        while (installed) guest_fd_close(table, descriptors[--installed]);
-        if (error == -LINUX_EFAULT) return error;
+        if (install) close_installed(install);
+        if (error == -LINUX_EFAULT) {
+            if (install) requeue(binder, tx, install);
+            return error;
+        }
         if (!tx->one_way && !tx->response_to && tx->from)
             post(binder, tx->from, tx->from_tid, BR_FAILED_REPLY, 0, 0);
         release_buffer_refs(binder, tx);
-        release_rights(file->instance, tx);
         release_allocation(binder, tx);
         tx->buffer_reserved = 0;
-        transaction_state(binder, tx, 0);
+        transaction_state(binder, tx, 0); // its files with it
         code = BR_FAILED_REPLY;
         return guest_copy_out(memory, address, &code, sizeof(code)) ? -LINUX_EFAULT : (int)sizeof(code);
     }
-    release_rights(file->instance, tx);
+    // Its files are the receiver's descriptors now: what the transaction held of them is the
+    // caller's to let go of, once the lock is.
+    if (install) install->release = 1;
+    tx->fd_count = 0;
     tx->buffer_live = 1;
     tx->to_tid = tid;
     transaction_state(binder, tx, TX_DELIVERED);
@@ -1813,8 +2057,12 @@ static int read_node(BinderFile *file, const GuestMemory *memory, uint64_t addre
     return (int)size;
 }
 
+// read_one's answer for a transaction that carries files: it left its list (begin_install), and
+// the caller installs them without the lock and delivers it (read_available). No errno.
+enum { READ_INSTALL = -(1 << 20) };
+
 static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io,
-                    int *transaction, int *allow_proc) {
+                    int *transaction, int *allow_proc, BinderInstall *install) {
     KernelBinder *binder = file->instance->binder;
     uint32_t work = ready_work(file, allow_proc);
     uint64_t address = io->read_buffer + io->read_consumed;
@@ -1850,7 +2098,12 @@ static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead
     }
     KernelBinderTransaction *tx = &binder->transactions[index];
     if (available < sizeof(uint32_t) + sizeof(BinderTransaction)) return -LINUX_ENOSPC;
-    int result = deliver(file, memory, address, tx);
+    // One that cannot be delivered fails as it is, its files never installed.
+    if (tx->fd_count && deliverable(file, tx)) {
+        begin_install(file, tx, install);
+        return READ_INSTALL;
+    }
+    int result = deliver(file, memory, address, tx, NULL);
     if (result > 0) *transaction = 1;
     return result;
 }
@@ -1874,9 +2127,28 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
     }
     set_waiting(binder, thread, 0);
     thread->parked = 0;
+    BinderInstall install = {0}; // begin_install fills it, for a transaction with files
     while (io->read_size - io->read_consumed >= sizeof(uint32_t)) {
         int transaction = 0;
-        result = read_one(file, memory, io, &transaction, &allow_proc);
+        result = read_one(file, memory, io, &transaction, &allow_proc, &install);
+        if (result == READ_INSTALL) {
+            // Its files become descriptors without the lock ("Files in flight").
+            unlock(file->instance);
+            install_files(file, &install);
+            lock(file->instance);
+            KernelBinderTransaction *tx = installing(file, &install);
+            thread = thread_of(binder, file->id, kernel_current->tid, 1);
+            if (!tx || !thread) {
+                // The endpoint was closed meanwhile (or no thread record is left): the
+                // transaction ended, or ends with it.
+                close_installed(&install);
+                result = thread ? -LINUX_EAGAIN : -LINUX_ENOSPC;
+                if (!thread) break;
+                continue;
+            }
+            result = deliver(file, memory, io->read_buffer + io->read_consumed, tx, &install);
+            if (result > 0) transaction = 1;
+        }
         if (result <= 0) break;
         io->read_consumed += (uint64_t)result;
         delivered = 1;
@@ -1917,6 +2189,8 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         thread->parked = armed;
     }
     unlock(file->instance);
+    if (install.release)
+        for (unsigned i = 0; i < install.count; ++i) kernel_file_right_release(file->instance, &install.files[i].right);
     if (result == -LINUX_EFAULT) return result;
     if (delivered) return 0;
     if (!result) return 0;
@@ -2125,20 +2399,27 @@ static void close_endpoint(Instance *instance, uint32_t id) {
     for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
         KernelBinderTransaction *tx = &binder->transactions[i];
         if (!tx->state) continue;
+        if (tx->state == TX_RETIRED) continue; // nobody's: only its files are left
+        if (tx->state == TX_TAKING && tx->from != id) {
+            // Its sender is taking its files and ends the send itself: with BR_DEAD_REPLY.
+            if (tx->to == id) orphan_taking(binder, tx);
+            continue;
+        }
+        // Its files, where it holds any, go with its slot (transaction_state).
         if (tx->to == id) {
             if (tx->from && tx->from != id && !tx->response_to && !tx->one_way && tx->state != TX_REPLIED)
                 post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
             release_buffer_refs(binder, tx);
-            release_rights(instance, tx);
             release_allocation(binder, tx);
             tx->buffer_reserved = 0;
             transaction_state(binder, tx, 0);
             tx->buffer_live = 0;
         } else if (tx->from == id) {
-            if (!tx->one_way && !tx->response_to && tx->state == TX_QUEUED) {
-                release_buffer_refs(binder, tx);
-                release_rights(instance, tx);
-                release_allocation(binder, tx);
+            if ((!tx->one_way && !tx->response_to && tx->state == TX_QUEUED) || tx->state == TX_TAKING) {
+                if (tx->to) {
+                    release_buffer_refs(binder, tx);
+                    release_allocation(binder, tx);
+                }
                 tx->buffer_reserved = 0;
                 transaction_state(binder, tx, 0);
             }

@@ -146,12 +146,22 @@ void linux_broker_watch(void) {
     if (poll(&broker, 1, 0) > 0) _exit(137);
 }
 
+// Every request of a member waits for the broker's one thread, which between two requests reaps
+// the instance's dead, and waits there for the lock words of what they held. A thread that asked
+// with such a word held would wait for the broker while the broker waited for it: nobody asks
+// with one (core/instance/process_table.h, kernel_ptable_may_ask_broker; refactor/13-broker.md,
+// section 3.1). Asserted at every request, whether or not a process is ending just then, so that
+// a path that would hang once in a great while fails the first time a build that keeps its
+// assertions runs it (check K's workers; zig cc drops them from an optimized build).
+static void asking(void) { assert(kernel_ptable_may_ask_broker()); }
+
 // One request with at most one descriptor each way: 0, or a negative Linux errno.
 static int call(unsigned operation, int64_t handle, uint64_t reserved, int send_fd, int64_t *value, int *file) {
     KernelBrokerRequest request = kernel_broker_request(operation, getpid(), handle);
     request.reserved = reserved;
     KernelBrokerReply reply;
     *file = -1;
+    asking();
     if (channel < 0 ||
         ipc_call_fds(channel, &request, sizeof(request), &send_fd, send_fd >= 0 ? 1 : 0, &reply, sizeof(reply), file))
         return -LINUX_EIO;
@@ -171,6 +181,7 @@ int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t s
     kernel_dial_request(description, serial, command, family, destination, getpid(), message, &size);
     KernelBrokerReply reply;
     int file = -1;
+    asking();
     if (channel < 0 || ipc_call_fds(channel, message, size, NULL, 0, &reply, sizeof(reply), &file)) return -LINUX_EIO;
     if (file >= 0) close(file);
     return reply.error;
@@ -244,6 +255,7 @@ int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_
     KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source, handle);
     KernelBrokerReply reply;
     int file;
+    asking();
     if (channel < 0 || ipc_call_fds(channel, &request, sizeof(request), NULL, 0, &reply, sizeof(reply), &file))
         return -LINUX_EIO;
     if (reply.error) {
@@ -473,6 +485,7 @@ static int bio_exchange(const void *request, size_t size, const int *send_fds, s
                         size_t want, int *file) {
     *file = -1;
     int reply[2];
+    asking();
     if (n_fds >= IPC_FD_LIMIT || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, reply)) {
         errno = EIO;
         return -1;
@@ -2510,6 +2523,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     watch = watched[1];
     broker.first = first;
     role.first = first;
+    // From here this process only serves and reaps: it waits for no word a member asks under.
+    broker.instance.processes.broker = 1;
     start_shm_thread();
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).

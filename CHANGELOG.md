@@ -359,6 +359,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An instance no longer stops for good when one of its processes ends while another passes a
+  file descriptor over Binder: the transaction held the Binder lock while it asked the instance's
+  broker for the file, and the broker, taking in the dead process, waited for that lock. `vmia stop`
+  of a running Android (ReDroid) instance hung on it. A transaction's files are now taken,
+  installed and let go of outside the lock. The same wait could happen, and no longer does, where
+  a tmpfs mount goes (`umount`, or the last process of a mount namespace ending) while another
+  process ends (`runtime/refactor/13-broker.md`, section 3.1).
 - AArch64 and AArch32 guests on an x86-64 host: a condition tested after a vector register was set
   to zero since the comparison, as in `cmp; movi v0.2d, #0; csel`, took the wrong side. ReDroid
   10's `keystore` crashed on it (a null pointer read in `authToken2HidlVec`).
