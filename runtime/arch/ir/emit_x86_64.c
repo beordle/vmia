@@ -2684,6 +2684,17 @@ static void emit_x64_fp_nan_canon(X64Buf *b, int is64, unsigned dst_gpr, unsigne
 
 static void emit_x64_store_state_body(X64Buf *b, unsigned dst_base, int32_t env_off,
                                       uint32_t state_off, uint8_t state_bytes) {
+    if (state_bytes == 16u) {
+        // Two 8-byte copies through a register (RDX is scratch at every caller): the state's 16
+        // bytes are as a rule two 8-byte values just stored (a pair of X or D registers), which one
+        // 16-byte load could not take from the store buffer and would wait for. The host page was
+        // found whole and writable before this runs, so neither half can fault.
+        x64_load_disp(b, 3, X64_RDX, RX_STATE, (int32_t)state_off);
+        x64_store_disp(b, 3, dst_base, env_off, X64_RDX);
+        x64_load_disp(b, 3, X64_RDX, RX_STATE, (int32_t)(state_off + 8u));
+        x64_store_disp(b, 3, dst_base, env_off + 8, X64_RDX);
+        return;
+    }
     x64_movdqu_load_disp(b, 0, RX_STATE, (int32_t)state_off);
     x64_movdqu_store_disp(b, dst_base, env_off, 0);
     if (state_bytes == 32u) {
