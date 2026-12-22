@@ -427,5 +427,7 @@ GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSys
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
 // IA-32's int $0x80 in an x86-64 process that runs IA-32 code (GuestSyscall.abi GUEST_I386).
 GuestSyscallResult linux_ia32_syscall(struct KernelTask *task, const GuestSyscall *call);
+// ARM's system calls (EABI), of a process that runs a 32-bit ARM program.
+GuestSyscallResult linux_arm_syscall(struct KernelTask *task, const GuestSyscall *call);
 
 #endif

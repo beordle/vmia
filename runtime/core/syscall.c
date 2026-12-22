@@ -24,7 +24,7 @@
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
-#include "core/syscall_ia32.h"
+#include "core/syscall_compat32.h"
 #include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "syscall_table.h"
@@ -1977,6 +1977,11 @@ GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestSyscall *ca
 // IA-32's int $0x80 (core/syscall_ia32.c): its numbers, under the locks of the x86-64 calls they are.
 GuestSyscallResult linux_ia32_syscall(KernelTask *task, const GuestSyscall *call) {
     return run_any(task, call, GUEST_I386, kernel_ia32_dispatch);
+}
+
+// ARM's svc #0 (core/syscall_arm.c), likewise.
+GuestSyscallResult linux_arm_syscall(KernelTask *task, const GuestSyscall *call) {
+    return run_any(task, call, GUEST_ARM, kernel_arm_dispatch);
 }
 
 GuestSyscallResult kernel_x86_64_dispatch(KernelTask *task, const GuestSyscall *call) {

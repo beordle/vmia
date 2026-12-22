@@ -5,7 +5,7 @@
 #include "core/instance/record.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
-#include "core/syscall_ia32.h"
+#include "core/syscall_compat32.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -177,9 +177,9 @@ static const char *trace_cat_tag(unsigned cat) {
 }
 
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category) {
-    if (machine == GUEST_I386) { // IA-32's name, in the category of the x86-64 call it is
-        const char *name = kernel_ia32_syscall_name(number);
-        linux_syscall_name(GUEST_X86_64, kernel_ia32_x86_number(number), category);
+    if (kernel_compat32(machine)) { // the 32-bit ABI's name, in the category of the x86-64 call it is
+        const char *name = kernel_compat32_name(machine, number);
+        linux_syscall_name(GUEST_X86_64, kernel_compat32_x86_number(machine, number), category);
         return name ? name : "unknown";
     }
     unsigned cat = TRACE_CAT_SYS;

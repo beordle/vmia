@@ -80,6 +80,8 @@ core/mm/guest_paged_bands.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
+core/syscall_arm.c
+core/syscall_compat32.c
 core/syscall_ia32.c
 core/syscall_fast.c
 core/trace.c
