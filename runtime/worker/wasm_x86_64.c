@@ -822,14 +822,18 @@ static _Thread_local WasmThread *aot_running_thread; // the thread whose code ru
 
 // In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
 // Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
+static inline uint64_t proc_ctx_gen(const WasmProcess *p) {
+    return atomic_load_explicit(&p->generation, memory_order_acquire) ^ wasm_memory_dedup_gen();
+}
+
 // without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
 // Returns 1 on in-place completion (rax + rip updated), or 0 to fall back to IR_EXIT_SYSCALL.
 static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     if (!t || tls_lazy_pending || wasm_host_kicked(&t->host) || t->task.exiting)
         return 0;
-    // Multi-thread soft-TLB shootdown: if another core ran munmap/mprotect, exit so stub_function
-    // refreshes page_gen and invalidates G_STK / G_TLS / G_RAS.
-    if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen)
+    // Multi-thread soft-TLB shootdown: if another core ran munmap/mprotect/dedup_ro, exit so
+    // stub_function refreshes page_gen and invalidates G_STK / G_TLS / G_RAS.
+    if (proc_ctx_gen(t->process) != t->aot_ctx_gen)
         return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
     if (is_aarch64(t->process)) {
@@ -2529,11 +2533,11 @@ enum { AOT_INTERPRET = -2 };
 // state across a change of code source, but never across a mapping change or fault.
 static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps, uint32_t mask) {
     WasmProcess *self = t->process;
-    uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+    uint64_t gen = proc_ctx_gen(self);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
         uint64_t saved_pc_delta = t->aot_ctx.pc_delta;
         SpaceMmGuard lk = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-        gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+        gen = proc_ctx_gen(self);
         uint32_t pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
         if (!pg) pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
         wasm_aot_ctx_prepare(&t->aot_ctx, &self->space, pg);
@@ -2569,7 +2573,7 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
         // Multiple workers still execute AOT in full parallel under the shared read lock.
         int burst = fuel > 16384 ? 16384 : fuel;
         SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-        if (!t->aot_ctx_valid || t->aot_ctx_gen != atomic_load_explicit(&self->generation, memory_order_acquire))
+        if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self))
             prepare_context(t, &t->s, self->jumps, self->jump_slots - 1);
         aot_call_import(function, &t->aot_ctx, burst);
         space_mm_unlock(&t->task, mm_g);
@@ -3491,7 +3495,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     aot_running_thread = t;
 #ifdef __wasm_atomics__
     SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-    if (!t->aot_ctx_valid || t->aot_ctx_gen != atomic_load_explicit(&self->generation, memory_order_acquire))
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self))
         prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
                         self->live_jumps.entries, self->live_jumps.mask);
     t->aot_ctx.fuel = fuel;
@@ -5421,6 +5425,24 @@ WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) {
 }
 
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
+#ifdef __wasm_atomics__
+    size_t q = wasm_memory_quarantine_count();
+    if (q) {
+        if (atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0) {
+            wasm_memory_drain_quarantine();
+        } else if (q >= 256) {
+            atomic_store_explicit(&worker.mt_pause_req, 1, memory_order_release);
+            for (int spins = 0; spins < 50; ++spins) {
+                int active = atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire);
+                if (active == 0) break;
+                __builtin_wasm_memory_atomic_wait32((int *)&worker.mt_active_helpers, active, 1000000LL);
+            }
+            if (atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0)
+                wasm_memory_drain_quarantine();
+            atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
+        }
+    }
+#endif
     if (!worker.started) return -LINUX_EAGAIN;
     if (worker.finished) return 0;
     if (worker.lazy_active && snapshot_lazy_active(&worker.lazy))
