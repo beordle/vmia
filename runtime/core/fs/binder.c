@@ -2154,8 +2154,8 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         delivered = 1;
         if (transaction) break;
     }
-    if (delivered) thread->traced_wait = 0;
-    if (delivered && thread->looper) {
+    if (delivered && thread) thread->traced_wait = 0;
+    if (delivered && thread && thread->looper) {
         KernelBinderProc *proc = &binder->procs[file->id - 1];
         // Another of its threads waits (this one stopped waiting above).
         int another_waiting = proc->waiting_threads != 0;
@@ -2165,6 +2165,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
             else ++proc->requested_threads;
         }
     }
+    if (!delivered && result == -LINUX_EAGAIN && !nonblock && thread->need_return) result = 0;
     if (!delivered && result == -LINUX_EAGAIN && !nonblock) {
         if (kernel_current->record.log) {
             const KernelBinderTransaction *request = NULL;
@@ -2187,6 +2188,8 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         thread->traced_wait = 1;
         set_waiting(binder, thread, 1);
         thread->parked = armed;
+    } else if (thread) {
+        thread->need_return = 0;
     }
     unlock(file->instance);
     if (install.release)
@@ -2514,6 +2517,20 @@ static int binder_describe(void *object, char *out, size_t size) {
     return 0;
 }
 
+// Linux's binder_flush: each close of a descriptor sends the process's threads back from their reads,
+// with nothing read. libbinder ends its threads so: a thread that reads on finds the descriptor gone
+// (IPCThreadState::stopProcess, which app_process calls before it waits for its threads).
+static void binder_flush(void *object) {
+    BinderFile *file = object;
+    if (!owned(file) || !file->id) return;
+    lock(file->instance);
+    KernelBinder *binder = file->instance->binder;
+    for (unsigned i = 0; i < binder->threads_used; ++i)
+        if (binder->threads[i].proc == file->id) binder->threads[i].need_return = 1;
+    wake_proc(binder, file->id);
+    unlock(file->instance);
+}
+
 static void binder_close(void *object) {
     BinderFile *file = object;
     if (file->watch.point) kernel_wake_unwatch(file->instance->wake, &file->watch);
@@ -2559,6 +2576,7 @@ static const KernelFileOps binder_ops = {
     .stat = binder_fstat,
     .describe = binder_describe,
     .snapshot = binder_snapshot,
+    .flush = binder_flush,
     .close = binder_close,
 };
 

@@ -366,6 +366,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- Closing a descriptor of `/dev/binder` sends the process's threads back from their reads, as Linux
+  does. `am instrument` in an Android instance finished its work and then never exited.
 - The output of `vmia exec` ends when its process does. A process the instance's first process forked
   at that moment (Android's init starting its services) inherited the command's standard streams on
   Linux, and a caller that read them through a pipe waited for as long as that process lived.

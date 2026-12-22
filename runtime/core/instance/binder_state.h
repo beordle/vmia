@@ -148,6 +148,7 @@ typedef struct {
     uint32_t proc, looper;
     int32_t tid;
     uint8_t registered, waiting, parked, traced_wait;
+    uint8_t need_return;        // its process closed a descriptor of the endpoint: its next read returns
     uint32_t hash_next;         // the next slot plus one in its bucket, or in the free chain
     uint32_t outgoing;          // its synchronous requests queued or delivered (awaiting a reply)
     KernelBinderList todo;      // thread work, oldest first (Linux's thread->todo)
