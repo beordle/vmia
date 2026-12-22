@@ -21,8 +21,14 @@ The first public development line. Everything below is new to users of this repo
   calls the caller answers, and run from a register state until `hvc`, a forwarded call, a signal or
   a fault). AArch64 system calls made by that code take AArch64's numbers and structures; its
   translations share the pool and the file an AArch64 instance's use. The first step of running only
-  an application's arm64 libraries translated in an x86-64 Android image; no bridge library yet
+  an application's arm64 libraries translated in an x86-64 Android image
   (`runtime/refactor/60-native-bridge.md`). A snapshot is refused while the device is open.
+- A native bridge for x86-64 Android 10 images: `runtime/tools/build_android_bridge.sh` makes a directory
+  to lay over the image (`vmia run --isa aarch64 --root IMAGE:ro --upper DIR`), with which an app whose
+  libraries are arm64 only installs and runs, its libraries alone translated. The AArch64 linker and C
+  library come from an arm64 image of yours; none are distributed. The first step: native methods run on
+  the app's main thread only (on others they throw), and arm64 code can make no threads, install no
+  signal handlers and use no graphics yet (`runtime/refactor/60-native-bridge.md`).
 - 32-bit ARM (AArch32) programs on the Linux x86-64 worker, next to AArch64 ones: ARM and Thumb code,
   ARM EABI system calls, signals and threads, VFP and NEON (armhf programs), and ARMv8's AArch32
   AES, SHA and CRC32 instructions, dynamically linked programs (Alpine armhf), execve between AArch64

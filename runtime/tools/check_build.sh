@@ -408,6 +408,7 @@ runtime/tools/build_guest_wasm_sdk.sh V
 runtime/guest/bridge/*              AL
 runtime/tools/gen_bridge.py         A
 runtime/tools/build_guest_bridge.sh L
+runtime/tools/build_android_bridge.sh -
 runtime/tools/wasm_objects.py       V
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
@@ -490,6 +491,8 @@ tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/screen.c              LHS
+tests/android/run_bridge.sh         -
+tests/android/bridge_app/*          -
 tests/android/*                     L
 tests/cli/*.c                       EJ
 tests/cli/*                         E

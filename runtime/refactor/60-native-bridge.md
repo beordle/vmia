@@ -1,14 +1,15 @@
 # 60. 原生桥：x86-64 安卓镜像里只翻译应用的 arm64 库
 
-状态（x86-64 Linux 宿主，2026-12-22）：**第 0 步做完了，第 1 步做完了不要安卓的部分。**
+状态（x86-64 Linux 宿主，2026-12-22）：**第 0 步、第 1 步做完了。**
 
 - 第 0 步：设备 `/dev/vmia-isa` 的三个请求、worker 里与引擎外壳分开的 AArch64 执行器、ARM 模式的 `svc` 进
   AArch64 的表、`hvc`/转发/信号/故障四种退出；`tests/linux/isa_call.c`（检查 L）、`tests/core/test_isa_dev.c`
   （检查 E）。往返耗时在第 13 节第 2 条。
-- 第 1 步，不要安卓的部分：桥库（`runtime/guest/bridge/`）、生成器（`tools/gen_bridge.py`）、
-  `tools/build_guest_bridge.sh`；检查是 `tests/linux/isa_bridge.c`（检查 L）。安卓镜像上还没有跑。**只有进程的
-  主线程能进 ARM 代码**：别的线程调原生方法得 Java 异常，ARM 代码建线程得 `EAGAIN`，装信号处理函数得
-  `ENOSYS`，都写日志。
+- 第 1 步：桥库（`runtime/guest/bridge/`）、生成器（`tools/gen_bridge.py`）、两个构建脚本
+  （`tools/build_guest_bridge.sh`、`tools/build_android_bridge.sh`）。不要安卓的检查是 `tests/linux/isa_bridge.c`
+  （检查 L）；安卓上，`tests/android/run_bridge.sh` 在 x86-64 ReDroid 10 上装一个只带 arm64 库的 APK，
+  `am instrument` 的输出与 arm64 镜像上的逐字相同。**只有进程的主线程能进 ARM 代码**：别的线程调原生方法得
+  Java 异常，ARM 代码建线程得 `EAGAIN`，装信号处理函数得 `ENOSYS`，都写日志。
 - 第 2 步以后（线程、ARM 的信号处理函数、门库、`NativeActivity`）只有设计。
 
 做的时候与设计不同的地方记在第 14 节的"第 0 步""第 1 步"。VMIA 一侧的每句话都读自源码并注明文件；安卓一侧
@@ -825,7 +826,7 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
 | 步 | 内容 | 验收 | 检查 |
 | --- | --- | --- | --- |
 | 0 | 设备的三个请求；worker 里执行器与引擎外壳分开；`RUN` 到 `HVC`、`FAULT`；ARM 模式的 `svc` 进 AArch64 的表（5.2 节的改动） | `tests/linux/isa_call.c`：x86-64 程序把一段 AArch64 函数（zig 另编成的位置无关代码，作为数据嵌入）映射成可执行，`RUN` 调它：整数和浮点参数与返回值正确；函数里 `svc` 的 `write`、`getpid` 正确；访问坏地址得 `FAULT` 和 SIGSEGV 的 `si_addr`；结构的每条 `EINVAL`、`EFAULT`。没有 `--isa` 时 `open` 得 `ENOENT`。量出一次空的往返的耗时，记进本文。`tests/core/test_isa_dev.c`：校验和拷贝（ASan 下） | L；E |
-| 1 | 桥库：ELF 装载、假的初始栈、起一个 ARM 的动态装载器；入口池；JNI 两个方向（含变参、`RegisterNatives`）；转发集合里启动要用的那几个 | 不要安卓的部分：`tests/linux/isa_bridge.c` 扮演运行时，给桥一张假的 JNI 函数表；ARM 一侧用 zig 编的静态 PIE（musl）代替 bionic，验证"在已有进程里起第二个 C 运行时"、两个方向的调用、嵌套（x86 → ARM → 回调 → ARM）。要安卓的部分：`tests/android/run_bridge.sh`：x86-64 ReDroid 10 加叠加层，装一个只带 arm64 库、只做计算的测试应用（源码在 `tests/android/bridge_app/`，JNI 里算哈希并调回 Java），`am instrument` 的输出与 arm64 镜像上的相同。结果在本节末 | L；手工 |
+| 1 | 桥库：ELF 装载、假的初始栈、起一个 ARM 的动态装载器；入口池；JNI 两个方向（含变参、`RegisterNatives`）；转发集合里启动要用的那几个 | 不要安卓的部分：`tests/linux/isa_bridge.c` 扮演运行时，给桥一张假的 JNI 函数表；ARM 一侧用 zig 编的静态 PIE（musl）代替 bionic，验证"在已有进程里起第二个 C 运行时"、两个方向的调用、嵌套（x86 → ARM → 回调 → ARM）。要安卓的部分：`tests/android/run_bridge.sh`：x86-64 ReDroid 10 加叠加层，装一个只带 arm64 库、只做计算的测试应用（源码在 `tests/android/bridge_app/`，JNI 里算哈希并调回 Java），`am instrument` 的输出与 arm64 镜像上的相同。**已做**，结果在本节末 | L；手工 |
 | 2 | 线程（5.5 节三种情形）、信号（5.3 节）、fork；门库：`libandroid`、`libnativewindow`、`libjnigraphics`、EGL/GLES、`libOpenSLES` 或 `libaaudio`；`NativeActivity` | 不要安卓的部分：`isa_bridge.c` 加线程（ARM 建线程、x86 线程进 ARM、join、分离）、ARM 处理函数处理 x86 和 ARM 两种模式下到来的信号、被信号打断的 ARM `read` 的 `EINTR` 与重启、ARM 的 SIGSEGV 处理函数拿到 ARM 的 pc。要安卓的部分：一个真实的只带 arm64 库的应用启动到第一屏（`screencap` 非纯色，20 秒内 logcat 无 Fatal signal）；测试应用加一个 `NativeActivity` 画三角形，取色 | L；手工 |
 | 3 | 性能：穿越的快路径（让 shadow 引擎直接认这个 `ioctl`，`core/syscall_fast.h` 的做法）、ARM 一侧的 vDSO、把 `memcpy` 一类热点做成门的取舍、共享池的命中；Windows x64 worker 接上 IR 的 AArch64 路，再接设备；`binfmt_misc` 起 arm64 可执行文件；`libvulkan` 等其余门库 | 数字：同一台机器上，同一个应用在 arm64 镜像和桥上的冷启动时间、一个计算基准相对原生的倍数、每次穿越的耗时，交替运行，写进 `tests/perf/results/`。Windows：第 0 步的 `isa_call` 在 wine 下通过；`tests/android/run_redroid_windows.sh` 加叠加层跑第 1 步的测试应用 | L；S；手工 |
 
@@ -838,6 +839,11 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
   `va_list`（含已用掉一部分寄存器的）和 `A` 形式；`RegisterNatives` 600 个；x86 → ARM → x86 → ARM 套 40 层；ARM
   代码运行时来的信号，处理函数里再调原生方法；ARM 代码的故障修好后接着跑；从哪一侧退出，两侧的 `atexit` 都跑；
   ARM 一侧起不来时 `initialize` 返回 `false`；没有 ARM 一侧的线程得异常。
+- `tests/android/run_bridge.sh`：测试应用是真的 APK（用 JDK、D8、aapt 和 zig 构建，不用 SDK、NDK），用
+  `pm install` 装，包管理器选了 `arm64-v8a`，`am instrument` 在两个镜像上的 17 项结果逐字相同（对 1 MiB 算
+  SHA-256 并与 Java 的一致、经 Java 求和、嵌套 30 层、两个方向的异常、`os.arch` 为 `aarch64` 等）。带着叠加层而
+  不给 `--isa` 时照常开机，装库得 `UnsatisfiedLinkError`。
+- 从 `/dev/vmia-isa` 打开到桥说 ARM 一侧可用，日志里约 0.1 秒（只看了一次，不是测量）。
 
 ## 13. 风险（从大到小）
 
@@ -916,6 +922,13 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
 25. **设备开两次**：`isCompatibleWith` 里开了就关，`initialize` 里再开（第 9 节）。
 26. **启动期间 ARM 一侧登记信号处理函数报告成功但不生效**：是 linker 自己的崩溃处理函数，拒绝会让它在日志里抱怨；
     ARM 代码崩溃由进程自己的 debuggerd 处理。启动以后的登记得 `ENOSYS`（4.4 节），第 2 步改成 5.3 节的做法。
+27. **叠加层铺在整个镜像上**，不是 `/system` 上：属性文件有一份在 `/vendor`；`--upper` 只配 `--root`（第 9 节）。
+28. **ICU 要单独一个命名空间和目录**：`libnativeloader` 只在有名为 `runtime` 的命名空间时才给应用链上 `libicuuc`、
+    `libicui18n`（5.8 节）。
+29. **`am` 要 init 给的环境变量**：`vmia exec` 不继承它们，没有 `BOOTCLASSPATH` 时 `app_process` 起不来虚拟机、
+    状态却是 0。`run_bridge.sh` 从镜像的 `init.environ.rc` 取。
+30. **`/dev/binder` 的 `close` 没有叫醒本进程正在读它的线程**：这是 core 里原有的缺陷（`core/fs/binder.c`，Linux 的
+    `binder_flush`），`am instrument` 因此跑完不退出。随第 1 步修了，测试在 `tests/android/binder_interrupt.c`。
 
 ## 15. 要项目负责人定的
 
