@@ -31,6 +31,9 @@ enum {
     ARM_FPSCR_DN = 1u << 25,
     ARM_FPSCR_FZ = 1u << 24,
     ARM_FPSCR_RMODE_SHIFT = 22,
+    // QC, AHP, DN, FZ, RMode, and the sticky exceptions (IDC, IXC .. IOC). Len and Stride (VFP's
+    // short vectors) are not there, as on every ARMv8 CPU.
+    ARM_FPSCR_WRITABLE = 0x0fc0009f,
 };
 
 typedef struct ArmCpuEnv {
@@ -77,7 +80,7 @@ typedef struct ArmCpuState {
 // Helpers by number (IrHelper.id): code made ahead of time calls them so; numbers are kept.
 enum {
     ARM_HELPER_NEON = 0,     // NEON data processing: a the instruction, in its A32 encoding
-    ARM_HELPER_NEON_LOAD,    // VLD2..4: the scratch to the registers, a the instruction
+    ARM_HELPER_NEON_LOAD,    // VLD2..4: the scratch to the registers, a ARM_STRUCTURES
     ARM_HELPER_NEON_STORE,   // VST1..4: the registers to the scratch
     ARM_HELPER_VFP,          // VFP data processing without an IR form
     ARM_HELPER_PARALLEL,     // SADD16 and its kin: a, b, c the operation; the result, GE from bit 32
@@ -87,6 +90,11 @@ enum {
     ARM_HELPER_COUNTER,      // CNTVCT (a 0), CNTFRQ (a 1)
     ARM_HELPER_COUNT,
 };
+
+// The operand of ARM_HELPER_NEON_LOAD and STORE: `registers` registers in all, from `d`, hold
+// structures of `n` elements of 1 << size bytes, whose elements are `spacing` registers apart.
+#define ARM_STRUCTURES(d, n, spacing, size, registers) \
+    ((uint64_t)((d) | (n) << 8 | (spacing) << 12 | (size) << 16 | (registers) << 20))
 
 // Saturations of ARM_HELPER_SATURATE (its c, with the width from bit 8).
 enum {

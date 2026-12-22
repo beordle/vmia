@@ -56,6 +56,8 @@ target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
+# tests/arch/arm: the ARM front end of the IR, built for ARM.
+target arch-arm-tests: ir ir-arm test-support
 target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
@@ -554,12 +556,14 @@ arch/x86_64/x87_math.c
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
 
-# The ARM (AArch32: A32 and T32) front end of the IR. In progress: no target links it yet, and VFP,
-# NEON and the helpers (cpu_state.c) are not written.
+# The ARM (AArch32: A32 and T32, VFP, NEON) front end of the IR (refactor/58-arm32.md).
 [ir-arm]
+arch/arm/cpu_state.c
 arch/arm/lift.c
 arch/arm/lift_ops.c
 arch/arm/lift_thumb.c
+arch/arm/lift_vfp.c
+arch/arm/neon.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and

@@ -255,7 +255,7 @@ static void lift_a32(ArmLift *l, uint32_t insn) {
     }
     case 4: {
         int before = insn >> 24 & 1, up = insn >> 23 & 1, w = insn >> 21 & 1;
-        if ((insn >> 22 & 1) || !(insn & 0xffff)) arm_undefined(l, insn); // the user-mode banks, exception returns
+        if (insn >> 22 & 1) arm_undefined(l, insn); // the user-mode banks, exception returns
         else if (insn >> 20 & 1) arm_load_multiple(l, rn, insn & 0xffff, w, up, before);
         else arm_store_multiple(l, rn, insn & 0xffff, w, up, before);
         return;

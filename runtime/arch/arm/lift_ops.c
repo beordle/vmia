@@ -540,6 +540,10 @@ static IrValue multiple_start(ArmLift *l, unsigned rn, unsigned count, int incre
 }
 
 void arm_load_multiple(ArmLift *l, unsigned rn, unsigned list, int writeback, int increment, int before) {
+    if (!list) { // UNPREDICTABLE; T32 decodes push {} so
+        arm_undefined(l, 0);
+        return;
+    }
     arm_gate(l);
     IrBlock *b = l->b;
     unsigned regs[16], n = 0, flags = memory_flags(rn);
@@ -561,6 +565,10 @@ void arm_load_multiple(ArmLift *l, unsigned rn, unsigned list, int writeback, in
 }
 
 void arm_store_multiple(ArmLift *l, unsigned rn, unsigned list, int writeback, int increment, int before) {
+    if (!list) { // UNPREDICTABLE; T32 decodes push {} so
+        arm_undefined(l, 0);
+        return;
+    }
     arm_gate(l);
     IrBlock *b = l->b;
     unsigned regs[16], n = 0, flags = memory_flags(rn);

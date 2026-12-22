@@ -143,8 +143,7 @@ void arm_lift_thumb16(ArmLift *l, uint32_t insn) {
     }
     case 11: miscellaneous16(l, insn); return;
     case 12:
-        if (!imm8) arm_undefined(l, insn);
-        else if (insn & 0x800) arm_load_multiple(l, high, imm8, 1, 1, 0);
+        if (insn & 0x800) arm_load_multiple(l, high, imm8, 1, 1, 0);
         else arm_store_multiple(l, high, imm8, 1, 1, 0);
         return;
     case 13: {
@@ -169,7 +168,7 @@ void arm_lift_thumb16(ArmLift *l, uint32_t insn) {
 
 static void multiple(ArmLift *l, uint32_t hw1, uint32_t hw2, uint32_t insn) {
     unsigned op = field(hw1, 7, 2), rn = hw1 & 15, w = field(hw1, 5, 1);
-    if (op == 0 || op == 3 || !hw2) arm_undefined(l, insn); // RFE, SRS
+    if (op == 0 || op == 3) arm_undefined(l, insn); // RFE, SRS
     else if (hw1 & 0x10) arm_load_multiple(l, rn, hw2, w, op == 1, op == 2);
     else arm_store_multiple(l, rn, hw2, w, op == 1, op == 2);
 }
@@ -399,7 +398,7 @@ static void data_register32(ArmLift *l, uint32_t hw1, uint32_t hw2, uint32_t ins
         arm_alu(l, ARM_MOV, s, rd, IR_NONE, arm_shift_reg(l, arm_get(l, rn), op >> 1, arm_get(l, rm), s), insn);
         return;
     }
-    if (op < 6 && (op2 & 8)) {
+    if (op < 6 && (op2 & 12) == 8) {
         static const uint8_t kinds[6] = {3, 7, 0, 4, 2, 6}; // SXTAH, UXTAH, SXTAB16, UXTAB16, SXTAB, UXTAB
         arm_extend_add(l, rd, rn, rm, 8 * (op2 & 3), kinds[op]);
         return;

@@ -62,8 +62,9 @@
 # X  the IR block cache: read-only reuse and the keys of links (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
-#    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
-#    other machines
+#    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); on both, the
+#    ARM (32-bit) front end of the IR against qemu-arm's CPU, said to be skipped without qemu-arm
+#    (tests/arch/arm/run.sh); skipped on other machines
 # J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
@@ -1002,12 +1003,24 @@ check_W() {
     fi
 }
 
+# The ARM front end of the IR against an ARM CPU, qemu-arm's (tests/arch/arm/run.sh).
+check_arm_ir() {
+    if ZIG="$zig" sh "$runtime/../tests/arch/arm/run.sh" >"$out/X/arm.log" 2>&1; then
+        tail -n 1 "$out/X/arm.log" | sed 's/^/    /'
+    else
+        grep -vE '^ *[0-9]+ .*compared' "$out/X/arm.log" | tail -n 40 | sed 's/^/    /'
+        grep FAILED "$out/X/arm.log" | sed 's/^/    /'
+        return 1
+    fi
+}
+
 check_X() {
     case $(uname -s)-$(uname -m) in
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
+            check_arm_ir; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
@@ -1019,7 +1032,8 @@ check_X() {
         # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
         if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
+            check_arm_ir; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
