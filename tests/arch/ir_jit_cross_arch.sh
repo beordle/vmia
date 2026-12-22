@@ -2068,7 +2068,7 @@ static int test_ir_jit_space(const char *elf_path, const char *want_msg) {
 
 typedef struct {
     uint8_t *buf;
-    size_t len, cap, pos;
+    size_t len, cap;
 } MemStream;
 
 static int share_ro_writable(void *c, uint64_t pc, size_t l) {
@@ -2100,14 +2100,6 @@ static int ms_write(void *ctx, const void *src, size_t len) {
     }
     memcpy(ms->buf + ms->len, src, len);
     ms->len += len;
-    return 0;
-}
-
-static int ms_read(void *ctx, void *dst, size_t len) {
-    MemStream *ms = (MemStream *)ctx;
-    if (len > ms->len - ms->pos) return -1;
-    memcpy(dst, ms->buf + ms->pos, len);
-    ms->pos += len;
     return 0;
 }
 
@@ -3074,7 +3066,14 @@ int main(int argc, char **argv) {
 
         IrJitShareBuildId bid = {.words = {0x101, 0x202, 0x303, 0x404, 0x505}};
         MemStream stream = {0};
-        if (ir_jit_share_save(&sh1, &bid, ms_write, &stream) != 0 || stream.len <= 128) return 27;
+        IrJitShareSaved saved1 = {0};
+        if (ir_jit_share_save(&sh1, &bid, 0, ms_write, &stream, &saved1) != 0 || stream.len <= 192) return 27;
+        if (saved1.bytes != stream.len || saved1.blocks != pub1 || saved1.used != pub1 || saved1.kept ||
+            saved1.over || saved1.old) return 127;
+        // What a block's record takes in the file, against what it takes in the pool.
+        size_t meta1 = 0, code1 = 0;
+        ir_jit_share_stats(&sh1, NULL, NULL, &meta1, &code1);
+        if (stream.len >= meta1 + code1) return 128;
 
         // Poison & PROT_NONE the cold slabs so ANY unrelocated pointer into mb1/cb1 crashes immediately!
         ir_jit_destroy(&pjit1);
@@ -3087,23 +3086,161 @@ int main(int argc, char **argv) {
         // 1) Wrong build_id must fail cleanly:
         IrJitShareBuildId bad_bid = bid;
         bad_bid.words[3] ^= 1u;
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, &pguest, 1, &bad_bid, ms_read, &stream) == 0) return 29;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bad_bid, stream.buf, stream.len) == 0) return 29;
 
-        // 2) Truncated stream must fail cleanly:
-        MemStream trunc_s = {.buf = stream.buf, .len = stream.len - 17u, .cap = stream.cap, .pos = 0};
-        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &trunc_s) == 0) return 30;
+        // 2) A file cut short has no tail and is no file, wherever it is cut:
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len - 17u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len - 128u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, 64u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, 0) == 0) return 30;
 
-        // 3) 1-bit tampered payload byte must fail FNV-1a verification cleanly:
-        stream.buf[stream.len - 8u] ^= 0x40u;
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &stream) == 0) return 31;
-        stream.buf[stream.len - 8u] ^= 0x40u;
+        // 3) A file of the format before this one (its version is at byte 16), and one whose tail
+        //    was changed (the number of its blocks), are not taken:
+        stream.buf[16] ^= 1u;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) == 0) return 31;
+        stream.buf[16] ^= 1u;
+        stream.buf[stream.len - 128u + offsetof(IrJitShareFileTail, count)] ^= 0x40u;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) == 0) return 31;
+        stream.buf[stream.len - 128u + offsetof(IrJitShareFileTail, count)] ^= 0x40u;
+        if (ir_jit_share_file_blocks(&sh2) != 0 || ir_jit_share_take_all(&sh2) != 0) return 31;
 
-        // 4) Valid load into distinct ASLR addresses (mb2, cb2):
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &stream) != 0) return 32;
-        if (ir_jit_share_loaded_count(&sh2) != pub1) return 33;
+        // 4) One changed byte in a block (its code, its packed record, its sizes) costs that block
+        //    alone: its checksum fails when it is taken, and the others are taken.
+        {
+            static const size_t in_first_blob[] = {64u + 104u + 40u, 64u + 104u + 3u, 64u + 80u,
+                                                   64u + offsetof(IrJitShareBlobHead, check),
+                                                   64u + offsetof(IrJitShareKey, pc)};
+            for (size_t t = 0; t < sizeof(in_first_blob) / sizeof(in_first_blob[0]); ++t) {
+                stream.buf[in_first_blob[t]] ^= 0x04u;
+                if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+                ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+                if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 131;
+                if (ir_jit_share_take_all(&sh2) != pub1 - 1u) return 132;
+                stream.buf[in_first_blob[t]] ^= 0x04u;
+            }
+        }
+
+        // 5) The file whole: every block of it can be taken (into another pool, at other addresses).
+        if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 32;
+        if (ir_jit_share_file_blocks(&sh2) != pub1 || ir_jit_share_take_all(&sh2) != pub1 ||
+            ir_jit_share_loaded_count(&sh2) != pub1) return 33;
+
+        // 6) A save over its limit keeps the blocks found most often, wherever they are in the pool,
+        //    in a file no larger than the limit. The last fifth of the file's blocks (the last the
+        //    cold run came to) are looked up three times each; a save of the pool under half the
+        //    file's size keeps every one of them and leaves out earlier ones.
+        {
+            IrJitShareFile whole;
+            IrJitShareFileShape shape = {.host_arch = 0, .entry_bytes = (uint32_t)sizeof(IrJitSharedEntry),
+                                         .block_bytes = (uint32_t)sizeof(IrBlock), .op_bytes = (uint32_t)sizeof(IrOp)};
+#if defined(__x86_64__)
+            shape.host_arch = IR_JIT_SHARE_HOST_X86_64;
+#else
+            shape.host_arch = IR_JIT_SHARE_HOST_AARCH64;
+#endif
+            if (ir_jit_share_file_open(&whole, stream.buf, stream.len, &bid, &shape) != 0) return 140;
+            uint32_t hot_from = whole.count - whole.count / 5u;
+            GuestImage himg;
+            if (load_elf(argv[2], &himg) != 0) return 141;
+            _Atomic uint64_t hgen = 1;
+            IrCacheHost hhost = {.ctx = &himg, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                                 .generation = &hgen, .writable = share_ro_writable, .owner = 30};
+            for (uint32_t i = hot_from; i < whole.count; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!bh) return 142;
+                for (int k = 0; k < 3; ++k)
+                    if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 143;
+            }
+            MemStream part = {0};
+            IrJitShareSaved saved2 = {0};
+            uint64_t limit = stream.len / 2u;
+            if (ir_jit_share_save(&sh2, &bid, limit, ms_write, &part, &saved2) != 0) return 144;
+            if (part.len > limit || saved2.bytes != part.len || saved2.blocks >= pub1 || saved2.over == 0 ||
+                saved2.blocks < whole.count / 5u) return 145;
+            IrJitShareFile some;
+            if (ir_jit_share_file_open(&some, part.buf, part.len, &bid, &shape) != 0) return 146;
+            uint32_t early_missing = 0;
+            for (uint32_t i = 0; i < whole.count; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                uint32_t at = ir_jit_share_file_find(&some, ir_jit_share_key_hash(&bh->key), &bh->key);
+                if (i >= hot_from && at == UINT32_MAX) return 147; // a hot block was left out
+                if (i < hot_from && at == UINT32_MAX) early_missing++;
+            }
+            if (early_missing != saved2.over || early_missing == 0) return 148;
+            // The part is a file as any: a pool that attaches it takes every block it has, and one
+            // that attached the whole file keeps what it did not take, an age older, for later.
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, part.buf, part.len) != 0) return 149;
+            if (ir_jit_share_take_all(&sh2) != saved2.blocks) return 150;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 151;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 152;
+            }
+            // Ages. A block only its maker used is kept for one save more (IR_JIT_SHARE_KEEP_NEW)
+            // and then goes; the five the pool took stay.
+            MemStream aged = {0}, next = {0};
+            IrJitShareSaved saved3 = {0};
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &aged, &saved3) != 0) return 153;
+            if (saved3.used != 5u || saved3.kept != pub1 - 5u || saved3.blocks != pub1 || saved3.old) return 154;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, aged.buf, aged.len) != 0) return 155;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 156;
+            }
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &next, &saved3) != 0) return 157;
+            if (saved3.used != 5u || saved3.kept != 0 || saved3.old != pub1 - 5u || saved3.blocks != 5u) return 158;
+            free(aged.buf);
+            free(next.buf);
+            // One that another instance took from a file is kept through IR_JIT_SHARE_KEEP_SAVES
+            // saves in which no instance uses it, each save from the file before it, and then goes.
+            aged = (MemStream){0};
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 170;
+            if (ir_jit_share_take_all(&sh2) != pub1) return 171;
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &aged, &saved3) != 0) return 172;
+            if (saved3.used != pub1 || saved3.kept || saved3.old) return 173;
+            IrJitShareFile taken;
+            if (ir_jit_share_file_open(&taken, aged.buf, aged.len, &bid, &shape) != 0) return 174;
+            IrJitShareKey five[5];
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&taken, i, 1);
+                if (!bh) return 175;
+                five[i] = bh->key;
+            }
+            for (unsigned round = 1; round <= IR_JIT_SHARE_KEEP_SAVES + 1u; ++round) {
+                if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+                ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+                if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, aged.buf, aged.len) != 0) return 176;
+                for (uint32_t i = 0; i < 5u; ++i)
+                    if (!ir_jit_share_lookup(&sh2, &hhost, &five[i], five[i].pc)) return 177;
+                next = (MemStream){0};
+                if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &next, &saved3) != 0) return 178;
+                int last = round == IR_JIT_SHARE_KEEP_SAVES + 1u;
+                if (saved3.used != 5u || saved3.kept != (last ? 0u : pub1 - 5u) ||
+                    saved3.old != (last ? pub1 - 5u : 0u)) return 179;
+                free(aged.buf);
+                aged = next;
+            }
+            free(aged.buf);
+            free(part.buf);
+            free(himg.mem);
+        }
+
+        // 7) Valid attach into distinct ASLR addresses (mb2, cb2): the warm run takes its blocks
+        //    from the file as it comes to them.
+        if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 32;
+        if (ir_jit_share_loaded_count(&sh2) != 0) return 33;
 
         // Execute warm run with delta=0, limit=0 so EVERY memory op exercises relocated META+EXE slow-path helpers!
         GuestImage img2;
@@ -3131,17 +3268,80 @@ int main(int argc, char **argv) {
             if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img2, &st_warm)) break; }
             else if (pex.kind != IR_EXIT_JUMP) return 37;
         }
-        uint64_t pub2 = 0, hits2 = 0;
+        uint64_t pub2 = 0, hits2 = 0, took2 = ir_jit_share_loaded_count(&sh2);
         ir_jit_share_stats(&sh2, &pub2, &hits2, NULL, NULL);
         if (img2.exit_code != 42 || strcmp(img1.out_buf, img2.out_buf) != 0 ||
-            pjit2.stats.jit_compiled != 0 || pub2 != pub1 || hits2 != pub1) {
-            fprintf(stderr, "ASLR persistence warm run failed: rc=%d compiled=%llu pub=%llu/%llu hits=%llu\n",
+            pjit2.stats.jit_compiled != 0 || pub2 != 0 || took2 != pub1 || hits2 != pub1) {
+            fprintf(stderr, "ASLR persistence warm run failed: rc=%d compiled=%llu pub=%llu/%llu took=%llu hits=%llu\n",
                     img2.exit_code, (unsigned long long)pjit2.stats.jit_compiled,
-                    (unsigned long long)pub2, (unsigned long long)pub1, (unsigned long long)hits2);
+                    (unsigned long long)pub2, (unsigned long long)pub1, (unsigned long long)took2,
+                    (unsigned long long)hits2);
             return 38;
         }
 
         ir_jit_destroy(&pjit2);
+
+        // 8) The same file of the same identity (the key share_ro_key gives says nothing changed)
+        //    with other code in it: the program's exit status, 42, made 43 where it is loaded. A
+        //    block is taken only when the guest code it was made from is the code that is there
+        //    now, so the changed block is translated again and the others are taken; a pool that
+        //    believed the key would exit with 42.
+        {
+            GuestImage img3;
+            if (load_elf(argv[2], &img3) != 0) return 160;
+#if defined(IRJIT_GUEST_AARCH64)
+            static const uint8_t was[2][4] = {{0x40, 0x05, 0x80, 0x52}, {0x40, 0x05, 0x80, 0xd2}}; // mov w0/x0, #42
+            static const uint8_t now[2][4] = {{0x60, 0x05, 0x80, 0x52}, {0x60, 0x05, 0x80, 0xd2}}; // #43
+            const size_t step = 4, len = 4;
+            AArch64CpuState st3;
+            aarch64_cpu_state_init(&st3, NULL);
+            st3.pc = img3.entry; st3.sp = GUEST_ARENA_SIZE - 4096u;
+#elif defined(IRJIT_GUEST_X86_64)
+            static const uint8_t was[2][5] = {{0xbf, 0x2a, 0, 0, 0}, {0xbf, 0x2a, 0, 0, 0}}; // mov edi, 42
+            static const uint8_t now[2][5] = {{0xbf, 0x2b, 0, 0, 0}, {0xbf, 0x2b, 0, 0, 0}};
+            const size_t step = 1, len = 5;
+            X86CpuState st3;
+            x86_cpu_state_init(&st3, NULL);
+            st3.rip = img3.entry; st3.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+#endif
+            unsigned changed = 0;
+            for (size_t at = 0x10000u; at + len <= 0x80000u; at += step)
+                for (unsigned v = 0; v < 2u; ++v)
+                    if (memcmp(img3.mem + at, was[v], len) == 0) {
+                        memcpy(img3.mem + at, now[v], len);
+                        changed++;
+                        break;
+                    }
+            if (changed == 0) return 161;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 162;
+            _Atomic uint64_t pgen3 = 1;
+            IrMemory pmem3 = {.ctx = &img3, .delta = 0, .limit = 0, .read = mem_read, .write = mem_write};
+            IrCacheHost phost3 = {.ctx = &img3, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                                  .generation = &pgen3, .writable = share_ro_writable, .owner = 40};
+            IrJit pjit3;
+            if (ir_jit_init(&pjit3, host_ir_emit, pa2, 262144, &eops, 10) != 0) return 163;
+            ir_jit_enable_fast(&pjit3, NULL, NULL);
+            ir_jit_attach_share(&pjit3, &sh2, share_ro_key, NULL);
+            while (!img3.exited) {
+                IrExit pex = {0}; uint64_t pran = 0;
+                if (ir_jit_run(&pjit3, &phost3, &st3, &pmem3, 512, &pran, &pex) != 0) return 164;
+                if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img3, &st3)) break; }
+                else if (pex.kind != IR_EXIT_JUMP) return 165;
+            }
+            uint64_t took3 = ir_jit_share_loaded_count(&sh2);
+            if (img3.exit_code != 43 || strcmp(img1.out_buf, img3.out_buf) != 0 || pjit3.stats.jit_compiled == 0 ||
+                took3 == 0 || took3 > pub1) {
+                fprintf(stderr, "changed code under an unchanged key: rc=%d compiled=%llu took=%llu of %llu\n",
+                        img3.exit_code, (unsigned long long)pjit3.stats.jit_compiled, (unsigned long long)took3,
+                        (unsigned long long)pub1);
+                return 166;
+            }
+            ir_jit_destroy(&pjit3);
+            free(img3.mem);
+        }
+
         free(img1.mem); free(img2.mem); free(stream.buf);
         munmap(mb1, mcap); munmap(cb1, ccap);
         munmap(mb2, mcap); munmap(cb2, ccap);

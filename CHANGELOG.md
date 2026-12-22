@@ -289,6 +289,26 @@ The first public development line. Everything below is new to users of this repo
   programs' files go first, and a whole Android system's (about 400 MB) is now kept.
   `--debug translation-cache-limit=BYTES` fixes the budget.
 
+- The translations ARM guests keep between runs (AArch64 and AArch32 on the Linux x86-64 worker)
+  are now a file an instance maps and takes blocks from as it comes to them, instead of one it reads
+  whole and rebuilds: opening it takes well under a millisecond whatever its size, and a block that
+  is never run is never read. A block's record is packed (0.6 KB instead of 1.6 KB; the code is as
+  before), and the instance's pool no longer loses blocks it holds, which made it translate them
+  again. A save keeps within the cache directory's budget by leaving out the blocks that were used
+  least, instead of dropping the whole file (and the one before it) when it was over; blocks no
+  later run used go after one to three saves; files of other builds of vmia go an hour after their
+  last use; and `vmia stop` waits for the file while it is being written (up to 60 s) instead of
+  ending the instance after 10 s with nothing kept. For an arm64 ReDroid 10: the file after a cold
+  boot is 1.9 GB instead of 3.1–3.7 GB, a boot with it translates 0.27–0.31 million blocks anew
+  instead of 0.54–0.83 million (nearly all of them 32-bit ARM code, whose translations still depend
+  on where a library is mapped), and the file is there for every boot instead of every other one,
+  steady at 2.3–2.4 GB, or at the budget when that is less. In three sets of boots run in turn on a
+  4-core x86-64 VM that other work kept busy (load 2.5 to 16), boots with the file took 56–57,
+  42–70 and 50–57 s, and the boots without it next to them 62, 62–100 and 55–69 s: single runs
+  differ by more than the two kinds do, so the gain (14% in the last set) is a direction, not a
+  measure. Translations kept by earlier versions are made again
+  (`runtime/refactor/30-persistent-translations.md`, section 14).
+
 - AArch64 guests on the Linux x86-64 worker keep their translated code across the address space's
   changes that hold no code: unmapping, protecting or discarding memory that is not executable (a
   Java heap's, all the time) no longer makes every block read its code again, and reading the code

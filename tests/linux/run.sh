@@ -3809,9 +3809,34 @@ expect irjit-aarch64-cache-cold 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$
 expect_line irjit-aarch64-cache-cold stdout 'AARCH64_ON_X86_64_LINUX_OK'
 expect irjit-aarch64-cache-warm 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-cache-warm stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# The second run takes from the file the blocks it runs, as it comes to them (loaded), and translates
+# next to none (published): the file has every block the first run made (file).
 share_check irjit-aarch64-cache-warm "the second run took the first one's translations" \
     '[ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge 100 ] &&
-     [ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge "$(a64_share irjit-aarch64-cache-cold published)" ]'
+     [ "$(a64_share irjit-aarch64-cache-warm file)" -ge "$(( $(a64_share irjit-aarch64-cache-cold published) * 9 / 10 ))" ] &&
+     [ "$(( $(a64_share irjit-aarch64-cache-warm published) * 10 ))" -le "$(a64_share irjit-aarch64-cache-cold published)" ]'
+# A budget less than the program's translations take (--debug translation-cache-limit, about half of
+# them): the file is kept within it, with the blocks that were found most often, and the next run
+# takes those and translates the rest; the run after that starts from a file again. Before, a file
+# over the budget was not kept at all, and neither was the one it replaced.
+a64_budget_home=$out/a64-budget-home
+rm -rf "$a64_budget_home"
+a64_budget=700000
+for name in irjit-aarch64-cache-budget irjit-aarch64-cache-budget-warm irjit-aarch64-cache-budget-again; do
+    expect $name 0 env VMIA_HOME="$a64_budget_home" $a64_cached --debug translation-cache-limit=$a64_budget \
+        "$out/cross_aarch64" "$out"
+    expect_line $name stdout 'AARCH64_ON_X86_64_LINUX_OK'
+    share_check $name "the file is kept within the budget, without the least used blocks" \
+        '[ "$(a64_share '$name' kept)" = 1 ] && [ "$(a64_share '$name' over_limit)" -ge 50 ] &&
+         [ "$(a64_share '$name' bytes)" -le '$a64_budget' ] && [ "$(a64_share '$name' bytes)" -ge '$((a64_budget / 2))' ] &&
+         [ "$(cat "'"$a64_budget_home"'"/cache/translations/* | wc -c)" = "$(a64_share '$name' bytes)" ]'
+done
+share_check irjit-aarch64-cache-budget-warm "the second run took the part that was kept" \
+    '[ "$(a64_share irjit-aarch64-cache-budget-warm loaded)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch64-cache-budget-warm published)" -ge 50 ] &&
+     [ "$(a64_share irjit-aarch64-cache-budget-warm published)" -lt "$(a64_share irjit-aarch64-cache-budget published)" ]'
+share_check irjit-aarch64-cache-budget-again "the third run took a file too" \
+    '[ "$(a64_share irjit-aarch64-cache-budget-again loaded)" -ge 100 ]'
 # An AArch32 program's translations are in the same pool and file: a Thumb block cannot move (its
 # addresses are constants), so it is found by its address too, and its key holds the instruction
 # set and IT state. The threads and the forked children take the parent's (from the pool, or from
@@ -3825,7 +3850,7 @@ share_check irjit-aarch32-cache-cold "the children took the parent's translation
 expect irjit-aarch32-cache-warm 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
 share_check irjit-aarch32-cache-warm "the second run took the first one's translations" \
     '[ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge 100 ] &&
-     [ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge "$(a64_share irjit-aarch32-cache-cold published)" ]'
+     [ "$(( $(a64_share irjit-aarch32-cache-warm published) * 10 ))" -le "$(a64_share irjit-aarch32-cache-cold published)" ]'
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

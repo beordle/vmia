@@ -2222,29 +2222,30 @@ static uint64_t a64_jit_fnv1a(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
-static int a64_jit_fd_read(void *ctx, void *dst, size_t len) {
-    int fd = *(const int *)ctx;
-    uint8_t *p = (uint8_t *)dst;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = read(fd, p + done, len - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        done += (size_t)n;
-    }
-    return 0;
+static uint64_t a64_jit_now_us(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000) + (uint64_t)now.tv_nsec / 1000u;
 }
 
+// A save's writes: the file, and what they took (the rest of a save's time is the blobs' making).
+typedef struct {
+    int fd;
+    uint64_t write_us;
+} A64JitSaveFile;
+
 static int a64_jit_fd_write(void *ctx, const void *src, size_t len) {
-    int fd = *(const int *)ctx;
+    A64JitSaveFile *file = (A64JitSaveFile *)ctx;
     const uint8_t *p = (const uint8_t *)src;
     size_t done = 0;
+    uint64_t started = a64_jit_now_us();
     while (done < len) {
-        ssize_t n = write(fd, p + done, len - done);
+        ssize_t n = write(file->fd, p + done, len - done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         done += (size_t)n;
     }
+    file->write_us += a64_jit_now_us() - started;
     return 0;
 }
 
@@ -2285,8 +2286,12 @@ static void a64_jit_share_name(const RunSpec *spec, const char *cache_dir) {
     snprintf(a64_jit.cache_file, sizeof(a64_jit.cache_file), "%016llx", (unsigned long long)h);
 }
 
-// Loads the file a64_jit_share_name named into the slabs a64_jit_init made, once: the processes
-// forked after it share them, and the translations they publish are kept when the instance ends.
+// Attaches the file a64_jit_share_name named to the pool a64_jit_init made, once: mapped, not read,
+// so that the instance pays for the blocks it takes (arch/ir/ir_jit_share.h, ir_jit_share_attach)
+// and the file's pages are the host's page cache, not the instance's memory. The processes forked
+// after it have the mapping and share the pool, and the translations they publish are kept when the
+// instance ends. The table and the index, which every lookup that misses the pool reads, are asked
+// for at once; the blocks come as they are wanted, in about the order the file has them.
 static void a64_jit_share_take(void) {
     if (!a64_jit.share_enabled || !a64_jit.cache_file[0]) return;
     char file[sizeof(a64_jit.cache_file)];
@@ -2296,49 +2301,77 @@ static void a64_jit_share_take(void) {
     if (fd < 0 && errno != ENOENT) return;
     a64_jit.cache_keeping = 1;
     if (fd >= 0) {
+        uint64_t started = a64_jit_now_us();
         const IrGuest *guests[2];
         size_t nguests = cross_aarch64_ir_guests(guests);
-        int rc = ir_jit_share_load(&a64_jit.share, guests, nguests,
-                                   &a64_jit.build_id, a64_jit_fd_read, &fd);
+        struct stat status;
+        void *image = MAP_FAILED;
+        if (!fstat(fd, &status) && status.st_size > 0 && (uint64_t)status.st_size <= SIZE_MAX)
+            image = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        int rc = image == MAP_FAILED ? -1
+                                     : ir_jit_share_attach(&a64_jit.share, guests, nguests, &a64_jit.build_id, image,
+                                                           (size_t)status.st_size);
+        if (rc == 0) {
+            const IrJitShareFile *taken = &a64_jit.share.file;
+            uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE) - 1u;
+            uintptr_t low = (uintptr_t)taken->table & ~page, high = (uintptr_t)taken->image + taken->bytes;
+            (void)madvise((void *)low, high - low, MADV_WILLNEED);
+            if (debug_option("shadow-stats") != NULL)
+                fprintf(stderr, "[ir-jit-share] file bytes=%zu blocks=%u used_before=%u attach_us=%llu\n",
+                        taken->bytes, taken->count, taken->hot_count,
+                        (unsigned long long)(a64_jit_now_us() - started));
+        } else if (image != MAP_FAILED) {
+            munmap(image, (size_t)status.st_size);
+        }
         (void)linux_broker_cache(rc == 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
         (void)close(fd);
     }
 }
 
+// Keeps the pool's translations when the instance ends, if it made enough new ones to be worth the
+// file's rewriting: within the directory's budget, which the broker says (over it the save leaves
+// out the least used blocks, not the file: arch/ir/ir_jit_share.h, ir_jit_share_save).
 static void a64_jit_on_root_exit(void) {
     if (a64_jit.root_pid == 0 || getpid() != a64_jit.root_pid) return;
+    IrJitShareSaved saved = {0};
+    uint64_t save_us = 0, write_us = 0;
+    int kept = -1; // not tried
     if (a64_jit.share_enabled && a64_jit.cache_keeping && !a64_jit.cache_saved) {
         a64_jit.cache_saved = 1;
         a64_jit.cache_keeping = 0;
-        uint64_t pub = 0, loaded = ir_jit_share_loaded_count(&a64_jit.share);
-        size_t mused = 0, cused = 0;
-        ir_jit_share_stats(&a64_jit.share, &pub, NULL, &mused, &cused);
-        const char *lim_opt = debug_option("translation-cache-limit");
-        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST; // the broker's budget after
-        if ((uint64_t)mused + (uint64_t)cused > limit) {
-            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
-            if (fd >= 0) (void)close(fd);
-            (void)linux_broker_cache(LINUX_BROKER_CACHE_DROP, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
-        } else if ((loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u)) {
-            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
-            int ok = (fd >= 0 &&
-                      ir_jit_share_save(&a64_jit.share, &a64_jit.build_id, a64_jit_fd_write, &fd) == 0);
-            if (fd >= 0) (void)close(fd);
-            (void)linux_broker_cache(ok ? LINUX_BROKER_CACHE_KEEP : LINUX_BROKER_CACHE_DISCARD, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
+        uint64_t pub = 0;
+        ir_jit_share_stats(&a64_jit.share, &pub, NULL, NULL, NULL);
+        if (pub >= 8u || (pub > 0 && ir_jit_share_file_blocks(&a64_jit.share) == 0)) {
+            uint64_t started = a64_jit_now_us();
+            uint64_t limit = linux_broker_cache_room(LINUX_BROKER_CACHE_AARCH64_GUESTS);
+            A64JitSaveFile file = {.fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL)};
+            int ok = (file.fd >= 0 && limit != 0 &&
+                      ir_jit_share_save(&a64_jit.share, &a64_jit.build_id, limit, a64_jit_fd_write, &file, &saved) == 0);
+            if (file.fd >= 0) (void)close(file.fd);
+            write_us = file.write_us;
+            kept = linux_broker_cache(ok ? LINUX_BROKER_CACHE_KEEP : LINUX_BROKER_CACHE_DISCARD,
+                                      LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL) == 0 && ok;
+            save_us = a64_jit_now_us() - started;
         }
     }
     if (debug_option("shadow-stats") != NULL && !a64_jit.stats_dumped) {
         a64_jit.stats_dumped = 1;
-        uint64_t pub = 0, hits = 0, loaded = 0;
+        uint64_t pub = 0, hits = 0, loaded = 0, in_file = 0;
         size_t mused = 0, cused = 0;
         if (a64_jit.share_enabled) {
             ir_jit_share_stats(&a64_jit.share, &pub, &hits, &mused, &cused);
             loaded = ir_jit_share_loaded_count(&a64_jit.share);
+            in_file = ir_jit_share_file_blocks(&a64_jit.share);
         }
+        if (kept >= 0)
+            fprintf(stderr,
+                    "[ir-jit-share] save kept=%d bytes=%llu blocks=%u used=%u unused=%u over_limit=%u too_old=%u save_us=%llu write_us=%llu\n",
+                    kept, (unsigned long long)saved.bytes, saved.blocks, saved.used, saved.kept, saved.over, saved.old,
+                    (unsigned long long)save_us, (unsigned long long)write_us);
         fprintf(stderr,
-                "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu loaded=%llu\n",
+                "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu loaded=%llu file=%llu\n",
                 a64_jit.share_enabled, (unsigned long long)pub, (unsigned long long)hits,
-                mused, cused, (unsigned long long)loaded);
+                mused, cused, (unsigned long long)loaded, (unsigned long long)in_file);
     }
 }
 

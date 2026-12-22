@@ -80,7 +80,7 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG $sanitize \
 
 # The library: what tests/core/run.sh builds, with the fuzzer's coverage. The seed generator links
 # the same objects without the fuzzer's main (its coverage hooks are the sanitizers' runtime's).
-sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
+sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux ir-share-file | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -fsanitize=fuzzer-no-link -- $sources); then
     # shellcheck disable=SC2086

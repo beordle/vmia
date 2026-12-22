@@ -673,7 +673,7 @@ x86-64 发射器在快路径形式下把客体的前八个向量寄存器整块�
 的这几条仍是整数类型的 IR；`IR_STORE_STATE` 碰到钉住区域时仍整组写回；arm64 发射器和 wasm 后端没有动
 （它们没有这个代价）。没有在别的宿主上跑。
 
-### 地址空间的内核知识：按范围失效（`IrJitSpace`，`ir_jit.c`、`worker/cross_aarch64_elf.c`，`IR_JIT_SHARE_DISK_VERSION = 17`）
+### 地址空间的内核知识：按范围失效（`IrJitSpace`，`ir_jit.c`、`worker/cross_aarch64_elf.c`，`IR_JIT_SHARE_DISK_VERSION = 18`）
 
 客体的内核就是 vmia 自己（`core/mm`）：每次 mmap、mprotect、munmap、madvise、调试器的写，都先经它。它知道哪段
 内存变了，所以引擎不必在每个块上重新确认「代码没变、页还在」。此前只有一个代次（`map_gen`）：变一次，线程的

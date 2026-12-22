@@ -516,9 +516,15 @@ arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
 arch/ir/ir_jit_share.c
+arch/ir/ir_jit_share_file.c
 arch/ir/ir_print.c
 arch/ir/opt.c
 arch/ir/wasm.c
+
+# The file the IR JIT's shared translations are kept in, as bytes (arch/ir/ir_jit_share_file.h):
+# also in [ir]; alone here for what reads such a file without a translator (tests/fuzz).
+[ir-share-file]
+arch/ir/ir_jit_share_file.c
 
 [ir-emit-aarch64]
 arch/ir/emit_aarch64.c
