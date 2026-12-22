@@ -342,35 +342,3 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
     change_end(space);
     return result;
 }
-
-int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
-    change_begin(space);
-    MmSpace memory = view(space);
-    // Recorded like a file mapping: the loader fills it with ELF segments.
-    int64_t result = mm_place(&memory, start, size, GUEST_READ | GUEST_WRITE, fixed);
-    change_end(space);
-    return result;
-}
-
-int linux_memory_map_vectors(LinuxAddressSpace *space) {
-    change_begin(space);
-    int result = kernel_image_map_vectors(view(space));
-    change_end(space);
-    return result;
-}
-
-int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
-    change_begin(space);
-    MmSpace memory = view(space);
-    const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    // A 32-bit program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_compat32),
-    // as Linux's STACK_TOP; others' at the top of the arena.
-    int narrow = space->compat32 && space->high - space->arena_end >= size;
-    int64_t address = mm_place(&memory, narrow ? space->high - size : 0, size, permissions, narrow);
-    // GuestMemory keeps the stack apart from the region list.
-    int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
-    if (error) address = error;
-    else if (address >= 0) space->memory.stack = (GuestRegion){.start = {(uint64_t)address}, .size = size, .permissions = permissions};
-    change_end(space);
-    return address;
-}

@@ -6663,7 +6663,7 @@ static void mt_jit_drain_requests(void) {
                 if (cand->serial == ser && kp->tasks) { p = cand; break; }
             }
         }
-        if (!p || is_aarch64(p)) continue;
+        if (!p || is_cross(p)) continue;
         // First try attaching static AOT mappings for lazy-restored processes that ran on helper workers.
         if (aot.image_count) {
             void *held = wasm_memory_hold(&p->process);

@@ -119,6 +119,11 @@ typedef struct DarwinGuestProcess {
     int exit_ran;
     _Atomic int relay_stop;
     struct DarwinGuestProcess *next; // the host process's processes, under threads_lock
+    // The engine that runs it (darwin_guest_process_set_engine), its interfaces for core with that
+    // engine's memory and tasks, and what it does about host signals (NULL: the worker's).
+    const DarwinGuestEngine *engine;
+    Host host;
+    _Atomic(const DarwinSignalEngine *) signals;
 } DarwinGuestProcess;
 
 static DarwinGuestProcess root;
@@ -315,6 +320,12 @@ const GuestCpuModel *darwin_guest_cpu(void) { return mounts.vfs.proc.cpu; }
 enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
 
 static _Atomic(const DarwinSignalEngine *) signal_engine;
+
+// What runs the threads of `process` does about host signals. Async-signal-safe.
+static const DarwinSignalEngine *signals_of(const KernelProcess *process) {
+    const DarwinSignalEngine *own = atomic_load_explicit(&owner_of(process)->signals, memory_order_acquire);
+    return own ? own : atomic_load_explicit(&signal_engine, memory_order_acquire);
+}
 // What changes the processes' lists of threads (DarwinGuestProcess.threads) and the list of
 // processes takes. After core's locks and children_lock, before the engine's.
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -375,7 +386,7 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
 }
 
 void darwin_guest_kick(DarwinGuestThread *thread) {
-    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+    const DarwinSignalEngine *engine = signals_of(thread->task.process);
     if (engine && engine->kick) {
         engine->kick(thread);
         return;
@@ -433,8 +444,8 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
         else
             kernel_signal_post(&self->process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
     }
-    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
-    if (thread && engine && engine->interrupt) engine->interrupt(context);
+    const DarwinSignalEngine *engine = thread ? signals_of(thread->task.process) : NULL;
+    if (engine && engine->interrupt) engine->interrupt(context);
     errno = saved_errno;
 }
 
@@ -558,7 +569,7 @@ static const HostProc host_proc = {.route_signal = route_signal, .default_action
                                    .end_alone = end_alone};
 // The worker's Host: these, with the engine's memory and task tables (DarwinGuestEngine.mem, .task)
 // or this file's (darwin_guest_mem, darwin_guest_task); set by darwin_guest_init.
-static Host host_system = {.thread = &host_thread, .proc = &host_proc, .events = &host_events};
+static const Host host_system = {.thread = &host_thread, .proc = &host_proc, .events = &host_events};
 
 static DarwinMappedFileHook mapped_file_hook;
 
@@ -566,7 +577,23 @@ void darwin_guest_set_mapped_file_hook(DarwinMappedFileHook hook) { mapped_file_
 
 void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd) {
     if (mapped_file_hook && memory && memory->exec_backend && fd >= 0 && size)
-        mapped_file_hook(memory->exec_backend, start, size, offset, fd);
+        mapped_file_hook(memory, start, size, offset, fd);
+}
+
+static void run_on(DarwinGuestProcess *self, const DarwinGuestEngine *engine) {
+    self->engine = engine;
+    self->host = host_system;
+    self->host.mem = engine->mem ? engine->mem : &darwin_guest_mem;
+    self->host.task = engine->task ? engine->task : &darwin_guest_task;
+    self->process.host = &self->host;
+    self->process.compat32 = engine->compat32;
+}
+
+void darwin_guest_process_set_engine(KernelProcess *process, const DarwinGuestEngine *engine,
+                                     const DarwinSignalEngine *signals) {
+    DarwinGuestProcess *self = owner_of(process);
+    run_on(self, engine);
+    atomic_store_explicit(&self->signals, signals, memory_order_release);
 }
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
@@ -575,7 +602,7 @@ void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
 }
 
 void darwin_guest_set_engine(const DarwinGuestEngine *engine) {
-    task.engine = engine;
+    task.engine = root.engine = engine;
 }
 
 // The relay of a guest process: after every signal posted to it, its signalfds look again and its
@@ -802,6 +829,9 @@ static void measure_platform_code(KernelProgram *program) {
 }
 
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
+    // A 32-bit program is Linux's alone.
+    GuestMachine machine = kernel_program_machine(&current()->process, &program->exec);
+    if (guest_machine_is_32bit(machine)) return kernel_program_prepare(files, machine, program);
     const DarwinHost *mach = darwin_guest_mach_host();
     if (!mach) return kernel_program_prepare(files, root.process.machine, program);
     int error = kernel_program_prepare_darwin(files, program);
@@ -888,8 +918,9 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
 
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
+    const DarwinGuestEngine *engine = current()->engine;
     if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
-    return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
+    return engine->check && engine->check(program) ? -LINUX_ENOEXEC : 0;
 }
 
 static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *program, KernelFiles **files,
@@ -917,7 +948,8 @@ static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *prog
 static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
     (void)context, (void)caller;
     if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
-    return task.engine->build ? task.engine->build(program) : 0;
+    const DarwinGuestEngine *engine = current()->engine;
+    return engine->build ? engine->build(program) : 0;
 }
 
 static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
@@ -938,7 +970,7 @@ static int exec_replace(void *context, KernelTask *caller, KernelProgram *progra
         if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
         _exit(rc & 0xff);
     }
-    int error = task.engine->replace(program);
+    int error = current()->engine->replace(program);
     if (!error) darwin_guest_show_program(program);
     return error;
 }
@@ -1134,14 +1166,12 @@ static int install_standard_streams(void) {
 
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       int restoring) {
-    host_system.mem = engine->mem ? engine->mem : &darwin_guest_mem;
-    host_system.task = engine->task ? engine->task : &darwin_guest_task;
     // Cleared and set in place, never built as a value: KernelProcess is over a megabyte
     // (core/task/task.h), more than a stack it may be built on holds.
     memset(&root.process, 0, sizeof(root.process));
     root.process.machine = engine->machine;
     root.process.abi = engine->abi;
-    root.process.host = &host_system;
+    run_on(&root, engine);
     root.process.memory = memory;
     root.process.files = &root.kernel_files;
     root.process.sockets = &root.sockets;
@@ -2894,7 +2924,7 @@ int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                 KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
     if (args[0] & ~fork_flags) return -LINUX_EINVAL;
-    uint64_t align_mask = task->process->machine == GUEST_AARCH64 ? 15 : 7;
+    uint64_t align_mask = task->process->abi->machine == GUEST_AARCH64 ? 15 : 7;
     if (args[1] && ((args[1] & align_mask) || args[1] < 16 ||
         guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
         return -LINUX_EFAULT;
@@ -2987,7 +3017,8 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = model->machine;
     self->process.abi = model->abi;
-    self->process.host = &host_system;
+    run_on(self, owner_of(creator)->engine);
+    atomic_init(&self->signals, atomic_load_explicit(&owner_of(creator)->signals, memory_order_relaxed));
     self->process.memory = memory;
     self->process.instance = model->instance;
     self->process.files = &self->kernel_files;

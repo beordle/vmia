@@ -119,18 +119,6 @@ void linux_memory_destroy(LinuxAddressSpace *space);
 // Whether the guest has a shared mapping (MAP_SHARED), the only memory other processes can see.
 int linux_memory_shared(const LinuxAddressSpace *space);
 
-// Maps the main thread's stack, `size` bytes read-write, where the layout puts what the loader
-// maps first (core/mm/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
-// the lowest address or a negative Linux errno.
-// kernel_image_map_vectors (core/task/image.h). 0 or -errno.
-int linux_memory_map_vectors(LinuxAddressSpace *space);
-int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size);
-
-// Maps [start, start + size) read-write for the loader (core/mm/mm.h's mm_place): at exactly `start`
-// when `fixed`, else where the layout puts it, at `start` if that is free (0: no preference).
-// Returns the address or a negative Linux errno.
-int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed);
-
 // core/mm/mm.h's view of the space, for core/ code that maps or protects in it itself (a snapshot's
 // restore). The caller holds the process lock, and no other thread runs.
 MmSpace linux_memory_view(LinuxAddressSpace *space);

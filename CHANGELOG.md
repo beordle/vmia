@@ -17,12 +17,12 @@ The first public development line. Everything below is new to users of this repo
 ### Added
 
 - 32-bit ARM programs (EABI: armhf, armel; A32 and Thumb-2 code with VFPv4 and NEON) run on Linux
-  x86-64, on Linux AArch64 with 4 KiB pages, on Windows x64 (run under wine only) and in WebAssembly (`vmia.wasm`, the browser page's), beside AArch64 ones, and each can exec
-  the other: Alpine's armv7 root file system works as the root. Not yet on the other hosts, and no
-  snapshots of them
-  (`runtime/refactor/58-arm32.md`).
+  x86-64, on Linux AArch64 with 4 KiB pages, on Windows x64 (run under wine only) and in WebAssembly
+  (`vmia.wasm`, the browser page's), beside AArch64 ones, and each can exec the other: Alpine's armv7
+  root file system works as the root. Windows ARM64, macOS (Apple Silicon and Intel) and iOS have the
+  code for it, compiled but not yet run there. No snapshots of them (`runtime/refactor/58-arm32.md`).
 - AArch64 programs run on Windows x64 too (run under wine only): static ones and Alpine's aarch64 root
-  file system.
+  file system. macOS's x86-64 `vmia` takes them as well (compiled, not yet run).
 - An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
   window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
   and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,

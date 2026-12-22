@@ -714,6 +714,20 @@ static int is_remote_restore_url(const char *s) {
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
 // or ENOMEM.
+#if defined(__x86_64__)
+// This slice runs programs of an ARM architecture too, in an engine its worker chooses as it starts
+// (worker/darwin_cross_engine.h): the platform of the program, or NULL for the slice's own.
+static const char *program_platform(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd) {
+    if (spec->platform) return spec->platform;
+    RunSpec look = *spec;
+    look.argv = argv;
+    look.cwd = cwd;
+    GuestMachine machine;
+    if (posix_program_machine(&look, &env, &machine)) return NULL;
+    return machine == GUEST_AARCH64 || machine == GUEST_ARM ? "linux/arm64" : NULL;
+}
+#endif
+
 static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                             bool first, bool restore, bool ready, bool tty, uint16_t tty_cols, uint16_t tty_rows,
                             uint32_t restore_member, uint32_t restore_member_count, uint32_t restore_member_pid,
@@ -730,6 +744,9 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
                          .restore_member_pid = restore_member_pid,
                          .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
+#if defined(__x86_64__)
+    if (!restore) start.platform = program_platform(spec, argv, env, cwd);
+#endif
     start.tty = tty;
     start.tty_cols = tty_cols;
     start.tty_rows = tty_rows;

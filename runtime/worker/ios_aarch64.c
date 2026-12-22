@@ -17,6 +17,7 @@
 // Compiled only (refactor/06-hosts.md, section 6.4, "What was verified").
 
 #include "ios_aarch64.h"
+#include "worker/darwin_cross_engine.h"
 #include "../host/darwin/aarch64_guest.h"
 #include "../host/darwin/audio_aq.h"
 #include "../host/darwin/darwin_guest.h"
@@ -412,6 +413,8 @@ static const char *start_root(VmiaIosInstance *self, GuestAddress *sp, GuestAddr
             return "cannot initialize core pseudo-terminal";
     }
     // Every fork and execve of the instance stays in this host process: there is no other way here.
+    // A 32-bit ARM program's engine is the IR's interpreter (refactor/58-arm32.md, section 8).
+    fixed_native_set_successor(&darwin_cross_successor);
     aarch64_guest_start_inprocess(&self->inprocess);
     if (restoring) {
         int fd = open(spec->restore, O_RDONLY | O_CLOEXEC);

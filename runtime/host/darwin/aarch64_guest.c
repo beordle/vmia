@@ -54,7 +54,7 @@ static int replace_program(KernelProgram *program) {
 static void fork_child(void) { fixed_native_fork_child(1); }
 
 const DarwinGuestEngine aarch64_guest_engine = {
-    .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .replace = replace_program,
+    .machine = GUEST_AARCH64, .compat32 = GUEST_ARM, .abi = &guest_abi_aarch64, .check = check_program, .replace = replace_program,
     .before_fork = fixed_native_before_fork, .after_fork = fixed_native_after_fork,
     .forked = fork_child,
 };
@@ -109,9 +109,12 @@ static const KernelInprocessOps inprocess_ops = {
 };
 
 void aarch64_guest_start_inprocess(KernelInprocess *inprocess) {
-    kernel_inprocess_init(inprocess, darwin_guest_process(), &inprocess_ops, NULL, getpid());
+    const FixedNativeSuccessor *after = fixed_native_successor();
+    const KernelInprocessOps *ops = after ? after->inprocess_ops(&inprocess_ops) : &inprocess_ops;
+    kernel_inprocess_init(inprocess, darwin_guest_process(), ops, NULL, getpid());
     darwin_guest_set_inprocess(inprocess);
     fixed_native_set_inprocess(inprocess);
+    if (after) after->set_inprocess(inprocess);
 }
 
 const char *aarch64_guest_first_program(DarwinGuestSpace *space, size_t argc, char *const argv[], size_t envc,

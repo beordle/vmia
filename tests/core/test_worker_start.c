@@ -19,7 +19,7 @@ static void test_round_trip(void) {
     RunSpec spec = {.debug = {debug, 2}, .cpu = "x86-64-v3", .insn_policy = "strict", .egress = "deny",
                     .dns = "example.test nxdomain", .allow_setuid = true};
     WorkerStart start = {.argv = {argv, 3}, .env = {env, 2}, .cwd = "/root", .user = "1000:1000",
-                         .remap = "/data", .ready = true};
+                         .remap = "/data", .platform = "linux/arm64", .ready = true};
     worker_start_of_instance(&spec, &start);
     start.publish = (RunStrings){publish, 2};
     CHECK(start.debug.items == debug && start.egress == spec.egress && start.allow_setuid);
@@ -36,7 +36,8 @@ static void test_round_trip(void) {
     for (size_t i = 0; i < 3 && out.argv.count == 3; ++i) CHECK(same(out.argv.items[i], argv[i]));
     for (size_t i = 0; i < 2 && out.env.count == 2; ++i) CHECK(same(out.env.items[i], env[i]));
     for (size_t i = 0; i < 2 && out.publish.count == 2; ++i) CHECK(same(out.publish.items[i], publish[i]));
-    CHECK(same(out.cwd, "/root") && same(out.user, "1000:1000") && same(out.cpu, "x86-64-v3"));
+    CHECK(same(out.cwd, "/root") && same(out.user, "1000:1000") && same(out.cpu, "x86-64-v3") && 
+          same(out.platform, "linux/arm64"));
     CHECK(same(out.insn_policy, "strict") && same(out.egress, "deny") && same(out.dns, "example.test nxdomain"));
     CHECK(same(out.remap, "/data") && out.trace == NULL);
     CHECK(out.allow_setuid && out.ready && !out.restore);
