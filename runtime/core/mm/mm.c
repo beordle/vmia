@@ -798,7 +798,10 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
         }
         int error = space->host->map(space, start, size, access, host_flags, source, offset);
         if (error && replace) release_unowned(space, start, size);
-        return error ? error : record_source(space, start, size, permissions, object, offset, source);
+        if (error) return error;
+        int64_t recorded = record_source(space, start, size, permissions, object, offset, source);
+        if (recorded >= 0 && (permissions & GUEST_SHARED)) exec_shared_view(space->memory, start, (size_t)size);
+        return recorded;
     }
     MmInterval arena = arena_of(space);
     int limited = (flags & MAP_32BIT) && space->map_32bit_limit;
@@ -821,9 +824,12 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
         address = place(space, request, 0, access, host_flags, source, offset);
     }
     if (address < 0) return address;
-    // A new view of a shared object can write code the engine translated from another view.
-    if (permissions & GUEST_SHARED) exec_shared_view(space->memory, (uint64_t)address, (size_t)size);
-    return record_source(space, (uint64_t)address, size, permissions, object, offset, source);
+    int64_t recorded = record_source(space, (uint64_t)address, size, permissions, object, offset, source);
+    // A new view of a shared object can write code the engine translated from another view: told
+    // once the region is recorded, so that the engine sees which object it shows.
+    if (recorded >= 0 && (permissions & GUEST_SHARED))
+        exec_shared_view(space->memory, (uint64_t)address, (size_t)size);
+    return recorded;
 }
 
 int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]) {

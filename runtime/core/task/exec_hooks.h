@@ -24,7 +24,8 @@ typedef struct ExecHooks {
     void (*invalidate)(void *backend, uint64_t start, size_t size);
     // A new shared view [start, start + size) of an object was mapped: through it the guest may
     // write code the backend translated from another view of the object, which invalidate's range
-    // does not name. Optional: NULL calls invalidate with the new view's range.
+    // does not name. Called once the view's region is recorded (the backend may look at what it
+    // shows), wherever it was placed. Optional: NULL calls invalidate with the new view's range.
     void (*shared_view)(void *backend, uint64_t start, size_t size);
     // The guest says that it wrote code in [start, start + size) and will run it: ARM's cacheflush
     // (core/syscall_arm32.c), as AArch64's dc cvau / ic ivau would. A backend that keeps translations
