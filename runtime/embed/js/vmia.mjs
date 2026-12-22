@@ -2821,6 +2821,36 @@ export class Vmia {
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
+  // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
+  // GuestPaged tables, and remaining host/malloc/stack overhead.
+  memoryStats() {
+    const linear = this.memoryBytes();
+    if (!this.#exports?.vmia_memory_stats) {
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+    }
+    const at = this.#alloc(48);
+    if (!at) return null;
+    this.#exports.vmia_memory_stats(at);
+    const v = this.#view();
+    const totalChunks = Number(v.getBigUint64(at, true));
+    const liveChunks = Number(v.getBigUint64(at + 8, true));
+    const freeChunks = Number(v.getBigUint64(at + 16, true));
+    const dedupHits = Number(v.getBigUint64(at + 24, true));
+    const dedupIndexed = Number(v.getBigUint64(at + 32, true));
+    const tableBytes = Number(v.getBigUint64(at + 40, true));
+    this.#exports.vmia_free(at);
+    const totalChunkBytes = totalChunks * 65536;
+    return {
+      linearBytes: linear,
+      liveChunksBytes: liveChunks * 65536,
+      freeChunksBytes: freeChunks * 65536,
+      dedupSavedBytes: dedupHits * 65536,
+      dedupIndexedBytes: dedupIndexed * 65536,
+      tableBytes,
+      hostOtherBytes: Math.max(0, linear - totalChunkBytes - tableBytes),
+    };
+  }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     this.#vmiaModule = compiled;

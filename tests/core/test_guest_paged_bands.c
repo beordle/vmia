@@ -81,7 +81,7 @@ static void clear(void *context, uintptr_t at, size_t size) {
 
 static void dirty(void *context, uintptr_t at, size_t size) { (void)context, (void)at, (void)size; }
 
-static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL};
+static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL, NULL};
 
 static int all_zero(const void *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i)

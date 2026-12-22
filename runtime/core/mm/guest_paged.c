@@ -311,14 +311,32 @@ int guest_paged_empty(const GuestPaged *window) {
     return 1;
 }
 
+static void maybe_dedup_ro(GuestPaged *window, uint64_t chunk) {
+    if (!window->host->dedup_ro || !window->slot[chunk] || window->slot[chunk] == window->host->zero) return;
+    uint64_t per = pages_per_chunk(window);
+    unsigned any = 0;
+    for (uint64_t p = chunk * per; p < (chunk + 1) * per; ++p) any |= window->pages[p];
+    if ((any & GUEST_WINDOW_PAGE_MAPPED) &&
+        !(any & (GUEST_WINDOW_PAGE_WRITE | SHARED | APART | LAZY))) {
+        uintptr_t cur = window->slot[chunk];
+        uintptr_t peer = window->host->dedup_ro(window->host->context, cur);
+        if (peer && peer != cur) {
+            window->slot[chunk] = peer;
+            let_go(window, cur);
+        }
+    }
+}
+
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {
     uint64_t first = start / PAGE, end = (start + size) / PAGE, per = pages_per_chunk(window);
+    int try_dedup = !(access & GUEST_WINDOW_PAGE_WRITE) && window->host->dedup_ro != NULL;
     while (first < end) { // each mapped page keeps whether it is shared memory
         uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
         if (window->slot[chunk]) {
             for (uint64_t page = first; page < stop; ++page)
                 if (window->pages[page])
                     window->pages[page] = (uint8_t)(page_bits(access) | (window->pages[page] & (SHARED | APART | LAZY)));
+            if (try_dedup) maybe_dedup_ro(window, chunk);
             settle(window, chunk);
         }
         first = stop;
@@ -347,6 +365,7 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
     uint64_t first = start / PAGE, end = (start + size + PAGE - 1) / PAGE, per = pages_per_chunk(window);
     uint64_t limit = window->view.size / PAGE;
     if (end > limit) end = limit;
+    int try_dedup = !lazy && window->host->dedup_ro != NULL;
     while (first < end) {
         uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
         if (window->slot[chunk]) {
@@ -355,6 +374,7 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
                 if (lazy) window->pages[page] |= LAZY;
                 else window->pages[page] &= (uint8_t)~LAZY;
             }
+            if (try_dedup) maybe_dedup_ro(window, chunk);
             settle(window, chunk);
         }
         first = stop;
