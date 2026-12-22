@@ -716,7 +716,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[1]  = 1; // fullDrawIndexUint32
     f[2]  = 1; // imageCubeArray
     f[3]  = 1; // independentBlend
-    f[4]  = 1; // geometryShader
+    f[4]  = 0; // geometryShader (not supported in WebGPU 1.0)
     f[6]  = 1; // sampleRateShading
     f[7]  = 1; // dualSrcBlend
     f[8]  = 1; // logicOp
