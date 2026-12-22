@@ -262,6 +262,10 @@ typedef struct KernelTask {
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    // The machine whose layouts and encodings the system call the thread is in uses, when it is not
+    // its process's: a call of another instruction set (GUEST_AARCH64 in an x86-64
+    // process). 0 otherwise. Read through kernel_call_machine.
+    uint16_t call_machine;
     // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
     // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
     uint8_t compat_call;
@@ -371,6 +375,13 @@ int kernel_signal_fatal_pending(const KernelTask *task);
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
 extern _Thread_local KernelTask *kernel_current;
+
+// The machine in whose layouts the system call `task` is in reads and writes guest memory (struct
+// stat, the open flags' bits, the IPC structures): `own`, its process's or its files', unless the
+// call is one of another instruction set (KernelTask.call_machine).
+static inline GuestMachine kernel_call_machine(const KernelTask *task, GuestMachine own) {
+    return task && task->call_machine ? (GuestMachine)task->call_machine : own;
+}
 
 // Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
 // taken: a worker asks at a system call's return, where it can end the slice.

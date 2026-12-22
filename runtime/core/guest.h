@@ -110,6 +110,10 @@ typedef struct GuestMemory {
     // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
     const struct ExecHooks *exec;
     void *exec_backend;
+    // A second executor that runs code of another instruction set from the same memory
+    // (exec_hooks_also): told of the same changes, after the first. NULL without one.
+    const struct ExecHooks *exec_also;
+    void *exec_also_backend;
     // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;

@@ -47,6 +47,13 @@ typedef struct ExecHooks {
 // `hooks` (which must stay valid while they are set), with `backend` as their first argument, run
 // guest code from `memory` from now on. NULL: none does.
 void exec_hooks_set(GuestMemory *memory, const ExecHooks *hooks, void *backend);
+// A second executor runs guest code of another instruction set from `memory` (refactor/60-native-bridge.md,
+// section 5.1): `hooks`, with `backend`, are told of every change the first is told of (invalidate,
+// shared_view, code_sync), after it. The memory's backend stays the one exec_hooks_set named: the
+// stores into guest memory (copy_out) and the host's blocking are its alone, and it may be set
+// again (an execve's, a fork's) without the second being lost. NULL: none does. As exec_hooks_set,
+// while the memory has a single guest thread.
+void exec_hooks_also(GuestMemory *memory, const ExecHooks *hooks, void *backend);
 size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                      const void *src, size_t size);
 
@@ -59,16 +66,25 @@ static inline int exec_plain_stores(const GuestMemory *memory) {
 }
 static inline void exec_invalidate(const GuestMemory *memory, uint64_t start, size_t size) {
     if (memory->exec) memory->exec->invalidate(memory->exec_backend, start, size);
+    if (memory->exec_also) memory->exec_also->invalidate(memory->exec_also_backend, start, size);
+}
+static inline void exec_hooks_shared_view(const ExecHooks *hooks, void *backend, uint64_t start, size_t size) {
+    if (!hooks) return;
+    if (hooks->shared_view) hooks->shared_view(backend, start, size);
+    else hooks->invalidate(backend, start, size);
 }
 static inline void exec_shared_view(const GuestMemory *memory, uint64_t start, size_t size) {
-    if (!memory->exec) return;
-    if (memory->exec->shared_view) memory->exec->shared_view(memory->exec_backend, start, size);
-    else memory->exec->invalidate(memory->exec_backend, start, size);
+    exec_hooks_shared_view(memory->exec, memory->exec_backend, start, size);
+    exec_hooks_shared_view(memory->exec_also, memory->exec_also_backend, start, size);
+}
+static inline void exec_hooks_code_sync(const ExecHooks *hooks, void *backend, uint64_t start, size_t size) {
+    if (!hooks) return;
+    if (hooks->code_sync) hooks->code_sync(backend, start, size);
+    else hooks->invalidate(backend, start, size);
 }
 static inline void exec_code_sync(const GuestMemory *memory, uint64_t start, size_t size) {
-    if (!memory->exec) return;
-    if (memory->exec->code_sync) memory->exec->code_sync(memory->exec_backend, start, size);
-    else memory->exec->invalidate(memory->exec_backend, start, size);
+    exec_hooks_code_sync(memory->exec, memory->exec_backend, start, size);
+    exec_hooks_code_sync(memory->exec_also, memory->exec_also_backend, start, size);
 }
 static inline void exec_host_block(const GuestMemory *memory) {
     if (memory && memory->exec) memory->exec->host_block(memory->exec_backend);
