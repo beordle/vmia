@@ -244,12 +244,20 @@ export class WebGPUGl {
   #uboRingGpu = null;
   #uboRingCpu = null;
   #uboRingPos = 0;
+  #uploadRingCap = 4 * 1024 * 1024;
+  #uploadRingGpu = null;
+  #uploadRingCpu = null;
+  #uploadRingPos = 0;
+  #deferredDestroy = [];
   #activeEnc = null;
   #activePass = null;
   #activeTarget = null;
   #activePipeline = null;
+  #encGen = 1;
   #texVerSeq = 1;
-  stats = {submits: 0, passes: 0, draws: 0, bgHits: 0, bgMisses: 0};
+  #wgslCache = new Map(); // hashKey -> compiled glsl2wgsl JSON result
+  #wgslDb = null;
+  stats = {submits: 0, passes: 0, draws: 0, bgHits: 0, bgMisses: 0, wgslCacheHits: 0, wgslCacheMisses: 0};
 
   // Bound state
   #boundRb = 0;
@@ -387,14 +395,70 @@ export class WebGPUGl {
     }
   }
 
+  static #wgslHash(vsSrc, fsSrc) {
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x9e3779b9 >>> 0;
+    for (let i = 0; i < vsSrc.length; ++i) {
+      const c = vsSrc.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 0xff, 0x01000193) >>> 0;
+    for (let i = 0; i < fsSrc.length; ++i) {
+      const c = fsSrc.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0xc2b2ae35) >>> 0;
+    }
+    return `v1:${vsSrc.length}:${fsSrc.length}:${h1.toString(16)}_${h2.toString(16)}`;
+  }
+
+  async #openWgslCache() {
+    if (this.#wgslDb || typeof globalThis.indexedDB === 'undefined') return;
+    try {
+      const db = await new Promise((resolve, reject) => {
+        const req = globalThis.indexedDB.open('vmia-wgsl-cache', 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains('programs')) d.createObjectStore('programs', {keyPath: 'key'});
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      this.#wgslDb = db;
+      const rows = await new Promise(resolve => {
+        const tx = db.transaction('programs', 'readonly');
+        const req = tx.objectStore('programs').getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      });
+      for (const row of rows) {
+        if (row?.key && row?.res?.ok) this.#wgslCache.set(row.key, row.res);
+      }
+    } catch {
+      // IndexedDB unavailable (private mode / Node); in-memory cache still works.
+    }
+  }
+
+  #persistWgsl(key, res) {
+    if (!this.#wgslDb) return;
+    try {
+      const tx = this.#wgslDb.transaction('programs', 'readwrite');
+      tx.objectStore('programs').put({key, res});
+    } catch {
+      // Ignore quota / transient IDB write errors.
+    }
+  }
+
   async initCompiler(url = new URL('./glsl2wgsl.wasm', import.meta.url)) {
     if (this.#compiler) return true;
+    const cacheReady = this.#openWgslCache();
     try {
       const resp = await fetch(url);
       if (!resp.ok) return false;
       const bytes = await resp.arrayBuffer();
       const {instance} = await WebAssembly.instantiate(bytes, {});
       this.#compiler = instance.exports;
+      await cacheReady;
       return true;
     } catch (err) {
       console.warn('vmia: WebGPUGl failed to load glsl2wgsl.wasm:', err);
@@ -403,9 +467,16 @@ export class WebGPUGl {
   }
 
   #compileProgramWasm(vsSrc, fsSrc) {
+    const key = WebGPUGl.#wgslHash(vsSrc, fsSrc);
+    const cached = this.#wgslCache.get(key);
+    if (cached) {
+      this.stats.wgslCacheHits++;
+      return cached;
+    }
     if (!this.#compiler) {
       return {ok: false, error: 'glsl2wgsl.wasm not loaded'};
     }
+    this.stats.wgslCacheMisses++;
     const ex = this.#compiler;
     const enc = new TextEncoder();
     const vsBytes = enc.encode(vsSrc);
@@ -419,7 +490,12 @@ export class WebGPUGl {
     ex.glsl2wgsl_free(fp, fsBytes.length);
     const rp = ex.glsl2wgsl_result_ptr();
     const json = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, rp, outLen));
-    return JSON.parse(json);
+    const res = JSON.parse(json);
+    if (res?.ok) {
+      this.#wgslCache.set(key, res);
+      this.#persistWgsl(key, res);
+    }
+    return res;
   }
 
   // Async live-state snapshot: flushes active passes, reads back all live color textures &
@@ -824,7 +900,7 @@ export class WebGPUGl {
     const mod = this.#device.createShaderModule({code: wgsl});
     this.#blitLayout = this.#device.createBindGroupLayout({
       entries: [
-        {binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {type: 'uniform'}},
+        {binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {type: 'uniform', hasDynamicOffset: true}},
         {binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {sampleType: 'float'}},
         {binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: {type: 'filtering'}},
       ],
@@ -834,10 +910,6 @@ export class WebGPUGl {
       vertex: {module: mod, entryPoint: 'vs'},
       fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'rgba8unorm'}]},
       primitive: {topology: 'triangle-strip'},
-    });
-    this.#blitUbo = this.#device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
   }
 
@@ -867,6 +939,12 @@ export class WebGPUGl {
     }
   }
 
+  #retireGpu(resource) {
+    if (!resource) return;
+    if (this.#activeEnc) this.#deferredDestroy.push(resource);
+    else this.#device.queue.onSubmittedWorkDone().then(() => resource.destroy());
+  }
+
   #flushFrame() {
     this.#endPass();
     if (!this.#activeEnc) return;
@@ -874,9 +952,41 @@ export class WebGPUGl {
       this.#device.queue.writeBuffer(this.#uboRingGpu, 0, this.#uboRingCpu, 0, this.#uboRingPos);
       this.#uboRingPos = 0;
     }
+    if (this.#uploadRingPos > 0 && this.#uploadRingGpu) {
+      this.#device.queue.writeBuffer(this.#uploadRingGpu, 0, this.#uploadRingCpu, 0, this.#uploadRingPos);
+      this.#uploadRingPos = 0;
+    }
     this.#device.queue.submit([this.#activeEnc.finish()]);
     this.#activeEnc = null;
+    this.#encGen++;
     this.stats.submits++;
+    if (this.#deferredDestroy.length > 0) {
+      const toDestroy = this.#deferredDestroy;
+      this.#deferredDestroy = [];
+      this.#device.queue.onSubmittedWorkDone().then(() => {
+        for (const r of toDestroy) r.destroy();
+      });
+    }
+  }
+
+  #stageBufferCopy(dstBuf, dstOff, rawBytes, aligned) {
+    if (!this.#uploadRingGpu) {
+      this.#uploadRingGpu = this.#device.createBuffer({
+        size: this.#uploadRingCap,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this.#uploadRingCpu = new Uint8Array(this.#uploadRingCap);
+    }
+    if (this.#uploadRingPos + aligned > this.#uploadRingCap) {
+      this.#flushFrame();
+    }
+    this.#endPass();
+    if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+    const off = this.#uploadRingPos;
+    this.#uploadRingCpu.set(rawBytes, off);
+    if (aligned > rawBytes.byteLength) this.#uploadRingCpu.fill(0, off + rawBytes.byteLength, off + aligned);
+    this.#uploadRingPos = off + aligned;
+    this.#activeEnc.copyBufferToBuffer(this.#uploadRingGpu, off, dstBuf, dstOff, aligned);
   }
 
   #allocUboSlice(srcBytes) {
@@ -896,6 +1006,7 @@ export class WebGPUGl {
     }
     this.#endPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+    target.usedEnc = this.#encGen;
     const depthTex = this.#ensureDepth(target);
     if (!target.view) target.view = target.texture.createView();
     const passDesc = {
@@ -1016,11 +1127,7 @@ export class WebGPUGl {
     } else {
       padded.set(raw.subarray(0, Math.min(raw.byteLength, padded.byteLength)));
     }
-    if (this.#activeEnc) this.#flushFrame();
-    if (texObj.texture) {
-      const old = texObj.texture;
-      this.#device.queue.onSubmittedWorkDone().then(() => old.destroy());
-    }
+    if (texObj.texture) this.#retireGpu(texObj.texture);
     texObj.width = width;
     texObj.height = height;
     texObj.tboFmt = internalFmt;
@@ -1223,11 +1330,12 @@ export class WebGPUGl {
             : (this.#boundTex.get(unit) || 0);
           const texObj = this.#textures.get(texId);
           if (texObj?.swizzleDirty && texObj.raw && texObj.texture) {
-            if (this.#activeEnc) this.#flushFrame();
+            if (this.#activeEnc && texObj.usedEnc === this.#encGen) this.#flushFrame();
             const rgba = expandToRgba8(texObj.raw.data, texObj.width, texObj.height, texObj.raw.fmt, texObj.swizzle);
             this.#device.queue.writeTexture({texture: texObj.texture}, rgba, {bytesPerRow: texObj.width * 4}, [texObj.width, texObj.height]);
             texObj.swizzleDirty = false;
           }
+          if (texObj) texObj.usedEnc = this.#encGen;
           bgKey += (i ? ',' : '') + (texObj?.ver || 0);
         }
       }
@@ -1235,6 +1343,7 @@ export class WebGPUGl {
         for (const ub of prog.uboBlocks) {
           const b = this.#uboBindings.get(ub.glBinding);
           const buf = b ? this.#buffers.get(b.bufId) : null;
+          if (buf) buf.usedEnc = this.#encGen;
           bgKey += `|u:${ub.binding}:${buf?.ver || 0}:${b?.offset || 0}:${b?.size || 0}`;
         }
       }
@@ -1303,15 +1412,21 @@ export class WebGPUGl {
     if (bindGroup) pass.setBindGroup(0, bindGroup, dynOffsets);
     for (let i = 0; i < slots.length; ++i) {
       if (slots[i].constBuf) {
+        const ca = this.#constAttribs.get(slots[i].attributes[0]?.shaderLocation);
+        if (ca) ca.usedEnc = this.#encGen;
         pass.setVertexBuffer(i, slots[i].constBuf);
       } else {
         const b = this.#buffers.get(slots[i].bufferId);
-        if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer, slots[i].baseOffset || 0);
+        if (b?.gpuBuffer) {
+          b.usedEnc = this.#encGen;
+          pass.setVertexBuffer(i, b.gpuBuffer, slots[i].baseOffset || 0);
+        }
       }
     }
     if (indexed) {
       const eb = this.#buffers.get(this.#currentElemBuf());
       if (eb?.gpuBuffer) {
+        eb.usedEnc = this.#encGen;
         if (indexType === GL.UNSIGNED_BYTE && eb.cpuData) {
           if (!eb.gpuBufferU16) {
             const u16 = new Uint16Array(eb.cpuData.length);
@@ -1520,13 +1635,12 @@ export class WebGPUGl {
         }
       },
       glDeleteRenderbuffers: (n, ptr) => {
-        if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
           const id = ids[i];
           const rb = this.#renderbuffers.get(id);
-          if (rb?.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          if (rb?.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+          if (rb?.texture) this.#retireGpu(rb.texture);
+          if (rb?.depthTexture) this.#retireGpu(rb.depthTexture);
           this.#renderbuffers.delete(id);
           for (const fb of this.#framebuffers.values()) {
             if (fb.colorRb === id) fb.colorRb = 0;
@@ -1538,9 +1652,9 @@ export class WebGPUGl {
       glRenderbufferStorage: (target, format, width, height) => {
         const rb = this.#renderbuffers.get(this.#boundRb);
         if (!rb || width <= 0 || height <= 0) return;
-        if (this.#activeEnc) this.#flushFrame();
-        if (rb.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-        if (rb.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+        if (rb.texture) this.#retireGpu(rb.texture);
+        if (rb.depthTexture) this.#retireGpu(rb.depthTexture);
+        rb.usedEnc = 0;
         rb.depthTexture = null;
         rb.depthView = null;
         rb.width = width;
@@ -1608,23 +1722,26 @@ export class WebGPUGl {
         const vh = maxDy - minDy;
         const vy = dst.height - maxDy;
         if (vw <= 0 || vh <= 0 || src.width <= 0 || src.height <= 0) return;
-        this.#flushFrame();
+        this.#endPass();
         this.#ensureBlitPipeline();
         const u0 = (dx0 <= dx1 ? sx0 : sx1) / src.width;
         const u1 = (dx0 <= dx1 ? sx1 : sx0) / src.width;
         const vTop = 1.0 - (dy0 <= dy1 ? sy1 : sy0) / src.height;
         const vBot = 1.0 - (dy0 <= dy1 ? sy0 : sy1) / src.height;
-        this.#device.queue.writeBuffer(this.#blitUbo, 0, new Float32Array([u0, vTop, u1, vBot]));
+        const rectBytes = new Uint8Array(new Float32Array([u0, vTop, u1, vBot]).buffer);
+        const uboOff = this.#allocUboSlice(rectBytes);
+        if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+        src.usedEnc = this.#encGen;
+        dst.usedEnc = this.#encGen;
         const bg = this.#device.createBindGroup({
           layout: this.#blitLayout,
           entries: [
-            {binding: 0, resource: {buffer: this.#blitUbo}},
+            {binding: 0, resource: {buffer: this.#uboRingGpu, offset: 0, size: 16}},
             {binding: 1, resource: src.view || (src.view = src.texture.createView())},
             {binding: 2, resource: this.#defaultSampler},
           ],
         });
-        const enc = this.#device.createCommandEncoder();
-        const pass = enc.beginRenderPass({
+        const pass = this.#activeEnc.beginRenderPass({
           colorAttachments: [{
             view: dst.view || (dst.view = dst.texture.createView()),
             loadOp: 'load',
@@ -1633,13 +1750,11 @@ export class WebGPUGl {
         });
         pass.setViewport(vx, vy, vw, vh, 0, 1);
         pass.setPipeline(this.#blitPipeline);
-        pass.setBindGroup(0, bg);
+        pass.setBindGroup(0, bg, [uboOff]);
         pass.draw(4);
         pass.end();
-        this.#device.queue.submit([enc.finish()]);
         this.stats.draws++;
         this.stats.passes++;
-        this.stats.submits++;
       },
 
       // Textures
@@ -1652,13 +1767,12 @@ export class WebGPUGl {
         }
       },
       glDeleteTextures: (n, ptr) => {
-        if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
           const id = ids[i];
           const t = this.#textures.get(id);
-          if (t?.texture) { const old = t.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          if (t?.depthTexture) { const old = t.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+          if (t?.texture) this.#retireGpu(t.texture);
+          if (t?.depthTexture) this.#retireGpu(t.depthTexture);
           this.#textures.delete(id);
           for (const fb of this.#framebuffers.values()) {
             if (fb.colorTex === id) fb.colorTex = 0;
@@ -1690,9 +1804,9 @@ export class WebGPUGl {
         const id = this.#boundTex.get(this.#activeTexUnit) || 0;
         const t = this.#textures.get(id);
         if (!t) return;
-        if (t.texture && this.#activeEnc) this.#flushFrame();
-        if (t.texture) { const old = t.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-        if (t.depthTexture) { const old = t.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+        if (t.texture) this.#retireGpu(t.texture);
+        if (t.depthTexture) this.#retireGpu(t.depthTexture);
+        t.usedEnc = 0;
         t.depthTexture = null;
         t.depthView = null;
         t.raw = null;
@@ -1722,7 +1836,7 @@ export class WebGPUGl {
         const id = this.#boundTex.get(this.#activeTexUnit) || 0;
         const t = this.#textures.get(id);
         if (!t?.texture) return;
-        if (this.#activeEnc) this.#flushFrame();
+        if (this.#activeEnc && t.usedEnc === this.#encGen) this.#flushFrame();
         const bpp = (fmt === GL.RGBA || fmt === 0x80E1) ? 4 : fmt === GL.RGB ? 3 : (fmt === GL.LUMINANCE_ALPHA || fmt === GL.RG) ? 2 : 1;
         const src = this.#bytes(pixelsPtr, w * h * bpp);
         if (bpp <= 2 && (t.width * t.height * bpp) <= (16 << 20)) {
@@ -2106,12 +2220,11 @@ export class WebGPUGl {
         }
       },
       glDeleteBuffers: (n, ptr) => {
-        if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
           const b = this.#buffers.get(ids[i]);
-          if (b?.gpuBuffer) { const old = b.gpuBuffer; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          if (b?.gpuBufferU16) { const old = b.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+          if (b?.gpuBuffer) this.#retireGpu(b.gpuBuffer);
+          if (b?.gpuBufferU16) this.#retireGpu(b.gpuBufferU16);
           this.#buffers.delete(ids[i]);
         }
       },
@@ -2150,10 +2263,10 @@ export class WebGPUGl {
           : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf || size <= 0) return;
-        if (buf.gpuBuffer && this.#activeEnc) this.#flushFrame();
-        if (buf.gpuBuffer) { const old = buf.gpuBuffer; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-        if (buf.gpuBufferU16) { const old = buf.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+        if (buf.gpuBuffer) this.#retireGpu(buf.gpuBuffer);
+        if (buf.gpuBufferU16) this.#retireGpu(buf.gpuBufferU16);
         buf.gpuBufferU16 = null;
+        buf.usedEnc = 0;
         const aligned = Math.max(16, (size + 15) & ~15);
         buf.size = size;
         buf.ver = this.#texVerSeq++;
@@ -2182,8 +2295,7 @@ export class WebGPUGl {
           : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf?.gpuBuffer || !dataPtr || size <= 0) return;
-        if (this.#activeEnc) this.#flushFrame();
-        if (buf.gpuBufferU16) { const old = buf.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+        if (buf.gpuBufferU16) this.#retireGpu(buf.gpuBufferU16);
         buf.gpuBufferU16 = null;
         const raw = this.#bytes(dataPtr, size);
         if (buf.cpuData && offset + size <= buf.cpuData.length) {
@@ -2193,6 +2305,13 @@ export class WebGPUGl {
           }
         }
         const aligned = (size + 3) & ~3;
+        if (this.#activeEnc && buf.usedEnc === this.#encGen) {
+          if (aligned <= 512 * 1024) {
+            this.#stageBufferCopy(buf.gpuBuffer, offset & ~3, raw, aligned);
+            return;
+          }
+          this.#flushFrame();
+        }
         const copy = new Uint8Array(aligned);
         copy.set(raw);
         this.#device.queue.writeBuffer(buf.gpuBuffer, offset & ~3, copy);
@@ -2205,16 +2324,17 @@ export class WebGPUGl {
         const src = this.#buffers.get(srcId);
         const dst = this.#buffers.get(dstId);
         if (!src?.gpuBuffer || !dst?.gpuBuffer || size <= 0) return;
-        if (this.#activeEnc) this.#flushFrame();
-        if (dst.gpuBufferU16) { const old = dst.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); dst.gpuBufferU16 = null; }
+        if (dst.gpuBufferU16) { this.#retireGpu(dst.gpuBufferU16); dst.gpuBufferU16 = null; }
         if (src.cpuData && dst.cpuData && readOff + size <= src.cpuData.length && writeOff + size <= dst.cpuData.length) {
           dst.cpuData.set(src.cpuData.subarray(readOff, readOff + size), writeOff);
         }
         const copySize = Math.min((size + 3) & ~3, src.gpuBuffer.size - (readOff & ~3), dst.gpuBuffer.size - (writeOff & ~3));
         if (copySize > 0) {
-          const enc = this.#device.createCommandEncoder();
-          enc.copyBufferToBuffer(src.gpuBuffer, readOff & ~3, dst.gpuBuffer, writeOff & ~3, copySize);
-          this.#device.queue.submit([enc.finish()]);
+          this.#endPass();
+          if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+          src.usedEnc = this.#encGen;
+          dst.usedEnc = this.#encGen;
+          this.#activeEnc.copyBufferToBuffer(src.gpuBuffer, readOff & ~3, dst.gpuBuffer, writeOff & ~3, copySize);
         }
       },
 
@@ -2273,7 +2393,7 @@ export class WebGPUGl {
           this.#constAttribs.set(idx, {vals, buf});
         } else {
           if (ca.vals[0] === x && ca.vals[1] === y && ca.vals[2] === z && ca.vals[3] === w) return;
-          if (this.#activeEnc) this.#flushFrame();
+          if (this.#activeEnc && ca.usedEnc === this.#encGen) this.#flushFrame();
           ca.vals[0] = x; ca.vals[1] = y; ca.vals[2] = z; ca.vals[3] = w;
           this.#device.queue.writeBuffer(ca.buf, 0, ca.vals);
         }
