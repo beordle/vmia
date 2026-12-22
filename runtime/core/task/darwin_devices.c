@@ -391,8 +391,12 @@ const KernelDarwinIdentity *darwin_device_identity(const KernelDarwinDevices *de
     return dev && dev->identity.platform_string[0] ? &dev->identity : &default_identity;
 }
 
+static const char darwin_platform_compatible[] = "J314cAP\0VirtualMac2,1\0AppleARM";
+
 static const DarwinIOProperty darwin_dev_platform_props[] = {
     {"model", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
+    {"target-type", "J314c", DARWIN_IO_PROPERTY_DATA, sizeof("J314c")},
+    {"compatible", darwin_platform_compatible, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_platform_compatible)},
     {"board-id", "Mac-VMIA", DARWIN_IO_PROPERTY_DATA, sizeof("Mac-VMIA")},
     {"product-name", "VMIA Virtual Mac", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual Mac") - 1},
     {"IOPlatformUUID", default_identity.platform_string, DARWIN_IO_PROPERTY_STRING,

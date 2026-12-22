@@ -104,7 +104,7 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
            MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_LOGICALCPU, HW_PHYSICALCPU,
-           HW_MODEL, HW_MACHINE, HW_TARGET, HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPU64BIT, HW_CPUFAMILY,
+           HW_MODEL, HW_MACHINE, HW_TARGET, HW_PRODUCT, HW_TARGETTYPE, HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPU64BIT, HW_CPUFAMILY,
            HW_OPT_ARM64, HW_OPT_ATOMICS, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const struct { int mib[3]; uint8_t len; } guest_mibs[] = {
@@ -131,6 +131,8 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_MODEL] = {{6, 2}, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {{6, 1}, 2}, // CTL_HW, HW_MACHINE
         [HW_TARGET] = {{6, 26}, 2}, // CTL_HW, HW_TARGET
+        [HW_PRODUCT] = {{6, 127}, 2}, // CTL_HW, hw.product (MobileGestalt ProductType)
+        [HW_TARGETTYPE] = {{6, 128}, 2}, // CTL_HW, hw.targettype (MobileGestalt HWModelStr)
         [HW_CPUTYPE] = {{6, 108}, 2},
         [HW_CPUSUBTYPE] = {{6, 109}, 2},
         [HW_CPU64BIT] = {{6, 110}, 2},
@@ -157,6 +159,8 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
         [HW_TARGET] = "hw.target",
+        [HW_PRODUCT] = "hw.product",
+        [HW_TARGETTYPE] = "hw.targettype",
         [HW_CPUTYPE] = "hw.cputype",
         [HW_CPUSUBTYPE] = "hw.cpusubtype",
         [HW_CPU64BIT] = "hw.cpu64bit_capable",
@@ -205,6 +209,8 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_MODEL] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
         [HW_MACHINE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
         [HW_TARGET] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [HW_PRODUCT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [HW_TARGETTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
         [HW_CPUTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
         [HW_CPUSUBTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
         [HW_CPU64BIT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
@@ -345,6 +351,14 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         } else if (i == HW_TARGET) {
             length = sizeof(DARWIN_PLATFORM_MODEL);
             memcpy(output, DARWIN_PLATFORM_MODEL, length);
+        } else if (i == HW_PRODUCT) {
+            static const char product[] = "VirtualMac2,1";
+            length = sizeof(product);
+            memcpy(output, product, length);
+        } else if (i == HW_TARGETTYPE) {
+            static const char targettype[] = "J314c";
+            length = sizeof(targettype);
+            memcpy(output, targettype, length);
         } else if (i == BOOTSESSIONUUID) {
             const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
             const KernelDarwinIdentity *id = darwin_device_identity(dev);

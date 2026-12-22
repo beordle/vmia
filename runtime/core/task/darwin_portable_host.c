@@ -169,6 +169,8 @@ static int portable_sysctl_mib(const char *name, int *mib, size_t *count) {
         {"hw.pagesize32", 6, 116},
         {"hw.logicalcpu", 6, 117},
         {"hw.physicalcpu", 6, 118},
+        {"hw.product", 6, 127},
+        {"hw.targettype", 6, 128},
     };
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
         if (!strcmp(name, table[i].name)) {
@@ -221,7 +223,8 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!strcmp(name, "kern.osreleasetype")) return copy_sysctl_str("RELEASE", data, size);
     if (!strcmp(name, "kern.iossupportversion")) return copy_sysctl_str("19.0", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
-    if (!strcmp(name, "hw.model")) return copy_sysctl_str("VirtualMac2,1", data, size);
+    if (!strcmp(name, "hw.model") || !strcmp(name, "hw.product")) return copy_sysctl_str("VirtualMac2,1", data, size);
+    if (!strcmp(name, "hw.targettype")) return copy_sysctl_str("J314c", data, size);
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||
         !strcmp(name, "hw.logicalcpu") || !strcmp(name, "hw.logicalcpu_max") ||
         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.physicalcpu_max")) {
