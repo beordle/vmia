@@ -821,7 +821,7 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_COMPOSITOR,    "wl_compositor",                 4},
         {GLOBAL_SHM,           "wl_shm",                        1},
         {GLOBAL_XDG_WM_BASE,   "xdg_wm_base",                   5},
-        {GLOBAL_SEAT,          "wl_seat",                       8},
+        {GLOBAL_SEAT,          "wl_seat",                       7},
         {GLOBAL_OUTPUT,        "wl_output",                     3},
         {GLOBAL_SUBCOMP,       "wl_subcompositor",              1},
         {GLOBAL_DATA_MGR,      "wl_data_device_manager",        3},
@@ -2931,17 +2931,6 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
     case EV_POINTER_AXIS:
         for (size_t i = 0; i < c->pointer_count; ++i) {
             uint32_t pid = c->pointer_ids[i];
-            WlObject *po = obj_find(c, pid);
-            if (po && po->version >= 8) {
-                int32_t v120 = (int32_t)llround(ev->x * 8.0);
-                if (v120 != 0) {
-                    WlMsg m120;
-                    msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
-                    msg_u32(&m120, ev->u1);
-                    msg_i32(&m120, v120);
-                    client_send(c, &m120);
-                }
-            }
             WlMsg m;
             msg_begin(&m, pid, 4); // axis
             msg_u32(&m, ev->time_ms);
@@ -2980,17 +2969,6 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             msg_u32(&ms, src);
             client_send(c, &ms);
             if (ev->y != 0.0) {
-                WlObject *po = obj_find(c, pid);
-                if (po && po->version >= 8 && !ev->u3) {
-                    int32_t v120 = (int32_t)llround(ev->y * 8.0);
-                    if (v120 != 0) {
-                        WlMsg m120;
-                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
-                        msg_u32(&m120, DISPLAY_AXIS_VERTICAL);
-                        msg_i32(&m120, v120);
-                        client_send(c, &m120);
-                    }
-                }
                 WlMsg m;
                 msg_begin(&m, pid, 4); // vertical axis
                 msg_u32(&m, ev->time_ms);
@@ -2999,17 +2977,6 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
                 client_send(c, &m);
             }
             if (ev->x != 0.0) {
-                WlObject *po = obj_find(c, pid);
-                if (po && po->version >= 8 && !ev->u3) {
-                    int32_t v120 = (int32_t)llround(ev->x * 8.0);
-                    if (v120 != 0) {
-                        WlMsg m120;
-                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
-                        msg_u32(&m120, DISPLAY_AXIS_HORIZONTAL);
-                        msg_i32(&m120, v120);
-                        client_send(c, &m120);
-                    }
-                }
                 WlMsg m;
                 msg_begin(&m, pid, 4); // horizontal axis
                 msg_u32(&m, ev->time_ms);
@@ -3754,10 +3721,10 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_XDG_SURFACE,          "xdg_surface",                     5},
     {OBJ_XDG_TOPLEVEL,         "xdg_toplevel",                    5},
     {OBJ_XDG_POPUP,            "xdg_popup",                       5},
-    {OBJ_SEAT,                 "wl_seat",                         8},
-    {OBJ_POINTER,              "wl_pointer",                      8},
-    {OBJ_KEYBOARD,             "wl_keyboard",                     8},
-    {OBJ_TOUCH,                "wl_touch",                        8},
+    {OBJ_SEAT,                 "wl_seat",                         7},
+    {OBJ_POINTER,              "wl_pointer",                      7},
+    {OBJ_KEYBOARD,             "wl_keyboard",                     7},
+    {OBJ_TOUCH,                "wl_touch",                        7},
     {OBJ_OUTPUT,               "wl_output",                       3},
     {OBJ_SUBCOMPOSITOR,        "wl_subcompositor",                1},
     {OBJ_SUBSURFACE,           "wl_subsurface",                   1},
