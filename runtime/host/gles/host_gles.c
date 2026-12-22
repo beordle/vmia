@@ -74,6 +74,7 @@ typedef struct {
     size_t tex_cmds_cap;
     uint8_t *journal;
     size_t journal_len, journal_cap;
+    int journal_overflow;
     int replaying;
 } GlesContext;
 
@@ -952,43 +953,13 @@ static int gles_op_is_persistent(uint32_t op) {
     case GLES_OP_GET_INTEGERV:
     case GLES_OP_FLUSH:
     case GLES_OP_FINISH:
-    case GLES_OP_VIEWPORT:
-    case GLES_OP_SCISSOR:
-    case GLES_OP_ENABLE:
-    case GLES_OP_DISABLE:
-    case GLES_OP_CLEAR_COLOR:
-    case GLES_OP_CLEAR_DEPTHF:
-    case GLES_OP_CLEAR_STENCIL:
-    case GLES_OP_CLEAR:
-    case GLES_OP_BLEND_FUNC:
-    case GLES_OP_DEPTH_FUNC:
-    case GLES_OP_CULL_FACE:
-    case GLES_OP_DEPTH_MASK:
-    case GLES_OP_COLOR_MASK:
-    case GLES_OP_ACTIVE_TEXTURE:
-    case GLES_OP_USE_PROGRAM:
     case GLES_OP_CHECK_FRAMEBUFFER_STATUS:
     case GLES_OP_GET_SHADERIV:
     case GLES_OP_GET_SHADER_INFO_LOG:
     case GLES_OP_GET_PROGRAMIV:
     case GLES_OP_GET_PROGRAM_INFO_LOG:
     case GLES_OP_GET_ATTRIB_LOCATION:
-    case GLES_OP_UNIFORM1I:
-    case GLES_OP_UNIFORM1F:
-    case GLES_OP_UNIFORM2F:
-    case GLES_OP_UNIFORM3F:
-    case GLES_OP_UNIFORM4F:
-    case GLES_OP_UNIFORM_MATRIX4FV:
-    case GLES_OP_UNIFORM_MATRIX3FV:
-    case GLES_OP_BUFFER_DATA:
-    case GLES_OP_BUFFER_SUB_DATA:
-    case GLES_OP_TEX_IMAGE_2D:
-    case GLES_OP_TEX_SUB_IMAGE_2D:
-    case GLES_OP_DRAW_ARRAYS:
-    case GLES_OP_DRAW_ELEMENTS:
-    case GLES_OP_DRAW_ELEMENTS_INSTANCED:
     case GLES_OP_READ_PIXELS:
-    case GLES_OP_BLIT_FRAMEBUFFER:
         return 0;
     default:
         return 1;
@@ -1096,15 +1067,22 @@ static void gles_track_bulk_op(GlesContext *c, uint32_t op, const unsigned char 
 }
 
 static void gles_journal_append(GlesContext *c, const unsigned char *cmd, uint32_t len) {
-    enum { MAX_JOURNAL_BYTES = 16u << 20 };
-    if (c->replaying || !len || len > MAX_JOURNAL_BYTES || c->journal_len > MAX_JOURNAL_BYTES - len) return;
+    enum { MAX_JOURNAL_BYTES = 128u << 20 };
+    if (c->replaying || !len) return;
+    if (c->journal_overflow || len > MAX_JOURNAL_BYTES || c->journal_len > MAX_JOURNAL_BYTES - len) {
+        c->journal_overflow = 1;
+        return;
+    }
     size_t need = c->journal_len + len;
     if (need > c->journal_cap) {
         size_t next = c->journal_cap ? c->journal_cap * 2 : 65536;
         while (next < need) next *= 2;
         if (next > MAX_JOURNAL_BYTES) next = MAX_JOURNAL_BYTES;
         uint8_t *grown = realloc(c->journal, next);
-        if (!grown) return;
+        if (!grown) {
+            c->journal_overflow = 1;
+            return;
+        }
         c->journal = grown;
         c->journal_cap = next;
     }
@@ -1133,10 +1111,16 @@ static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_
             return -LINUX_EINVAL;
         CmdReader r = {.p = p + pos + GLES_CMD_HEADER_BYTES, .len = cmd_len - GLES_CMD_HEADER_BYTES, .pos = 0};
         int err = exec_one(g, c, op, &r);
-        if (err) return err;
+        if (err) {
+            if (c->replaying) {
+                pos += cmd_len;
+                continue;
+            }
+            return err;
+        }
         if (!c->replaying) {
-            gles_track_bulk_op(c, op, p + pos, cmd_len);
             if (gles_op_is_persistent(op)) gles_journal_append(c, p + pos, cmd_len);
+            if (c->journal_overflow) gles_track_bulk_op(c, op, p + pos, cmd_len);
         }
         pos += cmd_len;
     }
@@ -1196,6 +1180,7 @@ const HostGpu *host_gles_gpu(HostGles *g) { return g ? &g->gpu : NULL; }
 
 static size_t context_saved_journal_size(const GlesContext *c) {
     size_t sz = c->journal_len;
+    if (!c->journal_overflow) return sz;
     for (size_t k = 1; k < c->buf_cmds_cap; ++k)
         if (c->buf_cmds[k].cmd && c->buf_cmds[k].len) sz += 16u + c->buf_cmds[k].len;
     for (size_t k = 1; k < c->tex_cmds_cap; ++k)
@@ -1234,19 +1219,21 @@ int host_gles_snapshot_save(HostGles *g, uint8_t **out_buf, size_t *out_len) {
             memcpy(buf + pos, c->journal, c->journal_len);
             pos += c->journal_len;
         }
-        for (size_t k = 1; k < c->buf_cmds_cap; ++k) {
-            if (!c->buf_cmds[k].cmd || !c->buf_cmds[k].len) continue;
-            emit_bind_cmd(buf + pos, GLES_OP_BIND_BUFFER, c->buf_cmds[k].target, (uint32_t)k);
-            pos += 16u;
-            memcpy(buf + pos, c->buf_cmds[k].cmd, c->buf_cmds[k].len);
-            pos += c->buf_cmds[k].len;
-        }
-        for (size_t k = 1; k < c->tex_cmds_cap; ++k) {
-            if (!c->tex_cmds[k].cmd || !c->tex_cmds[k].len) continue;
-            emit_bind_cmd(buf + pos, GLES_OP_BIND_TEXTURE, c->tex_cmds[k].target, (uint32_t)k);
-            pos += 16u;
-            memcpy(buf + pos, c->tex_cmds[k].cmd, c->tex_cmds[k].len);
-            pos += c->tex_cmds[k].len;
+        if (c->journal_overflow) {
+            for (size_t k = 1; k < c->buf_cmds_cap; ++k) {
+                if (!c->buf_cmds[k].cmd || !c->buf_cmds[k].len) continue;
+                emit_bind_cmd(buf + pos, GLES_OP_BIND_BUFFER, c->buf_cmds[k].target, (uint32_t)k);
+                pos += 16u;
+                memcpy(buf + pos, c->buf_cmds[k].cmd, c->buf_cmds[k].len);
+                pos += c->buf_cmds[k].len;
+            }
+            for (size_t k = 1; k < c->tex_cmds_cap; ++k) {
+                if (!c->tex_cmds[k].cmd || !c->tex_cmds[k].len) continue;
+                emit_bind_cmd(buf + pos, GLES_OP_BIND_TEXTURE, c->tex_cmds[k].target, (uint32_t)k);
+                pos += 16u;
+                memcpy(buf + pos, c->tex_cmds[k].cmd, c->tex_cmds[k].len);
+                pos += c->tex_cmds[k].len;
+            }
         }
     }
     *out_buf = buf;
@@ -1267,7 +1254,7 @@ int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
         memcpy(&cid, buf + pos, 4); pos += 4;
         memcpy(&reply_res_id, buf + pos, 4); pos += 4;
         memcpy(&jlen, buf + pos, 4); pos += 4;
-        if (jlen > (64u << 20) || jlen > len - pos) return -LINUX_EINVAL;
+        if (jlen > (128u << 20) || jlen > len - pos) return -LINUX_EINVAL;
         uint8_t *jbuf = jlen ? malloc(jlen) : NULL;
         if (jlen && !jbuf) return -LINUX_ENOMEM;
         if (jlen) {
@@ -1281,8 +1268,10 @@ int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
             c->reply_res_id = reply_res_id;
             if (jlen) {
                 c->replaying = 1;
-                (void)gpu_submit(g, cid, jbuf, jlen, 0);
+                int rerr = gpu_submit(g, cid, jbuf, jlen, 0);
+                if (g->api.flush) g->api.flush(g->api.ctx);
                 c->replaying = 0;
+                (void)rerr;
                 free(c->journal);
                 c->journal = jbuf;
                 c->journal_len = c->journal_cap = jlen;

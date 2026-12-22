@@ -59,6 +59,15 @@ export class Desktop {
     this.#screen = screen;
     if (!screen) return;
     for (const window of this.#windows.values()) {
+      if (window.gpuFrame && screen.presentGpuTexture) {
+        const gf = window.gpuFrame;
+        const tex = this.#gl?.getExportedTexture?.(gf.resource);
+        if (tex) {
+          const flipY = Boolean(this.#gl?.isYFlipped?.(gf.resource));
+          screen.presentGpuTexture(window.id, tex, gf.width, gf.height, gf.alpha, flipY);
+        }
+        continue;
+      }
       const frame = window.frame;
       if (!frame) continue;
       screen.upload(window.id, frame.pixels, frame.width, frame.height, frame.width * 4, frame.alpha);
@@ -285,6 +294,7 @@ export class Desktop {
     const window = this.#windows.get(id);
     if (!window) return;
     if (window.parent) window.isGpuSubsurface = true;
+    window.gpuFrame = {resource, width, height, scale: scale || 1, alpha};
     const texture = this.#gl?.getExportedTexture?.(resource);
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
@@ -300,6 +310,9 @@ export class Desktop {
       if (!pixels) return;
       this.#keep(window, pixels, width, height, width * 4, alpha);
       this.#screen?.upload(id, pixels, width, height, width * 4, alpha);
+    } else if (!this.#screen) {
+      // Screen not attached yet (e.g. during snapshot restore): gpuFrame is saved for replaceScreen().
+      window.frame = null;
     } else {
       return;
     }

@@ -291,6 +291,7 @@ typedef struct {
     char title[256];
     char app_id[256];
     uint8_t *last_pixels;
+    uint32_t last_gpu_res;
     int32_t last_w;
     int32_t last_h;
     int32_t last_stride;
@@ -1093,6 +1094,13 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                 if (target->has_window && is_gpu_buf && c->comp->hal.win_present_gpu) {
                     if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
                         int has_alpha = (buf->format == 0x34325241u || buf->format == 0x34324241u); // ARGB8888 / ABGR8888
+                        free(target->last_pixels);
+                        target->last_pixels = NULL;
+                        target->last_gpu_res = buf->gpu_resource;
+                        target->last_w = region.width;
+                        target->last_h = region.height;
+                        target->last_scale = scale;
+                        target->last_alpha = has_alpha;
                         c->comp->hal.win_present_gpu(c->comp->hal.ctx, target->win_id, buf->gpu_resource,
                                                      region.width, region.height, scale, has_alpha);
                     }
@@ -4440,9 +4448,33 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
                     comp->hal.win_set_maximized(comp->hal.ctx, s->win_id, 1);
                 if (s->is_subsurface && comp->hal.win_set_position)
                     comp->hal.win_set_position(comp->hal.ctx, s->win_id, s->sub_x, s->sub_y);
-                if (s->last_pixels && s->last_w > 0 && s->last_h > 0 && comp->hal.win_present_argb)
+                if (s->last_gpu_res && s->last_w > 0 && s->last_h > 0 && comp->hal.win_present_gpu) {
+                    comp->hal.win_present_gpu(comp->hal.ctx, s->win_id, s->last_gpu_res,
+                                              s->last_w, s->last_h, s->last_scale ? s->last_scale : 1, s->last_alpha);
+                } else if (s->last_pixels && s->last_w > 0 && s->last_h > 0 && comp->hal.win_present_argb) {
                     comp->hal.win_present_argb(comp->hal.ctx, s->win_id, s->last_pixels,
                                                s->last_w, s->last_h, s->last_stride, s->last_scale, s->last_alpha);
+                } else if (comp->hal.win_present_gpu) {
+                    // Fallback for GPU subsurfaces whose last_gpu_res was not explicitly saved:
+                    // match an active dmabuf WlBuffer owned by the same client with the surface's size.
+                    for (size_t bi = 0; bi < c->object_count; ++bi) {
+                        WlObject *bo = &c->objects[bi];
+                        if (bo->kind != OBJ_BUFFER || !bo->data) continue;
+                        WlBuffer *b = bo->data;
+                        if (!b->gpu_resource) continue;
+                        if (b->width == s->width && b->height == s->height) {
+                            int has_alpha = (b->format == 0x34325241u || b->format == 0x34324241u);
+                            s->last_gpu_res = b->gpu_resource;
+                            s->last_w = b->width;
+                            s->last_h = b->height;
+                            s->last_scale = s->buffer_scale > 0 ? s->buffer_scale : 1;
+                            s->last_alpha = has_alpha;
+                            comp->hal.win_present_gpu(comp->hal.ctx, s->win_id, b->gpu_resource,
+                                                      b->width, b->height, s->last_scale, has_alpha);
+                            break;
+                        }
+                    }
+                }
             } else {
                 s->has_window = 0;
             }

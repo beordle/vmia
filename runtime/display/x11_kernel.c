@@ -306,6 +306,10 @@ static int xk_dev_restore(void *ctx, uint16_t format_version, const struct Kerne
     return x11_kernel_snapshot_restore((X11Kernel *)ctx, files, shared_objects, in);
 }
 
+void x11_kernel_present_gpu(X11Kernel *self) {
+    if (self && self->srv) x11_present_gpu_windows(self->srv);
+}
+
 KernelSnapshotDevice x11_kernel_snapshot_device(X11Kernel *self, const char *instance_name) {
     return (KernelSnapshotDevice){
         .device_type = "display.x11",

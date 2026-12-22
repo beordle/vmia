@@ -168,13 +168,23 @@ int main(void) {
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
 
-    // Stopped while it spun: no call, but its SP and PC.
+    // Stopped while it spun: no call, but its SP and PC. The child says it is past its last call
+    // first: stopped before it ran (a busy host), it would still be in fork's, as Linux reports it.
+    int spun[2];
+    if (pipe(spun)) return perror("pipe"), 1;
     child = fork();
     if (child == 0) {
+        close(spun[0]);
+        if (write(spun[1], "s", 1) != 1) _exit(1);
+        close(spun[1]);
         for (;;) __asm__ volatile("" ::: "memory");
     }
+    close(spun[1]);
+    char said;
+    if (read(spun[0], &said, 1) != 1) return perror("read"), 1;
+    close(spun[0]);
     snprintf(path, sizeof path, "/proc/%d/syscall", child);
-    usleep(20000);
+    usleep(20000); // past close(), into the loop
     kill(child, SIGSTOP);
     waitpid(child, &status, WUNTRACED);
     nr = -2;

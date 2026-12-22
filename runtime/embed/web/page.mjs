@@ -440,8 +440,10 @@ async function load(file, {ask = true, label = file?.name} = {}) {
   terminal.options.convertEol = false;
   globalThis.vmiaLoaded = undefined;
   say(`Loading ${label}…`);
+  // The same GPU and audio as a shell started here: a session saved with a driver file open
+  // reopens it by path, which only an instance with the GPU's drivers has.
   worker.postMessage({type: 'start', load: file, loadName: label, size: {cols: terminal.cols, rows: terminal.rows},
-                      ...settings, restore: undefined, postcopy: undefined});
+                      gpu, audio, ...settings, restore: undefined, postcopy: undefined});
 }
 saveBtn?.addEventListener('click', () => save(false));
 shareBtn?.addEventListener('click', share);

@@ -24,5 +24,6 @@ int x11_kernel_snapshot_save(X11Kernel *self, struct SnapshotWriter *out);
 int x11_kernel_snapshot_restore(X11Kernel *self, const struct KernelFiles *files,
                                 struct KernelSnapshotObject **shared_objects, struct SnapshotReader *in);
 KernelSnapshotDevice x11_kernel_snapshot_device(X11Kernel *self, const char *instance_name);
+void x11_kernel_present_gpu(X11Kernel *self);
 
 #endif
