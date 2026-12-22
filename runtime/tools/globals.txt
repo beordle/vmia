@@ -71,6 +71,8 @@ host/linux/broker.c pollers host  the broker's poll set
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
 host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations
+host/linux/broker.c stop_latest instance  the time that deadline is never put off beyond
+host/linux/broker.c stop_written instance  what the first process had written of its translations when the deadline was last put off
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)

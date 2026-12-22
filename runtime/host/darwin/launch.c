@@ -1290,7 +1290,7 @@ static void prune_ir_jit_cache_dir(const char *dir_path) {
     int directory = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return;
     const char *budget = debug_option("translation-cache-limit");
-    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0);
+    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0, NULL);
     close(directory);
 }
 
