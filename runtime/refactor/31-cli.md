@@ -227,6 +227,8 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 | Windows ARM64 | 与 x64 是同一个 worker（`host/win32/guest.c`，06-hosts.md 6.5），走同一条路：第一个 worker 预留 pid、起干净 worker（`spawn_outside`）。低地址窗口下 fork 拒绝，exec 起的新 worker 不受此限 | 只链接过（检查 D），没有运行过 |
 | 单进程宿主（iOS、wasm） | 实例自己的调度器里多一个任务 | 还没有 |
 
+**标准流只属于这条命令。** 第一个进程的控制线程办命令时，手里有客户端的连接和三个标准流，都是宿主描述符；guest 的 fork 是宿主的 fork，那一刻别的线程 fork 出的子进程会连它们一起继承，而且 worker 的 fork 不经过 exec，close-on-exec 管不到。子进程活多久，调用者的管道就多久读不到结尾（安卓的 init 起服务时就会这样）。所以这些描述符登记在 `PosixControlCommand` 里（`host/posix/control.h`）：在一把锁下收进来、在同一把锁下关掉，fork 前后也拿这把锁，子进程关掉登记着的全部描述符。check L 的 `exec-fork`：第一个进程不停 fork 出长寿的子进程，同时跑 40 次 `vmia exec`，每次的输出管道都要读到结尾。macOS 用同一个结构，只编译过。
+
 **为什么不是 broker 来 fork。** Linux 上 worker 的状态（挂载表、引擎、翻译缓存的映射）靠 fork 继承，broker 没有这些；zygote 本来就是为 `vfork`+`execve` 从第一个进程的状态里 fork 新成员的，exec 只是它的第二种请求，不需要新的进程角色。
 
 **Windows 上为什么也不是启动器起 worker。** 启动器有 `RunSpec` 和 job，但新 worker 需要的是实例此刻的状态：进程表的 section、broker 的管道名、挂载的来源、出口和 DNS 设置、CPU 基线与指令策略、调试开关、时钟偏移。这些第一个 worker 已经为每个 fork 子进程写进快照（`snapshot_worker`），vfork 子进程的 `execve` 也用同一份起干净 worker；启动器要起就得把它们重新拼一遍，`--root` 的包和 `-v` 的句柄还得再给一份。让第一个 worker 来起，复用的是已有的 `start_exec` 路径，新进程自动进 job，句柄的继承也是已有的机制；启动器只多做传输该做的一件事：把客户端的句柄复制过来（AppContainer 里的 worker 打不开客户端进程）。答复也就落在起进程的那一方，与 Linux 上 zygote 答复同理。

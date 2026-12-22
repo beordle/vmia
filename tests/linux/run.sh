@@ -3634,6 +3634,30 @@ expect_line exec-named stderr 'vmia: no running instance is named nobody-has-thi
 expect_line exec-named stdout 'unknown 125'
 expect_line exec-named stderr 'vmia: the instance ended before the process did'
 expect_line exec-named stdout 'outlived 125'
+# The caller's streams reach the process of `vmia exec` and no other: the first process forks
+# children that live on while it carries the commands out, and each command's output, a pipe, still
+# ends with the command.
+exec_fork() {
+    $run --name exec-fork --root / "$out/smoke" fork-steadily &
+    forking=$!
+    tries=0
+    until "$vmia" ps | grep -q '^exec-fork '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    ended=0
+    for i in $(seq 1 40); do
+        said=$(timeout 20 sh -c '"$1" exec exec-fork /bin/echo "$2" | cat' - "$vmia" "$i") || break
+        [ "$said" = "$i" ] || break
+        ended=$((ended + 1))
+    done
+    echo "ended $ended"
+    "$vmia" stop exec-fork
+    wait "$forking" || :
+}
+expect exec-fork 0 exec_fork
+expect_line exec-fork stdout 'ended 40'
 # vmia run -d (refactor/31-cli.md, section 5.2): the command prints the instance's name and returns
 # 0 once the first process is about to run; the instance answers ps, exec and stop; what the guest
 # writes is in $VMIA_HOME/logs/NAME.log; a program that is not there is the command's own failure,

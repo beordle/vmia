@@ -97,6 +97,9 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
+host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
+host/posix/control.c held_once host  starts held_commands' fork handlers
 host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that forwards terminal resizes to the guest PTY
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2

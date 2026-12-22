@@ -359,6 +359,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- The output of `vmia exec` ends when its process does. A process the instance's first process forked
+  at that moment (Android's init starting its services) inherited the command's standard streams on
+  Linux, and a caller that read them through a pipe waited for as long as that process lived.
 - An instance no longer stops for good when one of its processes ends while another passes a
   file descriptor over Binder: the transaction held the Binder lock while it asked the instance's
   broker for the file, and the broker, taking in the dead process, waited for that lock. `vmia stop`

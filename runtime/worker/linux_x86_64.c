@@ -3096,9 +3096,11 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     int client = *(const int *)stream->stream;
     void *request;
     size_t size;
-    int streams[3];
-    int error = posix_control_take_request(client, &request, &size, streams);
+    PosixControlCommand command; // the streams, which a guest's fork meanwhile must not keep
+    posix_control_hold(&command);
+    int error = posix_control_take_request(client, &request, &size, &command);
     if (error) {
+        posix_control_let_go(&command);
         snprintf(message, capacity, "cannot read the request (%d)", error);
         return error;
     }
@@ -3106,14 +3108,14 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     int32_t pid = kernel_process_admit_outside(processes(), request, size, message, capacity);
     if (pid < 0) error = pid;
     if (!error) {
-        int64_t started = linux_zygote_spawn(pid, request, size, streams, client);
+        int64_t started = linux_zygote_spawn(pid, request, size, command.streams, client);
         if (started < 0) {
             kernel_ptable_discard(processes(), pid);
             snprintf(message, capacity, "cannot start the process: %s", strerror(-(int)started));
             error = (int)started;
         }
     }
-    for (int fd = 0; fd < 3; ++fd) close(streams[fd]);
+    posix_control_let_go(&command);
     free(request);
     return error;
 }
@@ -3128,12 +3130,16 @@ static void *control_main(void *argument) {
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
     const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop};
     for (;;) {
-        int client;
+        PosixControlCommand command; // the client's connection, which a guest's fork meanwhile must not keep
         char line[CONTROL_LINE_BYTES];
-        if (posix_control_take(pair, &client, line)) return NULL;
-        ControlStream stream = posix_control_stream(&client);
-        kernel_control_serve_command(&stream, line, &host);
-        close(client);
+        posix_control_hold(&command);
+        int gone = posix_control_take(pair, &command, line);
+        if (!gone) {
+            ControlStream stream = posix_control_stream(&command.client);
+            kernel_control_serve_command(&stream, line, &host);
+        }
+        posix_control_let_go(&command);
+        if (gone) return NULL;
     }
 }
 

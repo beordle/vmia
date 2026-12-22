@@ -4790,6 +4790,19 @@ static int run_child(const char *what) {
     return tid == pid && taken == SIGUSR1 ? 3 : 4;
 }
 
+// A process that starts long-lived children all the time, as Android's init starts its services:
+// what a `vmia exec` hands the instance meanwhile must not stay in one of them
+// (tests/linux/run.sh, exec-fork).
+static int run_fork_steadily(void) {
+    for (int children = 0; children < 300; ++children) {
+        pid_t pid = fork();
+        if (pid < 0) break;
+        if (!pid) return pause();
+        usleep(3000);
+    }
+    return pause();
+}
+
 // smoke sigchld N: N times, a child that exits at once and the parent's waitpid, after which the
 // child's SIGCHLD must have reached its handler. Prints how many arrived late (after the wait
 // returned) or never; exit status 0 when none did.
@@ -5391,6 +5404,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
+    if (argc == 2 && !strcmp(argv[1], "fork-steadily")) return run_fork_steadily();
     if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
     if (argc == 2 && !strcmp(argv[1], "mount-fork")) return run_mount_fork(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "remote-waiters")) return run_remote_waiters();
