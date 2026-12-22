@@ -236,6 +236,7 @@ struct WasmProcess {
     // known by their content, and where the blocks of the image are in the table (the jump cache).
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
+    uint64_t aot_chunk_miss[64]; // negative cache of unmatched 64 KiB lazy chunks (pc & ~0xffffULL)
     IrWasmJump *jumps;
     IrWasmJump *retired_jumps;
     uint64_t *jump_deltas;
@@ -423,6 +424,10 @@ typedef struct AotMapping {
     struct {
         uint32_t image, region;
     } found[AOT_MAPPING_IMAGES];
+    // Per-64 KiB chunk lazy verification state (lazy_chunks == 1): avoids faulting/hashing cold pages.
+    uint8_t lazy_chunks;
+    uint32_t chunk_count;
+    uint8_t *chunk_state; // [chunk_count]: 0=unverified, 1=verified OK, 2=mismatch
 } AotMapping;
 
 enum { MODULE_NONE = 0, MODULE_WANT, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
@@ -1388,9 +1393,15 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     if (start < self->musl_text + worker.musl.size && end > self->musl_text) self->musl_text = 0;
     size_t kept = 0;
     for (size_t i = 0; i < self->aot_map_count; ++i) {
-        const AotMapping *m = &self->aot_maps[i];
-        if (m->key.end <= start || m->key.start >= end) self->aot_maps[kept++] = *m;
+        AotMapping *m = &self->aot_maps[i];
+        if (m->key.end <= start || m->key.start >= end) {
+            self->aot_maps[kept++] = *m;
+        } else {
+            free(m->chunk_state);
+            m->chunk_state = NULL;
+        }
     }
+    memset(self->aot_chunk_miss, 0, sizeof self->aot_chunk_miss);
     int code_hit = kept != self->aot_map_count;
     int ro_hit = 0;
     if (aot.has_ro_deps) {
@@ -1567,8 +1578,19 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     return mapping_at(self, pc, compat);
 }
 
+static int aot_has_chunk_digests(void) {
+    for (size_t i = aot.image_count; i-- > 0;) {
+        const AotImage *im = &aot.images[i];
+        if (!im->retired && im->fingerprint && im->image.chunk_digests) return 1;
+    }
+    return 0;
+}
+
 // Lazily hashes an anonymous executable VMA (e.g. PE/JIT image) on first execution so
 // content-addressed PIC AOT images can match it across ASLR base addresses.
+// For lazy-restored address spaces with format-2 (per-64 KiB chunk digest) AOT images, only the
+// single 64 KiB chunk containing `pc` is faulted and hashed; remaining chunks stay cold until a
+// module referencing them is actually executed.
 static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int compat) {
     if (aot.off || !aot.image_count) return NULL;
     if (self->space.memory.lazy && tls_worker_id != 0) return NULL;
@@ -1582,6 +1604,75 @@ static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int 
     size_t size;
     profile_window(r, pc, &start, &size);
     if (!image_has_size(size)) return NULL;
+
+    // Fast path for lazy snapshots when loaded AOT images carry per-64 KiB chunk SHA-256 digests:
+    // fault & hash ONLY the 64 KiB chunk containing `pc` (zero cold-page cascade).
+    if (memory->lazy && aot_has_chunk_digests()) {
+        uint32_t chunk_idx = (uint32_t)((pc - start) / SHADOW_AOT_CHUNK_BYTES);
+        uint64_t chunk_start = start + (uint64_t)chunk_idx * SHADOW_AOT_CHUNK_BYTES;
+        uint64_t miss_key = chunk_start | 1ull;
+        uint32_t miss_slot = (uint32_t)((chunk_start >> 16) * UINT32_C(2654435761)) & 63u;
+        if (self->aot_chunk_miss[miss_slot] == miss_key) return NULL;
+        size_t chunk_len = (size_t)(start + size - chunk_start);
+        if (chunk_len > SHADOW_AOT_CHUNK_BYTES) chunk_len = SHADOW_AOT_CHUNK_BYTES;
+        aot_mt_unlock();
+        if (guest_memory_ready(memory, chunk_start, chunk_len) || tls_lazy_pending) {
+            aot_mt_lock();
+            return NULL;
+        }
+        unsigned char *buf = malloc(chunk_len);
+        if (!buf) {
+            aot_mt_lock();
+            return NULL;
+        }
+        guest_memory_read(memory, chunk_start, buf, chunk_len);
+        unsigned char digest[32];
+        sha256(buf, chunk_len, digest);
+        free(buf);
+        aot_mt_lock();
+        AotMapping *existing = mapping_at(self, pc, compat);
+        if (existing) return existing;
+        const ShadowShareRegionKey *matched_key = NULL;
+        uint32_t matched_chunks = 0;
+        for (size_t i = aot.image_count; i-- > 0;) {
+            const AotImage *im = &aot.images[i];
+            if (im->retired || !im->fingerprint || !im->image.chunk_digests) continue;
+            uint32_t reg = shadow_aot_find_region_by_chunk(&im->image, size, chunk_idx, digest, compat ? 1u : 0u);
+            if (reg) {
+                matched_key = &im->image.regions[reg - 1];
+                matched_chunks = shadow_aot_region_chunks(&im->image, reg);
+                break;
+            }
+        }
+        if (!matched_key || !matched_chunks) {
+            self->aot_chunk_miss[miss_slot] = miss_key;
+            return NULL;
+        }
+        uint8_t *cstate = calloc(matched_chunks, 1);
+        if (!cstate) return NULL;
+        cstate[chunk_idx] = 1;
+        AotMapping mapping = {.key = *matched_key,
+                              .generation = aot.generation - 1,
+                              .lazy_chunks = 1,
+                              .chunk_count = matched_chunks,
+                              .chunk_state = cstate};
+        mapping.key.start = start;
+        mapping.key.end = start + size;
+        mapping.key.origin = start;
+        mapping.key.identity[5] = compat ? 1 : 0;
+        if (self->aot_map_count == self->aot_map_capacity) {
+            size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
+            AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
+            if (!grown) {
+                free(cstate);
+                return NULL;
+            }
+            self->aot_maps = grown, self->aot_map_capacity = capacity;
+        }
+        self->aot_maps[self->aot_map_count++] = mapping;
+        return mapping_at(self, pc, compat);
+    }
+
     // Release aot_mt_lock before faulting lazy pages or hashing large regions (avoids AB-BA
     // deadlock with mm/lazy locks and prevents blocking helper workers during SHA-256).
     aot_mt_unlock();
@@ -2209,8 +2300,103 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
 
 static int aot_ensure_jumps(WasmProcess *self, uint32_t want, int seq_held);
 
+// Returns 1 if every 64 KiB chunk touched by `module` in `region` is already verified in `m`
+// (zero faulting, safe during bulk jump-cache prefill).
+static int aot_module_chunks_ready(const AotMapping *m, const AotImage *im, uint32_t region, uint32_t module) {
+    if (!m->lazy_chunks) return 1;
+    if (!m->chunk_state || !im->image.chunk_digests) return 0;
+    const ShadowShareEntry *entries = im->image.entries;
+    size_t n = im->image.header->entry_count;
+    size_t low = 0, high = n;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        const ShadowShareEntry *e = &entries[mid];
+        if (e->fingerprint < im->fingerprint || (e->fingerprint == im->fingerprint && e->region < region))
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    for (size_t i = low; i < n; ++i) {
+        const ShadowShareEntry *e = &entries[i];
+        if (e->fingerprint != im->fingerprint || e->region != region) break;
+        if (e->code != module) continue;
+        uint32_t c0 = e->offset / SHADOW_AOT_CHUNK_BYTES;
+        uint32_t c1 = (e->offset + e->guest_bytes - 1u) / SHADOW_AOT_CHUNK_BYTES;
+        for (uint32_t c = c0; c <= c1; ++c) {
+            if (c >= m->chunk_count || m->chunk_state[c] != 1) return 0;
+        }
+    }
+    return 1;
+}
+
+// Verifies every 64 KiB chunk touched by `module` in `region` of `im` against the trusted AOT
+// chunk SHA-256 digests, faulting & hashing only unverified chunks touched by `module`.
+// Caller holds aot_mt_lock(); may release and re-acquire it and re-lookup `*mp`.
+static int aot_verify_module_chunks(WasmProcess *self, AotMapping **mp, uint64_t pc, int compat,
+                                    const AotImage *im, uint32_t region, uint32_t module) {
+    AotMapping *m = *mp;
+    if (!m->lazy_chunks) return 1;
+    if (!m->chunk_state || !im->image.chunk_digests) return 0;
+    const ShadowShareEntry *entries = im->image.entries;
+    size_t n = im->image.header->entry_count;
+    size_t low = 0, high = n;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        const ShadowShareEntry *e = &entries[mid];
+        if (e->fingerprint < im->fingerprint || (e->fingerprint == im->fingerprint && e->region < region))
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    uint64_t m_start = m->key.start;
+    uint64_t m_end = m->key.end;
+    const GuestMemory *memory = &self->space.memory;
+    for (size_t i = low; i < n; ++i) {
+        const ShadowShareEntry *e = &entries[i];
+        if (e->fingerprint != im->fingerprint || e->region != region) break;
+        if (e->code != module) continue;
+        uint32_t c0 = e->offset / SHADOW_AOT_CHUNK_BYTES;
+        uint32_t c1 = (e->offset + e->guest_bytes - 1u) / SHADOW_AOT_CHUNK_BYTES;
+        for (uint32_t c = c0; c <= c1; ++c) {
+            if (c >= m->chunk_count) return 0;
+            if (m->chunk_state[c] == 1) continue;
+            if (m->chunk_state[c] == 2) return 0;
+            if (tls_worker_id != 0) return 0; // only Worker 0 faults lazy chunks
+            const unsigned char *want = shadow_aot_chunk_digest(&im->image, region, c);
+            if (!want) return 0;
+            uint64_t cstart = m_start + (uint64_t)c * SHADOW_AOT_CHUNK_BYTES;
+            size_t clen = (size_t)(m_end - cstart);
+            if (clen > SHADOW_AOT_CHUNK_BYTES) clen = SHADOW_AOT_CHUNK_BYTES;
+            aot_mt_unlock();
+            if (guest_memory_ready(memory, cstart, clen) || tls_lazy_pending) {
+                aot_mt_lock();
+                *mp = mapping_at(self, pc, compat);
+                return 0;
+            }
+            unsigned char *buf = malloc(clen);
+            if (!buf) {
+                aot_mt_lock();
+                *mp = mapping_at(self, pc, compat);
+                return 0;
+            }
+            guest_memory_read(memory, cstart, buf, clen);
+            unsigned char got[32];
+            sha256(buf, clen, got);
+            free(buf);
+            int match = !memcmp(got, want, 32);
+            aot_mt_lock();
+            m = mapping_at(self, pc, compat);
+            *mp = m;
+            if (!m || !m->chunk_state || c >= m->chunk_count) return 0;
+            m->chunk_state[c] = match ? 1 : 2;
+            if (!match) return 0;
+        }
+    }
+    return 1;
+}
+
 // Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
-static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region, uint64_t actual_start) {
+static void aot_prefill_region(WasmProcess *self, const AotMapping *m, AotImage *im, uint32_t region, uint64_t actual_start) {
     if (!region || region > im->image.header->region_count) return;
     const ShadowShareRegionKey *key = &im->image.regions[region - 1];
     const ShadowShareEntry *entries = im->image.entries;
@@ -2232,10 +2418,13 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region,
         if (e->code >= im->module_count || im->modules[e->code].state != MODULE_READY) continue;
         int ok;
         if (e->code < 64) {
-            if (mod_ok[e->code] < 0) mod_ok[e->code] = (int8_t)module_regions_mapped(self, im, (uint32_t)e->code);
+            if (mod_ok[e->code] < 0)
+                mod_ok[e->code] = (int8_t)(module_regions_mapped(self, im, (uint32_t)e->code) &&
+                                           aot_module_chunks_ready(m, im, region, (uint32_t)e->code));
             ok = mod_ok[e->code];
         } else {
-            ok = module_regions_mapped(self, im, (uint32_t)e->code);
+            ok = module_regions_mapped(self, im, (uint32_t)e->code) &&
+                 aot_module_chunks_ready(m, im, region, (uint32_t)e->code);
         }
         if (!ok) continue;
         if (self->jump_slots < JUMP_SLOTS && self->jump_filled >= JUMP_SLOTS_INIT / 2u) {
@@ -2363,7 +2552,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
     }
     AotMapping *m = mapping_at(self, pc, compat);
     if (!m && tls_worker_id == 0 && self->space.memory.lazy && aot.image_count &&
-        aot_images_cover_window(pc, compat)) {
+        !aot_has_chunk_digests() && aot_images_cover_window(pc, compat)) {
         m = jit_register_region(self, pc, compat);
     }
     if (!m) m = aot_register_anon_region(self, pc, compat);
@@ -2398,6 +2587,13 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
         if (!entry) continue;
         uint32_t module = entry->code;
         if (!module_regions_mapped(self, im, module)) continue;
+        if (m->lazy_chunks) {
+            uint32_t found_reg = m->found[k].region;
+            if (!aot_verify_module_chunks(self, &m, pc, compat, im, found_reg, module)) {
+                if (!m) break;
+                continue;
+            }
+        }
         if (im->modules[module].state == MODULE_NONE || im->modules[module].state == MODULE_WANT) {
             // Only Worker 0 compiles & broadcasts AOT modules to helper workers.
             if (tls_worker_id != 0) {
@@ -2431,7 +2627,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
             slot = &self->jumps[idx];
         }
         if (slot->pc == ir_wasm_jump_empty(idx)) {
-            aot_prefill_region(self, im, m->found[k].region, m->key.start);
+            aot_prefill_region(self, m, im, m->found[k].region, m->key.start);
             idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
             slot = &self->jumps[idx];
         }
@@ -2496,6 +2692,7 @@ static int aot_process_init(WasmProcess *self) {
 static void aot_process_destroy(WasmProcess *self) {
     if (aot.last_process == self) aot.last_process = NULL;
     self->space.watch = NULL;
+    for (size_t i = 0; i < self->aot_map_count; ++i) free(self->aot_maps[i].chunk_state);
     free(self->aot_maps);
     free(self->jumps);
     free(self->retired_jumps);
@@ -2513,6 +2710,15 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
     AotMapping *maps = malloc(from->aot_map_count * sizeof(*maps));
     if (!maps) return -1;
     memcpy(maps, from->aot_maps, from->aot_map_count * sizeof(*maps));
+    for (size_t i = 0; i < from->aot_map_count; ++i) {
+        if (maps[i].chunk_state && maps[i].chunk_count) {
+            uint8_t *dup = malloc(maps[i].chunk_count);
+            if (dup) memcpy(dup, maps[i].chunk_state, maps[i].chunk_count);
+            else maps[i].lazy_chunks = 0;
+            maps[i].chunk_state = dup;
+        }
+    }
+    for (size_t i = 0; i < self->aot_map_count; ++i) free(self->aot_maps[i].chunk_state);
     free(self->aot_maps);
     self->aot_maps = maps;
     self->aot_map_count = self->aot_map_capacity = from->aot_map_count;
