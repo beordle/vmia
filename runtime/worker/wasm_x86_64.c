@@ -5426,21 +5426,9 @@ WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) {
 
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
 #ifdef __wasm_atomics__
-    size_t q = wasm_memory_quarantine_count();
-    if (q) {
-        if (atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0) {
-            wasm_memory_drain_quarantine();
-        } else if (q >= 256) {
-            atomic_store_explicit(&worker.mt_pause_req, 1, memory_order_release);
-            for (int spins = 0; spins < 50; ++spins) {
-                int active = atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire);
-                if (active == 0) break;
-                __builtin_wasm_memory_atomic_wait32((int *)&worker.mt_active_helpers, active, 1000000LL);
-            }
-            if (atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0)
-                wasm_memory_drain_quarantine();
-            atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-        }
+    if (wasm_memory_quarantine_count() &&
+        atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0) {
+        wasm_memory_drain_quarantine();
     }
 #endif
     if (!worker.started) return -LINUX_EAGAIN;
