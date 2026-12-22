@@ -1094,7 +1094,8 @@ static size_t cs_build_minimal_store(struct KernelTask *task, unsigned char *out
 
     for (size_t i = 0; i < ndyn; ++i) {
         char path_copy[256];
-        snprintf(path_copy, sizeof(path_copy), "%s", dyn_apps[i].bundle_path);
+        memcpy(path_copy, dyn_apps[i].bundle_path, sizeof(path_copy));
+        path_copy[sizeof(path_copy) - 1] = '\0';
         const char *comps[16];
         size_t ncomps = 0;
         char *p = path_copy;
@@ -1128,7 +1129,8 @@ static size_t cs_build_minimal_store(struct KernelTask *task, unsigned char *out
         if (task && task->process && task->process->files) {
             KernelStat bst = {0};
             char bpath_full[KERNEL_PATH_MAX];
-            snprintf(bpath_full, sizeof(bpath_full), "%s", dyn_apps[i].bundle_path);
+            memcpy(bpath_full, dyn_apps[i].bundle_path, sizeof(dyn_apps[i].bundle_path));
+            bpath_full[sizeof(dyn_apps[i].bundle_path) - 1] = '\0';
             if (kernel_files_stat_named(task->process->files, KERNEL_AT_FDCWD,
                                         bpath_full, 0, &bst, NULL, NULL, 0) == 0) {
                 uint64_t dino = (bst.file_flags & KERNEL_FILE_BACKING_ID) ? bst.backing_ino : bst.ino;
