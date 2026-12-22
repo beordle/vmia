@@ -320,6 +320,30 @@ export class VmiaJitCache {
     return true;
   }
 
+  // Compiles opened L2 modules asynchronously on the host's background compiler threads
+  // so subsequent on-demand replays do not stall the worker on synchronous compilation.
+  precompile(concurrency = 6) {
+    const cache = jitCaches.get(this);
+    const entries = cache?.entries;
+    if (!entries || !entries.length) return Promise.resolve(0);
+    let next = 0, done = 0;
+    const n = Math.min(Math.max(1, concurrency), entries.length);
+    const workers = [];
+    for (let w = 0; w < n; ++w) {
+      workers.push((async () => {
+        while (next < entries.length) {
+          const entry = entries[next++];
+          if (entry.compiled || entry.precompiled) continue;
+          try {
+            entry.precompiled = await WebAssembly.compile(entry.encoded);
+            ++done;
+          } catch {}
+        }
+      })());
+    }
+    return Promise.all(workers).then(() => done);
+  }
+
   clear() {
     const {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, worker, identity} = jitCaches.get(this);
     jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, identity, worker: identity && worker});
@@ -431,6 +455,7 @@ export class Vmia {
   #aotBatchTimer = null;
   #aotBatchSeq = 1;
   #jitBroadcastGen = 0;
+  #jitBroadcastQueue = [];
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
@@ -4143,7 +4168,7 @@ export class Vmia {
     let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
-      const compiled = binding?.compiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
+      const compiled = binding?.compiled ?? binding?.precompiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
       if (binding && !binding.compiled && this.#jitRunCompiled) this.#jitRunCompiled.set(binding, compiled);
       base = this.#jitPlace(functions);
       const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
@@ -4153,11 +4178,12 @@ export class Vmia {
         for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
       }
       if (this.#workers.length > 0) {
-        const gen = ++this.#jitBroadcastGen;
-        if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
-        for (const w of this.#workers) {
-          w.postMessage({type: 'jit_module', compiled, base, functions, gen});
+        if (!this.#jitBroadcastQueue.length) {
+          const gen = ++this.#jitBroadcastGen;
+          if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
         }
+        this.#jitBroadcastQueue.push({compiled, base, functions});
+        if (this.#jitBroadcastQueue.length >= 32) this.#flushJitBroadcast();
       }
       const entry = !binding && this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
@@ -4183,10 +4209,21 @@ export class Vmia {
     return this.#table.grow(functions);
   }
 
+  #flushJitBroadcast() {
+    if (!this.#jitBroadcastQueue.length || !this.#workers.length) return;
+    const items = this.#jitBroadcastQueue;
+    this.#jitBroadcastQueue = [];
+    const gen = this.#jitBroadcastGen;
+    for (const w of this.#workers) {
+      w.postMessage({type: 'jit_batch', items, gen});
+    }
+  }
+
   // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
   #aotJitFree(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
+    this.#flushJitBroadcast();
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
     if (this.#workers.length > 0) {
       for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
@@ -4764,6 +4801,7 @@ export class Vmia {
         while (this.#capture) await this.#capture;
         this.#feedInput();
         const next = this.#exports.vmia_step(SLICE_NS, status);
+        this.#flushJitBroadcast();
         if (next === STEP_DONE) {
           const result = this.#view().getInt32(status, true);
           if (!result) {
