@@ -241,6 +241,7 @@ struct WasmProcess {
     uint64_t *jump_deltas;
     uint64_t *retired_jump_deltas;
     uint32_t jump_slots;
+    uint32_t jump_filled;
     uint32_t jumps_alloc_gen;
     _Atomic uint32_t jumps_seq;
     uint32_t jumps_gen, jumps_retire_gen, jumps_images;
@@ -2195,6 +2196,8 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
     return 1;
 }
 
+static int aot_ensure_jumps(WasmProcess *self, uint32_t want, int seq_held);
+
 // Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
 static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region, uint64_t actual_start) {
     if (!region || region > im->image.header->region_count) return;
@@ -2224,12 +2227,16 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region,
             ok = module_regions_mapped(self, im, (uint32_t)e->code);
         }
         if (!ok) continue;
+        if (self->jump_slots < JUMP_SLOTS && self->jump_filled >= JUMP_SLOTS_INIT / 2u) {
+            if (aot_ensure_jumps(self, JUMP_SLOTS, 1) != 0) return;
+        }
         uint64_t delta = actual_start - key->start;
         uint64_t epc = actual_start + e->offset;
         uint32_t idx = ir_wasm_jump_slot(epc, self->jump_slots - 1);
         if (self->jumps[idx].pc == ir_wasm_jump_empty(idx)) {
             self->jumps[idx] = (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes};
             self->jump_deltas[idx] = delta;
+            ++self->jump_filled;
         }
     }
 }
@@ -2245,15 +2252,25 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
     return 0;
 }
 
-static int aot_ensure_jumps(WasmProcess *self) {
-    uint32_t want = JUMP_SLOTS;
+static int aot_ensure_jumps(WasmProcess *self, uint32_t want, int seq_held) {
     if (self->jumps && self->jump_slots >= want) return 0;
     IrWasmJump *grown = malloc(want * sizeof(*grown));
     uint64_t *deltas = calloc(want, sizeof(*deltas));
     if (!grown || !deltas) { free(grown); free(deltas); return self->jumps ? 0 : -1; }
     for (uint32_t i = 0; i < want; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    uint32_t copied = 0;
+    if (self->jumps && self->jump_deltas) {
+        for (uint32_t i = 0; i < self->jump_slots; ++i) {
+            uint64_t epc = self->jumps[i].pc;
+            if (epc == ir_wasm_jump_empty(i)) continue;
+            uint32_t idx = ir_wasm_jump_slot(epc, want - 1);
+            grown[idx] = self->jumps[i];
+            deltas[idx] = self->jump_deltas[i];
+            ++copied;
+        }
+    }
 #ifdef __wasm_atomics__
-    atomic_fetch_add_explicit(&self->jumps_seq, 1, memory_order_release);
+    if (!seq_held) atomic_fetch_add_explicit(&self->jumps_seq, 1, memory_order_release);
     // Defer freeing the old jump table until process exit so sibling MT workers inside
     // aot_call_import or lock-free aot_function() never dereference freed memory when jumps grows.
     if (self->jumps && !self->retired_jumps) self->retired_jumps = self->jumps;
@@ -2261,15 +2278,17 @@ static int aot_ensure_jumps(WasmProcess *self) {
     if (self->jump_deltas && !self->retired_jump_deltas) self->retired_jump_deltas = self->jump_deltas;
     else free(self->jump_deltas);
 #else
+    (void)seq_held;
     free(self->jumps);
     free(self->jump_deltas);
 #endif
     self->jumps = grown;
     self->jump_deltas = deltas;
     self->jump_slots = want;
+    self->jump_filled = copied;
     ++self->jumps_alloc_gen;
 #ifdef __wasm_atomics__
-    atomic_fetch_add_explicit(&self->jumps_seq, 1, memory_order_release);
+    if (!seq_held) atomic_fetch_add_explicit(&self->jumps_seq, 1, memory_order_release);
 #endif
     return 0;
 }
@@ -2298,7 +2317,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
     }
 #endif
     aot_mt_lock();
-    if (aot_ensure_jumps(self)) {
+    if (aot_ensure_jumps(self, JUMP_SLOTS_INIT, 0)) {
         aot_mt_unlock();
         return 0;
     }
@@ -2313,6 +2332,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
         if (must_clear) {
             for (size_t i = 0; i < self->jump_slots; ++i)
                 self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+            self->jump_filled = 0;
         }
         self->jumps_compat = (uint8_t)compat;
         self->jumps_gen = cur_gen;
@@ -2394,7 +2414,17 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
 #ifdef __wasm_atomics__
         atomic_fetch_add_explicit(&self->jumps_seq, 1, memory_order_release);
 #endif
-        if (slot->pc == ir_wasm_jump_empty(idx)) aot_prefill_region(self, im, m->found[k].region, m->key.start);
+        if (self->jump_slots < JUMP_SLOTS && self->jump_filled >= JUMP_SLOTS_INIT / 2u) {
+            aot_ensure_jumps(self, JUMP_SLOTS, 1);
+            idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
+            slot = &self->jumps[idx];
+        }
+        if (slot->pc == ir_wasm_jump_empty(idx)) {
+            aot_prefill_region(self, im, m->found[k].region, m->key.start);
+            idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
+            slot = &self->jumps[idx];
+        }
+        if (slot->pc == ir_wasm_jump_empty(idx)) ++self->jump_filled;
         *slot = (IrWasmJump){.pc = pc, .function = im->modules[module].base + entry->code_bytes};
         self->jump_deltas[idx] = delta;
 #ifdef __wasm_atomics__

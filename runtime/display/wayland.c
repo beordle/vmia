@@ -2936,7 +2936,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
                 int32_t v120 = (int32_t)llround(ev->x * 8.0);
                 if (v120 != 0) {
                     WlMsg m120;
-                    msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                    msg_begin(&m120, pid, 9); // wl_pointer.axis_value120
                     msg_u32(&m120, ev->u1);
                     msg_i32(&m120, v120);
                     client_send(c, &m120);
@@ -2985,7 +2985,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
                     int32_t v120 = (int32_t)llround(ev->y * 8.0);
                     if (v120 != 0) {
                         WlMsg m120;
-                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                        msg_begin(&m120, pid, 9); // wl_pointer.axis_value120
                         msg_u32(&m120, DISPLAY_AXIS_VERTICAL);
                         msg_i32(&m120, v120);
                         client_send(c, &m120);
@@ -3004,7 +3004,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
                     int32_t v120 = (int32_t)llround(ev->x * 8.0);
                     if (v120 != 0) {
                         WlMsg m120;
-                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                        msg_begin(&m120, pid, 9); // wl_pointer.axis_value120
                         msg_u32(&m120, DISPLAY_AXIS_HORIZONTAL);
                         msg_i32(&m120, v120);
                         client_send(c, &m120);
