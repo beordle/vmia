@@ -230,11 +230,11 @@ function withoutShadowed(entries) {
 }
 
 export class VmiaJitCache {
-  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false} = {}) {
+  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false, incremental = false} = {}) {
     for (const n of [maxBytes, maxHotBytes, maxHotModules]) {
       if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('invalid JIT cache budget');
     }
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand});
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental: !!incremental});
   }
 
   // A persistent cache needs the exact worker bytes. Compile and fingerprint
@@ -321,8 +321,8 @@ export class VmiaJitCache {
   }
 
   clear() {
-    const {maxBytes, maxHotBytes, maxHotModules, onDemand, worker, identity} = jitCaches.get(this);
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, identity, worker: identity && worker});
+    const {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, worker, identity} = jitCaches.get(this);
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, identity, worker: identity && worker});
   }
 }
 
@@ -350,10 +350,8 @@ export class Vmia {
       const cache = jitCaches.get(output.jitCache);
       if (!cache || module !== compiled) throw new TypeError('jitCache requires VmiaJitCache and a compiled worker');
       if (cache.worker && cache.worker !== compiled) throw new TypeError('jitCache belongs to a different worker');
-      if (!needsSharedMem) {
-        cache.worker = compiled;
-        vmia.#jitCache = cache;
-      }
+      cache.worker = compiled;
+      vmia.#jitCache = cache;
     }
     if (needsSharedMem) {
       const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
@@ -3960,6 +3958,8 @@ export class Vmia {
 
   #jitCache;
   #jitRecording;
+  #jitRecordedBytes = 0;
+  #jitRunCompiled;
   #jitBinding;
   #jitStats;
   #jitWatch = 0;
@@ -3969,6 +3969,15 @@ export class Vmia {
   // Bytes count original Wasm encodings plus validation metadata, not engine RSS.
   jitCacheStats() { return this.#jitStats ? {...this.#jitStats} : null; }
 
+  // Snapshots all recorded Live JIT entries into `output.jitCache` so long-running
+  // interactive guests can persist the cache via `jitCache.seal()` without exiting.
+  flushJitCache() {
+    const cache = this.#jitCache;
+    if (!cache || !this.#jitRecording || !this.#jitRecording.length) return 0;
+    cache.entries = this.#jitRecording.slice();
+    return cache.entries.length;
+  }
+
   #startJitCache() {
     const cache = this.#jitCache;
     if (!cache || this.#asyncSnapshot) return;
@@ -3977,13 +3986,22 @@ export class Vmia {
       l1Hits: 0, l2Hits: 0, hotModules: 0, hotBytes: 0, hotBudget: 0, repeatBytes: 0,
       queued: 0, requested: 0, pendingBytes: 0,
     };
+    this.#jitRunCompiled = new WeakMap();
     if (cache.maxHotBytes && cache.maxHotModules && cache.maxBytes) {
       this.#jitWatch = this.#exports.vmia_jit_watch?.(jitSlots) >>> 0;
       if (this.#jitWatch) this.#jitCandidates = [];
     }
     if (!cache.entries) {
       this.#jitRecording = [];
+      this.#jitRecordedBytes = 0;
       return;
+    }
+    if (cache.incremental) {
+      this.#jitRecording = cache.entries.slice();
+      this.#jitRecordedBytes = this.#jitRecording.reduce((n, e) => n + e.size, 0);
+    } else {
+      this.#jitRecording = undefined;
+      this.#jitRecordedBytes = 0;
     }
     if (cache.onDemand && this.#exports.vmia_jit_plan) {
       const functions = cache.entries.reduce((n, e) => n + (e.compiled ? 0 : e.functions), 0);
@@ -4032,8 +4050,11 @@ export class Vmia {
     const cache = this.#jitCache;
     if (!cache || !this.#jitStats) return;
     if (this.#jitRecording) {
-      if (cache.entries || !this.#jitRecording.length) return;
-      cache.entries = this.#jitRecording;
+      if ((!cache.entries || cache.incremental) && this.#jitRecording.length) {
+        cache.entries = this.#jitRecording.slice();
+      } else if (!cache.entries) {
+        return;
+      }
     }
     if (!this.#jitCandidates || !cache.entries) return;
     const stats = this.#jitStats;
@@ -4072,8 +4093,8 @@ export class Vmia {
   #recordJit(encoded, functions) {
     const length = encoded.length;
     const stats = this.#jitStats;
-    const left = this.#jitCache.maxBytes - stats.bytes;
-    const ptr = length <= left && stats.recorded < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
+    const left = this.#jitCache.maxBytes - this.#jitRecordedBytes;
+    const ptr = length <= left && this.#jitRecording.length < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
     if (!ptr) {
       ++stats.skipped;
       return;
@@ -4088,6 +4109,7 @@ export class Vmia {
       const receipt = this.#bytes().slice(ptr, end);
       const entry = {encoded, receipt, functions, size};
       this.#jitRecording.push(entry);
+      this.#jitRecordedBytes += size;
       ++stats.recorded;
       stats.blocks += functions;
       stats.bytes += size;
@@ -4121,7 +4143,8 @@ export class Vmia {
     let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
-      const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
+      const compiled = binding?.compiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
+      if (binding && !binding.compiled && this.#jitRunCompiled) this.#jitRunCompiled.set(binding, compiled);
       base = this.#jitPlace(functions);
       const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
       // A detached module's blocks into the table; one that imports the table put them there.
@@ -4136,7 +4159,7 @@ export class Vmia {
           w.postMessage({type: 'jit_module', compiled, base, functions, gen});
         }
       }
-      const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
+      const entry = !binding && this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
