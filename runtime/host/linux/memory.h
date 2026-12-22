@@ -121,8 +121,7 @@ int linux_memory_shared(const LinuxAddressSpace *space);
 // Maps the main thread's stack, `size` bytes read-write, where the layout puts what the loader
 // maps first (core/mm/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
 // the lowest address or a negative Linux errno.
-// Maps an ARM program's vectors page (core/task/vdso.h, guest_kuser_build): above the window, so that
-// no system call of the program's reaches it. 0 or -errno.
+// kernel_image_map_vectors (core/task/image.h). 0 or -errno.
 int linux_memory_map_vectors(LinuxAddressSpace *space);
 int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size);
 

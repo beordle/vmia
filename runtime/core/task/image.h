@@ -38,6 +38,7 @@
 // (MmHost.map returns an error for a private mapping of a host handle) copies the image into
 // the process, as every host did before.
 
+#include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/guest.h"
 #include "core/instance/image_table.h"
@@ -47,7 +48,6 @@
 #include <stdint.h>
 
 struct Instance;
-struct MmSpace;
 struct GuestFileDescription;
 
 #define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
@@ -144,5 +144,12 @@ int kernel_image_fill(const struct MmSpace *space, struct Instance *instance, co
 // nothing left mapped.
 int64_t kernel_image_load(const struct MmSpace *space, struct Instance *instance, const KernelImageFile *file,
                           ElfImage *plan, uint64_t hint, int exact);
+
+// The space of `view`, a program's of `machine`, with what the kernel keeps above its window: ARM's
+// vectors page (core/task/vdso.h, guest_kuser_build). What empties the space takes this one.
+struct MmSpace kernel_image_space(struct MmSpace view, GuestMachine machine);
+// Maps that page. No system call of the program's reaches it, being above the window. 0 or a
+// negative Linux errno.
+int kernel_image_map_vectors(struct MmSpace view);
 
 #endif

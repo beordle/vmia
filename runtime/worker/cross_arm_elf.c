@@ -1,6 +1,6 @@
-// ARM (AArch32, EABI) programs through the IR's JIT (cross_elf.h, refactor/58-arm32.md).
+// ARM (AArch32, EABI) programs through the IR (cross_guest.h, refactor/58-arm32.md).
 
-#include "worker/cross_elf.h"
+#include "worker/cross_guest.h"
 
 #include "arch/arm/cpu_state.h"
 #include "arch/arm/lift.h"
@@ -16,9 +16,9 @@ typedef struct {
 _Static_assert(sizeof(struct GuestContext) <= CROSS_CONTEXT_WORDS * sizeof(uint64_t),
                "CROSS_CONTEXT_WORDS fits ARM's GuestContext");
 
-static void init(void *cpu, const GuestCpuModel *model) {
+static void init(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void *)) {
     Cpu *c = cpu;
-    c->env = (ArmCpuEnv){.cpu = model, .cntvct = cross_counter, .cntfrq = UINT64_C(1000000000)};
+    c->env = (ArmCpuEnv){.cpu = model, .cntvct = counter, .cntfrq = UINT64_C(1000000000)};
     arm_cpu_state_init(&c->st, &c->env);
 }
 
@@ -68,13 +68,18 @@ static void leave(void *cpu, const IrExit *exit, KernelGuestFault *fault) {
                                 .address = st->exit_info[2]};
 }
 
-static int lift(void *memory, IrBlock *block, uint64_t pc) {
-    ArmLiftSource source = {.ctx = memory, .fetch = cross_read_code};
-    ArmLiftOptions options = {.max_insns = 64};
-    return arm_lift_block(block, pc, &source, &options);
+static uint64_t pc_of(const void *cpu) { return ((const Cpu *)cpu)->st.pc; }
+
+static void call_returned(void *cpu, uint64_t value, uint64_t pc) {
+    ((Cpu *)cpu)->st.r[0] = (uint32_t)value;
+    ((Cpu *)cpu)->st.pc = pc;
 }
 
-static uint64_t address(uint64_t pc) { return arm_pc_address(pc); }
+static int lift(IrBlock *block, uint64_t pc, const CrossLift *from) {
+    ArmLiftSource source = {.ctx = from->ctx, .fetch = from->fetch};
+    ArmLiftOptions options = {.max_insns = from->max_insns};
+    return arm_lift_block(block, pc, &source, &options);
+}
 
 const CrossGuest cross_guest_arm = {
     .name = "ARM",
@@ -83,5 +88,6 @@ const CrossGuest cross_guest_arm = {
     .cpu_bytes = sizeof(Cpu),
     .init = init, .copied = copied, .start = start, .clone_returns = clone_returns,
     .get_tls = get_tls, .set_tls = set_tls, .clear_exclusive = clear_exclusive,
-    .save = save, .load = load, .call = call, .exit = leave, .lift = lift, .address = address,
+    .save = save, .load = load, .call = call, .exit = leave, .lift = lift, .pc_tags = ~UINT64_C(0xfffffffe),
+    .pc = pc_of, .call_returned = call_returned, .align_shift = 1,
 };

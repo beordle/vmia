@@ -2,7 +2,7 @@
 #include "broker.h"
 #include "host/posix/errno_map.h"
 #include "abi/guest_abi.h"
-#include "core/task/vdso.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 
 #include <errno.h>
@@ -284,16 +284,9 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) 
     return result;
 }
 
-// The window with what the kernel itself keeps above it: an ARM program's vectors page.
-static MmSpace whole(LinuxAddressSpace *space) {
-    MmSpace memory = view(space);
-    if (space->compat32 == GUEST_ARM) memory.high = GUEST_KUSER_BASE + space->memory.page_size;
-    return memory;
-}
-
 void linux_memory_reset(LinuxAddressSpace *space) {
     change_begin(space);
-    MmSpace memory = whole(space);
+    MmSpace memory = kernel_image_space(view(space), space->compat32);
     mm_unmap(&memory, memory.low, memory.high - memory.low);
     space->brk_start = space->brk = 0;
     change_end(space);
@@ -358,15 +351,9 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
 
 int linux_memory_map_vectors(LinuxAddressSpace *space) {
     change_begin(space);
-    MmSpace memory = whole(space);
-    const uint64_t page = memory.high - GUEST_KUSER_BASE;
-    int64_t result = mm_place(&memory, GUEST_KUSER_BASE, page, GUEST_READ | GUEST_WRITE, 1);
-    if (result >= 0)
-        result = guest_kuser_build(guest_memory_data(&space->memory, GUEST_KUSER_BASE), page)
-                     ? -LINUX_ENOMEM
-                     : mm_protect(&memory, GUEST_KUSER_BASE, page, PROT_READ | PROT_EXEC);
+    int result = kernel_image_map_vectors(view(space));
     change_end(space);
-    return result < 0 ? (int)result : 0;
+    return result;
 }
 
 int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {

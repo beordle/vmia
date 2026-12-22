@@ -29,7 +29,7 @@ struct CrossThread {
     unsigned share_memo_hand;
 };
 
-uint64_t cross_counter(void *ctx) {
+static uint64_t host_counter(void *ctx) {
     (void)ctx;
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -129,7 +129,7 @@ static int guest_extent_host(void *ctx, uint64_t addr, IrJitExtent *out, int *is
     return 1;
 }
 
-size_t cross_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+static size_t read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
     size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_EXEC);
     if (avail == 0) return 0;
@@ -162,7 +162,7 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
     CrossThread *t = (CrossThread *)ctx;
     if (!t || !t->memory || !t->map_gen || !out_key) return 0;
     const GuestMemory *mem = t->memory;
-    uint64_t at = t->guest->address(pc);
+    uint64_t at = pc & ~t->guest->pc_tags;
     size_t span = len ? len : 1u;
     if (span > UINT64_MAX - at) return 0;
     size_t idx = 0;
@@ -214,6 +214,19 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
     return 1;
 }
 
+// IrCacheHost's callbacks: the thread.
+static size_t thread_read_code(void *ctx, uint64_t at, unsigned char *out, size_t max) {
+    return read_code(((CrossThread *)ctx)->memory, at, out, max);
+}
+static int thread_writable(void *ctx, uint64_t at, size_t len) {
+    return guest_code_writable(((CrossThread *)ctx)->memory, at, len);
+}
+static int thread_lift(void *ctx, IrBlock *block, uint64_t pc) {
+    const CrossThread *t = ctx;
+    const CrossLift from = {.ctx = t->memory, .fetch = read_code, .max_insns = 64, .stop_at_call = 1};
+    return t->guest->lift(block, pc, &from);
+}
+
 void cross_thread_attach_share(CrossThread *t, IrJitShare *jit_share) {
     if (jit_share) ir_jit_attach_share(&t->jit, jit_share, share_key, t);
     else ir_jit_attach_share(&t->jit, NULL, NULL, NULL);
@@ -229,7 +242,7 @@ static int take_guest(CrossThread *t, const CrossGuest *guest) {
         t->guest = guest;
     }
     memset(t->cpu, 0, guest->cpu_bytes);
-    guest->init(t->cpu, t->model);
+    guest->init(t->cpu, t->model, host_counter);
     return 0;
 }
 
@@ -303,12 +316,12 @@ int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, 
     const CrossGuest *guest = t->guest;
     IrMemory ir_mem = {.ctx = t->memory, .read = guest_ir_read, .write = guest_ir_write};
     IrCacheHost host = {
-        .ctx = t->memory,
+        .ctx = t,
         .guest = guest->ir,
-        .read_code = cross_read_code,
-        .lift = guest->lift,
+        .read_code = thread_read_code,
+        .lift = thread_lift,
         .generation = t->map_gen,
-        .writable = guest_code_writable,
+        .writable = thread_writable,
         .owner = (uint64_t)(uintptr_t)t,
     };
     uint64_t ran = 0;
@@ -343,8 +356,4 @@ const char *cross_configure_process(KernelProcess *process, const char *cpu_name
     process->compat32 = GUEST_ARM;
     process->abi = cross_guest_aarch64.abi;
     return kernel_signal_set_cpu(process, cpu) ? "the guest's CPU has no signal frame layout" : NULL;
-}
-
-const CrossGuest *cross_guest(GuestMachine machine) {
-    return machine == GUEST_ARM ? &cross_guest_arm : &cross_guest_aarch64;
 }

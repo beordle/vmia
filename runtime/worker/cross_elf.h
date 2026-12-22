@@ -3,56 +3,14 @@
 
 // Linux programs of the ARM architectures on a host of another one: a guest thread's CPU and its IR
 // JIT (arch/<guest>/lift*.c -> arch/ir/ir_jit.c -> arch/ir/emit_<host>.c), for the worker's engine.
-//
-// What differs between the guests is a CrossGuest: AArch64 (cross_aarch64_elf.c) and ARM
-// (cross_arm_elf.c, refactor/58-arm32.md), the 32-bit ABI an AArch64 process runs as IA-32 is an
-// x86-64 one's. Each keeps its CPU state and its struct GuestContext to its own file, so that a
-// worker that includes another architecture's context.h can link both.
+// The guests are cross_guest.h's.
 
-#include "abi/cpu_model.h"
-#include "abi/guest_abi.h"
 #include "arch/ir/ir_jit.h"
-#include "core/guest.h"
-#include "core/task/task.h"
+#include "worker/cross_guest.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
-
-enum {
-    // Upper bound (in uint64_t words) for a worker's buffer of any CrossGuest's struct GuestContext.
-    CROSS_CONTEXT_WORDS = 128,
-};
-
-typedef struct CrossGuest {
-    const char *name;
-    const GuestAbi *abi;
-    const IrGuest *ir;
-    // The thread's CPU: cpu_bytes at 64-byte alignment, zeroed before init, the state the IR
-    // addresses first. `regs` below is the guest's struct GuestContext.
-    size_t cpu_bytes;
-    void (*init)(void *cpu, const GuestCpuModel *model);
-    void (*copied)(void *cpu); // the bytes of another CPU of the guest: its pointers into itself
-    void (*start)(void *cpu, uint64_t entry, uint64_t sp);
-    void (*clone_returns)(void *cpu, uint64_t stack);
-    uint64_t (*get_tls)(const void *cpu);
-    void (*set_tls)(void *cpu, uint64_t tls);
-    void (*clear_exclusive)(void *cpu);
-    void (*save)(void *cpu, void *regs, int for_syscall);
-    void (*load)(void *cpu, const void *regs);
-    uint64_t (*call)(const void *cpu, uint64_t args[6]); // a system call's number and arguments
-    void (*exit)(void *cpu, const IrExit *exit, KernelGuestFault *fault);
-    int (*lift)(void *memory, IrBlock *block, uint64_t pc); // fetches with cross_read_code
-    uint64_t (*address)(uint64_t pc); // where the code of the block found by `pc` lies
-} CrossGuest;
-
-extern const CrossGuest cross_guest_aarch64, cross_guest_arm;
-// That of a program of `machine`, GUEST_AARCH64 or GUEST_ARM.
-const CrossGuest *cross_guest(GuestMachine machine);
-
-// For the CrossGuests: code at a guest address, and the counter programs read, in nanoseconds.
-size_t cross_read_code(void *memory, uint64_t address, unsigned char *out, size_t max);
-uint64_t cross_counter(void *ctx);
 
 typedef struct CrossThread CrossThread;
 

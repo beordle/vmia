@@ -3,7 +3,8 @@
 // handler sees and changes, call restart, 64-bit arguments in register pairs, fork and exec.
 // Built twice, as A32 and as Thumb-2 code; run under qemu-arm too, whose answers must be the same
 // (tests/linux/run.sh). `arm32 PROGRAM` execs PROGRAM at the end, for the change of architecture;
-// `arm32 -qemu` leaves out the frame's fault_address, which qemu-arm does not fill in.
+// `-qemu` before it leaves out the frame's fault_address, which qemu-arm does not fill in, and
+// `-small-files` keeps files below 4 GiB, for a host that holds them in a 32-bit memory.
 #define _GNU_SOURCE
 #include <arm_neon.h>
 #include <errno.h>
@@ -40,7 +41,7 @@ int main(int argc, char **argv) {
 #error "build with -target arm-linux-musleabihf, thumb-linux-musleabihf or aarch64-linux-musl"
 #else
 
-static int failures, no_fault_address;
+static int failures, no_fault_address, small_files;
 #define CHECK(what) \
     do { \
         if (!(what)) printf("line %d: %s (errno %d)\n", __LINE__, #what, errno), ++failures; \
@@ -225,7 +226,7 @@ static void calls(void) {
     char path[] = "/tmp/vmia-arm32-XXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0);
-    const off_t far = INT64_C(0x123456000);
+    const off_t far = small_files ? 0x123000 : INT64_C(0x123456000);
     struct stat st;
     char text[8] = {0};
     CHECK(pwrite(fd, "deep", 4, far) == 4);
@@ -270,7 +271,11 @@ static void calls(void) {
 
 int main(int argc, char **argv) {
     struct utsname name;
-    if (argc > 1 && !strcmp(argv[1], "-qemu")) no_fault_address = 1, argc = 1;
+    for (; argc > 1 && argv[1][0] == '-'; --argc, ++argv) {
+        if (!strcmp(argv[1], "-qemu")) no_fault_address = 1;
+        else if (!strcmp(argv[1], "-small-files")) small_files = 1;
+        else return 2;
+    }
     CHECK(uname(&name) == 0 && !strncmp(name.machine, "arm", 3));
     threads();
     signals();

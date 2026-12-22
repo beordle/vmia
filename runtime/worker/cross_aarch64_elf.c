@@ -1,6 +1,6 @@
-// AArch64 programs through the IR's JIT (cross_elf.h).
+// AArch64 programs through the IR (cross_guest.h).
 
-#include "worker/cross_elf.h"
+#include "worker/cross_guest.h"
 
 #include "arch/aarch64/cpu_state.h"
 #include "arch/aarch64/lift.h"
@@ -16,9 +16,9 @@ typedef struct {
 _Static_assert(sizeof(struct GuestContext) <= CROSS_CONTEXT_WORDS * sizeof(uint64_t),
                "CROSS_CONTEXT_WORDS fits AArch64's GuestContext");
 
-static void init(void *cpu, const GuestCpuModel *model) {
+static void init(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void *)) {
     Cpu *c = cpu;
-    c->env = (AArch64CpuEnv){.cpu = model, .cntvct = cross_counter, .cntfrq = UINT64_C(1000000000)};
+    c->env = (AArch64CpuEnv){.cpu = model, .cntvct = counter, .cntfrq = UINT64_C(1000000000)};
     aarch64_cpu_state_init(&c->st, &c->env);
 }
 
@@ -66,13 +66,18 @@ static void leave(void *cpu, const IrExit *exit, KernelGuestFault *fault) {
                                 .address = st->exit_info[2], .esr = (uint32_t)st->exit_info[3]};
 }
 
-static int lift(void *memory, IrBlock *block, uint64_t pc) {
-    AArch64LiftSource source = {.ctx = memory, .fetch = cross_read_code};
-    AArch64LiftOptions options = {.max_insns = 64, .superblock = 1, .stop_at_call = 1};
-    return aarch64_lift_block(block, pc, &source, &options);
+static uint64_t pc_of(const void *cpu) { return ((const Cpu *)cpu)->st.pc; }
+
+static void call_returned(void *cpu, uint64_t value, uint64_t pc) {
+    ((Cpu *)cpu)->st.x[0] = value;
+    ((Cpu *)cpu)->st.pc = pc;
 }
 
-static uint64_t address(uint64_t pc) { return pc; }
+static int lift(IrBlock *block, uint64_t pc, const CrossLift *from) {
+    AArch64LiftSource source = {.ctx = from->ctx, .fetch = from->fetch};
+    AArch64LiftOptions options = {.max_insns = from->max_insns, .superblock = 1, .stop_at_call = from->stop_at_call};
+    return aarch64_lift_block(block, pc, &source, &options);
+}
 
 const CrossGuest cross_guest_aarch64 = {
     .name = "AArch64",
@@ -81,5 +86,10 @@ const CrossGuest cross_guest_aarch64 = {
     .cpu_bytes = sizeof(Cpu),
     .init = init, .copied = copied, .start = start, .clone_returns = clone_returns,
     .get_tls = get_tls, .set_tls = set_tls, .clear_exclusive = clear_exclusive,
-    .save = save, .load = load, .call = call, .exit = leave, .lift = lift, .address = address,
+    .save = save, .load = load, .call = call, .exit = leave, .lift = lift,
+    .pc = pc_of, .call_returned = call_returned, .align_shift = 2,
 };
+
+const CrossGuest *cross_guest(GuestMachine machine) {
+    return machine == GUEST_ARM ? &cross_guest_arm : &cross_guest_aarch64;
+}

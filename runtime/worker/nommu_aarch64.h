@@ -17,6 +17,7 @@
 #include "core/task/program.h"
 #include "core/task/vdso.h"
 #include "host/nommu/paged_space.h"
+#include "worker/nommu_program.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -85,52 +86,15 @@ static inline void nommu_aarch64_call_from_regs(const AArch64CpuState *s, GuestC
     };
 }
 
-static inline int64_t nommu_aarch64_install_vdso(NommuSpace *space) {
-    size_t page = space->memory.page_size;
-    int64_t address = nommu_space_reserve(space, page);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-    if (guest_vdso_build(vdso, page, GUEST_AARCH64, NOMMU_AARCH64_SVC0)) return -LINUX_ENOMEM;
-    MmSpace view = nommu_space_view(space);
-    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4); // PROT_READ | PROT_EXEC
-    return error ? error : address;
-}
-
 static inline int nommu_aarch64_install_program(NommuSpace *space, struct Instance *instance, KernelProgram *program,
                                                 size_t stack_bytes, const GuestCpuAux *cpu_aux,
                                                 const AArch64CpuEnv *env, AArch64CpuState *cpu_state) {
-    KernelExec *exec = &program->exec;
-    int64_t stack = nommu_space_map_stack(space, stack_bytes);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = nommu_space_view(space);
-    int64_t bias = kernel_image_load(&layout, instance, &file, &program->image, mm_program_hint(&layout), 0);
-    if (bias < 0) return (int)bias;
-    uint64_t entry = program->image.entry.value;
-    uint64_t mask = space->memory.page_size - 1;
-    GuestRegion last = program->image.regions[program->image.region_count - 1];
-    space->brk_start = space->brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interp_bias = kernel_image_load(&layout, instance, &interpreter, &program->interpreter, 0, 0);
-        if (interp_bias < 0) return (int)interp_bias;
-        entry = program->interpreter.entry.value;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interp_bias;
-    }
-    int64_t vdso = nommu_aarch64_install_vdso(space);
-    if (vdso < 0) return (int)vdso;
-    unsigned char random[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    (void)host_random_bytes(random, sizeof random);
-    GuestAddress sp;
-    if (guest_initial_stack_in(&space->memory, &program->image,
-                               interpreter_base, (GuestAddress){(uint64_t)vdso}, cpu_aux, random, exec->path,
-                               exec->argc, exec->argv, exec->envc, exec->envp, &sp))
-        return -LINUX_E2BIG;
-    kernel_program_loaded(program);
+    NommuProgramStart start;
+    int error = nommu_program_install(space, instance, program, stack_bytes, cpu_aux, NOMMU_AARCH64_SVC0, &start);
+    if (error) return error;
     aarch64_cpu_state_init(cpu_state, env);
-    cpu_state->pc = entry;
-    cpu_state->sp = sp.value;
+    cpu_state->pc = start.entry;
+    cpu_state->sp = start.sp;
     return 0;
 }
 

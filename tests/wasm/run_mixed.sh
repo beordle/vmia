@@ -1,5 +1,5 @@
 #!/bin/sh
-# Dual-arch (AArch64 + x86-64) real-world mixed E2E regression suite for Wasm AOT:
+# Three architectures' (AArch64, x86-64 and 32-bit ARM) real-world mixed E2E regression suite for Wasm AOT:
 #   1. Zstandard decompression (third_party/zstd/zstd_decoder.c)
 #   2. SHA-256 + ChaCha20 (Clang -O3 auto-vectorized NEON LD4/TBL/SHL & 32-bit ALU)
 #   3. JSON parser + open-addressing hash table + qsort (malloc/free + indirect cmp)
@@ -7,7 +7,8 @@
 #   5. 80+ Try-Fast zero-exit syscalls (fstat/stat/pread/read/lseek/getcwd/fcntl/uname/dup/close/futex/epoll_wait/getrandom/gettimeofday)
 #   6. 4-thread spinlock contention (YIELD/PAUSE + read-only spin-wait fuel burn)
 #
-# Asserts bit-exact cross-architecture checksum parity between AArch64-on-Wasm and x86-64-on-Wasm.
+# Asserts bit-exact cross-architecture checksum parity between AArch64-on-Wasm, x86-64-on-Wasm and
+# ARM-on-Wasm (in the x86-64 module, which runs every guest).
 #
 # Usage:
 #   sh tests/wasm/run_mixed.sh [--wasm-a64 PATH] [--wasm-x64 PATH]
@@ -47,7 +48,7 @@ if [ -z "$wasm_x64" ]; then
     wasm_x64="$tmp/build-x64/vmia.wasm"
 fi
 
-mkdir -p "$tmp/a64/bin" "$tmp/x64/bin"
+mkdir -p "$tmp/a64/bin" "$tmp/x64/bin" "$tmp/arm/bin"
 zstd_dir="$repo/runtime/third_party/zstd"
 "$zig" cc -target aarch64-linux-musl -static -O3 \
     "$repo/tests/wasm/mixed_guest.c" "$zstd_dir/zstd_decoder.c" \
@@ -55,22 +56,30 @@ zstd_dir="$repo/runtime/third_party/zstd"
 "$zig" cc -target x86_64-linux-musl -static -O3 \
     "$repo/tests/wasm/mixed_guest.c" "$zstd_dir/zstd_decoder.c" \
     -o "$tmp/x64/bin/mixed_guest"
+"$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a15 -static -O3 \
+    "$repo/tests/wasm/mixed_guest.c" "$zstd_dir/zstd_decoder.c" \
+    -o "$tmp/arm/bin/mixed_guest"
 
-python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$repo/runtime/tools'); import pack_rootfs; pack_rootfs.pack_rootfs(Path('$tmp/a64'), Path('$tmp/a64.pack'), ['bin']); pack_rootfs.pack_rootfs(Path('$tmp/x64'), Path('$tmp/x64.pack'), ['bin'])"
+python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$repo/runtime/tools'); import pack_rootfs; pack_rootfs.pack_rootfs(Path('$tmp/a64'), Path('$tmp/a64.pack'), ['bin']); pack_rootfs.pack_rootfs(Path('$tmp/x64'), Path('$tmp/x64.pack'), ['bin']); pack_rootfs.pack_rootfs(Path('$tmp/arm'), Path('$tmp/arm.pack'), ['bin'])"
 
-echo "=== [1/2] AArch64-on-Wasm mixed 6-workload E2E ==="
+echo "=== [1/3] AArch64-on-Wasm mixed 6-workload E2E ==="
 out_a64=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm_a64" --image m="$tmp/a64.pack" run --root m /bin/mixed_guest)
 printf '%s\n' "$out_a64"
 printf '%s\n' "$out_a64" | grep -qx 'MIXED_ALL_OK'
 
-echo "=== [2/2] x86-64-on-Wasm mixed 6-workload E2E ==="
+echo "=== [2/3] x86-64-on-Wasm mixed 6-workload E2E ==="
 out_x64=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm_x64" --image m="$tmp/x64.pack" run --root m /bin/mixed_guest)
 printf '%s\n' "$out_x64"
 printf '%s\n' "$out_x64" | grep -qx 'MIXED_ALL_OK'
 
-if [ "$out_a64" != "$out_x64" ]; then
-    echo "FAIL: AArch64 and x86-64 mixed outputs differ!" >&2
+echo "=== [3/3] ARM-on-Wasm mixed 6-workload E2E ==="
+out_arm=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm_x64" --image m="$tmp/arm.pack" run --root m /bin/mixed_guest)
+printf '%s\n' "$out_arm"
+printf '%s\n' "$out_arm" | grep -qx 'MIXED_ALL_OK'
+
+if [ "$out_a64" != "$out_x64" ] || [ "$out_arm" != "$out_x64" ]; then
+    echo "FAIL: AArch64, x86-64 and ARM mixed outputs differ!" >&2
     exit 1
 fi
 
-echo "PASS: tests/wasm/run_mixed.sh (AArch64 == x86-64 bit-exact across all 6 workloads)"
+echo "PASS: tests/wasm/run_mixed.sh (AArch64 == x86-64 == ARM bit-exact across all 6 workloads)"

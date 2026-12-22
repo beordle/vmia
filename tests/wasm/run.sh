@@ -60,10 +60,29 @@ bounded "$script_limit" native_wasm_dylink_advanced.mjs "$node" "$repo/tests/was
     "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
 bounded "$script_limit" native_wasm_sjlj_signal.mjs "$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" \
     "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
+# 32-bit ARM programs (tests/linux/arm32.c; refactor/58-arm32.md), A32 and Thumb-2, each execing an
+# AArch64 program, and one an AArch64 program execs.
+mkdir -p "$out/arm32/bin" "$out/arm32/tmp"
+for arch in arm thumb; do
+    "$zig" cc -target $arch-linux-musleabihf -mcpu=cortex_a15 -O1 -static -Wall -Wextra -Werror -pthread \
+        "$repo/tests/linux/arm32.c" -o "$out/arm32/bin/arm32_$arch"
+done
+"$zig" cc -target aarch64-linux-musl -O1 -static -Wall -Wextra -Werror "$repo/tests/linux/arm32.c" \
+    -o "$out/arm32/bin/arm32_from64"
+python3 "$runtime/tools/pack_rootfs.py" "$out/arm32" "$out/arm32.pack" >/dev/null
+for command in "/bin/arm32_from64 /bin/arm32_arm" /bin/arm32_thumb; do
+    # shellcheck disable=SC2086
+    bounded "$guest_limit" "arm32: $command" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+        --image arm32="$out/arm32.pack" run --root arm32 $command -small-files /bin/arm32_from64 /bin/arm32_arm -small-files \
+        >"$out/arm32.out" 2>&1 || { cat "$out/arm32.out"; failures=$((failures + 1)); continue; }
+    if [ "$(grep -cx PASSED "$out/arm32.out")" = 3 ]; then printf 'wasm: arm32: %s ok\n' "$command"
+    else cat "$out/arm32.out"; failures=$((failures + 1)); fi
+done
 root=${VMIA_TEST_ROOTFS:-}
 if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
-    printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran nothing'
-    exit 0
+    printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran no program of a root file system'
+    [ "$failures" = 0 ]
+    exit
 fi
 if [ -x "$root/sbin/apk" ]; then
     bounded "$script_limit" native_wasm_apk_overlay.mjs "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" \
