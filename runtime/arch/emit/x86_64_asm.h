@@ -142,6 +142,29 @@ static inline void x64_modrm_sib(X64Buf *b, unsigned reg, unsigned base, unsigne
     }
 }
 
+// [base + idx + disp] (idx must not be RSP).
+static inline void x64_modrm_sib_disp(X64Buf *b, unsigned reg, unsigned base, unsigned idx, int32_t disp) {
+    if (idx == X64_RSP) {
+        b->error = 1;
+        return;
+    }
+    unsigned b7 = base & 7u;
+    unsigned r7 = reg & 7u;
+    uint8_t sib = (uint8_t)(((idx & 7u) << 3) | b7);
+    if (disp == 0 && b7 != 5u) {
+        x64_u8(b, (uint8_t)(0x04u | (r7 << 3)));
+        x64_u8(b, sib);
+    } else if (disp >= -128 && disp <= 127) {
+        x64_u8(b, (uint8_t)(0x44u | (r7 << 3)));
+        x64_u8(b, sib);
+        x64_u8(b, (uint8_t)(int8_t)disp);
+    } else {
+        x64_u8(b, (uint8_t)(0x84u | (r7 << 3)));
+        x64_u8(b, sib);
+        x64_u32(b, (uint32_t)disp);
+    }
+}
+
 // ---- System, Stack, Control Flow ------------------------------------------------------------
 
 static inline void x64_nop(X64Buf *b) { x64_u8(b, 0x90u); }
@@ -244,6 +267,55 @@ static inline void x64_lea_disp(X64Buf *b, unsigned dst, unsigned base, int32_t 
     x64_rex(b, 1, dst, 0, base, 0);
     x64_u8(b, 0x8du);
     x64_modrm_disp(b, dst, base, disp);
+}
+
+// mov dst, imm that leaves the flags alone (x64_mov_ri32 makes XOR of a zero).
+static inline void x64_mov_ri64_keep_flags(X64Buf *b, unsigned dst, uint64_t imm) {
+    if (imm <= UINT32_MAX) {
+        if (dst >= 8) x64_u8(b, 0x41u);
+        x64_u8(b, (uint8_t)(0xb8u | (dst & 7u)));
+        x64_u32(b, (uint32_t)imm);
+        return;
+    }
+    x64_rex(b, 1, 0, 0, dst, 0);
+    x64_u8(b, (uint8_t)(0xb8u | (dst & 7u)));
+    x64_u64(b, imm);
+}
+
+// lea dst, [base + disp]; is64 = 0 keeps the low 32 bits of the sum, zero-extended.
+static inline void x64_lea(X64Buf *b, int is64, unsigned dst, unsigned base, int32_t disp) {
+    x64_rex(b, is64, dst, 0, base, 0);
+    x64_u8(b, 0x8du);
+    x64_modrm_disp(b, dst, base, disp);
+}
+
+// lea dst, [base + idx + disp] (idx must not be RSP).
+static inline void x64_lea_sib(X64Buf *b, int is64, unsigned dst, unsigned base, unsigned idx, int32_t disp) {
+    x64_rex(b, is64, dst, idx, base, 0);
+    x64_u8(b, 0x8du);
+    x64_modrm_sib_disp(b, dst, base, idx, disp);
+}
+
+// mov [base + disp], imm of 1 << size_log2 bytes (the 64-bit form sign-extends imm).
+static inline void x64_mov_mi(X64Buf *b, unsigned size_log2, unsigned base, int32_t disp, uint32_t imm) {
+    if (size_log2 == 1) x64_u8(b, 0x66u);
+    x64_rex(b, size_log2 == 3, 0, 0, base, 0);
+    x64_u8(b, size_log2 == 0 ? 0xc6u : 0xc7u);
+    x64_modrm_disp(b, 0, base, disp);
+    if (size_log2 == 0) x64_u8(b, (uint8_t)imm);
+    else if (size_log2 == 1) { x64_u8(b, (uint8_t)imm); x64_u8(b, (uint8_t)(imm >> 8)); }
+    else x64_u32(b, imm);
+}
+
+// mov [base + idx], imm (idx must not be RSP).
+static inline void x64_mov_mi_sib(X64Buf *b, unsigned size_log2, unsigned base, unsigned idx, uint32_t imm) {
+    if (size_log2 == 1) x64_u8(b, 0x66u);
+    x64_rex(b, size_log2 == 3, 0, idx, base, 0);
+    x64_u8(b, size_log2 == 0 ? 0xc6u : 0xc7u);
+    x64_modrm_sib(b, 0, base, idx);
+    if (size_log2 == 0) x64_u8(b, (uint8_t)imm);
+    else if (size_log2 == 1) { x64_u8(b, (uint8_t)imm); x64_u8(b, (uint8_t)(imm >> 8)); }
+    else x64_u32(b, imm);
 }
 
 // size_log2: 0=u8->u32, 1=u16->u32, 2=u32, 3=u64 (all zero-extend to 64-bit).
@@ -377,6 +449,34 @@ static inline void x64_or_ri(X64Buf *b, int is64, unsigned d, int32_t imm)  { x6
 static inline void x64_and_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x64_alu_ri(b, 4, is64, d, imm); }
 static inline void x64_sub_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x64_alu_ri(b, 5, is64, d, imm); }
 static inline void x64_cmp_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x64_alu_ri(b, 7, is64, d, imm); }
+
+// op reg, [base + disp]: 0x03 add, 0x0b or, 0x23 and, 0x2b sub, 0x33 xor, 0x3b cmp.
+static inline void x64_alu_rm(X64Buf *b, uint8_t op, int is64, unsigned reg, unsigned base, int32_t disp) {
+    x64_rex(b, is64, reg, 0, base, 0);
+    x64_u8(b, op);
+    x64_modrm_disp(b, reg, base, disp);
+}
+
+static inline void x64_test_ri(X64Buf *b, int is64, unsigned r, int32_t imm) {
+    x64_rex(b, is64, 0, 0, r, 0);
+    x64_u8(b, 0xf7u);
+    x64_modrm_reg(b, 0, r);
+    x64_u32(b, (uint32_t)imm);
+}
+
+// imul dst, src, imm
+static inline void x64_imul_rri(X64Buf *b, int is64, unsigned dst, unsigned src, int32_t imm) {
+    x64_rex(b, is64, dst, 0, src, 0);
+    if (imm >= -128 && imm <= 127) {
+        x64_u8(b, 0x6bu);
+        x64_modrm_reg(b, dst, src);
+        x64_u8(b, (uint8_t)(int8_t)imm);
+    } else {
+        x64_u8(b, 0x69u);
+        x64_modrm_reg(b, dst, src);
+        x64_u32(b, (uint32_t)imm);
+    }
+}
 
 static inline void x64_not_r(X64Buf *b, int is64, unsigned dst) {
     x64_rex(b, is64, 0, 0, dst, 0);

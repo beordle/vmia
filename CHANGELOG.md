@@ -223,6 +223,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- AArch64 and AArch32 guests on an x86-64 host: integer code is translated to shorter host code.
+  Operations work on the registers their values are in, with constants as immediates; a comparison
+  feeds its branch or conditional move directly; values stay in registers across guest memory
+  accesses. An integer loop runs about 2.4 times faster than before; translations kept from earlier
+  versions are made again (`runtime/refactor/56-host-emit.md`).
 - AArch64 guests on an x86-64 host: code in memory that can be written (ART's JIT code cache,
   other JITs) is no longer compared with its translation on every dispatch, only after the guest
   names changed code with `IC IVAU`, as the architecture requires; hot JIT code dispatches several

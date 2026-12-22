@@ -184,6 +184,14 @@ static void simplify(IrBlock *b) {
             continue;
         }
 
+        // A commutative operation's constant goes second: identity() and every back end's
+        // immediates look for it there (x | 0 is x whichever side the front end put the 0 on).
+        if (integer((IrType)op->ty) && cse_commutes((IrOpcode)op->op) && op->a < i && op->b < i &&
+            b->ops[op->a].op == IR_CONST && b->ops[op->b].op != IR_CONST) {
+            IrValue tmp = op->a;
+            op->a = op->b, op->b = tmp;
+        }
+
         if (integer((IrType)op->ty) && op->a != IR_NONE && op->a < i && op->c == IR_NONE &&
             (op->b == IR_NONE || op->b < i)) {
             const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
