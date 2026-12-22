@@ -96,6 +96,9 @@ from guest/gles: guest/gles host/gles/gles_proto.h
 from guest/vulkan: guest/vulkan guest/gles/sys_linux.h host/vulkan/vk_proto.h
 # Bare-syscall static guest CLI (/usr/bin/vmia): only itself and bare Linux syscall wrappers.
 from guest/ctl: guest/ctl guest/gles/sys_linux.h
+# The native bridge (refactor/60-native-bridge.md): itself, bare Linux syscall wrappers, and the device's
+# wire format.
+from guest/bridge: guest/bridge guest/gles/sys_linux.h core/fs/isa_abi.h
 # Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md): only itself.
 from guest/wasm32: guest/wasm32
 from host/win32: host/win32 host/common host/gles host/vulkan display core abi arch engine

@@ -70,6 +70,7 @@ limited() { # name command...: the command's status; a failure named NAME when i
 }
 rm -f "$out/hung.list"
 . "$here/shard.sh"
+. "$runtime/tools/sources.sh"
 linux_shard_init || exit 2
 
 part=${LINUX_TEST_PART:-}
@@ -339,6 +340,20 @@ done
 "$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror -DISA_ORACLE "$here/isa_arm.c" -o "$out/isa_arm_oracle"
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread -Wall -Wextra -Werror -I"$here/../../runtime/core/fs" \
     -DISA_BLOB="\"$out/isa_arm.bin\"" "$here/isa_call.c" -o "$out/isa_call"
+# The native bridge without Android (isa_bridge.c): the bridge library itself, loaded by a program that
+# plays Android's runtime; its AArch64 half is linked with musl and the test's native methods into one
+# static position-independent program. libraries/ is what a class loader's path may name.
+ZIG=$zig sh "$runtime/tools/build_guest_bridge.sh" "$out/bridge" >"$out/build_guest_bridge.log" 2>&1 || {
+    cat "$out/build_guest_bridge.log"
+    exit 1
+}
+mkdir -p "$out/bridge/libraries"
+# shellcheck disable=SC2046 # one path per word; paths contain no spaces
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -Wall -Wextra -Werror -I "$runtime/guest/bridge" \
+    "$here/isa_bridge_arm.c" $(runtime_target_sources "$runtime" guest-bridge-arm-static) -o "$out/bridge/arm64/vmia_bridge_arm"
+cp "$out/bridge/arm64/vmia_bridge_arm" "$out/bridge/libraries/libarm.so"
+"$zig" cc -target x86_64-linux-musl -dynamic -O1 -Wall -Wextra -Werror -I "$runtime/guest/bridge" \
+    "$here/isa_bridge.c" -o "$out/bridge/isa_bridge"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -346,7 +361,6 @@ done
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
 # processes, against core/ and the Linux host layer (sources.txt, linux-host-tests); and the guest
 # machine macOS's launcher reads before it starts an instance (host/posix/program_machine.h).
-. "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
@@ -3959,6 +3973,26 @@ if selected isa-call; then
 fi
 expect isa-call-absent 0 $run --root / "$out/isa_call"
 expect_line isa-call-absent stdout 'isa_call: no /dev/vmia-isa'
+# The native bridge over that device (runtime/guest/bridge/, isa_bridge.c): a second C library is started
+# in the process, native methods are called with every type of argument and call every function of
+# JNIEnv, 40 calls deep, in a signal handler, after a fault, and on a thread that has no AArch64 side,
+# where they throw. The process ends from either side with both sides' exit handlers run.
+bridge_run="$run --isa aarch64 --root ${VMIA_TEST_ROOTFS:-} -v $built/bridge:/bridge:ro /bridge/isa_bridge /bridge"
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    expect isa-bridge 0 timeout 300 $bridge_run
+    expect_line isa-bridge stdout 'arm: a second C library, on the main thread: 1'
+    expect_line isa-bridge stdout 'arm: exit handler, tls 42isa_bridge: ok'
+    expect_line isa-bridge stdout 'isa_bridge: exit handler'
+    expect_line isa-bridge stderr 'vmia-bridge: AArch64 code asks for a new thread or process: not supported yet'
+    expect isa-bridge-arm-exit 3 timeout 300 $bridge_run arm-exit
+    expect_line isa-bridge-arm-exit stdout 'arm: exit handler, tls 42isa_bridge: exit handler'
+    expect isa-bridge-fails 0 timeout 300 $bridge_run fails
+    expect_line isa-bridge-fails stdout 'isa_bridge: the bridge did not start'
+    expect isa-bridge-absent 0 $run --root "$VMIA_TEST_ROOTFS" -v "$built/bridge:/bridge:ro" /bridge/isa_bridge /bridge
+    expect_line isa-bridge-absent stdout 'isa_bridge: the bridge says it cannot run here'
+else
+    printf 'isa-bridge: skipped (it needs a root with musl: set VMIA_TEST_ROOTFS)\n'
+fi
 # The AArch64 code's translations are in the pool an AArch64 instance's are in, and kept in its file:
 # the second run takes what the first made of the code it maps from the same file.
 isa_cache_home=$out/isa-cache-home

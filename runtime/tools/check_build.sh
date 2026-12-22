@@ -38,6 +38,7 @@
 #    commands and its links, and its routes apart from the mirror's (tests/website/test_home.py:
 #    website/build.py; refactor/51-release.md, section 4.3), and the migration matrix the homepage
 #    draws names tests that exist (tests/migrate/test_migration_matrix.py: tests/migrate/MATRIX.json),
+#    and the native bridge's generated files are what tools/gen_bridge.py makes of its tables,
 #    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
@@ -82,7 +83,8 @@
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
 #    AArch64 code on the threads of an x86-64 process through /dev/vmia-isa (vmia run --isa aarch64;
 #    tests/linux/isa_call.c, refactor/60-native-bridge.md), its functions' values against
-#    qemu-aarch64's when it is there.
+#    qemu-aarch64's when it is there; and the native bridge over it (runtime/guest/bridge/) under a
+#    program that plays Android's runtime (tests/linux/isa_bridge.c; with VMIA_TEST_ROOTFS).
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
 #    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
@@ -403,6 +405,9 @@ runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/tools/wasm_sdk.py           VH
 runtime/tools/build_guest_wasm_sdk.sh V
+runtime/guest/bridge/*              AL
+runtime/tools/gen_bridge.py         A
+runtime/tools/build_guest_bridge.sh L
 runtime/tools/wasm_objects.py       V
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
@@ -678,7 +683,7 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
+        printf '  %s\n' 'gen_bridge.py --check, tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
              python3 "$runtime/../tests/perf/test_matrix.py" &&
@@ -690,6 +695,12 @@ check_A() {
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
         sed 's/^/  /' "$out/A.release.log" | tail -n 40
         fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/tools/gen_bridge.py" --check >"$out/A.bridge.log" 2>&1; then
+        sed 's/^/  /' "$out/A.bridge.log" | tail -n 40
+        fail A "the native bridge's generated files (tools/gen_bridge.py)"
         return
     fi
     if command -v python3 >/dev/null 2>&1 &&

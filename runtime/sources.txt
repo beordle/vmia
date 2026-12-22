@@ -1441,3 +1441,38 @@ host/darwin/gpu_proxy.c
 
 [test-darwin-guarded-db]
 ../tests/elf-runtime/fixtures/darwin_guarded_db.c
+
+# The native bridge's guest components (refactor/60-native-bridge.md), built by
+# tools/build_guest_bridge.sh: the x86-64 library; the AArch64 program beside it, with its start on
+# bionic; and the shells of the C libraries' names that each half links against, one library a section.
+target guest-bridge: guest-bridge
+target guest-bridge-arm: guest-bridge-arm guest-bridge-arm-start
+target guest-bridge-arm-static: guest-bridge-arm
+
+[guest-bridge]
+guest/bridge/bridge.c
+guest/bridge/load.c
+guest/bridge/arm.c
+guest/bridge/entry.c
+guest/bridge/jni.c
+
+[guest-bridge-arm]
+guest/bridge/arm_host.c
+
+[guest-bridge-arm-start]
+guest/bridge/arm_start_bionic.c
+
+[guest-bridge-libc-x86_64]
+guest/bridge/gen/libc_x86_64.c
+
+[guest-bridge-libdl-x86_64]
+guest/bridge/gen/libdl_x86_64.c
+
+[guest-bridge-libc-aarch64]
+guest/bridge/gen/libc_aarch64.c
+
+[guest-bridge-libdl-aarch64]
+guest/bridge/gen/libdl_aarch64.c
+
+[guest-bridge-libdl_android-aarch64]
+guest/bridge/gen/libdl_android_aarch64.c

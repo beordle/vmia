@@ -1,11 +1,18 @@
 # 60. 原生桥：x86-64 安卓镜像里只翻译应用的 arm64 库
 
-状态：**第 0 步做完了**（2026-12-22，x86-64 Linux 宿主）：设备 `/dev/vmia-isa` 的三个请求、worker 里与引擎
-外壳分开的 AArch64 执行器、ARM 模式的 `svc` 进 AArch64 的表、`hvc`/转发/信号/故障四种退出，
-`tests/linux/isa_call.c`（检查 L）和 `tests/core/test_isa_dev.c`（检查 E）通过；做的时候与设计不同的地方
-记在第 14 节的"第 0 步"，量到的往返耗时在第 13 节第 2 条。第 1 步以后（桥库、门库、安卓镜像）只有
-设计，没有代码。VMIA 一侧的每句话都读自源码并注明文件；安卓一侧读自 AOSP `android-10.0.0_r47` 的源码并
-注明路径。读不到、没有试过的全部列在第 16 节。
+状态（x86-64 Linux 宿主，2026-12-22）：**第 0 步做完了，第 1 步做完了不要安卓的部分。**
+
+- 第 0 步：设备 `/dev/vmia-isa` 的三个请求、worker 里与引擎外壳分开的 AArch64 执行器、ARM 模式的 `svc` 进
+  AArch64 的表、`hvc`/转发/信号/故障四种退出；`tests/linux/isa_call.c`（检查 L）、`tests/core/test_isa_dev.c`
+  （检查 E）。往返耗时在第 13 节第 2 条。
+- 第 1 步，不要安卓的部分：桥库（`runtime/guest/bridge/`）、生成器（`tools/gen_bridge.py`）、
+  `tools/build_guest_bridge.sh`；检查是 `tests/linux/isa_bridge.c`（检查 L）。安卓镜像上还没有跑。**只有进程的
+  主线程能进 ARM 代码**：别的线程调原生方法得 Java 异常，ARM 代码建线程得 `EAGAIN`，装信号处理函数得
+  `ENOSYS`，都写日志。
+- 第 2 步以后（线程、ARM 的信号处理函数、门库、`NativeActivity`）只有设计。
+
+做的时候与设计不同的地方记在第 14 节的"第 0 步""第 1 步"。VMIA 一侧的每句话都读自源码并注明文件；安卓一侧
+读自 AOSP `android-10.0.0_r47` 的源码并注明路径。没有试过的全部列在第 16 节。
 
 相关文档：安卓需要的内核语义见 [43-android-devices.md](43-android-devices.md)；同一进程里另一种 ABI 的先例是
 [57-ia32.md](57-ia32.md) 和 [58-aarch32.md](58-aarch32.md)；放进 rootfs、经设备与 VMIA 配合的 guest 组件的
@@ -302,18 +309,17 @@ x86-64 Linux worker 已经链接着这张表）。入口是 `kernel_isa_syscall`
 
 | AArch64 调用 | 为什么不能直接执行 | 桥怎么做 |
 | --- | --- | --- |
-| `rt_sigaction` | 处理函数的地址是 ARM 的；登记必须经过 sigchain | 5.3 节 |
+| `rt_sigaction` | 处理函数的地址是 ARM 的；登记必须经过 sigchain | 5.3 节。第 1 步：默认和忽略经 x86 的 `signal`；处理函数得 `ENOSYS`，只有 ARM 一侧启动期间的（linker 自己的崩溃处理函数）记下来并报告成功，但不会被调用 |
 | `rt_sigprocmask` | sigchain 包着 `sigprocmask`，不让屏蔽它占用的信号 | 调 x86 的 `sigprocmask` |
 | `sigaltstack` | 内核里每线程只有一个备用栈，它是 x86 处理函数的帧要去的地方 | 桥自己记 ARM 的备用栈，不动内核的 |
 | `rt_sigreturn` | ARM 一侧从来没有内核压的帧 | 当作错误，终止进程 |
-| `clone`、`clone3` | 线程必须由 x86 一侧创建 | 5.5 节 |
+| `clone`、`clone3` | 线程必须由 x86 一侧创建 | 5.5 节。第 1 步：`EAGAIN`、`ENOSYS`，写日志 |
 | `set_tid_address` | 内核里每线程只有一个地址，x86 的 bionic 在用 | 桥记下 ARM 的，线程结束时代为清零并唤醒 |
 | `exit` | 线程结束要让 x86 一侧的线程函数返回 | 5.5 节 |
 | `exit_group` | x86 一侧要有机会收尾 | 调 x86 的 `exit` |
 | `execve`、`execveat` | 新程序从调用的寄存器起步，那是 ARM 的 | 桥发出同样参数的 x86 `execve` |
 | `set_robust_list` | 每线程一个表头 | 返回 `ENOSYS`（5.6 节） |
 | `prctl` 里只对 arm64 有意义的（标记指针等） | 另一侧不认 | 返回 `EINVAL` |
-| `openat`、`faccessat`、`newfstatat`、`readlinkat`，只在路径命中重定向表时 | 5.8 节 | 改路径后发 x86 的调用 |
 
 seccomp：ARM 模式的调用要让进程的过滤器看到**等价的 x86-64 调用号和 `AUDIT_ARCH_X86_64`**。过滤器是为
 x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用一条绕过去的路。需要一张 AArch64 调用号到 x86-64
@@ -532,19 +538,25 @@ logcat。VMIA 的 GDB 服务（40-vdebug.md）不认 ARM 模式。
 ### 5.8 ARM linker 看到的进程：路径、maps、auxv
 
 - **路径。** ARM 的库放在 `/system/lib64/arm64/`（AOSP 自己为桥的 `cpuinfo` 用的就是
-  `/system/lib64/<isa>/` 这个位置，2.1 节）。ARM linker 默认会按 x86 镜像的配置去 `/system/lib64` 找库，
-  找到的是 x86 的。做法是给它一份自己的配置：linker 打开配置文件、`stat` 和读 `/proc/self/exe` 的那几个
-  系统调用在转发集合里，桥按一张很短的重定向表改路径（配置文件 → `/system/etc/ld.config.arm64.txt`；
-  `/proc/self/exe` → ARM 的宿主程序，见 6.2 节），其余路径原样执行。ARM 的配置里各命名空间的搜索路径
-  指向 `/system/lib64/arm64` 等。
-  - 被否决：在内核里按线程模式改写路径（一个进程两种文件系统视图，是 Linux 没有的语义）；把 ARM 的库
-    直接放进 `/system/lib64`（同名）。
+  `/system/lib64/<isa>/` 这个位置，2.1 节）。ARM linker 按镜像的 `ld.config` 会去 `/system/lib64` 找库，找到的是
+  x86 的，所以要一份自己的配置。**不需要重定向任何路径**：
+  - linker 找配置时先看以自己的指令集命名的文件（`bionic/linker/linker.cpp` 的 `kLdConfigArchFilePath`，
+    `/system/etc/ld.config.arm64.txt`），再看 `ld.config.<vndk>.txt`。放一个文件即可
+    （`guest/bridge/etc/ld.config.arm64.txt`）；x86 的 linker 找的是 `ld.config.x86_64.txt`，不受影响。
+  - `/proc/self/exe` 只在 linker 是被 `PT_INTERP` 带起来时才读。桥用 linker 的另一种用法
+    `linker64 程序`（`linker_main.cpp` 的 `exe_to_load`）起它，程序的路径来自 `argv[1]`。
+  - 配置里的 `default` 命名空间对外可见（`libnativeloader` 要拿它作父空间），找 `/system/lib64/arm64`；
+    `runtime` 命名空间只给 `libicuuc`、`libicui18n`（`libnativeloader` 把应用的空间单独链到它），目录是
+    `/system/lib64/arm64/runtime`。
+  - 被否决：在桥里按一张重定向表改 `openat`、`readlinkat` 等的路径（原来的设计，不需要）；在内核里按线程
+    模式改写路径（一个进程两种文件系统视图，是 Linux 没有的语义）；把 ARM 的库直接放进 `/system/lib64`（同名）。
 - **`/proc/self/maps`** 是同一个地址空间的，ARM 代码看到 x86 的库，反过来也是。ARM 的
   `dl_iterate_phdr` 只列 ARM linker 装的库，x86 的只列 x86 的：各自的展开器只认识自己的库，这正是需要的。
 - **auxv**：ARM linker 的由桥在假的初始栈上给出（6.2 节）。`/proc/self/auxv` 仍是进程的（x86 的），bionic
   用的是传给它的那份。
 - **`/proc/cpuinfo`**：AOSP 在应用进程里把 `/system/lib64/arm64/cpuinfo` 绑定挂载上去（2.1 节），镜像里
-  放一份 arm64 的文本即可。这要求 VMIA 的挂载命名空间支持把一个文件绑定到 procfs 的文件上，没有试过。
+  放一份 arm64 的文本即可。这要求 VMIA 的挂载命名空间支持把一个文件绑定到 procfs 的文件上：**现在不支持**，
+  挂载得 `ENOTDIR`，应用看到 x86 的那份（第 16 节）。
 
 ### 5.9 地址空间
 
@@ -592,13 +604,16 @@ no snapshot: a process has the ISA bridge open, which a snapshot does not save y
 
 | 产物 | 架构 | 装在 | 内容 |
 | --- | --- | --- | --- |
-| `libvmia_bridge.so` | x86-64 | `/system/lib64/` | `NativeBridgeItf`；设备的调用；ELF 装载（只用于 ARM linker 和宿主程序）；入口池；JNI、NDK 的转换；信号、线程 |
-| `vmia_bridge_arm` | arm64 | `/system/lib64/arm64/` | ARM 的宿主程序（PIE）：`main` 把 ARM 一侧的函数表交给桥然后停住；ARM 线程函数；返回用的 `hvc #0` |
+| `libvmia_bridge.so` | x86-64 | `/system/lib64/` | `NativeBridgeItf`（`bridge.c`）；设备和转发的调用（`arm.c`）；ELF 装载，只用于 ARM linker（`load.c`）；入口池（`entry.c`）；JNI 的转换（`jni.c`）；以后还有信号、线程、NDK |
+| `vmia_bridge_arm` | arm64 | `/system/lib64/arm64/` | ARM 的宿主程序（PIE，`arm_host.c`）：`main` 把 ARM 一侧的函数表（`bridge_wire.h`）交给桥然后停住；JNI 两张函数表的 `hvc` 桩；返回用的 `hvc #0`；以后还有 ARM 线程函数 |
 | 门库 `libandroid.so`、`libEGL.so` … | arm64 | `/system/lib64/arm64/` | 第 7 节 |
 | `ld.config.arm64.txt`、`cpuinfo` | 文本 | `/system/etc/`、`/system/lib64/arm64/` | 5.8 节 |
 
-桥库要用 x86 bionic 的少数函数（`pthread_create`、`pthread_key_create`、`sigaction`、`sigprocmask`、`malloc`、
-`free`、`fork`、`exit`、`dlopen`、`dlsym`）。zig 没有 bionic 的 sysroot：构建时现做一个只有符号名的
+桥按自己所在的目录（`dladdr`）找 `arm64/`，不写死 `/system`。
+
+桥库要用 x86 bionic 的少数函数（名单是 `guest/bridge/api/libc.txt`：`pthread_getspecific`、`signal`、
+`sigprocmask`、`malloc`、`exit`、`dlopen` 等；只用结构布局在各个 C 库里都相同的，所以同一个库在 musl 的程序里
+也能装，检查 L 就是这样跑的）。zig 没有 bionic 的 sysroot：构建时现做一个只有符号名的
 `libc.so`/`libdl.so` 外壳来链接，产物里只留下 `DT_NEEDED` 和未定义符号，装入时由镜像的 linker 解析。
 ARM 的宿主程序对 ARM 的 `libc.so`、`libdl.so` 同样处理。
 
@@ -613,20 +628,22 @@ ARM 的宿主程序对 ARM 的 `libc.so`、`libdl.so` 同样处理。
 
 启动（`initialize` 里，应用进程的主线程上）：
 
-1. 桥用 x86 的 `mmap` 把 ARM 的 `linker64` 和 `vmia_bridge_arm` 的 `PT_LOAD` 段映射进来（文件映射，
-   权限照段）。这是桥里唯一的 ELF 装载代码，只处理这两个不需要重定位处理的对象（linker 自重定位；宿主
-   程序由 linker 重定位）。
-2. 另映射一块 ARM 主线程栈，在栈顶摆好 Linux 的初始栈：`argc`、`argv`（`vmia_bridge_arm`）、`envp`
-   （进程此刻环境的一份拷贝）、auxv：`AT_PHDR`/`AT_PHNUM`/`AT_PHENT`/`AT_ENTRY`（宿主程序的）、`AT_BASE`
-   （linker 的装入地址）、`AT_PAGESZ`、`AT_HWCAP`/`AT_HWCAP2`/`AT_MINSIGSTKSZ`（`VMIA_ISA_INFO` 给的）、
+1. 桥用 x86 的 `mmap` 把 ARM 的 `linker64` 的 `PT_LOAD` 段映射进来（文件映射，权限照段）。这是桥里唯一的
+   ELF 装载代码，只处理这一个不需要重定位处理的对象（linker 自重定位）；宿主程序由 linker 自己映射、重定位。
+   宿主程序没有 `PT_INTERP`（静态 PIE，检查 L 的替身）时，直接映射并运行它，没有 linker。
+2. 另映射一块 ARM 主线程栈，在栈顶摆好 Linux 的初始栈：`argc`、`argv`（`linker64`、`vmia_bridge_arm`
+   的路径）、`envp`（进程此刻环境的一份拷贝，去掉 `LD_` 开头的：它们说的是 x86 的库）、auxv：`AT_PHDR`/
+   `AT_PHNUM`/`AT_PHENT`/`AT_ENTRY`（**linker 自己的**：`AT_ENTRY` 是它的入口，它由此知道自己是被直接运行的）、
+   `AT_BASE` 为 0、`AT_PAGESZ`、`AT_HWCAP`/`AT_HWCAP2`/`AT_MINSIGSTKSZ`（`VMIA_ISA_INFO` 给的）、
    `AT_RANDOM`、`AT_SECURE = 0`、`AT_UID` 等、`AT_PLATFORM = "aarch64"`；没有 `AT_SYSINFO_EHDR`（ARM 一侧
    暂时没有 vDSO，bionic 退回系统调用）。
 3. `RUN`：`pc` 是 linker 的入口，`sp` 是初始栈。linker 自重定位、读配置、装入 libc 等、跑构造函数，最后
-   跳到宿主程序的入口，libc 调它的 `main`。期间 linker 的 `set_tid_address`、打开配置文件等以 `SYSCALL`
-   交回（4.4 节）。
-4. `main` 执行 `hvc`，`x0` 指向一张表：ARM 的 `dlopen`、`dlsym`、`dlclose`、`dlerror`、`android_dlopen_ext`、
+   跳到宿主程序的入口，libc 调它的 `main`。期间 `set_tid_address`、linker 的崩溃处理函数的 `rt_sigaction` 等以
+   `SYSCALL` 交回（4.4 节）。
+4. `main` 执行 `hvc #1`，`x0` 指向一张表（`struct bridge_host`，带版本号）：ARM 的 `dlopen`、`dlsym`、`dlclose`、`dlerror`、`android_dlopen_ext`、
    `android_create_namespace`、`android_link_namespaces`、`android_init_anonymous_namespace`、
-   `android_get_exported_namespace`、`pthread_create`、`malloc`、`free` 和返回用的 `hvc #0` 的地址。桥记下
+   `android_get_exported_namespace`（后四个在 `libdl_android.so` 里）、JNI 桩的地址和返回用的 `hvc #0` 的地址
+   （第 2 步加 `pthread_create`、`malloc`、`free`）。桥记下
    它们；`main` 就此停住，主线程的 ARM 栈从这里往下用。
 5. linker 出错会 `exit_group`（2.5 节的 `_exit`）：被转发，桥把它变成 `initialize` 返回 `false`。
 
@@ -641,7 +658,7 @@ ARM 的宿主程序对 ARM 的 `libc.so`、`libdl.so` 同样处理。
 | `malloc` | 各用各的堆。规则：谁分配谁释放。接口上所有权跨界的地方逐个处理：已知的一处是 `NativeActivity` 的 `onSaveInstanceState`（应用用 `malloc` 返回缓冲，framework 用 `free` 释放，`android_app_NativeActivity.cpp`）：入口把内容拷进 x86 `malloc` 的缓冲，再用 ARM 的 `free` 释放原来的 |
 | `errno` | 各自的 TLS，互不传递。门库的函数若承诺设置 `errno`，门在返回前把 x86 的值写进 ARM 的 |
 | stdio | 各自缓冲，同一个描述符，输出可能交错 |
-| `atexit`、析构 | x86 的 `exit` 先跑 x86 的；桥登记一个 x86 的 `atexit` 函数，让 ARM 主线程的 `main` 返回，ARM 的 libc 跑自己的 `atexit` 和析构，它最后的 `exit_group` 被转发后回到这个函数。应用通常被直接杀掉，这条路少走 |
+| `atexit`、析构 | 桥登记一个 x86 的 `atexit` 函数（`__cxa_atexit`），按后登记先运行的次序跑到它时，让 ARM 主线程的 `main` 返回，ARM 的 libc 跑自己的 `atexit` 和析构，它最后的 `exit_group` 被转发后回到这个函数。反过来 ARM 代码调 `exit` 时，ARM 的先跑，`exit_group` 被转发，桥再调 x86 的 `exit`。只在 ARM 的主线程上这样做；别的线程调 `exit` 时 ARM 的析构不跑。应用通常被直接杀掉，这条路少走 |
 | locale | 各自的 |
 | `environ` | ARM 一侧是启动时的拷贝，之后两侧各改各的 |
 | 系统属性 | ARM 的 bionic 自己映射 `/dev/__properties__`，直接可用 |
@@ -659,7 +676,7 @@ NDK 给应用的系统库的清单读自 `system/core/rootdir/etc/public.librari
 | 库 | 做法 | 说明 |
 | --- | --- | --- |
 | `libc`、`libm`、`libdl`、`libstdc++`、`libc++`（系统的） | 原装 | 任务给定 |
-| `libz`、`liblog`、`libsync` | 原装 | 自成一体；`liblog` 自己写 logd 的套接字。它们依赖的库（如 `libcutils` 的一部分）要一并从 arm64 镜像带上，清单在第 1 步核实 |
+| `libz`、`liblog`、`libsync` | 原装 | 自成一体；`liblog` 自己写 logd 的套接字。第 1 步核实（ReDroid 10 镜像里各库的 `DT_NEEDED`）：它们只依赖彼此和 `libc`、`libm`、`libdl`、`libc++`，不要 `libcutils`。另带 `libdl_android.so`（命名空间的函数）和 `libnetd_client.so`（`libc` 自己 `dlopen` 它） |
 | `libicuuc`、`libicui18n` | 原装 | 数据文件与 x86 的共用 |
 | `libandroid`、`libnativewindow`、`libjnigraphics` | 门 | 句柄是 x86 对象的指针（`ANativeWindow*`、`AAssetManager*`、`ALooper*`），在 ARM 一侧不解引用 |
 | `libEGL`、`libGLESv1_CM`、`libGLESv2`、`libGLESv3` | 门 | 7.5 节 |
@@ -680,7 +697,8 @@ NDK 给应用的系统库的清单读自 `system/core/rootdir/etc/public.librari
 - **x86 → ARM**（原生方法的入口、回调）。桥给出一个 x86 可调用的地址，它带着（ARM 函数地址，签名）。
   入口不在运行时生成代码：桥库里有一页预先写好的相同的小桩，每个桩取自己旁边数据页里的一项然后跳到公共
   的搬运代码；入口不够时把这一页从桥库的文件再映射一份（只读可执行），配一页新的匿名数据。这样没有
-  可写又可执行的内存，shadow 引擎对这页代码的翻译也按文件共享。
+  可写又可执行的内存，shadow 引擎对这页代码的翻译也按文件共享。同一个（ARM 函数，签名）只有一个入口，
+  入口不释放：运行时可能还留着它（被取消登记的方法正在另一个线程里跑），而入口的数目受代码的数目限制。
 - 签名串的字母：整数和指针、32 位整数、`float`、`double`、无返回值、"x86 函数指针要换成 ARM 的入口"
   （回调参数）、"变参，按格式另行处理"。结构按值传递和 `long double`（x86 是 80 位，arm64 是 128 位）
   不支持，生成器遇到就报错，逐个手写。
@@ -696,8 +714,12 @@ NDK 给应用的系统库的清单读自 `system/core/rootdir/etc/public.librari
     形式：用 `getMethodShorty(env, mid)` 取 shorty，从 ARM 的寄存器和栈（或 AAPCS64 的 `va_list` 结构）
     取出参数，组成 `jvalue` 数组，调 x86 的 `…A` 形式。
   - `RegisterNatives`：对每个方法由签名得 shorty，造入口，再调真正的 `RegisterNatives`。
-    `UnregisterNatives`：用 `getNativeMethods` 找回并释放入口。
-  - `GetJavaVM`、`AttachCurrentThread`、`GetEnv`：返回 ARM 的对象。
+    `UnregisterNatives` 原样传：入口不释放（7.2 节）。
+  - `GetJavaVM`、`AttachCurrentThread`、`GetEnv`：返回 ARM 的对象。`GetEnv` 要 JVMTI 的版本得 `JNI_EVERSION`：
+    它的函数表没有门。
+  - AAPCS64 不管窄类型参数和返回值的高位，x86-64 的编译器当它们已扩展到 32 位：桥在两个方向上都补扩展。
+- **没有 ARM 一侧的线程**（第 1 步里是主线程以外的全部）调原生方法：抛 `UnsatisfiedLinkError`，返回 0；在上面
+  装库得 `NULL` 和错误文字。
 - **ARM 的 `JavaVM`**：一个对象，五个函数同样是桩。
 - 引用（`jobject` 等）是不透明的值，原样传。
 
@@ -736,16 +758,22 @@ NDK 给应用的系统库的清单读自 `system/core/rootdir/etc/public.librari
   符号版本）、桥里的描述表（`n` → 名字、签名）、JNI 桩表。
 - 检查 A 里加一条：重新运行生成器，结果与提交的一致。
 - 链接用的 libc 外壳（6.1 节）也由它从一份符号名单生成。
+- 第 1 步写了 JNI 的表（`api/jni.txt`）和外壳的名单（`api/libc.txt`）；`gen_bridge.py --jni-h FILE` 把前者与一份
+  `jni.h` 逐项比对（AOSP 的 `libnativehelper/include_jni/jni.h`：`JNIEnv` 233 项、`JavaVM` 8 项，无差别）。门库的
+  输入和输出到第 2 步才有。
 
 ## 9. 安装、探测、缺席
 
-- **叠加，不改镜像。** `runtime/tools/build_android_bridge.sh OUT ARM64_ROOT` 生成一棵目录：
+- **叠加，不改镜像。** `runtime/tools/build_android_bridge.sh OUT X86_64_ROOT ARM64_ROOT` 生成一棵目录：
   `OUT/system/lib64/libvmia_bridge.so`、`OUT/system/lib64/arm64/`（门库、`vmia_bridge_arm`、`cpuinfo`，以及从
   `ARM64_ROOT` 拷来的 `linker64`、bionic 和 7.1 节"原装"一栏的库）、`OUT/system/etc/ld.config.arm64.txt`、
-  加了 2.4 节四行属性的 `build.prop`。运行时作为 `/system` 之上的一层给出。`tests/android/` 的脚本本来就
-  在镜像的副本上工作，可以直接把这棵树拷进副本。不提交任何可执行文件。
+  改了 2.4 节几行属性的 `system/build.prop`、`system/etc/prop.default`（ReDroid 的
+  `ro.dalvik.vm.native.bridge=0` 在这里，只读属性先到先得，所以改原来那行）、`vendor/build.prop`。这棵树就是
+  整个镜像之上的可写层：`vmia run --isa aarch64 --root X86_64_ROOT:ro --upper OUT`，两个镜像都不拷贝、不改动。
+  不提交任何可执行文件。
 - **探测。** 桥的 `isCompatibleWith` 在 zygote 装入它时被调（2.1 节）：打开 `/dev/vmia-isa`，
-  `VMIA_ISA_INFO` 的 `version` 为 1 且 `isas` 有 AArch64 位，才返回 `true`。
+  `VMIA_ISA_INFO` 的 `version` 为 1 且 `isas` 有 AArch64 位，才返回 `true`，然后关掉设备：zygote fork 时不能
+  留着它不认识的描述符。真正用的描述符在应用进程的 `initialize` 里另开。
 - **缺席**（同一个镜像跑在真的 Linux 上，或 `vmia run` 没有 `--isa aarch64`）：`open` 得 `ENOENT`，
   `isCompatibleWith` 返回 `false`，`libnativebridge` 关闭桥；系统照常开机，x86 应用不受影响；只带 arm64 库
   的应用仍然装得上（属性里报了这个 ABI），启动后在加载库时得 `UnsatisfiedLinkError`，logcat 里有桥的一行
@@ -797,17 +825,26 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
 | 步 | 内容 | 验收 | 检查 |
 | --- | --- | --- | --- |
 | 0 | 设备的三个请求；worker 里执行器与引擎外壳分开；`RUN` 到 `HVC`、`FAULT`；ARM 模式的 `svc` 进 AArch64 的表（5.2 节的改动） | `tests/linux/isa_call.c`：x86-64 程序把一段 AArch64 函数（zig 另编成的位置无关代码，作为数据嵌入）映射成可执行，`RUN` 调它：整数和浮点参数与返回值正确；函数里 `svc` 的 `write`、`getpid` 正确；访问坏地址得 `FAULT` 和 SIGSEGV 的 `si_addr`；结构的每条 `EINVAL`、`EFAULT`。没有 `--isa` 时 `open` 得 `ENOENT`。量出一次空的往返的耗时，记进本文。`tests/core/test_isa_dev.c`：校验和拷贝（ASan 下） | L；E |
-| 1 | 桥库：ELF 装载、假的初始栈、起一个 ARM 的动态装载器；入口池；JNI 两个方向（含变参、`RegisterNatives`）；转发集合里启动要用的那几个 | 不要安卓的部分：`tests/linux/isa_bridge.c` 扮演运行时，给桥一张假的 JNI 函数表；ARM 一侧用 zig 编的静态 PIE（musl）代替 bionic，验证"在已有进程里起第二个 C 运行时"、两个方向的调用、嵌套（x86 → ARM → 回调 → ARM）。要安卓的部分：`tests/android/run_bridge.sh`：x86-64 ReDroid 10 加叠加层，装一个只带 arm64 库、只做计算的测试应用（源码在 `tests/android/bridge_app/`，JNI 里算哈希并调回 Java），`am instrument` 的输出与 arm64 镜像上的相同 | L；手工 |
+| 1 | 桥库：ELF 装载、假的初始栈、起一个 ARM 的动态装载器；入口池；JNI 两个方向（含变参、`RegisterNatives`）；转发集合里启动要用的那几个 | 不要安卓的部分：`tests/linux/isa_bridge.c` 扮演运行时，给桥一张假的 JNI 函数表；ARM 一侧用 zig 编的静态 PIE（musl）代替 bionic，验证"在已有进程里起第二个 C 运行时"、两个方向的调用、嵌套（x86 → ARM → 回调 → ARM）。要安卓的部分：`tests/android/run_bridge.sh`：x86-64 ReDroid 10 加叠加层，装一个只带 arm64 库、只做计算的测试应用（源码在 `tests/android/bridge_app/`，JNI 里算哈希并调回 Java），`am instrument` 的输出与 arm64 镜像上的相同。结果在本节末 | L；手工 |
 | 2 | 线程（5.5 节三种情形）、信号（5.3 节）、fork；门库：`libandroid`、`libnativewindow`、`libjnigraphics`、EGL/GLES、`libOpenSLES` 或 `libaaudio`；`NativeActivity` | 不要安卓的部分：`isa_bridge.c` 加线程（ARM 建线程、x86 线程进 ARM、join、分离）、ARM 处理函数处理 x86 和 ARM 两种模式下到来的信号、被信号打断的 ARM `read` 的 `EINTR` 与重启、ARM 的 SIGSEGV 处理函数拿到 ARM 的 pc。要安卓的部分：一个真实的只带 arm64 库的应用启动到第一屏（`screencap` 非纯色，20 秒内 logcat 无 Fatal signal）；测试应用加一个 `NativeActivity` 画三角形，取色 | L；手工 |
 | 3 | 性能：穿越的快路径（让 shadow 引擎直接认这个 `ioctl`，`core/syscall_fast.h` 的做法）、ARM 一侧的 vDSO、把 `memcpy` 一类热点做成门的取舍、共享池的命中；Windows x64 worker 接上 IR 的 AArch64 路，再接设备；`binfmt_misc` 起 arm64 可执行文件；`libvulkan` 等其余门库 | 数字：同一台机器上，同一个应用在 arm64 镜像和桥上的冷启动时间、一个计算基准相对原生的倍数、每次穿越的耗时，交替运行，写进 `tests/perf/results/`。Windows：第 0 步的 `isa_call` 在 wine 下通过；`tests/android/run_redroid_windows.sh` 加叠加层跑第 1 步的测试应用 | L；S；手工 |
 
 每一步结束时更新本文的"状态"和第 16 节。
 
+第 1 步的结果（2026-12-22，4 核的 x86-64 Linux 虚拟机，musl 的 worker）：
+
+- `tests/linux/isa_bridge.c`：第二个 C 运行时起来（堆、stdio、TLS、`errno`、auxv）；一个 25 个参数、八种类型的原生
+  方法；`JNIEnv` 里按签名直接转的 153 个函数各调一次，核对编号、每个参数和返回值的扩展；`Call…Method` 的变参、
+  `va_list`（含已用掉一部分寄存器的）和 `A` 形式；`RegisterNatives` 600 个；x86 → ARM → x86 → ARM 套 40 层；ARM
+  代码运行时来的信号，处理函数里再调原生方法；ARM 代码的故障修好后接着跑；从哪一侧退出，两侧的 `atexit` 都跑；
+  ARM 一侧起不来时 `initialize` 返回 `false`；没有 ARM 一侧的线程得异常。
+
 ## 13. 风险（从大到小）
 
 1. **两个 bionic 同处一个进程的未知交互。** 线程收养（5.5 节）依赖 ARM 的 `pthread_create` 在 `clone`
    之外没有别的假设；信号、`atexit`、`fork` 各有一处这样的假设。第 1 步用 musl 的替身验证不了 bionic
-   特有的行为，只有安卓镜像上的手工测试能发现。
+   特有的行为，只有安卓镜像上的手工测试能发现。（第 1 步在安卓上跑过主线程的启动、JNI、日志、属性；线程、
+   信号、fork 的部分仍未试。）
 2. **穿越的开销。** 小而频繁的 JNI 调用（每帧上千次的游戏引擎）可能比全部翻译还慢。第 0 步量了
    （`isa_call --bench 500000`：调一个空的 AArch64 函数，x30 指向 `hvc #0`，每次调用前清并填 832 字节的
    结构；同一轮里交替量设备最便宜的请求 `VMIA_ISA_INFO` 和一次 `getppid`；Intel Xeon 2.1 GHz 的 4 核虚拟机，
@@ -871,6 +908,15 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
     `posix_spawn` 子进程在 `execve` 之前不跑 ARM 代码。
 22. **`hwcap` 来自默认的 AArch64 模型**，不随实例的 `--cpu`（那是 x86-64 的）（4.2 节）。
 
+**第 1 步**：
+
+23. **不需要重定向路径**（第 5 条说错了）：ARM linker 自己先找 `ld.config.arm64.txt`；以 `linker64 程序` 起它时不读
+    `/proc/self/exe`。于是没有重定向表，`openat` 等四个调用不转发，桥也只装载一个 ELF 对象（5.8、6.2 节）。
+24. **入口不释放**，`UnregisterNatives` 原样传，不用 `getNativeMethods`（7.2、7.3 节）。
+25. **设备开两次**：`isCompatibleWith` 里开了就关，`initialize` 里再开（第 9 节）。
+26. **启动期间 ARM 一侧登记信号处理函数报告成功但不生效**：是 linker 自己的崩溃处理函数，拒绝会让它在日志里抱怨；
+    ARM 代码崩溃由进程自己的 debuggerd 处理。启动以后的登记得 `ENOSYS`（4.4 节），第 2 步改成 5.3 节的做法。
+
 ## 15. 要项目负责人定的
 
 已定（2026-12-22）：第 1 条，开关手动（`--isa aarch64`，默认关），不由内核识别安卓镜像，要省事就写进
@@ -893,9 +939,9 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
 
 ## 16. 没有验证的
 
-第 0 步运行过的只有 `tests/linux/isa_call.c`、`tests/core/test_isa_dev.c` 和第 13 节第 2 条的计时，都在
-x86-64 Linux 上；下面"第 0 步之后"列出它们没有覆盖的。第 1 步以后的内容没有运行过任何东西：除了下面两类
-读自源码的事实，其余都没有验证。
+运行过的有：第 0 步的 `tests/linux/isa_call.c`、`tests/core/test_isa_dev.c` 和第 13 节第 2 条的计时；第 1 步的
+`tests/linux/isa_bridge.c` 和 `tests/android/run_bridge.sh`。都在 x86-64 Linux 上。下面两段"第 0 步之后""第 1 步
+之后"列出它们没有覆盖的。第 2 步以后的内容没有运行过任何东西：除了下面两类读自源码的事实，其余都没有验证。
 
 读自 VMIA 源码的（文件已在正文注明）：引擎的选择和接口、`a64_jit_*` 的结构、`GuestSyscall.abi`、
 `process->abi` 的使用处数、执行后端的钩子、`/dev/vmia` 的登记方式、guest 驱动的构建和布局规则、
@@ -911,6 +957,21 @@ x86-64 Linux 上；下面"第 0 步之后"列出它们没有覆盖的。第 1 �
   代码，`isa_call.c` 的 `test_write_code`。）
 - （第 0 步已验证，不再是未知：`hvc` 确实译成带指令字的 `IR_TRAP_ILLEGAL`；执行器能在 x86-64 进程的
   `GuestMemory` 上工作，与 shadow 引擎同处一个进程；库的提示窗口不需要；一次穿越的耗时见第 13 节。）
+
+第 1 步之后仍然没有验证的：
+
+- 主线程以外的线程、ARM 建的线程、ARM 的信号处理函数、fork：第 2 步。真实应用几乎都要其中之一，所以第 1 步
+  还跑不了它们。
+- 库留在 APK 里不解压（`extractNativeLibs=false`，`base.apk!/lib/arm64-v8a`）：`isSupported` 认得这种路径，
+  `isa_bridge.c` 验了判断，没有在安卓上装过。
+- 应用自己 `dlopen`、C++ 库（`libc++_shared.so`）、C++ 异常、ELF TLS；`libicuuc`、`libz`、`libsync` 拷来了，
+  测试应用只用到 `libc`、`libm`、`liblog`。
+- 主线程上 ARM 的 `pthread_getattr_np`：bionic 对主线程从 `/proc/self/maps` 里找内核记的栈，会给出 x86 的栈。
+- `NativeBridgeItf` 里没有调用者走到的：`loadLibrary`（不带命名空间的）、`unloadLibrary`、`initAnonymousNamespace`、
+  信号处理函数，只在 `isa_bridge.c` 里跑过。
+- 不是未验证，是**不行**：`/proc/cpuinfo` 的绑定挂载失败（`libnativebridge` 记 `Not a directory`），VMIA 还没有
+  文件的绑定挂载（43-android-devices.md）。应用读到的是 x86 的 `/proc/cpuinfo`；经 `getauxval` 判断特性的不受影响。
+- 桥对镜像其余部分的影响只看了开机和测试应用。
 
 第 0 步之后仍然没有验证的：
 
@@ -937,19 +998,14 @@ x86-64 Linux 上；下面"第 0 步之后"列出它们没有覆盖的。第 1 �
 - ARM 的 `pthread_create` 在 `clone` 被接手时能否用于"收养"（5.5 节第三条）；`__pthread_start` 之前之后
   有没有依赖"自己是新内核线程"的地方。
 - bionic 不用 robust list；`siginfo_t` 在两种架构上布局相同；ARM 的 bionic 给每个线程登记备用栈的细节。
-- `android_create_namespace` 等从 ARM 宿主程序里调用时 linker 是否接受（调用者所在的命名空间）。
-- 用只有符号名的 libc 外壳链接出来的库，bionic 的 linker 能否按无版本的引用解析（6.1 节）。
-- `jni.h` 在 Android 10 源码树里的路径和函数表的项数没有核对。
+- （第 1 步已验证，不再是未知：从 ARM 宿主程序拿到的 `android_create_namespace` 等被 linker 接受；用只有符号名的
+  外壳链接、由 zig 产出的 x86-64 和 arm64 库，bionic 的两个 linker 都能按无版本的引用解析；`jni.h` 的表核对过，见
+  第 8 节；属性在 `system/build.prop`、`system/etc/prop.default`、`vendor/build.prop`，叠加层铺在整个根上可用。）
 - sigchain 对桥经 `sigaction` 登记的处理函数与 `getSignalHandler` 的处理函数并存时的顺序，只读了
   `sigchain.cc` 的一部分。
-- ReDroid 10 的 x86-64 镜像：属性从哪个文件读、`/system` 能否叠加一层（`--upper` 对单独给出的 `/system`
-  目录是否适用）、SELinux 是否在强制（决定设备节点的标签和 seccomp 是否生效）、是否带 32 位 zygote 影响
-  `abilist`。
-- VMIA 的挂载命名空间能否把文件绑定挂载到 `/proc/cpuinfo` 上。
+- ReDroid 10 的 x86-64 镜像：SELinux 是否在强制（决定设备节点的标签和 seccomp 是否生效）。
 - 包管理器对同时带 x86-64 和 arm64 库的应用的选择顺序，只读了 `NativeLibraryHelper.java` 的入口，没有读
   `PackageManagerService` 里的调用处。
 - 门库的范围：7.1 节的分类是按库的性质推断的，没有拿任何真实应用的导入表核对过。
-- zig 能否产出带 `DT_NEEDED libc.so`、给 bionic 的 linker 装入的 x86-64 和 arm64 共享库
-  （`guest/gles` 的先例是完全不依赖 libc 的库）。
 - Windows x64：IR 的 x86-64 发射器产出的代码和它调用的辅助函数在 Windows 的调用约定下能否工作。
-- 没有在任何宿主上跑过；macOS、Windows 连编译都没有。
+- 除 x86-64 Linux 以外没有在任何宿主上跑过；macOS、Windows 连编译都没有。
