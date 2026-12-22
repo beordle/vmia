@@ -3542,7 +3542,10 @@ export class Vmia {
       return options.blob ? new Blob([snap]) : snap;
     }
     while (this.#capture) await this.#capture;
-    this.#capture = this.#prepareImageDigest(name);
+    this.#capture = (async () => {
+      await this.#prepareImageDigest(name);
+      if (this.#output.gl?.prepareSnapshot) await this.#output.gl.prepareSnapshot();
+    })();
     try {
       await this.#capture;
       return options.blob ? this.snapshotBlob() : this.snapshot();

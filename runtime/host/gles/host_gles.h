@@ -116,6 +116,10 @@ typedef struct HostGlesApi {
     void (*bind_buffer_range)(void *ctx, uint32_t target, uint32_t index, uint32_t buf, uint64_t offset, uint64_t size);
     void (*copy_buffer_sub_data)(void *ctx, uint32_t read_target, uint32_t write_target,
                                  uint64_t read_off, uint64_t write_off, uint64_t size);
+    // Optional: backend-native live state snapshot (e.g. WebGPUGl async readback + live object table).
+    // When both are non-NULL, host_gles skips the runtime command journal (0 runtime overhead).
+    int (*snapshot_save)(void *ctx, uint8_t **out_buf, size_t *out_len);
+    int (*snapshot_restore)(void *ctx, const uint8_t *buf, size_t len);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

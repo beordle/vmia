@@ -1118,7 +1118,7 @@ static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_
             }
             return err;
         }
-        if (!c->replaying) {
+        if (!c->replaying && !(g->api.snapshot_save && g->api.snapshot_restore)) {
             if (gles_op_is_persistent(op)) gles_journal_append(c, p + pos, cmd_len);
             if (c->journal_overflow) gles_track_bulk_op(c, op, p + pos, cmd_len);
         }
@@ -1193,10 +1193,88 @@ static void emit_bind_cmd(uint8_t *dst, uint32_t op, uint32_t target, uint32_t g
     memcpy(dst, hdr, 16u);
 }
 
+enum { HOST_GLES_SNAP_V2_MAGIC = 0x32564C47u }; // 'GLV2': live object maps + backend state blob
+
+static size_t name_map_saved_size(const GlesNameMap *m) {
+    size_t n = 0;
+    for (size_t i = 1; i < m->cap; ++i) if (m->host_ids[i]) ++n;
+    return 4u + n * 8u;
+}
+
+static size_t name_map_write(const GlesNameMap *m, uint8_t *dst) {
+    uint32_t n = 0;
+    for (size_t i = 1; i < m->cap; ++i) if (m->host_ids[i]) ++n;
+    memcpy(dst, &n, 4);
+    size_t pos = 4;
+    for (size_t i = 1; i < m->cap; ++i) {
+        if (!m->host_ids[i]) continue;
+        uint32_t gid = (uint32_t)i, hid = m->host_ids[i];
+        memcpy(dst + pos, &gid, 4); pos += 4;
+        memcpy(dst + pos, &hid, 4); pos += 4;
+    }
+    return pos;
+}
+
+static int name_map_read(GlesNameMap *m, const uint8_t *buf, size_t len, size_t *pos) {
+    if (len - *pos < 4) return -LINUX_EINVAL;
+    uint32_t n = 0;
+    memcpy(&n, buf + *pos, 4); *pos += 4;
+    if (n > (1u << 20) || (size_t)n * 8u > len - *pos) return -LINUX_EINVAL;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t gid = 0, hid = 0;
+        memcpy(&gid, buf + *pos, 4); *pos += 4;
+        memcpy(&hid, buf + *pos, 4); *pos += 4;
+        int err = name_map_set(m, gid, hid);
+        if (err) return err;
+    }
+    return 0;
+}
+
 int host_gles_snapshot_save(HostGles *g, uint8_t **out_buf, size_t *out_len) {
     if (!g || !out_buf || !out_len) return -LINUX_EINVAL;
     *out_buf = NULL;
     *out_len = 0;
+    if (g->api.snapshot_save && g->api.snapshot_restore) {
+        uint8_t *be_buf = NULL;
+        size_t be_len = 0;
+        int err = g->api.snapshot_save(g->api.ctx, &be_buf, &be_len);
+        if (err) return err;
+        uint32_t n = 0;
+        size_t total = 8u + 4u + be_len; // magic(4) + n_ctx(4) + ... + be_len(4) + be_buf
+        for (size_t i = 0; i < g->context_count; ++i) {
+            const GlesContext *c = &g->contexts[i];
+            if (!c->is_gles) continue;
+            ++n;
+            total += 8u + name_map_saved_size(&c->buffers) + name_map_saved_size(&c->textures) +
+                     name_map_saved_size(&c->renderbuffers) + name_map_saved_size(&c->framebuffers) +
+                     name_map_saved_size(&c->vaos) + name_map_saved_size(&c->programs);
+        }
+        uint8_t *buf = malloc(total);
+        if (!buf) { free(be_buf); return -LINUX_ENOMEM; }
+        size_t pos = 0;
+        uint32_t magic = HOST_GLES_SNAP_V2_MAGIC;
+        memcpy(buf + pos, &magic, 4); pos += 4;
+        memcpy(buf + pos, &n, 4); pos += 4;
+        for (size_t i = 0; i < g->context_count; ++i) {
+            const GlesContext *c = &g->contexts[i];
+            if (!c->is_gles) continue;
+            memcpy(buf + pos, &c->id, 4); pos += 4;
+            memcpy(buf + pos, &c->reply_res_id, 4); pos += 4;
+            pos += name_map_write(&c->buffers, buf + pos);
+            pos += name_map_write(&c->textures, buf + pos);
+            pos += name_map_write(&c->renderbuffers, buf + pos);
+            pos += name_map_write(&c->framebuffers, buf + pos);
+            pos += name_map_write(&c->vaos, buf + pos);
+            pos += name_map_write(&c->programs, buf + pos);
+        }
+        uint32_t be_len32 = (uint32_t)be_len;
+        memcpy(buf + pos, &be_len32, 4); pos += 4;
+        if (be_len) { memcpy(buf + pos, be_buf, be_len); pos += be_len; }
+        free(be_buf);
+        *out_buf = buf;
+        *out_len = pos;
+        return 0;
+    }
     uint32_t n = 0;
     size_t total = 4;
     for (size_t i = 0; i < g->context_count; ++i) {
@@ -1245,8 +1323,41 @@ int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
     if (!g || (!buf && len)) return -LINUX_EINVAL;
     if (len < 4) return -LINUX_EINVAL;
     size_t pos = 0;
-    uint32_t n = 0;
-    memcpy(&n, buf + pos, 4); pos += 4;
+    uint32_t first = 0;
+    memcpy(&first, buf + pos, 4);
+    if (first == HOST_GLES_SNAP_V2_MAGIC) {
+        if (!g->api.snapshot_restore) return -LINUX_ENOTSUP;
+        pos += 4;
+        if (len - pos < 4) return -LINUX_EINVAL;
+        uint32_t n = 0;
+        memcpy(&n, buf + pos, 4); pos += 4;
+        if (n > 1024) return -LINUX_EINVAL;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (len - pos < 8) return -LINUX_EINVAL;
+            uint32_t cid = 0, reply_res_id = 0;
+            memcpy(&cid, buf + pos, 4); pos += 4;
+            memcpy(&reply_res_id, buf + pos, 4); pos += 4;
+            int err = gpu_context_create(g, cid, HOST_GPU_CAPSET_GLES, "gles-restore");
+            if (err) return err;
+            GlesContext *c = find_context(g, cid);
+            if (!c || !c->is_gles) return -LINUX_EINVAL;
+            c->reply_res_id = reply_res_id;
+            if ((err = name_map_read(&c->buffers, buf, len, &pos)) ||
+                (err = name_map_read(&c->textures, buf, len, &pos)) ||
+                (err = name_map_read(&c->renderbuffers, buf, len, &pos)) ||
+                (err = name_map_read(&c->framebuffers, buf, len, &pos)) ||
+                (err = name_map_read(&c->vaos, buf, len, &pos)) ||
+                (err = name_map_read(&c->programs, buf, len, &pos)))
+                return err;
+        }
+        if (len - pos < 4) return -LINUX_EINVAL;
+        uint32_t be_len = 0;
+        memcpy(&be_len, buf + pos, 4); pos += 4;
+        if (be_len > len - pos) return -LINUX_EINVAL;
+        return g->api.snapshot_restore(g->api.ctx, buf + pos, be_len);
+    }
+    pos += 4;
+    uint32_t n = first;
     if (n > 1024) return -LINUX_EINVAL;
     for (uint32_t i = 0; i < n; ++i) {
         if (len - pos < 12) return -LINUX_EINVAL;
