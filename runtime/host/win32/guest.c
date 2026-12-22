@@ -78,11 +78,16 @@ static const WindowsGuestEngine *const engines[] = {
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
     &windows_guest_engine_aarch64,
+    &windows_guest_engine_cross,
 #endif
 };
 
 // The worker's engine, the guest machine's (choose_engine), before anything else reads it.
 static const WindowsGuestEngine *engine;
+
+// Held shared by a kick, which looks at a thread's engine, and alone by change_engine, which
+// replaces it. An engine's own lock is under it.
+static SRWLOCK engine_kicks = SRWLOCK_INIT;
 
 static _Thread_local WindowsThread *active;
 
@@ -230,20 +235,50 @@ static int start_worker(void) {
 // What a process and its first thread have of the engine.
 static int equip_process(WorkerProcess *self);
 
-// The engine of guest `machine`, which this worker runs from here on, its root `self` first, and how
-// it loads programs. -LINUX_ENOEXEC where this build has none: the host's processor cannot run it.
+// Whether `candidate` runs programs of `machine`.
+static int engine_runs(const WindowsGuestEngine *candidate, GuestMachine machine) {
+    return machine != GUEST_ANY && (candidate->machine == machine || candidate->compat32 == machine);
+}
+
+// The engine a program of `machine` runs in: the worker's when it does, else the first that does,
+// or NULL where this build has none: the host's processor cannot run it.
+static const WindowsGuestEngine *engine_for(GuestMachine machine) {
+    if (engine && engine_runs(engine, machine)) return engine;
+    for (size_t index = 0; index < sizeof(engines) / sizeof(engines[0]); ++index)
+        if (engine_runs(engines[index], machine)) return engines[index];
+    return NULL;
+}
+
+// The 32-bit ABI a process of `machine` runs programs of too, in its own engine or in one its
+// execve changes to (KernelProcess.compat32).
+static GuestMachine compat32_of(GuestMachine machine) {
+    for (size_t index = 0; index < sizeof(engines) / sizeof(engines[0]); ++index)
+        if (engines[index]->machine == machine && engines[index]->compat32) return engines[index]->compat32;
+    return GUEST_ANY;
+}
+
+// How `next` loads programs, for a guest shown `cpu`.
+static WindowsLoader loader_of(const WindowsGuestEngine *next, const GuestCpuModel *cpu) {
+    return (WindowsLoader){
+        .cpu = cpu, .vdso_trap = next->vdso_trap,
+        .place_fixed = next->place_fixed, .prepare_vdso = next->prepare_vdso,
+        .instance = &worker.instance.local.instance,
+    };
+}
+
+// The worker runs `next` from here on.
+static void use_engine(const WindowsGuestEngine *next) {
+    engine = next;
+    loader = loader_of(next, &worker.cpu);
+}
+
+// The engine of guest `machine`, which this worker runs from here on, its root `self` first.
+// -LINUX_ENOEXEC where this build has none.
 static int choose_engine(WorkerProcess *self, GuestMachine machine) {
-    for (size_t index = 0; index < sizeof(engines) / sizeof(engines[0]); ++index) {
-        if (engines[index]->machine != machine && (machine == GUEST_ANY || engines[index]->compat32 != machine)) continue;
-        engine = engines[index];
-        loader = (WindowsLoader){
-            .cpu = &worker.cpu, .vdso_trap = engine->vdso_trap,
-            .place_fixed = engine->place_fixed, .prepare_vdso = engine->prepare_vdso,
-            .instance = &worker.instance.local.instance,
-        };
-        return equip_process(self);
-    }
-    return -LINUX_ENOEXEC;
+    const WindowsGuestEngine *found = engine_for(machine);
+    if (!found) return -LINUX_ENOEXEC;
+    use_engine(found);
+    return equip_process(self);
 }
 
 // The machine of the guest a worker starts without a snapshot: its first program's, which a
@@ -257,10 +292,11 @@ static int choose_program_engine(WorkerProcess *self, const KernelProgram *progr
     return 0;
 }
 
-// The ABI of a program of `machine`.
-static const GuestAbi *program_abi(GuestMachine machine) {
-    return engine->program_abi ? engine->program_abi(machine) : engine->abi;
+// The ABI of a program of `machine` in `in`, and in the worker's engine.
+static const GuestAbi *program_abi_in(const WindowsGuestEngine *in, GuestMachine machine) {
+    return in->program_abi ? in->program_abi(machine) : in->abi;
 }
+static const GuestAbi *program_abi(GuestMachine machine) { return program_abi_in(engine, machine); }
 
 // Whether [address, address + size) of `memory` is mapped with `permissions`.
 static int mapped(const GuestMemory *memory, uint64_t address, size_t size, unsigned permissions) {
@@ -308,28 +344,39 @@ static void close_window(WindowsImage *image, WindowsWindow **window) {
     image->memory.window = NULL;
 }
 
-// `image` is to hold a program of `abi`, in a window of its own, *window, as the worker's setting asks
-// (none without one), before any of its memory: a 32-bit program's is its 4 GiB whatever the setting.
-// NULL, or why not.
-static const char *open_image(WindowsImage *image, WindowsWindow **window, const GuestAbi *abi) {
+// Whether each program of `in` has a window of its own (WindowsGuestEngine.window), which its load
+// opens (build_first_program, exec_build).
+static int own_windows(const WindowsGuestEngine *in) { return in->window.kind != WINDOW_SETTING_NONE; }
+
+// The window programs of `in` go in: --debug window's, or the engine's own, also where the setting
+// was made for another engine and this one does not run in such a window (chunked).
+static const WindowSetting *window_setting(const WindowsGuestEngine *in) {
+    return own_windows(in) && (worker.window.kind == WINDOW_SETTING_NONE ||
+                               (in != engine && worker.window.kind != in->window.kind))
+               ? &in->window
+               : &worker.window;
+}
+
+// `image` is to hold a program of `abi`, which `in` runs, in a window of its own, *window, as the
+// setting asks (none without one), before any of its memory: a 32-bit program's is its 4 GiB
+// whatever the setting. NULL, or why not.
+static const char *open_image(const WindowsGuestEngine *in, WindowsImage *image, WindowsWindow **window,
+                              const GuestAbi *abi) {
     const char *failure = windows_image_set_abi(image, abi);
-    if (failure || worker.window.kind == WINDOW_SETTING_NONE) return failure;
+    const WindowSetting *setting = window_setting(in);
+    if (failure || setting->kind == WINDOW_SETTING_NONE) return failure;
     const int narrow = guest_machine_is_32bit(abi->machine);
     const WindowSetting whole = {.kind = WINDOW_SETTING_LINEAR, .bytes = UINT64_C(4) << 30};
     if (!(*window = calloc(1, sizeof(**window)))) return "no memory for the guest window";
-    failure = windows_window_open(*window, narrow ? &whole : &worker.window);
+    failure = windows_window_open(*window, narrow ? &whole : setting);
     if (!failure) {
         if (narrow) (*window)->high = abi->task_size;
         image->memory.window = windows_window_view(*window);
-        if (engine->window_check) failure = engine->window_check(image->memory.window);
+        if (in->window_check) failure = in->window_check(image->memory.window);
     }
     if (failure) close_window(image, window);
     return failure;
 }
-
-// Whether each program of the engine's has a window of its own (WindowsGuestEngine.window), which
-// its load opens (build_first_program, exec_build).
-static int own_windows(void) { return engine->window.kind != WINDOW_SETTING_NONE; }
 
 // The window --debug window and window-fork ask for, or the engine's own, for the root or a fork
 // child, once the switches are set and before any guest memory. NULL, or why there is none.
@@ -337,11 +384,11 @@ static const char *start_window(WorkerProcess *self) {
     const char *failure = window_setting_from_debug(&worker.window);
     if (failure) return failure;
     worker.fork_host = worker.window.fork_host;
-    if (own_windows()) {
+    if (own_windows(engine)) {
         if (worker.fork_host) return "--debug window-fork=host: this guest's processes fork in their host process";
         if (worker.window.kind == WINDOW_SETTING_NONE) worker.window = engine->window;
     } else {
-        failure = open_image(&self->image, &self->window, engine->abi);
+        failure = open_image(engine, &self->image, &self->window, engine->abi);
         if (failure || !self->image.memory.window) return failure;
     }
     return engine->window_start ? engine->window_start() : NULL;
@@ -400,6 +447,10 @@ typedef struct WorkerExec {
     // built once the old one is gone, past the point of no return.
     int deferred;
     WindowsWindow *window; // the new program's own (own_windows), while it is not the process's
+    // The engine that runs the new program: the worker's, or the one the process changes to
+    // (change_engine), with the CPU that shows the guest.
+    const WindowsGuestEngine *engine;
+    GuestCpuModel cpu;
 } WorkerExec;
 
 // KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
@@ -419,25 +470,72 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
     return 1;
 }
 
-static int build_program(KernelProgram *program, WindowsImage *image, GuestAddress *entry, GuestAddress *sp);
+static int build_program(const WindowsLoader *load, KernelProgram *program, WindowsImage *image,
+                         GuestAddress *entry, GuestAddress *sp);
+static void show_cpu(void);
+static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why);
+static void close_engine(WorkerProcess *self);
+
+// The CPU `next` shows a guest that was shown `worker.cpu`: the baseline of that name, or its
+// default. NULL, or why there is none.
+static const char *next_cpu(const WindowsGuestEngine *next, GuestCpuModel *cpu) {
+    if (!next->configure(NULL, guest_cpu_baseline_name(worker.cpu.baseline), cpu)) return NULL;
+    return next->configure(NULL, NULL, cpu);
+}
 
 // KernelExecHost.build: the new image beside the old one, whose stack it takes (the other threads
 // are done with it); or in a window of its own, with a stack there.
 static int exec_build(void *context, KernelTask *task, KernelProgram *program) {
     (void)task;
     WorkerExec *exec = context;
-    if (own_windows()) {
+    const GuestMachine machine = program->image.machine;
+    exec->engine = engine_for(machine);
+    if (!exec->engine) return -LINUX_ENOEXEC;
+    if (own_windows(exec->engine)) {
+        exec->cpu = worker.cpu;
+        if (exec->engine != engine && next_cpu(exec->engine, &exec->cpu)) return -LINUX_ENOEXEC;
+        const WindowsLoader load = loader_of(exec->engine, &exec->cpu);
         exec->candidate = (WindowsImage){.memory = {.objects = exec->self->image.memory.objects}};
-        if (open_image(&exec->candidate, &exec->window, program_abi(program->image.machine))) return -LINUX_ENOMEM;
-        int error = build_program(program, &exec->candidate, &exec->entry, &exec->sp);
+        if (open_image(exec->engine, &exec->candidate, &exec->window, program_abi_in(exec->engine, machine)))
+            return -LINUX_ENOMEM;
+        int error = build_program(&load, program, &exec->candidate, &exec->entry, &exec->sp);
         if (!error) return 0;
         windows_image_release(&exec->candidate);
         close_window(&exec->candidate, &exec->window);
         return error;
     }
+    if (exec->engine != engine) return -LINUX_ENOEXEC; // an engine to change to has windows
     exec->deferred = windows_image_exec_overlaps(program, &exec->self->image);
     if (exec->deferred) return 0;
     return windows_image_exec_build(&loader, program, &exec->self->image, &exec->candidate, &exec->entry, &exec->sp);
+}
+
+// The process, whose image is the new program's already, goes on in exec->engine, for good: that one
+// runs the old engine's programs too, and a fork stays in this host process from here on
+// (windows_guest_syscall, start_inprocess). The process is the host process's only one: the engine it
+// leaves has no space_fork. The calling thread, its only one, takes its new state here; the frames
+// of the old engine's dispatcher stay under the new one's. NULL, or what failed, past the point of
+// no return.
+static const char *change_engine(WorkerExec *exec) {
+    WorkerProcess *self = exec->self;
+    const char *failure = NULL;
+    AcquireSRWLockExclusive(&engine_kicks);
+    worker.window = *window_setting(exec->engine);
+    engine->thread_exit(active->engine);
+    active->engine = NULL;
+    close_engine(self);
+    use_engine(exec->engine);
+    worker.cpu = exec->cpu;
+    show_cpu();
+    worker.fork_host = 0;
+    if (kernel_signal_set_cpu(&self->process, &worker.cpu)) failure = "the guest's CPU has no signal frame layout";
+    if (!failure && !(active->engine = engine->thread_new(active))) failure = "no memory for the thread";
+    if (!failure && open_engine(self, WINDOWS_GUEST_SHARE_NONE, &failure) && !failure) failure = "no memory for the engine";
+    if (!failure) failure = engine->start(self->engine);
+    if (!failure && engine->window_start) failure = engine->window_start();
+    ReleaseSRWLockExclusive(&engine_kicks);
+    active->engine_changed = 1;
+    return failure;
 }
 
 // KernelExecHost.replace: the engine forgets the old program's code, the new image replaces the old,
@@ -453,9 +551,17 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     }
     windows_image_exec_commit(&self->image, &exec->candidate, &self->program, program, shown_vfs(self));
     if (exec->window) {
-        windows_window_close(self->window); // the old program's, empty now
+        if (self->window) windows_window_close(self->window); // the old program's, empty now
         free(self->window);
         self->window = exec->window;
+    }
+    if (exec->engine != engine) {
+        const char *failure = change_engine(exec);
+        if (failure) {
+            fprintf(stderr, "vmia: %s\n", failure);
+            crash(windows_signal_exit_code(KERNEL_SIGSEGV));
+        }
+        task->regs = (GuestContext *)(void *)active->exec_regs;
     }
     keep_vdso_clock(self);
     program_installed(self);
@@ -633,7 +739,7 @@ static KernelHandoffFiles socket_handoff(const WindowsSnapshotView *view) {
 
 typedef struct {
     int32_t pid;        // the child's guest pid
-    uint32_t machine;   // the guest's (GuestMachine): the child's engine is the parent's
+    uint32_t engine;    // the parent's, which the child starts in: its index in engines
     uint32_t trace_mask;
     uint32_t debug_count; // the debugging switches, each ended by a NUL
     char debug[DEBUG_BYTES];
@@ -678,11 +784,17 @@ typedef struct {
     unsigned char engine[ENGINE_FORK_THREAD_BYTES];
 } ForkThread;
 
+static uint32_t engine_index(void) {
+    uint32_t index = 0;
+    while (engines[index] != engine) ++index;
+    return index;
+}
+
 // What every child worker takes: the worker's settings, in `process` for guest process `pid`, and
 // the instance it joins.
 static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int32_t pid) {
     *process = (ForkProcess){
-        .pid = pid, .machine = engine->machine, .processes = (uintptr_t)windows_process_table_section(),
+        .pid = pid, .engine = engine_index(), .processes = (uintptr_t)windows_process_table_section(),
         .debug_count = debug_count, .cpu = worker.cpu,
         .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
     };
@@ -943,8 +1055,6 @@ static KernelInprocessChild child_of(WorkerProcess *self) {
 
 static WorkerProcess *make_process(void);
 static void free_process(WorkerProcess *self);
-static int open_engine(WorkerProcess *self, WindowsGuestShare share, const char **why);
-static void close_engine(WorkerProcess *self);
 static int build_first_program(WorkerProcess *self, GuestAddress *entry, GuestAddress *sp);
 
 // KernelInprocessOps.process_new: a WorkerProcess with an empty window like the creator's, its futex
@@ -958,7 +1068,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         return -LINUX_ENOMEM;
     }
     const WorkerProcess *from = worker_process(creator->process);
-    if (open_image(&child->image, &child->window, program_abi(from->image.machine)) || !child->window) {
+    if (open_image(engine, &child->image, &child->window, program_abi(from->image.machine)) || !child->window) {
         free_process(child);
         return -LINUX_ENOMEM;
     }
@@ -1359,7 +1469,7 @@ static void process_record(WorkerProcess *self) {
     memset(&self->process, 0, sizeof(self->process));
     if (engine) { // the root is made before the engine is known (choose_engine)
         self->process.machine = engine->machine;
-        self->process.compat32 = (uint8_t)engine->compat32;
+        self->process.compat32 = (uint8_t)compat32_of(engine->machine);
         self->process.abi = engine->abi;
     }
     self->process.host = &host_system;
@@ -1386,7 +1496,7 @@ static WorkerProcess *make_process(void) {
 
 static int equip_process(WorkerProcess *self) {
     self->process.machine = engine->machine;
-    self->process.compat32 = (uint8_t)engine->compat32;
+    self->process.compat32 = (uint8_t)compat32_of(engine->machine);
     self->process.abi = engine->abi;
     return (self->main_thread.engine = engine->thread_new(&self->main_thread)) ? 0 : -LINUX_ENOMEM;
 }
@@ -1604,6 +1714,8 @@ static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
                                              .vfork_end = end_vfork,
                                              .dying = gdb_rsp_on_exit};
 
+static void start_inprocess(WorkerProcess *self);
+
 void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t pc) {
     KernelTask *task = &thread->guest.task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
@@ -1620,7 +1732,16 @@ void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t p
                 (unsigned long long)call->args[3], (unsigned long long)call->args[4],
                 (unsigned long long)call->args[5], (long long)result.value, origin);
     }
+    // An execve that changed the process's engine ends in the new program's registers, and the thread
+    // goes on in the new engine: what called this is the old one's.
+    const int changed = thread->engine_changed;
+    thread->engine_changed = 0;
+    if (changed) call->regs = (GuestContext *)(void *)thread->exec_regs;
     kernel_thread_syscall_end(&thread_host, task, call, result);
+    if (!changed) return;
+    start_inprocess(worker_process(task->process));
+    engine->thread_resume(thread->engine, call->regs);
+    engine->run(thread->engine);
 }
 
 // The root and its first thread, as a guest program starts (start_guest) or a fork child
@@ -1662,7 +1783,10 @@ static void close_engine(WorkerProcess *self) {
 // and takes its signals as the call ends.
 static void kick_thread(WindowsGuestThread *guest) {
     WindowsThread *thread = (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
-    if (thread != active) engine->kick(thread);
+    if (thread == active) return;
+    AcquireSRWLockShared(&engine_kicks);
+    if (thread->engine) engine->kick(thread);
+    ReleaseSRWLockShared(&engine_kicks);
 }
 
 // Starts the root's engine, and, once, what every engine of the host process has (engine->start),
@@ -1919,29 +2043,52 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
 // program's image on it. The stack is memory of its own, which a fork child can have at the same
 // address: the Windows thread's stack is where the child's own thread stack is. It is the first
 // guest memory, which the layout (core/mm/mm.h) puts at the top of the arena. 0 or a negative errno.
-static int build_program(KernelProgram *program, WindowsImage *image, GuestAddress *entry, GuestAddress *sp) {
+static int build_program(const WindowsLoader *load, KernelProgram *program, WindowsImage *image,
+                         GuestAddress *entry, GuestAddress *sp) {
     GuestMemory *memory = &image->memory;
     unsigned char *guest_stack =
         windows_guest_alloc(memory, 0, GUEST_STACK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return -LINUX_ENOMEM;
     memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
     // A guest address: in a guest window guest_memory_data has the host's.
-    return windows_image_build(&loader, program, image, guest_memory_data(memory, (uintptr_t)guest_stack), entry, sp);
+    return windows_image_build(load, program, image, guest_memory_data(memory, (uintptr_t)guest_stack), entry, sp);
+}
+
+// The engine of the process's first program, of `machine`, where the worker started before it knew
+// the program (start_record, start_outside: in its parent's engine): the process changes to it before
+// any of its memory is there and before its engine is open. 0 or a negative errno.
+static int choose_first_engine(WorkerProcess *self, GuestMachine machine) {
+    const WindowsGuestEngine *next = engine_for(machine);
+    if (next == engine) return 0;
+    GuestCpuModel cpu;
+    if (!next || next_cpu(next, &cpu)) return -LINUX_ENOEXEC;
+    close_window(&self->image, &self->window);
+    worker.window = *window_setting(next);
+    engine->thread_free(self->main_thread.engine);
+    use_engine(next);
+    worker.cpu = cpu;
+    worker.fork_host = 0;
+    show_cpu();
+    const char *failure = engine->window_start ? engine->window_start() : NULL;
+    if (failure || kernel_signal_set_cpu(&self->process, &worker.cpu)) return -LINUX_ENOEXEC;
+    return equip_process(self);
 }
 
 // Builds self->program, prepared, as the process's first program, in the window its machine takes
 // (a vfork child's was opened as its parent's: process_new). 0 or a negative errno.
 static int build_first_program(WorkerProcess *self, GuestAddress *entry, GuestAddress *sp) {
     const GuestMachine machine = self->program.image.machine;
-    if (own_windows() && (!self->window || self->image.machine != machine)) {
+    int chosen = choose_first_engine(self, machine);
+    if (chosen) return chosen;
+    if (own_windows(engine) && (!self->window || self->image.machine != machine)) {
         close_window(&self->image, &self->window);
-        const char *failure = open_image(&self->image, &self->window, program_abi(machine));
+        const char *failure = open_image(engine, &self->image, &self->window, program_abi(machine));
         if (failure) {
             fprintf(stderr, "vmia: %s\n", failure);
             return -LINUX_ENOMEM;
         }
     }
-    int error = build_program(&self->program, &self->image, entry, sp);
+    int error = build_program(&loader, &self->program, &self->image, entry, sp);
     if (!error) program_installed(self);
     return error;
 }
@@ -2107,10 +2254,11 @@ int windows_run_fork(HANDLE section) {
     size_t process_size;
     const ForkProcess *settings = windows_snapshot_find(&view, PART_PROCESS, &process_size);
     if (!settings || process_size != sizeof(*settings)) return reject("fork snapshot without its process");
-    // The parent's engine: the guest's machine is the parent's, whose program this one ran or whose
-    // vfork child's execve planned its program for it.
-    if (choose_engine(self, (GuestMachine)settings->machine))
-        return reject("fork snapshot of a guest architecture this host cannot run");
+    // The parent's engine, whose settings the record has: this one runs the parent's program, or one
+    // of its own, which may ask for another (choose_first_engine).
+    if (settings->engine >= sizeof(engines) / sizeof(engines[0])) return reject("fork snapshot of an unknown engine");
+    use_engine(engines[settings->engine]);
+    if (equip_process(self)) return reject("cannot allocate the guest's first thread");
     if (set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
         return reject("fork snapshot with malformed debugging switches");
     // The parent's ABI, and its guest window, which its switches name, before the child's memory

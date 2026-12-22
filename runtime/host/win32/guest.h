@@ -49,6 +49,10 @@ typedef struct WindowsThread {
     // The stack pointer at the system call the thread is in (WindowsGuestEngine.call_stack_pointer),
     // and the munmap of its own stack that waits for it to end (guest.c, mem_unmap).
     uint64_t call_sp, unmap_start, unmap_size;
+    // The thread's execve changed the process's engine (guest.c, change_engine): its call ends in
+    // `exec_regs`, a GuestContext of the new program's ABI, and it goes on in the new engine.
+    int engine_changed;
+    _Alignas(16) uint64_t exec_regs[128];
 } WindowsThread;
 
 // Whether a guest process shares translations with the instance's others (the x86-64 engine's
@@ -126,6 +130,9 @@ typedef struct {
                         const GuestContext *regs, uint64_t stack);
     // Its registers as they are, where it runs next: an execve's call ends in them (exec_replace).
     void (*thread_context)(WindowsEngineThread *thread, GuestContext *regs);
+    // Optional, of an engine a process may change to (guest.c, change_engine): the registers the
+    // thread runs next, once its execve's call ended in `regs`.
+    void (*thread_resume)(WindowsEngineThread *thread, const GuestContext *regs);
     int (*thread_restore)(WindowsEngineSpace *space, WindowsEngineThread *thread, const KernelSnapshotRestoredThread *record);
     uint64_t (*tls)(const WindowsEngineThread *thread);
     void (*set_tls)(WindowsEngineThread *thread, uint64_t tls);
@@ -163,9 +170,10 @@ typedef struct {
     uint64_t (*call_stack_pointer)(const GuestSyscall *call);
 } WindowsGuestEngine;
 
-// The engines, one for each guest machine, each defined by its file: a build links those
-// its host runs (x64: x86-64, and through the IR AArch64 with ARM; ARM64: AArch64), and the worker takes the one of the
-// guest's machine (guest.c, choose_engine).
+// The engines, each defined by its file: a build links those its host runs (x64: x86-64, and through
+// the IR AArch64 with ARM; ARM64: AArch64 of its own, and the IR's for ARM), and the worker takes the
+// first one of the guest's machine (guest.c, choose_engine). An execve of a program that only another
+// of them runs changes the process to it (change_engine).
 extern const WindowsGuestEngine windows_guest_engine_x86_64;
 extern const WindowsGuestEngine windows_guest_engine_aarch64;
 extern const WindowsGuestEngine windows_guest_engine_cross; // worker/windows_cross_engine.c

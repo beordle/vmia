@@ -1,5 +1,7 @@
-// The Windows worker's engine of the ARM architectures' programs on an x64 host (host/win32/guest.h):
-// AArch64 and the 32-bit ARM an AArch64 process runs beside it, through the IR's JIT (cross_elf.h).
+// The Windows worker's engine of the ARM architectures' programs through the IR's JIT (cross_elf.h,
+// host/win32/guest.h): AArch64 and the 32-bit ARM an AArch64 process runs beside it. An x64 host
+// runs all of them here; an ARM64 one, whose own engine is AArch64's, what an execve of an ARM
+// program leaves the process with (guest.c, change_engine).
 // refactor/58-arm32.md, section 9.
 //
 // Every guest process is in a guest window of its own (host/win32/window_memory.h): Windows keeps
@@ -8,7 +10,13 @@
 // (core/task/inprocess.h), and an execve builds the program in a window of its own ABI's.
 
 #include "abi/cpu_model.h"
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "arch/ir/emit_aarch64.h"
+#define HOST_EMIT ir_a64_emit_jit
+#else
 #include "arch/ir/emit_x86_64.h"
+#define HOST_EMIT ir_x64_emit_jit
+#endif
 #include "arch/ir/ir_jit_share.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
@@ -112,9 +120,16 @@ static void *new_code(size_t size) {
     return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 }
 
+// Code the JIT wrote, before it runs: an ARM64 processor's instruction cache may hold what was there
+// (on x64 this does nothing).
+static void code_written(void *code, size_t used, void *context) {
+    (void)context;
+    if (used) FlushInstructionCache(GetCurrentProcess(), code, used);
+}
+
 static const char *start(WindowsEngineSpace *first) {
     (void)first;
-    static const IrJitShareExecOps ops = {0}; // code written is code to run on x86-64
+    static const IrJitShareExecOps ops = {.end_write = code_written};
     void *meta = VirtualAlloc(NULL, SHARED_META_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     void *code = new_code(SHARED_CODE_BYTES);
     cross.shared = meta && code &&
@@ -144,13 +159,13 @@ static void thread_free(WindowsEngineThread *thread) {
 // (`regs`, on `stack` when not 0), or a new one. 0 or a negative errno.
 static int make_core(WindowsEngineSpace *space, WindowsEngineThread *thread, const WindowsEngineThread *parent,
                      const GuestContext *regs, uint64_t stack, uint64_t tls) {
-    static const IrJitExecOps ops = {0};
+    static const IrJitExecOps ops = {.end_write = code_written};
     if (!(thread->code = new_code(THREAD_CODE_BYTES))) return -LINUX_ENOMEM;
     GuestMemory *memory = space->process->memory;
     thread->core = parent ? cross_thread_clone(parent->core, regs, memory, &space->generation, &cross.cpu, &ops,
-                                               ir_x64_emit_jit, thread->code, THREAD_CODE_BYTES, stack, tls)
+                                               HOST_EMIT, thread->code, THREAD_CODE_BYTES, stack, tls)
                           : cross_thread_new(&cross_guest_aarch64, memory, &space->generation, &cross.cpu, &ops,
-                                             ir_x64_emit_jit, thread->code, THREAD_CODE_BYTES);
+                                             HOST_EMIT, thread->code, THREAD_CODE_BYTES);
     if (!thread->core) return -LINUX_ENOMEM; // thread_free has the rest
     if (cross.shared) cross_thread_attach_share(thread->core, &cross.share);
     return 0;
@@ -177,6 +192,10 @@ static int thread_fork(WindowsEngineSpace *space, WindowsEngineThread *child, Wi
 
 static void thread_context(WindowsEngineThread *thread, GuestContext *regs) {
     cross_thread_save_regs(thread->core, regs, 0);
+}
+
+static void thread_resume(WindowsEngineThread *thread, const GuestContext *regs) {
+    cross_thread_load_regs(thread->core, regs, cross_thread_get_tls(thread->core));
 }
 
 static uint64_t thread_tls(const WindowsEngineThread *thread) { return cross_thread_get_tls(thread->core); }
@@ -237,7 +256,7 @@ static void save_settings(void *out) { memcpy(out, &cross.cpu, sizeof(cross.cpu)
 static void load_settings(const void *in) { memcpy(&cross.cpu, in, sizeof(cross.cpu)); }
 
 static const char *window_check(const GuestWindow *window) {
-    return guest_window_chunked(window) ? "AArch64 programs run in a linear guest window on this host" : NULL;
+    return guest_window_chunked(window) ? "this engine's programs run in a linear guest window" : NULL;
 }
 
 const WindowsGuestEngine windows_guest_engine_cross = {
@@ -250,6 +269,7 @@ const WindowsGuestEngine windows_guest_engine_cross = {
     .space_open = space_open, .space_close = space_close, .start = start, .space_exec = space_exec,
     .space_fork = space_fork, .print_stats = print_stats,
     .thread_new = thread_new, .thread_free = thread_free, .thread_entry = thread_entry, .thread_clone = thread_clone,
-    .thread_fork = thread_fork, .thread_context = thread_context, .tls = thread_tls, .set_tls = set_thread_tls,
+    .thread_fork = thread_fork, .thread_context = thread_context,
+    .thread_resume = thread_resume, .tls = thread_tls, .set_tls = set_thread_tls,
     .thread_bases = thread_bases, .run = run, .thread_exit = thread_free, .kick = kick,
 };
