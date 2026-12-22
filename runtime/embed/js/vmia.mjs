@@ -432,6 +432,7 @@ export class Vmia {
   #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
   #aotBatchTimer = null;
   #aotBatchSeq = 1;
+  #jitBroadcastGen = 0;
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
@@ -4098,6 +4099,13 @@ export class Vmia {
         if (own.length !== functions) throw new RangeError('module of another size');
         for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
       }
+      if (this.#workers.length > 0) {
+        const gen = ++this.#jitBroadcastGen;
+        if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
+        for (const w of this.#workers) {
+          w.postMessage({type: 'jit_module', compiled, base, functions, gen});
+        }
+      }
       const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
@@ -4127,6 +4135,9 @@ export class Vmia {
   #aotJitFree(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
+    }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
     const free = this.#jitFree;
     let at = 0;
