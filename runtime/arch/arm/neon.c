@@ -320,9 +320,10 @@ static int three_same(ArmCpuState *s, uint32_t insn, unsigned op, int u, unsigne
     for (unsigned i = 0; i < count; ++i) {
         uint64_t a = get(&x, i, bits), b = get(&y, i, bits), v;
         if (op == 10 || code == 0xb1) {
-            assert(count >= 2); // no 64-bit elements (`any`)
-            const Quad *from = i < count / 2 ? &x : &y;
-            unsigned at = i % (count / 2) * 2;
+            unsigned half = count / 2;
+            assert(half); // no 64-bit elements (`any`)
+            const Quad *from = i < half ? &x : &y;
+            unsigned at = i % half * 2;
             a = get(from, at, bits), b = get(from, at + 1, bits);
         }
         int64_t sa = extend(a, bits, u), sb = extend(b, bits, u);
@@ -441,8 +442,8 @@ static int with_scalar(ArmCpuState *s, unsigned op, int u, unsigned size, unsign
 
 static void permute(ArmCpuState *s, unsigned op, unsigned size, unsigned d, unsigned m, int q) {
     Quad a = read_reg(s, d, q), b = read_reg(s, m, q), x = {{0, 0}}, y = {{0, 0}};
-    unsigned bits = 8u << size, count = (q ? 128u : 64u) / bits;
-    assert(count >= 2); // no 64-bit elements (two_misc)
+    unsigned bits = 8u << size, count = (q ? 128u : 64u) / bits, half = count / 2;
+    assert(half); // no 64-bit elements (two_misc)
     for (unsigned i = 0; i < count; ++i) {
         switch (op) {
         case 0: x = b, y = a; break; // VSWP
@@ -451,15 +452,15 @@ static void permute(ArmCpuState *s, unsigned op, unsigned size, unsigned d, unsi
             set(&y, i, bits, i & 1 ? get(&b, i, bits) : get(&a, i + 1, bits));
             break;
         case 2: { // VUZP
-            const Quad *from = i < count / 2 ? &a : &b;
-            unsigned at = i % (count / 2) * 2;
+            const Quad *from = i < half ? &a : &b;
+            unsigned at = i % half * 2;
             set(&x, i, bits, get(from, at, bits));
             set(&y, i, bits, get(from, at + 1, bits));
             break;
         }
         default: // VZIP
             set(&x, i, bits, get(i & 1 ? &b : &a, i / 2, bits));
-            set(&y, i, bits, get(i & 1 ? &b : &a, count / 2 + i / 2, bits));
+            set(&y, i, bits, get(i & 1 ? &b : &a, half + i / 2, bits));
             break;
         }
     }
