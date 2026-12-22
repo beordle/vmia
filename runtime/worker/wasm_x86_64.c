@@ -249,6 +249,7 @@ struct WasmProcess {
     uint8_t has_ifunc_resolvers;
     WasmAotJumps live_jumps;
     WasmAotLiveState live_aot;
+    uint64_t jit_tried[32]; // per-process bitset of DeferredJit modules already attempted (up to 2048)
     size_t musl_inputs[2]; // index hint only, rechecked on every call
     uint64_t musl_text; // verified immutable musl text in this process, zero on remap
     WasmThread main_thread;
@@ -305,6 +306,7 @@ static struct {
     WasmAotGlobalCache live_gcache;
     unsigned char path_digest[SHA256_DIGEST_BYTES];
     struct DeferredJit *deferred;
+    WasmProcess *replay_target; // process currently requesting on-demand vmia_jit_replay()
     uint32_t *jit_dispatch;
     uint32_t jit_slots;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
@@ -2685,8 +2687,8 @@ _Static_assert(sizeof(JitReceipt) == 40 && offsetof(JitReceipt, ranges) == 40 &&
                sizeof(JitRange) == 16 && offsetof(JitRange, entry) == 12, "JIT receipt layout");
 
 static int jit_eligible(WasmProcess *p) {
-    return p && p == worker.first && !is_aarch64(p) && !tls_worker_id && !worker.lazy_head_cap &&
-           !tls_lazy_pending && !p->space.memory.lazy && !aot.off && !aot.profiling &&
+    return p && !is_aarch64(p) && !tls_worker_id && !worker.lazy_head_cap &&
+           !tls_lazy_pending && !aot.off && !aot.profiling &&
            !aot.live_profile && !aot.image_count;
 }
 
@@ -2846,11 +2848,17 @@ static uint32_t jit_on_miss(WasmProcess *p, uint64_t pc) {
     while (d->entries[slot].module) {
         uint32_t module = d->entries[slot].module;
         if (d->entries[slot].pc == pc) {
-            if (d->tried[module - 1]) break;
-            d->tried[module - 1] = 1;
-            // Synchronous re-entry through vmia_jit_replay. Failure leaves
-            // this PC to normal interpretation and hot compilation.
-            if (wasm_aot_jit_import(NULL, module, 0)) return wasm_aot_jumps_lookup(&p->live_jumps, pc);
+            uint32_t idx = module - 1u;
+            if (idx >= 2048u) break;
+            if (p->jit_tried[idx >> 6] & (1ull << (idx & 63u))) break;
+            p->jit_tried[idx >> 6] |= (1ull << (idx & 63u));
+            // Synchronous re-entry through vmia_jit_replay targeting process `p`.
+            // Failure leaves this PC to normal interpretation and hot compilation.
+            WasmProcess *prev = worker.replay_target;
+            worker.replay_target = p;
+            uint32_t ok = wasm_aot_jit_import(NULL, module, 0);
+            worker.replay_target = prev;
+            if (ok) return wasm_aot_jumps_lookup(&p->live_jumps, pc);
             break;
         }
         slot = (slot + 1) & d->mask;
@@ -2864,7 +2872,7 @@ static uint32_t jit_on_miss(WasmProcess *p, uint64_t pc) {
 // `bytes`: the size of the module's encoding, what the live code's budget counts.
 WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t size, uint32_t functions,
                                                    uint32_t bytes) {
-    WasmProcess *p = worker.first;
+    WasmProcess *p = worker.replay_target ? worker.replay_target : worker.first;
     if (!jit_eligible(p) || !jit_receipt_valid(m, size, functions)) return 0;
     WasmAotJumps *jumps = &p->live_jumps;
     uint64_t *pcs = malloc(functions * sizeof *pcs);
@@ -3710,7 +3718,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             int helper_entered = 0;
             if (tls_worker_id == 0) {
                 live_fn = wasm_aot_jumps_lookup(&self->live_jumps, cur_pc);
-                if (!live_fn && worker.deferred && self == worker.first && !a64) {
+                if (!live_fn && worker.deferred && !a64) {
                     atomic_store_explicit(&worker.mt_jit_mutating, 1, memory_order_release);
                     while (atomic_load_explicit(&worker.mt_live_active, memory_order_acquire) > 0) {}
                     live_fn = jit_on_miss(self, cur_pc);
@@ -3733,7 +3741,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             }
 #else
             live_fn = wasm_aot_jumps_lookup(&self->live_jumps, cur_pc);
-            if (!live_fn && worker.deferred && self == worker.first && !a64)
+            if (!live_fn && worker.deferred && !a64)
                 live_fn = jit_on_miss(self, cur_pc);
 #endif
             if (live_fn) {
