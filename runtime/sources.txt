@@ -554,6 +554,13 @@ arch/x86_64/x87_math.c
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
 
+# The ARM (AArch32: A32 and T32) front end of the IR. In progress: no target links it yet, and VFP,
+# NEON and the helpers (cpu_state.c) are not written.
+[ir-arm]
+arch/arm/lift.c
+arch/arm/lift_ops.c
+arch/arm/lift_thumb.c
+
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
 # their conversions. Every target of the x86-64 IR front end has it.

@@ -67,6 +67,7 @@ vendored third_party/zstd/lib
 # compiled through vmia/units/.
 vendored third_party/virglrenderer/src third_party/virglrenderer/vmia/generated
 from arch/aarch64: arch/aarch64 arch/ir arch/*.h abi
+from arch/arm: arch/arm arch/ir arch/*.h abi
 # The GDB server pokes guest memory for the debugger through the ptrace FOLL_FORCE path
 # (core/task/remote.h), so it may write a read-only page and read a guard page. The access needs a
 # host, so engine/shadow/gdb_rsp_remote.c, linked only by a build with one (sources.txt
