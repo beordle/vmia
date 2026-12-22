@@ -432,6 +432,7 @@ export class Vmia {
   #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
   #aotBatchTimer = null;
   #aotBatchSeq = 1;
+  #jitBroadcastGen = 0;
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
@@ -2821,6 +2822,36 @@ export class Vmia {
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
+  // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
+  // GuestPaged tables, and remaining host/malloc/stack overhead.
+  memoryStats() {
+    const linear = this.memoryBytes();
+    if (!this.#exports?.vmia_memory_stats) {
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+    }
+    const at = this.#alloc(48);
+    if (!at) return null;
+    this.#exports.vmia_memory_stats(at);
+    const v = this.#view();
+    const totalChunks = Number(v.getBigUint64(at, true));
+    const liveChunks = Number(v.getBigUint64(at + 8, true));
+    const freeChunks = Number(v.getBigUint64(at + 16, true));
+    const dedupHits = Number(v.getBigUint64(at + 24, true));
+    const dedupIndexed = Number(v.getBigUint64(at + 32, true));
+    const tableBytes = Number(v.getBigUint64(at + 40, true));
+    this.#exports.vmia_free(at);
+    const totalChunkBytes = totalChunks * 65536;
+    return {
+      linearBytes: linear,
+      liveChunksBytes: liveChunks * 65536,
+      freeChunksBytes: freeChunks * 65536,
+      dedupSavedBytes: dedupHits * 65536,
+      dedupIndexedBytes: dedupIndexed * 65536,
+      tableBytes,
+      hostOtherBytes: Math.max(0, linear - totalChunkBytes - tableBytes),
+    };
+  }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     this.#vmiaModule = compiled;
@@ -3542,7 +3573,10 @@ export class Vmia {
       return options.blob ? new Blob([snap]) : snap;
     }
     while (this.#capture) await this.#capture;
-    this.#capture = this.#prepareImageDigest(name);
+    this.#capture = (async () => {
+      await this.#prepareImageDigest(name);
+      if (this.#output.gl?.prepareSnapshot) await this.#output.gl.prepareSnapshot();
+    })();
     try {
       await this.#capture;
       return options.blob ? this.snapshotBlob() : this.snapshot();
@@ -4095,6 +4129,13 @@ export class Vmia {
         if (own.length !== functions) throw new RangeError('module of another size');
         for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
       }
+      if (this.#workers.length > 0) {
+        const gen = ++this.#jitBroadcastGen;
+        if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
+        for (const w of this.#workers) {
+          w.postMessage({type: 'jit_module', compiled, base, functions, gen});
+        }
+      }
       const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
@@ -4124,6 +4165,9 @@ export class Vmia {
   #aotJitFree(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
+    }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
     const free = this.#jitFree;
     let at = 0;

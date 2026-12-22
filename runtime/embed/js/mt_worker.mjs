@@ -465,12 +465,52 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
   if (exports.__wasm_init_tls && tlsBase) exports.__wasm_init_tls(tlsBase);
 
+  const JIT_GATE = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+    0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00,
+    0x03, 0x03, 0x02, 0x01, 0x01,
+    0x07, 0x0f, 0x02, 0x04, 0x74, 0x61, 0x69, 0x6c, 0x00, 0x00, 0x04, 0x6a, 0x75, 0x6d, 0x70, 0x00, 0x01,
+    0x0a, 0x19, 0x02,
+    0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x13, 0x00, 0x00, 0x0b,
+    0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x11, 0x00, 0x00, 0x0b,
+  ]);
+  const jitGate = new WebAssembly.Instance(new WebAssembly.Module(JIT_GATE), {vmia: {table}}).exports;
+
   const pendingAot = [];
   let wake = null;
   const poke = () => { if (wake) { const r = wake; wake = null; r(); } };
   const drainAot = () => {
     while (pendingAot.length) {
       const msg = pendingAot.shift();
+      if (msg.type === 'jit_free') {
+        const end = Math.min(table.length, msg.base + msg.functions);
+        for (let i = msg.base; i < end; ++i) table.set(i, null);
+        continue;
+      }
+      if (msg.type === 'jit_module') {
+        const need = msg.base + msg.functions;
+        if (table.length < need) table.grow(need - table.length);
+        try {
+          const own = new WebAssembly.Instance(msg.compiled, {vmia: {
+            memory,
+            table,
+            base: new WebAssembly.Global({value: 'i32', mutable: false}, msg.base),
+            helper: exports.vmia_aot_helper,
+            op: exports.vmia_aot_op,
+            access: exports.vmia_aot_access,
+            tail: jitGate.tail,
+            jump: jitGate.jump,
+          }}).exports.t;
+          if (own && own.length === msg.functions) {
+            for (let i = 0; i < msg.functions; ++i) table.set(msg.base + i, own.get(i));
+          }
+        } catch {
+          // Ignore instantiation errors on helper; Worker 0 handles readiness.
+        }
+        if (exports.vmia_mt_jit_ack) exports.vmia_mt_jit_ack(workerId, msg.gen);
+        continue;
+      }
       const items = msg.type === 'aot_batch' ? msg.items : [msg];
       let maxNeed = table.length;
       for (const it of items) {
@@ -498,7 +538,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   };
 
   onMsg(msg => {
-    if (msg && (msg.type === 'aot_module' || msg.type === 'aot_batch')) {
+    if (msg && (msg.type === 'aot_module' || msg.type === 'aot_batch' || msg.type === 'jit_module' || msg.type === 'jit_free')) {
       pendingAot.push(msg);
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
