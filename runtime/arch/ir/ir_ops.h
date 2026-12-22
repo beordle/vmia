@@ -235,6 +235,13 @@ static inline uint64_t ir_op_les(IrType t, uint64_t a, uint64_t b) {
     uint64_t s = UINT64_C(1) << 63;
     return (ir_sext64(t, a) ^ s) <= (ir_sext64(t, b) ^ s);
 }
+// Signed overflow of a + b and of a - b: the operands' signs allow it and the result's is the other.
+static inline uint64_t ir_op_addv(IrType t, uint64_t a, uint64_t b) {
+    return ((a ^ (a + b)) & (b ^ (a + b))) >> (ir_bits(t) - 1) & 1;
+}
+static inline uint64_t ir_op_subv(IrType t, uint64_t a, uint64_t b) {
+    return ((a ^ b) & (a ^ (a - b))) >> (ir_bits(t) - 1) & 1;
+}
 
 static inline uint64_t ir_op_zext(IrType from, uint64_t a) { return a & ir_mask(from); }
 static inline uint64_t ir_op_sext(IrType from, IrType to, uint64_t a) { return ir_sext64(from, a) & ir_mask(to); }

@@ -33,7 +33,7 @@ typedef int (*IrJitShareReadFn)(void *io_ctx, void *dst, size_t len);
 typedef int (*IrJitShareWriteFn)(void *io_ctx, const void *src, size_t len);
 
 #define IR_JIT_SHARE_DISK_MAGIC UINT64_C(0x31434a4961696d76) // "vmiaIJC1"
-#define IR_JIT_SHARE_DISK_VERSION 14u // 14: blocks linked through link slots (refactor/56-host-emit.md, section 7, "块出口")
+#define IR_JIT_SHARE_DISK_VERSION 15u // 15: condition flags as host flags, IR_ADDV and IR_SUBV (refactor/56-host-emit.md section 7)
 
 // Exact identity of the worker binary that produced a persistent cache file (e.g. dev, ino,
 // size, mtime_ns, ctime_ns). Any rebuild or binary change automatically invalidates stale caches.

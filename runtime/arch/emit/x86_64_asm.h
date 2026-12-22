@@ -585,6 +585,14 @@ static inline void x64_setcc(X64Buf *b, X64Cond cc, unsigned dst) {
     x64_modrm_reg(b, 0, dst);
 }
 
+// setcc byte [base + disp]
+static inline void x64_setcc_disp(X64Buf *b, X64Cond cc, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0x0fu);
+    x64_u8(b, (uint8_t)(0x90u | ((unsigned)cc & 0xfu)));
+    x64_modrm_disp(b, 0, base, disp);
+}
+
 static inline void x64_cmovcc(X64Buf *b, X64Cond cc, int is64, unsigned dst, unsigned src) {
     x64_rex(b, is64, dst, 0, src, 0);
     x64_u8(b, 0x0fu);

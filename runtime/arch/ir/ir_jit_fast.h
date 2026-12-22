@@ -869,6 +869,8 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
     case IR_LEU: r = ir_op_leu(sty, a, bb); break;
     case IR_LTS: r = ir_op_lts(sty, a, bb); break;
     case IR_LES: r = ir_op_les(sty, a, bb); break;
+    case IR_ADDV: r = ir_op_addv(sty, a, bb); break;
+    case IR_SUBV: r = ir_op_subv(sty, a, bb); break;
     case IR_SELECT: return a ? vb : vc;
     case IR_ZEXT: return (IrV128){ir_op_zext(sty, a), 0};
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;

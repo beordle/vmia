@@ -583,7 +583,7 @@ static int a64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_UDIV: case IR_UREM: case IR_SDIV: case IR_SREM:
     case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
     case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN: case IR_NOT:
-    case IR_EQ: case IR_NE:
+    case IR_EQ: case IR_NE: case IR_ADDV: case IR_SUBV:
     case IR_SELECT:
     case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT:
     case IR_FEQ: case IR_FLT: case IR_FLE:
@@ -2809,6 +2809,18 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 else cond = A64_LS;
             }
             a64_cset(b, 0, dst, cond);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_ADDV:
+        case IR_SUBV: { // the host's own V of CMN or CMP at the operands' width
+            unsigned dst = a64_dst_gpr(&st, i, 9u);
+            unsigned ra = a64_src_gpr(&st, op->a, 9u);
+            unsigned rb = a64_src_gpr(&st, op->b, 10u);
+            if (op->op == IR_ADDV) a64_adds_reg(b, sty == IR_I64, A64_ZR, ra, rb);
+            else a64_subs_reg(b, sty == IR_I64, A64_ZR, ra, rb);
+            a64_cset(b, 0, dst, A64_VS);
             emit_store_val(b, dst, i);
             break;
         }

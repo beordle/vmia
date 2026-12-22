@@ -100,7 +100,8 @@ typedef uint32_t IrValue;
     X(FTOSI)        /* signed integer ty (i32, i64) of float a (sty): toward zero, saturated, NaN 0 */ \
     X(SITOF)        /* float ty of signed integer a (sty: i32, i64)                              */ \
     X(FCVT)         /* float ty of float a of the other width (sty)                               */ \
-    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */
+    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */ \
+    X(ADDV) X(SUBV) /* i32: 1 when a + b (a - b) of type sty (i32, i64) overflows as signed integers */
 
 typedef enum {
 #define IR_OPCODE_ENUM(name) IR_##name,
@@ -316,6 +317,10 @@ typedef struct IrGuest {
     uint32_t scratch_offset, scratch_size;
     // Wasm spin-loop detection ignores writes to arithmetic flags when looking for counters.
     uint32_t flags_offset, flags_size;
+    // 1 when each flag is an i32 slot that holds 0 or 1 and nothing else, whoever writes it (the
+    // front end's PUTs, its helpers, the code that loads the state): a back end may then read and
+    // write the slot's low byte alone (the state is little-endian on every host there is).
+    uint8_t flags_bool;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).

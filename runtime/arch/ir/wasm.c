@@ -1679,6 +1679,22 @@ static void compare(Fn *f, const IrOp *o) {
     op(f, codes[o->op - IR_EQ]);
 }
 
+// ADDV, SUBV: the sign of (a ^ r) & (b ^ r) for r = a + b, of (a ^ b) & (a ^ r) for r = a - b.
+static void overflow(Fn *f, const IrOp *o) {
+    int w = wide((IrType)o->sty);
+    unsigned char x = w ? OP_I64_XOR : OP_I32_XOR;
+    value(f, o->a);
+    if (o->op == IR_ADDV) value(f, o->a), value(f, o->b), op(f, w ? OP_I64_ADD : OP_I32_ADD);
+    else value(f, o->b);
+    op(f, x);
+    value(f, o->op == IR_ADDV ? o->b : o->a);
+    value(f, o->a), value(f, o->b), op(f, o->op == IR_ADDV ? (w ? OP_I64_ADD : OP_I32_ADD) : (w ? OP_I64_SUB : OP_I32_SUB));
+    op(f, x);
+    op(f, w ? OP_I64_AND : OP_I32_AND);
+    if (w) i64c(f, 63), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64);
+    else i32c(f, 31), op(f, OP_I32_SHR_U);
+}
+
 // ---- Vectors ------------------------------------------------------------------------------------------
 
 static void v128_zero(Fn *f) {
@@ -2420,6 +2436,10 @@ static int emit_operation(Fn *f, uint32_t i) {
         divide2(f, o);
         break;
     case IR_EQ: case IR_NE: case IR_LTU: case IR_LTS: case IR_LEU: case IR_LES: compare(f, o); break;
+    case IR_ADDV: case IR_SUBV:
+        if (sty != IR_I32 && sty != IR_I64) return -1;
+        overflow(f, o);
+        break;
     case IR_SELECT:
         value_as(f, o->b, ty), value_as(f, o->c, ty);
         value_as(f, o->a, IR_I32);

@@ -345,6 +345,7 @@ const IrGuest aarch64_ir_guest = {
     .scratch_size = sizeof(((AArch64CpuState *)0)->scratch),
     .flags_offset = AARCH64_SLOT_N,
     .flags_size = 4u * sizeof(uint32_t),
+    .flags_bool = 1, // n, z, c, v hold 0 or 1: aarch64_cpu_state_load and the helpers write nothing else
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
     .simd_call = aarch64_simd_call,

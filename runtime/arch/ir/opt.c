@@ -35,6 +35,8 @@ static int fold(const IrOp *op, uint64_t x, uint64_t y, uint64_t *out) {
     case IR_LTS: *out = ir_op_lts(s, x, y); return integer(s);
     case IR_LEU: *out = ir_op_leu(s, x, y); return integer(s);
     case IR_LES: *out = ir_op_les(s, x, y); return integer(s);
+    case IR_ADDV: *out = ir_op_addv(s, x, y); return s == IR_I32 || s == IR_I64;
+    case IR_SUBV: *out = ir_op_subv(s, x, y); return s == IR_I32 || s == IR_I64;
     case IR_ZEXT: *out = ir_op_zext(s, x); return integer(s);
     case IR_SEXT: *out = ir_op_sext(s, t, x); return integer(s);
     case IR_TRUNC: *out = ir_op_trunc(t, x); return integer(s);
@@ -88,13 +90,84 @@ static int cse_pure(IrOpcode k) {
     case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROL: case IR_ROR:
     case IR_NOT: case IR_NEG: case IR_ZEXT: case IR_SEXT: case IR_TRUNC:
     case IR_EQ: case IR_NE: case IR_LTU: case IR_LTS: case IR_LEU: case IR_LES:
+    case IR_ADDV: case IR_SUBV:
         return 1;
     default: return 0;
     }
 }
 
 static int cse_commutes(IrOpcode k) {
-    return k == IR_ADD || k == IR_MUL || k == IR_AND || k == IR_OR || k == IR_XOR || k == IR_EQ || k == IR_NE;
+    return k == IR_ADD || k == IR_MUL || k == IR_AND || k == IR_OR || k == IR_XOR || k == IR_EQ || k == IR_NE ||
+           k == IR_ADDV;
+}
+
+// The comparison that is 1 where integer comparison `k` is 0: of the same operands, or of them
+// exchanged (*exchange).
+static int opposite(IrOpcode k, IrOpcode *out, int *exchange) {
+    *exchange = k != IR_EQ && k != IR_NE;
+    switch (k) {
+    case IR_EQ: *out = IR_NE; return 1;
+    case IR_NE: *out = IR_EQ; return 1;
+    case IR_LTU: *out = IR_LEU; return 1;
+    case IR_LEU: *out = IR_LTU; return 1;
+    case IR_LTS: *out = IR_LES; return 1;
+    case IR_LES: *out = IR_LTS; return 1;
+    default: return 0;
+    }
+}
+
+static int is_zero(const IrBlock *b, IrValue v) {
+    return ir_is_plain_const(&b->ops[v]) && (b->ops[v].imm & ir_mask((IrType)b->ops[v].ty)) == 0;
+}
+
+// Is `v` the test that x - y (integers) is zero (want_ne: is not), as a flag is written: of the
+// difference with zero. The operands in *x and *y.
+static int zero_of_difference(const IrBlock *b, IrValue v, int want_ne, IrValue *x, IrValue *y) {
+    const IrOp *z = &b->ops[v];
+    if (z->op != (want_ne ? IR_NE : IR_EQ) || !integer((IrType)z->sty) || !is_zero(b, z->b)) return 0;
+    const IrOp *d = &b->ops[z->a];
+    if (d->op != IR_SUB) return 0;
+    *x = d->a, *y = d->b;
+    return 1;
+}
+
+// The conditions of a subtraction's flags that take two of them are one comparison of its
+// operands. With n = (x - y < 0), z = (x - y == 0), c = (y <=u x) and v = IR_SUBV(x, y), which is
+// how the ARM front ends write the flags of SUBS and CMP (arch/aarch64/lift.h):
+//   n == v is y <=s x (GE), n != v is x <s y (LT), c and not z is y <u x (HI),
+//   (y <=s x) and not z is y <s x (GT).
+// Their opposites (LS, LE) are these inverted, which simplify() does next. Rewrites `op` in place.
+static void flags_condition(const IrBlock *b, IrOp *op) {
+    uint32_t at = (uint32_t)(op - b->ops);
+    if (op->ty != IR_I32 || op->a >= at || op->b >= at || op->c != IR_NONE) return;
+    const IrOp *p = &b->ops[op->a], *q = &b->ops[op->b];
+    IrValue x, y;
+    if ((op->op == IR_EQ || op->op == IR_NE || op->op == IR_XOR) && p->ty == IR_I32 && q->ty == IR_I32 &&
+        (op->op == IR_XOR || op->sty == IR_I32)) {
+        if (p->op == IR_SUBV) {
+            const IrOp *t = p;
+            p = q, q = t;
+        }
+        if (p->op != IR_LTS || q->op != IR_SUBV || p->sty != q->sty || !is_zero(b, p->b)) return;
+        const IrOp *d = &b->ops[p->a];
+        if (d->op != IR_SUB || d->a != q->a || d->b != q->b) return;
+        IrType sty = (IrType)q->sty;
+        x = q->a, y = q->b;
+        if (op->op == IR_EQ) op->op = IR_LES, op->a = y, op->b = x;
+        else op->op = IR_LTS, op->a = x, op->b = y;
+        op->sty = (uint8_t)sty;
+        return;
+    }
+    // not z and k: IR_ANDN(z, k), or IR_AND of k and the opposite of z, either way round.
+    IrValue k;
+    if (op->op == IR_ANDN && zero_of_difference(b, op->a, 0, &x, &y)) k = op->b;
+    else if (op->op == IR_AND && zero_of_difference(b, op->a, 1, &x, &y)) k = op->b;
+    else if (op->op == IR_AND && zero_of_difference(b, op->b, 1, &x, &y)) k = op->a;
+    else return;
+    const IrOp *c = &b->ops[k];
+    if ((c->op != IR_LEU && c->op != IR_LES) || c->a != y || c->b != x) return;
+    op->op = c->op == IR_LEU ? IR_LTU : IR_LTS, op->sty = c->sty;
+    op->a = y, op->b = x;
 }
 
 static uint32_t opt_state_bytes(IrType ty) {
@@ -190,6 +263,27 @@ static void simplify(IrBlock *b) {
             b->ops[op->a].op == IR_CONST && b->ops[op->b].op != IR_CONST) {
             IrValue tmp = op->a;
             op->a = op->b, op->b = tmp;
+        }
+
+        flags_condition(b, op);
+
+        // What a front end makes of a condition and its opposite (a flag's slot read back, then
+        // inverted): c ^ 1 and c == 0 of a comparison c are the opposite comparison, c != 0 is c.
+        if ((op->op == IR_XOR || op->op == IR_EQ || op->op == IR_NE) && op->ty == IR_I32 && op->a < i && op->b < i &&
+            b->ops[op->a].ty == IR_I32 && ir_is_plain_const(&b->ops[op->b]) && b->ops[op->b].ty == IR_I32 &&
+            (uint32_t)b->ops[op->b].imm == (op->op == IR_XOR ? 1u : 0u)) {
+            const IrOp *c = &b->ops[op->a];
+            IrOpcode to;
+            int exchange;
+            int has = opposite((IrOpcode)c->op, &to, &exchange);
+            if (integer((IrType)c->sty) && op->op == IR_NE && (has || c->op == IR_ADDV || c->op == IR_SUBV)) {
+                same[i] = op->a;
+                continue;
+            }
+            if (integer((IrType)c->sty) && op->op != IR_NE && has) {
+                op->op = (uint8_t)to, op->sty = c->sty;
+                op->a = exchange ? c->b : c->a, op->b = exchange ? c->a : c->b;
+            }
         }
 
         if (integer((IrType)op->ty) && op->a != IR_NONE && op->a < i && op->c == IR_NONE &&

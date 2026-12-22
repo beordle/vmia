@@ -318,6 +318,11 @@ done
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
 # Linked blocks whose targets change or go away, and signals while linked code spins.
 "$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_aarch64_link.c" -o "$out/cross_aarch64_link"
+# The condition flags at every place a guest can see them (cross_flags.c), for AArch64, ARM and Thumb.
+"$zig" cc -target aarch64-linux-musl -O2 -static "$here/cross_flags.c" -o "$out/cross_flags_aarch64"
+for isa in arm thumb; do
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -m$isa "$here/cross_flags.c" -o "$out/cross_flags_$isa"
+done
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -3719,6 +3724,36 @@ else
     expect_line irjit-aarch64-simd stdout 'all words 86ea86e988718c7a'
     expect_line irjit-aarch64-simd stdout 'scalar words e285f6743cdf6b1b'
 fi
+# The condition flags (cross_flags.c): after each flag-setting form over operands at the edges of
+# carry and overflow, NZCV as MRS reads it and every condition by select (in IT blocks on Thumb) and
+# by branch, in the block that set the flags and in blocks that only read them; in the signal frame
+# of a fault and of a signal between a compare and its use, where the handler changes them; in the
+# frames of a timer's signal in a loop. What the program prints is what qemu prints for the same
+# file, which is also what cross_flags.ARCH.txt holds (ARM and Thumb print the same): without
+# qemu the comparison is with that file alone, and with it the file is checked against qemu too.
+flags_case() { # name program stored qemu...
+    flags_name=$1 flags_program=$2 flags_stored=$3
+    shift 3
+    expect $flags_name 0 timeout 600 $run --root / "$flags_program"
+    expect_line $flags_name stdout 'FLAGS_OK'
+    expect_same $flags_name "$flags_stored"
+    selected $flags_name || return 0
+    if [ -n "${1:-}" ]; then
+        if "$@" "$flags_program" >"$flags_program.want" && cmp -s "$flags_program.want" "$flags_stored"; then
+            passed=$((passed + 1))
+        else
+            printf '%s: %s does not print what %s holds\n' "$flags_name" "$1" "$flags_stored"
+            diff "$flags_stored" "$flags_program.want" | head -n 20 | sed 's/^/    /'
+            failed="$failed $flags_name-oracle"
+        fi
+    else
+        printf '%s: no qemu on PATH: compared with what qemu printed (%s), not with qemu\n' "$flags_name" "${flags_stored##*/}"
+    fi
+}
+flags_case irjit-aarch64-flags "$out/cross_flags_aarch64" "$here/cross_flags.aarch64.txt" ${qemu_a64:+"$qemu_a64" -cpu cortex-a53}
+for isa in arm thumb; do
+    flags_case irjit-aarch32-flags-$isa "$out/cross_flags_$isa" "$here/cross_flags.aarch32.txt" $qemu_a32
+done
 # The AArch64 guests' translations are kept for later instances as the x86-64 guests' are, in a file
 # of their own (runtime/refactor/30-persistent-translations.md, section 4.4): the second run of the
 # program takes the first one's and translates next to nothing.

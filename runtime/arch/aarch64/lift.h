@@ -42,6 +42,15 @@ int aarch64_lift_simd(IrBlock *b, uint64_t pc, uint32_t insn, const IrHelper *he
 // `arg` (its answer depends on the encoding alone).
 int aarch64_lift_helper(IrBlock *b, uint64_t pc, uint32_t insn, const IrHelper *helper, uint64_t arg);
 
+// lhs + rhs or lhs - rhs (two i32 or two i64) and, with `flags`, the NZCV of ADDS or SUBS as four
+// i32 of 0 or 1, in the shapes a back end makes its own flags of (arch/ir/emit_x86_64.c): N and Z
+// compare the result with 0, C compares the operands (SUBS) or the sum with an operand (ADDS), V is
+// IR_SUBV or IR_ADDV. For AArch64's and AArch32's flag-setting additions and comparisons alike.
+typedef struct AArch64Flags {
+    IrValue n, z, c, v;
+} AArch64Flags;
+IrValue aarch64_lift_addsub(IrBlock *b, int is_sub, IrValue lhs, IrValue rhs, AArch64Flags *flags);
+
 // Advanced SIMD structure loads and stores (LD1..LD4, ST1..ST4: multiple structures, one lane, one
 // element to all lanes) at `base` (an i64 address; fl its IR_MEM_* flags), for AArch64's and AArch32's
 // (VLD1..VLD4, VST1..VST4) registers alike: the loads or the store first (the exit points), then the

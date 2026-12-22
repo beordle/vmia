@@ -256,6 +256,11 @@ The first public development line. Everything below is new to users of this repo
   rounding mode (`FCVTZU`, `FCVTMS`, `FCVTAS` ..), `UCVTF` from a 64-bit register, and all of VFP's
   arithmetic in AArch32 programs. A loop of `d = d * a + b / i` runs about four times faster, and
   one of floor, round, fmax and integer conversions about nine times.
+- AArch64 and AArch32 guests on an x86-64 host: a flag-setting instruction (`CMP`, `ADDS`, `SUBS`,
+  `ANDS` ..) is one host instruction whose flags are written to N, Z, C and V directly, and a
+  condition that follows it, in ARM, Thumb (IT blocks) or AArch64 code, is one host compare and
+  branch or conditional move. Loops of compares, selects and carries run 10% to 40% faster;
+  translations kept from earlier versions are made again.
 - AArch64 guests: the SHA-256 instructions (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`) run as
   the host's own SHA extensions on an x86-64 host that has them (and as the same instructions on an
   AArch64 host) instead of a call into the instruction interpreter each: a loop of them runs about

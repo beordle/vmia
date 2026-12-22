@@ -76,7 +76,7 @@ void a32_wr_reg(A32Lift *L, unsigned r, IrValue v) {
 void a32_wr_flag(A32Lift *L, uint32_t slot, IrValue v) { wr_slot(L, slot, IR_I32, v); }
 
 void a32_wr_nz(A32Lift *L, IrValue res) {
-    a32_wr_flag(L, AARCH64_SLOT_N, bini(L, IR_SHR, res, 31));
+    a32_wr_flag(L, AARCH64_SLOT_N, ir_cmp(B, IR_LTS, res, a32_c32(L, 0)));
     a32_wr_flag(L, AARCH64_SLOT_Z, ir_cmp(B, IR_EQ, res, a32_c32(L, 0)));
 }
 
@@ -215,6 +215,15 @@ static IrValue add_with_carry(A32Lift *L, IrValue x, IrValue y, IrValue cin, IrV
     return res;
 }
 
+// An addition or a subtraction with no carry in: the flags in the form every back end selects a
+// compare for (arch/aarch64/lift.h), shared with AArch64.
+static IrValue add_sub(A32Lift *L, int is_sub, IrValue x, IrValue y, IrValue *c, IrValue *v) {
+    AArch64Flags f;
+    IrValue res = aarch64_lift_addsub(B, is_sub, x, y, &f);
+    *c = f.c, *v = f.v;
+    return res;
+}
+
 int a32_dp(A32Lift *L, unsigned op, int s, unsigned rd, IrValue a, IrValue b, IrValue carry) {
     int test = op >= A32_TST && op <= A32_CMN;
     if (s && rd == 15 && !test) return a32_undefined(L); // SUBS PC, LR and the like: exception returns
@@ -227,9 +236,9 @@ int a32_dp(A32Lift *L, unsigned op, int s, unsigned rd, IrValue a, IrValue b, Ir
     case A32_MOV: res = b; break;
     case A32_BIC: res = ir_bin(B, IR_ANDN, b, a); break;
     case A32_MVN: res = ir_un(B, IR_NOT, b); break;
-    case A32_ADD: case A32_CMN: res = add_with_carry(L, a, b, a32_c32(L, 0), &c, &v); break;
-    case A32_SUB: case A32_CMP: res = add_with_carry(L, a, ir_un(B, IR_NOT, b), a32_c32(L, 1), &c, &v); break;
-    case A32_RSB: res = add_with_carry(L, b, ir_un(B, IR_NOT, a), a32_c32(L, 1), &c, &v); break;
+    case A32_ADD: case A32_CMN: res = s ? add_sub(L, 0, a, b, &c, &v) : bin(L, IR_ADD, a, b); break;
+    case A32_SUB: case A32_CMP: res = s ? add_sub(L, 1, a, b, &c, &v) : bin(L, IR_SUB, a, b); break;
+    case A32_RSB: res = s ? add_sub(L, 1, b, a, &c, &v) : bin(L, IR_SUB, b, a); break;
     case A32_ADC: res = add_with_carry(L, a, b, a32_flag(L, AARCH64_SLOT_C), &c, &v); break;
     case A32_SBC: res = add_with_carry(L, a, ir_un(B, IR_NOT, b), a32_flag(L, AARCH64_SLOT_C), &c, &v); break;
     default: res = add_with_carry(L, b, ir_un(B, IR_NOT, a), a32_flag(L, AARCH64_SLOT_C), &c, &v); break; // RSC

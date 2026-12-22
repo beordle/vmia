@@ -157,47 +157,48 @@ static void set_nz_flags(IrBlock *b, unsigned sf, IrValue res, FlagHint *fh) {
     if (fh) *fh = (FlagHint){FH_NZ, res, IR_NONE, res, sf};
 }
 
+IrValue aarch64_lift_addsub(IrBlock *b, int is_sub, IrValue lhs, IrValue rhs, AArch64Flags *f) {
+    IrValue zero = ir_const(b, ir_value_type(b, lhs), 0);
+    IrValue res = ir_bin(b, is_sub ? IR_SUB : IR_ADD, lhs, rhs);
+    if (f) {
+        f->n = ir_cmp(b, IR_LTS, res, zero);
+        f->z = ir_cmp(b, IR_EQ, res, zero);
+        // C: no borrow (lhs >= rhs unsigned) of a difference, the carry out of a sum.
+        f->c = is_sub ? ir_cmp(b, IR_LEU, rhs, lhs) : ir_cmp(b, IR_LTU, res, lhs);
+        f->v = ir_cmp(b, is_sub ? IR_SUBV : IR_ADDV, lhs, rhs);
+    }
+    return res;
+}
+
 // Emits ADD/ADDS or SUB/SUBS (with optional carry_in for ADC/SBC) and updates NZCV when set_flags!=0.
 static IrValue emit_addsub(IrBlock *b, unsigned sf, int is_sub, int set_flags, IrValue lhs, IrValue rhs,
                            IrValue carry_in, FlagHint *fh) {
     IrType ty = gpr_ty(sf);
-    IrValue zero = ir_const(b, ty, 0);
-    IrValue res, sum1, op2;
+    AArch64Flags f;
+    IrValue res;
     if (carry_in == IR_NONE) {
-        res = ir_bin(b, is_sub ? IR_SUB : IR_ADD, lhs, rhs);
-        sum1 = res;
-        op2 = is_sub ? ir_un(b, IR_NOT, rhs) : rhs;
+        res = aarch64_lift_addsub(b, is_sub, lhs, rhs, set_flags ? &f : NULL);
     } else {
-        op2 = is_sub ? ir_un(b, IR_NOT, rhs) : rhs;
+        IrValue zero = ir_const(b, ty, 0);
+        IrValue op2 = is_sub ? ir_un(b, IR_NOT, rhs) : rhs;
         IrValue c_in = sf ? ir_conv(b, IR_ZEXT, IR_I64, carry_in) : carry_in;
-        sum1 = ir_bin(b, IR_ADD, lhs, op2);
+        IrValue sum1 = ir_bin(b, IR_ADD, lhs, op2);
         res = ir_bin(b, IR_ADD, sum1, c_in);
+        if (set_flags) {
+            f.n = ir_cmp(b, IR_LTS, res, zero);
+            f.z = ir_cmp(b, IR_EQ, res, zero);
+            // ADC/SBC: carry out = (sum1 < lhs) || (res < sum1)
+            f.c = ir_bin(b, IR_OR, ir_cmp(b, IR_LTU, sum1, lhs), ir_cmp(b, IR_LTU, res, sum1));
+            // Signed overflow of lhs + op2 + carry: ((lhs ^ res) & (op2 ^ res)) < 0.
+            IrValue ov = ir_bin(b, IR_AND, ir_bin(b, IR_XOR, lhs, res), ir_bin(b, IR_XOR, op2, res));
+            f.v = ir_cmp(b, IR_LTS, ov, zero);
+        }
     }
     if (set_flags) {
-        IrValue n = ir_cmp(b, IR_LTS, res, zero);
-        IrValue z = ir_cmp(b, IR_EQ, res, zero);
-        IrValue c;
-        if (carry_in == IR_NONE && !is_sub) {
-            c = ir_cmp(b, IR_LTU, res, lhs);
-        } else if (carry_in == IR_NONE && is_sub) {
-            // For SUBS (lhs - rhs): C = (lhs >= rhs) unsigned
-            c = ir_cmp(b, IR_LEU, rhs, lhs);
-        } else {
-            // General ADC/SBC: carry out = (sum1 < lhs) || (res < sum1)
-            IrValue c1 = ir_cmp(b, IR_LTU, sum1, lhs);
-            IrValue c2 = ir_cmp(b, IR_LTU, res, sum1);
-            c = ir_bin(b, IR_OR, c1, c2);
-        }
-        // Signed overflow: for SUB (lhs - rhs) = ((lhs ^ rhs) & (lhs ^ res)) < 0;
-        // for ADD / ADC / SBC = ((lhs ^ res) & (op2 ^ res)) < 0.
-        IrValue ov = (carry_in == IR_NONE && is_sub)
-                         ? ir_bin(b, IR_AND, ir_bin(b, IR_XOR, lhs, rhs), ir_bin(b, IR_XOR, lhs, res))
-                         : ir_bin(b, IR_AND, ir_bin(b, IR_XOR, lhs, res), ir_bin(b, IR_XOR, op2, res));
-        IrValue v = ir_cmp(b, IR_LTS, ov, zero);
-        ir_put(b, AARCH64_SLOT_N, n);
-        ir_put(b, AARCH64_SLOT_Z, z);
-        ir_put(b, AARCH64_SLOT_C, c);
-        ir_put(b, AARCH64_SLOT_V, v);
+        ir_put(b, AARCH64_SLOT_N, f.n);
+        ir_put(b, AARCH64_SLOT_Z, f.z);
+        ir_put(b, AARCH64_SLOT_C, f.c);
+        ir_put(b, AARCH64_SLOT_V, f.v);
         if (fh) {
             if (carry_in == IR_NONE && is_sub) *fh = (FlagHint){FH_SUB, lhs, rhs, res, sf};
             else fh->kind = FH_NONE;

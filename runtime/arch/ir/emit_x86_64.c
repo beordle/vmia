@@ -531,9 +531,18 @@ enum {
     // A comparison every use of which is a branch, an EXIT_IF or a scalar SELECT's condition: no
     // 0/1 is made; each use makes the flags again right before its Jcc or CMOVcc.
     X64_DEFER_CMP = 1,
-    // An AND whose only use is such a comparison with zero (EQ, NE): a TEST there.
+    // An AND (X64_DEFER_TEST) or a SUB (X64_DEFER_SUB) of 32 or 64 bits every use of which is such a
+    // comparison of it with zero that reads the result's Z or sign alone (x64_zero_cmp): a TEST or a
+    // CMP of its operands where the first of them is used, whose flags the others take as they are.
     X64_DEFER_TEST = 2,
+    X64_DEFER_SUB = 3,
 };
+
+// What the host's flags hold (X64EmitState.hf), while nothing that changes them was emitted since:
+// those of `cmp a, b`, or of `add a, b`, at 32 or 64 bits; `res`, when there is one, is the value
+// whose Z and sign they are (the difference, the sum, the value compared with zero).
+enum { X64_HF_NONE = 0, X64_HF_CMP, X64_HF_ADD };
+#define X64_HF_ZERO (UINT32_MAX - 1u) // an operand: the constant 0
 
 typedef struct {
     int8_t *reg_of;
@@ -541,6 +550,7 @@ typedef struct {
     uint8_t *need_mem;
     uint8_t *dead;
     uint8_t *defer;    // X64_DEFER_*
+    uint8_t *want_flags; // an ADD or SUB whose own flags a comparison after it can take: no LEA
     uint8_t *gpr_live; // caller-saved pool registers (bit r: caller_regs[r]) whose value lives past the operation
     uint32_t *last_use;
     IrValue *alias;    // the value whose register (or slot, or constant) holds this one: itself but for aliases
@@ -572,7 +582,7 @@ static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_UDIV: case IR_UREM: case IR_SDIV: case IR_SREM:
     case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
     case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN: case IR_NOT:
-    case IR_EQ: case IR_NE:
+    case IR_EQ: case IR_NE: case IR_ADDV: case IR_SUBV:
     case IR_SELECT:
     case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT:
     case IR_FEQ: case IR_FLT: case IR_FLE:
@@ -644,7 +654,27 @@ static int x64_op_may_clobber_vregs(const IrOp *op, int with_fast) {
 
 static int x64_is_int_cmp(const IrOp *op) {
     return (op->op == IR_EQ || op->op == IR_NE || op->op == IR_LTU || op->op == IR_LEU || op->op == IR_LTS ||
-            op->op == IR_LES) && (IrType)op->sty != IR_V128;
+            op->op == IR_LES || op->op == IR_ADDV || op->op == IR_SUBV) && (IrType)op->sty != IR_V128;
+}
+
+// Whether the slot at `off` is one of the guest's flags that hold 0 or 1 (IrGuest.flags_bool): its
+// low byte is then all a GET reads and a PUT writes.
+static int x64_bool_slot(const IrBlock *block, uint64_t off) {
+    const IrGuest *g = block->guest;
+    return g && g->flags_bool && off >= g->flags_offset && off < (uint64_t)g->flags_offset + g->flags_size &&
+           (off - g->flags_offset) % 4u == 0;
+}
+
+// Whether comparison `c` is of a value of 32 or 64 bits with the constant 0 and reads no more than
+// the value's Z and sign (EQ, NE, v < 0, 0 <= v): the value, else IR_NONE.
+static IrValue x64_zero_cmp(const IrBlock *block, const IrOp *c) {
+    IrType sty = (IrType)c->sty;
+    if ((sty != IR_I32 && sty != IR_I64) || c->a >= block->nops || c->b >= block->nops) return IR_NONE;
+    const IrOp *x = &block->ops[c->a], *y = &block->ops[c->b];
+    int x0 = ir_is_plain_const(x) && (x->imm & ir_mask(sty)) == 0, y0 = ir_is_plain_const(y) && (y->imm & ir_mask(sty)) == 0;
+    if (y0 && !x0 && (c->op == IR_EQ || c->op == IR_NE || c->op == IR_LTS)) return c->a;
+    if (x0 && !y0 && (c->op == IR_EQ || c->op == IR_NE || c->op == IR_LES)) return c->b;
+    return IR_NONE;
 }
 
 // How many low bits of its operand k the code this file makes for hot operation `u` reads: 64 when
@@ -665,6 +695,8 @@ static unsigned x64_use_bits(const IrOp *u, int k, int with_fast) {
         return sty == IR_I32 ? 32 : 64;
     case IR_LTS: case IR_LES:
         return sty == IR_V128 ? 64 : ir_bits(sty);
+    case IR_ADDV: case IR_SUBV:
+        return sty == IR_I32 ? 32 : 64;
     case IR_SELECT:
         if (ty == IR_V128) return 64;
         return (k == 0 || ty == IR_I32) ? 32 : 64;
@@ -683,9 +715,11 @@ static unsigned x64_use_bits(const IrOp *u, int k, int with_fast) {
     }
 }
 
-// Whether hot operation `u` takes a deferred comparison as its operand k (X64_DEFER_CMP).
-static int x64_use_takes_flags(const IrOp *u, int k) {
+// Whether hot operation `u` takes a deferred comparison as its operand k (X64_DEFER_CMP): one that
+// branches or moves on it, or a PUT of it to a flag's slot (a SETcc to the slot's byte).
+static int x64_use_takes_flags(const IrBlock *block, const IrOp *u, int k) {
     if (k != 0) return 0;
+    if (u->op == IR_PUT) return (IrType)u->sty == IR_I32 && x64_bool_slot(block, u->imm);
     return u->op == IR_EXIT_IF || (u->op == IR_SELECT && (IrType)u->ty != IR_V128);
 }
 
@@ -712,6 +746,7 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
     ra->need_mem = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
     ra->dead = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
     ra->defer = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
+    ra->want_flags = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
     ra->gpr_live = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
     ra->last_use = (uint32_t *)calloc(alloc_n, sizeof(uint32_t));
     ra->alias = (IrValue *)malloc(alloc_n * sizeof(IrValue));
@@ -720,8 +755,10 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
     uint32_t *vcall_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
     uint8_t *vflags = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));   // X64_VAL_*
     uint32_t *nuses = (uint32_t *)calloc(alloc_n, sizeof(uint32_t)); // uses, the cold ones too
-    if (!ra->reg_of || !ra->vreg_of || !ra->need_mem || !ra->dead || !ra->defer || !ra->gpr_live ||
-        !ra->last_use || !ra->alias || !ra->vreg_live_mask || !call_pfx || !vcall_pfx || !vflags || !nuses) {
+    uint32_t *zuses = (uint32_t *)calloc(alloc_n, sizeof(uint32_t)); // uses by a deferred x64_zero_cmp
+    if (!ra->reg_of || !ra->vreg_of || !ra->need_mem || !ra->dead || !ra->defer || !ra->gpr_live || !ra->want_flags ||
+        !ra->last_use || !ra->alias || !ra->vreg_live_mask || !call_pfx || !vcall_pfx || !vflags || !nuses || !zuses) {
+        free(zuses);
         free(nuses);
         free(vflags);
         free(vcall_pfx);
@@ -731,6 +768,7 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
         free(ra->need_mem);
         free(ra->dead);
         free(ra->defer);
+        free(ra->want_flags);
         free(ra->gpr_live);
         free(ra->last_use);
         free(ra->alias);
@@ -778,7 +816,7 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
                 continue;
             }
             if (x64_use_bits(op, k, with_fast) > ir_bits((IrType)block->ops[u].ty)) vflags[u] |= X64_VAL_WIDE;
-            if (!x64_use_takes_flags(op, k)) vflags[u] |= X64_VAL_NO_FLAGS;
+            if (!x64_use_takes_flags(block, op, k)) vflags[u] |= X64_VAL_NO_FLAGS;
         }
     }
     if (block->term.kind == IR_TERM_BRANCH && block->term.cond < n) {
@@ -801,15 +839,26 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             ra->alias[i] = ra->alias[op->a];
         } else if (x64_is_int_cmp(op) && nuses[i] != 0 && !(vflags[i] & X64_VAL_NO_FLAGS)) {
             ra->defer[i] = X64_DEFER_CMP;
-            const IrOp *za = &block->ops[op->a];
-            if ((op->op == IR_EQ || op->op == IR_NE) && op->b < n && ir_is_plain_const(&block->ops[op->b]) &&
-                (block->ops[op->b].imm & ir_mask(sty)) == 0 && ra->alias[op->a] == op->a &&
-                za->op == IR_AND && ((IrType)za->ty == IR_I32 || (IrType)za->ty == IR_I64) && za->ty == op->sty &&
-                !(za->flags & IR_OP_COLD) && !ra->dead[op->a] && nuses[op->a] == 1) {
-                ra->defer[op->a] = X64_DEFER_TEST;
-            }
+            IrValue z = x64_zero_cmp(block, op);
+            if (z != IR_NONE) ++zuses[z];
+        }
+        if (x64_is_int_cmp(op) && (sty == IR_I32 || sty == IR_I64)) {
+            // The flags of the ADD or SUB that made an operand serve: its Z and sign, an ADD's carry.
+            IrValue z = x64_zero_cmp(block, op);
+            if (z != IR_NONE) ra->want_flags[z] = 1;
+            if (op->op == IR_LTU && block->ops[op->a].op == IR_ADD) ra->want_flags[op->a] = 1;
+            if (op->op == IR_LEU && op->b < i && block->ops[op->b].op == IR_ADD) ra->want_flags[op->b] = 1;
         }
     }
+    for (uint32_t i = 0; i < n; ++i) {
+        const IrOp *op = &block->ops[i];
+        IrType ty = (IrType)op->ty;
+        if ((op->flags & IR_OP_COLD) || ra->dead[i] || ra->alias[i] != i || (ty != IR_I32 && ty != IR_I64)) continue;
+        if (nuses[i] == 0 || nuses[i] != zuses[i]) continue;
+        if (op->op == IR_AND) ra->defer[i] = X64_DEFER_TEST;
+        else if (op->op == IR_SUB) ra->defer[i] = X64_DEFER_SUB;
+    }
+    free(zuses);
     free(nuses);
     free(vflags);
 
@@ -982,6 +1031,7 @@ static void x64_ra_destroy(X64RegAlloc *ra) {
     free(ra->need_mem);
     free(ra->dead);
     free(ra->defer);
+    free(ra->want_flags);
     free(ra->gpr_live);
     free(ra->last_use);
     free(ra->alias);
@@ -1028,6 +1078,11 @@ typedef struct {
     // The code runs the block wherever it is entered (IrBlock.relocatable, ir_block_movable): its
     // guest addresses are computed from the guest's PC at entry, not written in it as constants.
     int movable;
+    struct {
+        size_t pos;      // where the code was when they were last known to hold
+        uint8_t kind, w; // X64_HF_*; 1: 64 bits
+        IrValue a, b, res;
+    } hf;
     IrJitReloc *relocs;
     size_t nrelocs;
     size_t max_relocs;
@@ -1254,6 +1309,96 @@ static unsigned x64_def(const X64EmitState *st, uint32_t i, unsigned scratch) {
     return st->ra.reg_of[i] >= 0 ? (unsigned)st->ra.reg_of[i] : scratch;
 }
 
+// An operand as the host's flags name it (X64EmitState.hf) for a comparison of type sty: the value
+// whose register holds it, or X64_HF_ZERO for the constant 0.
+static IrValue x64_hf_operand(const X64EmitState *st, IrValue v, IrType sty) {
+    if (v >= st->block->nops) return IR_NONE;
+    v = st->ra.alias[v];
+    const IrOp *def = &st->block->ops[v];
+    return ir_is_plain_const(def) && (def->imm & ir_mask(sty)) == 0 ? X64_HF_ZERO : v;
+}
+
+// The host's flags are now those of `kind` (X64_HF_*) of a and b (IR values, of type ty) with
+// result `res` (or IR_NONE).
+static void x64_flags_set(X64EmitState *st, unsigned kind, IrType ty, IrValue a, IrValue b, IrValue res) {
+    st->hf.kind = (uint8_t)kind;
+    st->hf.w = ty == IR_I64;
+    st->hf.a = x64_hf_operand(st, a, ty);
+    st->hf.b = x64_hf_operand(st, b, ty);
+    st->hf.res = res != IR_NONE ? st->ra.alias[res] : (kind == X64_HF_CMP && st->hf.b == X64_HF_ZERO) ? st->hf.a : IR_NONE;
+    st->hf.pos = x64_pos(&st->buf);
+}
+
+// Nothing emitted since `from` changed the host's flags: what they held there they hold here.
+static void x64_flags_kept(X64EmitState *st, size_t from) {
+    if (st->hf.kind != X64_HF_NONE && st->hf.pos == from) st->hf.pos = x64_pos(&st->buf);
+}
+
+static X64Cond x64_cond_exchanged(X64Cond cc) {
+    switch (cc) {
+    case X64_B: return X64_A;
+    case X64_A: return X64_B;
+    case X64_BE: return X64_AE;
+    case X64_AE: return X64_BE;
+    case X64_L: return X64_G;
+    case X64_G: return X64_L;
+    case X64_LE: return X64_GE;
+    case X64_GE: return X64_LE;
+    default: return cc;
+    }
+}
+
+// Whether the host's flags as they are hold integer comparison `c` (EQ .. LES, ADDV, SUBV of 32 or
+// 64 bits); *cc is then the condition under which it is 1.
+static int x64_flags_hold(const X64EmitState *st, IrValue c, X64Cond *cc) {
+    const IrOp *op = &st->block->ops[c];
+    IrType sty = (IrType)op->sty;
+    if (st->hf.kind == X64_HF_NONE || st->hf.pos != x64_pos(&st->buf)) return 0;
+    if ((sty != IR_I32 && sty != IR_I64) || st->hf.w != (sty == IR_I64)) return 0;
+    IrValue a = x64_hf_operand(st, op->a, sty), b = x64_hf_operand(st, op->b, sty);
+    if (a == IR_NONE || b == IR_NONE) return 0;
+    if (op->op == IR_ADDV || op->op == IR_SUBV) {
+        if (op->op == IR_SUBV ? st->hf.kind != X64_HF_CMP || a != st->hf.a || b != st->hf.b
+                              : st->hf.kind != X64_HF_ADD || !((a == st->hf.a && b == st->hf.b) || (a == st->hf.b && b == st->hf.a)))
+            return 0;
+        *cc = X64_O;
+        return 1;
+    }
+    X64Cond base = op->op == IR_EQ ? X64_E : op->op == IR_NE ? X64_NE : op->op == IR_LTU ? X64_B :
+                   op->op == IR_LEU ? X64_BE : op->op == IR_LTS ? X64_L : X64_LE;
+    if (st->hf.kind == X64_HF_CMP && a == st->hf.a && b == st->hf.b) {
+        *cc = base;
+        return 1;
+    }
+    if (st->hf.kind == X64_HF_CMP && a == st->hf.b && b == st->hf.a) {
+        *cc = x64_cond_exchanged(base);
+        return 1;
+    }
+    // The Z and the sign of the result, whatever made it.
+    if (st->hf.res != IR_NONE && b == X64_HF_ZERO && a == st->hf.res &&
+        (op->op == IR_EQ || op->op == IR_NE || op->op == IR_LTS)) {
+        *cc = op->op == IR_LTS ? X64_S : base;
+        return 1;
+    }
+    if (st->hf.res != IR_NONE && a == X64_HF_ZERO && b == st->hf.res &&
+        (op->op == IR_EQ || op->op == IR_NE || op->op == IR_LES)) {
+        *cc = op->op == IR_LES ? X64_NS : base;
+        return 1;
+    }
+    // The carry out of a sum: the sum is below either operand.
+    if (st->hf.kind == X64_HF_ADD && st->hf.res != IR_NONE) {
+        if (op->op == IR_LTU && a == st->hf.res && (b == st->hf.a || b == st->hf.b)) {
+            *cc = X64_B;
+            return 1;
+        }
+        if (op->op == IR_LEU && b == st->hf.res && (a == st->hf.a || a == st->hf.b)) {
+            *cc = X64_AE;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void x64_alu(X64Buf *b, IrOpcode op, int w, unsigned dst, unsigned src) {
     switch (op) {
     case IR_ADD: x64_add_rr(b, w, dst, src); break;
@@ -1265,7 +1410,9 @@ static void x64_alu(X64Buf *b, IrOpcode op, int w, unsigned dst, unsigned src) {
     }
 }
 
-// ADD, SUB, MUL, AND, OR, XOR of integers. A result of 8 or 16 bits is made in 32 and masked.
+// ADD, SUB, MUL, AND, OR, XOR of integers. A result of 8 or 16 bits is made in 32 and masked. The
+// flags an ADD, a SUB or a logical instruction leaves are recorded (X64EmitState.hf) for the
+// comparisons that follow; an ADD or SUB one of them can use (want_flags) is not made a LEA.
 static void emit_x64_int_binop(X64EmitState *st, uint32_t i, const IrOp *op) {
     X64Buf *b = &st->buf;
     IrType ty = (IrType)op->ty;
@@ -1273,6 +1420,8 @@ static void emit_x64_int_binop(X64EmitState *st, uint32_t i, const IrOp *op) {
     unsigned dst = x64_def(st, i, X64_RAX);
     IrValue va = op->a, vb = op->b;
     int32_t imm = 0;
+    int lea_ok = !st->ra.want_flags[i];
+    int flags = 1; // the last instruction was the operation itself, of va and vb in this order
     if (op->op != IR_SUB && !x64_val_imm(st, vb, w, &imm) && x64_val_imm(st, va, w, &imm)) {
         va = op->b; // commutative: the constant second
         vb = op->a;
@@ -1281,12 +1430,18 @@ static void emit_x64_int_binop(X64EmitState *st, uint32_t i, const IrOp *op) {
         unsigned ra = x64_use(st, va, X64_RAX);
         switch (op->op) {
         case IR_ADD:
-            if (dst != ra) x64_lea(b, w, dst, ra, imm);
-            else x64_add_ri(b, w, dst, imm);
+            if (dst != ra && lea_ok) {
+                x64_lea(b, w, dst, ra, imm);
+                flags = 0;
+            } else {
+                if (dst != ra) x64_mov_rr(b, w, dst, ra);
+                x64_add_ri(b, w, dst, imm);
+            }
             break;
         case IR_SUB:
-            if (dst != ra && imm != INT32_MIN) {
+            if (dst != ra && imm != INT32_MIN && lea_ok) {
                 x64_lea(b, w, dst, ra, -imm);
+                flags = 0;
             } else {
                 if (dst != ra) x64_mov_rr(b, w, dst, ra);
                 x64_sub_ri(b, w, dst, imm);
@@ -1311,18 +1466,25 @@ static void emit_x64_int_binop(X64EmitState *st, uint32_t i, const IrOp *op) {
             if (op->op == IR_SUB) { // a - b = -b + a
                 x64_neg_r(b, w, dst);
                 x64_add_rr(b, w, dst, ra);
+                flags = 0;
             } else {
                 x64_alu(b, (IrOpcode)op->op, w, dst, ra);
             }
-        } else if (op->op == IR_ADD) {
+        } else if (op->op == IR_ADD && lea_ok) {
             x64_lea_sib(b, w, dst, ra, rb, 0);
+            flags = 0;
         } else {
             x64_mov_rr(b, w, dst, ra);
             x64_alu(b, (IrOpcode)op->op, w, dst, rb);
         }
     }
     if (ty == IR_I8 || ty == IR_I16) emit_mask_int(b, ty, dst);
-    emit_store_val_st(st, dst, i);
+    emit_store_val_st(st, dst, i); // moves: the flags stay
+    if (flags && (ty == IR_I32 || ty == IR_I64)) {
+        if (op->op == IR_SUB) x64_flags_set(st, X64_HF_CMP, ty, va, vb, i);
+        else if (op->op == IR_ADD) x64_flags_set(st, X64_HF_ADD, ty, va, vb, i);
+        else if (op->op != IR_MUL) x64_flags_set(st, X64_HF_CMP, ty, i, IR_NONE, i), st->hf.b = X64_HF_ZERO;
+    }
 }
 
 // ANDN: ~a & b.
@@ -1396,9 +1558,10 @@ static void emit_x64_int_shift(X64EmitState *st, uint32_t i, const IrOp *op) {
     emit_store_val_st(st, dst, i);
 }
 
-// The flags of integer comparison `c` (EQ .. LES), from its operands as they are now; returns the
-// condition under which it is 1. Every load of an operand comes before the instruction that sets
-// the flags, and uses RAX and RCX only.
+// The flags of integer comparison `c` (EQ .. LES, ADDV, SUBV); returns the condition under which it
+// is 1. The host's flags as they are serve when they hold it (x64_flags_hold); else they are made
+// from its operands as they are now: every load of an operand comes before the instruction that
+// sets the flags, and uses RAX and RCX only.
 static X64Cond emit_x64_cmp_flags(X64EmitState *st, IrValue c) {
     X64Buf *b = &st->buf;
     const IrOp *op = &st->block->ops[c];
@@ -1407,18 +1570,48 @@ static X64Cond emit_x64_cmp_flags(X64EmitState *st, IrValue c) {
     int32_t imm = 0;
     X64Cond cc = op->op == IR_EQ ? X64_E : op->op == IR_NE ? X64_NE : op->op == IR_LTU ? X64_B :
                  op->op == IR_LEU ? X64_BE : op->op == IR_LTS ? X64_L : X64_LE;
-    if (op->a < st->block->nops && st->ra.defer[op->a] == X64_DEFER_TEST) { // (x & y) == 0, != 0
-        const IrOp *and_op = &st->block->ops[op->a];
-        if (x64_val_imm(st, and_op->b, w, &imm)) {
-            x64_test_ri(b, w, x64_use(st, and_op->a, X64_RAX), imm);
-        } else if (x64_val_imm(st, and_op->a, w, &imm)) {
-            x64_test_ri(b, w, x64_use(st, and_op->b, X64_RAX), imm);
-        } else {
-            unsigned ra = x64_use(st, and_op->a, X64_RAX);
-            unsigned rb = x64_use(st, and_op->b, X64_RCX);
-            x64_test_rr(b, w, ra, rb);
+    if (x64_flags_hold(st, c, &cc)) return cc;
+    // A deferred AND or SUB compared with zero: the TEST or CMP of its operands, its Z and sign.
+    IrValue z = x64_zero_cmp(st->block, op);
+    if (z != IR_NONE && st->ra.defer[z] != X64_DEFER_NONE) {
+        const IrOp *zop = &st->block->ops[z];
+        if (st->ra.defer[z] == X64_DEFER_TEST) {
+            if (x64_val_imm(st, zop->b, w, &imm)) {
+                x64_test_ri(b, w, x64_use(st, zop->a, X64_RAX), imm);
+            } else if (x64_val_imm(st, zop->a, w, &imm)) {
+                x64_test_ri(b, w, x64_use(st, zop->b, X64_RAX), imm);
+            } else {
+                unsigned ra = x64_use(st, zop->a, X64_RAX);
+                unsigned rb = x64_use(st, zop->b, X64_RCX);
+                x64_test_rr(b, w, ra, rb);
+            }
+            x64_flags_set(st, X64_HF_CMP, sty, z, IR_NONE, z);
+            st->hf.a = z, st->hf.b = X64_HF_ZERO;
+        } else if (st->ra.defer[z] == X64_DEFER_SUB) {
+            unsigned ra = x64_use(st, zop->a, X64_RAX);
+            if (x64_val_imm(st, zop->b, w, &imm)) x64_cmp_ri(b, w, ra, imm);
+            else x64_cmp_rr(b, w, ra, x64_use(st, zop->b, X64_RCX));
+            x64_flags_set(st, X64_HF_CMP, sty, zop->a, zop->b, z);
+        } else { // never: only an AND or a SUB is deferred so
+            st->oom = 1;
+            return cc;
         }
+        if (!x64_flags_hold(st, c, &cc)) st->oom = 1; // never: x64_zero_cmp's shapes read Z and the sign
         return cc;
+    }
+    if (op->op == IR_ADDV) { // no instruction adds for the flags alone
+        emit_load_val_st(st, X64_RAX, op->a);
+        if (x64_val_imm(st, op->b, w, &imm)) x64_add_ri(b, w, X64_RAX, imm);
+        else x64_add_rr(b, w, X64_RAX, x64_use(st, op->b, X64_RCX));
+        x64_flags_set(st, X64_HF_ADD, sty, op->a, op->b, IR_NONE);
+        return X64_O;
+    }
+    if (op->op == IR_SUBV) { // the overflow of a - b: the operands in this order
+        unsigned ra = x64_use(st, op->a, X64_RAX);
+        if (x64_val_imm(st, op->b, w, &imm)) x64_cmp_ri(b, w, ra, imm);
+        else x64_cmp_rr(b, w, ra, x64_use(st, op->b, X64_RCX));
+        x64_flags_set(st, X64_HF_CMP, sty, op->a, op->b, IR_NONE);
+        return X64_O;
     }
     if ((sty == IR_I8 || sty == IR_I16) && (op->op == IR_LTS || op->op == IR_LES)) {
         emit_load_val_st(st, X64_RAX, op->a);
@@ -1434,18 +1627,22 @@ static X64Cond emit_x64_cmp_flags(X64EmitState *st, IrValue c) {
         }
         return cc;
     }
+    int record = sty == IR_I32 || sty == IR_I64;
     if (x64_val_imm(st, op->b, w, &imm)) {
         unsigned ra = x64_use(st, op->a, X64_RAX);
-        if (imm == 0 && (op->op == IR_EQ || op->op == IR_NE)) x64_test_rr(b, w, ra, ra);
+        if (imm == 0) x64_test_rr(b, w, ra, ra); // the flags of cmp ra, 0
         else x64_cmp_ri(b, w, ra, imm);
+        if (record) x64_flags_set(st, X64_HF_CMP, sty, op->a, op->b, IR_NONE);
     } else if (x64_val_imm(st, op->a, w, &imm)) {
         // imm OP b is b OP' imm with the operands exchanged.
         x64_cmp_ri(b, w, x64_use(st, op->b, X64_RCX), imm);
-        cc = cc == X64_B ? X64_A : cc == X64_BE ? X64_AE : cc == X64_L ? X64_G : cc == X64_LE ? X64_GE : cc;
+        cc = x64_cond_exchanged(cc);
+        if (record) x64_flags_set(st, X64_HF_CMP, sty, op->b, op->a, IR_NONE);
     } else {
         unsigned ra = x64_use(st, op->a, X64_RAX);
         unsigned rb = x64_use(st, op->b, X64_RCX);
         x64_cmp_rr(b, w, ra, rb);
+        if (record) x64_flags_set(st, X64_HF_CMP, sty, op->a, op->b, IR_NONE);
     }
     return cc;
 }
@@ -1468,6 +1665,7 @@ static void emit_x64_int_select(X64EmitState *st, uint32_t i, const IrOp *op) {
     X64Buf *b = &st->buf;
     int w = (IrType)op->ty == IR_I64;
     X64Cond cc = emit_x64_cond_flags(st, op->a);
+    size_t at = x64_pos(b);
     unsigned dst = x64_def(st, i, X64_RAX);
     int rb = x64_val_reg(st, op->b), rc = x64_val_reg(st, op->c);
     if (rb >= 0 && dst == (unsigned)rb) { // the result holds b: c where the condition fails
@@ -1484,6 +1682,7 @@ static void emit_x64_int_select(X64EmitState *st, uint32_t i, const IrOp *op) {
         x64_cmovcc(b, cc, w, dst, src);
     }
     emit_store_val_st(st, dst, i);
+    x64_flags_kept(st, at); // moves and a CMOVcc
 }
 
 #define emit_load_val(b_unused, reg, v)  emit_load_val_st(&st, (reg), (v))
@@ -2811,6 +3010,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         IrType sty = (IrType)op->sty;
         int is64 = (ty == IR_I64);
         if (st.ra.defer[i] != X64_DEFER_NONE) continue; // made where it is used (emit_x64_cmp_flags)
+        size_t op_pos = x64_pos(b);
         if (st.ra.alias[i] != i) { // its operand's register is its own; a slot only for a C helper
             if (st.ra.need_mem[i]) emit_raw_store_val(b, x64_use(&st, op->a, X64_RAX), i);
             continue;
@@ -2832,7 +3032,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
 
         case IR_GET: {
             int vpin = find_exact_vpin(&st, op->imm);
-            if (ty == IR_V128 && vpin >= 0) {
+            if (ty == IR_I32 && x64_bool_slot(block, op->imm)) { // 0 or 1: its low byte
+                unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
+                x64_load_disp(b, 0, dst, RX_STATE, (int32_t)op->imm);
+                emit_store_val(b, dst, i);
+            } else if (ty == IR_V128 && vpin >= 0) {
                 emit_x64_store_v128(&st, i, st.vpin_reg[vpin]);
             } else if ((ty == IR_I32 || ty == IR_I64) && vpin >= 0) {
                 unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
@@ -2850,11 +3054,28 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                     emit_store_val(b, dst, i);
                 }
             }
+            x64_flags_kept(&st, op_pos); // loads and moves
             break;
         }
 
         case IR_PUT: {
             int vpin = find_exact_vpin(&st, op->imm);
+            if (sty == IR_I32 && x64_bool_slot(block, op->imm)) {
+                // A flag's slot holds 0 or 1 in its low byte, the bytes above stay 0: a comparison
+                // goes there as the host's condition, anything else by its low byte.
+                int32_t imm = 0;
+                if (op->a < block->nops && st.ra.defer[st.ra.alias[op->a]] == X64_DEFER_CMP) {
+                    X64Cond cc = emit_x64_cmp_flags(&st, st.ra.alias[op->a]);
+                    size_t at = x64_pos(b);
+                    x64_setcc_disp(b, cc, RX_STATE, (int32_t)op->imm);
+                    x64_flags_kept(&st, at);
+                    break;
+                }
+                if (x64_val_imm(&st, op->a, 0, &imm)) x64_mov_mi(b, 0, RX_STATE, (int32_t)op->imm, (uint32_t)imm);
+                else x64_store_disp(b, 0, RX_STATE, (int32_t)op->imm, x64_use(&st, op->a, X64_RAX));
+                x64_flags_kept(&st, op_pos);
+                break;
+            }
             if (sty == IR_V128 && vpin >= 0) {
                 emit_x64_load_v128(&st, st.vpin_reg[vpin], op->a);
             } else {
@@ -2874,6 +3095,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 }
                 if (vov) emit_x64_vpins_load(&st);
             }
+            x64_flags_kept(&st, op_pos); // moves and stores
             break;
         }
 
@@ -3086,7 +3308,8 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             emit_store_val(b, X64_RDX, i);
             break;
 
-        case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES: {
+        case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES:
+        case IR_ADDV: case IR_SUBV: {
             if (sty == IR_V128) {
                 if (op->op == IR_EQ || op->op == IR_NE) {
                     emit_x64_load_v128(&st, 0, op->a);
@@ -3103,10 +3326,12 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 break;
             }
             X64Cond cc = emit_x64_cmp_flags(&st, i);
+            size_t at = x64_pos(b);
             unsigned dst = x64_def(&st, i, X64_RAX);
             x64_setcc(b, cc, dst);
             x64_movzx8(b, dst, dst);
             emit_store_val(b, dst, i);
+            x64_flags_kept(&st, at);
             break;
         }
 
