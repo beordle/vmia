@@ -185,6 +185,120 @@ static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph, 
 // 2. GPU (CARenderer over VMIAMetal) & Portable CPU Rendering
 // ============================================================================
 
+// Find a CALayerHost inside an AppKit UINSWindow's layer tree (Mac Catalyst scene host).
+static CALayer *vmia_find_layer_host(CALayer *layer, Class hostCls, int depth) {
+    if (!layer || !hostCls || depth > 16) return nil;
+    if ([layer isKindOfClass:hostCls]) return layer;
+    for (CALayer *sub in layer.sublayers) {
+        CALayer *found = vmia_find_layer_host(sub, hostCls, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// Composite Mac Catalyst UIWindowScene windows into a local CALayer placed at the
+// CALayerHost position inside UINSWindow, so CARenderer composites UIKit/SwiftUI
+// scene content underneath AppKit's Liquid Glass toolbar without remote WindowServer.
+static void vmia_update_catalyst_scene_overlay(CALayer *rootLayer, CGFloat lw, CGFloat lh,
+                                               uint32_t pw, uint32_t ph) {
+    Class uiAppCls = NSClassFromString(@"UIApplication");
+    Class hostCls = NSClassFromString(@"CALayerHost");
+    if (!uiAppCls || !hostCls || !rootLayer || pw == 0 || ph == 0) return;
+
+    CALayer *host = vmia_find_layer_host(rootLayer, hostCls, 0);
+    if (!host || !host.superlayer) return;
+
+    id uiApp = ((id (*)(id, SEL))objc_msgSend)(uiAppCls, @selector(sharedApplication));
+    SEL scenesSel = NSSelectorFromString(@"connectedScenes");
+    if (!uiApp || ![uiApp respondsToSelector:scenesSel]) return;
+    NSSet *scenes = ((NSSet *(*)(id, SEL))objc_msgSend)(uiApp, scenesSel);
+    if (!scenes || scenes.count == 0) return;
+
+    NSMutableArray *visibleWins = [NSMutableArray array];
+    SEL winsSel = NSSelectorFromString(@"windows");
+    SEL hiddenSel = @selector(isHidden);
+    SEL alphaSel = NSSelectorFromString(@"alpha");
+    for (id sc in scenes) {
+        if (!sc || ![sc respondsToSelector:winsSel]) continue;
+        NSArray *uws = ((NSArray *(*)(id, SEL))objc_msgSend)(sc, winsSel);
+        for (id uw in uws) {
+            if (!uw) continue;
+            BOOL hidden = [uw respondsToSelector:hiddenSel]
+                              ? ((BOOL (*)(id, SEL))objc_msgSend)(uw, hiddenSel)
+                              : NO;
+            CGFloat alpha = [uw respondsToSelector:alphaSel]
+                                ? ((CGFloat (*)(id, SEL))objc_msgSend)(uw, alphaSel)
+                                : 1.0;
+            if (!hidden && alpha > 0.01) [visibleWins addObject:uw];
+        }
+    }
+    if (visibleWins.count == 0) return;
+
+    SEL levelSel = NSSelectorFromString(@"windowLevel");
+    [visibleWins sortUsingComparator:^NSComparisonResult(id a, id b) {
+        CGFloat la = [a respondsToSelector:levelSel] ? ((CGFloat (*)(id, SEL))objc_msgSend)(a, levelSel) : 0.0;
+        CGFloat lb = [b respondsToSelector:levelSel] ? ((CGFloat (*)(id, SEL))objc_msgSend)(b, levelSel) : 0.0;
+        if (la < lb) return NSOrderedAscending;
+        if (la > lb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    size_t bpr = (size_t)pw * 4u;
+    CGContextRef cg = CGBitmapContextCreate(
+        NULL, pw, ph, 8, bpr, cs,
+        (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
+    if (cs) CGColorSpaceRelease(cs);
+    if (!cg) return;
+
+    CGContextClearRect(cg, CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph));
+    CGFloat sx = (lw > 0.0) ? ((CGFloat)pw / lw) : 2.0;
+    CGFloat sy = (lh > 0.0) ? ((CGFloat)ph / lh) : 2.0;
+    CGContextSaveGState(cg);
+    // UIWindow.layer uses top-down coordinates (y=0 at top); CGBitmapContext is bottom-up.
+    CGContextTranslateCTM(cg, 0.0, (CGFloat)ph);
+    CGContextScaleCTM(cg, sx, -sy);
+
+    SEL layoutSel = NSSelectorFromString(@"layoutIfNeeded");
+    for (id uw in visibleWins) {
+        @try {
+            if ([uw respondsToSelector:layoutSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(uw, layoutSel);
+            }
+            CALayer *ul = ((CALayer *(*)(id, SEL))objc_msgSend)(uw, @selector(layer));
+            if (ul) [ul renderInContext:cg];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    CGContextRestoreGState(cg);
+
+    CGImageRef img = CGBitmapContextCreateImage(cg);
+    CGContextRelease(cg);
+    if (!img) return;
+
+    // Attach to the CALayerHost's container (UINSSceneView's backing layer) so AppKit's
+    // toolbar layer remains above it in Z-order.
+    CALayer *container = host.superlayer.superlayer ?: host.superlayer;
+    CALayer *overlay = nil;
+    for (CALayer *sub in container.sublayers) {
+        if ([sub.name isEqualToString:@"VMIACatalystSceneLayer"]) {
+            overlay = sub;
+            break;
+        }
+    }
+    if (!overlay) {
+        overlay = [CALayer layer];
+        overlay.name = @"VMIACatalystSceneLayer";
+        [container insertSublayer:overlay above:host.superlayer ?: host];
+    }
+    overlay.frame = CGRectMake(0, 0, lw, lh);
+    overlay.contentsScale = sx;
+    overlay.contents = (__bridge id)img;
+    CGImageRelease(img);
+}
+
 static BOOL vmia_render_gpu(CALayer *rootLayer, VmiaWindowSlot *slot,
                             CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph) {
     if (!g_use_gpu || !g_mtl_device || !g_mtl_queue || !rootLayer) return NO;
@@ -411,6 +525,12 @@ static void vmia_compositor_tick(void) {
                     [win displayIfNeeded];
                 } @catch (NSException *ex) {
                     (void)ex;
+                }
+                if (rootView.layer) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    vmia_update_catalyst_scene_overlay(rootView.layer, b.size.width, b.size.height, pw, ph);
+                    [CATransaction commit];
                 }
                 if (!vmia_render_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                     vmia_render_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
