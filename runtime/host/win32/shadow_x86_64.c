@@ -1164,10 +1164,11 @@ static void space_fork(WindowsEngineSpace *child, WindowsEngineSpace *parent) {
     x86_shadow_fork_space(child->shadow, parent->shadow);
 }
 
-static void thread_fork(WindowsEngineSpace *engine, WindowsEngineThread *child, WindowsEngineThread *parent,
-                        uint64_t stack, uint64_t tls) {
+static int thread_fork(WindowsEngineSpace *engine, WindowsEngineThread *child, WindowsEngineThread *parent,
+                       uint64_t stack, uint64_t tls) {
     x86_shadow_thread_fork(&child->shadow, &parent->shadow, engine->shadow, stack);
     child->shadow.fs_base = tls;
+    return 0;
 }
 
 static int64_t arch_prctl(WindowsEngineThread *thread, uint64_t code, uint64_t address) {

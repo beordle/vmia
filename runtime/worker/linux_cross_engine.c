@@ -377,63 +377,35 @@ static void jit_close(LinuxEngineSpace *engine_space) {
     free(esp);
 }
 
+// CrossRunHost, of a LinuxGuestThread. The worker keeps the TLS a program may change without a system
+// call (MSR TPIDR_EL0) in guest_fs while the thread is in the kernel.
+static int jit_kicked(void *context) { return atomic_load(&((LinuxGuestThread *)context)->interrupted); }
+
+static void jit_safe_point(void *context, GuestContext *regs, const KernelGuestFault *fault) {
+    LinuxGuestThread *thread = context;
+    CrossThread *core = jit_of(thread)->core;
+    thread->guest_fs = cross_thread_get_tls(core);
+    engine.safe_point(thread, regs, fault);
+    cross_thread_set_tls(core, thread->guest_fs);
+}
+
+static void jit_syscall(void *context, GuestSyscall *call) {
+    LinuxGuestThread *thread = context;
+    CrossThread *core = jit_of(thread)->core;
+    thread->guest_fs = cross_thread_get_tls(core);
+    engine.handler(thread, call);
+    cross_thread_set_tls(core, thread->guest_fs);
+}
+
+__attribute__((noreturn)) static void jit_failed(void *context) {
+    engine.failed(context);
+    abort();
+}
+
 static _Noreturn void jit_resume(LinuxGuestThread *thread) {
-    JitThread *jt = jit_of(thread);
-    KernelTask *task = thread->task;
-    _Alignas(64) uint64_t regs_buf[CROSS_CONTEXT_WORDS];
-
-    for (;;) {
-        if (atomic_load(&thread->interrupted) || task->exiting ||
-            atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
-            kernel_signal_deliverable(task)) {
-            thread->guest_fs = cross_thread_get_tls(jt->core);
-            cross_thread_save_regs(jt->core, regs_buf, 0);
-            engine.safe_point(thread, (GuestContext *)(void *)regs_buf, NULL);
-            cross_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
-        }
-
-        IrExit ex;
-        uint64_t nr = 0;
-        uint64_t call_args[6] = {0};
-        KernelGuestFault fault = {0};
-        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-        const KernelTask *first = task->process->tasks;
-        uint64_t budget = first && first->next_task ? 256u : 1024u; // others wait for the lock
-        int rc = cross_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
-        kernel_lock_release(task);
-
-        if (rc != 0) {
-            fprintf(stderr, "vmia: IR JIT execution failed\n");
-            engine.failed(thread);
-        }
-        if (ex.kind == IR_EXIT_JUMP) continue;
-
-        if (ex.kind == IR_EXIT_SYSCALL) {
-            thread->guest_fs = cross_thread_get_tls(jt->core);
-            cross_thread_save_regs(jt->core, regs_buf, 1);
-            GuestSyscall call = {
-                .number = nr,
-                .args = {call_args[0], call_args[1], call_args[2],
-                         call_args[3], call_args[4], call_args[5]},
-                .regs = (GuestContext *)(void *)regs_buf,
-            };
-            engine.handler(thread, &call);
-            cross_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
-            continue;
-        }
-
-        if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
-            thread->guest_fs = cross_thread_get_tls(jt->core);
-            cross_thread_save_regs(jt->core, regs_buf, 0);
-            engine.safe_point(thread, (GuestContext *)(void *)regs_buf, &fault);
-            cross_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
-            continue;
-        }
-
-        fprintf(stderr, "vmia: guest stopped (kind=%u trap=%u fault=%u pc=%#llx addr=%#llx)\n",
-                ex.kind, ex.trap, ex.fault, (unsigned long long)ex.pc, (unsigned long long)ex.info);
-        engine.failed(thread);
-    }
+    static const CrossRunHost host = {
+        .interrupted = jit_kicked, .safe_point = jit_safe_point, .syscall = jit_syscall, .failed = jit_failed};
+    cross_thread_run(jit_of(thread)->core, thread->task, &host, thread);
 }
 
 static _Noreturn void jit_enter(LinuxGuestThread *thread, GuestContext *regs) {

@@ -125,6 +125,10 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program);
 // The program the process runs is one of `abi`: its own machine's, or the 32-bit ABI's beside it
 // (KernelProcess.compat32). Sets KernelProcess.abi, and with it whose structures the files write.
 void kernel_process_follow_abi(KernelProcess *process, const struct GuestAbi *abi);
+// That, and where its handlers return without SA_RESTORER (KernelProcess.vdso_sigreturn), once the
+// program is loaded with its vDSO at `vdso` (0: none): AArch64's trampoline there; IA-32's two, the rt
+// frame's and the old one's (vdso_sigreturn_legacy); ARM's two in the vectors page.
+void kernel_process_program_installed(KernelProcess *process, const struct GuestAbi *abi, GuestAddress vdso);
 // Whose structures its system calls read and write in core: x86-64's for a 32-bit ABI, whose calls
 // are converted to x86-64's (core/syscall_compat32.h), else the process's machine's.
 GuestMachine kernel_call_machine(const KernelProcess *process);

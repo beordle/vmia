@@ -3094,28 +3094,14 @@ static void receive_child_signals(LinuxSignals *signals) {
 }
 
 // The process runs the program `start` installed: the ABI its system calls and signal frames
-// follow (a 32-bit program's, or the machine's own), and where its handlers return without
-// SA_RESTORER (KernelProcess.vdso_sigreturn): AArch64's vDSO trampoline; IA-32's two, the rt
-// frame's and the old one's (vdso_sigreturn_legacy).
+// follow is a 32-bit program's, or the machine's own.
 static void program_installed(WorkerProcess *self, const LinuxProgram *start) {
-    GuestAddress vdso = {start->vdso}, sigreturn = {0}, legacy = {0};
     const GuestAbi *abi = self->process.machine == LINUX_GUEST_MACHINE ? &LINUX_GUEST_ABI : cross_guest(start->machine)->abi;
-    if (start->machine == GUEST_ARM) {
-        abi = &guest_abi_arm;
-        sigreturn = guest_kuser_rt_sigreturn();
-        legacy = guest_kuser_sigreturn();
+    if (start->machine == GUEST_ARM) abi = &guest_abi_arm;
 #if !defined(__aarch64__)
-    } else if (start->machine == GUEST_I386) {
-        abi = &guest_abi_ia32;
-        sigreturn = guest_vdso_ia32_rt_sigreturn(vdso);
-        legacy = guest_vdso_ia32_sigreturn(vdso);
+    else if (start->machine == GUEST_I386) abi = &guest_abi_ia32;
 #endif
-    } else if (self->process.machine == GUEST_AARCH64 && start->vdso) {
-        sigreturn = guest_vdso_arm64_sigreturn(vdso);
-    }
-    kernel_process_follow_abi(&self->process, abi);
-    self->process.vdso_sigreturn = sigreturn.value;
-    self->process.vdso_sigreturn_legacy = legacy.value;
+    kernel_process_program_installed(&self->process, abi, (GuestAddress){start->vdso});
 }
 
 // A guest process of this host process, empty: what main sets up, or a fork child (new_child). NULL

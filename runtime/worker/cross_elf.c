@@ -5,12 +5,13 @@
 #include "core/fd/sys_file.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/clock.h"
 #include "core/task/sys_signal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 typedef struct {
     const GuestFileDescription *file;
@@ -31,9 +32,22 @@ struct CrossThread {
 
 static uint64_t host_counter(void *ctx) {
     (void)ctx;
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return (uint64_t)host_clock_monotonic_ns();
+}
+
+// `bytes` zeroed bytes at 64-byte alignment, which not every host's C library has: the allocation is
+// the word before them. NULL without memory.
+static void *aligned_new(size_t bytes) {
+    enum { ALIGNMENT = 64 };
+    unsigned char *whole = calloc(1, bytes + ALIGNMENT + sizeof(void *));
+    if (!whole) return NULL;
+    uintptr_t at = ((uintptr_t)whole + sizeof(void *) + ALIGNMENT - 1) & ~(uintptr_t)(ALIGNMENT - 1);
+    ((void **)at)[-1] = whole;
+    return (void *)at;
+}
+
+static void aligned_free(void *bytes) {
+    if (bytes) free(((void **)bytes)[-1]);
 }
 
 static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, unsigned req) {
@@ -235,9 +249,9 @@ void cross_thread_attach_share(CrossThread *t, IrJitShare *jit_share) {
 // The thread's CPU, of `guest`, reset. 0 or -1 without memory, with the thread as it was.
 static int take_guest(CrossThread *t, const CrossGuest *guest) {
     if (t->guest != guest) {
-        void *cpu = NULL;
-        if (posix_memalign(&cpu, 64, guest->cpu_bytes) != 0) return -1;
-        free(t->cpu);
+        void *cpu = aligned_new(guest->cpu_bytes);
+        if (!cpu) return -1;
+        aligned_free(t->cpu);
         t->cpu = cpu;
         t->guest = guest;
     }
@@ -250,16 +264,15 @@ CrossThread *cross_thread_new(const CrossGuest *guest, GuestMemory *memory, _Ato
                               const GuestCpuModel *model, const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
                               void *jit_arena, size_t jit_arena_cap) {
     if (!memory || !map_gen || !emit_fn || !jit_arena || jit_arena_cap < 4096u) return NULL;
-    CrossThread *t = NULL;
-    if (posix_memalign((void **)&t, 64, sizeof(*t)) != 0) return NULL;
-    memset(t, 0, sizeof(*t));
+    CrossThread *t = aligned_new(sizeof(*t));
+    if (!t) return NULL;
     t->memory = memory;
     t->map_gen = map_gen;
     t->model = model;
     if (take_guest(t, guest) ||
         ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 12) != 0) {
-        free(t->cpu);
-        free(t);
+        aligned_free(t->cpu);
+        aligned_free(t);
         return NULL;
     }
     ir_jit_enable_fast(&t->jit, memory, guest_page_host);
@@ -286,8 +299,8 @@ CrossThread *cross_thread_clone(const CrossThread *parent, const void *regs, Gue
 void cross_thread_free(CrossThread *t) {
     if (!t) return;
     ir_jit_destroy(&t->jit);
-    free(t->cpu);
-    free(t);
+    aligned_free(t->cpu);
+    aligned_free(t);
 }
 
 int cross_thread_start(CrossThread *t, const CrossGuest *guest, uint64_t entry, uint64_t sp, uint64_t tls,
@@ -311,8 +324,11 @@ void cross_thread_load_regs(CrossThread *t, const void *regs, uint64_t tls) {
     t->guest->set_tls(t->cpu, tls);
 }
 
-int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, uint64_t *out_nr,
-                           uint64_t out_args[6], KernelGuestFault *out_fault) {
+// Up to `max_blocks` of the JIT's blocks, with the address space held (KSYS_LOCK_MM_READ). 0, with
+// *out_ex how they ended, a system call's number and arguments, a fault's or trap's signal; -1 when
+// the JIT cannot go on.
+static int run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, uint64_t *out_nr,
+                     uint64_t out_args[6], KernelGuestFault *out_fault) {
     const CrossGuest *guest = t->guest;
     IrMemory ir_mem = {.ctx = t->memory, .read = guest_ir_read, .write = guest_ir_write};
     IrCacheHost host = {
@@ -340,8 +356,52 @@ int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, 
     return 0;
 }
 
-const char *cross_configure_process(KernelProcess *process, const char *cpu_name, GuestCpuModel *cpu,
-                                    char *error, size_t capacity) {
+_Noreturn void cross_thread_run(CrossThread *t, KernelTask *task, const CrossRunHost *host, void *context) {
+    _Alignas(64) uint64_t regs_words[CROSS_CONTEXT_WORDS];
+    GuestContext *regs = (GuestContext *)(void *)regs_words;
+    for (;;) {
+        if (host->interrupted(context) || task->exiting ||
+            atomic_load_explicit(&task->process->freezing, memory_order_acquire) || kernel_signal_deliverable(task)) {
+            t->guest->save(t->cpu, regs, 0);
+            host->safe_point(context, regs, NULL);
+            t->guest->load(t->cpu, regs);
+        }
+
+        IrExit ex;
+        KernelGuestFault fault = {0};
+        GuestSyscall call = {.regs = regs};
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        const KernelTask *first = task->process->tasks;
+        uint64_t budget = first && first->next_task ? 256u : 1024u; // others wait for the lock
+        int error = run_slice(t, budget, &ex, &call.number, call.args, &fault);
+        kernel_lock_release(task);
+
+        if (error) {
+            fprintf(stderr, "vmia: IR JIT execution failed\n");
+            host->failed(context);
+        }
+        switch (ex.kind) {
+        case IR_EXIT_JUMP: break;
+        case IR_EXIT_SYSCALL:
+            t->guest->save(t->cpu, regs, 1);
+            host->syscall(context, &call);
+            t->guest->load(t->cpu, regs);
+            break;
+        case IR_EXIT_FAULT:
+        case IR_EXIT_TRAP:
+            t->guest->save(t->cpu, regs, 0);
+            host->safe_point(context, regs, &fault);
+            t->guest->load(t->cpu, regs);
+            break;
+        default:
+            fprintf(stderr, "vmia: guest stopped (kind=%u trap=%u fault=%u pc=%#llx addr=%#llx)\n", ex.kind, ex.trap,
+                    ex.fault, (unsigned long long)ex.pc, (unsigned long long)ex.info);
+            host->failed(context);
+        }
+    }
+}
+
+const char *cross_cpu_model(const char *cpu_name, GuestCpuModel *cpu, char *error, size_t capacity) {
     const GuestMachine machine = GUEST_AARCH64;
     int baseline = cpu_name && *cpu_name && strcmp(cpu_name, "host") != 0
                        ? guest_cpu_baseline_parse(machine, cpu_name)
@@ -350,9 +410,14 @@ const char *cross_configure_process(KernelProcess *process, const char *cpu_name
         snprintf(error, capacity, "--cpu %s names no AArch64 CPU baseline", cpu_name);
         return error;
     }
-    const char *why = guest_cpu_model_init(cpu, machine, (GuestCpuBaseline)baseline, NULL, NULL);
+    return guest_cpu_model_init(cpu, machine, (GuestCpuBaseline)baseline, NULL, NULL);
+}
+
+const char *cross_configure_process(KernelProcess *process, const char *cpu_name, GuestCpuModel *cpu,
+                                    char *error, size_t capacity) {
+    const char *why = cross_cpu_model(cpu_name, cpu, error, capacity);
     if (why) return why;
-    process->machine = machine;
+    process->machine = GUEST_AARCH64;
     process->compat32 = GUEST_ARM;
     process->abi = cross_guest_aarch64.abi;
     return kernel_signal_set_cpu(process, cpu) ? "the guest's CPU has no signal frame layout" : NULL;

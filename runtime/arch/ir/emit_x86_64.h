@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*IrX64Fn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values);
+typedef void (IR_JIT_ABI *IrX64Fn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values);
 
 // Compiles `block` into `out[0..cap_bytes)`. On success writes the emitted byte count to
 // `*out_bytes` and returns 0. Returns -1 on buffer overflow, encoding error, or OOM.

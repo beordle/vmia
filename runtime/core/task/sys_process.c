@@ -3,6 +3,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
 #include "core/task/timer.h"
+#include "core/task/vdso.h"
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
 #include "core/linux_errno.h"
@@ -642,6 +643,22 @@ GuestMachine kernel_call_machine(const KernelProcess *process) {
 void kernel_process_follow_abi(KernelProcess *process, const GuestAbi *abi) {
     process->abi = abi;
     kernel_files_set_machine(process->files, kernel_call_machine(process));
+}
+
+void kernel_process_program_installed(KernelProcess *process, const GuestAbi *abi, GuestAddress vdso) {
+    GuestAddress sigreturn = {0}, legacy = {0};
+    if (abi->machine == GUEST_ARM) {
+        sigreturn = guest_kuser_rt_sigreturn();
+        legacy = guest_kuser_sigreturn();
+    } else if (vdso.value && abi->machine == GUEST_I386) {
+        sigreturn = guest_vdso_ia32_rt_sigreturn(vdso);
+        legacy = guest_vdso_ia32_sigreturn(vdso);
+    } else if (vdso.value && abi->machine == GUEST_AARCH64) {
+        sigreturn = guest_vdso_arm64_sigreturn(vdso);
+    }
+    kernel_process_follow_abi(process, abi);
+    process->vdso_sigreturn = sigreturn.value;
+    process->vdso_sigreturn_legacy = legacy.value;
 }
 
 // struct robust_list_head: three pointer-wide words (a 32-bit ABI's compat_robust_list_head 12 bytes).

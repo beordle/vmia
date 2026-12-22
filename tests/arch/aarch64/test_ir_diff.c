@@ -920,6 +920,11 @@ static void gen_simd_extra(int count) {
             unsigned imm = (mode == 0) ? (ebits + shift) : (2u * ebits - shift);
             uint32_t insn = (q << 30) | (u << 29) | 0x0f000400u | (imm << 16) | (op << 11) | (rn << 5) | rd;
             run_diff_one("simd_shift_imm", insn, 0, 0, 0);
+            if (log2 == 3) run_diff_one("scalar_shift_imm", insn | 0x50000000u, 0, 0, 0);
+            const unsigned sz = (rng_u32() & 1u) << 22;
+            run_diff_one("scalar_fcvtzs", 0x5ea1b800u | sz | (rn << 5) | rd, 0, 0, 0);
+            run_diff_one("scalar_scvtf", 0x5e21d800u | sz | (rn << 5) | rd, 0, 0, 0);
+            run_diff_one("scalar_ucvtf", 0x7e21d800u | (rn << 5) | rd, 0, 0, 0);
         } else if (kind == 2) { // USHLL / SSHLL / USHLL2 / SSHLL2
             unsigned log2 = rng_u32() % 3u; // 0=B->H, 1=H->S, 2=S->D
             unsigned ebits = 8u << log2;

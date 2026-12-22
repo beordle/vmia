@@ -471,6 +471,42 @@ for spawn_build in pie:8 fixed:2; do
     fi
 done
 
+# AArch64 programs and the 32-bit ARM ones of the same process (refactor/58-arm32.md), which the
+# worker's engine through the IR's JIT runs (worker/windows_cross_engine.c), each in a guest window of
+# its own: threads, signals, fork, vfork and execve from either to the other, as tests/linux/run.sh
+# runs them, and libraries a program maps by itself.
+cross=$out/cross-root
+rm -rf "$cross"
+mkdir -p "$cross"
+for cross_isa in arm thumb; do
+    "$zig" cc -target "$cross_isa-linux-musleabihf" -mcpu=cortex_a15 -O1 -static -pthread \
+        "$repository/tests/linux/arm32.c" -o "$cross/arm32_$cross_isa"
+done
+"$zig" cc -target aarch64-linux-musl -O1 -static "$repository/tests/linux/arm32.c" -o "$cross/arm32_from64"
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -pthread "$repository/tests/linux/cross_aarch64.c" \
+    -o "$cross/cross_aarch64"
+for cross_library in alpha:0x1111222233334444:16384 beta:0x5555666677778888:32768; do
+    cross_seed=${cross_library#*:}
+    "$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib "-DDSO_SEED=${cross_seed%:*}ULL" \
+        "-DDSO_PAD=${cross_seed#*:}" -Wl,-e,dso_entry "$repository/tests/linux/cross_aarch64.c" \
+        -o "$cross/liba64_${cross_library%%:*}.so"
+done
+for cross_program in "arm32_from64 /t/arm32_arm" arm32_thumb; do
+    cross_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    cross_command="$cross_command '$wine' '$worker' run -v '$(windows_path "$cross"):/t' scratch"
+    cross_command="$cross_command /t/$cross_program /t/cross_aarch64 /t"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$cross_command") >"$out/cross.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/cross.raw" >"$out/cross.out"
+    # The vfork child that execs the AArch64 program, then the process itself.
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/cross.out" ||
+            [ "$(grep -cx AARCH64_ON_X86_64_LINUX_OK "$out/cross.out")" != 2 ]; then
+        printf 'wine smoke: ARM and AArch64 programs: %s failed (status %s):\n' "$cross_program" "$status"
+        tail -n 20 "$out/cross.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
 # no extended attribute to record it in. The checks that fork need a file system their children
@@ -600,19 +636,24 @@ for line in detached 'detached 0' listed 'exec 5' 'stop 0' \
     break
 done
 
-# The engine is the first program's machine's (its ELF header, host/win32/guest.c choose_engine):
-# an AArch64 program, which an x64 host's build has no engine for, is the command's failure (125),
-# not x86-64 code run as if it were.
-"$zig" cc -target aarch64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/exec.c" -o "$out/exec-aarch64"
-status=0
-(cd "$out" && on_named run -v "$(windows_path "$out"):/t" scratch /t/exec-aarch64 self 3) >"$out/machine.raw" 2>&1 \
-    </dev/null || status=$?
-tr -d '\r' <"$out/machine.raw" >"$out/machine.out"
-if [ "$status" != 125 ] || ! grep -qx 'vmia: cannot run /t/exec-aarch64: not a program the guest can run' "$out/machine.out"; then
-    printf 'wine smoke: an AArch64 program ended with status %s:\n' "$status"
-    tail -n 20 "$out/machine.out" | sed 's/^/    /'
-    problems=1
-fi
+# The engine is the first program's machine's (its ELF header, host/win32/guest.c choose_engine): an
+# AArch64 program runs, and an IA-32 one, which an x64 host's build has no engine for, is the command's
+# failure (125), not x86-64 code run as if it were.
+for machine in aarch64:3 x86:125; do
+    machine_name=${machine%%:*}
+    "$zig" cc -target "$machine_name-linux-musl" -O1 -static -fPIE -pie "$repository/tests/linux/exec.c" \
+        -o "$out/exec-$machine_name"
+    status=0
+    (cd "$out" && on_named run -v "$(windows_path "$out"):/t" scratch "/t/exec-$machine_name" self 3) \
+        >"$out/machine.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/machine.raw" >"$out/machine.out"
+    if [ "$status" != "${machine#*:}" ] || { [ "$status" = 125 ] &&
+            ! grep -qx "vmia: cannot run /t/exec-$machine_name: not a program the guest can run" "$out/machine.out"; }; then
+        printf 'wine smoke: a program for %s ended with status %s:\n' "$machine_name" "$status"
+        tail -n 20 "$out/machine.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
 # checks with the Linux worker: here the thread that never makes a system call is kicked with

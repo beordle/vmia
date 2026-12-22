@@ -35,9 +35,10 @@ int windows_image_reserve(WindowsImage *image, size_t count) {
     return 0;
 }
 
-const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi) {
+const char *windows_image_set_abi(WindowsImage *image, const GuestAbi *abi) {
     SYSTEM_INFO system;
     GetSystemInfo(&system);
+    image->machine = abi->machine;
     image->memory.page_size = abi->page_size;
     return guest_abi_check_host_page(abi, system.dwPageSize);
 }
@@ -173,13 +174,16 @@ static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, Elf
     return 0;
 }
 
+// The program's vDSO; ARM's is its vectors page, no vDSO (image->vdso stays 0).
 static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
+    if (image->machine == GUEST_ARM)
+        return kernel_image_map_vectors(windows_memory_space(&image->memory, &image->allocations));
     size_t page = image->memory.page_size;
     void *address = windows_guest_alloc(&image->memory, 0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!address) return -LINUX_ENOMEM;
     void *host = guest_memory_data(&image->memory, (uintptr_t)address);
     DWORD previous;
-    if (guest_vdso_build(host, page, loader->machine, loader->vdso_trap)) {
+    if (guest_vdso_build(host, page, image->machine, loader->vdso_trap)) {
         windows_guest_free(&image->memory, address, page);
         return -LINUX_EACCES;
     }
@@ -225,7 +229,7 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     GuestCpuAux cpu_aux;
     const GuestCpuAux *aux = &cpu_aux;
     if (loader->cpu) cpu = *loader->cpu;
-    else if (guest_cpu_model_default(loader->machine, &cpu)) aux = NULL;
+    else if (guest_cpu_model_default(image->machine, &cpu)) aux = NULL;
     if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
     if (!error && guest_initial_stack(&program->image, &image->memory, stack,
                                       interpreter_base, image->vdso, aux, random, exec->path, exec->argc,
@@ -237,7 +241,7 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
 int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program, const WindowsImage *current,
                              WindowsImage *candidate, GuestAddress *entry, GuestAddress *sp) {
     const GuestMemory *memory = &current->memory;
-    *candidate = (WindowsImage){.memory = {
+    *candidate = (WindowsImage){.machine = current->machine, .memory = {
         .objects = memory->objects, .page_size = memory->page_size, .stack = memory->stack,
         .fixed_start = memory->fixed_start, .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
         .window = memory->window,
@@ -280,7 +284,7 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
 
 void windows_image_exec_clear(WindowsImage *image) {
     const GuestMemory *memory = &image->memory;
-    WindowsImage cleared = {.memory = {
+    WindowsImage cleared = {.machine = image->machine, .memory = {
         .objects = memory->objects, .page_size = memory->page_size, .stack = memory->stack,
         .fixed_start = memory->fixed_start, .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
         .window = memory->window,
@@ -291,6 +295,9 @@ void windows_image_exec_clear(WindowsImage *image) {
 
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
                                KernelProgram *next, KernelBuiltinMounts *vfs) {
+    // The engine's hooks are the process's, whichever program it runs (core/task/exec_hooks.h).
+    candidate->memory.exec = image->memory.exec;
+    candidate->memory.exec_backend = image->memory.exec_backend;
     windows_image_release(image);
     *image = *candidate;
     kernel_program_release(program);
@@ -373,7 +380,7 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
     uint64_t mask = image->memory.page_size - 1;
     if (args[0] || args[5] || file->size < 4 || memcmp(file->bytes, "\177ELF", 4)) return 0;
     ElfImage plan;
-    if (elf_plan_library(file->bytes, file->size, loader->machine, &plan)) return 0;
+    if (elf_plan_library(file->bytes, file->size, image->machine, &plan)) return 0;
     GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
     uint64_t high = last.start.value + last.size;
     if (plan.region_count >= 64 || first.start.value || plan.file_segments[0].offset ||
@@ -401,7 +408,8 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
     if (!args[1] || args[1] > SIZE_MAX - mask || (args[5] & mask)) return -LINUX_EINVAL;
     uint64_t size = (args[1] + mask) & ~mask;
     if (flags == MAP_FILE_PRIVATE) {
-        if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -LINUX_EACCES;
+        // PROT_EXEC too: the first segment of a library linked without a read-only one is its code.
+        if ((args[2] & ~UINT64_C(7)) || args[5] >= file->size) return -LINUX_EACCES;
         int64_t library = map_library(loader, image, args, file, size);
         if (library) return library;
         MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size};
@@ -411,7 +419,7 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
         WindowsMappedElf *library = &image->mapped[index];
         uint64_t base = (uintptr_t)library->base;
         if (!library->file || args[0] - base >= library->size) continue;
-        if (flags == MAP_FILE_FIXED && library->file != file->identity) return -LINUX_EACCES;
+        if (flags == MAP_FILE_FIXED && library->file != file->identity) break;
         ElfImage *plan = &library->segments;
         for (size_t segment = 1; segment < plan->region_count; ++segment) {
             GuestRegion region = plan->regions[segment];
@@ -437,9 +445,13 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
                 return args[0];
             }
         }
-        return -LINUX_EACCES;
+        break;
     }
-    if (flags != MAP_BSS_FIXED) return -LINUX_EACCES;
+    // Not what the library's loader maps next of the image that is there already: a mapping of its own.
+    if (flags != MAP_BSS_FIXED) {
+        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size};
+        return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
+    }
     return windows_mmap(&image->memory, &image->allocations, args);
 }
 

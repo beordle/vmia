@@ -22,7 +22,7 @@
 
 // Unified entry signature shared by both IrA64Fn (emit_aarch64.h) and IrX64Fn (emit_x86_64.h).
 // 4-argument emitters simply ignore the 5th register argument `fast`.
-typedef void (*IrJitBlockFn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values, IrJitFastCtx *fast);
+typedef void (IR_JIT_ABI *IrJitBlockFn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values, IrJitFastCtx *fast);
 
 // Unified emitter callback: compiles `block` into `out[0..cap_bytes)` and writes emitted byte
 // count to `*out_bytes`. Returns 0 on success, -1 on unsupported op / overflow / error.

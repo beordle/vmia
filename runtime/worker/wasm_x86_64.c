@@ -4312,12 +4312,8 @@ static int install_program(WasmProcess *self, WasmThread *t) {
         if (!t->cross && !(t->cross = wasm_cross_new())) return -LINUX_ENOMEM;
         self->process.machine = GUEST_AARCH64;
         const CrossGuest *guest = cross_guest(self->program.machine);
-        kernel_process_follow_abi(&self->process, guest->abi);
+        kernel_process_program_installed(&self->process, guest->abi, (GuestAddress){0}); // no vDSO here
         self->live_jumps.pc_tags = guest->pc_tags;
-        if (self->program.machine == GUEST_ARM) {
-            self->process.vdso_sigreturn = guest_kuser_rt_sigreturn().value;
-            self->process.vdso_sigreturn_legacy = guest_kuser_sigreturn().value;
-        }
         (void)kernel_signal_set_cpu(&self->process, wasm_cross_cpu_model());
         return wasm_cross_install_program(t->cross, &self->space, &worker.instance.instance, &self->program,
                                              MM_STACK_BYTES);

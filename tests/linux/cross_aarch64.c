@@ -197,6 +197,20 @@ int main(int argc, char **argv) {
     if (atomic_load(&g_atomic_sum) != 2000ULL * (1 + 2 + 3 + 4)) return 5;
     if (g_tls_magic != 0x1122334455667788ULL) return 6;
 
+    // The shifts by an immediate of one D register, which clear its upper half:
+    uint64x2_t shifted[3];
+    const uint64x2_t wide = {0x8123456789abcdefULL, ~0ULL};
+    __asm__("shl %d0, %d3, #52\n ushr %d1, %d3, #4\n sshr %d2, %d3, #60"
+            : "=&w"(shifted[0]), "=&w"(shifted[1]), "=&w"(shifted[2]) : "w"(wide));
+    if (shifted[0][0] != 0xdefULL << 52 || shifted[1][0] != 0x08123456789abcdeULL ||
+        shifted[2][0] != 0xfffffffffffffff8ULL || shifted[0][1] | shifted[1][1] | shifted[2][1]) return 40;
+    // The conversions of a scalar that stays in an FP register:
+    double truncated = -3.75, converted;
+    __asm__("fcvtzs %d0, %d0\n scvtf %d1, %d0" : "+w"(truncated), "=w"(converted));
+    int64_t whole;
+    memcpy(&whole, &truncated, sizeof(whole));
+    if (whole != -3 || converted != -3.0) return 41;
+
     // 2. sigaltstack + SIGSEGV mprotect recovery preserving NEON registers:
     static uint8_t alt_buf[65536];
     stack_t ss = {.ss_sp = alt_buf, .ss_size = sizeof(alt_buf), .ss_flags = 0};

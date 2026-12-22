@@ -342,8 +342,10 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
-    // 1c. Shift by immediate: SHL (op=10,u=0), SSHR (op=0,u=0), USHR (op=0,u=1) -> native IR_VSHLI/VSARI/VSHRI
-    if ((insn & 0x9f800400u) == 0x0f000400u) {
+    // 1c. Shift by immediate: SHL (op=10,u=0), SSHR (op=0,u=0), USHR (op=0,u=1) -> native IR_VSHLI/VSARI/VSHRI,
+    // of a vector or of one D register (the scalar form, of 64 bits alone)
+    const int scalar_shift = (insn & 0xdf800400u) == 0x5f000400u;
+    if ((insn & 0x9f800400u) == 0x0f000400u || (scalar_shift && (insn & 0x00400000u))) {
         unsigned immh = (insn >> 19) & 0xfu;
         if (immh) {
             unsigned u = (insn >> 29) & 1u;
@@ -357,7 +359,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
                 IrOpcode iop = (opcode == 10u) ? IR_VSHLI : (u ? IR_VSHRI : IR_VSARI);
                 IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
                 IrValue res = ir_vec(b, iop, log2, vn, ir_const(b, IR_I64, shift));
-                if (q) {
+                if (q && !scalar_shift) {
                     ir_put(b, AARCH64_SLOT_VREG(rd), res);
                 } else {
                     ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
@@ -1807,7 +1809,23 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         if ((insn & 0x5f000000u) == 0x1f000000u && ftype <= 1) {
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
-        // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP
+        // 5h. The conversions of a scalar in an FP register: FCVTZS, SCVTF, and UCVTF of 32 bits
+        if ((insn & 0xdf3f0c00u) == 0x5e210800u) {
+            const int wide = (ftype & 1u) != 0, u = (insn >> 29) & 1u;
+            const unsigned opcode = (insn >> 12) & 0xfu;
+            const IrType ty = wide ? IR_I64 : IR_I32;
+            const IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
+            if (opcode == 11 && ftype >= 2 && !u) {
+                put_vreg_scalar(b, rd, wide ? 8u : 4u, ir_conv(b, IR_FTOSI, ty, vn));
+                return 0;
+            }
+            if (opcode == 13 && ftype <= 1 && !(u && wide)) {
+                const IrValue from = u ? ir_conv(b, IR_ZEXT, IR_I64, vn) : vn;
+                put_vreg_scalar(b, rd, wide ? 8u : 4u, ir_conv(b, IR_SITOF, ty, from));
+                return 0;
+            }
+        }
+        // 5i. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP
         if (lift_simd_fast(b, insn)) return 0;
         return emit_checked_helper(b, pc, AARCH64_HELPER_SIMD_OP, insn);
     }

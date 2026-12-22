@@ -22,7 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*IrJitShareBlockFn)(void *state, const IrMemory *mem, IrExit *exit,
+typedef void (IR_JIT_ABI *IrJitShareBlockFn)(void *state, const IrMemory *mem, IrExit *exit,
                                   uint64_t *values, IrJitFastCtx *fast);
 typedef int (*IrJitShareEmitFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
 typedef int (*IrJitShareEmitRelocFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,

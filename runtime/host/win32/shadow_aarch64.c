@@ -349,8 +349,6 @@ static void calibrate_vdso(void *page, size_t size) {
                          (uint64_t)realtime[0] * UINT64_C(1000000000) + (uint64_t)realtime[1]);
 }
 
-static uint64_t vdso_sigreturn(GuestAddress vdso) { return guest_vdso_arm64_sigreturn(vdso).value; }
-
 // ---- System calls -------------------------------------------------------------------------------
 
 // The thread goes into translated code at `pc` with no lock held. Never returns.
@@ -597,7 +595,7 @@ static int fork_thread_load(WindowsEngineSpace *space, WindowsEngineThread *thre
 const WindowsGuestEngine windows_guest_engine_aarch64 = {
     .name = "AArch64", .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64,
     .syscall = linux_aarch64_syscall, .vdso_trap = 0xd4000001u, // svc #0
-    .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso, .vdso_sigreturn = vdso_sigreturn,
+    .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso,
     .configure = configure, .settings_bytes = sizeof(Settings), .save_settings = save_settings,
     .load_settings = load_settings, .translator = &aarch64_isa_translator, .isa = engine_isa, .set_cpu = set_cpu,
     .space_open = space_open, .space_close = space_close, .start = start, .space_exec = space_exec,
