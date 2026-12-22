@@ -149,7 +149,7 @@ enum {
     HEAP_MAGIC_DIRECT = 0x564D4850u,
     HEAP_MAGIC_ALIGNED = 0x564D414Cu,
     HEAP_LARGE_BIN = 0xFFFFFFFFu,
-    HEAP_SLAB_BYTES = 256u << 10,
+    HEAP_SLAB_BYTES = 1u << 20, // 1 MiB slab covers every bin size (up to 256 KiB) without 64 KiB rounding waste
 };
 
 typedef struct HeapBlock {
@@ -185,6 +185,66 @@ static int heap_find_bin(size_t size) {
     return -1;
 }
 
+// Return leftover bytes from a slab or split large block into the largest fitting segregated bins
+// so linear-memory tails are never abandoned. Caller holds wasm_alloc_lock.
+static void heap_retire_range_locked(unsigned char *at, size_t rem) {
+    for (int b = HEAP_NUM_BINS - 1; b >= 0 && rem >= HEAP_HDR_BYTES + 16u; --b) {
+        size_t need = HEAP_HDR_BYTES + (size_t)heap_bin_sizes[b];
+        while (rem >= need) {
+            HeapBlock *blk = (HeapBlock *)at;
+            blk->size = heap_bin_sizes[b];
+            blk->bin = (uint32_t)b;
+            blk->next = heap_bins[b];
+            blk->magic = HEAP_MAGIC_DIRECT;
+            heap_bins[b] = blk;
+            at += need;
+            rem -= need;
+        }
+    }
+}
+
+// Refill the slab from heap_large_free first (reclaiming freed large buffers across size classes)
+// before growing WebAssembly linear memory. Caller holds wasm_alloc_lock.
+static int heap_refill_slab_locked(size_t need) {
+    if (heap_slab_rem) {
+        heap_retire_range_locked(heap_slab_cur, heap_slab_rem);
+        heap_slab_cur = NULL;
+        heap_slab_rem = 0;
+    }
+    size_t want_slab = need > HEAP_SLAB_BYTES ? ((need + 65535u) & ~(size_t)65535u) : HEAP_SLAB_BYTES;
+    size_t min_large = HEAP_HDR_BYTES + (size_t)heap_bin_sizes[HEAP_NUM_BINS - 1];
+    HeapBlock **best_pp = NULL;
+    for (HeapBlock **pp = &heap_large_free; *pp; pp = &(*pp)->next) {
+        size_t span = HEAP_HDR_BYTES + (size_t)(*pp)->size;
+        if (span >= need && (!best_pp || (*pp)->size < (*best_pp)->size)) best_pp = pp;
+    }
+    if (best_pp) {
+        HeapBlock *blk = *best_pp;
+        size_t span = HEAP_HDR_BYTES + (size_t)blk->size;
+        if (span >= want_slab + min_large) {
+            // Carve `want_slab` off the tail while keeping `blk` valid on heap_large_free.
+            blk->size -= (uint32_t)want_slab;
+            heap_slab_cur = (unsigned char *)blk + HEAP_HDR_BYTES + blk->size;
+            heap_slab_rem = want_slab;
+        } else {
+            *best_pp = blk->next;
+            heap_slab_cur = (unsigned char *)blk;
+            heap_slab_rem = span;
+        }
+        return 0;
+    }
+    unsigned char *fresh = wasm_pages_grow(want_slab);
+    size_t slab = want_slab;
+    if (!fresh) {
+        fresh = wasm_pages_grow(need);
+        if (!fresh) return -1;
+        slab = ((need + 65535u) & ~(size_t)65535u);
+    }
+    heap_slab_cur = fresh;
+    heap_slab_rem = slab;
+    return 0;
+}
+
 static void *wasm_alloc_locked(size_t size) {
     if (!size) size = 16;
     int b = heap_find_bin(size);
@@ -196,26 +256,10 @@ static void *wasm_alloc_locked(size_t size) {
             return (unsigned char *)blk + HEAP_HDR_BYTES;
         }
         size_t need = HEAP_HDR_BYTES + (size_t)heap_bin_sizes[b];
-        if (need <= 65536u) {
-            if (heap_slab_rem < need) {
-                unsigned char *fresh = wasm_pages_grow(HEAP_SLAB_BYTES);
-                size_t slab = HEAP_SLAB_BYTES;
-                if (!fresh) {
-                    fresh = wasm_pages_grow(need);
-                    if (!fresh) return NULL;
-                    slab = ((need + 65535u) & ~(size_t)65535u);
-                }
-                heap_slab_cur = fresh;
-                heap_slab_rem = slab;
-            }
-            blk = (HeapBlock *)heap_slab_cur;
-            heap_slab_cur += need;
-            heap_slab_rem -= need;
-        } else {
-            unsigned char *fresh = wasm_pages_grow(need);
-            if (!fresh) return NULL;
-            blk = (HeapBlock *)fresh;
-        }
+        if (heap_slab_rem < need && heap_refill_slab_locked(need) != 0) return NULL;
+        blk = (HeapBlock *)heap_slab_cur;
+        heap_slab_cur += need;
+        heap_slab_rem -= need;
         blk->size = heap_bin_sizes[b];
         blk->bin = (uint32_t)b;
         blk->next = NULL;
@@ -223,18 +267,33 @@ static void *wasm_alloc_locked(size_t size) {
         return (unsigned char *)blk + HEAP_HDR_BYTES;
     }
 
-    // Large allocation (> 256 KiB): recycle from large free list (first-fit within 2x size).
+    // Large allocation (> 256 KiB): best-fit on heap_large_free with splitting of excess tail.
     size_t want = (size + 15u) & ~(size_t)15u;
     if (want < size) return NULL;
-    HeapBlock **pp = &heap_large_free;
-    while (*pp) {
+    HeapBlock **best_pp = NULL;
+    for (HeapBlock **pp = &heap_large_free; *pp; pp = &(*pp)->next) {
         HeapBlock *blk = *pp;
-        if (blk->size >= want && blk->size <= want * 2u) {
-            *pp = blk->next;
-            blk->next = NULL;
-            return (unsigned char *)blk + HEAP_HDR_BYTES;
+        if (blk->size >= want && (!best_pp || blk->size < (*best_pp)->size)) best_pp = pp;
+    }
+    if (best_pp) {
+        HeapBlock *blk = *best_pp;
+        *best_pp = blk->next;
+        blk->next = NULL;
+        size_t excess = (size_t)blk->size - want;
+        size_t min_large = HEAP_HDR_BYTES + (size_t)heap_bin_sizes[HEAP_NUM_BINS - 1];
+        if (excess >= min_large) {
+            HeapBlock *tail = (HeapBlock *)((unsigned char *)blk + HEAP_HDR_BYTES + want);
+            tail->size = (uint32_t)(excess - HEAP_HDR_BYTES);
+            tail->bin = HEAP_LARGE_BIN;
+            tail->next = heap_large_free;
+            tail->magic = HEAP_MAGIC_DIRECT;
+            heap_large_free = tail;
+            blk->size = (uint32_t)want;
+        } else if (excess >= HEAP_HDR_BYTES + 4096u) {
+            heap_retire_range_locked((unsigned char *)blk + HEAP_HDR_BYTES + want, excess);
+            blk->size = (uint32_t)want;
         }
-        pp = &blk->next;
+        return (unsigned char *)blk + HEAP_HDR_BYTES;
     }
     size_t total = HEAP_HDR_BYTES + want;
     if (total < want) return NULL;
