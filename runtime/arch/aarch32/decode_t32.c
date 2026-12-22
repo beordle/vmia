@@ -16,7 +16,7 @@ static int branch_to(A32Lift *L, uint32_t target, int thumb) { return a32_jump(L
 static int call_to(A32Lift *L, uint32_t target, int thumb) {
     if (in_it(L) && !last_in_it(L)) return a32_undefined(L);
     int always = L->cond == IR_NONE;
-    a32_wr_reg(L, 14, a32_c32(L, (L->addr + L->size) | 1u));
+    a32_wr_reg(L, 14, a32_code_address(L, (L->addr + L->size) | 1u));
     branch_to(L, target, thumb);
     if (always) {
         L->b->term.hint = IR_HINT_CALL;
@@ -94,7 +94,7 @@ static int special_data_branch(A32Lift *L, uint32_t hw) {
         { // BLX register
             IrValue target = a32_rd(L, rm);
             a32_skip_unless(L);
-            a32_wr_reg(L, 14, a32_c32(L, (L->addr + 2) | 1u));
+            a32_wr_reg(L, 14, a32_code_address(L, (L->addr + 2) | 1u));
             a32_bx(L, target, IR_HINT_CALL);
             L->b->term.pc_false = L->next_key;
             return A32_ENDED;

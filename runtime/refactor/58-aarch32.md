@@ -142,7 +142,7 @@ SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3；NOP、YIELD 等提示，PLD/PLI。
 - SETEND（大端数据）、CPS 等特权编码是未定义。
 - STREX 不论监视器是否打开都做一次 CMPXCHG 访问（与 AArch64 的 STXR 一样）：监视器关着、地址又不可写时
   会报 SEGV，而 qemu 先看监视器。架构允许两种行为。
-- 块不可重定位（`relocatable = 0`）；没有 superblock、`stop_at_call`。
+- 块可搬动，按文件和偏移找（30-persistent-translations.md 14.10 节）；没有 superblock、`stop_at_call`。
 - 还没接进 worker（ELF 加载、`svc` 入口、信号帧在第 4、5 节）；arm64 宿主的 IR JIT（`emit_aarch64.c`）
   和 WebAssembly 没跑过 AArch32 块。
 

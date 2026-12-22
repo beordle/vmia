@@ -435,9 +435,11 @@ IrValue ir_const_pc(IrBlock *b, uint64_t address);
 static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && (op->aux & IR_CONST_PC); }
 // A constant whose value does not depend on where the block runs.
 static inline int ir_is_plain_const(const IrOp *op) { return op->op == IR_CONST && !(op->aux & IR_CONST_PC); }
-// Whether a relocatable block can be generated to run at any address (every address it holds is
-// within 2 GiB of its pc, so code reaches it as pc plus a 32-bit distance, and its traps report no
-// absolute address): what a back end that makes code of one shape for every address checks.
+// Whether a relocatable block can be generated to run at any address: every address it holds is
+// within 2 GiB of its pc, so an IR_CONST_PC constant is pc plus a 32-bit distance, and its traps
+// report no absolute address. Where a compat block goes on may differ from its pc above bit 32 as
+// well (AArch32's keys: arch/aarch32/lift.h), by a distance that is the same wherever it runs. What
+// a back end that makes code of one shape for every address checks.
 int ir_block_movable(const IrBlock *b);
 IrValue ir_get(IrBlock *b, IrType ty, uint32_t offset);
 void ir_put(IrBlock *b, uint32_t offset, IrValue v);

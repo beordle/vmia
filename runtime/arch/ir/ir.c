@@ -119,19 +119,27 @@ static int near_pc(const IrBlock *b, uint64_t address) {
     return d >= INT32_MIN && d <= INT32_MAX;
 }
 
+// As near_pc, of where the block goes on. A compat block's pc may be a key: the address in the low
+// 32 bits and what else selects the code above them (AArch32's ITSTATE), which does not move.
+static int near_target(const IrBlock *b, uint64_t pc) {
+    if (!b->compat) return near_pc(b, pc);
+    int64_t d = (int64_t)(uint32_t)pc - (int64_t)(uint32_t)b->pc;
+    return d >= INT32_MIN && d <= INT32_MAX;
+}
+
 int ir_block_movable(const IrBlock *b) {
     if (!b->relocatable) return 0;
     for (uint32_t i = 0; i < b->nops; ++i) {
         const IrOp *op = &b->ops[i];
         if (ir_is_const_pc(op) && !near_pc(b, op->imm)) return 0;
-        if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && !near_pc(b, op->imm)) return 0;
+        if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && !near_target(b, op->imm)) return 0;
         // A fetch trap's info is the address that could not be read: absolute.
         if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_FETCH) return 0;
     }
     const IrTerm *t = &b->term;
     if (t->kind == IR_TERM_TRAP && t->trap == IR_TRAP_FETCH) return 0;
-    if (t->kind != IR_TERM_JUMP_IND && !near_pc(b, t->pc)) return 0;
-    if ((t->kind == IR_TERM_BRANCH || t->hint == IR_HINT_CALL) && !near_pc(b, t->pc_false)) return 0;
+    if (t->kind != IR_TERM_JUMP_IND && !near_target(b, t->pc)) return 0;
+    if ((t->kind == IR_TERM_BRANCH || t->hint == IR_HINT_CALL) && !near_target(b, t->pc_false)) return 0;
     if (t->ic_target) return 0;
     return 1;
 }

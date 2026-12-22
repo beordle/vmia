@@ -24,8 +24,13 @@ static IrValue sext_bits(A32Lift *L, IrValue v, unsigned bits) {
 IrValue a32_c32(A32Lift *L, uint32_t v) { return ir_const(B, IR_I32, v); }
 
 static uint32_t pc_read(const A32Lift *L) { return L->addr + (L->thumb ? 4u : 8u); }
-IrValue a32_pc_value(A32Lift *L) { return a32_c32(L, pc_read(L)); }
-IrValue a32_pc_align(A32Lift *L) { return a32_c32(L, pc_read(L) & ~3u); }
+// The constant keeps the block's key's upper half, so that it lies near the key also where the block
+// starts inside an IT block (ir_block_movable); the truncation takes it off.
+IrValue a32_code_address(A32Lift *L, uint32_t address) {
+    return tr32(L, ir_const_pc(B, (B->pc & ~(uint64_t)UINT32_MAX) | address));
+}
+IrValue a32_pc_value(A32Lift *L) { return a32_code_address(L, pc_read(L)); }
+IrValue a32_pc_align(A32Lift *L) { return a32_code_address(L, pc_read(L) & ~3u); }
 
 IrValue a32_rd(A32Lift *L, unsigned r) {
     if (r == 15) return a32_pc_value(L);
@@ -534,8 +539,14 @@ static IrValue store_value(A32Lift *L, unsigned rt) { return a32_rd(L, rt); }
 int a32_ls(A32Lift *L, int load, unsigned size, int sign, unsigned rt, unsigned rn, IrValue offset, int add, int index,
            int wback) {
     a32_skip_unless(L);
-    IrValue base = base_value(L, rn);
-    IrValue moved = bin(L, add ? IR_ADD : IR_SUB, base, offset);
+    IrValue base, moved;
+    if (rn == 15 && index && ir_is_plain_const(&B->ops[offset])) { // a literal: its address is known
+        uint32_t off = (uint32_t)B->ops[offset].imm, from = pc_read(L) & ~3u;
+        base = moved = a32_code_address(L, add ? from + off : from - off);
+    } else {
+        base = base_value(L, rn);
+        moved = bin(L, add ? IR_ADD : IR_SUB, base, offset);
+    }
     IrValue address = zx64(L, index ? moved : base);
     IrType ty = size == 1 ? IR_I8 : size == 2 ? IR_I16 : IR_I32;
     unsigned fl = mem_flags(rn);
@@ -721,6 +732,9 @@ int aarch32_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
 
     ir_block_reset(b, pc);
     b->compat = 1;
+    // Every address this front end derives from the PC is an IR_CONST_PC constant (a32_code_address)
+    // or a key the block holds relative to its own: a branch's target, a return address.
+    b->relocatable = 1;
     b->nranges = 1;
     b->ranges[0].pc = addr;
     b->ranges[0].len = 0;

@@ -1116,6 +1116,51 @@ static size_t fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
     return n;
 }
 
+// ---- Movable blocks ------------------------------------------------------------------------------
+
+// The same code lifted MOVED bytes further must give the same block, with every address in it moved
+// by as much and nothing else changed (IrBlock.relocatable), and one that a back end can make to run
+// anywhere (ir_block_movable) unless it reports an address it could not fetch: a translation of the
+// one is used for the other (refactor/30-persistent-translations.md, section 13).
+enum { MOVED = 0x7000000 };
+static unsigned moved_blocks;
+
+static size_t fetch_moved(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    return fetch(ctx, pc - MOVED, buf, max);
+}
+
+static int moves(const IrBlock *b, Mem *mem, const AArch64LiftOptions *opt, char *why, size_t cap) {
+    static IrBlock m;
+    if (!m.guest) ir_block_init(&m, &aarch32_ir_guest);
+    AArch64LiftSource src = {.ctx = mem, .fetch = fetch_moved};
+    if (aarch32_lift_block(&m, b->pc + MOVED, &src, opt)) return snprintf(why, cap, "moved: lift failed"), 0;
+    int fetch_trap = b->term.kind == IR_TERM_TRAP && b->term.trap == IR_TRAP_FETCH;
+    if (!b->relocatable || (!fetch_trap && !ir_block_movable(b))) return snprintf(why, cap, "not movable"), 0;
+    if (m.nops != b->nops || m.ninsns != b->ninsns || m.nranges != b->nranges)
+        return snprintf(why, cap, "moved: another shape"), 0;
+    for (uint32_t i = 0; i < b->ninsns; ++i)
+        if (m.insn_pc[i] != b->insn_pc[i] + MOVED) return snprintf(why, cap, "moved: insn_pc %u", i), 0;
+    for (uint32_t i = 0; i < b->nranges; ++i)
+        if (m.ranges[i].pc != b->ranges[i].pc + MOVED || m.ranges[i].len != b->ranges[i].len)
+            return snprintf(why, cap, "moved: range %u", i), 0;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *x = &b->ops[i], *y = &m.ops[i];
+        int address = ir_is_const_pc(x) || (x->op == IR_EXIT_IF && x->aux == IR_TRAP_NONE);
+        if (x->op != y->op || x->ty != y->ty || x->sty != y->sty || x->aux != y->aux || x->insn != y->insn ||
+            x->a != y->a || x->b != y->b || x->c != y->c || x->flags != y->flags ||
+            y->imm != x->imm + (address ? MOVED : 0))
+            return snprintf(why, cap, "moved: op %u (%s)", i, ir_opcode_name((IrOpcode)x->op)), 0;
+    }
+    const IrTerm *t = &b->term, *u = &m.term;
+    int direct = t->kind != IR_TERM_JUMP_IND, other = t->kind == IR_TERM_BRANCH || t->hint == IR_HINT_CALL;
+    if (t->kind != u->kind || t->hint != u->hint || t->trap != u->trap || t->cond != u->cond || t->target != u->target ||
+        (direct && u->pc != t->pc + MOVED) || (other && u->pc_false != t->pc_false + MOVED) ||
+        u->info != t->info + (fetch_trap ? MOVED : 0))
+        return snprintf(why, cap, "moved: the end"), 0;
+    ++moved_blocks;
+    return 1;
+}
+
 // MODE_SINGLE lifts one instruction a block, so that blocks start inside IT blocks (ITSTATE in
 // the key) and after every instruction that does not end one.
 enum { MODE_INTERP, MODE_INTERP_RAW, MODE_JIT, MODE_SINGLE, MODES };
@@ -1177,6 +1222,11 @@ static void run_here(const Case *c, const A32CaseOut *want, int mode, Outcome *o
         char why[160];
         if (ir_check(&b, why, sizeof why)) {
             snprintf(o->why, sizeof o->why, "ir_check: %.80s", why);
+            o->signo = 99;
+            if (verbose) ir_print(&b, stderr);
+            return;
+        }
+        if (!moves(&b, &mem, &opt, o->why, sizeof o->why)) {
             o->signo = 99;
             if (verbose) ir_print(&b, stderr);
             return;
@@ -1549,8 +1599,8 @@ int main(void) {
         }
     }
     printf("test_a32_diff: %u cases (%u ending in a signal under qemu), seed %#" PRIx64 ", %u comparisons, "
-           "%u blocks lifted, %u run by the JIT: %u mismatches (%u runs inconclusive: a fault where qemu maps, or a store to the code)\n",
-           ncases, signals, seed, compared, lifted, jit_blocks, failures, inconclusive);
+           "%u blocks lifted, %u of them movable, %u run by the JIT: %u mismatches (%u runs inconclusive: a fault where qemu maps, or a store to the code)\n",
+           ncases, signals, seed, compared, lifted, moved_blocks, jit_blocks, failures, inconclusive);
     for (unsigned i = 0; i < 64 && tallies[i].name; ++i) printf("  %s: %u mismatches\n", tallies[i].name, tallies[i].n);
     return failures ? 1 : 0;
 }

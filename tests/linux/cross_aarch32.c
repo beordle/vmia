@@ -236,10 +236,168 @@ static uint32_t crc32_bytes(const unsigned char *p, size_t n) {
     return ~c;
 }
 
+// Code that moves (moved_code): one file's code mapped at several addresses, each mapping made
+// before the one before it is unmapped, then in a child. Its blocks are translated once and kept by
+// file and offset (refactor/30-persistent-translations.md, section 13), so every address made from
+// the PC (ADR, a literal, PC read as a register, the return addresses of BL and BLX, a branch's, a
+// system call's, the rest of an IT block that a failed condition leaves to, a fault's) must be the
+// running mapping's. Both functions store the same words through r0 (moved_check).
+__asm__(".syntax unified\n"
+        ".text\n"
+        ".p2align 12\n"
+        "moved_blob:\n"
+        ".thumb\n"
+        "moved_thumb:\n"
+        "  push {r4, r5, r6, r7, r8, lr}\n"
+        "  mov r4, r0\n"
+        "  movs r7, #20\n" // getpid
+        "  svc #0\n"
+        "  movs r5, #0\n"
+        "1: adds r5, r5, #1\n"
+        "  cmp r5, #3\n"
+        "  bne 1b\n"
+        "  adr.w r1, moved_data\n"
+        "  ldr.w r2, moved_data\n"
+        "  cmp r5, #4\n"
+        "  ittt eq\n"
+        "  ldreq r2, [r1, #4]\n"
+        "  ldreq r2, [r1, #4]\n"
+        "  addeq r5, r5, #1\n"
+        "  bl 2f\n"
+        "moved_thumb_ret:\n"
+        "  mov r8, r3\n"
+        "  blx 3f\n"
+        "moved_thumb_ret2:\n"
+        "  stmia r4!, {r1, r2, r5}\n"
+        "  str r8, [r4], #4\n"
+        "  stmia r4!, {r3, r6}\n"
+        "  pop {r4, r5, r6, r7, r8, pc}\n"
+        "2: mov r3, lr\n"
+        "  bx lr\n"
+        "moved_thumb_fault:\n"
+        "  ldr.w r0, [r0]\n"
+        "  bx lr\n"
+        ".arm\n"
+        ".p2align 2\n"
+        "moved_arm:\n"
+        "  push {r4, r5, r6, r7, r8, lr}\n"
+        "  mov r4, r0\n"
+        "  mov r7, #20\n"
+        "  svc #0\n"
+        "  mov r5, #0\n"
+        "1: add r5, r5, #1\n"
+        "  cmp r5, #3\n"
+        "  bne 1b\n"
+        "  adr r1, moved_data\n"
+        "  ldr r2, moved_data\n"
+        "  cmp r5, #4\n"
+        "  ldreq r2, [r1, #4]\n"
+        "  bleq 3f\n"
+        "  bl 3f\n"
+        "moved_arm_ret:\n"
+        "  mov r8, r3\n"
+        "  bl 3f\n"
+        "moved_arm_ret2:\n"
+        "  stmia r4!, {r1, r2, r5, r8}\n"
+        "  stmia r4!, {r3, r6}\n"
+        "  pop {r4, r5, r6, r7, r8, pc}\n"
+        "3: mov r3, lr\n"
+        "  mov r6, pc\n"
+        "moved_leaf_pc:\n" // the MOV's address + 4
+        "  bx lr\n"
+        "moved_arm_fault:\n"
+        "  ldr r0, [r0]\n"
+        "  bx lr\n"
+        "moved_data: .word 0x0badc0de, 0x11223344\n"
+        "moved_end:\n"
+        ".globl moved_offsets\n"
+        "moved_offsets:\n"
+        "  .word moved_thumb - moved_blob, moved_arm - moved_blob\n"
+        "  .word moved_thumb_ret - moved_blob, moved_arm_ret - moved_blob\n"
+        "  .word moved_thumb_ret2 - moved_blob, moved_arm_ret2 - moved_blob\n"
+        "  .word moved_thumb_fault - moved_blob, moved_arm_fault - moved_blob\n"
+        "  .word moved_leaf_pc - moved_blob, moved_data - moved_blob, moved_end - moved_blob\n"
+        "  .word moved_blob - .\n"
+#ifdef __thumb__
+        ".thumb\n"
+#endif
+);
+extern const uint32_t moved_offsets[];
+enum { MOVED_FN, MOVED_RET = 2, MOVED_RET2 = 4, MOVED_FAULT = 6, MOVED_LEAF_PC = 8, MOVED_DATA, MOVED_END, MOVED_BLOB };
+
+static volatile uint32_t moved_fault_pc;
+static void on_moved_fault(int signal, siginfo_t *info, void *context) {
+    (void)signal, (void)info;
+    // uc_flags, uc_link, uc_stack (3 words), then trap_no, error_code, oldmask, r0..r15.
+    uint32_t *pc = (uint32_t *)context + 5 + 3 + 15;
+    moved_fault_pc = *pc;
+    *pc += 4; // past the load: r0 stays the address, returned
+}
+
+// 0, or which value was not the running mapping's.
+static int moved_check(const char *base, int arm) {
+    uint32_t at = (uint32_t)(uintptr_t)base, t = arm ? 0 : 1, out[6];
+    void (*fn)(uint32_t *) = (void (*)(uint32_t *))(uintptr_t)(at + moved_offsets[MOVED_FN + arm] + t);
+    for (int round = 0; round < 3; ++round) {
+        memset(out, 0, sizeof(out));
+        fn(out);
+        if (out[0] != at + moved_offsets[MOVED_DATA]) return 1;
+        if (out[1] != 0x0badc0deu) return 2;
+        if (out[2] != 3) return 3;
+        if (out[3] != at + moved_offsets[MOVED_RET + arm] + t) return 4;
+        if (out[4] != at + moved_offsets[MOVED_RET2 + arm] + t) return 5;
+        if (out[5] != at + moved_offsets[MOVED_LEAF_PC] + 4) return 6;
+    }
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_moved_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &old);
+    uint32_t (*fault)(uint32_t) = (uint32_t (*)(uint32_t))(uintptr_t)(at + moved_offsets[MOVED_FAULT + arm] + t);
+    moved_fault_pc = 0;
+    uint32_t r = fault(16);
+    sigaction(SIGSEGV, &old, NULL);
+    return r != 16 || moved_fault_pc != at + moved_offsets[MOVED_FAULT + arm] ? 7 : 0;
+}
+
+static int moved_code(int mappings) {
+    const char *blob = (const char *)&moved_offsets[MOVED_BLOB] + (int32_t)moved_offsets[MOVED_BLOB];
+    size_t len = moved_offsets[MOVED_END];
+    int fd = (int)syscall(SYS_memfd_create, "moved", 0);
+    if (fd < 0 || write(fd, blob, len) != (ssize_t)len || ftruncate(fd, 4096) != 0) return 1;
+    char *prev = NULL;
+    for (int i = 0; i < mappings; ++i) {
+        char *at = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (at == MAP_FAILED) return 2;
+        if (prev) munmap(prev, 4096);
+        for (int arm = 0; arm < 2; ++arm) {
+            int rc = moved_check(at, arm);
+            if (rc) return 100 * (i + 1) + 10 * arm + rc;
+        }
+        prev = at;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Somewhere the parent never had it, then where it has it.
+        char *pad = mmap(NULL, 3 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *at = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (pad == MAP_FAILED || at == MAP_FAILED) _exit(2);
+        _exit(moved_check(at, 0) || moved_check(at, 1) || moved_check(prev, 0) || moved_check(prev, 1));
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 3;
+    munmap(prev, 4096);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 3 && !strcmp(argv[1], "moved")) { // that alone, mapped at so many addresses
+        int rc = moved_code(atoi(argv[2]));
+        printf("moved code %d\n", rc);
+        return rc != 0;
+    }
     printf("pointer bytes %zu, long long %zu\n", sizeof(void *), sizeof(long long));
 
     // Integer arithmetic the compiler leaves to the CPU and its helpers (64-bit division: __aeabi_ldivmod).
@@ -328,6 +486,7 @@ int main(int argc, char **argv) {
     code[0] = 0xe3a00063; // mov r0, #99
     syscall(0xf0002, code, code + 2, 0);
     printf("cacheflush %d %d\n", first, fn());
+    printf("moved code %d\n", moved_code(3));
 
     // The kuser helpers at the top of the address space (arm64's kuser32.S), as old code calls them:
     // its version, the thread pointer, a memory barrier, and compare-and-exchange of 32 and 64 bits.

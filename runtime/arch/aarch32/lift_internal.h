@@ -43,6 +43,9 @@ enum { A32_NEXT = 0, A32_ENDED = 1 };
 
 // ---- Values ----
 IrValue a32_c32(A32Lift *L, uint32_t v);
+// An address of the code's own, one that depends on where the block runs (IR_CONST_PC): any value
+// made from L->addr is made with this, never with a32_c32 (IrBlock.relocatable).
+IrValue a32_code_address(A32Lift *L, uint32_t address);
 IrValue a32_pc_value(A32Lift *L);  // what reading PC gives: +8 (A32), +4 (T32)
 IrValue a32_pc_align(A32Lift *L);  // Align(PC, 4)
 IrValue a32_rd(A32Lift *L, unsigned r); // R[r], PC's value for 15

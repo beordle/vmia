@@ -107,7 +107,7 @@ static int misc(A32Lift *L, uint32_t insn) {
             if (rm == 15) return a32_undefined(L);
             IrValue target = a32_rd(L, rm);
             a32_skip_unless(L);
-            a32_wr_reg(L, 14, a32_c32(L, L->addr + 4));
+            a32_wr_reg(L, 14, a32_code_address(L, L->addr + 4));
             a32_bx(L, target, IR_HINT_CALL);
             L->b->term.pc_false = L->next_key;
             return A32_ENDED;
@@ -243,7 +243,7 @@ static int unconditional(A32Lift *L, uint32_t insn) {
     if (F(27, 25) == 5) { // BLX immediate: to T32, H is the halfword
         int32_t off = (int32_t)(F(23, 0) << 8) >> 6;
         uint32_t target = (L->addr + 8u + (uint32_t)off + (BIT(24) << 1));
-        a32_wr_reg(L, 14, a32_c32(L, L->addr + 4));
+        a32_wr_reg(L, 14, a32_code_address(L, L->addr + 4));
         a32_jump(L, aarch32_key(target, 1, 0));
         L->b->term.hint = IR_HINT_CALL;
         L->b->term.pc_false = L->next_key;
@@ -282,7 +282,7 @@ int a32_lift_arm(A32Lift *L, uint32_t insn) {
         uint32_t target = L->addr + 8u + (uint32_t)off;
         if (BIT(24)) {
             int always = L->cond == IR_NONE;
-            a32_wr_reg(L, 14, a32_c32(L, L->addr + 4));
+            a32_wr_reg(L, 14, a32_code_address(L, L->addr + 4));
             a32_jump(L, aarch32_key(target, 0, 0));
             if (always) { // a conditional one ends in a branch, whose pc_false is the same
                 L->b->term.hint = IR_HINT_CALL;

@@ -1104,9 +1104,15 @@ static void emit_x64_guest_addr(X64EmitState *st, unsigned dst, uint64_t addr) {
         x64_mov_ri64(b, dst, addr);
         return;
     }
-    x64_load_disp(b, 3, dst, RX_STATE, (int32_t)st->block->guest->pc_offset);
-    int32_t d = (int32_t)(addr - st->block->pc); // ir_block_movable: within 2 GiB
-    if (d != 0) x64_lea(b, 1, dst, dst, d);      // LEA: the flags stay (emit_load_val_keep_flags)
+    const int32_t pc_off = (int32_t)st->block->guest->pc_offset;
+    int64_t d = (int64_t)(addr - st->block->pc);
+    if (d < INT32_MIN || d > INT32_MAX) { // where the block goes on, never a constant (ir_block_movable)
+        x64_mov_ri64(b, dst, (uint64_t)d);
+        x64_alu_rm(b, 0x03u, 1, dst, RX_STATE, pc_off); // add dst, [pc]
+        return;
+    }
+    x64_load_disp(b, 3, dst, RX_STATE, pc_off);
+    if (d != 0) x64_lea(b, 1, dst, dst, (int32_t)d); // LEA: the flags stay (emit_load_val_ex)
 }
 
 // `dst` = the address of the chain entry of the guest address in `pc_reg` (ir_jit_chain_index),
