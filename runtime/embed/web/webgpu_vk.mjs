@@ -2287,7 +2287,8 @@ export class WebGPUVk {
       for (const a of vb.attributes) {
         const relOff = a.offset - baseShift;
         const avail = paddedStride - relOff;
-        if (avail < 2) {
+        const minFmtBytes = (a.format.includes('16') || a.format.includes('32') || a.format === 'unorm10-10-10-2') ? 4 : 2;
+        if (avail < minFmtBytes) {
           const dstSlot = baseVbLen + extraVBufs.length;
           let fmt = a.format;
           if (vFmtBytes(fmt) > paddedStride) {
@@ -2295,7 +2296,7 @@ export class WebGPUVk {
             else if (fmt.startsWith('uint32')) fmt = paddedStride >= 12 ? 'uint32x3' : paddedStride >= 8 ? 'uint32x2' : 'uint32';
             else if (fmt.startsWith('sint32')) fmt = paddedStride >= 12 ? 'sint32x3' : paddedStride >= 8 ? 'sint32x2' : 'sint32';
           }
-          extraVBufs.push({arrayStride: paddedStride, stepMode: vb.stepMode || 'vertex', attributes: [{...a, offset: 0, format: fmt}]});
+          extraVBufs.push({arrayStride: Math.max(paddedStride, vFmtBytes(fmt)), stepMode: vb.stepMode || 'vertex', attributes: [{...a, offset: 0, format: fmt}]});
           extraVbCopies.push({srcSlot: vbi, dstSlot, extraOffset: a.offset});
           continue;
         }
