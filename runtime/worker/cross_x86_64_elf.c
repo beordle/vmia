@@ -21,6 +21,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/vfork.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -91,6 +92,70 @@ static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_
     if (guest_memory_ready(mem, page_addr, 4096u) != 0) return NULL;
     if (guest_memory_piece_prefix(mem, (GuestAddress){page_addr}, 4096u, req) < 4096u) return NULL;
     return guest_memory_data(mem, page_addr);
+}
+
+static size_t clamp_size_t(uint64_t n) {
+    return n > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)n;
+}
+
+static int guest_extent_host(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stack) {
+    const GuestMemory *mem = (const GuestMemory *)ctx;
+    if (!mem || !out || !is_stack || mem->paged || mem->lazy || mem->swap) return 0;
+
+    const GuestRegion *r = NULL;
+    int stk = 0;
+    if (mem->stack.size && addr >= mem->stack.start.value &&
+        addr - mem->stack.start.value < mem->stack.size) {
+        r = &mem->stack;
+        stk = 1;
+    } else {
+        size_t idx = 0;
+        if (!mm_find_region(mem, addr, &idx)) return 0;
+        r = guest_region_at(mem, idx);
+    }
+
+    if ((r->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)) != (GUEST_READ | GUEST_WRITE))
+        return 0;
+    if ((r->permissions & GUEST_SHARED) && r->mapping.file) return 0;
+    if (r->size < 4096u || r->size > UINT64_MAX - r->start.value) return 0;
+
+    uint64_t r_start = r->start.value;
+    uint64_t r_end = r_start + r->size;
+    if (addr < r_start || addr >= r_end) return 0;
+
+    uint64_t p_start = r_start;
+    uint64_t p_end = 0;
+    size_t first_piece = guest_memory_piece(mem, r_start, clamp_size_t(r_end - r_start));
+    if (first_piece == 0) return 0;
+    if (addr - r_start < (uint64_t)first_piece) {
+        p_end = r_start + (uint64_t)first_piece;
+    } else {
+        size_t tail = guest_memory_piece(mem, addr, clamp_size_t(r_end - addr));
+        if (tail == 0) return 0;
+        p_end = addr + (uint64_t)tail;
+        uint64_t lo = r_start + (uint64_t)first_piece;
+        uint64_t hi = addr;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1);
+            if ((mid & ~UINT64_C(0xfff)) > lo) mid &= ~UINT64_C(0xfff);
+            size_t mp = guest_memory_piece(mem, mid, clamp_size_t(p_end - mid));
+            if (mp == 0) return 0;
+            if (mid + (uint64_t)mp == p_end) hi = mid;
+            else lo = mid + (uint64_t)mp;
+        }
+        p_start = lo;
+    }
+
+    uint64_t span = p_end - p_start;
+    if (span < 4096u) return 0;
+    uintptr_t host_ptr = (uintptr_t)guest_memory_data(mem, p_start);
+    if (!host_ptr) return 0;
+    out->base = p_start;
+    out->limit256 = span - IR_JIT_ENV_MAX_SPAN;
+    out->delta = host_ptr - (uintptr_t)p_start;
+    out->end = p_end;
+    *is_stack = stk;
+    return 1;
 }
 
 static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
@@ -195,6 +260,7 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
         return 125;
     }
     ir_jit_enable_fast(&jit, memory, guest_page_host);
+    ir_jit_set_extent_host(&jit, guest_extent_host);
 
     _Atomic uint64_t map_gen = 1;
     IrMemory ir_mem = {
@@ -300,11 +366,7 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&st, &ex);
-            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
-                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
-                st.exit_info[1] = 2;             // SEGV_ACCERR
-                st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
-            }
+            if (x86_cpu_fetch_faulted(&st)) x86_cpu_fetch_fault(&st, guest_memory_access_at(memory, st.exit_info[2]));
             int sig = (int)st.exit_info[0];
             if (sig > 0 && kernel_signal_delivers(task->process)) {
                 GuestContext regs;
@@ -658,7 +720,7 @@ static void cross_x64_save_cache(void) {
         size_t mused = 0, cused = 0;
         ir_jit_share_stats(&g_x64.share, &pub, NULL, &mused, &cused);
         const char *lim_opt = debug_option("translation-cache-limit");
-        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : (UINT64_C(32) * 1024u * 1024u);
+        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST;
         int grown = (loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u);
         if (grown && (uint64_t)mused + (uint64_t)cused <= limit) {
             if (ftruncate(wfd, 0) == 0 && lseek(wfd, 0, SEEK_SET) == 0 &&
@@ -707,6 +769,7 @@ static int cross_x64_ensure_jit(CrossX64Thread *t, size_t arena_bytes) {
     t->jit_arena_cap = arena_bytes;
     t->jit_inited = 1;
     ir_jit_enable_fast(&t->jit, &t->proc->space->memory, guest_page_host);
+    ir_jit_set_extent_host(&t->jit, guest_extent_host);
     if (g_x64.share_enabled)
         ir_jit_attach_share(&t->jit, &g_x64.share, cross_x64_share_key, t);
     return 0;
@@ -915,11 +978,8 @@ static void cross_x64_run_loop(CrossX64Thread *t) {
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&t->st, &ex);
-            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
-                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
-                t->st.exit_info[1] = 2;                  // SEGV_ACCERR
-                t->st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
-            }
+            if (x86_cpu_fetch_faulted(&t->st))
+                x86_cpu_fetch_fault(&t->st, guest_memory_access_at(memory, t->st.exit_info[2]));
             int sig = (int)t->st.exit_info[0];
             GuestContext regs;
             save_x64_context(&t->st, &g_x64.cpu, t->xsave, &regs);

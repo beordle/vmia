@@ -51,6 +51,37 @@
 
 `tools/build_guest_wasm_sdk.sh` 把上游 wasi-libc 的 musl 对象挑一部分放进 `libvmia_musl_pure.a`：碰到 WASI 的（任何名含 `__wasi_` 或 `__imported_wasi_` 的符号，定义或引用）和与 `libvmia_libc.a` 重复定义全局符号的，都不要。挑选由 `tools/wasm_objects.py` 直接读每个对象的 `linking` 自定义段符号表（未定义且无显式名的符号取 import 段的字段名），不调用宿主的 nm：zig 不带 llvm-nm，GNU nm 读 WebAssembly 对象什么也不列，那样筛不掉任何对象（一度让 CI 的自托管 runner 上检查 V 失败）。与 llvm-nm 18 的结果逐个比对过：zig 0.15.2 的 734 个对象，留 576 个，完全一致。
 
+### 2.6 协作式调度：在系统调用处让出
+
+原生 WASM guest 的调用栈在 V8 的栈帧里，宿主拿不走，所以它**不被抢占**：只在系统调用的边界让出 worker，快照和迁移也只在这里（2.4）。x86-64 和 AArch64 guest 不同，它们的状态在 worker 手里，靠燃料随时可停（34-wasm.md 第 6.2 节）。约定是：
+
+1. **`sched_yield` 一定让出**：core 记下 `KernelTask.yield_slice`（36-scheduler.md 第 6 节），`vmia_native_wasm_syscall` 给嵌入方动作 4，嵌入方像快照一样 Unwind，并把返回值存进 `resume_ret`；`native_wasm_run` 返回 -2（`KERNEL_SLICE_YIELD`），下一片 Rewind 后这次调用照常返回。
+2. **时间片用完的第一次系统调用让出**：一片从 `run_slice` 开始算，过了 `NATIVE_WASM_SLICE_NS`（10 ms）之后的第一次系统调用以同样的方式让出。读时钟在 wasm 上要经 JS 的 `performance.now()` 和 BigInt，约占一次 `getpid` 的一半，所以不是每次都读：两次读之间的调用数按调用的快慢倍增或减半，让两次读相隔约 `NATIVE_WASM_CLOCK_NS`（1 ms），最多隔 `NATIVE_WASM_CLOCK_STRIDE_MAX`（256）次。调用很慢时每次都读；调用很快时 256 次读一次。代价是：从很快的调用突然变成很慢的调用，最多晚 256 次调用才发现时间到了。
+3. **没插桩的模块**（`vmia.meta` 说不需要异步，或者根本没有通往系统调用的函数）不能 Unwind，动作 4 被忽略，照旧跑下去。
+4. **一直不做系统调用的纯计算**谁也让不出来：同一实例的其他进程、Ctrl-C 和页面的输入都要等它下一次系统调用。这是协作式的限制，不加回边检查就没有办法；回边检查（再配 JSPI 或 COOP 才收得到页面的消息）留作以后，见第 4 节。
+
+测量（Linux x86-64 容器，Node，空闲时同机交错各 5 次，含约 30 ms 启动）：100 万次 `getpid` 改前 202–214 ms，改后 208–221 ms，每次调用多约 9 ns（约 4%）；每次都读时钟的版本是 376–384 ms（另一次、机器忙时测的）。
+
+`call_indirect` 也算进染色（2.4）：经函数指针走到系统调用的函数，以及调用点，都要能 Unwind，否则在 musl 的 `f->write` 这类路径上让出、停下或 `fork` 会丢掉中间那一层的状态（修之前实例卡死）。染色在直接调用之外加两条：一个函数被染色，它的签名就算"可能停下"，以这个签名（按结构比较）做 `call_indirect` 的函数和调用点都被染色；模块导入了表、或者是动态库（`dylink.0`）时，表里可能是看不见的函数，于是所有 `call_indirect` 都算。`vmia.meta` 的位图只往里加，不再代替扫描：Unwind 对不对由运行时负责。JS（`wasm_stream_instrument.mjs`）和 C（`engine/wasm_jit/instrument.c`）逐字节一致，`tests/arch/wasm_jit_a1_interop.sh` 有一个经函数指针的用例。
+
+### 2.7 `vmia-mt.wasm` 上的线程：跑在第一次跑它的 worker 上
+
+共享内存的 guest（`--shared-memory`）在 `vmia-mt.wasm` 上，`CLONE_THREAD` 给每个线程一个 core 的 `KernelTask`（`vmia_native_wasm_spawn_thread_mt`），由 M:N 调度器分给各个 worker：worker 0 是 `vmia.mjs`，其余是 `mt_worker.mjs`，每个 worker 有自己的一份 guest 实例，共用 guest 的线性内存。进程的主线程固定在 worker 0。
+
+一个线程 Unwind 之后，它的帧在线性内存里（`asyncBase` 之后），但是否已经开始、停在哪次调用（`parkedCall`）、信号和 SA_RESTART 要重做的调用，这些记在**跑它的那个 worker 的 JavaScript** 里，别的 worker 看不到。所以线程第一次被调度时，`run_slice` 用 `kernel_sched_pin` 把它钉在这个 worker 上（`KernelSchedThread.pinned`，worker 号加一，0 表示哪里都行；原来只能钉在 worker 0 的 `pin_worker0` 是它的特例）。同一进程的不同线程仍然分在不同 worker 上并行。
+
+钉之前（2026-12-16 查清）：线程让出后被另一个 worker 拿走，那边没有它的记录，就当成新线程从入口重跑；`native_wasm_mt` 十次里挂四次，打出的日志里同一个线程开头出现两次。另外 `mt_worker.mjs` 让出后没有把状态置为 REWINDING（`vmia.mjs` 置了），第二片会从 Unwind 的状态进入；worker 0 遇到别的 worker 起的线程时直接当它退出，现在从 core 读它的上下文（`vmia_native_wasm_get_thread_ctx`）。
+
+代价：线程不能为了负载均衡换 worker；一个 worker 上钉了两个忙的线程时，它们分时，别的 worker 可能空着。要搬，得先把上面那些 JavaScript 状态挪进 core 的 `WasmThread`，见第 4 节。
+
+### 2.8 自己一个 worker 的线程：futex 全在 JavaScript 里
+
+SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.mjs` 给它一个专门的 worker（`native_wasm_mt_worker.mjs`），线程在里面一口气跑完，不经 M:N 调度（2.7 是另一条路：`CLONE_THREAD`）。这样的线程等 futex 是在 guest 线性内存上 `Atomics.wait`，core 的 futex（`core/event/futex.c`）里没有它；主线程在有这种 worker 时也一样。所以凡是叫醒或搬动等待者的操作都得在 `handleSharedFutex` 里答，送进 core 的那一个找不到人，等待者就永远睡着：`FUTEX_WAIT`/`WAIT_BITSET`、`FUTEX_WAKE`/`WAKE_BITSET`、`FUTEX_REQUEUE`、`FUTEX_CMP_REQUEUE`、`FUTEX_WAKE_OP`。`Atomics` 不能把等待者挪到另一个字上，所以要被 requeue 的等待者改为直接叫醒：这是 futex 等待者本来就得容忍的虚假唤醒，结果和 Linux 一样（`FUTEX_REQUEUE` 返回叫醒的个数，`FUTEX_CMP_REQUEUE` 加上搬走的个数）。`FUTEX_WAKE_OP` 用 `Atomics` 的原子操作改第二个字，比较和 Linux 的 `futex_atomic_op_inuser` 一样（移位超过 31 取低 5 位，未知的操作和比较是 `ENOSYS`）。
+
+修之前（2026-12-16 查清）：只有 WAIT 和 WAKE 在 JavaScript 里，其余送进 core。musl 的 `pthread_cond_broadcast` 只放第一个等待者，每个醒来的等待者拿到互斥锁后用 `FUTEX_REQUEUE` 把下一个挪到锁上；core 里没有等待者，下一个就一直睡在自己的 barrier 上（值已是 0），`join` 它的主线程也跟着睡。`native_wasm_mt_pthread.mjs` 的 C++ 用例在 8 个并行时 1320 次里挂 10 次（C++ 运行时里两个线程同时等同一个条件变量时才走到 requeue），CI 的 `vmia:ci-linux-3` 曾挂一个多小时。现在用例 `c_cond_broadcast_mt` 每轮广播给 3 个等待者，300 轮；改前 3 次挂 3 次。
+
+优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。
@@ -60,12 +91,14 @@
    - `zstd_app.elf`（同源码 x86-64 Linux 静态 ELF，1.9 MB，VMIA 在线 JIT）：**588.8 ms（25.1 MiB/s）**；
    - **原生 WASM 通道快 24.6×，体积小 5×**。
 2. **50 MiB 堆内存 syscall 延迟**：10,000 次 `getpid()` 耗时 **8.2 ms（0.82 μs/次）**。
-3. **验证用例**：`tests/wasm/native_wasm_guest.mjs`（接入检查 V `tests/wasm/run.sh`）。
+3. **验证用例**：`tests/wasm/native_wasm_guest.mjs`（接入检查 V `tests/wasm/run.sh`）。其中 6–8 是 2.6 节的：父进程忙等子进程的回答，子进程要等父进程的时间片结束才能跑；有 `sched_yield` 时第 1 圈就等到（原生单 CPU 也是 1 圈），只有非阻塞 `read` 时靠时间片（原生 1.8 万到 3.6 万圈）；经函数指针的阻塞 `read` 停下再恢复，调用者的局部值不丢。
 
 ## 4. 尚未完成与已知限制
 
 - **内嵌指针结构体**：借壳 64 位 `aarch64` ABI 时，带内嵌指针的 syscall（如 `iovec`/`msghdr`/`sigaction`/`execve` 参数数组）需由 guest libc 包装层做 32→64 位指针扩展；
-- **`call_indirect` 染色**：当前流式重写器仅对直接 `call`（`0x10`）做染色与插桩，通过函数指针/虚函数间接调用 `fork()` 尚未覆盖；
+- **纯计算不让出**（2.6）：不做系统调用的循环会挡住同一实例的所有进程和页面；
 - **`argv`/`envp` 传递与 `vmia-musl` SDK**：当前原型 `_start()` 未接收 `argv`/`envp`，正式 `vmia-musl` 工具链将在后续提交中独立落地；
-- **多线程与跨端快照**：`vmia-mt.wasm` 下当前将原生 WASM 线程固定在 worker 0；`CLONE_THREAD`、基于 LLVM `dylink.0` 规范的 `dlopen` 动态库加载，以及原生宿主 WASM JIT 跨端快照保存/恢复将在后续迭代中补齐；
+- **线程不换 worker**（2.7）：`vmia-mt.wasm` 上一个线程钉在第一次跑它的 worker 上；要能搬，线程停下时的 JavaScript 状态（`parkedCall`、要重做的调用）得先归 core 的 `WasmThread`；
+- **专门 worker 里的线程不能在 core 里阻塞**（2.8）：`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`，所以这种线程的优先级继承 futex（`LOCK_PI` 等）和其他会阻塞的系统调用还不对；
+- **跨端快照**：原生宿主 WASM JIT 的跨端快照保存/恢复将在后续迭代中补齐；
 - **未在浏览器和原生 Linux/Windows 宿主上运行**：本次仅在 macOS 上的 Node v24 中实测验证。

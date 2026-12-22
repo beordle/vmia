@@ -6,6 +6,7 @@
 
 #include "x86_64.h"
 #include "code_space.h"
+#include "slab.h"
 #include "translation.h"
 #include "watch.h"
 #include "share.h"
@@ -48,7 +49,14 @@ _Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a share
 _Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
 _Static_assert((size_t)X86_BANK_EMPTY_HEADER == (size_t)X86_SHADOW_EMPTY_HEADER, "the empty header a shared bank's cells hold");
 
-enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
+enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12, X86_LDT_ENTRIES = 8192 };
+// The base of the data segment LDT entry `index` of the thread's address space gives, as a load of
+// a selector with the table bit sets it: 0, or -1 when the entry is past the table, not present, or
+// not a data (or readable code) segment of privilege 3, which the load faults on.
+int x86_shadow_ldt_base(const X86ThreadState *state, unsigned index, uint64_t *base);
+// The base a load of `selector` into FS or GS gives: 0 for a null or flat selector, a GDT TLS
+// entry's or an LDT entry's; -1 for one the load faults on.
+int x86_shadow_selector_base(const X86ThreadState *state, uint16_t selector, uint64_t *base);
 
 int64_t x86_shadow_compat_syscall(X86ThreadState *state);
 enum { X86_COMPAT_MAPPING_HISTORY = 32 };
@@ -189,6 +197,13 @@ enum {
 // The engine of one guest address space (x86_64.h): everything it keeps of the code it translated
 // from that memory, and the threads that run it. Each thread's state points to its own
 // (X86ThreadState.engine).
+// A count of --debug shadow-trap-sites (x86_shadow_print_trap_sites): key 0 is a free slot.
+enum { X86_TRAP_SITES = 65536 };
+typedef struct X86TrapSite {
+    uint64_t key; // guest RIP (48 bits), kind, operation
+    uint64_t count;
+} X86TrapSite;
+
 struct X86ShadowSpace {
     X86ShadowHost host;
     KernelMutex lock;
@@ -231,10 +246,17 @@ struct X86ShadowSpace {
     // may run code of (X86ThreadState.epoch, .running, set under the lock); retiring code
     // advances the epoch, and its space is reused once no thread runs code of an epoch that saw it.
     X86ThreadState *threads; // every thread that ran translated code, until x86_shadow_thread_exit
+    // The address space's local descriptor table (modify_ldt; Linux's mm->context.ldt): NULL until
+    // the first write, then X86_LDT_ENTRIES descriptors, of which the first ldt_entries are in use.
+    // Written under the lock; load_segment reads it without (x86_shadow_ldt_base).
+    uint64_t *ldt;
+    uint32_t ldt_entries;
     uint64_t epoch;
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     // The guest region exec_region found last, where it looks first (guest_memory_region_near).
     size_t last_region;
+    uint64_t last_region_gen;
+    const GuestRegion *last_region_ptr;
     // Set while a write fault holds the engine's lock without the memory's (memory_now): the
     // guest's memory map, which another thread may be changing, is not read (forget_block).
     int map_unlocked;
@@ -261,6 +283,8 @@ struct X86ShadowSpace {
     ShadowTranslations translations;
     KernelCond translated;
     DirectPatch *bank_out_patches[X86_MAX_BANKS];
+    // Slab pools for X86Block and DirectPatch (freed wholesale in reset_all_locked).
+    ShadowSlab block_pool, patch_pool;
     uint64_t code_region_bits[64]; // 4096-bit 1 MiB region bloom bitmap for O(1) data-range skip
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
     HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];
@@ -276,6 +300,13 @@ struct X86ShadowSpace {
 
     X86ShadowStats stats;
     int trace_faults; // --debug shadow-faults (trace_fault)
+    // --debug shadow-trap-sites (x86_shadow_print_trap_sites): an open-addressed table of
+    // X86_TRAP_SITES counts, NULL without the switch; how often to print it (0: at the end only),
+    // when next, and the sites that found no room.
+    struct X86TrapSite *trap_sites;
+    int64_t trap_sites_every_ns;
+    int64_t trap_sites_next_ns;
+    uint64_t trap_sites_lost;
     // The changes of the memory below COMPAT_ADDRESS_LIMIT that the compatibility CPU caches
     // (x86_shadow_compat_mapping_changes): a ring of the last ones, and how many there were.
     uint64_t compat_memory_epoch;
@@ -309,6 +340,13 @@ struct X86ShadowSpace {
 
 // The host of the engine that runs the thread.
 static inline const X86ShadowHost *x86_shadow_host(const X86ThreadState *state) { return &state->engine->host; }
+
+// How the engine decodes its guest's instructions (decode.h): 32-bit code or 64-bit, as the vendor
+// of the guest's CPU does (X86TranslateRequest.vendor_amd: the translator decodes so too).
+static inline unsigned x86_shadow_decode_mode(const X86ShadowHost *host, int compat) {
+    return (compat ? X86_DECODE_AS_COMPAT : 0u) |
+           (guest_cpu_vendor(&host->policy.cpu) == GUEST_CPU_VENDOR_AMD ? X86_DECODE_AS_AMD : 0u);
+}
 
 // The guest's registers as the debugger's server reads them (x86_64_gdb.c, engine/shadow/gdb_rsp.h).
 const GdbRspArchOps *x86_gdb_ops(void);

@@ -84,11 +84,12 @@ void kernel_broker_reap(KernelBroker *broker);
 // message carried one).
 int kernel_broker_release_own(KernelBroker *broker, int64_t id);
 
-// Host process `host`, a member, ended with host wait status `status` and the given CPU times, as
+// Host process `host`, a member, ended with host wait status *status and the given CPU times, as
 // the host told the broker: reported to the instance (kernel_instance_process_gone). Returns 1 when
 // it was guest pid 1's: the instance ends with it, and the host ends every other member
-// (kernel_broker_end_members) and itself with `status`.
-int kernel_broker_gone(KernelBroker *broker, int64_t host, int status, uint64_t user_ns, uint64_t system_ns);
+// (kernel_broker_end_members) and itself with *status, which is then the instance's: as killed by
+// SIGHUP or SIGINT when the guest rebooted it (reboot(2), core/task/sys_process.h).
+int kernel_broker_gone(KernelBroker *broker, int64_t host, int *status, uint64_t user_ns, uint64_t system_ns);
 
 // The instance ends: `end` for each host process the process table names, as the host ends a
 // member (it checks membership itself, as for any request).

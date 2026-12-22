@@ -1,11 +1,13 @@
 // The PROCESS_TABLE section (core/snapshot/snapshot_process_table.h): version 1 reads back as the table it
 // was written from, less what belonged to the old host; version 0 in both layouts it had (table
 // versions 2 and 3) reads into this build's table, a table version 2 record taking the identity a
-// fresh process gets on the restoring worker; and damaged payloads are refused.
+// fresh process gets on the restoring worker; version 13 keeps the resource limits; and damaged
+// payloads are refused.
 
 #include "check.h"
 #include "abi/darwin/sandbox.h"
 #include "linux_errno.h"
+#include "core/fd/fd_table.h"
 #include "core/snapshot/snapshot_process_table.h"
 
 #include <stdlib.h>
@@ -49,7 +51,7 @@ static void check_oom_adjustment(void) {
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 52), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 0, 52), 2);
     KernelPidRecord thread;
     CHECK_EQ(kernel_ptable_get(&table, 2, &thread), 0);
     int value = -800;
@@ -61,6 +63,16 @@ static void check_oom_adjustment(void) {
     CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 0), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 53, 54, "child"), 3);
     CHECK_EQ(kernel_snapshot_process_table_version(records), 9);
+    // So does a personality: the old value back, and a query that changes nothing.
+    CHECK_EQ(kernel_ptable_personality(&table, 2, 0x0020000), 0);
+    CHECK_EQ(kernel_ptable_personality(&table, 2, UINT32_MAX), 0x0020000);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
+    // A narrowed CPU affinity needs version 10, which carries it.
+    KernelPidSched sched = {.cpus = 5, .ioprio = 2 << 13 | 4, .policy = KERNEL_SCHED_RR, .priority = 9,
+                            .reset_on_fork = 1, .nice = -20};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 2, NULL, 0, &sched, KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY |
+                                                              KERNEL_SCHED_SET_NICE | KERNEL_SCHED_SET_IOPRIO), 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
 
     Stream stream = {0};
     SnapshotWriter writer;
@@ -75,7 +87,7 @@ static void check_oom_adjustment(void) {
     CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
     CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
     int error;
-    KernelPidTable *back = read_payload(payload.data, payload.size, 9, &error);
+    KernelPidTable *back = read_payload(payload.data, payload.size, 10, &error);
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
@@ -85,9 +97,125 @@ static void check_oom_adjustment(void) {
         CHECK_EQ(process.oom_score_adj, 500);
         CHECK_EQ(process.oom_score_adj_min, -800);
     }
+    KernelPidSched back_sched;
+    CHECK_EQ(kernel_ptable_get_sched(&restored, 2, 0, &back_sched), 0);
+    CHECK_EQ(back_sched.cpus, 5u);
+    CHECK_EQ(back_sched.ioprio, 2 << 13 | 4);
+    CHECK_EQ(back_sched.policy, KERNEL_SCHED_RR);
+    CHECK_EQ(back_sched.priority, 9);
+    CHECK_EQ(back_sched.reset_on_fork, 1);
+    CHECK_EQ(back_sched.nice, -20);
+    CHECK_EQ(kernel_ptable_personality(&restored, 2, UINT32_MAX), 0x0020000);
     free(back);
     free(stream.data);
     free(records);
+}
+
+// Version 13: each process's limits (a fork child's are its parent's) and the instance's
+// RLIMIT_NOFILE read back as they were written; without a process's own limits the table is of an
+// older version, the instance's RLIMIT_NOFILE alone (which the Linux worker always gives) too.
+static void check_limits(void) {
+    enum { RLIMIT_NPROC_ = 6, RLIMIT_NOFILE_ = 7 };
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
+    CHECK(kernel_snapshot_process_table_version(records) < 13);
+    kernel_ptable_set_nofile(&table, 1024, 20000);
+    CHECK(kernel_snapshot_process_table_version(records) < 13);
+    const uint64_t files[2] = {300, 3000}, procs[2] = {77, 777};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NOFILE_, files, NULL, 0, 1024, 20000), 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 13);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NPROC_, procs, NULL, 0, 1024, 20000), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 53, 54, "child"), 2);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 55, 56, "other"), 3);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *back = read_payload(payload.data, payload.size, 13, &error);
+    CHECK_EQ(error, 0);
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, back, NULL, NULL);
+    uint64_t limit[2];
+    for (int id = 1; id <= 2; ++id) {
+        CHECK_EQ(kernel_ptable_process_nofile(&restored, id, limit), 0);
+        CHECK_EQ(limit[0], 300);
+        CHECK_EQ(limit[1], 3000);
+        CHECK_EQ(kernel_ptable_rlimit(&restored, id, NULL, 0, RLIMIT_NPROC_, NULL, limit, 0, 1, 1), 0);
+        CHECK_EQ(limit[0], 77);
+        CHECK_EQ(limit[1], 777);
+    }
+    CHECK_EQ(kernel_ptable_process_nofile(&restored, 3, limit), 0); // the instance's
+    CHECK_EQ(limit[0], 1024);
+    CHECK_EQ(limit[1], 20000);
+    CHECK_EQ(kernel_ptable_rlimit(&restored, 3, NULL, 0, RLIMIT_NPROC_, NULL, limit, 0, 1, 1), 0);
+    CHECK_EQ(limit[0], UINT64_MAX);
+    free(back);
+    free(read_payload(payload.data, payload.size - 1, 13, &error));
+    CHECK_EQ(error, -LINUX_EINVAL);
+    free(stream.data);
+    free(records);
+}
+
+// The table `records` written as version 13 and read back.
+static KernelPidTable *round_trip_13(const KernelPidTable *records) {
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *back = read_payload(payload.data, payload.size, 13, &error);
+    CHECK_EQ(error, 0);
+    free(stream.data);
+    return back;
+}
+
+// RLIMIT_NOFILE of {0, 0} is a limit (OpenSSH's preauth child sets it): a process's and the
+// instance's read back as {0, 0}; an instance given none reads back as given none, Linux's defaults.
+static void check_limits_zero(void) {
+    enum { RLIMIT_NOFILE_ = 7 };
+    const uint64_t zero[2] = {0, 0};
+    for (int given = 0; given < 2; ++given) {
+        KernelPidTable *records = empty_table();
+        KernelProcessTable table;
+        kernel_ptable_attach(&table, records, NULL, NULL);
+        CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
+        CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 55, 56, "other"), 2);
+        if (given) kernel_ptable_set_nofile(&table, 0, 0);
+        CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NOFILE_, zero, NULL, 0, 1024, 20000), 0);
+        KernelPidTable *back = round_trip_13(records);
+        KernelProcessTable restored;
+        kernel_ptable_attach(&restored, back, NULL, NULL);
+        uint64_t limit[2];
+        CHECK_EQ(kernel_ptable_process_nofile(&restored, 1, limit), 0);
+        CHECK_EQ(limit[0], 0);
+        CHECK_EQ(limit[1], 0);
+        CHECK_EQ(back->nofile_given, (uint32_t)given);
+        CHECK_EQ(kernel_ptable_process_nofile(&restored, 2, limit), 0); // the instance's
+        CHECK_EQ(limit[0], given ? 0 : GUEST_FD_DEFAULT_SOFT);
+        CHECK_EQ(limit[1], given ? 0 : GUEST_FD_DEFAULT_HARD);
+        free(back);
+        free(records);
+    }
 }
 
 static void check_version_1(void) {
@@ -99,8 +227,8 @@ static void check_version_1(void) {
     kernel_ptable_set_identity(&table, &identity);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/init"), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 602), 3);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 603), 4);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 602), 3);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 603), 4);
     kernel_ptable_remove_thread(&table, 4);
     static const char cmdline[] = "sh\0-c\0true";
     char *argv[] = {"sh", "-c", "true"};
@@ -111,10 +239,10 @@ static void check_version_1(void) {
     cred.groups[0] = 10, cred.groups[1] = 20;
     CHECK_EQ(kernel_ptable_set_cred(&table, 3, &cred), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 3, SIGCHLD_, 700, 701, "/bin/child"), 5);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 604), 6);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 604), 6);
     kernel_ptable_remove_thread(&table, 6);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 800, 801, NULL), 7);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL), 7);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL, NULL), 7);
     KernelWaitResult used;
     CHECK_EQ(kernel_ptable_wait_once(&table, 2, 7, KERNEL_WEXITED, &used, NULL), 7);
     records->terminals[0] = (KernelPidTerminal){5, 1, 1, 0};
@@ -387,7 +515,9 @@ static void check_version_7(void) {
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_EINVAL);
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
-    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.references = 1, .size = 2, .bytes = {7, 42}};
+    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.offset = 0, .size = 2, .references = 1};
+    records->darwin_sandbox_pool[0] = 7;
+    records->darwin_sandbox_pool[1] = 42;
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     SnapshotWriter writer;
     Stream stream = {0};
@@ -415,8 +545,8 @@ static void check_version_7(void) {
              -LINUX_EINVAL);
     CHECK_EQ(restored->darwin_sandbox_policies[0].references, 1);
     CHECK_EQ(restored->darwin_sandbox_policies[0].size, 2);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[0], 7);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[1], 42);
+    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset], 7);
+    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset + 1], 42);
     free(restored);
     free(read_payload(payload.data, payload.size - 1, 7, &error));
     CHECK_EQ(error, -LINUX_EINVAL);
@@ -515,13 +645,76 @@ static void check_version_8(void) {
     free(records);
 }
 
+// Credentials of more groups than they keep name a list of the table's (core/task/group_lists.h):
+// records hold it, a fork and a thread inherit it, an exec by a thread moves it to the leader, and
+// a snapshot writes the groups themselves, which a restore makes into a list of its own table.
+static void check_group_lists(void) {
+    kernel_identity_configure(&(KernelIdentity){0});
+    KernelProcessTable table;
+    KernelPidTable *records = empty_table();
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "init"), 1);
+    enum { COUNT = 1000 };
+    static uint32_t groups[COUNT], back[COUNT];
+    for (uint32_t i = 0; i < COUNT; ++i) groups[i] = 5000 + 3 * i;
+    uint32_t list = 0;
+    CHECK_EQ(kernel_ptable_group_list_add(&table, groups, COUNT, &list), 0);
+    KernelCredentials cred = *kernel_cred_initial();
+    CHECK_EQ(kernel_cred_set_group_list(&cred, list, COUNT), 0);
+    CHECK_EQ(kernel_ptable_set_cred(&table, 1, &cred), 0);
+    kernel_ptable_group_list_release(&table, list);
+    const KernelGroupList *held = &records->group_lists.lists[list - 1];
+    CHECK_EQ(held->references, 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 2, 602), 3);
+    CHECK_EQ(held->references, 3);
+    CHECK_EQ(kernel_ptable_cred_groups(&table, 3, back, COUNT), COUNT);
+    CHECK(!memcmp(back, groups, sizeof(back)));
+    CHECK_EQ(kernel_ptable_exec(&table, 2, 3, "exec"), 2); // the thread's list moves to the leader
+    CHECK_EQ(held->references, 2);
+    CHECK_EQ(kernel_ptable_cred_groups(&table, 2, back, COUNT), COUNT);
+    // setgroups back to none: the record lets the list go.
+    KernelCredentials none = *kernel_cred_initial();
+    CHECK_EQ(kernel_ptable_set_cred(&table, 2, &none), 0);
+    CHECK_EQ(held->references, 1);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored_records = read_payload(payload.data, payload.size,
+                                                    kernel_snapshot_process_table_version(records), &error);
+    CHECK_EQ(error, 0);
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, restored_records, NULL, NULL);
+    memset(back, 0, sizeof(back));
+    CHECK_EQ(kernel_ptable_cred_groups(&restored, 1, back, COUNT), COUNT);
+    CHECK(!memcmp(back, groups, sizeof(back)));
+    CHECK_EQ(kernel_ptable_cred_groups(&restored, 2, back, COUNT), 0);
+    free(restored_records);
+    free(stream.data);
+    free(records);
+}
+
 int main(void) {
     check_version_8();
     check_version_7();
     check_darwin_process_state(0);
     check_darwin_process_state(1);
     check_oom_adjustment();
+    check_limits();
+    check_limits_zero();
     check_version_1();
+    check_group_lists();
     check_version_0(2);
     check_version_0(3);
     return check_result();

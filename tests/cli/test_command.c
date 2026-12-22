@@ -371,10 +371,11 @@ static void test_environment(void) {
     free(env.items);
     spec.gui = "";
     CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
-    CHECK_EQ(env.count, 6);
-    if (env.count == 6) {
+    CHECK_EQ(env.count, 7);
+    if (env.count == 7) {
         CHECK_STR(env.items[4], "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
         CHECK_STR(env.items[5], "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+        CHECK_STR(env.items[6], "DISPLAY=:0");
     }
     free(env.items);
     spec.gui = NULL;
@@ -471,6 +472,33 @@ static void test_host(void) {
     RunHost bridge_host = full_host;
     bridge_host.gui_host = true;
     CHECK_HOST(parse("run", "--gui=host", "--root", "/srv", "/bin/true", NULL), &bridge_host, "");
+    // An instance's screen (--gui=screen=WxH, core/instance/screen.h) where the host can show one.
+    CHECK_HOST(parse("run", "--gui=screen=720x1280,wayland=off", "--root", "/srv", "/bin/true", NULL), &full_host,
+               "--gui=screen: is not available");
+    RunHost screen_host = full_host;
+    screen_host.gui_screen = true;
+    CHECK_HOST(parse("run", "--gui=headless,screen=720x1280,wayland=off", "--root", "/srv", "/bin/true", NULL),
+               &screen_host, "");
+    CHECK_HOST(parse("run", "--gui=screen=720", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=screen: takes WIDTHxHEIGHT");
+    CHECK_HOST(parse("run", "--gui=screen=0x10", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=screen: takes WIDTHxHEIGHT");
+    CHECK_HOST(parse("run", "--gui=wayland=maybe", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=wayland: is on or off");
+    CHECK_HOST(parse("run", "--gui=headless,host", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui: names more than one display");
+    CHECK_HOST(parse("run", "--gui=colour=red", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui: unknown setting colour");
+    RunGui gui;
+    char why[128];
+    CHECK_EQ(run_gui_parse("headless,screen=64x48,wayland=off", &gui, why, sizeof(why)), 0);
+    CHECK_STR(gui.display, "headless");
+    CHECK_EQ(gui.screen_width, 64u);
+    CHECK_EQ(gui.screen_height, 48u);
+    CHECK_EQ(gui.wayland, false);
+    CHECK_EQ(run_gui_parse("", &gui, why, sizeof(why)), 0);
+    CHECK_EQ(gui.wayland, true);
+    CHECK_EQ(gui.screen_width, 0u);
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
     CHECK_HOST(parse("run", "--serial", "COM7", "/dev/ttyUSB0", "--root", "/srv", "/bin/true", NULL), &bare_host,
                "--serial: is not available");
@@ -700,11 +728,22 @@ static void test_compile_and_others(void) {
 
 static const DebugOptionInfo engine_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when the process ends"},
-    {"shadow-banks", "N", "how many banks of translated code a thread may hold"},
+    {"shadow-banks", "FILE", "any text"}, // for debug_option_decimal's cases below
+    {"banks", "COUNT[:BYTES]", "banks of translated code, of BYTES each"},
+    {"window", "linear[:GIB]|chunked[:ARENA_GIB[:SHIFT]]", "a guest window"},
+    {"jit", "[N]", "a threshold, or the default"},
+    {"out", "PATH", "where to write"},
+    {"gdb", "PORT", "serve a debugger"},
+    {"vcpus", "N", "processors"},
+    {"limit", "BYTES", "bytes of translated code"},
+    {"aot", "off|stats", "the code made ahead of time"},
+    {"engine", "jit|threaded-only", "the engine"},
+    {"tap", "X,Y", "a point"},
     {NULL, NULL, NULL},
 };
 static const DebugOptionInfo host_options[] = {
     {"no-seccomp", NULL, "run without the system call filter"},
+    {"engine", "hv", "the host's engine"}, // a key two layers declare
     {NULL, NULL, NULL},
 };
 static const DebugOptionInfo *const tables[] = {engine_options, host_options, NULL};
@@ -732,8 +771,75 @@ static void test_debug_options(void) {
     CHECK_STR(debug_options_set(empty_value, 1, tables), "shadow-banks=");
     CHECK_STR(debug_option("shadow-banks"), "8");
 
+    // A number: whole and decimal, within its range, or refused (--debug jit-budget=MIB).
+    unsigned long long n = 7;
+    CHECK_EQ(debug_option_decimal("shadow-stats", 0, 10, &n), -1); // set without a value
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 8, &n), 1);
+    CHECK_EQ(n, 8);
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 7, &n), -1);
+    CHECK_EQ(debug_option_decimal("shadow-banks", 9, 100, &n), -1);
+    CHECK_EQ(n, 8);
+    static const char *const numbers[][2] = {
+        {"shadow-banks=0", "0"}, {"shadow-banks=4096", "4096"}, {"shadow-banks=0064", "64"},
+        {"shadow-banks=4097", NULL}, {"shadow-banks=-1", NULL}, {"shadow-banks=+4", NULL},
+        {"shadow-banks= 4", NULL}, {"shadow-banks=4 ", NULL}, {"shadow-banks=0x10", NULL},
+        {"shadow-banks=4M", NULL}, {"shadow-banks=1.5", NULL},
+        {"shadow-banks=18446744073709551617", NULL}, {"shadow-banks=99999999999999999999999", NULL},
+    };
+    for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) {
+        CHECK(!debug_options_set(&numbers[i][0], 1, tables));
+        n = 7;
+        int got = debug_option_decimal("shadow-banks", 0, 4096, &n);
+        if (numbers[i][1]) {
+            CHECK_EQ(got, 1);
+            CHECK_EQ(n, strtoull(numbers[i][1], NULL, 10));
+        } else {
+            CHECK_EQ(got, -1);
+            CHECK_EQ(n, 7);
+        }
+    }
+    static const char *const huge[] = {"shadow-banks=18446744073709551615"};
+    CHECK(!debug_options_set(huge, 1, tables));
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, UINT64_MAX, &n), 1);
+    CHECK_EQ(n, UINT64_MAX);
+
+    // A value its declaration says what it is of is checked as it is set (debug_options.h).
+    static const char *const typed[][2] = {
+        {"gdb=1", "ok"}, {"gdb=65535", "ok"}, {"gdb=1234", "ok"}, {"gdb=0", NULL}, {"gdb=65536", NULL},
+        {"gdb=99999999", NULL}, {"gdb=abc", NULL}, {"gdb=0x10", NULL}, {"gdb=-1", NULL}, {"gdb= 80", NULL},
+        {"vcpus=0", "ok"}, {"vcpus=18446744073709551615", "ok"}, {"vcpus=18446744073709551616", NULL},
+        {"vcpus=4x", NULL}, {"vcpus=+4", NULL},
+        {"limit=33554432", "ok"}, {"limit=0x2000000", "ok"}, {"limit=0X2000000", "ok"}, {"limit=0", "ok"},
+        {"limit=0755", "ok"}, {"limit=08", NULL}, {"limit=0x", NULL}, {"limit=abc", NULL}, {"limit=32M", NULL},
+        {"limit=-1", NULL}, {"limit=0x1ffffffffffffffff", NULL},
+        {"aot=off", "ok"}, {"aot=stats", "ok"}, {"aot=bogus", NULL}, {"aot=of", NULL}, {"aot=offf", NULL},
+        {"aot=off|stats", NULL}, {"aot=OFF", NULL},
+        {"engine=jit", "ok"}, {"engine=threaded-only", "ok"}, {"engine=hv", "ok"}, {"engine=threaded", NULL},
+        // Formats with brackets, several alternatives, a text, a value that may be left out.
+        {"banks=4", "ok"}, {"banks=4:65536", "ok"}, {"banks=4:0x10000", "ok"}, {"banks=abc", NULL},
+        {"banks=0x4", NULL}, {"banks=4:", NULL}, {"banks=:65536", NULL}, {"banks=4:65536:1", NULL},
+        {"banks=4:6553x", NULL}, {"banks=4;65536", NULL},
+        {"window=linear", "ok"}, {"window=linear:64", "ok"}, {"window=chunked", "ok"}, {"window=chunked:64", "ok"},
+        {"window=chunked:64:30", "ok"}, {"window=bogus", NULL}, {"window=linear:abc", NULL},
+        {"window=linear:64:30", NULL}, {"window=linear:", NULL}, {"window=linearx", NULL}, {"window=chunk", NULL},
+        {"window=chunked:64:", NULL}, {"window=chunked::30", NULL}, {"window=LINEAR", NULL},
+        {"window=linear|chunked", NULL}, {"window=linear[:GIB]", NULL},
+        {"jit", "ok"}, {"jit=32", "ok"}, {"jit=", NULL}, {"jit=x", NULL},
+        {"out=/tmp/a:b c", "ok"}, {"out", NULL}, {"out=", NULL},
+        // Two numbers with a comma between them (--debug gui-tap=X,Y).
+        {"tap=10,20", "ok"}, {"tap=0,0", "ok"}, {"tap=10", NULL}, {"tap=10,", NULL}, {"tap=,20", NULL},
+        {"tap=10,20,30", NULL}, {"tap=10:20", NULL}, {"tap=1.5,2", NULL}, {"tap=-1,2", NULL},
+    };
+    for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i) {
+        const char *refused = debug_options_set(&typed[i][0], 1, tables);
+        if (typed[i][1]) CHECK(!refused);
+        else CHECK_STR(refused, typed[i][0]);
+    }
+
     CHECK(!debug_options_set(NULL, 0, tables));
     CHECK(!debug_option("shadow-stats"));
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 10, &n), 0);
+    CHECK_EQ(n, UINT64_MAX);
 }
 
 static void test_boot_darwin(void) {

@@ -469,9 +469,14 @@ static int hostfs_snapshot(void *fs, KernelFsSnapshot *out) {
     KernelHostfs *h = of(fs);
     return lower_ops(h)->snapshot(h->fs, out);
 }
-static int hostfs_set_dir_attribute(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value) {
+static int hostfs_set_dir_attribute(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value,
+                                    const char *label) {
     KernelHostfs *h = of(fs);
-    return lower_ops(h)->set_dir_attribute(h->fs, dir, attribute, value);
+    return lower_ops(h)->set_dir_attribute(h->fs, dir, attribute, value, label);
+}
+static int hostfs_set_file_flags(void *fs, KernelFsNode dir, const char *path, uint32_t value, int nofollow) {
+    KernelHostfs *h = of(fs);
+    return lower_ops(h)->set_file_flags(h->fs, dir, path, value, nofollow);
 }
 
 #define TAKE(member) .member = lower->ops->member ? hostfs_##member : NULL
@@ -483,7 +488,7 @@ void kernel_hostfs_init(KernelHostfs *hostfs, const KernelHostfsLower *lower, vo
             TAKE(open), TAKE(open_exclusive), TAKE(stat), TAKE(open_whole), TAKE(stat_whole), TAKE(lookup),
             TAKE(lookup_identity), TAKE(list_small), TAKE(cache_policy),
             TAKE(revalidate), TAKE(statfs), .statfs_needs_server = lower->ops->statfs_needs_server, TAKE(readlink), TAKE(mkdir), TAKE(unlink), TAKE(rename), TAKE(link),
-            TAKE(symlink), TAKE(link_file), TAKE(chmod), TAKE(chown), TAKE(utimens), TAKE(set_dir_attribute), TAKE(describe), TAKE(node_of),
+            TAKE(symlink), TAKE(link_file), TAKE(chmod), TAKE(chown), TAKE(utimens), TAKE(set_dir_attribute), TAKE(set_file_flags), TAKE(describe), TAKE(node_of),
             TAKE(node_release), TAKE(owns), TAKE(adopt), TAKE(adopt_description), TAKE(describe_file),
             TAKE(tmpfile), TAKE(getxattr), TAKE(setxattr), TAKE(listxattr), TAKE(removexattr), TAKE(access),
             TAKE(decides_permissions), TAKE(snapshot),

@@ -11,7 +11,8 @@
 # on after the site is built again (refactor/39-terminals.md, section 6.3).
 #
 #   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]]
-#       [--repo https://URL] [--single-file OUT.html] ROOTFS OUT_DIR
+#       [--repo https://URL] [--aot-opt default|aggressive|max] [--wasm-opt PATH]
+#       [--single-file OUT.html] ROOTFS OUT_DIR
 #
 # --sdk DIR takes a prebuilt @vmia/runtime installation, skipping Zig and offline AOT.
 # Single-file HTML needs the source build.
@@ -35,6 +36,8 @@ relay=
 ticket=
 repo=https://github.com/beordle/vmia
 single_file=
+aot_opt=default
+wasm_opt=
 while [ "$#" -gt 0 ]; do
     case "${1:-}" in
         --wisp)
@@ -69,11 +72,29 @@ while [ "$#" -gt 0 ]; do
             single_file=$2
             shift 2
             ;;
+        --aot-opt)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --aot-opt requires default|aggressive|max' >&2; exit 2; }
+            aot_opt=$2
+            shift 2
+            ;;
+        --aot-opt=*)
+            aot_opt=${1#--aot-opt=}
+            shift
+            ;;
+        --wasm-opt)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --wasm-opt requires a path' >&2; exit 2; }
+            wasm_opt=$2
+            shift 2
+            ;;
         *) break ;;
     esac
 done
+case "$aot_opt" in
+    default|aggressive|max) ;;
+    *) printf 'build_web: --aot-opt takes default, aggressive, or max, not %s\n' "$aot_opt" >&2; exit 2 ;;
+esac
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--repo https://URL] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--repo https://URL] [--aot-opt default|aggressive|max] [--wasm-opt PATH] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
     exit 2
 fi
 if [ -n "$ticket" ] && [ -z "$relay" ]; then
@@ -107,8 +128,13 @@ rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
 if [ -n "$sdk" ]; then
     echo 'build_web: using packaged runtime without ahead-of-time images'
 elif "${NODE:-node}" --version >/dev/null 2>&1; then
-    sh "$runtime/tools/aot_wasm_image.sh" "$out/vmia.wasm" "$rootfs" "$out/rootfs.pack" >"$out/.build/aot.log" 2>&1 ||
-        { cat "$out/.build/aot.log" >&2; exit 1; }
+    if [ -n "$wasm_opt" ]; then
+        sh "$runtime/tools/aot_wasm_image.sh" --opt "$aot_opt" --wasm-opt "$wasm_opt" "$out/vmia.wasm" "$rootfs" "$out/rootfs.pack" >"$out/.build/aot.log" 2>&1 ||
+            { cat "$out/.build/aot.log" >&2; exit 1; }
+    else
+        sh "$runtime/tools/aot_wasm_image.sh" --opt "$aot_opt" "$out/vmia.wasm" "$rootfs" "$out/rootfs.pack" >"$out/.build/aot.log" 2>&1 ||
+            { cat "$out/.build/aot.log" >&2; exit 1; }
+    fi
     tail -n 1 "$out/.build/aot.log"
     # The manifest the page reads first: the digests of the index and of each module, so that what
     # it kept of them needs no fetch (embed/web/worker.mjs).
@@ -124,8 +150,8 @@ else
 fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
-    "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/audio.mjs" \
-    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
+    "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/glsl2wgsl.wasm" "$runtime/embed/web/audio.mjs" \
+    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/installer.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
 # The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them
 # (curl -fsSL https://play.wisp.me/install.sh | sh); they download from GitHub Releases.
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"

@@ -391,17 +391,17 @@ const KernelDarwinIdentity *darwin_device_identity(const KernelDarwinDevices *de
     return dev && dev->identity.platform_string[0] ? &dev->identity : &default_identity;
 }
 
-static const char darwin_platform_compatible[] = "J314cAP\0VirtualMac2,1\0AppleARM";
+static const char platform_compatible[] = "J375cAP\0Mac13,1\0AppleARM";
 
 static const DarwinIOProperty darwin_dev_platform_props[] = {
     {"model", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
-    {"target-type", "J314c", DARWIN_IO_PROPERTY_DATA, sizeof("J314c")},
-    {"compatible", darwin_platform_compatible, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_platform_compatible)},
-    {"board-id", "Mac-VMIA", DARWIN_IO_PROPERTY_DATA, sizeof("Mac-VMIA")},
-    {"product-name", "VMIA Virtual Mac", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual Mac") - 1},
+    {"target-type", DARWIN_PLATFORM_TARGET_TYPE, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_TARGET_TYPE)},
+    {"compatible", platform_compatible, DARWIN_IO_PROPERTY_DATA, sizeof(platform_compatible)},
+    {"manufacturer", "Apple Inc.", DARWIN_IO_PROPERTY_DATA, sizeof("Apple Inc.")},
+    {"product-name", "Mac Studio", DARWIN_IO_PROPERTY_STRING, sizeof("Mac Studio") - 1},
     {"IOPlatformUUID", default_identity.platform_string, DARWIN_IO_PROPERTY_STRING,
      sizeof(default_identity.platform_string) - 1},
-    {"IOPlatformSerialNumber", "VMIA00000001", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA00000001") - 1},
+    {"IOPlatformSerialNumber", "C02VM0000001", DARWIN_IO_PROPERTY_STRING, sizeof("C02VM0000001") - 1},
 };
 
 DarwinDevicePropertyTable darwin_device_platform_properties(void) {
@@ -641,7 +641,7 @@ int darwin_device_smc_conforms(const char *class_name) {
            !strcmp(class_name, "OSObject");
 }
 
-// Standard 80-byte AppleSMCClient SMCKeyData_t structure (matches macOS IOKit ABI).
+// AppleSMCClient SMCKeyData_t structure (80-byte legacy V1 header + up to 120 bytes payload = 168 bytes on macOS 26 libSMC.dylib).
 typedef struct {
     uint8_t major;
     uint8_t minor;
@@ -673,12 +673,14 @@ typedef struct {
     uint8_t status;
     uint8_t data8;
     uint32_t data32;
-    uint8_t bytes[32];
+    uint8_t bytes[120];
 } SMCKeyData;
 
-_Static_assert(sizeof(SMCKeyData) == 80, "AppleSMCClient SMCKeyData_t size");
+_Static_assert(sizeof(SMCKeyData) == 168, "AppleSMCClient SMCKeyData_t size");
 
 enum {
+    SMC_KEY_DATA_LEGACY_SIZE = 80,
+
     SMC_SELECTOR_OPEN = 0,
     SMC_SELECTOR_CLOSE = 1,
     SMC_SELECTOR_HANDLE_YPC_EVENT = 2,
@@ -690,6 +692,8 @@ enum {
 
     SMC_RESULT_OK = 0x00,
     SMC_RESULT_KEY_NOT_FOUND = 0x84,
+    // libSMC.dylib :: SMCGetKeyFromIndex maps out.result == 0xb8 to return code -4 (end of key table).
+    SMC_RESULT_INDEX_OUT_OF_RANGE = 0xb8,
 };
 
 #define SMC_FOURCC(a, b, c, d) \
@@ -758,12 +762,15 @@ uint32_t darwin_device_smc_call_method(KernelDarwinDevices *dev, const DarwinIOM
     }
 
     if (method->selector == SMC_SELECTOR_HANDLE_YPC_EVENT) {
-        if (method->input_size < sizeof(SMCKeyData) || !method->input ||
-            !out_struct || out_struct_cap < sizeof(SMCKeyData) || method->output_size < sizeof(SMCKeyData)) {
+        if (method->input_size < SMC_KEY_DATA_LEGACY_SIZE || !method->input ||
+            !out_struct || out_struct_cap < SMC_KEY_DATA_LEGACY_SIZE ||
+            method->output_size < SMC_KEY_DATA_LEGACY_SIZE) {
             return DARWIN_IO_RETURN_BAD_ARGUMENT;
         }
         SMCKeyData in, out;
-        memcpy(&in, method->input, sizeof(in));
+        memset(&in, 0, sizeof(in));
+        size_t in_copy = method->input_size < sizeof(in) ? method->input_size : sizeof(in);
+        memcpy(&in, method->input, in_copy);
         memset(&out, 0, sizeof(out));
         out.key = in.key;
         out.data8 = in.data8;
@@ -775,7 +782,7 @@ uint32_t darwin_device_smc_call_method(KernelDarwinDevices *dev, const DarwinIOM
                 out.key = darwin_smc_keys[in.data32].key;
                 out.result = SMC_RESULT_OK;
             } else {
-                out.result = SMC_RESULT_KEY_NOT_FOUND;
+                out.result = SMC_RESULT_INDEX_OUT_OF_RANGE;
             }
         } else if (in.data8 == SMC_CMD_GET_KEY_INFO) {
             int idx = darwin_smc_find_key_index(in.key);
@@ -824,8 +831,11 @@ uint32_t darwin_device_smc_call_method(KernelDarwinDevices *dev, const DarwinIOM
             out.result = SMC_RESULT_OK;
         }
 
-        memcpy(out_struct, &out, sizeof(out));
-        if (out_struct_size) *out_struct_size = sizeof(out);
+        size_t out_sz = sizeof(out);
+        if (method->output_size < out_sz) out_sz = method->output_size;
+        if (out_struct_cap < out_sz) out_sz = out_struct_cap;
+        memcpy(out_struct, &out, out_sz);
+        if (out_struct_size) *out_struct_size = out_sz;
         return 0;
     }
 
@@ -1059,7 +1069,10 @@ static const DarwinIOProperty darwin_dev_media_props[] = {
     {"BSD Major", &stor_bsd_major, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_major)},
     {"BSD Minor", &stor_bsd_minor, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_minor)},
     {"BSD Unit", &stor_bsd_unit, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_unit)},
-    {"Content", "Apple_APFS", DARWIN_IO_PROPERTY_STRING, sizeof("Apple_APFS") - 1},
+    {"Content", "41504653-0000-11AA-AA11-00306543ECAC", DARWIN_IO_PROPERTY_STRING, sizeof("41504653-0000-11AA-AA11-00306543ECAC") - 1},
+    {"Content Hint", "41504653-0000-11AA-AA11-00306543ECAC", DARWIN_IO_PROPERTY_STRING, sizeof("41504653-0000-11AA-AA11-00306543ECAC") - 1},
+    {"FullName", "Macintosh HD", DARWIN_IO_PROPERTY_STRING, sizeof("Macintosh HD") - 1},
+    {"CaseSensitive", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
     {"UUID", media_uuid_string, DARWIN_IO_PROPERTY_STRING, sizeof(media_uuid_string) - 1},
     {"Size", &stor_size_bytes, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_size_bytes)},
     {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
@@ -1142,10 +1155,45 @@ static const DarwinIOProperty cons_usage_pairs[] = {
     {NULL, cons_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(cons_usage_pair) / sizeof(DarwinIOProperty)},
 };
 
+// Standard USB HID Consumer Control report descriptor (Volume, Mute, Brightness, Media Transport).
+static const uint8_t cons_report_descriptor[] = {
+    0x05, 0x0c,       // Usage Page (Consumer)
+    0x09, 0x01,       // Usage (Consumer Control)
+    0xa1, 0x01,       // Collection (Application)
+    0x15, 0x00,       // Logical Minimum (0)
+    0x25, 0x01,       // Logical Maximum (1)
+    0x75, 0x01,       // Report Size (1)
+    0x95, 0x09,       // Report Count (9)
+    0x09, 0xe9,       // Usage (Volume Increment)
+    0x09, 0xea,       // Usage (Volume Decrement)
+    0x09, 0xe2,       // Usage (Mute)
+    0x09, 0x6f,       // Usage (Display Brightness Increment)
+    0x09, 0x70,       // Usage (Display Brightness Decrement)
+    0x09, 0xcd,       // Usage (Play/Pause)
+    0x09, 0xb5,       // Usage (Scan Next Track)
+    0x09, 0xb6,       // Usage (Scan Previous Track)
+    0x09, 0xb8,       // Usage (Eject)
+    0x81, 0x02,       // Input (Data, Var, Abs)
+    0x75, 0x07,       // Report Size (7)
+    0x95, 0x01,       // Report Count (1)
+    0x81, 0x01,       // Input (Const, Padding)
+    0xc0,             // End Collection
+};
+
+static const DarwinIOProperty cons_plugin_types[] = {
+    {"0B842ADD-C395-4352-95F6-6585EB515623", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"7DDEECA8-A7B4-11DA-8A0E-0014519758EF", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"FA12FA38-6F1A-11D4-BA0C-0005028F18D5", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+};
+
 static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
     {"IOClass", "VMIAConsumerHID", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAConsumerHID") - 1},
     {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
     {"LocationID", &cons_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_location_id)},
+    {"ReportDescriptor", cons_report_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(cons_report_descriptor)},
     {"PrimaryUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
     {"PrimaryUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
     {"VendorID", &cons_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_vendor)},
@@ -1159,6 +1207,8 @@ static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
      sizeof(cons_usage_pairs) / sizeof(DarwinIOProperty)},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
+    {"IOCFPlugInTypes", cons_plugin_types, DARWIN_IO_PROPERTY_DICT,
+     sizeof(cons_plugin_types) / sizeof(DarwinIOProperty)},
 };
 
 DarwinDevicePropertyTable darwin_device_usb_controller_properties(void) {
@@ -1268,9 +1318,11 @@ static const uint8_t chosen_manifest_hash[48] = {
     0x0d, 0xba, 0x3d, 0x60, 0x8c, 0x56, 0xfa, 0xf0, 0x92, 0x64, 0x5f, 0xe4,
 };
 static const uint64_t chosen_num_one = 1;
+static const uint8_t chosen_osenv[32] = {0};
 
 static const DarwinIOProperty darwin_dev_chosen_props[] = {
     {"name", "chosen", DARWIN_IO_PROPERTY_DATA, sizeof("chosen")},
+    {"osenvironment", chosen_osenv, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_osenv)},
     {"chip-id", chosen_chip_id, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_chip_id)},
     {"board-id", chosen_board_id, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_board_id)},
     {"chip-epoch", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
@@ -1340,9 +1392,9 @@ static const DarwinIOProperty darwin_dev_manifest_props[] = {
     {"snon", manifest_snon, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snon)},
     {"snuf", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
     {"srvn", manifest_srvn, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_srvn)},
-    {"prtp", "MacBookPro18,4", DARWIN_IO_PROPERTY_DATA, sizeof("MacBookPro18,4")},
-    {"tagt", "J314cAP", DARWIN_IO_PROPERTY_DATA, sizeof("J314cAP")},
-    {"tatp", "j314c", DARWIN_IO_PROPERTY_DATA, sizeof("j314c")},
+    {"prtp", "Mac13,1", DARWIN_IO_PROPERTY_DATA, sizeof("Mac13,1")},
+    {"tagt", "J375cAP", DARWIN_IO_PROPERTY_DATA, sizeof("J375cAP")},
+    {"tatp", "j375c", DARWIN_IO_PROPERTY_DATA, sizeof("j375c")},
     {"sdkp", "macosx", DARWIN_IO_PROPERTY_DATA, sizeof("macosx")},
     {"apmv", "26.0.1", DARWIN_IO_PROPERTY_DATA, sizeof("26.0.1")},
     {"love", "25.1.362.0.0,0", DARWIN_IO_PROPERTY_DATA, sizeof("25.1.362.0.0,0")},
@@ -1353,4 +1405,119 @@ DarwinDevicePropertyTable darwin_device_manifest_properties(void) {
         .properties = darwin_dev_manifest_props,
         .count = sizeof(darwin_dev_manifest_props) / sizeof(DarwinIOProperty),
     };
+}
+
+static const uint8_t product_id_sha1[20] = {
+    0xee, 0x74, 0xa5, 0x03, 0xe0, 0x1e, 0xd3, 0xb4, 0x2e, 0xc1,
+    0x6c, 0x63, 0xdf, 0x9b, 0xc4, 0xd6, 0x9e, 0x29, 0x3d, 0x25,
+};
+static const uint8_t product_graphics_class[8] = "APPLE7\0";
+
+static const DarwinIOProperty darwin_dev_product_props[] = {
+    {"name", "product", DARWIN_IO_PROPERTY_DATA, sizeof("product")},
+    {"product-name", "Mac Studio", DARWIN_IO_PROPERTY_DATA, sizeof("Mac Studio")},
+    {"product-description", "Mac Studio", DARWIN_IO_PROPERTY_DATA, sizeof("Mac Studio")},
+    {"product-soc-name", "Apple M1 Ultra", DARWIN_IO_PROPERTY_DATA, sizeof("Apple M1 Ultra")},
+    {"unique-model", DARWIN_PLATFORM_TARGET_TYPE, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_TARGET_TYPE)},
+    {"fdr-product-type", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
+    {"sub-product-type", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
+    {"compatible-device-fallback", "iPad13,9", DARWIN_IO_PROPERTY_DATA, sizeof("iPad13,9")},
+    {"artwork-device-idiom", "mac", DARWIN_IO_PROPERTY_DATA, sizeof("mac")},
+    {"artwork-display-gamut", "sRGB", DARWIN_IO_PROPERTY_DATA, sizeof("sRGB")},
+    {"partition-style", "macOS", DARWIN_IO_PROPERTY_DATA, sizeof("macOS")},
+    {"app-macho-architecture", "arm64", DARWIN_IO_PROPERTY_DATA, sizeof("arm64")},
+    {"graphics-featureset-class", product_graphics_class, DARWIN_IO_PROPERTY_DATA, sizeof("APPLE7")},
+    {"graphics-featureset-fallbacks", "APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0",
+     DARWIN_IO_PROPERTY_DATA, sizeof("APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0")},
+    {"product-id", product_id_sha1, DARWIN_IO_PROPERTY_DATA, sizeof(product_id_sha1)},
+    {"has-exclaves", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"exclaves-enabled", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"allow-hactivation", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"ephemeral-data-mode", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"single-stage-boot", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"dual-iboot-support", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"public-key-accelerator", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"has-virtualization", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+};
+
+DarwinDevicePropertyTable darwin_device_product_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_product_props,
+        .count = sizeof(darwin_dev_product_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+static const uint8_t asmb_hrlp[1] = {1};
+static const uint8_t asmb_stng[8] = {0x11, 0, 0, 0, 0, 0, 0, 0};
+
+static const DarwinIOProperty darwin_dev_asmb_props[] = {
+    {"name", "asmb", DARWIN_IO_PROPERTY_DATA, sizeof("asmb")},
+    {"lp-hrlp", asmb_hrlp, DARWIN_IO_PROPERTY_DATA, sizeof(asmb_hrlp)},
+    {"lp-stng", asmb_stng, DARWIN_IO_PROPERTY_DATA, sizeof(asmb_stng)},
+    {"lp-spih", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
+    {"lp-rpnh", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
+    {"lp-nsih", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
+    {"lp-lpnh", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
+};
+
+DarwinDevicePropertyTable darwin_device_asmb_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_asmb_props,
+        .count = sizeof(darwin_dev_asmb_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+static const uint64_t boot_policy_probe_score = 0;
+
+static const DarwinIOProperty darwin_dev_boot_policy_props[] = {
+    {"IOClass", "BootPolicy", DARWIN_IO_PROPERTY_STRING, sizeof("BootPolicy") - 1},
+    {"IOMatchCategory", "BootPolicy", DARWIN_IO_PROPERTY_STRING, sizeof("BootPolicy") - 1},
+    {"IOProviderClass", "IOResources", DARWIN_IO_PROPERTY_STRING, sizeof("IOResources") - 1},
+    {"IOResourceMatch", "IOBSD", DARWIN_IO_PROPERTY_STRING, sizeof("IOBSD") - 1},
+    {"IOUserClientClass", "BootPolicyUserClient", DARWIN_IO_PROPERTY_STRING, sizeof("BootPolicyUserClient") - 1},
+    {"CFBundleIdentifier", "com.apple.security.BootPolicy", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.security.BootPolicy") - 1},
+    {"CFBundleIdentifierKernel", "com.apple.security.BootPolicy", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.security.BootPolicy") - 1},
+    {"IOProbeScore", &boot_policy_probe_score, DARWIN_IO_PROPERTY_NUMBER, sizeof(boot_policy_probe_score)},
+};
+
+DarwinDevicePropertyTable darwin_device_boot_policy_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_boot_policy_props,
+        .count = sizeof(darwin_dev_boot_policy_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_boot_policy_conforms(const char *class_name) {
+    if (!class_name) return 0;
+    return !strcmp(class_name, "BootPolicy") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+uint32_t darwin_device_boot_policy_call_method(const DarwinIOMethod *method, size_t output_capacity,
+                                               uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size) {
+    enum {
+        BP_REQ_MAGIC = 0x42506368u,   // 'BPch' command request magic in libbootpolicy _sep_command
+        BP_REPLY_MAGIC = 0x42507268u, // 'BPrh' (BP_REQ_MAGIC + 0xf00) reply header
+        BP_ERR_UNSUPPORTED = 0x12u,   // Mapped by callers to non-fatal unsupported status
+        BP_REPLY_SIZE = 32,
+    };
+    if (!method || !out_struct || !out_struct_size || out_struct_cap < BP_REPLY_SIZE)
+        return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    *out_struct_size = 0;
+    size_t reply_cap = output_capacity ? output_capacity : method->output_size;
+    if (method->selector != 0 || method->scalar_count || method->output_scalars ||
+        method->input_size < 8 || reply_cap < BP_REPLY_SIZE)
+        return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint32_t req_magic = 0;
+    memcpy(&req_magic, method->input, sizeof(req_magic));
+    if (req_magic != BP_REQ_MAGIC) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    memset(out_struct, 0, BP_REPLY_SIZE);
+    const uint32_t hdr[2] = {BP_REPLY_MAGIC, BP_ERR_UNSUPPORTED};
+    memcpy(out_struct, hdr, sizeof(hdr));
+    *out_struct_size = BP_REPLY_SIZE;
+    return DARWIN_KERN_SUCCESS;
 }

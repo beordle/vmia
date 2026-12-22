@@ -29,7 +29,9 @@ enum { DARWIN_IFLIST_PER_INTERFACE = 180 + 60 + 104 };
 size_t darwin_device_iflist(struct Instance *instance, int family, int index, int v2, uint8_t *out);
 
 // The model reported by the virtual platform and CTL_HW.HW_TARGET.
-#define DARWIN_PLATFORM_MODEL "VMIA"
+#define DARWIN_PLATFORM_MODEL "Mac13,1"
+#define DARWIN_PLATFORM_TARGET "J375cAP"
+#define DARWIN_PLATFORM_TARGET_TYPE "J375c"
 
 // Static property tables for each modeled device.
 DarwinDevicePropertyTable darwin_device_platform_properties(void);
@@ -108,5 +110,15 @@ int darwin_device_chosen_conforms(const char *class_name);
 
 // Virtual Apple Silicon IODeviceTree:/chosen/manifest-properties node (Image4 AP manifest tags).
 DarwinDevicePropertyTable darwin_device_manifest_properties(void);
+
+// Virtual Apple Silicon IODeviceTree:/product and IODeviceTree:/chosen/asmb nodes.
+DarwinDevicePropertyTable darwin_device_product_properties(void);
+DarwinDevicePropertyTable darwin_device_asmb_properties(void);
+
+// Virtual BootPolicy IOResources service (BootPolicyUserClient SEP mailbox).
+DarwinDevicePropertyTable darwin_device_boot_policy_properties(void);
+int darwin_device_boot_policy_conforms(const char *class_name);
+uint32_t darwin_device_boot_policy_call_method(const DarwinIOMethod *method, size_t output_capacity,
+                                               uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size);
 
 #endif

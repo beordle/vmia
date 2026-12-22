@@ -55,6 +55,51 @@ static int unavailable(char *message, size_t capacity, const char *setting) {
     return refuse(message, capacity, setting, "is not available on this host yet");
 }
 
+int run_gui_parse(const char *gui, RunGui *out, char *message, size_t capacity) {
+    *out = (RunGui){.wayland = gui != NULL};
+    if (!gui) return 0;
+    const char *at = gui;
+    while (*at) {
+        size_t length = strcspn(at, ",");
+        char item[64];
+        if (length >= sizeof(item)) return refuse(message, capacity, "--gui", "a setting is too long");
+        memcpy(item, at, length);
+        item[length] = 0;
+        at += length + (at[length] == ',');
+        char *value = strchr(item, '=');
+        if (!value) {
+            if (!*item) continue;
+            if (out->display[0] || length >= sizeof(out->display))
+                return refuse(message, capacity, "--gui", "names more than one display");
+            memcpy(out->display, item, length + 1);
+            continue;
+        }
+        *value++ = 0;
+        if (!strcmp(item, "screen")) {
+            char *end;
+            unsigned long width = strtoul(value, &end, 10), height = 0;
+            if (end != value && *end == 'x') {
+                const char *second = end + 1;
+                height = strtoul(second, &end, 10);
+                if (end == second) height = 0;
+            }
+            if (*end || !width || !height || width > 8192 || height > 8192)
+                return refuse(message, capacity, "--gui=screen", "takes WIDTHxHEIGHT, each 1 to 8192");
+            out->screen_width = (uint32_t)width;
+            out->screen_height = (uint32_t)height;
+        } else if (!strcmp(item, "wayland")) {
+            if (strcmp(value, "on") && strcmp(value, "off"))
+                return refuse(message, capacity, "--gui=wayland", "is on or off");
+            out->wayland = !strcmp(value, "on");
+        } else {
+            snprintf(message, capacity, "--gui: unknown setting %s", item);
+            return -1;
+        }
+    }
+    if (!strcmp(out->display, "host")) out->wayland = false;
+    return 0;
+}
+
 int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity) {
     char text[160];
     if (spec->standby && (!spec->handoff || !spec->restore || spec->detach || spec->tty || spec->interactive))
@@ -86,6 +131,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
     if (spec->gui && !strcmp(spec->gui, "host") && !host->gui_host)
         return refuse(message, capacity, "--gui=host", "host display bridge is only available on macOS");
+    RunGui gui;
+    if (run_gui_parse(spec->gui, &gui, message, capacity)) return -1;
+    if (gui.screen_width && !host->gui_screen) return unavailable(message, capacity, "--gui=screen");
     if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
@@ -181,9 +229,12 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
         const char *term = lookup(caller, "TERM");
         if (term && !failed) failed = set(out, term);
     }
-    if (spec->gui && strcmp(spec->gui, "host") && !failed) {
+    RunGui gui;
+    char ignored[8];
+    if (spec->gui && !run_gui_parse(spec->gui, &gui, ignored, sizeof(ignored)) && gui.wayland && !failed) {
         failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
         if (!failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+        if (!failed) failed = set(out, "DISPLAY=:0");
     }
     if (spec->gpu && !failed) failed = set(out, "LD_LIBRARY_PATH=/usr/lib/vmia");
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {

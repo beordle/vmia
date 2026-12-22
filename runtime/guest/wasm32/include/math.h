@@ -30,6 +30,13 @@ extern "C" {
 #define M_SQRT1_2  0.70710678118654752440
 #endif
 
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_ZERO      2
+#define FP_SUBNORMAL 3
+#define FP_NORMAL    4
+#define fpclassify(x) __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x)
+
 #define isnan(x)    __builtin_isnan(x)
 #define isinf(x)    __builtin_isinf(x)
 #define isfinite(x) __builtin_isfinite(x)
@@ -43,6 +50,15 @@ double ceil(double x);
 float ceilf(float x);
 double round(double x);
 float roundf(float x);
+long lround(double x);
+long lroundf(float x);
+double rint(double x);
+float rintf(float x);
+double nearbyint(double x);
+float nearbyintf(float x);
+long lrint(double x);
+long lrintf(float x);
+long long llrint(double x);
 double trunc(double x);
 float truncf(float x);
 double fmod(double x, double y);
@@ -53,6 +69,8 @@ double pow(double x, double y);
 float powf(float x, float y);
 double exp(double x);
 float expf(float x);
+double exp2(double x);
+float exp2f(float x);
 double log(double x);
 float logf(float x);
 double log10(double x);
@@ -99,6 +117,21 @@ double atanh(double x);
 double expm1(double x);
 double log1p(double x);
 double cbrt(double x);
+double fma(double x, double y, double z);
+float fmaf(float x, float y, float z);
+double erf(double x);
+double erfc(double x);
+double lgamma(double x);
+double tgamma(double x);
+double nextafter(double x, double y);
+float nextafterf(float x, float y);
+double remainder(double x, double y);
+double remquo(double x, double y, int *quo);
+double scalbn(double x, int n);
+int ilogb(double x);
+double logb(double x);
+double nan(const char *tagp);
+float nanf(const char *tagp);
 
 #ifdef __cplusplus
 }

@@ -1246,8 +1246,17 @@ static void robust_futex_died(KernelFutexWords *words, const GuestMemory *memory
     }
 }
 
+// A word of a robust list: a pointer, or futex_offset (signed), `bytes` wide. 0, or -1 (a fault).
+static int robust_word(const GuestMemory *memory, uint64_t address, size_t bytes, int sign, uint64_t *out) {
+    if (bytes == 8) return guest_copy_in(memory, address, out, 8) ? -1 : 0;
+    uint32_t narrow;
+    if (guest_copy_in(memory, address, &narrow, 4)) return -1;
+    *out = sign ? (uint64_t)(int64_t)(int32_t)narrow : narrow;
+    return 0;
+}
+
 void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *memory, uint64_t head_addr,
-                                   uint32_t tid) {
+                                   uint32_t tid, size_t pointer_bytes) {
     enum { ROBUST_LIST_LIMIT = 2048 };
     struct {
         uint64_t list_next;
@@ -1255,7 +1264,13 @@ void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *m
         uint64_t list_op_pending;
     } head;
     tid &= KERNEL_FUTEX_TID_MASK;
-    if (!head_addr || !tid || (head_addr & 7u) || guest_copy_in(memory, head_addr, &head, sizeof(head))) return;
+    size_t w = pointer_bytes == 4 ? 4 : 8;
+    uint64_t offset;
+    if (!head_addr || !tid || (head_addr & (w - 1)) || robust_word(memory, head_addr, w, 0, &head.list_next) ||
+        robust_word(memory, head_addr + w, w, 1, &offset) ||
+        robust_word(memory, head_addr + 2 * w, w, 0, &head.list_op_pending))
+        return;
+    head.futex_offset = (int64_t)offset;
     // Each entry's low bit says whether its futex is a PI one.
     uint64_t pending = head.list_op_pending & ~UINT64_C(1);
     uint64_t entry_raw = head.list_next;
@@ -1263,7 +1278,7 @@ void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *m
         uint64_t entry = entry_raw & ~UINT64_C(1);
         if (!entry || entry == head_addr) break;
         uint64_t next_raw;
-        if (guest_copy_in(memory, entry, &next_raw, sizeof(next_raw))) break;
+        if (robust_word(memory, entry, w, 0, &next_raw)) break;
         // The pending entry, which may or may not be on the list yet, is handled last.
         if (entry != pending)
             robust_futex_died(words, memory, (uint64_t)((int64_t)entry + head.futex_offset), tid, (int)(entry_raw & 1u), 0);
@@ -1312,8 +1327,9 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     int is_wake_op = (cmd == KERNEL_FUTEX_WAKE_OP);
     if (kernel_futex_is_pi(op)) {
         KernelFutexWords words;
-        kernel_futex_table_words(&words, table, hooks, 0);
-        return kernel_futex_pi(&words, NULL, memory, args, tid, NULL);
+        kernel_futex_table_words(&words, table, hooks, 1);
+        return kernel_futex_pi(&words, kernel_current, memory, args, tid,
+                               table->shared ? table->shared->processes : NULL);
     }
     if (!is_wait && !is_wake && !is_requeue && !is_wake_op) return -LINUX_ENOSYS;
     if (realtime && cmd != KERNEL_FUTEX_WAIT_BITSET) return -LINUX_ENOSYS;

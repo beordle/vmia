@@ -17,6 +17,26 @@
 // one list.
 extern const DebugOptionInfo snapshot_session_debug_options[];
 
+// `--debug snapshot-hold`, for tests: says "snapshot-hold: waiting" on stderr and waits (10 seconds
+// at most) until the instance has a live process besides `leader_pid`. The leader calls it as a
+// snapshot begins, before it freezes its own process, so that a test can fork a process in that
+// gap deterministically (tests/linux/run.sh, snapshot-fork-before-freeze).
+void posix_snapshot_debug_hold(Instance *inst, int32_t leader_pid);
+
+// `--debug snapshot-exit-hold`, for tests: a process that ends calls it once its first thread is
+// gone (the process table has it ending, kernel_ptable_ending) and before its host process goes. It
+// says "snapshot-exit-hold: waiting" on stderr and waits (10 seconds at most) until a snapshot under
+// way lists it and the leader has decided about it, so that a test holds a member mid-exit while
+// the snapshot is taken (tests/linux/run.sh, snapshot-member-exiting).
+void posix_snapshot_debug_exit_hold(Instance *inst, int32_t pid);
+
+// `--debug snapshot-hold-ends`, for tests: a worker's thread that takes in the ends of its children
+// on its own (the Linux worker's reaper, host/linux/process_table.c) calls it before it does. While
+// a snapshot of the instance is under way it waits, as macOS's relay does, which the freeze holds
+// back in every member (quiesce_relays): a member that ends then becomes a zombie only through the
+// snapshot's own collect (kernel_ptable_collect; tests/linux/run.sh, snapshot-member-exiting-held).
+void posix_snapshot_debug_hold_ends(Instance *inst);
+
 // Collects all live guest PIDs in `inst->processes`, placing `leader_pid` at index 0.
 // Returns 0 on success, or -1 if the instance has more than SNAPSHOT_SESSION_LIMIT live processes.
 int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],

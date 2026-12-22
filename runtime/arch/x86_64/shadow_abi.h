@@ -48,7 +48,7 @@ extern uint32_t x86_darwin_state_offset;
 // it, X86_TABLE_ENTRIES bytes on. So an empty entry is 0, and the engine empties the table by
 // giving its pages back zero, without writing them (x86_shadow_reset_all), and translated code
 // finds the header with one more `lea`.
-#define X86_TABLE_BITS 16
+#define X86_TABLE_BITS 18
 // Entries for each index: a lookup probes them in turn, the most recently published first.
 #define X86_TABLE_WAYS 2
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)
@@ -107,6 +107,12 @@ extern uint32_t x86_darwin_state_offset;
 // --debug shadow-hybrid native entry and signal assembly shells (host/linux/shadow_x86_64.c).
 #define X86_HOST_FS 3488
 #define X86_IN_NATIVE_FS 3496
+// X86ThreadState.in_native_fs: FS is the worker's (0); FS is the guest's, the thread runs native
+// guest code or is on its way in or out (1); a signal's shell has made FS the worker's again for
+// the handler of a signal that interrupted native guest code (2), until the handler returns.
+#define X86_NATIVE_FS_HOST 0
+#define X86_NATIVE_FS_GUEST 1
+#define X86_NATIVE_FS_SIGNAL 2
 #define X86_HAS_FSGSBASE 3500
 #define X86_HYBRID_SAVE 3504
 // Whether the thread's guest has AMD's x87 pointers (X86ThreadState.x87_capture), and 28 bytes

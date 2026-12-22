@@ -14,6 +14,24 @@ static uint64_t capacity(MmInterval gap, uint64_t mask) {
 static void include_child(MmGapNode *root, const MmGapNode *child) {
     if (child->max_page > root->max_page) root->max_page = child->max_page;
     if (child->max_granule > root->max_granule) root->max_granule = child->max_granule;
+    root->bytes += child->bytes;
+    root->locked += child->locked;
+}
+
+// The node's own VMA in its sums, before its children's are added.
+static void own_sums(MmGapNode *node) {
+    node->bytes = node->region.size;
+    node->locked = node->region.permissions & GUEST_LOCKED ? node->region.size : 0;
+}
+
+void mm_refresh_sums(MmGapNode *node) {
+    if (!node) return;
+    mm_refresh_sums(node->left);
+    mm_refresh_sums(node->right);
+    own_sums(node);
+    // The maxima include the children's already: taking them again leaves them as they are.
+    if (node->left) include_child(node, node->left);
+    if (node->right) include_child(node, node->right);
 }
 
 typedef struct {
@@ -35,6 +53,7 @@ static MmGapNode *link_node(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNo
     root->height = 1 + (height(l) > height(r) ? height(l) : height(r));
     root->max_page = capacity(root->gap, edit.mask);
     root->max_granule = capacity(root->gap, MM_GRANULE - 1);
+    own_sums(root);
     if (l) include_child(root, l);
     if (r) include_child(root, r);
     return root;
@@ -194,10 +213,10 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
     } else connect(l, r);
     memory->region_root = concat(edit, concat(edit, prefix.before, middle), suffix.after);
     memory->region_count = gap_count(memory->region_root);
+    ++memory->region_gen;
     memory->regions = NULL;
     memory->regions_indexed = 1 | (memory->regions_indexed & REGION_REFS_MISSING);
     if (!memory->region_root) memory->regions_indexed = 1;
-    memory->region_gen = guest_memory_next_gen();
     mm_measure(MM_GAP_UPDATE, memory->region_count, 0, !l && !r);
     size_t begin = first, end = first + count + (r != NULL);
     if (dirty.low < dirty.high) {
@@ -225,7 +244,7 @@ void guest_regions_dispose(GuestMemory *memory) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
-    memory->region_gen = 0;
+    ++memory->region_gen;
 }
 
 GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
@@ -240,7 +259,7 @@ GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
-    memory->region_gen = 0;
+    ++memory->region_gen;
     memory->regions_indexed = 0;
     memory->regions = regions;
     return regions;

@@ -52,4 +52,19 @@ const GuestFdResource *kernel_fifo_inode(const GuestFdResource *end);
 int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks);
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks);
 
+// What kernel_file_transfer does: kernel_file_read's read and kernel_file_write's write, and, of a
+// pipe (KernelFileOps.pipe_peek), a peek at its front or a look for room in it (the count of bytes
+// a write may put there; `buf` and `len` unused), which wait as a read and a write.
+typedef enum {
+    KERNEL_FILE_READ,
+    KERNEL_FILE_WRITE,
+    KERNEL_FILE_PEEK,
+    KERNEL_FILE_ROOM,
+} KernelFileTransfer;
+// One transfer of `how`, waiting as kernel_file_read does where `wait`, else one try (EAGAIN): a
+// file that waits in its own operation is given KOPEN_NONBLOCK. A peek or a room of a file that is
+// no pipe is EINVAL.
+int64_t kernel_file_transfer(GuestFdResource resource, KernelFileTransfer how, void *buf, size_t len, int wait,
+                             const KernelBlockHooks *hooks);
+
 #endif

@@ -20,6 +20,7 @@ struct GuestContext {
     uint64_t xsave_features; // the components the engine saves and restores (XCR0's, at most)
     uint64_t trapno, error, cr2; // synchronous fault details for Linux's sigcontext
     uint16_t cs, ss, fs, gs;
+    uint16_t ds, es; // what IA-32's frames save; 0 where the engine has none to give (a 64-bit thread)
     int compat_mode; // the backend accepts compatibility-mode signal contexts
     uint32_t compat_tls[3][3]; // Linux i386 set_thread_area GDT entries 12..14: base, limit, flags
 };

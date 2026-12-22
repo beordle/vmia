@@ -102,13 +102,22 @@ uint32_t kernel_unix_poll(KernelUnix *unix_view, uint32_t ref);
 int kernel_unix_poll_state(KernelUnix *unix_view, uint32_t ref, uint32_t *ready,
                            uint32_t *read_generation, uint32_t *write_generation);
 
-// Socket options kept in the endpoint.
+// Socket options kept in the endpoint. The _FORCE buffers are SO_SNDBUFFORCE's and
+// SO_RCVBUFFORCE's, past net.core.wmem_max and rmem_max (the caller checks CAP_NET_ADMIN).
 enum {
     KERNEL_UNIX_OPTION_SNDBUF, KERNEL_UNIX_OPTION_RCVBUF, KERNEL_UNIX_OPTION_PASSCRED, KERNEL_UNIX_OPTION_ERROR,
     KERNEL_UNIX_OPTION_ACCEPTCONN, KERNEL_UNIX_OPTION_OUTQ, KERNEL_UNIX_OPTION_INQ, KERNEL_UNIX_OPTION_RCVLOWAT,
+    KERNEL_UNIX_OPTION_SNDBUF_FORCE, KERNEL_UNIX_OPTION_RCVBUF_FORCE,
 };
 int kernel_unix_get_option(KernelUnix *unix_view, uint32_t ref, unsigned option, int64_t *value);
 int kernel_unix_set_option(KernelUnix *unix_view, uint32_t ref, unsigned option, int64_t value);
+// The SOL_SOCKET options that are only a flag of the socket's (Linux's sock_valbool_flag and
+// sk_reuse), bit n for option n: SO_DEBUG, SO_REUSEADDR, SO_DONTROUTE, SO_BROADCAST, SO_KEEPALIVE,
+// SO_OOBINLINE, SO_NO_CHECK. AF_UNIX keeps them and does nothing else with them.
+enum { KERNEL_UNIX_SOCK_FLAGS = 1u << 1 | 1u << 2 | 1u << 5 | 1u << 6 | 1u << 9 | 1u << 10 | 1u << 11 };
+// Option `option`'s flag (one of KERNEL_UNIX_SOCK_FLAGS): what it was, then `value` set unless
+// negative. A negative errno for a closed endpoint.
+int kernel_unix_sock_flag(KernelUnix *unix_view, uint32_t ref, unsigned option, int value);
 // A non-null replacement sets the endpoint's timeout. A non-null previous reads the old one.
 int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const KernelTimeval *replacement,
                         KernelTimeval *previous);
@@ -123,7 +132,7 @@ int kernel_unix_peer_credentials(KernelUnix *unix_view, uint32_t ref, KernelUnix
 // files with its first part; otherwise the caller still owns them. -EAGAIN: *wait is the
 // reference whose wake point tells of room (its own, or a full receiver's).
 int64_t kernel_unix_send(KernelUnix *unix_view, uint32_t ref, const KernelUnixName *to, const KernelUnixIovec *vectors,
-                         size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
+                         size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
                          const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait);
 
 // What a receive found besides the bytes.
@@ -135,6 +144,7 @@ typedef struct {
     unsigned flags;           // KERNEL_UNIX_MSG_TRUNC, KERNEL_UNIX_MSG_CTRUNC
     unsigned right_count;     // files given to the caller in `rights`
     unsigned stream_boundary; // a credential change or SCM_RIGHTS ends the read, even with MSG_WAITALL
+    uint32_t low_water;       // a stream's SO_RCVLOWAT, as it was when it read (at least 1)
 } KernelUnixReceived;
 
 // recvmsg(2) into `vectors` (`total` bytes): with SO_PASSCRED a stream gathers messages while
@@ -144,13 +154,13 @@ typedef struct {
 // this process, a broker hold (to fetch; with MSG_PEEK, still the queue's too). Returns the
 // bytes, 0 at the end, or -EAGAIN (wait for its own point), or the pending error.
 int64_t kernel_unix_receive(KernelUnix *unix_view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
-                            size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
+                            size_t total, unsigned flags, KernelFileRight *rights, unsigned capacity,
                             const KernelUnixReceived *previous, KernelUnixReceived *out);
 
 // Drops a file the caller got from a receive and cannot install, or that it installed: the receipt
 // of its description goes, and a HANDLE's broker hold unless `hold_taken` (a peek leaves it to the
 // message; a fetch that took it, to the caller).
-void kernel_unix_right_drop(KernelUnix *unix_view, const KernelUnixRight *right, int hold_taken);
+void kernel_unix_right_drop(KernelUnix *unix_view, const KernelFileRight *right, int hold_taken);
 
 // Process `pid` is gone: its holds go, and what only it held closes.
 static inline void kernel_unix_process_gone(KernelUnix *unix_view, int32_t pid) {

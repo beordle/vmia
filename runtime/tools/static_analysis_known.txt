@@ -5,7 +5,6 @@
 # (runtime/refactor/55-static-analysis.md, section 4).
 
 # engine/shadow/x86_64.c is being changed by other work; its findings wait for it to land.
-runtime/engine/shadow/x86_64.c: Use of memory after it is freed [unix.Malloc]
 runtime/engine/shadow/x86_64.c: Out of bound access to memory preceding the field 'bank_filled' [alpha.security.ArrayBoundV2]
 runtime/engine/shadow/x86_64.c: Called function pointer is null (null dereference) [core.CallAndMessage]
 runtime/engine/shadow/x86_64.c: Out of bound access to memory after the end of the region [alpha.security.ArrayBoundV2]

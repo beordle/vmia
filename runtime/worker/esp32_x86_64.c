@@ -313,7 +313,7 @@ static int system_call(Esp32Thread *t) {
     }
     if (result.exited) return end_thread(t, (int)result.value);
     load_regs(t);
-    return -1;
+    return kernel_task_take_yield(task) ? KERNEL_SLICE_YIELD : -1;
 }
 
 static int safe_point(Esp32Thread *t, const int fault[2], uint64_t address) {
@@ -376,6 +376,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             call_from_regs(t);
             end = system_call(t);
         } else if (kind == X86_EXIT_TRAP) {
+            if (x86_cpu_fetch_faulted(&t->s)) x86_cpu_fetch_fault(&t->s, guest_memory_access_at(&self->space.memory, t->s.exit_info[2]));
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
             end = safe_point(t, fault, t->s.exit_info[2]);
         } else if (kind < 0) {

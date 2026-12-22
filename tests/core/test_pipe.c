@@ -1,6 +1,7 @@
 // The in-memory pipe used by hosts that cannot fork (core/event/pipe.c).
 
 #include "check.h"
+#include "instance.h"
 #include "linux_errno.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
@@ -139,7 +140,7 @@ static void check_pipe_pool(Instance *instance, GuestFdTable *files) {
 
 static void check_shared_pipe(void) {
     static KernelInstanceShared shared;
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
     local.processes.self = 1;
     local.instance.commit_reserved = commit_reserved;
@@ -246,6 +247,67 @@ static void check_local_resize(void) {
     guest_fd_table_close_all(&files);
 }
 
+static void check_fifo_pollhup(void) {
+    // 1. Local KernelFifo: POLLHUP depends on whether a writer was open since this reader opened.
+    KernelFifo *fifo = kernel_fifo_new();
+    CHECK(fifo != NULL);
+    GuestFdResource r1 = {0}, r2 = {0}, r3 = {0}, w1 = {0}, w2 = {0};
+    CHECK_EQ(kernel_fifo_open(fifo, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r1), 0);
+    // No writer has ever opened: must NOT report POLLHUP.
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), 0);
+    // Open and close a writer: r1 now sees POLLHUP | POLLRDHUP.
+    CHECK_EQ(kernel_fifo_open(fifo, KOPEN_WRONLY | KOPEN_NONBLOCK, NULL, &w1), 0);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), 0);
+    guest_resource_close(w1);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    // A reader opened after the writer closed must NOT report POLLHUP yet, while r1 still does.
+    CHECK_EQ(kernel_fifo_open(fifo, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r2), 0);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), 0);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    // A writer opens while r2 is open, r3 opens while w2 is open, then w2 closes: both r2 and r3 see POLLHUP.
+    CHECK_EQ(kernel_fifo_open(fifo, KOPEN_WRONLY | KOPEN_NONBLOCK, NULL, &w2), 0);
+    CHECK_EQ(kernel_fifo_open(fifo, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r3), 0);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), 0);
+    CHECK_EQ(r3.ops->poll_mask(r3.metadata), 0);
+    guest_resource_close(w2);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    CHECK_EQ(r3.ops->poll_mask(r3.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    guest_resource_close(r1);
+    guest_resource_close(r2);
+    guest_resource_close(r3);
+    kernel_fifo_release(fifo);
+
+    // 2. Shared instance FIFO: identical Linux semantics.
+    // A mapping of its own: a second static KernelInstanceShared would not fit in .bss beside
+    // check_shared_pipe's.
+    KernelInstanceShared *shared = test_instance_map();
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
+    KernelStat marker = {.dev = 77, .ino = 999, .mode = 0010600, .uid = PIPE_UID, .gid = PIPE_GID};
+    r1 = r2 = r3 = w1 = w2 = (GuestFdResource){0};
+    CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r1), 0);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), 0);
+    CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_WRONLY | KOPEN_NONBLOCK, NULL, &w1), 0);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), 0);
+    guest_resource_close(w1);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r2), 0);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), 0);
+    CHECK_EQ(r1.ops->poll_mask(r1.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_WRONLY | KOPEN_NONBLOCK, NULL, &w2), 0);
+    CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r3), 0);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), 0);
+    CHECK_EQ(r3.ops->poll_mask(r3.metadata), 0);
+    guest_resource_close(w2);
+    CHECK_EQ(r2.ops->poll_mask(r2.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    CHECK_EQ(r3.ops->poll_mask(r3.metadata), GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+    guest_resource_close(r1);
+    guest_resource_close(r2);
+    guest_resource_close(r3);
+    kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
+}
+
 int main(void) {
     GuestFdTable files;
     guest_fd_table_init(&files);
@@ -293,5 +355,6 @@ int main(void) {
         if (guest_fd_get(&files, fd)) CHECK_EQ(guest_fd_close(&files, fd), 0);
     check_local_resize();
     check_shared_pipe();
+    check_fifo_pollhup();
     return check_result();
 }

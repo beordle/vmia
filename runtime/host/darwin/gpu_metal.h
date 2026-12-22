@@ -10,5 +10,6 @@ int darwin_host_metal_is_idle(void *vctx);
 // to a HostMetalContext; takes ownership of both mappings/fds on success.
 void darwin_host_metal_set_fence_shm(void *vctx, void *shm_ptr, size_t shm_size, int notify_wfd);
 void darwin_host_metal_signal_fence(void *vctx, uint64_t fence);
+int darwin_host_metal_read_buffer(void *buf_obj, void *data, size_t len, size_t *out_len);
 
 #endif

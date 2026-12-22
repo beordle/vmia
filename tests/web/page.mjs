@@ -40,9 +40,13 @@
 // separated by commas, picks some): an engine that is not installed says "ENGINE: skipped: ENGINE
 // not installed". Each line names its engine and, for the shell, its mode (isolated or not).
 //
-// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
-// OUT_DIR/desktop-RENDERER.png and OUT_DIR/desktop-RENDERER-lost.png (chromium's; other engines
-// with their name before the file's).
+// The instance's screen (?gui-settings=screen=WxH,wayland=off): tests/android/screen.c's
+// framebuffer drawn on the page, the mouse a finger on its touchscreen, and two of the page's
+// touches two fingers (instanceScreen says how).
+//
+// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png,
+// OUT_DIR/desktop-RENDERER.png, OUT_DIR/desktop-RENDERER-lost.png and OUT_DIR/screen.png
+// (chromium's; other engines with their name before the file's).
 import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -337,6 +341,71 @@ async function desktop(browser, url, kind) {
   }
 }
 
+// The instance's screen (?gui-settings=screen=WxH,wayland=off, refactor/40-display.md section 8):
+// tests/android/screen.c (/usr/local/bin/android-screen in SITE_DIR's root file system) paints
+// /dev/fb0 red and blue, the page shows it in the screen's window (where a first window goes), and a
+// click there is a finger on /dev/input/event0 ("screen ok"); then, where the browser takes touches
+// (chromium's DevTools protocol), two fingers of the page's touchscreen are two slots, the second
+// staying in its slot when the first is lifted ("fingers ok").
+const RED = [0xff, 0, 0], FB_BLUE = [0, 0, 0xff];
+const SCREEN = {width: 64, height: 48};
+async function instanceScreen(browser, url) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1, hasTouch: true});
+  const settings = `&gui-settings=${encodeURIComponent(`screen=${SCREEN.width}x${SCREEN.height},wayland=off`)}`;
+  const open = async (args, name) => {
+    const page = await context.newPage();
+    await watchPolicy(page);
+    await page.goto(`${url}?gui=${encodeURIComponent(`/usr/local/bin/android-screen ${args}`)}${settings}`);
+    const box = await page.locator('#screen').boundingBox();
+    const at = (x, y) => ({x: box.x + WINDOW.x + x, y: box.y + WINDOW.y + y});
+    let left, right;
+    for (const until = Date.now() + 120000; Date.now() < until; await page.waitForTimeout(200)) {
+      const message = await workerFailed(page);
+      if (message) throw failFast(message);
+      const a = at(8, 24), b = at(SCREEN.width - 8, 24);
+      left = await pixel(page, a.x, a.y), right = await pixel(page, b.x, b.y);
+      if (near(left, RED) && near(right, FB_BLUE)) {
+        ok(`${name}: the framebuffer's red and blue on the page`);
+        return {page, at};
+      }
+    }
+    throw new Error(`the screen's window shows ${left} and ${right}, want ${RED} and ${FB_BLUE}; the terminal:\n${await screen(page)}`);
+  };
+  try {
+    const mouse = await open(`screen ${SCREEN.width} ${SCREEN.height} 10 20`, 'screen');
+    const click = mouse.at(10, 20);
+    await mouse.page.mouse.click(click.x, click.y);
+    await waitFor(mouse.page, text => /screen ok|FAIL/.test(text), 30000, 'screen ok');
+    const said = await screen(mouse.page);
+    if (/screen ok/.test(said)) ok('screen: the mouse is a finger on the touchscreen');
+    else failed('screen: the mouse is a finger on the touchscreen', said);
+    await mouse.page.screenshot({path: join(out, `${prefix()}screen.png`)});
+    await mouse.page.close();
+    if (engine !== 'chromium') return note('screen: fingers: not tried (touches are sent by chromium\'s DevTools protocol)');
+
+    const touch = await open(`fingers ${SCREEN.width} ${SCREEN.height} 10 20 40 30`, 'screen fingers');
+    const cdp = await context.newCDPSession(touch.page);
+    const a = {...touch.at(10, 20), id: 1}, b = {...touch.at(40, 30), id: 2};
+    const send = async (type, touchPoints) => {
+      await cdp.send('Input.dispatchTouchEvent', {type, touchPoints});
+      await touch.page.waitForTimeout(150);
+    };
+    await send('touchStart', [a]);
+    await send('touchStart', [a, b]);
+    // touchEnd names the points that end: a lifted while b stays, then b.
+    await send('touchEnd', [a]);
+    await send('touchEnd', [b]);
+    await waitFor(touch.page, text => /fingers ok|FAIL/.test(text), 30000, 'fingers ok');
+    const fingers = await screen(touch.page);
+    if (/fingers ok/.test(fingers)) ok('screen: two fingers of the page are two slots of the touchscreen');
+    else failed('screen: two fingers of the page are two slots of the touchscreen', fingers);
+  } catch (error) {
+    failed('screen', error.message);
+  } finally {
+    await context.close();
+  }
+}
+
 // The screen lost while the window shows: drawn again the next way, input still reaching the window.
 const NEXT = {webgpu: 'webgl2', webgl2: '2d'};
 async function screenLost(browser, url, kind) {
@@ -416,6 +485,11 @@ function nativeRestore(file, args, input, home) {
   });
 }
 
+// How a native restore ended, for a failure's message: its status, or the signal that killed it
+// (status null), and spawnSync's own error (its timeout, ETIMEDOUT) when there is one.
+const exited = r => `status ${r.status}` + (r.signal ? `, signal ${r.signal}` : '') +
+  (r.error ? `, error ${r.error.code ?? r.error.message}` : '');
+
 async function pushBackAndRestore(page, name) {
   try {
     await run(page, 'V=pushed-$((6 * 7)); umask 027');
@@ -429,7 +503,7 @@ async function pushBackAndRestore(page, name) {
     const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
     if (restored.status === 3 && line === 'restored: pushed-42 /root 0027 /dev/pts/0')
       ok(`${name}: vmia restore goes on natively (${line})`);
-    else failed(`${name}: vmia restore`, `status ${restored.status}, stdout ${JSON.stringify(restored.stdout)}, ` +
+    else failed(`${name}: vmia restore`, `${exited(restored)}, stdout ${JSON.stringify(restored.stdout)}, ` +
                 `stderr ${JSON.stringify(restored.stderr)}`);
   } catch (error) {
     failed(name, error.message);
@@ -511,7 +585,7 @@ async function saveAndLoad(page, name, home) {
       if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0' &&
           /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs-[0-9a-f]{64}\.pack/.test(restored.stderr))
         ok(`${name}: vmia restore without --root fetched the page's content-addressed pack and goes on (${Date.now() - began} ms)`);
-      else failed(`${name}: vmia restore without --root`, `status ${restored.status}, stdout ` +
+      else failed(`${name}: vmia restore without --root`, `${exited(restored)}, stdout ` +
                   `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
     } else {
       note(`${name}: native restore: no native vmia given: not tried`);
@@ -553,7 +627,7 @@ async function saveAndLoad(page, name, home) {
         if (restored.status === 0 && /^DONE$/m.test(restored.stdout) && counted(here, there))
           ok(`${name}: the counter saved here at tick ${here.at(-1)} goes on natively from tick ${there[0]} to DONE`);
         else failed(`${name}: the counter natively`, `page ${JSON.stringify(here)}, native ${JSON.stringify(there)}, ` +
-                    `status ${restored.status}, stderr ${JSON.stringify(restored.stderr)}`);
+                    `${exited(restored)}, stderr ${JSON.stringify(restored.stderr)}`);
       }
     }
 
@@ -646,7 +720,7 @@ async function shareCase(page, name, home) {
     const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
     if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0')
       ok(`${name}: vmia restore of the shared URL without --root goes on natively`);
-    else failed(`${name}: vmia restore of the shared URL`, `status ${restored.status}, stdout ` +
+    else failed(`${name}: vmia restore of the shared URL`, `${exited(restored)}, stdout ` +
                 `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
   }
 
@@ -924,6 +998,7 @@ try {
     try {
       for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
       for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
+      await instanceScreen(gpu, isolated.url);
     } finally {
       await gpu.close();
     }

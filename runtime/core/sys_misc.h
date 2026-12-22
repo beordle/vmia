@@ -17,14 +17,11 @@ static inline uint64_t kernel_free_kb(uint64_t resident) {
 int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address);
 int64_t prctl_guest(const uint64_t args[6]);
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]);
-int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]);
-int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address);
-int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]);
 // getrandom(buffer, count, flags) with Linux's semantics, from the host's generator
 // (host_random_bytes): what fits before memory the guest cannot write, at most MAX_RW_COUNT.
 int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]);
 // On the descriptors of `task`'s process (KernelProcess.files).
-int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out);
+int64_t personality_guest(KernelTask *task, uint64_t persona);
 int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags);
 int64_t inotify_init_guest(KernelTask *task, uint32_t flags);
 int64_t inotify_add_watch_guest(KernelTask *task, int fd);

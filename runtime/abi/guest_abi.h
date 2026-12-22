@@ -66,6 +66,11 @@ typedef struct GuestAbi {
     // The system call's result register.
     int64_t (*syscall_value)(const GuestContext *regs);
     void (*syscall_return)(GuestContext *regs, int64_t value);
+    // The six arguments of a system call as Linux's syscall_get_arguments reads them from the
+    // registers now (after a signal's frame, the handler's), over `args`, which holds the call's
+    // own: x86-64's rdi, rsi, rdx, r10, r8, r9; AArch64's x1 to x5, its first being orig_x0, the
+    // call's first argument still. NULL where the registers are not the guest's.
+    void (*syscall_arguments)(const GuestContext *regs, uint64_t args[6]);
     // Makes `regs` execute system call `number` again: back to the instruction, the number restored.
     void (*syscall_restart)(GuestContext *regs, uint64_t number);
     GuestRestart (*restart_kind)(uint64_t number);
@@ -81,6 +86,10 @@ typedef struct GuestAbi {
     // -EFAULT (also for state a CPU of the model would refuse to load).
     int (*signal_frame_pop)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
                             uint64_t *mask, LinuxStackT *altstack);
+    // IA-32's sigreturn (not rt_): the frame a handler without SA_SIGINFO got, which holds no
+    // alternate stack (*altstack is left alone). NULL for an ABI without one.
+    int (*signal_frame_pop_legacy)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                                   uint64_t *mask, LinuxStackT *altstack);
     // Snapshots (core/snapshot/snapshot.h): the registers as a record that does not depend on the host,
     // little-endian, with the vector state in the architecture's own layout rather than the host
     // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when
@@ -103,12 +112,29 @@ typedef struct GuestAbi {
     int (*ptrace_regs_set)(GuestContext *regs, uint64_t bases[2], int64_t *syscall, const void *in);
     void (*ptrace_fpregs_get)(const GuestContext *regs, void *out);
     int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
+    // NT_X86_XSTATE (0x202): returns the XSAVE image size written into `out` (at most `capacity`),
+    // or 0 when the ABI or CPU model has no XSTATE regset (core returns -ENODEV / -EINVAL).
+    size_t (*ptrace_xstate_get)(const GuestContext *regs, const GuestSignalLayout *layout, void *out, size_t capacity);
+    int (*ptrace_xstate_set)(GuestContext *regs, const GuestSignalLayout *layout, const void *in, size_t size);
+    // PTRACE_SINGLESTEP: with `enable` 1 sets the trap flag and returns whether it was already set;
+    // with `enable` 0 clears it. NULL when the architecture does not support single-stepping (-EIO).
+    int (*ptrace_single_step)(GuestContext *regs, int enable);
+    // PTRACE_PEEKUSER and POKEUSER of u_debugreg[index] (0..7), as Linux's ptrace_get_debugreg and
+    // ptrace_set_debugreg: `debugreg` is what the thread holds (zeroed at first), `slot[i]` the
+    // breakpoint Linux would hold for DRi (0: none). Set returns 0, -EIO (DR4, DR5) or -EINVAL (an
+    // address or a DR7 that Linux's hw_breakpoint refuses), and changes nothing when it fails.
+    uint64_t (*ptrace_debugreg_get)(const uint64_t debugreg[8], unsigned index);
+    int (*ptrace_debugreg_set)(uint64_t debugreg[8], uint8_t slot[4], unsigned index, uint64_t value);
     // ptrace's system call stops (core/task/ptrace.h). A call stopped before it runs shows its tracer
     // what Linux's shows there (syscall_entry_view: x86-64's rax is -ENOSYS, AArch64's registers are
     // as the call found them), and then runs again from its instruction as system call `number`,
     // with the registers its tracer left (syscall_rerun). audit_arch is PTRACE_GET_SYSCALL_INFO's
     // `arch` (AUDIT_ARCH_*).
     void (*syscall_entry_view)(GuestContext *regs);
+    // The other ABI a process of this machine may run (x86-64's is IA-32, IA-32's x86-64), or NULL.
+    // ptrace shows a tracee's registers as the tracer's ABI has them for PTRACE_GETREGS and PEEKUSER,
+    // and as the tracee's own for PTRACE_GETREGSET (Linux's task_user_regset_view of one or the other).
+    const struct GuestAbi *ptrace_other;
     void (*syscall_rerun)(GuestContext *regs, uint64_t number);
     uint32_t audit_arch;
 } GuestAbi;
@@ -125,6 +151,7 @@ static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t 
 }
 
 extern const GuestAbi guest_abi_x86_64;
+extern const GuestAbi guest_abi_ia32; // abi/x86_64/ia32.c, refactor/57-ia32.md
 extern const GuestAbi guest_abi_aarch64;
 
 #endif

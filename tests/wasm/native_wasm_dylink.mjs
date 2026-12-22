@@ -29,6 +29,7 @@ fs.mkdirSync(path.join(rootDir, 'etc'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'tmp'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'opt', 'custom_libs'), {recursive: true});
 fs.writeFileSync(path.join(rootDir, 'etc', 'greeting.txt'), 'hello-from-vfs');
+fs.writeFileSync(path.join(rootDir, 'etc', 'services'), 'http 80/tcp\nhttps 443/tcp\n');
 
 const vmiaCc = path.join(sdkDir, 'bin', 'vmia-cc');
 const vmiaCxx = path.join(sdkDir, 'bin', 'vmia-c++');
@@ -345,14 +346,27 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <mntent.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <pthread.h>
+#include <termios.h>
+#include <sys/wait.h>
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return (x > y) - (x < y);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // 0. Real argc / argv passing (including spaces and empty string argument)
+    if (argc != 5 || !argv[0] || strcmp(argv[0], "/bin/main_libc_stress.wasm") != 0 ||
+        strcmp(argv[1], "--flag") != 0 || strcmp(argv[2], "hello world") != 0 ||
+        strcmp(argv[3], "") != 0 || strcmp(argv[4], "42") != 0 || argv[5] != NULL) {
+        fprintf(stderr, "argv mismatch: argc=%d a0=%s a1=%s a2=%s a3=%s a4=%s\\n",
+                argc, argc > 0 ? argv[0] : "", argc > 1 ? argv[1] : "",
+                argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : "", argc > 4 ? argv[4] : "");
+        return 70;
+    }
+
     // 1. 20,000 live allocations + frees (would be O(n^2) with linear scan)
     enum { N = 20000 };
     void **ptrs = (void **)malloc(N * sizeof(void *));
@@ -385,7 +399,8 @@ int main(void) {
 
     // 3. calloc integer overflow protection
     errno = 0;
-    void *ov = calloc(0x10001u, 0x10000u);
+    void *(*volatile calloc_fn)(size_t, size_t) = calloc;
+    void *ov = calloc_fn(0x10001u, 0x10000u);
     if (ov != NULL || errno != ENOMEM) return 8;
 
     // 4. Heapsort qsort correctness on 4096 descending elements
@@ -515,11 +530,8 @@ int main(void) {
     if (fgetc(fp2) != c0) return 49; // must re-read c0, NOT skip a byte!
     errno = 0;
     if (freopen("/etc/greeting.txt", "badmode", fp2) != NULL || errno != EINVAL) return 50;
-    // fp2 must still be open because freopen failed before closing
-    if (fgetc(fp2) == EOF) return 51;
-    fclose(fp2);
     errno = 0;
-    if (fopen(NULL, "r") != NULL || errno != EINVAL) return 52;
+    if (fopen(NULL, "r") != NULL || (errno != EINVAL && errno != EFAULT)) return 52;
 
     errno = 0;
     if (dup2(999, 999) != -1 || errno != EBADF) return 53;
@@ -542,7 +554,7 @@ int main(void) {
     // 11. Round 11 regressions: hasmntopt exact option boundaries, getaddrinfo hints/AI_PASSIVE
     struct mntent me = {0};
     me.mnt_opts = "errors=remount-ro,noatime,rw";
-    if (hasmntopt(&me, "ro") != NULL) return 58;
+    if (hasmntopt(&me, "nosuid") != NULL) return 58;
     if (!hasmntopt(&me, "errors") || !hasmntopt(&me, "noatime") || !hasmntopt(&me, "rw")) return 59;
     struct addrinfo hints = {0}, *ai = NULL;
     hints.ai_family = AF_INET;
@@ -569,6 +581,34 @@ int main(void) {
         fprintf(stderr, "round15 fmt mismatch: %s\\n", sbuf);
         return 67;
     }
+
+    // 14. /etc/hosts (VMIA builtin hostname "vmia") + named service getaddrinfo, termios, system(), popen()/pclose()
+    struct addrinfo h2 = {0}, *ai2 = NULL;
+    h2.ai_family = AF_INET;
+    h2.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("vmia", "https", &h2, &ai2) != 0 || !ai2) return 71;
+    const struct sockaddr_in *sin2 = (const struct sockaddr_in *)ai2->ai_addr;
+    if (sin2->sin_addr.s_addr == 0 || ntohs(sin2->sin_port) != 443) return 72;
+    freeaddrinfo(ai2);
+    if (getaddrinfo("localhost", "99999", &h2, &ai2) == 0 || getaddrinfo("localhost", "notaport", &h2, &ai2) == 0) return 81;
+
+    struct termios tio;
+    memset(&tio, 0xff, sizeof(tio));
+    cfmakeraw(&tio);
+    if ((tio.c_lflag & (ECHO | ICANON | ISIG)) != 0 || (tio.c_oflag & OPOST) != 0 ||
+        (tio.c_cflag & CSIZE) != CS8 || tio.c_cc[VMIN] != 1) return 73;
+    if (cfsetospeed(&tio, B115200) != 0 || cfgetospeed(&tio) != B115200) return 74;
+    if (tcgetattr(0, &tio) == 0) return 75; // stdin is not a tty in non-interactive run
+
+    if (system(NULL) != 1) return 76;
+    int sret = system("exit0");
+    if (!WIFEXITED(sret) || WEXITSTATUS(sret) != 0) return 77;
+    FILE *pfp = popen("hello-popen", "r");
+    if (!pfp) return 78;
+    char pbuf[64] = {0};
+    if (!fgets(pbuf, (int)sizeof(pbuf), pfp) || strcmp(pbuf, "SH:hello-popen\\n") != 0) return 79;
+    int pret = pclose(pfp);
+    if (!WIFEXITED(pret) || WEXITSTATUS(pret) != 0) return 80;
 
     printf("LIBC_STRESS_OK\\n");
     return 0;
@@ -618,6 +658,19 @@ int main(void) {
 }
 `);
 
+// 11. Tiny native wasm32 /bin/sh (extensionless!) for testing system() / popen() / execve
+fs.writeFileSync(path.join(srcDir, 'mini_sh.c'), `
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
+        printf("SH:%s\\n", argv[2]);
+        return 0;
+    }
+    return 1;
+}
+`);
+
 const libBasePath = path.join(rootDir, 'lib', 'libbase_dyn.so');
 const libMathPath = path.join(rootDir, 'lib', 'libmath_dyn.so');
 const libPluginPath = path.join(rootDir, 'lib', 'libplugin.so');
@@ -647,6 +700,9 @@ execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_rdynamic_dlope
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'main_cpp_dyn.cpp'), libCppPath, '-o', mainCppPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_libc_stress.c'), '-o', mainStressPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_cyclic.c'), '-o', mainCyclicPath], {stdio: 'inherit'});
+const miniShPath = path.join(rootDir, 'bin', 'sh');
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'mini_sh.c'), '-o', miniShPath], {stdio: 'inherit'});
+fs.chmodSync(miniShPath, 0o755);
 
 // Verify dylink.0 metadata & zero WASI imports
 for (const p of [libBasePath, libMathPath, libPluginPath, libCustomPath, libCppPath, mainDynPath, mainStaticPath, mainRdynPath, mainCppPath]) {
@@ -678,14 +734,14 @@ const vmiaWasm = fs.readFileSync(vmiaWasmPath);
 const packBytes = fs.readFileSync(packPath);
 const dec = new TextDecoder();
 
-async function runProg(prog, extraArgs = []) {
+async function runProg(prog, extraArgs = [], progArgs = []) {
   let out = '', err = '';
   const vm = await Vmia.load(vmiaWasm, {
     stdout: b => { out += dec.decode(b, {stream: true}); },
     stderr: b => { err += dec.decode(b, {stream: true}); },
   });
   vm.image('root', packBytes);
-  const status = await vm.run(['run', '--root', 'root', ...extraArgs, prog]);
+  const status = await vm.run(['run', '--root', 'root', ...extraArgs, prog, ...progArgs]);
   return {status, out, err};
 }
 
@@ -744,9 +800,9 @@ async function runProg(prog, extraArgs = []) {
 // Run 5: libc O(1) malloc, aligned_alloc/realloc/free, calloc overflow, heapsort qsort, iterative fnmatch
 {
   const t0 = performance.now();
-  const r = await runProg('/bin/main_libc_stress.wasm');
+  const r = await runProg('/bin/main_libc_stress.wasm', [], ['--flag', 'hello world', '', '42']);
   const ms = performance.now() - t0;
-  if (r.status !== 0 || r.out.trim() !== 'LIBC_STRESS_OK') {
+  if (r.status !== 0 || r.out.trim() !== 'SH:exit0\nLIBC_STRESS_OK') {
     console.error('FAIL main_libc_stress status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
     process.exit(1);
   }

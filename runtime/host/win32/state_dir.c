@@ -20,6 +20,9 @@ InstancePathKind instance_path_kind(const char *path) {
     return attributes & FILE_ATTRIBUTE_DIRECTORY ? INSTANCE_PATH_DIRECTORY : INSTANCE_PATH_FILE;
 }
 
+// Windows keeps no mode: the guest's `/` is the standard user's without a record (nt.h).
+int instance_make_guest_root(const char *path) { return instance_make_directory(path); }
+
 int instance_make_directory(const char *path) {
     wchar_t *wide = windows_wide_from_utf8(path);
     int failed = !wide;
@@ -221,11 +224,13 @@ int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
         tree->capacity = next;
     }
 
-    PackEntry item = {.path = path, .uid = 0, .gid = 0, .order = tree->count};
+    // The pack's records keep the archive's owner, group and whole mode, set-user-ID and
+    // set-group-ID included (imagefs; refactor/15-credentials.md, section 4).
+    PackEntry item = {.path = path, .uid = entry->uid, .gid = entry->gid, .order = tree->count};
     if (entry->type == TAR_DIRECTORY) {
-        item.mode = 0040000u | (entry->mode & 01777u);
+        item.mode = 0040000u | (entry->mode & 07777u);
     } else if (entry->type == TAR_FILE) {
-        item.mode = 0100000u | (entry->mode & 01777u);
+        item.mode = 0100000u | (entry->mode & 07777u);
         item.data_off = tree->data_written;
         item.data_len = 0;
     } else if (entry->type == TAR_SYMLINK) {
@@ -247,7 +252,7 @@ int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
             free(path);
             return 0;
         }
-        item.mode = 0100000u | (entry->mode & 01777u);
+        item.mode = 0100000u | (entry->mode & 07777u);
     } else {
         free(path);
         return 0;

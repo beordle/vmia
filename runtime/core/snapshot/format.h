@@ -14,6 +14,7 @@ enum {
     REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
     REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
     REGION_DARWIN_BACKING = 7,  // shared Darwin Mach memory entry or IOSurface backing (SNAPSHOT_DARWIN_BACKINGS)
+    REGION_GPU_BACKING = 8,     // shared Virtio-GPU GEM/dma-buf backing (rebound via kernel_gpu_restore_backing)
 };
 
 int snapshot_section_supported(uint32_t type, uint32_t flags);

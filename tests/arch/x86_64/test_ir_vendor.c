@@ -16,6 +16,10 @@
 // - PUSH of a segment register in 32-bit code, as the IR front end lifts it: Intel's CPUs store the
 //   selector's 16 bits into the 32-bit slot, AMD's zero-extend it. The vendor is the model's when
 //   the block runs, not when it was lifted (lift.c, compat_push_selector).
+// - An instruction whose first 15 bytes do not end it, its 16th not fetchable: a page fault there on
+//   a CPU that fetches that byte first (an Intel Ice Lake server, family 6 model 0x6a: measured on a
+//   Xeon Platinum 8370C), #GP(0) on the others (an Emerald Rapids, AMD's); the model's signature
+//   decides when the block runs (cpu_state.c, x86_cpu_exit; tests/linux/insn_fetch.c).
 // - The shadow engine's thread of an AMD guest: a host signal's image without the pointers (an
 //   AMD host's XSAVE) gets them back from the thread state's (x86_resume_x87_pointers).
 
@@ -446,6 +450,67 @@ static void check_push_selector(void) {
     ir_block_destroy(&b);
 }
 
+// ---- The 16th byte of an instruction longer than 15 ------------------------------------------------
+
+enum { FETCH_PC = 0x2000 - 15 };
+static size_t fetch_reach; // how many bytes from FETCH_PC may be fetched
+
+static size_t prefixes_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    (void)ctx;
+    if (pc < FETCH_PC || pc >= FETCH_PC + fetch_reach) return 0;
+    size_t n = FETCH_PC + fetch_reach - pc;
+    n = n < max ? n : max;
+    memset(buf, 0x66, n); // operand-size prefixes, as many as there are
+    return n;
+}
+
+static void check_sixteenth_byte(void) {
+    static const struct {
+        GuestCpuVendor vendor;
+        uint32_t signature;
+        int fetches;
+    } cpus[] = {
+        {GUEST_CPU_VENDOR_INTEL, 0x000606a6, 1}, // Ice Lake server (Xeon Platinum 8370C)
+        {GUEST_CPU_VENDOR_INTEL, 0x000c06f2, 0}, // Emerald Rapids
+        {GUEST_CPU_VENDOR_INTEL, 0x000306c3, 0}, // Haswell, as vmia.wasm shows it: not measured
+        {GUEST_CPU_VENDOR_AMD, 0x000606a6, 0},   // AMD's, whatever the number
+        {GUEST_CPU_VENDOR_AMD, 0x00a10f11, 0},   // Zen 4 (EPYC 9V74)
+        {GUEST_CPU_VENDOR_INTEL, 0, 0},          // not recorded
+    };
+    IrInterp interp;
+    ir_interp_init(&interp);
+    IrMemory mem = {NULL, 0, 0, push_read, push_write, NULL};
+    for (int reach = 15; reach <= 16; ++reach) {
+        // One block, lifted once, run for a guest of each CPU.
+        fetch_reach = (size_t)reach;
+        IrBlock b;
+        ir_block_init(&b, &x86_ir_guest);
+        X86LiftSource src = {NULL, prefixes_fetch};
+        X86LiftOptions options = {0};
+        CHECK(!x86_lift_block(&b, FETCH_PC, &src, &options));
+        for (size_t i = 0; i < sizeof cpus / sizeof *cpus; ++i) {
+            GuestCpuModel model = model_of(cpus[i].vendor);
+            model.signature = cpus[i].signature;
+            CHECK(guest_cpu_x86_fetches_16th_byte(&model) == cpus[i].fetches);
+            static X86CpuState s;
+            X86CpuEnv env;
+            state_for(&s, &env, &model);
+            s.rip = FETCH_PC;
+            CHECK(x86_cpu_run_block(&s, &interp, &b, &mem) == X86_EXIT_TRAP);
+            if (reach == 15 && cpus[i].fetches) { // the page fault at the 16th byte
+                CHECK(x86_cpu_fetch_faulted(&s));
+                CHECK(s.exit_info[0] == 11 && s.exit_info[2] == FETCH_PC + 15 && (uint32_t)s.exit_info[3] == 14);
+            } else { // #GP(0): SIGSEGV, SI_KERNEL, no address
+                CHECK(!x86_cpu_fetch_faulted(&s));
+                CHECK(s.exit_info[0] == 11 && s.exit_info[1] == 0x80 && s.exit_info[2] == 0 &&
+                      s.exit_info[3] == 13);
+            }
+        }
+        ir_block_destroy(&b);
+    }
+    ir_interp_destroy(&interp);
+}
+
 int main(void) {
     check_dpp();
     check_x87();
@@ -453,6 +518,7 @@ int main(void) {
     check_resume();
     check_bcd();
     check_push_selector();
+    check_sixteenth_byte();
     printf("vendor rules: %s\n", check_failures ? "FAILED" : "ok");
     return check_failures != 0;
 }

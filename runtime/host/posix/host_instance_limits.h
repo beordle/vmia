@@ -19,12 +19,17 @@
 // A Mach transaction can carry a batch of surface rights and out-of-line data.
 #define HOST_CHANNEL_OBJECTS 64
 #define HOST_WAKE_DOORBELLS 4096
-#define HOST_OBJECTS 16384
-#define HOST_OBJECT_HOLDS 65536
+// Linux has no instance-wide count of open files short of fs.file-max. Wine's server keeps a memfd
+// for each section a client maps and sends it with SCM_RIGHTS, several thousand at once under
+// Chromium, each a shared tmpfs description, an object and a hold for each process that has it,
+// and a right while it is in flight (refactor/14-unix-sockets.md, "Capacities").
+#define HOST_OBJECTS 65536
+#define HOST_OBJECT_HOLDS 262144
+#define HOST_UNIX_RIGHTS 65536
 #define HOST_PIPE_ENDS 4096
 #define HOST_PIPES 2048
 #define HOST_EVENTS 4096
-#define HOST_TMPFS_DESCRIPTIONS 4096
+#define HOST_TMPFS_DESCRIPTIONS 65536
 #define HOST_INET_SOCKETS 1024
 #define HOST_BROKER_SOCKETS 1024
 #define HOST_PTY_ENDS 256

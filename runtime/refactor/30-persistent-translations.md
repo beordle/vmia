@@ -43,7 +43,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 | 文件身份 | dev、inode、大小、mtime、ctime（都到纳秒），加"稳定期"规则 | ctime 用户态改不了，`cp -p`、`tar`、包管理器设回 mtime 也会换 ctime；粒度问题由稳定期规则挡住（26-shared-images.md，`kernel_file_settled`） |
 | 防损坏 | 写临时文件再 `rename`；读时只核对头部记的总长度与 `fstat` 的大小 | `rename` 原子，读者只会看到完整的文件；不对内容取校验和 |
 | 防篡改 | 不防 | 项目负责人的决定：缓存目录归用户，能写它的人本来就能改用户的程序 |
-| 谁写 | 实例的第一个进程（guest pid 1）正常退出时（Linux：`exit_process`）；文件系统上的事（建目录、开文件、改名、删除、清扫）是 broker 的（Linux：`linux_broker_cache`，第 4.4 节） | 实例随 pid 1 结束（broker 随后杀掉其余成员，zygote 来不及做任何事），那时共享的翻译已经全了；pid 1 的 worker 有代码和索引的全部视图，但它在沙箱里，没有通往状态目录的路径 |
+| 谁写 | 实例的第一个进程（guest pid 1）正常退出时（Linux：`exit_process`），或 `vmia stop` 结束实例时（第 4.1 节）；文件系统上的事（建目录、开文件、改名、删除、清扫）是 broker 的（Linux：`linux_broker_cache`，第 4.4 节） | 实例随 pid 1 结束（broker 随后杀掉其余成员，zygote 来不及做任何事），那时共享的翻译已经全了；pid 1 的 worker 有代码和索引的全部视图，但它在沙箱里，没有通往状态目录的路径 |
 
 ## 2. 已经有的
 
@@ -90,9 +90,13 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 1. 共享开着、这个实例的索引比载入时多出至少 `X86_CACHE_GROWTH`（64）项、并且至少多出载入时的十六分之一：照旧运行的程序每次总会翻译几个块（依输入、环境、时间而走的路径），为它们重写整个文件不划算（实测 python 每次多 6–20 项，每次重写 5 MB 要几毫秒）；
 2. 没有满（`full` 未置位）；
-3. 代码总量不超过上限（默认 64 MiB，`ELFRUN_TRANSLATION_CACHE_LIMIT` 可设）：超过了就删掉这个文件，下次从空开始。这是第一版唯一的淘汰规则：一个程序的文件只会随它跑过的代码增长，到上限说明它跑的东西太多太杂，重新积累比载入一个越来越大的文件划算。
+3. 代码总量不超过整个缓存目录的预算（4.5 节）：一个文件单独就比预算大，就不存，连同旧文件删掉，下次从空开始。原来这里是每个程序一个固定上限（64 MiB），一整个安卓系统一次开机的翻译（165 MB）就超了，每次都被丢掉；现在上限是目录的，按磁盘定（4.5 节）。
 
 实例异常结束（宿主进程被杀）就不存，下次用旧文件或从空开始，都是对的。
+
+`vmia stop` 也存（Linux）。原来 broker 收到 `stop` 就在宿主上 SIGKILL pid 1，由 pid 1 结束的实例（ReDroid 的 init、一切常驻服务）从来存不下。现在 broker 把 `stop` 像其余命令一样交给第一个进程：它的控制线程先存（`ControlHost.keep`，与 `exit_process` 同一个 `keep_translations`），再答复客户端，然后像 SIGKILL 那样结束 pid 1（`stop_first`），broker 照旧随 pid 1 结束实例、以 137 返回。存的时候实例的其余进程还在跑、还在翻译，与 pid 1 先于其余成员退出时一样，共享银行的锁保证存下的是一致的一份。`stop` 必须不管 guest 在做什么都结束实例：交不过去（第一个进程还在做前一个命令）时 broker 立即杀 pid 1；交过去以后 broker 等 10 秒（`STOP_PATIENCE_NS`），pid 1 还在（冻住、卡住）就自己杀。in-process broker（`--debug window`）的 `stop_instance` 同样先存。check L 的 `shadow-cache-stop`/`shadow-cache-stopped`：带名字的实例跑一个常驻 shell，`vmia stop` 之后下一次运行采用了它存的翻译（旧的 broker 上下一次运行什么都没采用）。Windows（启动器 `TerminateJobObject`）和 macOS 的 `stop` 没有改，仍然不存。
+
+ReDroid 10（`tests/android/run_redroid_shadow.sh`，`VMIA_ANDROID_STATE` 保留状态目录）一次开机共享的翻译有 165 MB，超过默认上限，被丢掉（`too large, dropped`）；`--debug translation-cache-limit=1073741824` 时存下、下次采用 524288 项。这正是共享索引的容量（`SHADOW_SHARE_ENTRIES`，2^19）：索引满了，热启动仍翻译约 221 万次（129 万个不同的块地址），开机时间不变（15 秒）。目录有了按磁盘定的预算（4.5 节）以后预算不再是限制，但这份翻译超过共享银行的一半，热启动也几乎用不上（地址随机化），仍然不存，测量见 4.5 节。剖析里翻译本来只占实例 CPU 的约 4%（43-android-devices.md），开机的时间不在翻译上。 后来 `SHADOW_SHARE_ENTRIES` 提到 2^21（区域 64 MiB 多，Linux 和 macOS 预留 256 MiB、按需触及；Windows 整块提交，上限随之提到 128 MiB）：开机不再把索引用满（`shared_full=0`），开机时间仍是 15–16 秒，再一次说明瓶颈不在翻译。
 
 ### 4.2 写法
 
@@ -100,7 +104,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 ### 4.3 文件的位置和名字
 
-目录：`$ELFRUN_CACHE_DIR`，否则 Linux `$XDG_CACHE_HOME/vmia/translations`（默认 `~/.cache/vmia/translations`），Windows `%LOCALAPPDATA%\vmia\translations`。名字：对"构建身份、共享银行基址、worker 被要求运行的程序（命令行上的路径，原样）、`ELFRUN_ROOT`"取 64 位 FNV-1a 哈希的十六进制。名字只是分文件：程序换了内容，区域的键对不上，块自然查不到，所以不需要按程序的文件身份起名，也就不必在装载之前解析路径。启动目录里超过 30 天没被载入过的文件，由存的那个进程顺手删除（看 mtime：载入时 `utimensat` 摸一下）。
+目录：`$ELFRUN_CACHE_DIR`，否则 Linux `$XDG_CACHE_HOME/vmia/translations`（默认 `~/.cache/vmia/translations`），Windows `%LOCALAPPDATA%\vmia\translations`。名字：对"构建身份、共享银行基址、worker 被要求运行的程序（命令行上的路径，原样）、`ELFRUN_ROOT`"取 64 位 FNV-1a 哈希的十六进制。名字只是分文件：程序换了内容，区域的键对不上，块自然查不到，所以不需要按程序的文件身份起名，也就不必在装载之前解析路径。目录有一个总的预算，超过 30 天没被载入过的文件和超过预算时最久没被载入的文件由目录的主人删除（4.5 节；看 mtime：载入时 `utimensat` 摸一下）。
 
 `ELFRUN_SHADOW_SHARE=0`（不共享）时不存也不取；`ELFRUN_CACHE_DIR=`（空）关掉持久化，实例内共享照旧。
 
@@ -111,8 +115,20 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 - 进程表建好、broker 启动之前，worker 把缓存目录告诉 broker（`linux_broker_set_translation_cache`，`--debug no-translation-cache` 时是空）。
 - 第一个进程在 fork zygote、运行 guest 之前算出名字（第 4.3 节的哈希），用 `LINUX_BROKER_CACHE_OPEN` 报给 broker：只收一次，只收 pid 1 的宿主进程，名字必须是 16 位十六进制。broker 建目录、只读打开文件，把 fd 交回；没有文件答 `ENOENT`，这时照样会存。
 - 载入之后 `TAKEN`（broker 摸一下 mtime）或 `REFUSED`（不是这个构建能用的，broker 删掉）。
-- pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去并清扫目录）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过上限时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
+- pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去，再让目录合乎预算，4.5 节：这个文件单独就超过预算时也删掉它，答 `EFBIG`，跟踪里是 `too large, dropped`）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过 `--debug translation-cache-limit` 时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
 - 一个宿主进程跑整个实例时（`--debug window=...`，没有 broker 进程）同一段代码在 worker 自己里做；这时如果有 Landlock，状态目录照样打不开，缓存不取不存（没有改）。
+
+### 4.5 目录的预算
+
+缓存目录作为一个整体有预算，不是每个程序一个上限：一个程序（一整个安卓系统）可以占几百 MB，几十个小程序的文件加起来也不会无限占盘。
+
+- **预算**（`core/util/cache_budget.c`，`cache_budget_bytes`，与宿主无关）：目录可以占的空间（它的文件现在占的加上磁盘对这个用户剩下的）的十分之一，不超过 4 GiB（`CACHE_BUDGET_MOST`），不少于 64 MiB（`CACHE_BUDGET_LEAST`，原来单个文件的上限，磁盘再满也不比原来差）。把文件已占的算进去，是为了预算不随缓存长大而缩小。`--debug translation-cache-limit=BYTES` 把预算固定为 BYTES。
+- **淘汰**（`cache_budget_trim`）：先是年龄：30 天没被载入的文件、写了一半超过一天的临时文件；然后，还超过预算就按 mtime 从旧到新删，直到放得下。刚存的文件不删，除非它单独就比预算大（这时删掉它，告诉存的人）；别的实例正在写的临时文件只按年龄删。大小按磁盘上占的块算（`st_blocks`）。
+- **宿主**：只列目录、报磁盘剩余（`fstatvfs`）、按结果删。POSIX 的一份在 `host/posix/cache_directory.c`（`posix_cache_directory_trim`）：Linux 的 broker 在 `KEEP` 之后调用（4.4 节），macOS 的实例在 ir-jit 缓存目录被取用之前调用（`host/darwin/launch.c`，原来那里自己按年龄清理，临时文件一小时；现在与 Linux 同一条规则，临时文件一天）。worker 存之前只拿最大可能的预算（或固定的那个）比一下，省得写出注定被删的文件；真正的判断在目录的主人那里，因为只有它看得到目录。
+- **不超过共享银行的一半**（`shadow_cache_save`，与宿主无关）：下一个实例运行之前就把文件载入它的银行，文件占得越多，留给新翻译的越少；银行满了（`full`）各进程就退回私有翻译。所以文件的代码超过银行代码容量的一半时也算太大，不存。ReDroid 10 上量出来的：预算是目录的以后，默认设置下一次开机的 388 MB 存下了，热启动载入 1,482,110 项，但几乎用不上（冷启动翻译 1,724,864 个块，热启动反而 2,182,954 个），载入的代码又把银行（Linux 8 × 64 MiB）占满，开机中途所有进程退回私有翻译。用不上的原因：区域的键里有映射的地址（`ShadowShareRegionKey` 的 `origin`、`start`、`end`），安卓每次开机的库地址不同（ASLR），上一次的翻译对不上。加了这条以后 ReDroid 的翻译不再存（`too large, dropped`），两次开机各翻译约 175 万到 180 万个块、银行不满，与没有缓存时相同；小程序（check L 的 `shadow-cache-*`）照旧存取。让翻译跨地址可用要改区域的键和翻译器（翻译出来的代码里有客体地址），不在这一期（90-known-defects.md）。
+- **没做的**：一个文件单独超过预算时只能整份不存，没有按区域挑最常用的一部分存（要改文件格式）；Windows 的 worker 还不存翻译，没有目录可管；macOS 的 shadow 引擎的单文件缓存（`ELFRUN_CACHE_DIR` 下 `aarch64-darwin.tc`）不在 ir-jit 的目录里，不受这个预算管（它只有一个文件，上限同样是 4 GiB 或固定的那个）。macOS 只编译过，没有运行。
+
+测试：`tests/arch/x86_64/test_share_cache.c`（超过银行一半），`tests/core/test_cache_budget.c`（预算的取值、淘汰的顺序、刚存的文件、真实目录上的删除），check L 的 `shadow-cache-budget`（固定预算比前两个文件之和少一个字节：第三个程序存下后最旧的那个被删；比任何一个文件都小时 `too large, dropped`）。
 
 ## 5. 取
 
@@ -138,7 +154,7 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 ## 7. 与其他机制
 
 - **fork、execve、退出共享**：不变。退出共享是一个进程的事，不改索引，也不影响存盘。
-- **满了**：载入的块越多，实例越早满（`full`），满了以后各进程退回私有翻译，已采用的照常。4.1 的上限（64 MiB）远小于共享银行（8 × 64 MiB），留出空间。
+- **满了**：载入的块越多，实例越早满（`full`），满了以后各进程退回私有翻译，已采用的照常。一个实例载入的不会超过一个文件，而文件又在目录的预算以内（4.5 节）。
 - **快照**：恢复的进程不共享（27 第 9 节第 6 条），缓存与它无关；缓存也从不进快照。
 - **Windows**：section 由 broker 建，broker 存和取；第一个 worker 选的地址第一次运行时写进缓存头，以后 broker 先按缓存里的地址建，不行就不载入。wine 下验证。
 - **macOS、Windows ARM64**：另一个引擎，不在本期。
@@ -152,7 +168,7 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 | `engine/shadow/share_cache.{h,c}` | 文件格式（`ShadowCacheHeader`）、头部校验、载入（代码直接读进银行、重建索引、填单元格模板）、存盘的条件（增长、上限）和持锁写出：与宿主无关，I/O 由宿主给的读写函数做 |
 | `engine/shadow/x86_64.c` | 映像区域的身份改成文件身份，并带上可持久标志（第 3.2 节）；文件区域（worker 只报宿主文件）总是可持久 |
 | `core/task/image.{h,c}` | 映像表的槽位记下 `persistent`（映像的文件是宿主文件，`guest_resource_host_file`），`kernel_image_identity` 按对象键取它的 `KernelImageKey` |
-| 宿主（`host/linux/shadow_x86_64.c`；Windows 的 worker 只提供映像身份，存取还没做） | 缓存目录、构建身份（`/proc/self/exe` 的 stat）、文件名、`read`、临时文件和 `rename`、30 天清理；`linux_shadow_share_reserve` 之后载入，pid 1 的 `exit_process` 存盘 |
+| 宿主（`host/linux/shadow_x86_64.c`；Windows 的 worker 只提供映像身份，存取还没做） | 缓存目录、构建身份（`/proc/self/exe` 的 stat）、文件名、`read`、临时文件和 `rename`；目录的预算和淘汰是 `core/util/cache_budget.c` 的规则，由 broker 经 `host/posix/cache_directory.c` 执行；`linux_shadow_share_reserve` 之后载入，pid 1 的 `exit_process` 存盘 |
 
 ## 9. 实现和测量（Linux）
 
@@ -177,6 +193,7 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
   - `node -e 'console.log(1)'`：原生 68.4 ms，基线 149.6 ms（2.19×）→ 预填后 **132.1 ms（1.93×，-11.7%）**，`indirect_misses` 29,937 → 1,280（-95.7%）；
   - `python3 -c 'print(1)'`：原生 17.2 ms，基线 61.5 ms（3.58×）→ 预填后 **54.5 ms（3.17×，-11.4%）**，`indirect_misses` 6,321 → 60（-99.1%）；
   - `50× fork+exec /bin/true`：原生 50.6 ms，基线 285.5 ms（5.64×）→ 预填后 **263.2 ms（5.20×，-7.8%）**。
+  - 漏掉的一处（已修，05-engine.md「预填的共享块」）：x86-64 的回调只写查找表，不留块记录。无锁的查找（`continue_unlocked`）在表里找到这样的块，可链接时（`link_if_free`）却 `find_block` 不到它，于是既不链直接跳转、也不学内联目标，而下一次又走无锁的查找，永远不会走有锁的那条（它会采用并留下记录）：此后每次经过这条跳转都回到引擎。一个程序在另一个程序启动它之后（shell、Wine、Chrome 的每个进程），调用别的库（PLT）里的函数每次约 90 ns（原生约 1 ns）。现在没有记录时走有锁的那条，采用一次就链上。AArch64 的回调留下记录（`share_keep_locked`），没有这个问题。
 - **imagefs 的可持久身份**（第 3.2 节）。
 - **更细的淘汰**：按区域记最后使用时间，存盘时去掉很久没用的区域的块。
 

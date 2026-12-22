@@ -759,7 +759,8 @@ static int check_fixed(const IrBlock *const *list, unsigned n, const unsigned ch
         }
     }
     const uint32_t modes[] = {IR_WASM_F_ACCESS_TEMPLATE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
-                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE, 0};
+                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE,
+                              IR_WASM_F_AGGRESSIVE, 0};
     unsigned char saved[WINDOW];
     memcpy(saved, window_a, WINDOW);
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
@@ -1108,6 +1109,158 @@ static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInter
         fprintf(stderr, "Wasm chain exceeds the 24 KiB budget (%zu bytes)\n", size);
         return 1;
     }
+    // Inverted back-edge self-loop (pc_false == loop_pc): exercises IR_WASM_F_AGGRESSIVE's
+    // inverted OP_LOOP lifting both to completion and on mid-loop fuel exhaustion.
+    {
+        IrBlock *lb = &blocks[0];
+        ir_block_reset(lb, 0x2000);
+        ir_begin_insn(lb, 0x2000);
+        IrValue cnt = ir_get(lb, IR_I64, 8);
+        IrValue acc = ir_get(lb, IR_I64, 16);
+        IrValue nacc = ir_bin(lb, IR_ADD, acc, cnt);
+        IrValue ncnt = ir_bin(lb, IR_SUB, cnt, ir_const(lb, IR_I64, 1));
+        ir_put(lb, 16, nacc);
+        ir_put(lb, 8, ncnt);
+        IrValue done = ir_cmp(lb, IR_EQ, ncnt, ir_const(lb, IR_I64, 0));
+        ir_term_branch(lb, done, 0x2040, 0x2000); // branch-not-taken loops back to 0x2000
+        unsigned char lstate[STATE] = {0};
+        uint64_t init_cnt = 10, init_acc = 7;
+        memcpy(lstate + 8, &init_cnt, 8);
+        memcpy(lstate + 16, &init_acc, 8);
+        if (check_fixed(list, 1, lstate, interp, 20) || check_fixed(list, 1, lstate, interp, 4)) return 1;
+    }
+    // Aggressive AOT v2: If-Then-Join loop (B0 -> [B1] -> B2 -> B0) + XMM v128 register promotion.
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2];
+        ir_block_reset(b0, 0x3000);
+        ir_begin_insn(b0, 0x3000);
+        IrValue cnt0 = ir_get(b0, IR_I64, 8);
+        IrValue bit = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, bit, 0x3040, 0x3080);
+
+        ir_block_reset(b1, 0x3040);
+        ir_begin_insn(b1, 0x3040);
+        IrValue acc1 = ir_get(b1, IR_I64, 16);
+        IrValue cnt1 = ir_get(b1, IR_I64, 8);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, acc1, cnt1));
+        IrValue vx = ir_get(b1, IR_V128, 64);
+        IrValue vy = ir_get(b1, IR_V128, 80);
+        ir_put(b1, 64, ir_bin(b1, IR_XOR, vx, vy));
+        ir_term_jump(b1, 0x3080);
+
+        ir_block_reset(b2, 0x3080);
+        ir_begin_insn(b2, 0x3080);
+        IrValue cnt2 = ir_get(b2, IR_I64, 8);
+        IrValue ncnt = ir_bin(b2, IR_SUB, cnt2, ir_const(b2, IR_I64, 1));
+        ir_put(b2, 8, ncnt);
+        IrValue more = ir_cmp(b2, IR_NE, ncnt, ir_const(b2, IR_I64, 0));
+        ir_term_branch(b2, more, 0x3000, 0x30c0);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 9, iacc = 3, x0 = 0x1122334455667788ULL, y0 = 0x0102030405060708ULL;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        memcpy(s + 64, &x0, 8);
+        memcpy(s + 80, &y0, 8);
+        const int fuels[] = {1, 2, 3, 5, 7, 40};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 3, s, interp, fuels[fi])) return 1;
+    }
+    // Aggressive AOT v2: Full Diamond If-Then-Else-Join loop (B0 -> B1|B2 -> B3 -> B0, inverted latch).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2], *b3 = &blocks[3];
+        ir_block_reset(b0, 0x4000);
+        ir_begin_insn(b0, 0x4000);
+        IrValue cnt0 = ir_get(b0, IR_I64, 8);
+        IrValue odd = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, odd, 0x4040, 0x4080);
+
+        ir_block_reset(b1, 0x4040);
+        ir_begin_insn(b1, 0x4040);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 8)));
+        ir_term_jump(b1, 0x40c0);
+
+        ir_block_reset(b2, 0x4080);
+        ir_begin_insn(b2, 0x4080);
+        ir_put(b2, 16, ir_bin(b2, IR_XOR, ir_get(b2, IR_I64, 16), ir_get(b2, IR_I64, 8)));
+        ir_term_jump(b2, 0x40c0);
+
+        ir_block_reset(b3, 0x40c0);
+        ir_begin_insn(b3, 0x40c0);
+        IrValue ncnt = ir_bin(b3, IR_SUB, ir_get(b3, IR_I64, 8), ir_const(b3, IR_I64, 1));
+        ir_put(b3, 8, ncnt);
+        IrValue done = ir_cmp(b3, IR_EQ, ncnt, ir_const(b3, IR_I64, 0));
+        ir_term_branch(b3, done, 0x4100, 0x4000); // inverted latch
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 8, iacc = 11;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 5, 8, 40};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 4, s, interp, fuels[fi])) return 1;
+    }
+    // Aggressive AOT v2: Early-Continue loop (B0 -> B0 | B1 -> B0).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1];
+        ir_block_reset(b0, 0x5000);
+        ir_begin_insn(b0, 0x5000);
+        IrValue cnt0 = ir_bin(b0, IR_SUB, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 1));
+        ir_put(b0, 8, cnt0);
+        IrValue skip = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, skip, 0x5000, 0x5040);
+
+        ir_block_reset(b1, 0x5040);
+        ir_begin_insn(b1, 0x5040);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 8)));
+        IrValue more = ir_cmp(b1, IR_NE, ir_get(b1, IR_I64, 8), ir_const(b1, IR_I64, 0));
+        ir_term_branch(b1, more, 0x5000, 0x5080);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 10, iacc = 5;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 5, 30};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 2, s, interp, fuels[fi])) return 1;
+    }
+    // Aggressive AOT v3: Loop calling an inlined short leaf helper (CALL -> leaf RET -> latch -> OP_LOOP)
+    // + cross-block deferred IR_I64 dead-write elimination (offset 40 overwritten by callee before read).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2];
+        // b0 (0x6000): write return address to state[32], dead-write state[40], CALL b1 (0x6040), ret_pc=0x6080
+        ir_block_reset(b0, 0x6000);
+        ir_begin_insn(b0, 0x6000);
+        ir_put(b0, 32, ir_const(b0, IR_I64, 0x6080));
+        ir_put(b0, 40, ir_bin(b0, IR_ADD, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 99)));
+        ir_put(b0, 48, ir_bin(b0, IR_ADD, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 1)));
+        ir_term_jump(b0, 0x6040);
+        b0->term.hint = IR_HINT_CALL;
+        b0->term.pc_false = 0x6080;
+
+        // b1 (0x6040): leaf helper — overwrites dead state[40], reads state[48], updates acc[16], RET via state[32]
+        ir_block_reset(b1, 0x6040);
+        ir_begin_insn(b1, 0x6040);
+        ir_put(b1, 40, ir_const(b1, IR_I64, 0xdead));
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 48)));
+        ir_term_jump_ind(b1, ir_get(b1, IR_I64, 32), IR_HINT_RETURN);
+
+        // b2 (0x6080): caller continuation + loop latch back to 0x6000
+        ir_block_reset(b2, 0x6080);
+        ir_begin_insn(b2, 0x6080);
+        IrValue ncnt = ir_bin(b2, IR_SUB, ir_get(b2, IR_I64, 8), ir_const(b2, IR_I64, 1));
+        ir_put(b2, 8, ncnt);
+        IrValue more = ir_cmp(b2, IR_NE, ncnt, ir_const(b2, IR_I64, 0));
+        ir_term_branch(b2, more, 0x6000, 0x60c0);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 6, iacc = 10;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 4, 7, 30};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 3, s, interp, fuels[fi])) return 1;
+    }
     return 0;
 }
 
@@ -1131,10 +1284,13 @@ static int check_fragment_calls(IrBlock *blocks, const IrBlock *const *list, IrI
             ir_term_jump_ind(b, ir_const(b, IR_I64, i == 3 ? 0x1040 : 0x2000), IR_HINT_RETURN);
         }
     }
-    for (unsigned mode = 0; mode < 4; ++mode) {
+    // Modes 4 to 7: detached modules (the live JIT's, refactor/39-aot.md section 10.14), whose
+    // blocks the runner copies into the table and which go to the other module through the gate.
+    for (unsigned mode = 0; mode < 8; ++mode) {
         for (unsigned i = 0; i < 2; ++i) {
             uint32_t flags = mode & 1 ? IR_WASM_F_CROSS_TAIL : 0;
-            if (i == (mode >> 1)) flags |= IR_WASM_F_COMPACT;
+            if (i == ((mode >> 1) & 1)) flags |= IR_WASM_F_COMPACT;
+            if (mode & 4) flags |= IR_WASM_F_DETACHED;
             unsigned char *module = NULL;
             size_t size = 0;
             const char *why = NULL;

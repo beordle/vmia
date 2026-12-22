@@ -15,9 +15,12 @@
 // The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), one
 // part per readable private region, in the regions' order, with what it holds, and one per private
 // region the guest may not read (PROT_NONE), with what it holds all the same, as Linux's fork
-// copies every private page: only its committed runs ({offset, size} and their bytes), since its
-// pages that were never committed read as zero, and a PROT_NONE reservation may be gigabytes of
-// them. A shared region is a view the child maps again (host/win32/memory.h), not a copy. A region
+// copies every private page. Each holds runs ({offset, size} and their bytes): of a readable
+// region, its pages that are not all zero; of a hidden one, its committed runs. The rest reads as
+// zero in the child, which commits the whole region. A readable region is committed whole when it
+// is mapped (memory.c), and an ART heap or a thread's stack is gigabytes or megabytes of it the
+// guest never wrote: copied byte for byte, each fork child had all of them in its working set, and
+// zygote's children each its whole heap (refactor/43-android-devices.md). A shared region is a view the child maps again (host/win32/memory.h), not a copy. A region
 // the guest keeps from its children (MADV_DONTFORK) is not in the child, and one it has them get
 // zeroed (MADV_WIPEONFORK) is new memory there, with no contents part.
 enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003, HIDDEN = 0x10004 };
@@ -226,6 +229,62 @@ static int copy_run(void *context, uint64_t offset, uint64_t size) {
     return 0;
 }
 
+// A readable region's part: its bytes, the parent's own or a copy put together from a guest
+// window's pieces after the source.
+typedef struct {
+    const unsigned char *data;
+    uint64_t size;
+} ContentsSource;
+
+enum { RUN_PAGE = 4096 }; // the guest's page: a region is pages of it
+
+static int zero_page(const unsigned char *page) {
+    const uint64_t *word = (const uint64_t *)page;
+    for (size_t index = 0; index < RUN_PAGE / sizeof(*word); ++index)
+        if (word[index]) return 0;
+    return 1;
+}
+
+// Each run of pages of `source` that are not all zero: `visit` with its offset and size.
+static int each_written(const ContentsSource *source, CommittedRun visit, void *context) {
+    for (uint64_t at = 0; at < source->size;) {
+        if (zero_page(source->data + at)) {
+            at += RUN_PAGE;
+            continue;
+        }
+        uint64_t end = at + RUN_PAGE;
+        while (end < source->size && !zero_page(source->data + end)) end += RUN_PAGE;
+        int error = visit(context, at, end - at);
+        if (error) return error;
+        at = end;
+    }
+    return 0;
+}
+
+typedef struct {
+    const ContentsSource *source;
+    unsigned char *out;
+    size_t left;
+} ContentsCopy;
+
+static int copy_written(void *context, uint64_t offset, uint64_t size) {
+    ContentsCopy *copy = context;
+    if (copy->left < 2 * sizeof(uint64_t) + size) return -LINUX_EAGAIN; // it changed since it was counted
+    uint64_t record[2] = {offset, size};
+    memcpy(copy->out, record, sizeof(record));
+    memcpy(copy->out + sizeof(record), copy->source->data + offset, (size_t)size);
+    copy->out += sizeof(record) + size;
+    copy->left -= sizeof(record) + size;
+    return 0;
+}
+
+static int prepare_contents(void *out, const void *context, size_t size, uint32_t pid) {
+    (void)pid;
+    ContentsCopy copy = {.source = context, .out = out, .left = size};
+    int error = each_written(copy.source, copy_written, &copy);
+    return error ? error : copy.left ? -LINUX_EAGAIN : 0;
+}
+
 static int prepare_hidden(void *out, const void *context, size_t size, uint32_t pid) {
     (void)pid;
     const HiddenSource *source = context;
@@ -268,16 +327,28 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     for (size_t index = 0; !error && index < count; ++index) {
         uint64_t start = regions[index].start.value, size = regions[index].size;
         if (copied(regions[index])) {
-            if (!window || guest_window_piece(window, start, size) == size) {
-                error = add_part(snapshot, CONTENTS, guest_memory_data(memory, start), (size_t)size, NULL);
-                continue;
+            if (size % RUN_PAGE) {
+                error = -LINUX_EINVAL;
+                break;
             }
-            unsigned char *copy = malloc((size_t)size);
-            if (!copy || guest_copy_in(memory, start, copy, (size_t)size)) {
-                free(copy);
+            int whole = !window || guest_window_piece(window, start, size) == size;
+            ContentsSource *source = malloc(sizeof(*source) + (whole ? 0 : (size_t)size));
+            if (!source) return -LINUX_ENOMEM;
+            *source = (ContentsSource){.data = whole ? guest_memory_data(memory, start) : (unsigned char *)(source + 1),
+                                       .size = size};
+            if (!whole && guest_copy_in(memory, start, (unsigned char *)(source + 1), (size_t)size)) {
+                free(source);
                 return -LINUX_ENOMEM;
             }
-            error = add_part(snapshot, CONTENTS, copy, (size_t)size, copy);
+            uint64_t written = 0;
+            error = each_written(source, count_run, &written);
+            if (!error && written > SIZE_MAX) error = -LINUX_ENOMEM;
+            if (error) {
+                free(source);
+                break;
+            }
+            error = add_part(snapshot, CONTENTS, source, (size_t)written, source);
+            if (!error) snapshot->parts[snapshot->count - 1].prepare = prepare_contents;
         } else if (hidden(regions[index])) {
             // Pages the guest may not read, which the parent's host still has: their committed runs,
             // in a guest window piece by piece where the window has them.
@@ -523,13 +594,24 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
             }
             continue;
         }
-        size_t size;
-        contents = next_part(view, contents, CONTENTS, &size);
-        if (!contents || size != region.size || windows_commit(memory, region.start.value, size, PAGE_READWRITE)) {
+        size_t size = (size_t)region.size, written;
+        contents = next_part(view, contents, CONTENTS, &written);
+        if (!contents || windows_commit(memory, region.start.value, size, PAGE_READWRITE)) {
             free(copy);
             return -1;
         }
-        windows_copy_to_guest(memory, region.start.value, contents, size);
+        // Its pages that are not all zero; the others are, committed fresh.
+        for (size_t at = 0; at + 2 * sizeof(uint64_t) <= written;) {
+            uint64_t record[2];
+            memcpy(record, contents + at, sizeof(record));
+            at += sizeof(record);
+            if (record[0] > size || record[1] > size - record[0] || record[1] > written - at) {
+                free(copy);
+                return -1;
+            }
+            windows_copy_to_guest(memory, region.start.value + record[0], contents + at, record[1]);
+            at += (size_t)record[1];
+        }
         DWORD native = protection(region.permissions);
         // Guest code is the engines' to translate: in a guest window nothing runs from its pages.
         if ((native != PAGE_READWRITE && windows_commit(memory, region.start.value, size, native)) ||

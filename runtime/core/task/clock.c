@@ -2,6 +2,11 @@
 
 #include "core/task/clock.h"
 #include "core/linux_errno.h"
+#include "core/event/epoll.h"
+#include "core/instance/instance.h"
+#include "core/task/cred.h"
+#include "core/task/sys_cred.h"
+#include "core/task/vdso.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/host.h"
@@ -35,7 +40,90 @@ int64_t kernel_clock_monotonic_ns(void) {
     return host_clock_monotonic_ns() + atomic_load_explicit(&offset, memory_order_relaxed);
 }
 
-int64_t kernel_clock_realtime_ns(void) { return host_clock_realtime_ns(); }
+// ---- The instance's wall clock (clock.h) ---------------------------------------------------------
+
+static KernelClockWall own_wall;
+static KernelClockWall *wall = &own_wall;
+
+void kernel_clock_attach(KernelClockWall *instance_wall) { wall = instance_wall ? instance_wall : &own_wall; }
+
+KernelClockWall *kernel_clock_wall(void) { return wall; }
+
+static int64_t realtime_offset(void) { return atomic_load_explicit(&wall->realtime_offset, memory_order_relaxed); }
+
+int64_t kernel_clock_realtime_ns(void) { return host_clock_realtime_ns() + realtime_offset(); }
+
+int64_t kernel_clock_rtc_ns(void) { return host_clock_realtime_ns() + atomic_load(&wall->rtc_offset); }
+
+void kernel_clock_set_rtc_ns(int64_t ns) { atomic_store(&wall->rtc_offset, ns - host_clock_realtime_ns()); }
+
+// Whether `clock` reads the wall clock, and so carries the instance's offset from the host's.
+static int is_wall_clock(uint32_t clock) {
+    return clock == KERNEL_CLOCK_REALTIME || clock == KERNEL_CLOCK_REALTIME_COARSE || clock == KERNEL_CLOCK_TAI;
+}
+
+// The clock an alarm clock reads and sleeps on (the instance has an RTC, /dev/rtc0, which Linux's
+// alarm clocks need); `clock` itself for any other.
+static uint32_t alarm_base(uint32_t clock) {
+    return clock == KERNEL_CLOCK_REALTIME_ALARM ? KERNEL_CLOCK_REALTIME
+           : clock == KERNEL_CLOCK_BOOTTIME_ALARM ? KERNEL_CLOCK_BOOTTIME
+                                                  : clock;
+}
+
+static int64_t moved_wall(KernelTask *task, int64_t offset) {
+    atomic_store(&wall->realtime_offset, offset);
+    atomic_fetch_add(&wall->generation, 1);
+    guest_vdso_clock_changed(); // this process's page now, the others' at their next system call
+    Instance *instance = task->process ? task->process->instance : NULL;
+    if (instance && instance->events) kernel_timerfd_realtime_changed(instance);
+    return 0;
+}
+
+enum { NS_PER_SECOND_ = 1000000000, NS_PER_MICROSECOND = 1000 };
+// Linux's TIME_SETTOD_SEC_MAX: KTIME_SEC_MAX less 30 years of uptime.
+static const int64_t SETTOD_SECONDS_MAX = INT64_C(9223372036) - INT64_C(30) * 365 * 86400;
+
+// Linux's do_sys_settimeofday64: `time` (seconds and nanoseconds, NULL: none) and `zone` (minutes
+// west and DST, NULL: none), each copied in and checked as its caller checks it.
+static int64_t set_time_of_day(KernelTask *task, const int64_t *time, const int32_t *zone) {
+    if (time && (time[0] < 0 || time[1] < 0 || time[1] >= NS_PER_SECOND_ || time[0] >= SETTOD_SECONDS_MAX))
+        return -LINUX_EINVAL;
+    if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_TIME)) return -LINUX_EPERM;
+    if (zone) {
+        if (zone[0] > 15 * 60 || zone[0] < -15 * 60) return -LINUX_EINVAL;
+        atomic_store(&wall->tz_minuteswest, zone[0]);
+        atomic_store(&wall->tz_dsttime, zone[1]);
+        // The first time the zone is set without a time, the clock was kept in local time (an RTC
+        // that keeps it): it goes to UTC (timekeeping_warp_clock).
+        if (!atomic_exchange(&wall->tz_set, 1) && !time && zone[0])
+            moved_wall(task, realtime_offset() + (int64_t)zone[0] * 60 * NS_PER_SECOND_);
+    }
+    if (time) moved_wall(task, time[0] * NS_PER_SECOND_ + time[1] - host_clock_realtime_ns());
+    return 0;
+}
+
+int64_t kernel_clock_settime_guest(KernelTask *task, const uint64_t args[6]) {
+    uint32_t clock = (uint32_t)args[0];
+    // Only CLOCK_REALTIME is set (the others have no clock_set); CPU clocks neither.
+    if (clock != KERNEL_CLOCK_REALTIME) return -LINUX_EINVAL;
+    int64_t time[2];
+    if (guest_copy_in(task->process->memory, args[1], time, sizeof(time))) return -LINUX_EFAULT;
+    return set_time_of_day(task, time, NULL);
+}
+
+int64_t kernel_settimeofday_guest(KernelTask *task, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
+    int64_t time[2];
+    int32_t zone[2];
+    if (args[0]) {
+        if (guest_copy_in(memory, args[0], time, sizeof(time))) return -LINUX_EFAULT;
+        if (time[0] < 0 || time[1] < 0 || time[1] >= NS_PER_SECOND_ / NS_PER_MICROSECOND) return -LINUX_EINVAL;
+        time[1] *= NS_PER_MICROSECOND;
+    }
+    if (args[1] && guest_copy_in(memory, args[1], zone, sizeof(zone))) return -LINUX_EFAULT;
+    return set_time_of_day(task, args[0] ? time : NULL, args[1] ? zone : NULL);
+}
+
 
 int64_t kernel_clock_offset_ns(void) { return atomic_load_explicit(&offset, memory_order_relaxed); }
 
@@ -94,7 +182,7 @@ static int sleep_clock_now(KernelTask *task, uint32_t clock, int64_t *now) {
     } else if (clock == KERNEL_CLOCK_TAI) {
         int64_t time[2];
         if (!host_clock_sample(KERNEL_CLOCK_TAI, 0, time))
-            *now = sleep_time_ns((KernelTimespec){time[0], time[1]});
+            *now = sleep_time_ns((KernelTimespec){time[0], time[1]}) + realtime_offset();
         else
             *now = kernel_clock_realtime_ns();
     } else if (clock == KERNEL_CLOCK_PROCESS_CPUTIME_ID) {
@@ -195,6 +283,12 @@ int64_t kernel_nanosleep_guest(KernelTask *task, uint64_t request, uint64_t rema
 int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4]) {
     uint32_t clock = (uint32_t)args[0];
     switch (clock) {
+    // Linux's alarm_timer_nsleep, on its base clock.
+    case KERNEL_CLOCK_REALTIME_ALARM:
+    case KERNEL_CLOCK_BOOTTIME_ALARM:
+        if (args[1] & ~(uint64_t)LINUX_TIMER_ABSTIME) return -LINUX_EINVAL;
+        if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_WAKE_ALARM)) return -LINUX_EPERM;
+        return sleep_guest(task, alarm_base(clock), (args[1] & LINUX_TIMER_ABSTIME) != 0, args[2], args[3]);
     case KERNEL_CLOCK_MONOTONIC:
     case KERNEL_CLOCK_REALTIME:
     case KERNEL_CLOCK_BOOTTIME:
@@ -369,6 +463,21 @@ int kernel_process_cpu(KernelProcess *process, KernelCpuTime *out) {
     return 0;
 }
 
+int kernel_process_task_cpu(KernelProcess *process, int32_t tid, KernelCpuTime *out) {
+    if (!cpu_sampler(process)) return -LINUX_ENOSYS;
+    kernel_cpu_lock(process);
+    int found = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (task->tid == tid) {
+            *out = thread_used(task);
+            found = 1;
+            break;
+        }
+    }
+    kernel_cpu_unlock(process);
+    return found ? 0 : -LINUX_ENOENT;
+}
+
 // Linux's CPU clock ids (include/linux/posix-timers.h): a negative id is ~pid << 3, its low bits the
 // kind (PROF: user and system, VIRT: user, SCHED: all the thread ran) and whether it is a thread's.
 enum { CPUCLOCK_PROF = 0, CPUCLOCK_VIRT = 1, CPUCLOCK_SCHED = 2, CPUCLOCK_KIND = 3, CPUCLOCK_PERTHREAD = 4 };
@@ -379,6 +488,8 @@ static uint64_t clock_kind_ns(KernelCpuTime time, unsigned kind) {
 
 int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t value[2]) {
     KernelProcess *process = task->process;
+    // An id of no kind is no clock, on every host: decided before any host's sampler is asked.
+    if ((int32_t)clock < 0 && (clock & CPUCLOCK_KIND) == CPUCLOCK_KIND) return -LINUX_EINVAL;
     if (!cpu_sampler(process)) return -LINUX_ENOSYS;
     unsigned kind = CPUCLOCK_SCHED;
     int32_t id = (int32_t)clock, target = 0, thread = 0;
@@ -391,7 +502,6 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
         kind = clock & CPUCLOCK_KIND;
         thread = (clock & CPUCLOCK_PERTHREAD) != 0;
         target = ~(id >> 3);
-        if (kind == CPUCLOCK_KIND) return -LINUX_EINVAL;
         // The calling thread's (0) is the host's own clock of it.
         if (thread && !target && task->cpu_sliced) target = task->tid;
         if (thread && !target) return -LINUX_ENOSYS;
@@ -430,7 +540,7 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
 int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     int timespec = call == KERNEL_CLOCK_GETTIME || call == KERNEL_CLOCK_GETRES;
-    uint32_t clock = timespec ? (uint32_t)args[0] : KERNEL_CLOCK_REALTIME; // time, gettimeofday
+    uint32_t clock = timespec ? alarm_base((uint32_t)args[0]) : KERNEL_CLOCK_REALTIME; // time, gettimeofday
     int resolution = call == KERNEL_CLOCK_GETRES;
     int64_t value[2];
     int error = timespec ? kernel_cpu_clock(task, clock, resolution, value) : -LINUX_ENOSYS;
@@ -446,6 +556,12 @@ int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t
             if (ns < 0) ns = 0; // the coarse clock can predate the first tick
             value[0] = ns / NS_PER_SECOND;
             value[1] = ns % NS_PER_SECOND;
+        } else if (!error && !resolution && is_wall_clock(clock) && realtime_offset()) {
+            // The host's wall clock; the instance's is apart from it by what the guest set.
+            int64_t ns = value[0] * NS_PER_SECOND + value[1] + realtime_offset();
+            value[0] = ns / NS_PER_SECOND;
+            value[1] = ns % NS_PER_SECOND;
+            if (value[1] < 0) value[0] -= 1, value[1] += NS_PER_SECOND;
         }
     }
     if (error) return error;
@@ -453,9 +569,9 @@ int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t
     size_t bytes = call == KERNEL_TIME ? sizeof(value[0]) : sizeof(value);
     if (call == KERNEL_GETTIMEOFDAY) value[1] /= 1000;
     uint64_t zone = call == KERNEL_GETTIMEOFDAY ? args[1] : 0;
-    const int32_t utc[2] = {0, 0};
+    const int32_t sys_tz[2] = {atomic_load(&wall->tz_minuteswest), atomic_load(&wall->tz_dsttime)};
     // clock_getres(clock, NULL) only checks the clock; clock_gettime needs somewhere to write.
     if ((output || call == KERNEL_CLOCK_GETTIME) && guest_copy_out(memory, output, value, bytes)) return -LINUX_EFAULT;
-    if (zone && guest_copy_out(memory, zone, utc, sizeof(utc))) return -LINUX_EFAULT;
+    if (zone && guest_copy_out(memory, zone, sys_tz, sizeof(sys_tz))) return -LINUX_EFAULT;
     return call == KERNEL_TIME ? value[0] : 0;
 }

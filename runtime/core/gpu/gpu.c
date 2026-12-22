@@ -69,6 +69,7 @@ const char *kernel_gpu_op_name(uint32_t op) {
     case VMIA_GPU_OP_GET_FUNC_HANDLE: return "GET_FUNC_HANDLE";
     case VMIA_GPU_OP_SET_VISIBLE_FUNC: return "SET_VISIBLE_FUNC";
     case VMIA_GPU_OP_CREATE_ICB: return "CREATE_ICB";
+    case VMIA_GPU_OP_CREATE_STITCHED_LIBRARY: return "CREATE_STITCHED_LIB";
     default: return "UNKNOWN";
     }
 }
@@ -310,6 +311,29 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
                 bobj = ctx->backend->library_create_opts(ctx->backend_ctx, host_data, (size_t)data_size, is_source, lang_ver, cflags);
             else if (ctx->backend->library_create)
                 bobj = ctx->backend->library_create(ctx->backend_ctx, host_data, (size_t)data_size, is_source);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_LIBRARY, data_size, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_LIBRARY, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_CREATE_STITCHED_LIBRARY: {
+        if (in_scalar_count < 2 || !out_scalars || max_out_scalars < 1 || !resolve || !resolve->resolve_guest)
+            return -1;
+        uint64_t data_va = in_scalars[0];
+        uint64_t data_size = in_scalars[1];
+        if (!data_va || !data_size || data_size > (32u << 20)) return -1;
+        const void *host_data = resolve->resolve_guest(resolve->ctx, data_va, (size_t)data_size);
+        if (!host_data) return -1;
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->stitched_library_create && ctx->backend_ctx) {
+            bobj = ctx->backend->stitched_library_create(ctx->backend_ctx, ctx, host_data, (size_t)data_size);
             if (!bobj) return -1;
         }
         uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_LIBRARY, data_size, bobj);

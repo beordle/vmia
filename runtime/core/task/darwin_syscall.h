@@ -1,6 +1,8 @@
 #ifndef VMIA_CORE_DARWIN_SYSCALL_H
 #define VMIA_CORE_DARWIN_SYSCALL_H
 
+#include <stdatomic.h>
+
 #include "core/gpu/gpu.h"
 #include "core/guest.h"
 #include "core/host.h"
@@ -17,6 +19,7 @@ typedef struct {
     uint64_t dev, ino;
     uint32_t owner;
     char name[DARWIN_SANDBOX_STORAGE_LABEL_SIZE];
+    char root_path[DARWIN_PATH_MAX];
 } DarwinVaultLabel;
 
 struct DarwinSemaphoreWait;
@@ -71,7 +74,7 @@ typedef struct {
     // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
     int64_t trace_syscall;
     int64_t trace_enter_ns;
-    uint64_t trace_arg0, trace_arg1, trace_pc, trace_fp;
+    uint64_t trace_arg0, trace_arg1, trace_arg5, trace_pc, trace_fp;
     unsigned trace_in_syscall;
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
@@ -92,6 +95,8 @@ typedef struct {
     KernelCredentials thread_cred;
     uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
     struct KernelThreadBlocker *wait_blocker; // reusable per-thread blocker for mach_msg/kevent
+    uint32_t suspend_count;
+    void *suspend_blocker; // KernelThreadBlocker * when self-suspended via thread_suspend
 } DarwinAbiThread;
 
 enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
@@ -108,6 +113,7 @@ typedef struct {
     DarwinKevent event;
     uint64_t workloop;
     unsigned enabled, pending, dispatching, subscribed_notes;
+    uint8_t suppressed, vanished;
     unsigned process_watch;
     KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;
@@ -148,6 +154,9 @@ typedef struct {
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
     uint16_t free_count;
+    // Lock-free signal staging for kernel_signal_post (called under KSYS_LOCK_SIGNALS).
+    _Atomic uint64_t signal_pending_bits;
+    _Atomic uint32_t signal_pending_counts[64];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -483,7 +492,9 @@ typedef struct {
         uint64_t queue_addr;
         uint64_t last_raw;
         int has_last;
-    } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    } hid_queues[3]; // [0] = pointer/trackpad, [1] = keyboard, [2] = consumer/media keys
+    uint64_t hid_event_cursor;
+    int hid_event_cursor_init;
     uint64_t shared_event_page;
     uint64_t shared_event_next_trace_id;
     DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];
@@ -541,6 +552,7 @@ typedef struct {
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
+    void (*workqueue_signal)(struct KernelProcess *process, int linux_signal);
     KernelMutex abi_lock;
     int abi_lock_ready;
     KernelMutex gpu_lock;

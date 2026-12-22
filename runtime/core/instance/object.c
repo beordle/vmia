@@ -12,7 +12,8 @@ static void lock(KernelObjects *view) { kernel_ptable_lock_word(view->processes,
 static void unlock(KernelObjects *view) { kernel_ptable_unlock_word(&view->table->lock); }
 
 void kernel_object_table_format(KernelObjectTable *table) {
-    memset(table, 0, sizeof(*table));
+    // Zeroed is empty (instance.h): the lists, the key chains and the records read so, and a page
+    // of them is first touched when something is put in it. memset would touch them all.
     table->records_used = 1; // record 0 is "none"
 }
 
@@ -52,7 +53,7 @@ static int unique_kind(unsigned kind) {
            kind == KERNEL_OBJECT_HOST_DESCRIPTION || kind == KERNEL_OBJECT_EVENT ||
            kind == KERNEL_OBJECT_FIFO_END || kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
            kind == KERNEL_OBJECT_NETLINK || kind == KERNEL_OBJECT_HOST_FIFO_END ||
-           kind == KERNEL_OBJECT_PTY_END;
+           kind == KERNEL_OBJECT_PTY_END || kind == KERNEL_OBJECT_MQUEUE;
 }
 
 // Only stable keys enter this chain. Use slot numbers so every process
@@ -79,36 +80,14 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
         record->next_free = atomic_load(&table->retired_descriptions);
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
-    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY) {
-        record->next_free = atomic_load_explicit(&table->retired_darwin_backings, memory_order_relaxed);
-        atomic_store_explicit(&table->retired_darwin_backings, (uint32_t)(record - table->records) + 1,
-                              memory_order_release);
+    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
+               record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) {
+        record->next_free = table->retired_darwin_backings;
+        table->retired_darwin_backings = (uint32_t)(record - table->records) + 1;
     } else {
         free_record(table, record);
     }
     return 1;
-}
-
-static inline uint32_t pid_bucket(int32_t pid) {
-    return (uint32_t)pid & (KERNEL_OBJECT_PID_BUCKETS - 1);
-}
-
-static void pid_link(KernelObjectTable *table, uint32_t slot, int32_t pid) {
-    uint32_t b = pid_bucket(pid);
-    uint32_t head = table->pid_heads[b];
-    KernelObjectHold *hold = &table->holds[slot];
-    hold->pid_prev = 0;
-    hold->pid_next = head;
-    if (head) table->holds[head - 1].pid_prev = slot + 1;
-    table->pid_heads[b] = slot + 1;
-}
-
-static void pid_unlink(KernelObjectTable *table, uint32_t slot) {
-    KernelObjectHold *hold = &table->holds[slot];
-    if (hold->pid_prev) table->holds[hold->pid_prev - 1].pid_next = hold->pid_next;
-    else table->pid_heads[pid_bucket(hold->pid)] = hold->pid_next;
-    if (hold->pid_next) table->holds[hold->pid_next - 1].pid_prev = hold->pid_prev;
-    hold->pid_prev = hold->pid_next = 0;
 }
 
 static int unlink_hold(KernelObjectTable *table, uint32_t *link) {
@@ -116,7 +95,6 @@ static int unlink_hold(KernelObjectTable *table, uint32_t *link) {
     KernelObjectHold *hold = &table->holds[index];
     KernelObjectRecord *record = &table->records[hold->object];
     *link = hold->next;
-    pid_unlink(table, index);
     record->local_holders -= hold->local_only;
     *hold = (KernelObjectHold){.next = table->free_hold};
     table->free_hold = index + 1;
@@ -138,7 +116,6 @@ static KernelObjectHold *ensure_hold(KernelObjectTable *table, uint32_t index, i
     KernelObjectRecord *record = &table->records[index];
     table->holds[slot] = (KernelObjectHold){.object = index, .pid = pid, .next = record->holds};
     record->holds = slot + 1;
-    pid_link(table, slot, pid);
     return &table->holds[slot];
 }
 
@@ -291,7 +268,7 @@ int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id
     KernelObjectRecord *record = record_of(view->table, id);
     KernelObjectHold *hold = record &&
         (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
-         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT || record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) ?
         hold_of(view->table, id.index, view->processes->self, NULL) : NULL;
     int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
     if (!error) ++hold->receipts;
@@ -304,7 +281,7 @@ int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id) 
     KernelObjectRecord *record = record_of(view->table, id);
     KernelObjectHold *hold = record &&
         (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
-         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT || record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) ?
         ensure_hold(view->table, id.index, view->processes->self) : NULL;
     int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
     if (!error) ++hold->receipts;
@@ -434,14 +411,13 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint3
 int64_t kernel_object_take_retired_darwin_backing(KernelObjects *view) {
     if (!view) return 0;
     KernelObjectTable *table = view->table;
-    if (!atomic_load_explicit(&table->retired_darwin_backings, memory_order_acquire)) return 0;
     lock(view);
-    uint32_t head = atomic_load_explicit(&table->retired_darwin_backings, memory_order_relaxed);
+    uint32_t head = table->retired_darwin_backings;
     int64_t backing = 0;
     if (head) {
         KernelObjectRecord *record = &table->records[head - 1];
         backing = (int64_t)record->key[0];
-        atomic_store_explicit(&table->retired_darwin_backings, record->next_free, memory_order_release);
+        table->retired_darwin_backings = record->next_free;
         free_record(table, record);
     }
     unlock(view);
@@ -483,16 +459,10 @@ void kernel_objects_process_gone(KernelObjects *view, int32_t pid) {
     if (!view || pid <= 0) return;
     KernelObjectTable *table = view->table;
     lock(view);
-    uint32_t at = table->pid_heads[pid_bucket(pid)];
-    while (at) {
-        uint32_t slot = at - 1;
-        KernelObjectHold *hold = &table->holds[slot];
-        uint32_t next = hold->pid_next;
-        if (hold->pid == pid) {
-            uint32_t *link = NULL;
-            if (hold_of(table, hold->object, pid, &link)) unlink_hold(table, link);
-        }
-        at = next;
+    for (uint32_t index = 1; index < table->records_used; ++index) {
+        uint32_t *link;
+        if (table->records[index].kind != KERNEL_OBJECT_NONE && hold_of(table, index, pid, &link))
+            unlink_hold(table, link);
     }
     unlock(view);
 }
@@ -535,29 +505,23 @@ void kernel_objects_rename_holder(KernelObjects *view, int32_t from, int32_t to)
     if (!view || from == to) return;
     lock(view);
     KernelObjectTable *table = view->table;
-    uint32_t at = table->pid_heads[pid_bucket(from)];
-    while (at) {
-        uint32_t slot = at - 1;
-        KernelObjectHold *old = &table->holds[slot];
-        uint32_t next = old->pid_next;
-        if (old->pid == from) {
-            uint32_t obj = old->object;
-            KernelObjectHold *kept = hold_of(table, obj, to, NULL);
-            if (!kept) {
-                pid_unlink(table, slot);
-                old->pid = to;
-                pid_link(table, slot, to);
-            } else {
-                // `to` holds it already: one hold, with what both had.
-                kept->attaches += old->attaches;
-                kept->opened |= old->opened;
-                kept->writable_mapping |= old->writable_mapping;
-                kept->receipts += old->receipts;
-                uint32_t *link = NULL;
-                if (hold_of(table, obj, from, &link)) unlink_hold(table, link);
-            }
+    for (uint32_t index = 1; index < table->records_used; ++index) {
+        KernelObjectRecord *record = &table->records[index];
+        if (!record->holds) continue;
+        uint32_t *link = NULL;
+        KernelObjectHold *old = hold_of(table, index, from, &link);
+        if (!old) continue;
+        KernelObjectHold *kept = hold_of(table, index, to, NULL);
+        if (!kept) {
+            old->pid = to;
+            continue;
         }
-        at = next;
+        // `to` holds it already: one hold, with what both had.
+        kept->attaches += old->attaches;
+        kept->opened |= old->opened;
+        kept->writable_mapping |= old->writable_mapping;
+        kept->receipts += old->receipts;
+        unlink_hold(table, link);
     }
     unlock(view);
 }

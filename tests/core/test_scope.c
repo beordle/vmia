@@ -30,6 +30,8 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
+    {"core/fs/cgroup.c:cgroup_file_ops", "the cgroups belong to the instance; only the read position and text are copied"},
+    {"core/fs/trace.c:trace_file_ops", "the ring belongs to the instance; only the read position and text are copied"},
     {"core/fs/procfs.c:proc_sysctl_ops", "the setting belongs to the instance; only the read position is copied"},
     {"core/fs/procfs.c:oom_ops", "the same task identity in the shared process table; only the read position is copied"},
     {"core/fs/procfs.c:qtag_ops", "writes resolve descriptors in the caller's table and update instance accounting"},
@@ -39,7 +41,6 @@ static const char *const exemptions[][2] = {
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
                                    "the parent's table"},
-    {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"host/nommu/guest_stdio.c:wasm_stream_ops", "Wasm and ESP32 fork guests within one host process; "
                                                 "the description and its wrapped pipe stay shared"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
@@ -48,11 +49,6 @@ static const char *const exemptions[][2] = {
                                        "instance whose processes share one host process (M:1) has a GPU, where "
                                        "parent and child share the description (refactor/41-gpu.md)"},
     {"core/gpu/virtgpu.c:gpu_buffer_ops", "an exported buffer names its resource, of the same one GPU"},
-    {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "
-                                        "copy lists the same entries; only the offset is not shared"},
-    {"core/fs/indexfs.c:serial_directory_ops", "the same, of an index whose source does not allow threads at once"},
-    {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
-                                          "first read: a copy lists the same tree; only the offset is not shared"},
     {"core/task/darwin_mdns.c:darwin_mdns_ops", "a built-in mDNSResponder client socket holds only its per-connection "
                                                 "request/response ring buffer; it is opened CLOEXEC and not shared"},
     {"core/task/darwin_necp.c:darwin_necp_ops", "a Darwin NECP client fd is opened guarded/CLOEXEC and holds only "

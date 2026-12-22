@@ -80,6 +80,16 @@ void lift_forget(Lift *l, uint32_t slot) {
 
 static IrValue C(Lift *l, IrType ty, uint64_t v) { return ir_const(l->b, ty, v); }
 static IrValue C64(Lift *l, uint64_t v) { return ir_const(l->b, IR_I64, v); }
+static IrValue PC64(Lift *l, uint64_t v) {
+    IrValue r = ir_const(l->b, IR_I64, v);
+    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
+    return r;
+}
+static IrValue PC32(Lift *l, uint32_t v) {
+    IrValue r = ir_const(l->b, IR_I32, v);
+    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
+    return r;
+}
 static IrValue C32(Lift *l, uint64_t v) { return ir_const(l->b, IR_I32, v); }
 static IrType T(Lift *l, IrValue v) { return ir_value_type(l->b, v); }
 static IrValue bin(Lift *l, IrOpcode op, IrValue x, IrValue y) { return ir_bin(l->b, op, x, y); }
@@ -179,7 +189,7 @@ static IrValue effective_address(Lift *l, int lea) {
     uint64_t disp = d->disp_size ? sext_bytes(field(l, d->disp_pos, d->disp_size), d->disp_size) : 0;
     IrValue a;
     if (d->is_rip_rel) {
-        a = C64(l, l->next + disp);
+        a = PC64(l, l->next + disp);
     } else if (l->asz == 4) {
         unsigned mod = d->modrm >> 6;
         int base = -1, index = -1, scale = 0;
@@ -652,10 +662,15 @@ static void bit_test(Lift *l, unsigned op, IrValue index, int imm_index) {
         dst.reg = modrm_rm(l);
     } else {
         dst.mem = 1;
-        dst.addr = effective_address(l, 0);
-        if (!imm_index) { // a register's index reaches outside the operand, signed
+        if (imm_index) {
+            dst.addr = effective_address(l, 0);
+        } else {
+            // A register's index reaches outside the operand, signed. Its displacement belongs to
+            // the offset, which an address size of 32 bits cuts before FS/GS's 64-bit base is
+            // added (x86_insn_operand_address); 32-bit code wraps the whole linear address.
             IrValue off = bin(l, IR_SAR, lift_sext(l, index, IR_I64), C64(l, size == 8 ? 6 : size == 4 ? 5 : 4));
-            dst.addr = address_size(l, bin(l, IR_ADD, dst.addr, bin(l, IR_MUL, off, C64(l, size))));
+            IrValue offset = address_size(l, bin(l, IR_ADD, effective_address(l, 1), bin(l, IR_MUL, off, C64(l, size))));
+            dst.addr = l->compat ? address_size(l, segment(l, offset)) : segment(l, offset);
         }
     }
     IrValue n = bin(l, IR_AND, lift_zext(l, index, t), C(l, t, bits - 1));
@@ -1002,7 +1017,7 @@ static void lift_insn(Lift *l) {
     }
     case 0x8f: {
         if (modrm_op(l) != 0) {
-            lift_unimplemented(l); // XOP
+            lift_unimplemented(l); // (never: the decoder refuses 8F /1 to /7, XOP or not)
             return;
         }
         unsigned size = stack_size(l);
@@ -1128,16 +1143,19 @@ static void lift_insn(Lift *l) {
         return;
     }
     case 0xcc:
-        trap(l, IR_TRAP_BREAKPOINT, l->next, 0);
+        trap(l, IR_TRAP_BREAKPOINT, l->next, 3);
         return;
-    case 0xcd: {
+    case 0xcd: { // INT n through the IDT as Linux sets it up for a 64-bit process (cpu_state.c, x86_cpu_exit)
         uint64_t vec = field(l, d->imm_pos, 1);
-        if (vec == 3) trap(l, IR_TRAP_BREAKPOINT, l->next, 0);
-        else if (vec == 0x80) {
+        if (vec == 3 || vec == 4) { // gates open to user mode: #BP, #OF, after the instruction
+            trap(l, IR_TRAP_BREAKPOINT, l->next, vec);
+        } else if (vec == 0x80) {
             flush(l);
             ir_term_syscall(l->b, l->next);
             l->ended = 1;
-        } else lift_general(l);
+        } else { // a gate user mode may not use: #GP whose error code names the IDT entry (IDT bit)
+            trap(l, IR_TRAP_GENERAL, l->pc, vec << 3 | 2);
+        }
         return;
     }
     case 0xd7: { // XLAT
@@ -1159,13 +1177,16 @@ static void lift_insn(Lift *l) {
         return;
     }
     case 0xe8:
-        push(l, C64(l, l->next));
+        push(l, PC64(l, l->next));
         jump(l, l->next + imm(l));
         l->b->term.hint = IR_HINT_CALL;
         l->b->term.pc_false = l->next;
         return;
     case 0xe9: case 0xeb:
         jump(l, l->next + imm(l));
+        return;
+    case 0xf1: // INT1 (ICEBP): #DB after the instruction
+        trap(l, IR_TRAP_BREAKPOINT, l->next, 1);
         return;
     case 0xf4: case 0xfa: case 0xfb: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
     case 0xe4: case 0xe5: case 0xe6: case 0xe7: case 0xec: case 0xed: case 0xee: case 0xef:
@@ -1206,7 +1227,7 @@ static void lift_insn(Lift *l) {
         if (reg == 2 || reg == 4) {
             LiftOperand src = lift_rm(l, 8);
             IrValue target = lift_read(l, &src);
-            if (reg == 2) push(l, C64(l, l->next));
+            if (reg == 2) push(l, PC64(l, l->next));
             jump_ind(l, target, reg == 2 ? IR_HINT_CALL : IR_HINT_NONE);
             return;
         }
@@ -1224,7 +1245,7 @@ static void lift_insn(Lift *l) {
             IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, size)), 0);
             if (reg == 3) {
                 push(l, C64(l, 0x33));
-                push(l, C64(l, l->next));
+                push(l, PC64(l, l->next));
             }
             IrValue is_compat =
                 cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23));
@@ -1240,7 +1261,7 @@ static void lift_insn(Lift *l) {
     }
     // 06, 07, 0E, 16, 17, 1E, 1F, 27, 2F, 37, 3F, 60-62, 82, 9A, C4, C5, CE, D4-D6, EA: not in
     // 64-bit mode (the decoder refuses some first). The rest: segment registers, ENTER, far
-    // returns, IRET, ICEBP and x87.
+    // returns, IRET and x87.
     if (op == 0x60 || op == 0x61 || op == 0x62 || op == 0x82 || op == 0x9a || op == 0xce || op == 0xd6 || op == 0xea)
         lift_illegal(l);
     else
@@ -1275,7 +1296,7 @@ static void lift_map1(Lift *l) {
     }
     switch (op) {
     case 0x05: { // SYSCALL
-        lift_write_reg(l, X86_RCX, 8, C64(l, l->next));
+        lift_write_reg(l, X86_RCX, 8, PC64(l, l->next));
         lift_write_reg(l, 11, 8, rflags(l));
         flush(l); // the instruction's writes, then where it goes
         ir_term_syscall(l->b, l->next);
@@ -1643,7 +1664,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
         jump(l, (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_CALL_REL:
-        compat_push(l, 4, C32(l, (uint32_t)l->next));
+        compat_push(l, 4, PC32(l, (uint32_t)l->next));
         jump(l, (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_JCC:
@@ -1675,7 +1696,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     case X86_COMPAT_CALL_RM: {
         LiftOperand op = lift_rm(l, 4);
         IrValue target = lift_zext(l, lift_read(l, &op), IR_I64);
-        compat_push(l, 4, C32(l, (uint32_t)l->next));
+        compat_push(l, 4, PC32(l, (uint32_t)l->next));
         jump_ind(l, target, IR_HINT_CALL);
         return;
     }
@@ -1706,7 +1727,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             uint16_t seg = (uint16_t)field(l, d->imm_pos + 4, 2);
             if (seg == 0x33) {
                 compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, C32(l, (uint32_t)l->next));
+                compat_push(l, 4, PC32(l, (uint32_t)l->next));
                 lift_put(l, X86_SLOT_COMPAT, C32(l, 0));
                 jump(l, off);
                 l->direct = 0;
@@ -1736,7 +1757,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, 4)), 0);
             if (modrm_op(l) == 3) {
                 compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, C32(l, (uint32_t)l->next));
+                compat_push(l, 4, PC32(l, (uint32_t)l->next));
             }
             lift_put(l, X86_SLOT_COMPAT,
                      cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23)));
@@ -1791,7 +1812,10 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         unsigned char code[16], lowered[16];
         size_t got = src->fetch(src->ctx, cur, code, 15);
         X86Decoded d, ld;
-        int bad = got == 0 || (options->compat ? x86_decode_compat(code, got, &d) : x86_decode(code, got, &d)) != 0;
+        int status = got == 0             ? X86_DECODE_CUT
+                     : options->compat    ? x86_decode_compat(code, got, &d)
+                                          : x86_decode(code, got, &d);
+        int bad = status != 0;
         int rep_string = !bad && is_string(&d) && (memchr(code, 0xf3, d.prefix_end) || memchr(code, 0xf2, d.prefix_end));
         int new_page = ((cur ^ start) >> 12) != 0;
         if (n > 0 && (bad || rep_string || (new_page && (!options->superblock || b->nranges == IR_BLOCK_RANGES)))) {
@@ -1809,8 +1833,17 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         ir_begin_insn(b, cur);
         if (bad) {
             l.pc = cur;
-            // Fewer than 15 readable bytes that do not decode: the next byte cannot be read.
-            if (got < 15) trap(&l, IR_TRAP_FETCH, cur, cur + got);
+            // The length first, as the CPU: longer than 15 bytes is #GP(0) at the instruction,
+            // whatever its prefixes (LOCK too); readable bytes that end before it a page fault at
+            // the first one that is not (the worker says what is there, x86_cpu_fetch_fault); and
+            // only then an instruction that is none #UD. Of one longer than 15 bytes whose 16th
+            // cannot be fetched, a fetch fault there: x86_cpu_exit makes it the #GP(0) but on a
+            // CPU that fetches that byte first (guest_cpu_x86_fetches_16th_byte), as the block
+            // runs; the byte is in the block's code, so that the block is lifted again when it changes.
+            if (status == X86_DECODE_TOO_LONG && (got = src->fetch(src->ctx, cur, code, 16)) < 16)
+                trap(&l, IR_TRAP_FETCH, cur, cur + got);
+            else if (status == X86_DECODE_TOO_LONG) trap(&l, IR_TRAP_GENERAL, cur, 0);
+            else if (status == X86_DECODE_CUT) trap(&l, IR_TRAP_FETCH, cur, cur + got);
             else trap(&l, IR_TRAP_ILLEGAL, cur, 0);
             b->ranges[b->nranges - 1].len += (uint32_t)(got ? got : 1);
             break;

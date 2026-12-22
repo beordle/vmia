@@ -13,6 +13,7 @@
 // one that filled it in keeps them. The arrays are its own (run_spec_free).
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stddef.h>
 
 // What the guest's root file system is.
@@ -176,6 +177,7 @@ typedef struct {
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
     bool gui, gui_host, gpu, audio, serial, boot_darwin;
+    bool gui_screen; // --gui=screen=WxH: a framebuffer and its touchscreen (core/instance/screen.h)
 } RunHost;
 
 // The name of the image that is an empty root.
@@ -205,11 +207,25 @@ int run_strings_remap(const RunStrings *remap, char **out);
 #define RUN_DISPLAY_RUNTIME_DIR "/run/vmia"
 #define RUN_DISPLAY_WAYLAND "wayland-0"
 
+// --gui's settings, comma-separated: a word names the host's display (headless, headless-once, host,
+// framebuffer; none: the host's own window system), and KEY=VALUE pairs set the rest:
+//   screen=WxH    the instance has a screen of W x H pixels: /dev/fb0 and the touchscreen
+//                 /dev/input/event0 over it (core/instance/screen.h), shown in a window of the display
+//   wayland=off   no Wayland display (/run/vmia/wayland-0, its environment): a guest that drives its
+//                 screen itself, such as Android, has none, and its root no /run to put it in
+typedef struct {
+    char display[24];    // the word, or "" for the host's window system
+    uint32_t screen_width, screen_height; // 0 without a screen
+    bool wayland;        // the Wayland display is served (the default)
+} RunGui;
+// Parses `gui` (RunSpec.gui; NULL is no display). Returns 0, or -1 with one line in `message`.
+int run_gui_parse(const char *gui, RunGui *out, char *message, size_t capacity);
+
 // The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,
 // otherwise PATH, HOME and LANG of the guest's own and the caller's TERM; then what -e sets or
 // passes on, each name once, the last setting of it. `caller` is the caller's environment, ended
-// by NULL. With a Wayland display (--gui except --gui=host), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
+// by NULL. With a Wayland display (--gui but --gui=host and wayland=off), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
 // name it, before -e. Returns 0, or -1 when memory runs out.
 int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out);
 

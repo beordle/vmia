@@ -27,6 +27,10 @@ typedef struct {
     // Optional architecture-portable arena [arena_low, arena_end) inside [low, high) (0: use MM_ARENA).
     uint64_t arena_low, arena_end;
     uint64_t lib_hint_low, lib_hint_high;
+    // An IA-32 program's space (linux_memory_set_ia32): the window and arena are its 4 GiB, and
+    // `wide` keeps what they were for a 64-bit program.
+    int ia32;
+    struct { uint64_t high, arena_low, arena_end, lib_hint_low, lib_hint_high; } wide;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
     // A space in a guest window (arch/window.h; core/mm/guest_window.h; linux_memory_init_window,
@@ -56,6 +60,16 @@ int linux_memory_zero_tail(void *host, uint64_t size, int protection, int fd, ui
 // KernelLocks.mm) guarding it.
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
+
+// An empty space (a new one, or after linux_memory_reset) for an IA-32 program (`ia32`), whose
+// window ends at IA-32's TASK_SIZE (LINUX_IA32_TASK_SIZE) as Linux gives a compat task, and whose
+// arena, where mmap places from the top down, ends a stack gap below it at Linux's mmap_base:
+// RLIMIT_STACK and the guard gap, at least 128 MiB (LINUX_IA32_STACK_GAP). An IA-32 program
+// counts on it: bionic's ziparchive checks that a name in a mapped archive lies below
+// start + 0xffffff, which wraps for a mapping just under 4 GiB. Or back to the 64-bit program's
+// window and arena it had.
+enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_IA32_STACK_GAP = 128u << 20 };
+void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32);
 
 // An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to
 // GUEST_WINDOW_ALIGN: the guest's alone, from `low` up, everything the guest leaves to the kernel
@@ -127,5 +141,9 @@ int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint6
 // MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),
 // of a private file mapping: the pages that read what the file holds.
 int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+// MmHost.held: the first run of this process's pages of [host, host + size) (host addresses, in one
+// piece) that are present or swapped out, as its offset from `host` and its bytes (0: none), here or,
+// for a caged worker, by the broker (linux_pagemap_held). 0 or -errno.
+int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes);
 
 #endif

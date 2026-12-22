@@ -28,7 +28,9 @@
 #include "core/fs/fs.h"
 
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
-enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
+// KERNEL_MOUNT_PREFIX: bytes of the path a mount covers, its NUL included (mount(2) answers
+// ENAMETOOLONG beyond).
+enum { KERNEL_MOUNT_MAX = 96, KERNEL_MOUNT_ROOT_MAX = 192, KERNEL_MOUNT_PREFIX = 256 };
 
 // A single probe from the mount root for a regular file, directory or link
 // with searchable ancestors. -LINUX_ENOENT means the name was absent.
@@ -54,7 +56,7 @@ typedef int (*KernelTreeCross)(void *fs, const char *parent, const struct Kernel
                                const char *suffix, KernelStat *out);
 
 typedef struct KernelMount {
-    char prefix[64];          // where it is mounted, "/" or "/a/b"
+    char prefix[KERNEL_MOUNT_PREFIX]; // where it is mounted, "/" or "/a/b"
     const KernelFsOps *ops;
     void *fs;
     KernelFsNode root;
@@ -113,6 +115,9 @@ typedef struct KernelFsContext {
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    // Changes whenever entries of `mounts` move (a mount put in, one taken out), under the table's
+    // lock for writing: what a KernelPath kept across a sleep compares (kernel_path_mount).
+    uint32_t layout;
     struct Instance *mount_instance;
     struct KernelMountSpace *mount_space;
     uint32_t next_mountinfo_id;
@@ -139,6 +144,9 @@ static inline uint32_t kernel_files_umask(const KernelFiles *files) {
 // returns that length, -LINUX_ENOENT, -LINUX_ERANGE, or KERNEL_RESTART_EXCLUSIVE (the root of a
 // chroot asked of a file system the call may not use: kernel_files_may_use below).
 int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size);
+// The process's root directory (chroot's, or the mount namespace's "/") as the mount namespace
+// sees it, with its NUL in `out`: the length with the NUL, or a negative errno.
+int kernel_files_root_name(const KernelFiles *files, char *out, size_t size);
 int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened);
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
@@ -178,6 +186,22 @@ typedef struct KernelPath {
     // (kernel_path_relink). KERNEL_PATH_OPEN_READ uses the mount's tree
     // probes. A definitive EACCES from open_tree ends the request.
     int whole;
+    // The last component is a magic link (KERNEL_FS_STAT_OPENED), which opens what it names: a
+    // file that may be on another mount than `mount` (openat2's RESOLVE_NO_XDEV looks).
+    int magic;
+    // The walk ended on its mount's root, with nothing of the path left (rest empty): what statx
+    // reports as STATX_ATTR_MOUNT_ROOT, which follows the mount, not the file (a bind mount's
+    // source is no root where it is).
+    int mount_root;
+    // A call may sleep holding a path without the process's locks (kernel_block_begin: the open of
+    // a FIFO waits for its other end), and another thread may change the mount table meanwhile,
+    // which moves its entries: `mount` is then not this path's entry any more. So the path keeps
+    // the file system node is of, which kernel_path_release lets go of it through, and who its
+    // mount is (KernelMount.mountinfo_id), by which kernel_path_mount finds the entry again.
+    const KernelFsOps *node_ops;
+    void *node_fs;
+    const KernelFsContext *context;
+    uint32_t layout, mountinfo_id;
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
 
@@ -198,6 +222,17 @@ enum {
     KERNEL_PATH_NO_SYMLINKS = 16,
     KERNEL_PATH_OPEN_READ = 32, // allow open_tree (see KernelTreeOpen)
     KERNEL_PATH_ACCESS = 64, // keep the parent and final name for a filesystem access callback
+    // openat2's RESOLVE_* (0x100 is KERNEL_OPEN_SEARCH's): the walk stays below where it starts,
+    // its scope, and fails with EXDEV where it would leave it (BENEATH: "..", absolute paths and
+    // links, magic links), or takes the scope as its root (IN_ROOT: "/" and ".." there stay in
+    // it); it crosses no mount (NO_XDEV); it follows no magic link (NO_MAGICLINKS: ELOOP). Each
+    // turns the shortcuts of whole paths off: the walk goes component by component.
+    KERNEL_PATH_BENEATH = 0x200,
+    KERNEL_PATH_IN_ROOT = 0x400,
+    KERNEL_PATH_NO_XDEV = 0x800,
+    KERNEL_PATH_NO_MAGICLINKS = 0x1000,
+    KERNEL_PATH_SCOPED = KERNEL_PATH_BENEATH | KERNEL_PATH_IN_ROOT,
+    KERNEL_PATH_RESOLVE = KERNEL_PATH_SCOPED | KERNEL_PATH_NO_XDEV | KERNEL_PATH_NO_MAGICLINKS,
 };
 
 // The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
@@ -239,7 +274,14 @@ const char *kernel_mount_relative_path(const KernelMount *mount, const char *pat
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
 // Resolve name and ownership using the same retained directory node.
 int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status);
-int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id);
+// Whether an open file of the process holds the mount `id` (GuestFdResource.mount_id): a
+// detached mount stays in the table while one does, as Linux's mount lives while a file's f_path
+// refers to it.
+int kernel_files_has_mount_fd(const KernelFiles *files, uint32_t id);
+// The mount open file `file` is of: the one it was opened through (GuestFdResource.mount_id),
+// attached or detached, or, for a file of no path, the attached mount whose file system claims it
+// (KernelFsOps.owns). NULL when none is.
+const KernelMount *kernel_files_file_mount(const KernelFiles *files, const GuestFdResource *file);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
 // Makes directory `node` of `mount` the working directory, recording its path as the file system
@@ -253,16 +295,21 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path,
                                              const KernelStat *status);
 // The check receives the path and status of the same retained directory that will be modified.
-int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value, const char *label,
                                   KernelDirectoryAttributeCheck check, void *context);
+// Sets BSD/Darwin file flags on a path (`path != NULL`) or open descriptor (`path == NULL`).
+int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, uint32_t value, int nofollow,
+                                KernelDirectoryAttributeCheck check, void *context);
 // A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount
 // whose file system opened `file`, which the receiving process finds its own copy of the mount by
 // (0: none), and the receiver's side, which makes that mount's open file again: of `handle`, the
 // host's copy of the file (.adopt; it takes `handle`; -LINUX_ENOENT, `handle` untouched, when this
 // process has no such mount or it adopts nothing), or of a shared description it holds
 // (.adopt_description, core/fd/shared_status.h; -LINUX_ESTALE when there is no such mount). Mounts of the worker's start-up table have the
-// same place in every process of the instance; those of the instance's mount namespace their id.
+// same mountinfo id in every process of the instance, wherever later mounts put them in its table;
+// those of the instance's mount namespace their record's id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
+uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
                                    uint64_t identity, GuestFdResource *out);
@@ -275,6 +322,11 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
+// The same for a fork by a thread with files of its own (`also`, as kernel_files_fork_prepare_with's),
+// in the parent and in the child: the child, once it has its own pid and before the thread's files
+// become its process's (kernel_task_files_become_process), so that what only the process's held is
+// let go of as a child's copy, not as the parent's.
+void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child);
 // A new process in the same worker retains the context with CLONE_FS. Otherwise
 // it gets private cwd, root, and umask, and reattaches runtime mounts as needed.
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
@@ -285,6 +337,10 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_tab
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
+// The same for a fork by a thread whose files are not its process's (`also`, kernel_task_files of
+// a thread made without CLONE_FILES or CLONE_FS): the child takes the thread's, and lets go of the
+// process's (kernel_task_files_become_process), so it holds each description of both until then.
+int kernel_files_fork_prepare_with(KernelFiles *files, KernelFiles *also, int32_t child, int undo);
 // Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor), following
 // symbolic links before the last component, and in it as `flags` (KERNEL_PATH_*) say, across
 // mounts; more than KERNEL_LINKS_MAX links is ELOOP. The result names the last component, which
@@ -313,6 +369,14 @@ int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, un
 int kernel_path_resolve_readlink(KernelFiles *files, int dirfd, const char *path, KernelPath *out,
                                  char target[KERNEL_PATH_MAX]);
 void kernel_path_release(KernelPath *path);
+// The entry of `path`'s mount as the table holds it now: path->mount, unless the call slept and
+// the table moved meanwhile (KernelPath.layout), when it is found again; NULL when it is gone. For
+// what a call does with the mount after an operation that may sleep (an open).
+const KernelMount *kernel_path_mount(const KernelPath *path);
+// Records in `file`, just opened by walking `path`, the mount it was opened through and whether it
+// is that mount's root (GuestFdResource.mount_id, mount_root). A magic link's file keeps its own:
+// it is the file the link names, opened through whatever mount that was.
+void kernel_path_stamp(const KernelPath *path, GuestFdResource *file);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry
 // cache (core/fs/dcache.h) knew of it is forgotten, in this process and, through the instance's

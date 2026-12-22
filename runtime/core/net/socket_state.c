@@ -4,6 +4,8 @@
 #include "core/instance/instance.h"
 #include "core/net/dialer.h"
 #include "core/net/inet_local.h"
+#include "core/net/host_net.h"
+#include "core/net/loopback.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -316,4 +318,66 @@ int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
     int published = dial_publish(instance, end);
     kernel_egress_trace_dial(end, published);
     return published;
+}
+
+int kernel_socket_state_diag(Instance *instance, const KernelSocketState *state, int has_port, KernelSocketDiag *out) {
+    if (state->family != LINUX_AF_INET && state->family != LINUX_AF_INET6) return -LINUX_ENOENT;
+    *out = (KernelSocketDiag){
+        .family = (uint8_t)state->family, .local = state->net.local, .peer = state->net.peer,
+        .uid = atomic_load(&state->account.owner), .ifindex = atomic_load(&state->bound_if),
+        .mark = atomic_load(&state->account.mark), .inode = state->inode,
+        .v6only = (state->net.options & KERNEL_LOOPBACK_V6ONLY) != 0,
+        // SOCK_BINDADDR_LOCK and SOCK_BINDPORT_LOCK
+        .userlocks = (uint8_t)((state->net.bind_locks & KERNEL_INET_BIND_ADDRESS ? 4 : 0) |
+                               (state->net.bind_locks & KERNEL_INET_BIND_PORT ? 8 : 0)),
+    };
+    if (state->type == LINUX_STREAM) {
+        out->protocol = 6;
+        uint32_t ref = atomic_load(&state->lo);
+        int64_t value = 0;
+        KernelTransport *view = instance ? udp_transport(instance) : NULL;
+        if (ref && !state->dual_listener && view &&
+            !kernel_inet_local_get(view, ref, KERNEL_INET_OPTION_STATE, &value)) {
+            // A connection on the instance's loopback: the transport's state of it, and its queues.
+            if (value <= 0 || value == 7 || value > 11) return -LINUX_ENOENT; // TCP_CLOSE: not hashed
+            out->state = (uint8_t)value;
+            int64_t queued = 0;
+            if (value != 10 && !kernel_inet_local_get(view, ref, KERNEL_INET_OPTION_INQ, &queued)) out->rqueue = (uint32_t)queued;
+            if (value != 10 && !kernel_inet_local_get(view, ref, KERNEL_INET_OPTION_OUTQ, &queued)) out->wqueue = (uint32_t)queued;
+            // RCV_SHUTDOWN once the peer's FIN came (CLOSE_WAIT, LAST_ACK, TIME_WAIT, CLOSING).
+            if (value == 8 || value == 9 || value == 6 || value == 11) out->shutdown |= 1;
+            // SEND_SHUTDOWN once its own went (FIN_WAIT1, FIN_WAIT2, LAST_ACK, TIME_WAIT, CLOSING).
+            if (value == 4 || value == 5 || value == 9 || value == 6 || value == 11) out->shutdown |= 2;
+            return 0;
+        }
+        if (atomic_load(&state->listening)) out->state = 10;
+        else if (state->connecting) out->state = 2;
+        else if (state->connected_stream) {
+            int fin = (atomic_load(&state->tcp_close) & KERNEL_TCP_PEER_FIN) != 0;
+            out->state = fin ? 8 : 1;
+            out->shutdown = fin ? 1 : 0; // RCV_SHUTDOWN
+        } else return -LINUX_ENOENT;
+        return 0;
+    }
+    if (state->type != LINUX_DGRAM) return -LINUX_ENOENT;
+    out->protocol = 17;
+    int connected = state->net.connected || state->udp_native_connected;
+    if (!state->net.bound && !has_port && !connected) return -LINUX_ENOENT;
+    out->state = connected ? 1 : 7;
+    unsigned shut = atomic_load(&state->udp_shutdown);
+    out->shutdown = (uint8_t)((shut & KERNEL_UDP_SHUT_READ ? 1 : 0) | (shut & KERNEL_UDP_SHUT_WRITE ? 2 : 0));
+    return 0;
+}
+
+void kernel_socket_state_each(Instance *instance,
+                              int (*visit)(void *context, Instance *instance, const KernelSocketState *state),
+                              void *context) {
+    KernelSharedSockets *table = instance ? instance->inet_sockets : NULL;
+    if (!table || !instance->objects) return;
+    kernel_ptable_lock_word(instance->processes, &table->udp_lock);
+    KERNEL_SLOT_POOL_FOR_EACH(table, pool, slot) {
+        if (!kernel_object_live(instance->objects, table->ingress[slot - 1u].description)) continue;
+        if (visit(context, instance, &table->records[slot - 1u])) break;
+    }
+    kernel_ptable_unlock_word(&table->udp_lock);
 }

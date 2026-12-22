@@ -7,7 +7,9 @@
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "host/posix/cache_directory.h"
 #include "host/posix/serial.h"
+#include "../posix/direct_channel.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
@@ -26,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -266,6 +269,8 @@ static void close_socket(uintptr_t socket) { close((int)socket); }
 
 enum {
     LINUX_BROKER_IO = 100,
+    LINUX_BROKER_IO_DIRECT_ATTACH = 101,
+    BIO_DIRECT_SHARDS = 4,
     BIO_OPENAT = 1,
     BIO_FSTATAT = 2,
     BIO_READLINKAT = 3,
@@ -287,8 +292,14 @@ enum {
     BIO_LINKFILE = 19,
     BIO_SERIAL = 20,
     BIO_CACHE = 21,
+    BIO_XATTR = 22,
+    BIO_REOPEN = 23,
+    BIO_HELD = 24,
+    BIO_OPEN_WHOLE = 25,
+    BIO_STAT_WHOLE = 26,
     BIO_MAX_PAYLOAD = 4352,
-    BIO_SHM_SLOTS = 16,
+    BIO_SHM_SHARDS = 4,
+    BIO_SHM_SLOTS_PER_SHARD = 4,
     BIO_SLOT_FREE = 0,
     BIO_SLOT_CLAIMED = 1,
     BIO_SLOT_READY = 2,
@@ -324,8 +335,12 @@ typedef struct {
 typedef struct {
     _Atomic uint32_t doorbell;
     _Atomic uint32_t broker_sleeping;
+    BioShmSlot slots[BIO_SHM_SLOTS_PER_SHARD];
+} BioShmShard;
+
+typedef struct {
     _Atomic uint32_t shutdown;
-    BioShmSlot slots[BIO_SHM_SLOTS];
+    BioShmShard shards[BIO_SHM_SHARDS];
 } BioShm;
 
 static struct {
@@ -340,7 +355,9 @@ static struct {
     _Atomic uint8_t dir_ro[BIO_DIR_TABLE_CAP];
     dev_t dir_dev[BIO_DIR_TABLE_CAP];
     ino_t dir_ino[BIO_DIR_TABLE_CAP];
-    uint32_t dir_count;
+    _Atomic uint32_t dir_count;
+    PosixDirectShard direct_shards[BIO_DIRECT_SHARDS];
+    unsigned direct_next;
     // Broker-side canonical mount policy (populated before fork; immutable to workers).
     struct {
         char path[4096];
@@ -456,10 +473,141 @@ static int valid_component(const char *s, size_t len) {
     return 1;
 }
 
+static int valid_whole_path(const char *s, size_t len) {
+    if (!len || len >= 4096 || s[0] == '/' || s[len - 1] == '/') return 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i < len && s[i] == '\0') return 0;
+        if (i == len || s[i] == '/') {
+            size_t clen = i - start;
+            if (!clen || clen >= 256) return 0;
+            if (clen == 1 && s[start] == '.') return 0;
+            if (clen == 2 && s[start] == '.' && s[start + 1] == '.') return 0;
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
 // The first answer to an open that waits for a peer (open_fifo_later): the open's own answer follows
 // on the same reply socket, and only that wait may a signal for the guest end, as it ends the
 // host's own wait in such an open. Every other answer is final, and its wait is never ended.
 #define BIO_WAITING 1
+#define BIO_FALLBACK 2
+
+static _Thread_local PosixDirectClient bio_direct = {.fd = -1};
+
+typedef struct {
+    uint32_t pad;
+    uint32_t size;
+    BrokerIoRequest req;
+    char name[256];
+} BioDirectOpenFrame;
+
+_Static_assert(offsetof(BioDirectOpenFrame, req) == offsetof(BioDirectOpenFrame, size) + sizeof(uint32_t),
+               "direct open frame size must immediately precede req");
+
+static int bio_direct_openat(int32_t dir_handle, const char *name, size_t len, int flags, unsigned mode, int *out_fd) {
+    if (channel < 0 || len == 0 || len >= 256) return -2;
+    KernelBrokerRequest attach = kernel_broker_request(LINUX_BROKER_IO_DIRECT_ATTACH, getpid(), 0);
+    int fd = posix_direct_ensure(&bio_direct, channel, &attach, sizeof(attach));
+    if (fd < 0) return -2;
+    BioDirectOpenFrame frame = {
+        .size = (uint32_t)(sizeof(BrokerIoRequest) + len),
+        .req = {
+            .base = kernel_broker_request(LINUX_BROKER_IO, getpid(), 0),
+            .subop = BIO_OPENAT,
+            .arg1 = flags,
+            .arg2 = mode,
+            .arg3 = dir_handle,
+            .len1 = (uint16_t)len,
+            .len2 = 0,
+        },
+    };
+    memcpy(frame.name, name, len);
+    if (posix_direct_write_all(fd, &frame.size, sizeof(frame.size) + frame.size, NULL, 0)) {
+        posix_direct_reset(&bio_direct);
+        return -2;
+    }
+    BrokerIoReply rep;
+    size_t want = offsetof(BrokerIoReply, data);
+    int got_fd = -1;
+    size_t got_fds = 0;
+    if (posix_direct_read_all(fd, &rep, want, &got_fd, 1, &got_fds)) {
+        if (got_fd >= 0) close(got_fd);
+        posix_direct_reset(&bio_direct);
+        return -2;
+    }
+    if (rep.base.error == BIO_FALLBACK) {
+        if (got_fd >= 0) close(got_fd);
+        return -2; // blocking FIFO: let one-shot bio_call handle open_fifo_later
+    }
+    if (rep.base.error < 0) {
+        if (got_fd >= 0) close(got_fd);
+        errno = -rep.base.error;
+        return -1;
+    }
+    *out_fd = got_fd;
+    return 0;
+}
+
+typedef struct {
+    uint32_t pad;
+    uint32_t size;
+    BrokerIoRequest req;
+    char path[4096];
+} BioDirectWholeFrame;
+
+_Static_assert(offsetof(BioDirectWholeFrame, req) == offsetof(BioDirectWholeFrame, size) + sizeof(uint32_t),
+               "direct whole frame size must immediately precede req");
+
+static int bio_direct_open_whole(int32_t dir_handle, const char *path, size_t len, int flags, int *out_fd) {
+    if (channel < 0 || !len || len >= 4096) {
+        errno = ENOSYS;
+        return -1;
+    }
+    KernelBrokerRequest attach = kernel_broker_request(LINUX_BROKER_IO_DIRECT_ATTACH, getpid(), 0);
+    int fd = posix_direct_ensure(&bio_direct, channel, &attach, sizeof(attach));
+    if (fd < 0) {
+        errno = ENOSYS;
+        return -1;
+    }
+    BioDirectWholeFrame frame;
+    frame.pad = 0;
+    frame.size = (uint32_t)(sizeof(BrokerIoRequest) + len);
+    frame.req = (BrokerIoRequest){
+        .base = kernel_broker_request(LINUX_BROKER_IO, getpid(), 0),
+        .subop = BIO_OPEN_WHOLE,
+        .arg1 = flags,
+        .arg2 = 0,
+        .arg3 = dir_handle,
+        .len1 = (uint16_t)len,
+        .len2 = 0,
+    };
+    memcpy(frame.path, path, len);
+    if (posix_direct_write_all(fd, &frame.size, sizeof(frame.size) + frame.size, NULL, 0)) {
+        posix_direct_reset(&bio_direct);
+        errno = ENOSYS;
+        return -1;
+    }
+    BrokerIoReply rep;
+    size_t want = offsetof(BrokerIoReply, data);
+    int got_fd = -1;
+    size_t got_fds = 0;
+    if (posix_direct_read_all(fd, &rep, want, &got_fd, 1, &got_fds)) {
+        if (got_fd >= 0) close(got_fd);
+        posix_direct_reset(&bio_direct);
+        errno = ENOSYS;
+        return -1;
+    }
+    if (rep.base.error < 0) {
+        if (got_fd >= 0) close(got_fd);
+        errno = -rep.base.error;
+        return -1;
+    }
+    *out_fd = got_fd;
+    return 0;
+}
 
 // One request on the channel and its answer, with a waiting open's second answer after its first.
 // Returns 0, or -1 with errno: EINTR when a signal ended a waiting open (the broker then ends it
@@ -568,14 +716,23 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
     int32_t h2 = dir2_fd >= 0 ? bio_resolve_dir(dir2_fd) : 0;
     if (dir2_fd >= 0 && h2 <= 0) return -2;
 
+    static _Thread_local unsigned shm_shard_hint = 0;
+    if (!shm_shard_hint) shm_shard_hint = ((unsigned)syscall(SYS_gettid) % BIO_SHM_SHARDS) + 1u;
+    unsigned base_shard = shm_shard_hint - 1u;
+
+    BioShmShard *shard = NULL;
     BioShmSlot *slot = NULL;
     for (unsigned tries = 0; tries < 64 && !slot; ++tries) {
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
-            uint32_t expected = BIO_SLOT_FREE;
-            if (atomic_compare_exchange_strong_explicit(&shm->slots[i].state, &expected, BIO_SLOT_CLAIMED,
-                                                        memory_order_acquire, memory_order_relaxed)) {
-                slot = &shm->slots[i];
-                break;
+        for (unsigned s = 0; s < BIO_SHM_SHARDS && !slot; ++s) {
+            BioShmShard *cand = &shm->shards[(base_shard + s) % BIO_SHM_SHARDS];
+            for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i) {
+                uint32_t expected = BIO_SLOT_FREE;
+                if (atomic_compare_exchange_strong_explicit(&cand->slots[i].state, &expected, BIO_SLOT_CLAIMED,
+                                                            memory_order_acquire, memory_order_relaxed)) {
+                    shard = cand;
+                    slot = &cand->slots[i];
+                    break;
+                }
             }
         }
         if (!slot) bio_cpu_pause();
@@ -595,24 +752,27 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
     atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
     atomic_store_explicit(&slot->state, BIO_SLOT_READY, memory_order_release);
 
-    atomic_fetch_add_explicit(&shm->doorbell, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&shm->broker_sleeping, memory_order_seq_cst))
-        syscall(SYS_futex, &shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+    atomic_fetch_add_explicit(&shard->doorbell, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&shard->broker_sleeping, memory_order_seq_cst))
+        syscall(SYS_futex, &shard->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
 
-    for (unsigned spin = 0; spin < 4000; ++spin) {
+    for (unsigned spin = 0; spin < 200; ++spin) {
         if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) goto done;
         bio_cpu_pause();
     }
+    // The answer's wake-up (serve_shm_slot): each side stores its word, then loads the other's, all
+    // four sequentially consistent, so that the broker sees this thread asleep or this thread sees
+    // the answer, never neither.
     while (atomic_load_explicit(&slot->state, memory_order_acquire) != BIO_SLOT_DONE) {
         atomic_store_explicit(&slot->worker_sleeping, 1, memory_order_seq_cst);
-        if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) break;
+        if (atomic_load_explicit(&slot->state, memory_order_seq_cst) == BIO_SLOT_DONE) break;
         syscall(SYS_futex, &slot->state, FUTEX_WAIT, BIO_SLOT_READY, NULL, NULL, 0);
     }
 done:
     atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
     int32_t err = slot->rep.error;
     uint32_t dlen = slot->rep.data_len;
-    if (err == 0 && out_buf && dlen) {
+    if (err >= 0 && out_buf && dlen) {
         size_t n = dlen < out_cap ? dlen : out_cap;
         memcpy(out_buf, slot->rep.data, n);
     }
@@ -622,14 +782,79 @@ done:
         errno = -err;
         return -1;
     }
-    return 0;
+    return err;
 }
 
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
     int out = -1;
-    if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    size_t len = strlen(name);
+    int32_t h = bio_resolve_dir(dir_fd);
+    if (h > 0) {
+        int rc = bio_direct_openat(h, name, len, flags, mode, &out);
+        if (rc != -2) {
+            if (rc < 0) return -1;
+            linux_broker_forget_dir(out);
+            return out;
+        }
+        if (bio_call(BIO_OPENAT, flags, mode, h, name, len, NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
+    } else {
+        if (bio_call(BIO_OPENAT, flags, mode, 0, name, len, NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    }
     linux_broker_forget_dir(out);
     return out;
+}
+
+int linux_broker_open_no_links(int dir_fd, const char *path, int flags) {
+    size_t len = strlen(path);
+    int32_t h = bio_resolve_dir(dir_fd);
+    if (h <= 0) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int out = -1;
+    if (bio_direct_open_whole(h, path, len, flags, &out)) return -1;
+    linux_broker_forget_dir(out);
+    return out;
+}
+
+int linux_broker_stat_whole(int dir_fd, const char *path, int nofollow, void *stat_buf, size_t stat_size,
+                            unsigned char *owner_buf, size_t owner_cap, size_t *owner_len,
+                            char *link_buf, size_t link_cap, size_t *link_len) {
+    size_t len = strlen(path);
+    if (!len || len >= 4096) {
+        errno = ENOSYS;
+        return -1;
+    }
+    unsigned char reply[4096];
+    uint32_t dlen = 0;
+    int rc = bio_shm_call(BIO_STAT_WHOLE, nofollow ? 1 : 0, 0, 0, dir_fd, -1, path, len, NULL, 0,
+                          reply, sizeof(reply), &dlen);
+    if (rc == -2) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (rc < 0) return -1;
+    if (rc == 1) {
+        if (!link_buf || dlen >= link_cap) {
+            errno = ENOSYS;
+            return -1;
+        }
+        if (dlen) memcpy(link_buf, reply, dlen);
+        if (link_len) *link_len = dlen;
+        return 1;
+    }
+    if (dlen < stat_size) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(stat_buf, reply, stat_size);
+    size_t olen = dlen - stat_size;
+    if (owner_len) *owner_len = 0;
+    if (olen > 0 && owner_buf && olen <= owner_cap) {
+        memcpy(owner_buf, reply + stat_size, olen);
+        if (owner_len) *owner_len = olen;
+    }
+    return 0;
 }
 
 int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags) {
@@ -727,6 +952,12 @@ int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const c
                     NULL);
 }
 
+int linux_broker_reopen(int fd, int flags) {
+    int out = -1;
+    if (bio_call(BIO_REOPEN, flags, 0, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, &out)) return -1;
+    return out;
+}
+
 ssize_t linux_broker_fdpath(int fd, char *out, size_t cap) {
     BrokerIoReply rep;
     if (bio_call(BIO_FDPATH, 0, 0, 0, NULL, 0, NULL, 0, &fd, 1, &rep, sizeof(rep), NULL)) return -1;
@@ -773,6 +1004,77 @@ int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
     return 0;
 }
 
+int linux_broker_held(uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages, uint64_t *looked) {
+    BrokerIoReply rep;
+    uint64_t range[2] = {first_page, pages}, run[3];
+    if (bio_call(BIO_HELD, 0, 0, 0, range, sizeof(range), NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
+    if (rep.data_len != sizeof(run)) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(run, rep.data, sizeof(run));
+    *run_first = run[0];
+    *run_pages = run[1];
+    *looked = run[2];
+    return 0;
+}
+
+// PAGEMAP_SCAN's argument and what it fills (linux/fs.h, Linux 6.7), which the C libraries' headers
+// may not have yet.
+typedef struct {
+    uint64_t start, end, categories;
+} PagemapRegion;
+typedef struct {
+    uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages, category_inverted, category_mask,
+        category_anyof_mask, return_mask;
+} PagemapScan;
+enum { PAGEMAP_PAGE = 4096, PAGE_IS_PRESENT = 1 << 3, PAGE_IS_SWAPPED = 1 << 4 };
+
+// What the entries read a batch at a time look at, at most, in one call: 1 GiB of address space, about
+// 0.7 ms (linux_pagemap_held).
+enum { PAGEMAP_HELD_LOOK = 1 << 18 };
+
+int linux_pagemap_held(int map, uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages,
+                       uint64_t *looked) {
+    *run_first = first_page;
+    *run_pages = 0;
+    *looked = pages;
+    if (!pages || first_page > UINT64_MAX / PAGEMAP_PAGE - pages) return pages ? -LINUX_EINVAL : 0;
+    // One region, of pages that are either (any of the mask), which ends where one is neither: the
+    // first run. No category is returned, so that present and swapped pages make one run.
+    PagemapRegion region = {0};
+    PagemapScan scan = {.size = sizeof(scan), .start = first_page * PAGEMAP_PAGE,
+                        .end = (first_page + pages) * PAGEMAP_PAGE, .vec = (uintptr_t)&region, .vec_len = 1,
+                        .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED};
+    long found = ioctl(map, _IOWR('f', 16, PagemapScan), &scan); // PAGEMAP_SCAN
+    if (found >= 0) {
+        if (found) *run_first = region.start / PAGEMAP_PAGE, *run_pages = (region.end - region.start) / PAGEMAP_PAGE;
+        return 0;
+    }
+    // Before Linux 6.7 (ENOTTY), or refused: the entries, of PAGEMAP_HELD_LOOK pages at most; the
+    // caller asks again from where this stopped.
+    uint64_t entries[512];
+    if (pages > PAGEMAP_HELD_LOOK) *looked = pages = PAGEMAP_HELD_LOOK;
+    for (uint64_t done = 0; done < pages;) {
+        size_t count = pages - done < 512 ? (size_t)(pages - done) : 512;
+        ssize_t got;
+        do got = pread(map, entries, count * sizeof(uint64_t), (off_t)((first_page + done) * sizeof(uint64_t)));
+        while (got < 0 && errno == EINTR);
+        if (got < 0) return linux_error(errno);
+        if ((size_t)got != count * sizeof(uint64_t)) return -LINUX_EIO;
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i] >> 62) { // bit 62 swapped, 63 present
+                if (!*run_pages) *run_first = first_page + done + i;
+                ++*run_pages;
+            } else if (*run_pages) {
+                return 0;
+            }
+        }
+        done += count;
+    }
+    return 0;
+}
+
 ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap) {
     BrokerIoReply rep;
     if (bio_call(BIO_FDLOCKS, fd, 0, 0, NULL, 0, NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
@@ -806,13 +1108,117 @@ ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp 
     return (ssize_t)rep.data_len;
 }
 
+// BIO_XATTR's arg2: the set's KXATTR_CREATE and KXATTR_REPLACE, and how the file and the value are given.
+enum {
+    BIO_XATTR_FLAGS = KXATTR_CREATE | KXATTR_REPLACE,
+    BIO_XATTR_DESCRIPTOR = 0x100, // the open file itself, by its f* calls alone (host_xattr_at's NULL name)
+    BIO_XATTR_IN_FILE = 0x200,    // the set's value is in the file sent after the directory, not in d2
+    // A set's value up to this size travels in the request, after the attribute's name and its NUL; a
+    // larger one (up to Linux's 64 KiB) in a memfd. A value or list read that is larger than a reply's
+    // data comes back in a memfd the broker sends.
+    BIO_XATTR_INLINE = 2048,
+};
+
+static int read_whole(int fd, void *out, size_t size) {
+    for (size_t done = 0; done < size;) {
+        ssize_t got = pread(fd, (char *)out + done, size - done, (off_t)done);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+static int write_whole(int fd, const void *data, size_t size) {
+    for (size_t done = 0; done < size;) {
+        ssize_t put = write(fd, (const char *)data + done, size - done);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return -1;
+        done += (size_t)put;
+    }
+    return 0;
+}
+
+// The bytes in a new memfd: its descriptor, or -1 with errno.
+static int bytes_in_memfd(const void *data, size_t size) {
+    int fd = memfd_create("vmia-xattr", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (write_whole(fd, data, size)) {
+        int saved = errno ? errno : EIO;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags) {
+    (void)nofollow; // the broker never follows a name: a caged worker's walk has resolved its links
+    size_t attribute_length = op == KXATTR_LIST || !attribute ? 0 : strlen(attribute);
+    if (op != KXATTR_LIST && (!attribute_length || attribute_length > KXATTR_NAME_MAX)) {
+        errno = attribute_length ? ERANGE : EINVAL;
+        return -1;
+    }
+    if (size > KXATTR_VALUE_MAX) {
+        if (op == KXATTR_SET) {
+            errno = E2BIG;
+            return -1;
+        }
+        size = KXATTR_VALUE_MAX;
+    }
+    unsigned char key[KXATTR_NAME_MAX + 1 + BIO_XATTR_INLINE];
+    size_t key_length = attribute_length;
+    if (attribute_length) memcpy(key, attribute, attribute_length);
+    int fds[2] = {dir, -1};
+    uint32_t mode = (flags & BIO_XATTR_FLAGS) | (name ? 0 : BIO_XATTR_DESCRIPTOR);
+    if (op == KXATTR_SET && size <= BIO_XATTR_INLINE) {
+        key[key_length++] = 0;
+        if (size) memcpy(key + key_length, value, size);
+        key_length += size;
+    } else if (op == KXATTR_SET) {
+        if ((fds[1] = bytes_in_memfd(value, size)) < 0) return -1;
+        mode |= BIO_XATTR_IN_FILE;
+    }
+    const char *file = name ? name : ".";
+    BrokerIoReply rep;
+    int out = -1;
+    int failed = bio_call(BIO_XATTR, (int32_t)op, mode, (int32_t)size, file, strlen(file), key, key_length, fds,
+                          fds[1] >= 0 ? 2 : 1, &rep, sizeof(rep), &out);
+    if (fds[1] >= 0) close(fds[1]);
+    if (failed) return -1;
+    ssize_t result = 0;
+    if (op == KXATTR_GET || op == KXATTR_LIST) {
+        // What was read: none for a size query, else in the reply or, larger, in the memfd sent.
+        result = (ssize_t)rep.data_len;
+        int whole = 1;
+        if (size && rep.data_len > size) whole = 0;
+        else if (size && out >= 0) whole = !read_whole(out, value, rep.data_len);
+        else if (size && rep.data_len > sizeof(rep.data)) whole = 0;
+        else if (size) memcpy(value, rep.data, rep.data_len);
+        if (!whole) {
+            errno = EIO;
+            result = -1;
+        }
+    }
+    if (out >= 0) close(out);
+    return result;
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
-static int member(void *context, int64_t process) {
-    (void)context;
+enum { MEMBER_CACHE_SIZE = 128 };
+static struct {
+    pid_t pid;
+    int pidfd;
+} member_cache[MEMBER_CACHE_SIZE];
+static unsigned member_cache_next;
+
+static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
+
+static int member_walk(pid_t pid) {
     pid_t self = getpid();
-    pid_t pid = (pid_t)process;
-    if (process <= 0 || process != pid || pid == self) return -LINUX_ESRCH;
+    if (pid <= 0 || pid == self) return -LINUX_ESRCH;
     for (unsigned depth = 0; depth < ANCESTRY_LIMIT; ++depth) {
         pid = linux_host_parent(pid);
         if (pid == self) return 0;
@@ -821,7 +1227,35 @@ static int member(void *context, int64_t process) {
     return -LINUX_ESRCH;
 }
 
-static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
+static int member(void *context, int64_t process) {
+    (void)context;
+    pid_t pid = (pid_t)process;
+    if (process <= 0 || process != pid) return -LINUX_ESRCH;
+    for (unsigned i = 0; i < MEMBER_CACHE_SIZE; ++i) {
+        if (member_cache[i].pid == pid && member_cache[i].pidfd > 0) {
+            if (alive(member_cache[i].pidfd)) return 0;
+            close(member_cache[i].pidfd);
+            member_cache[i].pid = 0;
+            member_cache[i].pidfd = 0;
+            break;
+        }
+    }
+    if (member_walk(pid)) return -LINUX_ESRCH;
+    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (pidfd >= 0) {
+        // Re-verify ancestry after pidfd_open to close any PID-reuse TOCTOU window.
+        if (!member_walk(pid)) {
+            unsigned slot = member_cache_next++ & (MEMBER_CACHE_SIZE - 1);
+            if (member_cache[slot].pidfd > 0) close(member_cache[slot].pidfd);
+            member_cache[slot].pid = pid;
+            member_cache[slot].pidfd = pidfd;
+        } else {
+            close(pidfd);
+            return -LINUX_ESRCH;
+        }
+    }
+    return 0;
+}
 
 // The descriptor opened anew through /proc, where pidfd_getfd is refused (Yama's scope 2 or 3, or
 // a kernel without it): following /proc/PID/fd/N needs only read access to the process.
@@ -954,7 +1388,7 @@ static void install_fifo_open_cancel(void) {
 // O_NONBLOCK, which never wait. A guest that swaps a FIFO in after this look only holds up its own
 // instance's broker.
 static int open_may_wait(int dir, const char *name, int flags) {
-    if ((flags & O_NONBLOCK) || (flags & O_PATH) || (flags & O_ACCMODE) == O_RDWR) return 0;
+    if ((flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) || (flags & O_ACCMODE) == O_RDWR) return 0;
     struct stat status;
     return !fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW) && S_ISFIFO(status.st_mode);
 }
@@ -1140,19 +1574,21 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 // The directory is the broker's: a worker in its sandbox has no path into the state directory
 // (enter_linux_sandbox), and opens nothing there itself. The instance's first process names its file
 // once, before it runs anything, and then reads that file and writes a new one through descriptors
-// the broker gives it; the broker renames, touches, removes and sweeps.
+// the broker gives it; the broker renames, touches, and holds the directory to its budget.
 
-enum { CACHE_DAYS = 30, CACHE_NAME_BYTES = 16 };
+enum { CACHE_NAME_BYTES = 16 };
 
 static struct {
     char directory[4096];                // "": nothing is kept
     char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
     char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
 } cache;
 
-void linux_broker_set_translation_cache(const char *directory) {
+void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
     if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
     else cache.directory[0] = 0;
+    cache.budget = budget;
 }
 
 // Makes `path` a directory, with the ones it is in: 0, or -1.
@@ -1165,28 +1601,6 @@ static int make_directories(char *path) {
         if (error) return -1;
     }
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
-
-// Files of the directory no instance took for CACHE_DAYS go (a take touches its file), and files
-// half written by an instance that ended a day ago.
-static void cache_sweep(int directory) {
-    int listed = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = listed < 0 ? NULL : fdopendir(listed);
-    if (!dir) {
-        if (listed >= 0) close(listed);
-        return;
-    }
-    time_t now = time(NULL);
-    for (struct dirent *entry; (entry = readdir(dir));) {
-        struct stat status;
-        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(status.st_mode))
-            continue;
-        time_t age = now - status.st_mtime;
-        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
-            unlinkat(dirfd(dir), entry->d_name, 0);
-    }
-    closedir(dir);
 }
 
 static int cache_name_valid(const char *name, size_t length) {
@@ -1221,7 +1635,7 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
-        // Taken now (cache_sweep).
+        // Taken now: the least recently taken go first (posix_cache_directory_trim).
         if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
@@ -1244,7 +1658,8 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
         if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
         cache.temporary[0] = 0;
-        if (!error) cache_sweep(directory);
+        // The directory held to its budget, which this file alone may be over: then it goes too.
+        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:
@@ -1281,12 +1696,96 @@ int linux_broker_cache(LinuxBrokerCache step, const char *name) {
     return step == LINUX_BROKER_CACHE_OPEN || step == LINUX_BROKER_CACHE_WRITE ? fd : 0;
 }
 
+// BIO_XATTR: a guest's extended attribute of the file `name` in the directory fds[1] the worker holds
+// ("." that file itself; BIO_XATTR_DESCRIPTOR: by its own f* calls alone), never through a symbolic
+// link but ".", never one of vmia's own (user.vmia.*: the owner record, the probe, Darwin's flags
+// and labels), whatever core/ asked, and never changed on a read-only mount. A set's value larger
+// than BIO_XATTR_INLINE is in the regular file fds[2]; what is read or listed goes back in the
+// reply's data, or in a memfd (*out_fd) where it is larger. 0, or a negative Linux errno.
+static int serve_xattr(const BrokerIoRequest *req, const char *name, const unsigned char *d2, const int *fds,
+                       size_t count, BrokerIoReply *rep, int *out_fd) {
+    KernelXattrOperation op = (KernelXattrOperation)req->arg1;
+    uint32_t mode = req->arg2;
+    int in_file = (mode & BIO_XATTR_IN_FILE) != 0;
+    if (req->arg1 < KXATTR_SET || req->arg1 > KXATTR_REMOVE || req->arg3 < 0 ||
+        (mode & ~(uint32_t)(BIO_XATTR_FLAGS | BIO_XATTR_DESCRIPTOR | BIO_XATTR_IN_FILE)) ||
+        ((mode & BIO_XATTR_FLAGS) && op != KXATTR_SET) || (in_file && (op != KXATTR_SET || count < 3)) ||
+        ((mode & BIO_XATTR_DESCRIPTOR) && strcmp(name, ".")))
+        return -LINUX_EINVAL;
+    size_t size = (size_t)req->arg3;
+    if (size > KXATTR_VALUE_MAX) {
+        if (op == KXATTR_SET) return -LINUX_E2BIG;
+        size = KXATTR_VALUE_MAX;
+    }
+    char attribute[KXATTR_NAME_MAX + 1] = "";
+    const unsigned char *inline_value = NULL;
+    if (op == KXATTR_LIST) {
+        if (req->len2) return -LINUX_EINVAL;
+    } else {
+        size_t length = strnlen((const char *)d2, req->len2);
+        int inline_set = op == KXATTR_SET && !in_file;
+        if (!length || length > KXATTR_NAME_MAX) return -LINUX_ERANGE;
+        if (inline_set ? length + 1 + size != req->len2 : length != req->len2) return -LINUX_EINVAL;
+        memcpy(attribute, d2, length);
+        attribute[length] = 0;
+        if (inline_set) inline_value = d2 + length + 1;
+        if (host_xattr_is_internal(attribute)) return op == KXATTR_SET ? -LINUX_EPERM : -LINUX_ENODATA;
+    }
+    if ((op == KXATTR_SET || op == KXATTR_REMOVE) && bio_fd_is_readonly(fds[1])) return -LINUX_EROFS;
+    // A list is read whole (Linux's limit) and then filtered, so that its size is the guest's.
+    size_t room = op == KXATTR_LIST ? KXATTR_VALUE_MAX : size;
+    unsigned char *buffer = room ? malloc(room) : NULL;
+    if (room && !buffer) return -LINUX_ENOMEM;
+    int err = 0;
+    if (inline_value && size) memcpy(buffer, inline_value, size);
+    if (in_file) {
+        struct stat status;
+        if (fstat(fds[2], &status) || !S_ISREG(status.st_mode) || (uint64_t)status.st_size != size ||
+            read_whole(fds[2], buffer, size))
+            err = -LINUX_EINVAL;
+    }
+    ssize_t done = 0;
+    if (!err) {
+        int itself = !strcmp(name, ".");
+        done = host_xattr_at(fds[1], (mode & BIO_XATTR_DESCRIPTOR) ? NULL : name, !itself, op, attribute, buffer, room,
+                             mode & BIO_XATTR_FLAGS);
+        if (done < 0) err = -errno;
+    }
+    if (!err && op == KXATTR_LIST) {
+        size_t kept = 0;
+        for (size_t at = 0; at < (size_t)done;) {
+            size_t entry = strnlen((const char *)buffer + at, (size_t)done - at) + 1;
+            if (at + entry > (size_t)done) break;
+            if (!host_xattr_is_internal((const char *)buffer + at)) {
+                memmove(buffer + kept, buffer + at, entry);
+                kept += entry;
+            }
+            at += entry;
+        }
+        done = (ssize_t)kept;
+        if (size && kept > size) err = -LINUX_ERANGE;
+    }
+    if (!err && (op == KXATTR_GET || op == KXATTR_LIST)) {
+        // A size query (size 0) has the size alone.
+        rep->data_len = (uint32_t)done;
+        int sends = size && done;
+        if (sends && (size_t)done <= sizeof(rep->data)) {
+            memcpy(rep->data, buffer, (size_t)done);
+        } else if (sends && (*out_fd = bytes_in_memfd(buffer, (size_t)done)) < 0) {
+            err = -errno;
+            rep->data_len = 0;
+        }
+    }
+    free(buffer);
+    return err;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
-    memset(&rep, 0, sizeof(rep));
     int out_fd = -1;
     size_t rep_size = offsetof(BrokerIoReply, data);
     if (member(NULL, sender) || size < sizeof(BrokerIoRequest)) {
+        memset(&rep, 0, rep_size);
         rep.base.error = -LINUX_EPERM;
         goto send;
     }
@@ -1294,8 +1793,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
-             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP)
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
+    memset(&rep, 0, rep_size);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
         goto send;
@@ -1304,8 +1804,12 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
-        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE) {
-        if (count < 2 || !valid_component((const char *)d1, req.len1)) {
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_HELD && req.subop != BIO_SERIAL &&
+        req.subop != BIO_CACHE && req.subop != BIO_REOPEN) {
+        int has_dir_handle = req.subop == BIO_OPENAT && req.arg3 > 0 &&
+                             (uint32_t)req.arg3 <= atomic_load_explicit(&broker.dir_count, memory_order_acquire) &&
+                             atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire) >= 0;
+        if ((count < 2 && !has_dir_handle) || count < 1 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
         }
@@ -1315,16 +1819,19 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     int err = 0;
     switch (req.subop) {
     case BIO_OPENAT: {
+        int dir = count >= 2 ? fds[1] : atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+        int dir_ro = count >= 2 ? bio_fd_is_readonly(dir)
+                                : (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
         int fl = req.arg1 | O_CLOEXEC;
         if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
         int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-        if (wants_write && bio_fd_is_readonly(fds[1])) {
+        if (wants_write && dir_ro) {
             err = -LINUX_EROFS;
-        } else if (open_may_wait(fds[1], n1, fl)) {
-            if (!open_fifo_later(fds[0], fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) return; // answered there
+        } else if (open_may_wait(dir, n1, fl)) {
+            if (!open_fifo_later(fds[0], dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) return; // answered there
             err = -errno;
         } else {
-            out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
+            out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
             if (out_fd < 0) err = -errno;
         }
         break;
@@ -1352,6 +1859,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         break;
     }
+    case BIO_XATTR:
+        err = serve_xattr(&req, n1, d2, fds, count, &rep, &out_fd);
+        break;
     case BIO_FSTATAT: {
         struct stat st;
         if (fstatat(fds[1], n1, &st, AT_SYMLINK_NOFOLLOW)) {
@@ -1464,6 +1974,27 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         break;
     }
+    case BIO_REOPEN: {
+        // A new open of a regular file or a pipe the worker holds, as a magic link's open does
+        // (host_file_set_reopen_broker): never a creation, never writable on a read-only mount.
+        struct stat st;
+        int fl = (req.arg1 & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_TRUNC | O_SYNC | O_DSYNC | O_DIRECT | O_NOATIME)) |
+                 O_CLOEXEC | O_NOCTTY;
+        int wants_write = (fl & O_ACCMODE) != O_RDONLY || (fl & (O_TRUNC | O_APPEND));
+        if (count < 2 || fstat(fds[1], &st)) {
+            err = -LINUX_EBADF;
+        } else if (!S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+            err = -LINUX_ENOSYS;
+        } else if (wants_write && S_ISREG(st.st_mode) && bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
+        } else {
+            char link[32];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[1]);
+            out_fd = open(link, fl);
+            if (out_fd < 0) err = -errno;
+        }
+        break;
+    }
     case BIO_FDPATH: {
         if (count < 2) {
             err = -LINUX_EBADF;
@@ -1499,12 +2030,12 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
                 err = -errno;
                 break;
             }
-            uint32_t idx = broker.dir_count + 1;
+            uint32_t idx = atomic_load_explicit(&broker.dir_count, memory_order_relaxed) + 1;
             broker.dir_dev[idx] = st.st_dev;
             broker.dir_ino[idx] = st.st_ino;
             atomic_store_explicit(&broker.dir_ro[idx], (uint8_t)bio_fd_is_readonly(dup_fd), memory_order_release);
             atomic_store_explicit(&broker.dir_fds[idx], dup_fd, memory_order_release);
-            broker.dir_count = idx;
+            atomic_store_explicit(&broker.dir_count, idx, memory_order_release);
             found = (int32_t)idx;
         }
         rep.base.handle = found;
@@ -1527,6 +2058,26 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         if (got < 0) err = got;
         else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_HELD: {
+        // The first run of the sender's own pages that it holds: first page and count in d1, read only.
+        // The reply: the run, and how many pages were looked at (a bounded part, before Linux 6.7).
+        uint64_t range[2], run[3];
+        err = -LINUX_EINVAL;
+        if (req.len1 == sizeof(range) && !req.len2) {
+            memcpy(range, d1, sizeof(range));
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%lld/pagemap", (long long)sender);
+            int map = open(path, O_RDONLY | O_CLOEXEC);
+            err = map < 0 ? linux_error(errno)
+                          : linux_pagemap_held(map, range[0], range[1], &run[0], &run[1], &run[2]);
+            if (map >= 0) close(map);
+        }
+        if (!err) {
+            memcpy(rep.data, run, sizeof(run));
+            rep.data_len = sizeof(run);
+        }
         break;
     }
     case BIO_CACHE:
@@ -1580,6 +2131,76 @@ static int bio_lookup_dir_fd(int32_t handle) {
     return atomic_load_explicit(&broker.dir_fds[handle], memory_order_acquire);
 }
 
+static _Atomic int broker_no_openat2 = 0;
+
+static int broker_openat2(int dir, const char *path, int flags) {
+#ifdef SYS_openat2
+    if (atomic_load_explicit(&broker_no_openat2, memory_order_relaxed)) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {
+        .flags = (uint64_t)(unsigned)flags,
+        .mode = 0,
+        .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */,
+    };
+    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) atomic_store_explicit(&broker_no_openat2, 1, memory_order_relaxed);
+    return fd;
+#else
+    (void)dir;
+    (void)path;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int32_t serve_stat_whole(int dir_fd, const char *raw_path, size_t len, int nofollow,
+                                unsigned char *out, size_t out_cap, uint32_t *dlen) {
+    char path[4096];
+    memcpy(path, raw_path, len);
+    path[len] = '\0';
+    const char *slash = strrchr(path, '/');
+    int parent = dir_fd;
+    const char *last = path;
+    if (slash) {
+        char prefix[4096];
+        size_t plen = (size_t)(slash - path);
+        memcpy(prefix, path, plen);
+        prefix[plen] = '\0';
+        parent = broker_openat2(dir_fd, prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (parent < 0) return -errno;
+        last = slash + 1;
+    }
+    int32_t err = 0;
+    struct stat st;
+    if (fstatat(parent, last, &st, AT_SYMLINK_NOFOLLOW)) {
+        err = -errno;
+    } else if (S_ISLNK(st.st_mode) && !nofollow) {
+        ssize_t n = readlinkat(parent, last, (char *)out, out_cap);
+        if (n < 0 || (size_t)n >= out_cap) err = -LINUX_ELOOP;
+        else {
+            *dlen = (uint32_t)n;
+            err = 1;
+        }
+    } else if (sizeof(st) <= out_cap) {
+        memcpy(out, &st, sizeof(st));
+        *dlen = (uint32_t)sizeof(st);
+        if (st.st_uid == getuid() && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+            sizeof(st) + KERNEL_OWNER_MAX <= out_cap) {
+            ssize_t olen = host_owner_attribute(parent, last, 1, HOST_OWNER_GET, out + sizeof(st), KERNEL_OWNER_MAX);
+            if (olen > 0) *dlen = (uint32_t)(sizeof(st) + (size_t)olen);
+        }
+    } else {
+        err = -LINUX_EIO;
+    }
+    if (parent != dir_fd) close(parent);
+    return err;
+}
+
 static void serve_shm_slot(BioShmSlot *slot) {
     // 1. Single-read snapshot of fixed header into broker private stack (prevents Double-Fetch).
     BioShmReq req;
@@ -1587,6 +2208,21 @@ static void serve_shm_slot(BioShmSlot *slot) {
     int32_t err = 0;
     uint32_t dlen = 0;
     unsigned char out[4096];
+
+    if (req.subop == BIO_STAT_WHOLE) {
+        if (!req.len1 || req.len1 >= sizeof(req.data) || req.len2 != 0) {
+            err = -LINUX_EINVAL;
+            goto reply;
+        }
+        bio_shm_snapshot(req.data, slot->req.data, req.len1);
+        int fd1 = bio_lookup_dir_fd(req.dir1);
+        if (fd1 < 0 || !valid_whole_path((const char *)req.data, req.len1)) {
+            err = -LINUX_EACCES;
+            goto reply;
+        }
+        err = serve_stat_whole(fd1, (const char *)req.data, req.len1, req.arg1, out, sizeof(out), &dlen);
+        goto reply;
+    }
 
     if (req.len1 > 256 || req.len2 > 3840 || (size_t)req.len1 + req.len2 > sizeof(req.data)) {
         err = -LINUX_EINVAL;
@@ -1709,20 +2345,24 @@ reply:
     slot->rep.error = err;
     slot->rep.data_len = dlen;
     if (dlen) memcpy(slot->rep.data, out, dlen);
-    atomic_store_explicit(&slot->state, BIO_SLOT_DONE, memory_order_release);
+    // Sequentially consistent, as the waiter's side (bio_shm_call): a release store lets the load
+    // below pass it (x86-64's store buffer, or the compiler), and the broker then read the waiter's
+    // flag as 0 while the waiter, its flag set, still read READY and slept on an answer no one
+    // would wake it for (the create-owner-race check in tests/linux/smoke.c hung so).
+    atomic_store_explicit(&slot->state, BIO_SLOT_DONE, memory_order_seq_cst);
     if (atomic_load_explicit(&slot->worker_sleeping, memory_order_seq_cst))
         syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
 
 static void *serve_shm_thread(void *argument) {
-    (void)argument;
     BioShm *shm = broker.shm;
+    BioShmShard *shard = &shm->shards[(uintptr_t)argument];
     unsigned idle = 0;
     while (!atomic_load_explicit(&shm->shutdown, memory_order_acquire)) {
         int work = 0;
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
-            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) {
-                serve_shm_slot(&shm->slots[i]);
+        for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i) {
+            if (atomic_load_explicit(&shard->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) {
+                serve_shm_slot(&shard->slots[i]);
                 work = 1;
             }
         }
@@ -1730,21 +2370,23 @@ static void *serve_shm_thread(void *argument) {
             idle = 0;
             continue;
         }
-        if (++idle < 4000) {
+        if (++idle < 200) {
             bio_cpu_pause();
             continue;
         }
-        uint32_t db = atomic_load_explicit(&shm->doorbell, memory_order_acquire);
-        atomic_store_explicit(&shm->broker_sleeping, 1, memory_order_seq_cst);
-        // Re-check once after setting broker_sleeping to eliminate lost wakeups.
+        uint32_t db = atomic_load_explicit(&shard->doorbell, memory_order_acquire);
+        atomic_store_explicit(&shard->broker_sleeping, 1, memory_order_seq_cst);
+        // Re-check once after setting broker_sleeping to eliminate lost wakeups: sequentially
+        // consistent loads after the store, as a member's doorbell and its load of broker_sleeping
+        // are (bio_shm_call), so that the doorbell a member rang before it read 0 is seen here.
         int any = 0;
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i)
-            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) any = 1;
+        for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i)
+            if (atomic_load_explicit(&shard->slots[i].state, memory_order_seq_cst) == BIO_SLOT_READY) any = 1;
         if (!any && !atomic_load_explicit(&shm->shutdown, memory_order_acquire) &&
-            atomic_load_explicit(&shm->doorbell, memory_order_acquire) == db) {
-            syscall(SYS_futex, &shm->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
+            atomic_load_explicit(&shard->doorbell, memory_order_seq_cst) == db) {
+            syscall(SYS_futex, &shard->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
         }
-        atomic_store_explicit(&shm->broker_sleeping, 0, memory_order_relaxed);
+        atomic_store_explicit(&shard->broker_sleeping, 0, memory_order_relaxed);
         idle = 0;
     }
     return NULL;
@@ -1756,14 +2398,132 @@ static void start_shm_thread(void) {
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_attr_t attributes;
-    pthread_t thread;
     if (!pthread_attr_init(&attributes)) {
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attributes, 128 << 10);
-        (void)pthread_create(&thread, &attributes, serve_shm_thread, NULL);
+        pthread_attr_setstacksize(&attributes, 256 << 10);
+        for (uintptr_t s = 0; s < BIO_SHM_SHARDS; ++s) {
+            pthread_t thread;
+            (void)pthread_create(&thread, &attributes, serve_shm_thread, (void *)s);
+        }
         pthread_attr_destroy(&attributes);
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
+}
+
+// Serves one BIO_OPENAT or BIO_OPEN_WHOLE frame on a verified persistent direct stream socket.
+// Returns 1 if handled, 0 if no frame ready (EAGAIN), -1 on EOF/protocol error.
+static int serve_direct_bio(void *ctx, int fd) {
+    (void)ctx;
+    uint32_t len = 0;
+    size_t got_fds = 0;
+    ssize_t n = ipc_receive(fd, &len, sizeof(len), NULL, 0, &got_fds, MSG_DONTWAIT);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    if (n == 0) return -1;
+    if ((size_t)n < sizeof(len)) {
+        if (posix_direct_read_all(fd, (unsigned char *)&len + n, sizeof(len) - (size_t)n, NULL, 0, NULL)) return -1;
+    }
+    if (len < sizeof(BrokerIoRequest) || len > sizeof(BrokerIoRequest) + 4096) return -1;
+    unsigned char buf[sizeof(BrokerIoRequest) + 4096];
+    if (posix_direct_read_all(fd, buf, len, NULL, 0, NULL)) return -1;
+    BrokerIoRequest req;
+    memcpy(&req, buf, sizeof(req));
+    BrokerIoReply rep;
+    size_t rep_size = offsetof(BrokerIoReply, data);
+    memset(&rep, 0, rep_size);
+    int out_fd = -1;
+    const char *d1 = (const char *)(buf + sizeof(req));
+    int valid_handle = req.arg3 > 0 &&
+                       (uint32_t)req.arg3 <= atomic_load_explicit(&broker.dir_count, memory_order_acquire);
+    if (req.subop == BIO_OPENAT) {
+        if (sizeof(req) + req.len1 != len || req.len2 != 0 || !valid_component(d1, req.len1) || !valid_handle) {
+            rep.base.error = -LINUX_EACCES;
+        } else {
+            int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+            int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
+            char n1[256];
+            memcpy(n1, d1, req.len1);
+            n1[req.len1] = '\0';
+            int fl = req.arg1 | O_CLOEXEC;
+            if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
+            int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            if (dir < 0) {
+                rep.base.error = -LINUX_EBADF;
+            } else if (wants_write && dir_ro) {
+                rep.base.error = -LINUX_EROFS;
+            } else if (open_may_wait(dir, n1, fl)) {
+                rep.base.error = BIO_FALLBACK;
+            } else {
+                out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
+                if (out_fd < 0) rep.base.error = -errno;
+            }
+        }
+    } else if (req.subop == BIO_OPEN_WHOLE) {
+        if (sizeof(req) + req.len1 != len || req.len2 != 0 || !valid_whole_path(d1, req.len1) || !valid_handle) {
+            rep.base.error = -LINUX_EACCES;
+        } else {
+            int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+            int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
+            int fl = req.arg1 | O_CLOEXEC;
+            int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            if (dir < 0) {
+                rep.base.error = -LINUX_EBADF;
+            } else if (fl & (O_CREAT | O_EXCL)) {
+                rep.base.error = -LINUX_ENOSYS;
+            } else if (wants_write && dir_ro) {
+                rep.base.error = -LINUX_EROFS;
+            } else {
+                char path[4096];
+                memcpy(path, d1, req.len1);
+                path[req.len1] = '\0';
+                if (fl & (O_NONBLOCK | O_DIRECTORY | O_PATH)) {
+                    out_fd = broker_openat2(dir, path, fl);
+                    if (out_fd < 0) rep.base.error = -errno;
+                } else {
+                    out_fd = broker_openat2(dir, path, fl | O_NONBLOCK);
+                    if (out_fd < 0) {
+                        rep.base.error = errno == ENXIO ? -LINUX_ENOSYS : -errno;
+                    } else {
+                        struct stat st;
+                        if (fstat(out_fd, &st) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode)) {
+                            close(out_fd);
+                            out_fd = -1;
+                            rep.base.error = -LINUX_ENOSYS;
+                        } else {
+                            int setfl = fl & ~(O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL | O_TRUNC | O_DIRECTORY | O_NOCTTY);
+                            (void)fcntl(out_fd, F_SETFL, setfl);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        rep.base.error = -LINUX_EACCES;
+    }
+    int werr = posix_direct_write_all(fd, &rep, rep_size, out_fd >= 0 ? &out_fd : NULL, out_fd >= 0 ? 1 : 0);
+    if (out_fd >= 0) close(out_fd);
+    return werr ? -1 : 1;
+}
+
+static void attach_direct_channel(int64_t sender, int fd) {
+    uint32_t ack = 1;
+    if (!member(NULL, sender)) {
+        unsigned idx = broker.direct_next++ % BIO_DIRECT_SHARDS;
+        PosixDirectShard *shard = &broker.direct_shards[idx];
+        if (!shard->started) {
+            pthread_attr_t attr;
+            int has_attr = !pthread_attr_init(&attr);
+            if (has_attr) pthread_attr_setstacksize(&attr, 256 << 10);
+            (void)posix_direct_shard_start(shard, serve_direct_bio, NULL, has_attr ? &attr : NULL);
+            if (has_attr) pthread_attr_destroy(&attr);
+        }
+        if (shard->started && !posix_direct_shard_attach(shard, fd)) {
+            ack = 0;
+            (void)posix_direct_write_all(fd, &ack, sizeof(ack), NULL, 0);
+            return;
+        }
+    }
+    (void)posix_direct_write_all(fd, &ack, sizeof(ack), NULL, 0);
+    close(fd);
 }
 
 // One request from the channel: answered on the reply socket that came with it.
@@ -1778,6 +2538,11 @@ static void serve_request(void) {
     if ((size_t)size >= sizeof(KernelBrokerRequest)) {
         KernelBrokerRequest peek;
         memcpy(&peek, message, sizeof(peek));
+        if (peek.magic == KERNEL_BROKER_MAGIC && peek.operation == LINUX_BROKER_IO_DIRECT_ATTACH) {
+            attach_direct_channel(sender, fds[0]);
+            for (size_t i = 1; i < count; ++i) close(fds[i]);
+            return;
+        }
         if (peek.magic == KERNEL_BROKER_MAGIC && peek.operation == LINUX_BROKER_IO) {
             serve_broker_io(sender, message, (size_t)size, fds, count);
             for (size_t i = 0; i < count; ++i) close(fds[i]);
@@ -1832,10 +2597,13 @@ static void kill_member(void *context, int64_t host) {
 static _Noreturn void end_instance(int status) {
     // Nothing answers at the name from here on.
     posix_control_release(&broker.control);
+    for (unsigned i = 0; i < BIO_DIRECT_SHARDS; ++i) posix_direct_shard_stop(&broker.direct_shards[i]);
     if (broker.shm) {
         atomic_store_explicit(&broker.shm->shutdown, 1, memory_order_release);
-        atomic_fetch_add_explicit(&broker.shm->doorbell, 1, memory_order_seq_cst);
-        syscall(SYS_futex, &broker.shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+        for (unsigned s = 0; s < BIO_SHM_SHARDS; ++s) {
+            atomic_fetch_add_explicit(&broker.shm->shards[s].doorbell, 1, memory_order_seq_cst);
+            syscall(SYS_futex, &broker.shm->shards[s].doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+        }
     }
     close(watch);
     close(channel);
@@ -1876,7 +2644,7 @@ static void reap_children(void) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
-        if (kernel_broker_gone(&role, pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
+        if (kernel_broker_gone(&role, pid, &status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
             end_instance(status);
     }
 }
@@ -1896,23 +2664,55 @@ static void follow_first(void) {
 // yet (host/posix/control.h): the broker never waits for one.
 static PosixControlClients control_clients;
 
-// The command `line` of `client` is whole: `stop` the broker carries out itself, as the instance
-// must end whatever its first process is doing; any other goes to the first process with the
-// connection.
+// When the broker ends the instance itself after a `stop` it handed the first process, should
+// that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
+static uint64_t stop_deadline;
+
+// How long the first process has to keep what the instance shared and end, after `stop`: the
+// translations it writes are tens of MiB at most (refactor/30-persistent-translations.md).
+enum { STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull };
+
+static uint64_t monotonic_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+// As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
+static void kill_first(void) { kill(broker.first, SIGKILL); }
+
+// The command `line` of `client` is whole: it goes to the first process with the connection.
+// `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
+// worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
+// the broker ends it itself when it cannot hand the command over or pid 1 is still there at the
+// deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
-    if (kernel_control_is_stop(line)) {
+    int stop = kernel_control_is_stop(line);
+    int error = posix_control_hand(control_pair, client, line);
+    if (stop && error) {
         kernel_control_answer(&stream, 0, "");
-        // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
-        kill(broker.first, SIGKILL);
-    } else {
-        int error = posix_control_hand(control_pair, client, line);
-        if (error)
-            kernel_control_answer(&stream, error,
-                                  error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
-                                                         : "the instance's first process takes no commands");
+        kill_first();
+    } else if (stop) {
+        if (!stop_deadline) stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+    } else if (error) {
+        kernel_control_answer(&stream, error,
+                              error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
+                                                     : "the instance's first process takes no commands");
     }
     close(client);
+}
+
+// The poll's timeout: until the stop's deadline, if one is set; at it, pid 1 ends.
+static int stop_wait_ms(void) {
+    if (!stop_deadline) return -1;
+    uint64_t now = monotonic_now();
+    if (now >= stop_deadline) {
+        kill_first();
+        stop_deadline = 0; // the reap ends the instance
+        return -1;
+    }
+    return (int)((stop_deadline - now + 999999) / 1000000);
 }
 
 static int watch_realtime(void) {
@@ -1960,7 +2760,7 @@ static _Noreturn void serve(int realtime) {
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
                 .fd = (int)dials[i].socket, .events = dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN};
-        if (poll(pollers, FIXED + count, -1) < 0) {
+        if (poll(pollers, FIXED + count, stop_wait_ms()) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
         }

@@ -36,5 +36,6 @@ WasmObject *wasm_object_at(uintptr_t address);
 void wasm_object_hold(WasmObject *object);
 void wasm_object_give(WasmObject *object);
 void wasm_object_open(WasmObject *object);
+int wasm_object_is_idle(const WasmObject *object);
 
 #endif

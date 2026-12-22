@@ -35,6 +35,14 @@ typedef struct {
 typedef struct {
     const char *cpu;
     const char *window;
+    int aggressive;   // opt-in offline aggressive optimization (--opt=aggressive|max)
+    int keep_all;     // do not truncate past MAX_HOT_SUPER_MODULES when combining -p with --elf
+    int discover_cfg; // statically follow intra-function direct branches into the same module (--elf)
+    size_t shard_blocks; // optional per-module block cap (0 = translator default, e.g. 4096)
+    // Optional host-supplied post-emitter module optimizer (e.g. Binaryen wasm-opt -O3
+    // in --opt=max), invoked before the module's SHA-256 is recorded in the AOT index.
+    int (*optimize_module)(unsigned char **bytes, size_t *size, void *ctx);
+    void *optimize_ctx;
 } AotOptions;
 
 // A module of an image of modules: its bytes and their SHA-256, the file's name.

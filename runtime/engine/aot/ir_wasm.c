@@ -29,7 +29,10 @@ void x86_64_wasm_fingerprint(const GuestIsaPolicy *isa, ShadowShareFingerprint *
 
 // Code of every kind the front end lifts (memory, flags, branches, calls and returns, division, SSE
 // through its helper, the x87, string instructions, CPUID, system calls, locked instructions,
-// indirect jumps), its blocks lifted from every byte.
+// indirect jumps, INT n, prefixes the CPU ignores or refuses, an instruction longer than 15 bytes
+// and one cut short by the end of what can be fetched), its blocks lifted from every byte. What the
+// front end decides of an encoding, the digest has only if an encoding of its kind is here: a
+// change to how the decoder or the front end takes one adds it.
 static const unsigned char probe_code[] = {
     0x55,                         // push rbp
     0x48, 0x89, 0xe5,             // mov rbp, rsp
@@ -60,6 +63,19 @@ static const unsigned char probe_code[] = {
     0xc3,                         // ret
     0xff, 0xe0,                   // jmp rax
     0xcc,                         // int3
+    0xcd, 0x2e,                   // int 0x2e
+    0xf0, 0xcd, 0x80,             // lock int 0x80: #UD
+    0xce,                         // into: #UD in 64-bit mode
+    0x41, 0x48, 0xb8, 0x05, 0, 0, 0, 0, 0, 0, 0, // rex.b (ignored) mov rax, 5
+    0x64, 0x48, 0x26, 0xb8, 0x01, 0, 0, 0,        // fs rex.w (ignored) es mov eax, 1
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0xd4, 0x0a,                   // 14 x 66, aam 10: 16 bytes, #GP(0) before #UD
+    0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e,
+    0xc4, 0xe0,                   // 13 x cs, VEX map 0: 15 bytes, #UD
+    0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e,
+    0x66, 0x48, 0x9a, 0, 0, 0, 0, 0, 0, // 7 x cs, call ptr16:32 (REX.W over 66): 16 bytes, #GP(0)
+    0x48, 0xb8, 0x00,             // mov rax, imm64 cut short: a page fault after it
+    0x8f, 0xe8,                   // 8F with an XOP map, at the end: POP r/m /5, #UD (the IR has no XOP)
 };
 #define PROBE_PC UINT64_C(0x400000)
 
@@ -105,7 +121,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
     X86LiftSource source = {NULL, probe_fetch};
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .no_optimize = 1};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
     IrBlock blocks[sizeof(probe_code)];
     const IrBlock *list[sizeof(probe_code)];
     size_t count = 0;
@@ -272,7 +288,11 @@ static int region_fits_module(const AotRegion *regions, const uint8_t *standalon
 
 // Whether the block can be made ahead of time: all of it in its region, its every byte read.
 static int whole(const IrBlock *block, const AotRegion *region) {
-    if (block->pc + block->len > region->key.end) return 0;
+    if (block->pc < region->key.start || block->pc + block->len > region->key.end) return 0;
+    for (uint32_t r = 0; r < block->nranges; ++r) {
+        if (block->ranges[r].pc < region->key.start || block->ranges[r].pc + block->ranges[r].len > region->key.end)
+            return 0;
+    }
     if (block->term.kind == IR_TERM_TRAP && block->term.trap == IR_TRAP_FETCH) return 0;
     for (uint32_t i = 0; i < block->nops; ++i)
         if (block->ops[i].op == IR_EXIT_IF && block->ops[i].aux == IR_TRAP_FETCH) return 0;
@@ -281,12 +301,13 @@ static int whole(const IrBlock *block, const AotRegion *region) {
 
 // Recursively filters `blocks[l..r)` into `kept` (and `kept_regions`), refusing only blocks the backend rejects.
 static void filter_supported(const IrBlock *const *blocks, const uint32_t *block_regions, size_t l, size_t r,
-                             const IrBlock **kept, uint32_t *kept_regions, size_t *nkept, AotStats *stats) {
+                             uint32_t wasm_flags, const IrBlock **kept, uint32_t *kept_regions, size_t *nkept,
+                             AotStats *stats) {
     if (l >= r) return;
     unsigned char *bytes = NULL;
     size_t size = 0;
     const char *refused = NULL;
-    if (!ir_wasm_module(blocks + l, r - l, &bytes, &size, &refused)) {
+    if (!ir_wasm_module_flags(blocks + l, r - l, wasm_flags, &bytes, &size, &refused)) {
         free(bytes);
         for (size_t i = l; i < r; ++i) {
             kept[*nkept] = blocks[i];
@@ -300,12 +321,13 @@ static void filter_supported(const IrBlock *const *blocks, const uint32_t *block
         return;
     }
     size_t mid = l + (r - l) / 2;
-    filter_supported(blocks, block_regions, l, mid, kept, kept_regions, nkept, stats);
-    filter_supported(blocks, block_regions, mid, r, kept, kept_regions, nkept, stats);
+    filter_supported(blocks, block_regions, l, mid, wasm_flags, kept, kept_regions, nkept, stats);
+    filter_supported(blocks, block_regions, mid, r, wasm_flags, kept, kept_regions, nkept, stats);
 }
 
 // The module of `count` blocks (with per-block region numbers `block_regions`), into the writer and *out.
-static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, const uint32_t *block_regions,
+static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t wasm_flags,
+                      const AotOptions *options, const uint32_t *block_regions,
                       const IrBlock *const *blocks, size_t count, AotOutput *out, AotStats *stats, const char **why) {
     unsigned char *bytes = NULL;
     size_t size = 0;
@@ -313,14 +335,21 @@ static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, const uint3
     const uint32_t *emit_regions = block_regions;
     const IrBlock *filtered[IR_WASM_MODULE_BLOCKS];
     uint32_t filtered_regions[IR_WASM_MODULE_BLOCKS];
-    if (ir_wasm_module(blocks, count, &bytes, &size, why)) {
+    if (ir_wasm_module_flags(blocks, count, wasm_flags, &bytes, &size, why)) {
         size_t nkept = 0;
-        filter_supported(blocks, block_regions, 0, count, filtered, filtered_regions, &nkept, stats);
+        filter_supported(blocks, block_regions, 0, count, wasm_flags, filtered, filtered_regions, &nkept, stats);
         if (!nkept) return 0;
         emit_blocks = filtered;
         emit_regions = filtered_regions;
         count = nkept;
-        if (ir_wasm_module(emit_blocks, count, &bytes, &size, why)) return -1;
+        if (ir_wasm_module_flags(emit_blocks, count, wasm_flags, &bytes, &size, why)) return -1;
+    }
+    if (options && options->optimize_module) {
+        if (options->optimize_module(&bytes, &size, options->optimize_ctx)) {
+            free(bytes);
+            *why = "module post-optimizer failed";
+            return -1;
+        }
     }
     AotModule *grown = realloc(out->modules, (out->module_count + 1) * sizeof(*grown));
     if (!grown) {
@@ -344,6 +373,20 @@ static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, const uint3
     }
     stats->code_bytes += size;
     stats->translated += count;
+    // Report intra-module direct branch/call links (emitted as OP_RETURN_CALL / fused traces).
+    for (size_t i = 0; i < count; ++i) {
+        const IrTerm *tm = &emit_blocks[i]->term;
+        uint64_t targets[2];
+        size_t nt = 0;
+        if (tm->kind == IR_TERM_JUMP) targets[nt++] = tm->pc;
+        else if (tm->kind == IR_TERM_BRANCH) { targets[nt++] = tm->pc; targets[nt++] = tm->pc_false; }
+        for (size_t t = 0; t < nt; ++t) {
+            ++stats->exits;
+            for (size_t k = 0; k < count; ++k) {
+                if (emit_blocks[k]->pc == targets[t]) { ++stats->linked; break; }
+            }
+        }
+    }
     return 0;
 }
 
@@ -414,8 +457,9 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     shadow_aot_writer_init(&writer, X86_64_WASM_AOT_ID, translator);
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
+    uint32_t wasm_flags = IR_WASM_F_PIC | (options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
-    X86LiftOptions lift = {.policy = &isa, .inline_float = 1}; // compiled: SSE floating point inline (lift.h)
+    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));
@@ -434,8 +478,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         // A module can run only if all its code regions are mapped together.
         // Keep shared libc independent of whichever executable supplied the
         // first profile, including when two executables use the same address.
-        for (size_t i = 0; i < distinct; ++i)
-            if (wanted[i].native_fn == IR_NATIVE_MUSL) standalone[wanted[i].region] = 1;
+        for (size_t r = 0; r < region_count; ++r) standalone[r] = 1; // 1 region per PIC module (1 pc_delta)
         for (size_t i = 0; i < distinct; ++i)
             by_pc[i] = (WantedPc){
                 .pc = regions[wanted[i].region].key.start + wanted[i].offset,
@@ -455,9 +498,20 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     // is not cold where each profile is another command (tools/aot_wasm_image.sh records one per
     // command), and a loop only `sha256sum` runs was left out of the page's image, which then ran
     // its first visit 81% ahead of time where it fits whole (refactor/39-aot.md, section 10).
-    enum { MAX_HOT_SUPER_MODULES = 4 };
-    int has_hot_seeds = (region_count > 1 && distinct > IR_WASM_MODULE_BLOCKS && wanted[0].freq > 1);
+    enum { MAX_HOT_SUPER_MODULES = 8 };
+    size_t mod_limit = (options && options->shard_blocks > 0 && options->shard_blocks < IR_WASM_MODULE_BLOCKS)
+                           ? options->shard_blocks : IR_WASM_MODULE_BLOCKS;
+    int has_hot_seeds = (!(options && options->keep_all) && region_count > 1 && distinct > mod_limit && wanted[0].freq > 1);
     size_t seed_cursor = 0;
+    // Cross-module deduplication set for statically discovered internal CFG blocks (options->discover_cfg),
+    // ensuring no (region, pc) is ever emitted twice across modules (which shadow_aot_open rejects).
+    size_t cfg_seen_cap = 0, cfg_seen_len = 0;
+    uint64_t *cfg_seen = NULL;
+    if (options && options->discover_cfg) {
+        cfg_seen_cap = 1u << 16;
+        while (cfg_seen_cap < distinct * 8 && cfg_seen_cap < (1u << 23)) cfg_seen_cap <<= 1;
+        cfg_seen = calloc(cfg_seen_cap, sizeof(*cfg_seen));
+    }
     while (!failed) {
         while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
         if (seed_cursor >= distinct) break;
@@ -467,40 +521,58 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         size_t held = 0, mod_region_count = 0;
         uint8_t held_compat = wanted[seed_cursor].compat;
         size_t qhead = 0, qtail = 0, scan = seed_cursor;
-        while (held < IR_WASM_MODULE_BLOCKS && !failed) {
-            if (qhead == qtail) {
-                qhead = qtail = 0;
-                while (scan < distinct &&
-                       (queued[scan] || wanted[scan].compat != held_compat ||
-                        !region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[scan].region)))
-                    ++scan;
-                if (scan >= distinct) break;
-                queued[scan] = 1;
-                bfs_q[qtail++] = (uint32_t)scan++;
+        // Optional intra-function static CFG discovery queue (for --elf whole-function builds):
+        // holds (region_idx, pc) pairs discovered from direct non-call branches not yet in `wanted`.
+        uint64_t cfg_pcs[IR_WASM_MODULE_BLOCKS];
+        size_t cfg_regs[IR_WASM_MODULE_BLOCKS];
+        size_t cfg_head = 0, cfg_tail = 0;
+        while (held < mod_limit && !failed) {
+            size_t cur_region = 0;
+            uint64_t cur_pc = 0;
+            uint8_t cur_native_fn = 0;
+            uint64_t cur_ic_target = 0;
+            if (cfg_head < cfg_tail) {
+                cur_region = cfg_regs[cfg_head];
+                cur_pc = cfg_pcs[cfg_head++];
+            } else {
+                if (qhead == qtail) {
+                    qhead = qtail = 0;
+                    while (scan < distinct &&
+                           (queued[scan] || wanted[scan].compat != held_compat ||
+                            !region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[scan].region)))
+                        ++scan;
+                    if (scan >= distinct) break;
+                    queued[scan] = 1;
+                    bfs_q[qtail++] = (uint32_t)scan++;
+                }
+                uint32_t idx = bfs_q[qhead++];
+                if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[idx].region)) {
+                    queued[idx] = 0;
+                    continue;
+                }
+                cur_region = wanted[idx].region;
+                cur_pc = regions[cur_region].key.start + wanted[idx].offset;
+                cur_native_fn = wanted[idx].native_fn;
+                cur_ic_target = wanted[idx].ic_target;
             }
-            uint32_t idx = bfs_q[qhead++];
-            if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[idx].region)) {
-                queued[idx] = 0;
-                continue;
-            }
-            const AotRegion *region = &regions[wanted[idx].region];
+            const AotRegion *region = &regions[cur_region];
             X86LiftSource source = {(void *)region, region_fetch};
             X86LiftOptions block_lift = lift;
             block_lift.compat = held_compat != 0;
             IrBlock *block = &blocks[held];
             char problem[160];
-            if (x86_lift_block(block, region->key.start + wanted[idx].offset, &source, &block_lift) ||
+            if (x86_lift_block(block, cur_pc, &source, &block_lift) ||
                 ir_check(block, problem, sizeof(problem)) || !whole(block, region)) {
                 ++stats->refused;
                 continue;
             }
-            fold_ro_loads(block, regions, region_count, held_compat, ro_used);
-            block->native_fn = wanted[idx].native_fn;
-            if (wanted[idx].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
-                block->term.ic_target = region->key.start + wanted[idx].ic_target;
-            if (!region_numbers[wanted[idx].region]) {
-                region_numbers[wanted[idx].region] = shadow_aot_writer_region(&writer, &region->key);
-                if (!region_numbers[wanted[idx].region]) {
+            if (!(wasm_flags & IR_WASM_F_PIC)) fold_ro_loads(block, regions, region_count, held_compat, ro_used);
+            block->native_fn = cur_native_fn;
+            if (cur_ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
+                block->term.ic_target = region->key.start + cur_ic_target;
+            if (!region_numbers[cur_region]) {
+                region_numbers[cur_region] = shadow_aot_writer_region(&writer, &region->key);
+                if (!region_numbers[cur_region]) {
                     failed = 1;
                     *why = "out of memory";
                     break;
@@ -508,39 +580,89 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             }
             int seen_region = 0;
             for (size_t m = 0; m < mod_region_count; ++m)
-                if (mod_regions[m] == wanted[idx].region) {
+                if (mod_regions[m] == cur_region) {
                     seen_region = 1;
                     break;
                 }
-            if (!seen_region) mod_regions[mod_region_count++] = wanted[idx].region;
-            block_regions[held++] = region_numbers[wanted[idx].region];
+            if (!seen_region) mod_regions[mod_region_count++] = cur_region;
+            block_regions[held++] = region_numbers[cur_region];
 
             // Enqueue outgoing call-graph neighbors (direct jumps/calls, call return continuation,
             // branches, and monomorphic IC targets) into the same Super-Module.
             uint64_t next_pcs[3];
+            uint8_t next_is_intra[3];
             size_t nnext = 0;
             const IrTerm *tm = &block->term;
             if (tm->kind == IR_TERM_JUMP) {
+                next_is_intra[nnext] = (tm->hint != IR_HINT_CALL);
                 next_pcs[nnext++] = tm->pc;
-                if (tm->hint == IR_HINT_CALL && tm->pc_false) next_pcs[nnext++] = tm->pc_false;
+                if (tm->hint == IR_HINT_CALL && tm->pc_false) {
+                    next_is_intra[nnext] = 1;
+                    next_pcs[nnext++] = tm->pc_false;
+                }
             } else if (tm->kind == IR_TERM_BRANCH) {
+                next_is_intra[nnext] = 1;
                 next_pcs[nnext++] = tm->pc;
+                next_is_intra[nnext] = 1;
                 next_pcs[nnext++] = tm->pc_false;
             } else if (tm->kind == IR_TERM_JUMP_IND) {
-                if (tm->ic_target) next_pcs[nnext++] = tm->ic_target;
-                if (tm->hint == IR_HINT_CALL && tm->pc_false) next_pcs[nnext++] = tm->pc_false;
+                if (tm->ic_target) {
+                    next_is_intra[nnext] = 0;
+                    next_pcs[nnext++] = tm->ic_target;
+                }
+                if (tm->hint == IR_HINT_CALL && tm->pc_false) {
+                    next_is_intra[nnext] = 1;
+                    next_pcs[nnext++] = tm->pc_false;
+                }
             }
-            for (size_t e = 0; e < nnext && qtail < IR_WASM_MODULE_BLOCKS; ++e) {
+            for (size_t e = 0; e < nnext; ++e) {
                 int64_t to = find_wanted_pc(by_pc, distinct, held_compat, next_pcs[e]);
-                if (to < 0 || queued[to]) continue;
-                if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[to].region)) continue;
-                queued[to] = 1;
-                bfs_q[qtail++] = (uint32_t)to;
+                if (to >= 0) {
+                    if (queued[to] || qtail >= mod_limit) continue;
+                    if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[to].region)) continue;
+                    queued[to] = 1;
+                    bfs_q[qtail++] = (uint32_t)to;
+                } else if (options && options->discover_cfg && next_is_intra[e] &&
+                           cfg_tail < mod_limit && held + (cfg_tail - cfg_head) < mod_limit &&
+                           next_pcs[e] >= region->key.start && next_pcs[e] < region->key.end && cfg_seen) {
+                    uint64_t key = next_pcs[e] ^ ((uint64_t)(cur_region + 1) << 48);
+                    if (!key) key = 1;
+                    // Grow hash set if load > 50%
+                    if (cfg_seen_len * 2 >= cfg_seen_cap && cfg_seen_cap < (1u << 24)) {
+                        size_t ncap = cfg_seen_cap * 2;
+                        uint64_t *ntab = calloc(ncap, sizeof(*ntab));
+                        if (ntab) {
+                            for (size_t s = 0; s < cfg_seen_cap; ++s) {
+                                if (!cfg_seen[s]) continue;
+                                size_t slot = (size_t)((cfg_seen[s] * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & (ncap - 1);
+                                while (ntab[slot]) slot = (slot + 1) & (ncap - 1);
+                                ntab[slot] = cfg_seen[s];
+                            }
+                            free(cfg_seen);
+                            cfg_seen = ntab;
+                            cfg_seen_cap = ncap;
+                        }
+                    }
+                    size_t mask = cfg_seen_cap - 1;
+                    size_t slot = (size_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & mask;
+                    int dup_pc = 0;
+                    while (cfg_seen[slot]) {
+                        if (cfg_seen[slot] == key) { dup_pc = 1; break; }
+                        slot = (slot + 1) & mask;
+                    }
+                    if (!dup_pc) {
+                        cfg_seen[slot] = key;
+                        ++cfg_seen_len;
+                        cfg_regs[cfg_tail] = cur_region;
+                        cfg_pcs[cfg_tail++] = next_pcs[e];
+                    }
+                }
             }
         }
         if (held && !failed) {
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
-            if (add_module(&writer, fingerprint_number, block_regions, list, held, out, stats, why)) failed = 1;
+            if (add_module(&writer, fingerprint_number, wasm_flags, options, block_regions, list, held, out, stats, why))
+                failed = 1;
         }
     }
     // Persist any read-only data regions (.rodata / RELRO .got / PE .rdata) that were actually folded
@@ -565,6 +687,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     free(by_pc);
     free(queued);
     free(bfs_q);
+    free(cfg_seen);
     free(wanted);
     if (!failed && shadow_aot_writer_finish(&writer, &out->image, &out->image_size)) {
         failed = 1;

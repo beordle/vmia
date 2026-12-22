@@ -73,5 +73,10 @@ void host_memory_close(int64_t handle);
 // range through a view, host_memory_publish, which shows it to every guest mapping of it.
 void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length);
 void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length);
+// Next offset >= `offset` (up to `length`) that may contain non-zero data, skipping sparse holes
+// where supported (POSIX SEEK_DATA). Returns `length` if [offset, length) is known to be all zero.
+uint64_t host_memory_next_data(int64_t handle, uint64_t offset, uint64_t length);
+// Actual backed byte size of the object (fstat st_size on POSIX), or UINT64_MAX if unknown.
+uint64_t host_memory_size(int64_t handle);
 
 #endif

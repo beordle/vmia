@@ -31,6 +31,9 @@ struct KernelSignalDispositions;
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
+    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
+    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
+    uint8_t ia32;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -69,6 +72,9 @@ typedef struct KernelProcess {
     struct KernelSignalDispositions *shared_dispositions;
     struct KernelProcess *disposition_next;
     uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
+    // An IA-32 program's handler without SA_SIGINFO, whose frame is the old one, returns to the
+    // vDSO's __kernel_sigreturn instead (refactor/57-ia32.md); 0 for the others.
+    uint64_t vdso_sigreturn_legacy;
     // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
     // default model's: guest_cpu_model_default).
     GuestSignalLayout signal_layout;
@@ -211,6 +217,13 @@ typedef struct KernelTraceStop {
     // The job-control stop its process is in was reported to its tracer (a group-stop); and the
     // tracer restarted it from it (PTRACE_CONT): it runs through the stop, as Linux's does.
     int group_reported, group_left;
+    // PTRACE_SINGLESTEP: step_pending arms TF as the thread leaves kernel_signal_hold; forced_tf
+    // remembers that TF was set by ptrace (not the guest) so the next stop clears it before GETREGS.
+    int step_pending, forced_tf;
+    // x86-64 debug registers (DR0..DR7) stored per-thread for PEEKUSER/POKEUSER, and the
+    // breakpoint Linux would hold for each of DR0..DR3 (GuestAbi.ptrace_debugreg_set).
+    uint64_t debugreg[8];
+    uint8_t debugreg_slot[4];
 } KernelTraceStop;
 
 typedef struct KernelTask {
@@ -222,6 +235,8 @@ typedef struct KernelTask {
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
+    // The thread's exit(2) status byte, reported to its tracer by thread_exit_traced.
+    int32_t exit_code;
     // What its system calls have to do besides running (core/task/observe.h): the word of its
     // process table record, or `own_work` without one. Bound as it joins a process or its tid
     // changes (kernel_observe_bind); read before each call.
@@ -237,7 +252,19 @@ typedef struct KernelTask {
     char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
+    // The system call the thread is in, NULL outside one: what a sleep that begins publishes
+    // (kernel_task_sleeping, /proc/ID/syscall). Only the thread itself reads or writes it.
+    const GuestSyscall *call;
+    // Where that call returns to, kept while its signals are delivered after it until a handler's
+    // frame replaces the registers (0 otherwise): a restart moves the PC back before a stop parks
+    // the thread, Linux's only after it.
+    uint64_t call_pc;
+    // --debug syscall-stats: what the thread's calls were since its last line (core/trace.c), or NULL.
+    struct KernelSyscallStats *syscall_stats;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
+    // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
+    uint8_t compat_call;
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
     int32_t darwin_iopolicy_types[16]; // per-thread iopolicysys values (e.g. IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES)
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
@@ -265,6 +292,10 @@ typedef struct KernelTask {
     // a call that parks returns to it rather than waiting where it is. NULL where the thread has a
     // host thread of its own and waits in place (1:1, every native host).
     struct KernelSchedThread *sched;
+    // Under a scheduler (`sched`): its sched_yield asked to give the rest of its slice up. The worker
+    // running it ends the slice at the call's return (kernel_task_take_yield), or the scheduler
+    // drops the request when the slice ends anyway. Only the thread's own host thread touches it.
+    int yield_slice;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the
@@ -307,6 +338,14 @@ typedef struct KernelTask {
     KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
+    // Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c).
+    // When `sud_on`, a syscall whose instruction pointer is outside [sud_offset, sud_offset+sud_len)
+    // is blocked with SIGSYS unless the one-byte selector at `sud_selector` reads ALLOW; a zero
+    // selector blocks every out-of-range syscall. Per thread, set only for the calling thread, read
+    // only by it as it runs each call. The kernel turns it off on any fork or exec of the process
+    // (kernel_syscall_user_dispatch_reset, called from the fork and exec hooks in sys_signal.c).
+    uint8_t sud_on;
+    uint64_t sud_offset, sud_len, sud_selector;
     // The buffer the thread's reads and writes copy through (core/fd/file_io.c), kept from one
     // call to the next, `transfer_capacity` bytes; `transfer_busy` while a call uses it. The task
     // owns it, not the call: a thread that another forks away from (it is not in the child) leaves
@@ -333,5 +372,28 @@ int kernel_signal_fatal_pending(const KernelTask *task);
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
 extern _Thread_local KernelTask *kernel_current;
+
+// Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
+// taken: a worker asks at a system call's return, where it can end the slice.
+// Linux's in_compat_syscall(): the thread is in an IA-32 system call (KernelTask.compat_call).
+static inline int kernel_compat_call(const KernelTask *task) { return task && task->compat_call; }
+
+// What a new process (fork, vfork) is as its parent is: the architecture it runs, its ABI, what
+// else it can run, and its vDSO's signal return.
+static inline void kernel_process_inherit_kind(KernelProcess *child, const KernelProcess *parent) {
+    child->machine = parent->machine;
+    child->abi = parent->abi;
+    child->dual_isa = parent->dual_isa;
+    child->ia32 = parent->ia32;
+    child->vdso_sigreturn = parent->vdso_sigreturn;
+    child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
+    child->signal_layout = parent->signal_layout;
+}
+
+static inline int kernel_task_take_yield(KernelTask *task) {
+    int asked = task->yield_slice;
+    task->yield_slice = 0;
+    return asked;
+}
 
 #endif

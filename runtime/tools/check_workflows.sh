@@ -7,6 +7,10 @@
 # Then what actionlint does not see, and GitHub refuses at startup with no job run: a job that calls a
 # reusable workflow of this repository (uses: ./.github/workflows/X.yml) grants it at most its own
 # permissions, and a called workflow's job may ask for no more; through every level of calls.
+#
+# And one GitHub runs and skips without a word: a job after one that runs past a skipped job
+# (if: !cancelled()) needs a status function of its own, or it is skipped too, since its implicit
+# success() looks at every job before it, not only at those it needs.
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 files=$(find "$here/.github" -type f \( -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort)
@@ -73,6 +77,38 @@ def check(path, granted, chain):
 for path, doc in docs.items():
     if '/workflows/' in path and 'workflow_call' not in ((doc or {}).get(True) or (doc or {}).get('on') or {}):
         check(path, None, [os.path.basename(path)])
+
+# A job whose if has no status function (always(), cancelled(), failure(), success()) is run only
+# when every job before it succeeded, not only those it names in needs: GitHub's implicit success()
+# looks at them all. A job before it that runs past a skipped job of its own (its if says
+# !cancelled() or always()) does not shield the jobs after it, which are then skipped as well, with
+# no word in any log. So once one job of a chain tolerates a skipped job, the rest must say so too.
+STATUS = ('always()', 'cancelled()', 'failure()', 'success()')
+for path, doc in docs.items():
+    if '/workflows/' not in path:
+        continue
+    jobs = (doc or {}).get('jobs') or {}
+    def needs(name):
+        value = (jobs.get(name) or {}).get('needs') or []
+        return [value] if isinstance(value, str) else value
+    def ancestors(name, seen=None):
+        seen = set() if seen is None else seen
+        for parent in needs(name):
+            if parent not in seen:
+                seen.add(parent)
+                ancestors(parent, seen)
+        return seen
+    def tolerant(name):
+        return any(word in str((jobs.get(name) or {}).get('if', '')) for word in ('always()', 'cancelled()'))
+    for name, job in jobs.items():
+        if any(word in str(job.get('if', '')) for word in STATUS):
+            continue
+        shielding = sorted(a for a in ancestors(name) if tolerant(a))
+        if shielding:
+            failed = 1
+            print(f'{os.path.basename(path)}: job {name} comes after {", ".join(shielding)}, which runs past '
+                  f'a skipped job, but its own if has no status function: GitHub skips it whenever that '
+                  f'job was skipped (say !cancelled() and the results it needs)')
 sys.exit(failed)
 PY
 lint=${ACTIONLINT:-$(command -v actionlint || true)}

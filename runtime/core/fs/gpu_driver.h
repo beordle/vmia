@@ -31,6 +31,9 @@ typedef struct {
     // Optional bare-syscall Khronos Vulkan 1.1 ICD (libvulkan_vmia.so).
     const uint8_t *vulkan_icd_bytes;
     size_t vulkan_icd_size;
+    // Optional bare-syscall X11 GLX 1.4 / desktop OpenGL bridge (libGL.so.1).
+    const uint8_t *gl_bytes;
+    size_t gl_size;
 } KernelGpuDriverBlobs;
 
 typedef struct {

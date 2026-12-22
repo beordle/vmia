@@ -119,6 +119,10 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
     unsigned group = (d->modrm >> 3) & 7u;
     int memory = d->has_modrm && d->modrm >> 6 != 3;
     if (d->map == 0) {
+        if ((d->has_fs || d->has_gs) && !d->compat &&
+            ((d->opcode >= 0xa0 && d->opcode <= 0xa7) || (d->opcode >= 0xaa && d->opcode <= 0xaf) ||
+             (d->opcode >= 0x6c && d->opcode <= 0x6f) || d->opcode == 0xd7))
+            return X86_SYSTEM_SEGMENT_STRING;
         switch (d->opcode) {
         case 0x9a: return d->compat ? X86_SYSTEM_FAR_CALL_PTR : X86_SYSTEM_NONE;
         case 0xea: return d->compat ? X86_SYSTEM_FAR_JMP_PTR : X86_SYSTEM_NONE;

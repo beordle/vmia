@@ -11,8 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { XT_INPUT = 1, XT_FORWARD = 2, XT_OUTPUT = 3, XT_FILTER = 0, XT_MANGLE = 1, XT_RAW = 2, XT_HEADER = 32,
-       XT_ACCEPT = -2, XT_RETURN = -5, XT_STACK = 32, XT_STEPS = KXT_RULES * XT_STACK };
+enum { XT_INPUT = 1, XT_FORWARD = 2, XT_OUTPUT = 3, XT_FILTER = 0, XT_MANGLE = 1, XT_RAW = 2, XT_NAT = 3,
+       XT_HEADER = 32, XT_DROP = -1, XT_ACCEPT = -2, XT_QUEUE = -4, XT_RETURN = -5, XT_STACK = 32,
+       XT_STEPS = KXT_RULES * XT_STACK };
 typedef struct { uint64_t packets, bytes; } Counters;
 // ipt_replace places count and size *before* the two hook arrays, unlike ipt_getinfo.
 typedef struct {
@@ -48,6 +49,7 @@ static const struct { const char *name; unsigned hooks, entries; } tables[] = {
     [XT_FILTER] = {"filter", 14, 4}, // INPUT, FORWARD, OUTPUT
     [XT_MANGLE] = {"mangle", 31, 6},
     [XT_RAW] = {"raw", 9, 3}, // PREROUTING, OUTPUT
+    [XT_NAT] = {"nat", 27, 5}, // PREROUTING, INPUT, OUTPUT, POSTROUTING
 };
 
 // One unconditional policy per valid hook, followed by the terminal ERROR entry.
@@ -80,25 +82,66 @@ static KernelXtFilter *initial(KernelXtState *xt, unsigned v6, unsigned table) {
     return f;
 }
 
-static int extension_size(const char *name, unsigned revision, int is_target) {
-    if (is_target) {
-        if (!revision && !*name) return 40;
-        if (!revision && !strcmp(name, "ERROR")) return 64;
-        if (revision == 2 && !strcmp(name, "MARK")) return 40;
-    } else {
-        if (revision == 3 && !strcmp(name, "quota2")) return 64;
-        if (revision == 1 && !strcmp(name, "owner")) return 56;
-        if (revision == 1 && !strcmp(name, "mark")) return 48;
-        if (!revision && !strcmp(name, "policy")) return 344;
-    }
-    return 0;
+// The matches and targets the tables take, as Linux's x_tables registers them (struct xt_match,
+// struct xt_target): name, revision, size with its header (XT_ALIGN of the data), the families
+// (1 IPv4, 2 IPv6), the IP protocol the rule must name, the only table and the only hooks it may
+// be reached from (0: any). What each does to a transfer is `matches` and `traverse`'s.
+typedef struct {
+    const char *name;
+    uint8_t revision, target, families, proto;
+    uint16_t size;
+    const char *table;
+    uint8_t hooks;
+} ExtensionKind;
+static const ExtensionKind kinds[] = {
+    {"", 0, 1, 3, 0, 40, NULL, 0}, // the standard target: a verdict or a jump
+    {"ERROR", 0, 1, 3, 0, 64, NULL, 0},
+    {"MARK", 2, 1, 3, 0, 40, NULL, 0},
+    {"CONNMARK", 1, 1, 3, 0, 48, NULL, 0},
+    {"CONNMARK", 2, 1, 3, 0, 48, NULL, 0},
+    {"NFLOG", 0, 1, 3, 0, 112, NULL, 0},
+    {"TCPMSS", 0, 1, 3, 6, 40, NULL, 0},
+    {"REJECT", 0, 1, 1, 0, 40, "filter", 1u << 1 | 1u << 2 | 1u << 3}, // ipt_REJECT
+    {"REJECT", 0, 1, 2, 0, 40, "filter", 1u << 1 | 1u << 2 | 1u << 3}, // ip6t_REJECT
+    {"quota2", 3, 0, 3, 0, 64, NULL, 0},
+    {"owner", 1, 0, 3, 0, 56, NULL, 0},
+    {"mark", 1, 0, 3, 0, 48, NULL, 0},
+    {"policy", 0, 0, 3, 0, 344, NULL, 0},
+    {"tcp", 0, 0, 3, 6, 48, NULL, 0},
+    {"udp", 0, 0, 3, 17, 48, NULL, 0},
+    {"icmp", 0, 0, 1, 1, 40, NULL, 0},
+    {"icmp6", 0, 0, 2, 58, 40, NULL, 0},
+    {"connmark", 1, 0, 3, 0, 48, NULL, 0},
+    {"state", 0, 0, 3, 0, 40, NULL, 0},
+    {"u32", 0, 0, 3, 0, 2016, NULL, 0},
+};
+enum { KINDS = sizeof(kinds) / sizeof(kinds[0]) };
+
+static const ExtensionKind *find_kind(const char *name, unsigned revision, int is_target, unsigned v6) {
+    for (unsigned n = 0; n < KINDS; n++)
+        if (kinds[n].target == is_target && kinds[n].revision == revision && (kinds[n].families & (1u << v6)) &&
+            !strcmp(kinds[n].name, name)) return &kinds[n];
+    return NULL;
 }
 
-static int check_extension(const uint8_t *p, unsigned left, int is_target) {
+// xt_find_revision: the best revision of `name` there is (Linux's getsockopt returns it), and
+// EPROTONOSUPPORT when it is not the one asked for; ENOENT for a name there is none of.
+static int best_revision(const char *name, unsigned revision, int is_target, unsigned v6) {
+    int best = -1, have = 0;
+    for (unsigned n = 0; n < KINDS; n++) {
+        if (kinds[n].target != is_target || !(kinds[n].families & (1u << v6)) || strcmp(kinds[n].name, name)) continue;
+        if (kinds[n].revision > best) best = kinds[n].revision;
+        if (kinds[n].revision == revision) have = 1;
+    }
+    if (best < 0) return -LINUX_ENOENT;
+    return have ? best : -LINUX_EPROTONOSUPPORT;
+}
+
+static int check_extension(const uint8_t *p, unsigned left, int is_target, unsigned v6) {
     if (left < XT_HEADER || !memchr(p + 2, 0, 29)) return -LINUX_EINVAL;
-    int size = extension_size(name_of(p), p[31], is_target);
-    if (!size) return -LINUX_EOPNOTSUPP;
-    if (half(p) != size || left < (unsigned)size) return -LINUX_EINVAL;
+    const ExtensionKind *kind = find_kind(name_of(p), p[31], is_target, v6);
+    if (!kind) return -LINUX_EOPNOTSUPP;
+    if (half(p) != kind->size || left < kind->size) return -LINUX_EINVAL;
     return 0;
 }
 
@@ -109,14 +152,14 @@ static int empty(const uint8_t *p, unsigned size) {
 
 // Resolve both successors of each rule. A jump can return to the next rule. Bound the
 // worst-case work and call depth before installing the table, even for shared chains.
-typedef struct { uint16_t offset, call, resume, cost, depth; } Rule;
+typedef struct { uint16_t offset, call, resume, cost, depth; uint8_t hooks, allowed; } Rule;
 static int check_paths(const KernelXtFilter *f, unsigned v6, Rule *rules) {
     unsigned count = f->info.count;
     for (unsigned n = 1; n <= count; n++) {
         Rule *r = rules + n;
         const uint8_t *e = f->bytes + r->offset, *t = e + target(e, v6);
         if (r->cost) continue; // ERROR marker
-        int jump = !*name_of(t) && verdict(t) >= 0;
+        int jump = !*name_of(t) && verdict(t) > 0;
         if (jump || *name_of(t) || target(e, v6) != header(v6) || !empty(e, offsets(v6))) {
             if (n == count || rules[n+1].cost) return -LINUX_EINVAL;
             r->resume = n + 1;
@@ -149,6 +192,79 @@ static int check_paths(const KernelXtFilter *f, unsigned v6, Rule *rules) {
     }
 }
 
+// mark_source_chains' comefrom: the hooks each rule is reached from, through its successors
+// (the next rule, a chain it jumps to). A target that only some hooks may reach (REJECT's, TCPMSS's
+// path-MTU clamping) is EINVAL from another, as xt_check_target says.
+static int check_hooks(const KernelXtFilter *f, Rule *rules) {
+    uint16_t stack[KXT_RULES + 1];
+    for (unsigned hook = 0; hook < 5; hook++) {
+        if (!(f->info.hooks & (1u << hook))) continue;
+        unsigned start = 1;
+        while (start <= f->info.count && rules[start].offset != f->info.start[hook]) start++;
+        unsigned depth = 0;
+        stack[depth++] = (uint16_t)start;
+        while (depth) {
+            Rule *r = rules + stack[--depth];
+            if (r->hooks & (1u << hook)) continue;
+            r->hooks |= (uint8_t)(1u << hook);
+            if (r->allowed && !(r->allowed & (1u << hook))) return -LINUX_EINVAL;
+            if (r->call) stack[depth++] = r->call;
+            if (r->resume) stack[depth++] = r->resume;
+        }
+    }
+    return 0;
+}
+
+// The checks of each match's and target's checkentry that do not need a packet.
+static int check_match(const uint8_t *p, const uint8_t *e, unsigned v6) {
+    const uint8_t *data = p + XT_HEADER;
+    const ExtensionKind *kind = find_kind(name_of(p), p[31], 0, v6);
+    if (kind->proto && half(e + (v6 ? 128 : 80)) != kind->proto) return -LINUX_EINVAL; // only valid for its protocol
+    if (!strcmp(kind->name, "tcp") && (data[11] & ~0x0fu)) return -LINUX_EINVAL;      // XT_TCP_INV_MASK
+    if (!strcmp(kind->name, "udp") && (data[8] & ~0x03u)) return -LINUX_EINVAL;       // XT_UDP_INV_MASK
+    if ((!strcmp(kind->name, "icmp") || !strcmp(kind->name, "icmp6")) && (data[3] & ~1u)) return -LINUX_EINVAL;
+    if (!strcmp(kind->name, "u32")) {
+        enum { TESTS = 11, TEST = 180, NTESTS = TESTS * TEST };
+        if (data[NTESTS] > TESTS) return -LINUX_EINVAL;
+        for (unsigned n = 0; n < data[NTESTS]; n++)
+            if (data[n * TEST + 176] > TESTS || data[n * TEST + 177] > TESTS) return -LINUX_EINVAL;
+    }
+    return 0;
+}
+
+static int check_target(const uint8_t *t, const uint8_t *e, unsigned v6, unsigned table, Rule *rule) {
+    const uint8_t *data = t + XT_HEADER;
+    const ExtensionKind *kind = find_kind(name_of(t), t[31], 1, v6);
+    unsigned proto = half(e + (v6 ? 128 : 80));
+    if (kind->table && strcmp(kind->table, tables[table].name)) return -LINUX_EINVAL;
+    if (kind->proto && proto != kind->proto) return -LINUX_EINVAL;
+    rule->allowed = kind->hooks;
+    if (!*kind->name) {
+        // verdict_ok: a jump, ACCEPT, DROP, QUEUE or RETURN. The instance has no queue.
+        int32_t v = verdict(t);
+        if (v == XT_QUEUE) return -LINUX_EOPNOTSUPP;
+        if (v <= 0 && v != XT_ACCEPT && v != XT_DROP && v != XT_RETURN) return -LINUX_EINVAL;
+    } else if (!strcmp(kind->name, "REJECT")) {
+        // ipt_REJECT, ip6t_REJECT: never an echo reply; a TCP reset only for TCP.
+        uint32_t with = word(data);
+        if (with == (v6 ? 5u : 4u)) return -LINUX_EINVAL;
+        if (with == (v6 ? 6u : 7u) && (proto != 6 || (v6 && !(e[131] & 1)))) return -LINUX_EINVAL;
+    } else if (!strcmp(kind->name, "NFLOG")) {
+        if ((half(data + 8) & ~1u) || data[12 + 63]) return -LINUX_EINVAL; // XT_NFLOG_MASK, a whole prefix
+    } else if (!strcmp(kind->name, "TCPMSS")) {
+        // Path-MTU clamping only from FORWARD, OUTPUT and POSTROUTING; only after a SYN match.
+        if (half(data) == 0xffff) rule->allowed = 1u << 2 | 1u << 3 | 1u << 4;
+        int syn = 0;
+        for (unsigned k = header(v6); k < target(e, v6); k += half(e + k)) {
+            const uint8_t *m = e + k;
+            if (!strcmp(name_of(m), "tcp") && (m[XT_HEADER + 9] & 2) && (m[XT_HEADER + 10] & 2) &&
+                !(m[XT_HEADER + 11] & 4)) syn = 1;
+        }
+        if (!syn) return -LINUX_EINVAL;
+    }
+    return 0;
+}
+
 static int validate(KernelXtFilter *f, unsigned v6, unsigned table) {
     const KernelXtInfo *info = &f->info;
     if (info->hooks != tables[table].hooks || info->count < tables[table].entries ||
@@ -165,7 +281,8 @@ static int validate(KernelXtFilter *f, unsigned v6, unsigned table) {
         if (!empty(e, addr) || (v6 ? (e[131] & ~1u) || e[132] : e[82] || e[83])) return -LINUX_EOPNOTSUPP;
         for (unsigned k = h; k < off; k += half(e + k)) {
             uint8_t *p = e + k;
-            int err = check_extension(p, off - k, 0);
+            int err = check_extension(p, off - k, 0, v6);
+            if (!err) err = check_match(p, e, v6);
             if (err) return err;
             if (!strcmp(name_of(p), "quota2")) {
                 Quota quota;
@@ -176,15 +293,14 @@ static int validate(KernelXtFilter *f, unsigned v6, unsigned table) {
             } else if (!strcmp(name_of(p), "owner") && ((p[48] | p[49]) & ~5u)) return -LINUX_EOPNOTSUPP;
         }
         uint8_t *t = e + off;
-        int error = check_extension(t, len - off, 1);
+        int error = check_extension(t, len - off, 1, v6);
         if (error) return error;
         if (off + half(t) != len) return -LINUX_EINVAL;
         int marker = !strcmp(name_of(t), "ERROR");
         if (marker && !memchr(t + XT_HEADER, 0, 30)) return -LINUX_EINVAL;
         if (n == info->count - 1 && (!marker || strcmp((char *)t + XT_HEADER, "ERROR"))) return -LINUX_EINVAL;
-        // Only non-enforcing rules are supported. Never acknowledge a drop or reject policy.
-        if (!*name_of(t) && verdict(t) < 0 && verdict(t) != XT_RETURN && verdict(t) != XT_ACCEPT)
-            return -LINUX_EOPNOTSUPP;
+        error = check_target(t, e, v6, table, &rules[n + 1]);
+        if (error) return error;
         rules[n+1].offset = (uint16_t)pos;
         rules[n+1].cost = marker ? 1 : 0;
         memset(e + h - sizeof(Counters), 0, sizeof(Counters));
@@ -202,10 +318,13 @@ static int validate(KernelXtFilter *f, unsigned v6, unsigned table) {
         }
         if (first > last || seen != 3) return -LINUX_EINVAL;
         const uint8_t *e = f->bytes + last;
+        // A built-in chain's policy: ACCEPT. The transport cannot drop what the tables decide
+        // (refactor/10-network.md, "Socket accounting"), so no policy says it does.
         if (target(e, v6) != h || !empty(e, offsets(v6)) || *name_of(e + h) || verdict(e + h) != XT_ACCEPT)
             return -LINUX_EINVAL;
     }
-    return check_paths(f, v6, rules);
+    int error = check_paths(f, v6, rules);
+    return error ? error : check_hooks(f, rules);
 }
 
 static KernelXtQuota *find_quota(KernelXtQuota *rows, const char *name) {
@@ -321,7 +440,7 @@ static int option(Instance *i, GuestMemory *mem, unsigned v6, int get, unsigned 
         if (size != sizeof(query)) return -LINUX_EINVAL;
         if (guest_copy_in(mem, address, query, size)) return -LINUX_EFAULT;
         if (!memchr(query, 0, 29)) return -LINUX_EINVAL;
-        return extension_size(query, query[29], opt == revision + 1) ? 0 : -LINUX_ENOENT;
+        return best_revision(query, (uint8_t)query[29], opt == revision + 1, v6);
     }
     if (opt != 64 && opt != 65) return -LINUX_ENOPROTOOPT;
     Get request;
@@ -430,6 +549,22 @@ static int matches(KernelXtState *xt, const uint8_t *p, Transfer *x) {
     }
     if (!strcmp(name_of(p), "mark")) return ((x->mark & word(data + 4)) == word(data)) != !!data[8];
     if (!strcmp(name_of(p), "policy")) return !!(half(data + 304) & 4); // XT_POLICY_MATCH_NONE
+    // A transfer is a connection's or a datagram's data, not a packet: its segments carry ACK (and
+    // PSH), never SYN, FIN or RST, and belong to an established flow. It has no ports, no
+    // connection-tracking mark (0) and no headers to read: a port range other than all ports, and
+    // u32, never match.
+    if (!strcmp(name_of(p), "tcp")) {
+        unsigned invert = data[11];
+        int all = half(data) == 0 && half(data + 2) == 0xffff && half(data + 4) == 0 && half(data + 6) == 0xffff;
+        int flags = ((0x18u & data[9]) == data[10]) != !!(invert & 4); // XT_TCP_INV_FLAGS
+        return all && !(invert & 3) && flags && !(data[8] && !(invert & 8)); // no TCP option asked for
+    }
+    if (!strcmp(name_of(p), "udp"))
+        return half(data) == 0 && half(data + 2) == 0xffff && half(data + 4) == 0 && half(data + 6) == 0xffff &&
+               !(data[8] & 3);
+    if (!strcmp(name_of(p), "connmark")) return ((0 & word(data + 4)) == word(data)) != !!data[8];
+    if (!strcmp(name_of(p), "state")) return (word(data) & 2) != 0; // XT_STATE_BIT(IP_CT_ESTABLISHED)
+    if (!strcmp(name_of(p), "u32") || !strcmp(name_of(p), "icmp") || !strcmp(name_of(p), "icmp6")) return 0;
     Quota q;
     memcpy(&q, data, sizeof(q));
     KernelXtQuota *row = find_quota(xt->quotas, q.name);
@@ -464,7 +599,8 @@ static int applies(KernelXtState *xt, const uint8_t *e, unsigned v6, Transfer *x
     return 1;
 }
 
-static void traverse(KernelXtState *xt, KernelXtFilter *f, unsigned v6, Transfer *x) {
+// One table's hook: 1 when a rule dropped the transfer (DROP, REJECT), which no later table sees.
+static int traverse(KernelXtState *xt, KernelXtFilter *f, unsigned v6, Transfer *x) {
     unsigned pos = f->info.start[x->hook], stack[XT_STACK], depth = 0;
     for (unsigned steps = 0; pos < f->info.size && steps < XT_STEPS; steps++) {
         uint8_t *e = f->bytes + pos;
@@ -478,9 +614,13 @@ static void traverse(KernelXtState *xt, KernelXtFilter *f, unsigned v6, Transfer
         memcpy(p, &c, sizeof(c));
         const uint8_t *t = e + target(e, v6);
         if (*name_of(t)) {
-            if (strcmp(name_of(t), "MARK")) break;
-            x->mark = (x->mark & ~word(t + 36)) ^ word(t + 32);
+            // CONNMARK (no connection-tracking entry to mark), NFLOG (no log is sent) and TCPMSS
+            // (no SYN passes) go on to the next rule, as XT_CONTINUE does.
+            if (!strcmp(name_of(t), "MARK")) x->mark = (x->mark & ~word(t + 36)) ^ word(t + 32);
+            else if (!strcmp(name_of(t), "REJECT")) return 1;
+            else if (strcmp(name_of(t), "CONNMARK") && strcmp(name_of(t), "NFLOG") && strcmp(name_of(t), "TCPMSS")) break;
         } else if (verdict(t) == XT_ACCEPT) break;
+        else if (verdict(t) == XT_DROP) return 1;
         else if (verdict(t) == XT_RETURN) pos = depth ? stack[--depth] : f->info.policy[x->hook];
         else if ((unsigned)verdict(t) != pos) {
             if (depth == XT_STACK) break;
@@ -488,6 +628,7 @@ static void traverse(KernelXtState *xt, KernelXtFilter *f, unsigned v6, Transfer
             pos = (unsigned)verdict(t);
         }
     }
+    return 0;
 }
 
 void kernel_xt_charge(Instance *i, unsigned v6, unsigned link, unsigned protocol,
@@ -498,15 +639,16 @@ void kernel_xt_charge(Instance *i, unsigned v6, unsigned link, unsigned protocol
     const char *name = kernel_net_identity.interfaces[link].name;
     strcpy(writing ? x.out : x.in, name);
     KernelXtState *xt = lock(i);
-    // The mark is packet-local and survives a table boundary. ACCEPT ends just that table.
-    traverse(xt, &xt->tables[XT_RAW][v6], v6, &x);
-    if (!writing) {
-        traverse(xt, &xt->tables[XT_MANGLE][v6], v6, &x);
+    // The mark is packet-local and survives a table boundary. ACCEPT ends just that table; DROP
+    // and REJECT end every table (the transfer has happened: it is counted, not undone).
+    int dropped = traverse(xt, &xt->tables[XT_RAW][v6], v6, &x);
+    if (!writing && !dropped) {
+        dropped = traverse(xt, &xt->tables[XT_MANGLE][v6], v6, &x);
         x.hook = XT_INPUT;
-    }
-    traverse(xt, &xt->tables[XT_MANGLE][v6], v6, &x);
-    traverse(xt, &xt->tables[XT_FILTER][v6], v6, &x);
-    if (writing) {
+    } else if (!writing) x.hook = XT_INPUT;
+    if (!dropped) dropped = traverse(xt, &xt->tables[XT_MANGLE][v6], v6, &x);
+    if (!dropped) dropped = traverse(xt, &xt->tables[XT_FILTER][v6], v6, &x);
+    if (writing && !dropped) {
         x.hook = 4; // POSTROUTING
         traverse(xt, &xt->tables[XT_MANGLE][v6], v6, &x);
     }

@@ -231,29 +231,40 @@ class BackendUnavailable(Exception):
     """This host cannot run the cell; the message says why."""
 
 
+IDENTITIES = ('', 'root')
+
+
 @dataclass(frozen=True)
 class Cell:
+    """Where and how a case runs. `identity` is who the guest is: '' the unprivileged user (nobody,
+    when the runner is root; tests/external/README.md, "Identities"), 'root' the superuser with
+    every capability, which the worker gives a guest without being root on the host."""
     arch: str
     backend: str
     engine: str = ''
     cpu: str = 'host'
+    identity: str = ''
 
     @property
     def id(self):
         engine = f'-{self.engine}' if self.engine else ''
         cpu = f'@{self.cpu}' if self.cpu != 'host' else ''
-        return f'{self.arch}-{self.backend}{engine}{cpu}'
+        identity = f'+{self.identity}' if self.identity else ''
+        return f'{self.arch}-{self.backend}{engine}{cpu}{identity}'
 
     @staticmethod
     def parse(text):
+        text, _, identity = text.partition('+')
         name, _, cpu = text.partition('@')
         arch, _, rest = name.partition('-')
+        if identity not in IDENTITIES:
+            raise ValueError(f'{text}+{identity}: the identities are {", ".join(i for i in IDENTITIES if i)}')
         for backend in BACKENDS:
             if rest == backend or rest.startswith(backend + '-'):
-                cell = Cell(arch, backend, rest[len(backend) + 1:], cpu or 'host')
+                cell = Cell(arch, backend, rest[len(backend) + 1:], cpu or 'host', identity)
                 BACKENDS[backend].check(cell)
                 return cell
-        raise ValueError(f'{text}: unknown backend; cells are <arch>-<backend>[-<engine>][@<cpu>] '
+        raise ValueError(f'{text}: unknown backend; cells are <arch>-<backend>[-<engine>][@<cpu>][+root] '
                          f'with a backend of {", ".join(BACKENDS)}')
 
 
@@ -267,6 +278,11 @@ class Launch:
 def drop_privileges():
     """Root runs guests as nobody: root on the host kernel would let the suites change the machine."""
     return UNPRIVILEGED if os.geteuid() == 0 else None
+
+
+def unprivileged_identity():
+    """The uid and gid of the unprivileged identity: nobody under a root runner, else the runner's."""
+    return (UNPRIVILEGED, UNPRIVILEGED) if os.geteuid() == 0 else (os.geteuid(), os.getegid())
 
 
 def tree_digest(paths):
@@ -291,8 +307,12 @@ class Backend:
     arches = ()
     timeout_multiplier = 1
 
+    identities = ('',)
+
     @classmethod
     def check(cls, cell):
+        if cell.identity not in cls.identities:
+            raise ValueError(f'{cell.id}: {cls.name} runs guests as the unprivileged user only')
         if cell.engine not in cls.engines:
             raise ValueError(f'{cell.id}: {cls.name} has the engines {", ".join(e or "(none)" for e in cls.engines)}')
         if cell.cpu not in cls.cpus:
@@ -344,11 +364,19 @@ class Backend:
 class LinuxNative(Backend):
     name = 'linux-native'
     arches = ('x86_64', 'aarch64')
+    identities = IDENTITIES
 
     def available(self):
         super().available()
         if self.cell.arch != HOST_ARCH:
             raise BackendUnavailable(f'{self.cell.id} needs an {self.cell.arch} host')
+        # Root's cases run as root on the host kernel: only where the machine may be changed (a
+        # disposable one), never by dropping into a namespace, whose root the cases tell apart.
+        if self.cell.identity == 'root' and os.geteuid() != 0:
+            raise BackendUnavailable(f'{self.cell.id} needs a root runner')
+
+    def user(self):
+        return None if self.cell.identity == 'root' else drop_privileges()
 
     def launch(self, root, invocation):
         return Launch(list(invocation.argv), dict(invocation.env), self.user())
@@ -359,15 +387,26 @@ class LinuxWorker(Backend):
     engines = ('shadow',)
     cpus = CPU_BASELINES
     arches = ('x86_64',)
+    identities = IDENTITIES
 
     def prepare(self, root):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
         shutil.copy2(out / 'vmia', root / 'runner/vmia')
+        # The cell's user may not be the runner (a root runner's nobody), and the runner's umask
+        # may be 0077 (.github/runner/service.conf): both reachable whatever it is.
+        (root / 'runner').chmod(0o755)
+        (root / 'runner/vmia').chmod(0o755)
 
     def launch(self, root, invocation):
         # The host's own root, with the invocation's environment as the guest's.
-        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu]
+        # The guest's identity is the cell's, whoever runs the worker (the unprivileged user, as
+        # every cell): root with set-ID programs honoured, as on the native root's kernel.
+        if self.cell.identity == 'root':
+            identity = ['--user', '0', '--allow-setuid']
+        else:
+            identity = ['--user', '%d:%d' % unprivileged_identity()]
+        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu, *identity]
         for name, value in invocation.env.items():
             argv += ['-e', f'{name}={value}']
         return Launch([*argv, '--root', '/', *invocation.argv], dict(invocation.env), self.user())
@@ -539,15 +578,21 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
     timeout, or when its processes use more than 1/MEMORY_SHARE of the host's memory
     (Completed.stopped says so). Standard streams are kept up to limit bytes each, and for at most
-    STREAMS_GRACE seconds after the launch ended (_streams). Returns the fields of
-    tests/external/bridge.py's Completed."""
+    STREAMS_GRACE seconds after the launch ended (_streams). The launch's umask is 022 whatever the
+    runner's (a runner's service may set 0077, .github/runner/service.conf), so that the native
+    results (cached and committed oracles, keyed without the umask) do not depend on which runner
+    recorded them. 022 is what vmia gives its first guest process whatever its caller's
+    (core/fd/files.c), where a native child inherits its caller's: a known difference
+    (runtime/refactor/31-cli.md, "guest 的环境变量"), which this hides from the suites rather than
+    tests. Returns the fields of tests/external/bridge.py's Completed."""
     started = time.monotonic()
     memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}
     if launch.user is not None:
         extra = {'user': launch.user, 'group': launch.user, 'extra_groups': []}
     process = subprocess.Popen(launch.argv, cwd=cwd, env=launch.env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                               umask=0o022, **extra)
     RUNNING.add(process.pid)
     timed_out, stopped = False, ''
     try:

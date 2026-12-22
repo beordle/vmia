@@ -385,6 +385,25 @@ static int socket_is_udp(const SocketObject *socket) {
     return socket->type == LINUX_DGRAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
 }
 
+// An AF_INET address given to an AF_INET6 datagram socket is its IPv4-mapped address, as Linux's
+// __ip6_datagram_connect and udpv6_sendmsg take it; an IPV6_V6ONLY socket refuses it, connect with
+// EAFNOSUPPORT and sendmsg with ENETUNREACH (`refusal`). Rewrites *native as that AF_INET6
+// address: 0 or a negative errno. glibc's getaddrinfo connects one AF_INET6 datagram socket to each
+// answer to order them (RFC 6724), so an IPv4 address refused here sorted every IPv4 answer last.
+static int udp6_mapped_peer(const SocketObject *socket, KernelSockaddr *native, SocketLength *size, int refusal) {
+    if (native->family != LINUX_AF_INET || socket->family != LINUX_AF_INET6 || !socket_is_udp(socket)) return 0;
+    // A socket of the instance keeps IPV6_V6ONLY with its name (loopback_option), another its host's.
+    int v6only = loopback_of(socket) ? (socket->state->net.options & KERNEL_LOOPBACK_V6ONLY) != 0
+                                     : socket->state->v6only;
+    if (v6only) return -refusal;
+    KernelNetSockaddr peer;
+    if (!sockaddr_of(native, &peer)) return -LINUX_EINVAL;
+    SocketLength mapped = native_sockaddr(&peer, LINUX_AF_INET6, native);
+    if (!mapped) return -LINUX_EINVAL;
+    *size = mapped;
+    return 0;
+}
+
 // Host streams need not have published their description yet. They still
 // contribute to the same instance as local and cross-process sockets.
 static Instance *account_instance(const SocketObject *socket) {
@@ -790,6 +809,11 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
     if (kind == 3u && protocol == 255u) { // SOCK_RAW, IPPROTO_RAW, guest table control only
         int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
         return error ? error : kernel_xt_socket(sockets, family, type);
+    }
+    if (kind == 3u) {
+        // SOCK_RAW: no raw protocol is the wildcard's (inet_create), and opening one asks CAP_NET_RAW.
+        if (!protocol) return -LINUX_EPROTONOSUPPORT;
+        if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_RAW)) return -LINUX_EPERM;
     }
     if (kind != LINUX_DGRAM && kind != LINUX_STREAM) return -94;
     if (protocol && protocol != (uint32_t)inet_protocol(kind)) return -93;
@@ -1780,6 +1804,13 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
     if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
     if (route->action == KERNEL_EGRESS_DIRECT)
         return send_host_packet(sockets, socket, data, size, native, native_size, mode, deadline);
+    if (route->proxy->kind == KERNEL_PROXY_WISP) {
+        // Wisp v1 carries outbound UDP datagrams natively on stream type 0x02 (no SOCKS5 header).
+        if (!kernel_host_net.connect_relay) return -LINUX_ENETUNREACH;
+        int error = kernel_host_net.connect_relay(socket->handle, route->proxy, destination);
+        if (error && error != -LINUX_EINPROGRESS) return error;
+        return send_host_packet(sockets, socket, data, size, native, native_size, mode, deadline);
+    }
     // First-use association has always finished before a nonblocking datagram can be sent.
     int64_t setup_deadline = deadline ? deadline : guest_socket_timeout_deadline(socket->state->send_timeout);
     int error = associate(sockets, socket, route->proxy, setup_deadline);
@@ -2642,9 +2673,17 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
         }
         egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
         if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
-        int error = route.action == KERNEL_EGRESS_PROXY
-                  ? associate(sockets, socket, route.proxy, guest_socket_timeout_deadline(socket->state->send_timeout))
-                  : kernel_host_net.connect(socket->handle, address, size);
+        int error;
+        if (route.action == KERNEL_EGRESS_PROXY && route.proxy->kind == KERNEL_PROXY_WISP) {
+            error = kernel_host_net.connect_relay
+                        ? kernel_host_net.connect_relay(socket->handle, route.proxy, &destination)
+                        : -LINUX_ENETUNREACH;
+            if (error == -LINUX_EINPROGRESS) error = 0;
+        } else if (route.action == KERNEL_EGRESS_PROXY) {
+            error = associate(sockets, socket, route.proxy, guest_socket_timeout_deadline(socket->state->send_timeout));
+        } else {
+            error = kernel_host_net.connect(socket->handle, address, size);
+        }
         if (error) return error;
         if (route.action == KERNEL_EGRESS_DIRECT) socket->state->udp_native_connected = 1;
         else if (socket->state->udp_native_connected) disconnect_udp_host(socket);
@@ -3191,6 +3230,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (writing) {
             if (args[5] > sizeof(peer)) return -22;
             error = read_address(sockets, args[4], (uint32_t)args[5], &peer, &peer_size);
+            if (!error) error = udp6_mapped_peer(socket, &peer, &peer_size, LINUX_ENETUNREACH);
             if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
         } else {
             error = output_capacity(sockets, args[5], LINUX_INET6_BYTES, &capacity);
@@ -3322,6 +3362,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (message.name && packet) {
         if (writing) {
             error = read_address(sockets, message.name, message.name_length, &peer, &peer_size);
+            if (!error) error = udp6_mapped_peer(socket, &peer, &peer_size, LINUX_ENETUNREACH);
             if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
             if (error) return error;
         } else if (!writable(sockets, message.name, capacity)) return -14;
@@ -4049,7 +4090,7 @@ static int socket_async_changed(void *obj, const GuestFileAsync *state) {
     SocketObject *socket = obj;
     if (!socket_is_local(socket)) return 0;
     KernelInetLocalFile *file = state ? socket_local_file(socket, 0) : NULL;
-    if (file) kernel_inet_local_set_async(file->view, file->ref, state);
+    if (file) kernel_transport_set_async(file->view, file->ref, state);
     return 1;
 }
 
@@ -4693,6 +4734,11 @@ static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out)
     if (socket->state->net.bound || socket->state->net.unhashed) {
         *out = socket->state->net.local;
         udp_zero_peer_local(socket, out);
+        // A connected UDP socket bound to the wildcard has the address it sends from (Linux's
+        // ip4_datagram_connect sets inet_rcv_saddr).
+        if (socket->type == LINUX_DGRAM && socket->state->net.connected &&
+            kernel_net_classify(&out->address) == KERNEL_NET_ANY)
+            out->address = source_for(&out->address, &socket->state->net.peer.address);
         return 0;
     }
     // Outside, or not bound: the host's port, on the guest's own address rather than the host's.
@@ -4705,6 +4751,25 @@ static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out)
         out->address = wildcard(socket->family);
     udp_zero_peer_local(socket, out);
     return 0;
+}
+
+// What sock_diag reports of the calling process's own internet socket: its state's, with the names
+// getsockname and getpeername give, which a socket connected outside the instance has on the host.
+int guest_socket_diag(GuestFdResource resource, KernelSocketDiag *out) {
+    if (!guest_socket_resource(resource)) return -LINUX_ENOENT;
+    SocketObject *socket = resource.metadata;
+    if (socket->family != LINUX_AF_INET && socket->family != LINUX_AF_INET6) return -LINUX_ENOENT;
+    socket_state_lock(socket);
+    KernelNetSockaddr name;
+    // A UDP socket may have a port the host gave it when it first sent outside the instance.
+    int port = socket->type == LINUX_DGRAM && !loopback_name(socket, 0, &name) && name.port;
+    int error = kernel_socket_state_diag(socket->instance, socket->state, port, out);
+    if (!error) {
+        if (!loopback_name(socket, 0, &name)) out->local = name;
+        if (out->state != 10 && out->state != 7 && !loopback_name(socket, 1, &name)) out->peer = name;
+    }
+    socket_state_unlock(socket);
+    return error;
 }
 
 // SO_REUSEADDR, SO_REUSEPORT and IPV6_V6ONLY of a socket of the instance are the guest's names'
@@ -5378,6 +5443,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             !read_value(sockets, args[1], &family, sizeof(family)) && family == 0)
             return loopback_disconnect(object);
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
+        if (!error && op == KSOCK_CONNECT) error = udp6_mapped_peer(object, &address, &size, LINUX_EAFNOSUPPORT);
         if (error) return error;
         error = socket_sandbox(op == KSOCK_BIND ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND,
                                NULL, socket_sandbox_transport(object));
@@ -5878,7 +5944,21 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
     return received;
 }
 
+// What Linux's __sock_create checks before any family sees the call: the family is one Linux
+// numbers (< NPROTO), the type's flags are SOCK_NONBLOCK and SOCK_CLOEXEC alone, and its kind is
+// below SOCK_MAX.
+static int socket_create_valid(uint64_t family, uint64_t type) {
+    if (family >= 46u) return -LINUX_EAFNOSUPPORT; // NPROTO
+    if ((uint32_t)type & ~(0xfu | GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
+    if (((uint32_t)type & 0xfu) >= 11u) return -LINUX_EINVAL; // SOCK_MAX
+    return 0;
+}
+
 int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]) {
+    if (op == KSOCK_SOCKET || op == KSOCK_SOCKETPAIR) {
+        int invalid = socket_create_valid(args[0], args[1]);
+        if (invalid) return invalid;
+    }
     KernelUnix *local = (op == KSOCK_SOCKET || op == KSOCK_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
     if (op == KSOCK_SOCKET)
         return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2])

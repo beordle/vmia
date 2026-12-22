@@ -1,13 +1,11 @@
 #include "gui_darwin.h"
 
-#include "core/fd/files.h"
-#include "core/fd/sys_file.h"
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
 #include "core/util/debug_options.h"
 #include "darwin_virtual_display.h"
 #include "display_headless.h"
-#include "wayland_kernel.h"
+#include "gui.h"
 #ifdef VMIA_HAS_COCOA
 #include "display_cocoa.h"
 #endif
@@ -20,7 +18,7 @@
 #include <time.h>
 
 struct DarwinGui {
-    WaylandKernel *wk;
+    DisplayGui *gui; // the compositor and the screen (gui.h)
     HeadlessDisplay *headless;
 #ifdef VMIA_HAS_COCOA
     CocoaDisplay *cocoa;
@@ -37,7 +35,7 @@ static void *gui_pump_main(void *arg) {
     while (!atomic_load(&g->stop)) {
         int moved = 0;
         pthread_mutex_lock(&g->lock);
-        int ms = wayland_kernel_dispatch(g->wk, &moved);
+        int ms = display_gui_dispatch(g->gui, &moved);
         pthread_mutex_unlock(&g->lock);
         if (moved) continue;
         int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
@@ -48,38 +46,16 @@ static void *gui_pump_main(void *arg) {
     return NULL;
 }
 
-static DarwinGui *start_with_hal(DarwinGui *g, const HostDisplayHal *hal, struct Instance *instance,
-                                 struct KernelFiles *files, int debug, HostDisplayCallbacks *out_callbacks,
-                                 char *why, size_t why_size) {
-    KernelPath path;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
-    if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
-        kernel_path_release(&path);
-    }
-    if (error && error != -LINUX_EEXIST) {
-        snprintf(why, why_size, "cannot make %s for --gui (%d)", RUN_DISPLAY_RUNTIME_DIR, error);
+static DarwinGui *start_with_hal(DarwinGui *g, const RunGui *settings, const HostDisplayHal *hal,
+                                 struct Instance *instance, struct KernelFiles *files, int debug,
+                                 HostDisplayCallbacks *out_callbacks, char *why, size_t why_size) {
+    g->gui = display_gui_create(settings, instance, files, hal, debug, why, why_size);
+    if (!g->gui) {
         darwin_gui_stop(g);
         return NULL;
     }
-    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                             KERNEL_PATH_ENTRY, &path)) {
-        if (path.mount && path.mount->ops && path.mount->ops->unlink)
-            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
-        kernel_path_release(&path);
-    }
-
-    WaylandOptions opts = {.debug = debug};
-    g->wk = wayland_kernel_create(instance, files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                                  hal, &opts, &error);
-    if (!g->wk) {
-        snprintf(why, why_size, "cannot create Wayland compositor (%d)", error);
-        darwin_gui_stop(g);
-        return NULL;
-    }
-
     HostDisplayCallbacks wl_cb, cb;
-    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &wl_cb);
+    display_gui_callbacks(g->gui, &wl_cb);
     darwin_virtual_display_attach(hal);
     darwin_virtual_display_wrap_callbacks(&wl_cb, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
@@ -110,7 +86,8 @@ DarwinGui *darwin_gui_start_hal(const HostDisplayHal *hal, struct Instance *inst
         snprintf(why, why_size, "out of memory for --gui");
         return NULL;
     }
-    return start_with_hal(g, hal, instance, files, debug, out_callbacks, why, why_size);
+    const RunGui settings = {.wayland = true};
+    return start_with_hal(g, &settings, hal, instance, files, debug, out_callbacks, why, why_size);
 }
 
 const DebugOptionInfo darwin_gui_debug_options[] = {
@@ -119,16 +96,18 @@ const DebugOptionInfo darwin_gui_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
-DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
+DarwinGui *darwin_gui_start(const char *gui, struct Instance *instance, struct KernelFiles *files,
                             int debug, char *why, size_t why_size) {
+    RunGui settings;
+    if (run_gui_parse(gui ? gui : "", &settings, why, why_size)) return NULL;
+    const char *mode = settings.display;
+    int use_headless = strcmp(mode, "headless") == 0 || strcmp(mode, "headless-once") == 0;
+    int auto_close = strcmp(mode, "headless-once") == 0;
     DarwinGui *g = calloc(1, sizeof(*g));
     if (!g) {
         snprintf(why, why_size, "out of memory for --gui");
         return NULL;
     }
-
-    int use_headless = mode && (strcmp(mode, "headless") == 0 || strcmp(mode, "headless-once") == 0);
-    int auto_close = mode && strcmp(mode, "headless-once") == 0;
     HostDisplayHal hal = {0};
 
     if (use_headless) {
@@ -155,7 +134,7 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
 #endif
     }
 
-    return start_with_hal(g, &hal, instance, files, debug, NULL, why, why_size);
+    return start_with_hal(g, &settings, &hal, instance, files, debug, NULL, why, why_size);
 }
 
 void darwin_gui_stop(DarwinGui *g) {
@@ -164,7 +143,7 @@ void darwin_gui_stop(DarwinGui *g) {
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
     if (g->lock_init) pthread_mutex_destroy(&g->lock);
-    if (g->wk) wayland_kernel_destroy(g->wk);
+    display_gui_destroy(g->gui);
     if (g->headless) headless_display_destroy(g->headless);
 #ifdef VMIA_HAS_COCOA
     if (g->cocoa) {
@@ -202,9 +181,10 @@ void darwin_gui_quit_main_loop(DarwinGui *g) {
 
 static int darwin_gui_dev_save(void *ctx, SnapshotWriter *out) {
     DarwinGui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     pthread_mutex_lock(&g->lock);
-    int err = wayland_kernel_snapshot_save(g->wk, out);
+    int err = wayland_kernel_snapshot_save(wk, out);
     pthread_mutex_unlock(&g->lock);
     return err;
 }
@@ -212,16 +192,17 @@ static int darwin_gui_dev_save(void *ctx, SnapshotWriter *out) {
 static int darwin_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                   struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     DarwinGui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     if (format_version != 1) return -LINUX_ENOTSUP;
     pthread_mutex_lock(&g->lock);
-    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    int err = wayland_kernel_snapshot_restore(wk, files, shared_objects, in);
     pthread_mutex_unlock(&g->lock);
     return err;
 }
 
 KernelSnapshotDevice darwin_gui_snapshot_device(DarwinGui *gui) {
-    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(display_gui_wayland(gui ? gui->gui : NULL), RUN_DISPLAY_WAYLAND);
     dev.ctx = gui;
     dev.save = darwin_gui_dev_save;
     dev.restore = darwin_gui_dev_restore;

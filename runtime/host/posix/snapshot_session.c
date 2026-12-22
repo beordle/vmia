@@ -23,19 +23,32 @@
 
 const DebugOptionInfo snapshot_session_debug_options[] = {
     {"snapshot-profile", NULL, "report the size and time of the first peers' images of a multi-process snapshot"},
+    {"snapshot-hold", NULL, "at a snapshot, before the first process freezes, say so on stderr and wait (10 s at most) for another process (tests)"},
+    {"snapshot-exit-hold", NULL, "a process that ends (Linux worker): once its first thread is gone, say so on stderr and wait (10 s at most) until a snapshot has listed it (tests)"},
+    {"snapshot-hold-ends", NULL, "the thread that takes in the ends of a worker's children on its own (Linux worker: the reaper) waits while a snapshot is under way, as macOS's relay does (tests)"},
     {NULL, NULL, NULL},
 };
 
-static void coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+// Waits for the coordinator's wake and, given `exits` (a watch of Instance.task_exits), for a
+// process of the instance to end too.
+static void coord_wait_exits(Instance *inst, KernelWakeWatch *watch, KernelWakeWatch *exits,
+                             KernelThreadBlocker *blocker, int64_t deadline_ns) {
     int64_t now = kernel_clock_monotonic_ns();
     int64_t cap = now + INT64_C(10000000); // 10ms max slice prevents any lost cross-process wakeup
     int64_t until = (deadline_ns < 0 || deadline_ns > cap) ? cap : deadline_ns;
-    KernelWaiter waiter = {.blocker = blocker};
+    KernelWaiter waiter = {.blocker = blocker}, exit_waiter = {.blocker = blocker};
     kernel_blocker_reset(blocker);
     kernel_wake_arm(inst->wake, &inst->snapshot_coord->wake);
+    if (exits) kernel_wake_arm(inst->wake, inst->task_exits);
     kernel_wq_add(&watch->queue, &waiter);
+    if (exits) kernel_wq_add(&exits->queue, &exit_waiter);
     (void)kernel_blocker_wait_until(blocker, until);
+    if (exits) kernel_wq_remove(&exits->queue, &exit_waiter);
     kernel_wq_remove(&watch->queue, &waiter);
+}
+
+static void coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+    coord_wait_exits(inst, watch, NULL, blocker, deadline_ns);
 }
 
 static int host_pid_gone(pid_t pid) {
@@ -54,6 +67,44 @@ static int host_pid_gone(pid_t pid) {
 static void coord_ring(Instance *inst) {
     if (!inst || !inst->wake || !inst->snapshot_coord) return;
     kernel_wake_notify(inst->wake, &inst->snapshot_coord->wake, GUEST_EVENT_IN);
+}
+
+// Where member `pid` is on its way out, as the leader sees it (kernel_ptable_ending): a host whose
+// process table has not heard yet that the host process went (macOS's broker reaps it later, and
+// sysctl reports it a zombie meanwhile) adds that.
+static KernelPidEnding member_ending(Instance *inst, int32_t pid) {
+    KernelPidRecord rec = {0};
+    if (kernel_ptable_get(inst->processes, pid, &rec) || rec.kind != KERNEL_PID_PROCESS ||
+        rec.state == KERNEL_PID_ZOMBIE)
+        return KERNEL_PID_SETTLED;
+    KernelPidEnding ending = kernel_ptable_ending(inst->processes, pid);
+    // A record with no host process yet is a fork child its parent has not finished: it lives.
+    if (ending == KERNEL_PID_LIVE && rec.host > 0 && host_pid_gone((pid_t)rec.host)) ending = KERNEL_PID_ENDING;
+    return ending;
+}
+
+// While a member that is a child of `parent` has neither frozen nor settled, takes in the ends of
+// `parent`'s children that the host knows and the table does not yet (kernel_ptable_collect), in
+// the worker of `parent`: the one that takes them in (refactor/11-snapshot.md, "正在退出的成员等它
+// 成为僵尸"). The leader waits for a member that ends to become a zombie, and macOS's workers take a
+// child's end in on their relay, which the freeze holds back in every member (quiesce_relays):
+// without this such a member stays ending, IDLE, ENDING or FREEZING as the end caught it, until the
+// leader's deadline ("timed out waiting for peer processes to freeze ... st=5"). Not only a member
+// already seen ending: whether its host process is gone is the host's to tell first.
+static void collect_member_ends(Instance *inst, KernelSnapshotCoord *coord, int32_t parent) {
+    if (!inst->processes) return;
+    unsigned count = coord->member_count;
+    if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
+    for (unsigned i = 1; i < count; ++i) {
+        uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
+        if (st != SNAPSHOT_MEMBER_IDLE && st != SNAPSHOT_MEMBER_ENDING && st != SNAPSHOT_MEMBER_FREEZING) continue;
+        KernelPidRecord rec = {0};
+        if (kernel_ptable_get(inst->processes, coord->members[i].pid, &rec) || rec.parent != parent ||
+            rec.state == KERNEL_PID_ZOMBIE)
+            continue;
+        kernel_ptable_collect(inst->processes);
+        return;
+    }
 }
 
 static int read_fd_into_buf(int fd, uint64_t size, SnapshotBuffer *out_buf) {
@@ -97,15 +148,65 @@ int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_
     return 0;
 }
 
+void posix_snapshot_debug_exit_hold(Instance *inst, int32_t pid) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!debug_option("snapshot-exit-hold") || !coord || !inst->wake) return;
+    static const char said[] = "vmia: snapshot-exit-hold: waiting for a snapshot\n";
+    (void)!write(2, said, sizeof(said) - 1);
+    KernelWakeWatch watch = {0};
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
+    int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(10000000000);
+    for (;;) {
+        int decided = 0;
+        if (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE) {
+            unsigned count = coord->member_count;
+            if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
+            for (unsigned i = 1; i < count; ++i)
+                if (coord->members[i].pid == pid &&
+                    atomic_load_explicit(&coord->members[i].status, memory_order_acquire) != SNAPSHOT_MEMBER_IDLE)
+                    decided = 1;
+        }
+        if (decided || kernel_clock_monotonic_ns() >= deadline) break;
+        coord_wait_step(inst, &watch, &blocker, deadline);
+    }
+    kernel_wake_unwatch(inst->wake, &watch);
+    kernel_blocker_destroy(&blocker);
+}
+
+void posix_snapshot_debug_hold_ends(Instance *inst) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !debug_option("snapshot-hold-ends")) return;
+    while (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE) posix_snapshot_sleep_1ms();
+}
+
+void posix_snapshot_debug_hold(Instance *inst, int32_t leader_pid) {
+    if (!debug_option("snapshot-hold") || !inst || !inst->processes) return;
+    static const char said[] = "vmia: snapshot-hold: waiting for another process\n";
+    (void)!write(2, said, sizeof(said) - 1);
+    int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(10000000000);
+    for (;;) {
+        uint32_t pids[SNAPSHOT_SESSION_LIMIT];
+        unsigned count = 0;
+        if (posix_snapshot_collect_live_pids(inst, leader_pid, pids, &count) || count > 1) return;
+        if (kernel_clock_monotonic_ns() >= deadline) return;
+        posix_snapshot_sleep_1ms();
+    }
+}
+
 int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *pids, unsigned count, char *err_msg,
                                   size_t err_cap) {
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
     if (!coord || !inst->wake) return -LINUX_ENOTSUP;
 
-    KernelWakeWatch watch = {0};
+    KernelWakeWatch watch = {0}, exits = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
+    // A member that is ending is waited for until it is a zombie: its end notifies Instance.task_exits.
+    KernelWakeWatch *exits_watch = inst->task_exits ? &exits : NULL;
+    if (exits_watch) kernel_wake_watch_call(inst->wake, exits_watch, inst->task_exits);
 
     coord->same_cpu = (uint32_t)same_cpu;
     coord->member_count = count;
@@ -135,14 +236,22 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
                          coord->members[i].message[0] ? coord->members[i].message : "peer freeze failed");
                 break;
             }
-            if (st == SNAPSHOT_MEMBER_IDLE && inst->processes) {
-                KernelPidRecord rec = {0};
-                int gone = kernel_ptable_get(inst->processes, coord->members[i].pid, &rec) != 0 ||
-                           rec.state == KERNEL_PID_ZOMBIE || rec.exiting || rec.leader_exited ||
-                           host_pid_gone((pid_t)rec.host);
-                if (gone) {
-                    atomic_store_explicit(&coord->members[i].status, SNAPSHOT_MEMBER_DONE, memory_order_release);
-                    st = SNAPSHOT_MEMBER_DONE;
+            // A member that has not frozen and is ending (refactor/11-snapshot.md, "成员是冻结之后的
+            // 进程") is neither dropped as if it had ended nor a refusal: its end is a step to a
+            // zombie, which the process table keeps and the snapshot saves with it, its parent's
+            // wait to come included. It takes no part (ENDING), and is DONE once it is a zombie or
+            // freed. One that took part and whose process then went is DONE as well.
+            if ((st == SNAPSHOT_MEMBER_IDLE || st == SNAPSHOT_MEMBER_ENDING || st == SNAPSHOT_MEMBER_FREEZING) &&
+                inst->processes) {
+                KernelPidEnding ending = member_ending(inst, coord->members[i].pid);
+                uint32_t next = ending == KERNEL_PID_SETTLED ? SNAPSHOT_MEMBER_DONE
+                                : ending == KERNEL_PID_ENDING && st == SNAPSHOT_MEMBER_IDLE ? SNAPSHOT_MEMBER_ENDING
+                                                                                             : st;
+                if (next != st && atomic_compare_exchange_strong_explicit(&coord->members[i].status, &st, next,
+                                                                          memory_order_acq_rel,
+                                                                          memory_order_acquire)) {
+                    st = next;
+                    coord_ring(inst);
                 }
             }
             if (st != SNAPSHOT_MEMBER_FROZEN && st != SNAPSHOT_MEMBER_DONE) all_frozen = 0;
@@ -197,7 +306,9 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
                      frozen_n, count > 0 ? count - 1 : 0, stuck);
             break;
         }
-        coord_wait_step(inst, &watch, &blocker, deadline);
+        // A child of the leader that ended becomes a zombie once the leader takes its end in.
+        collect_member_ends(inst, coord, coord->members[0].pid);
+        coord_wait_exits(inst, &watch, exits_watch, &blocker, deadline);
     }
 
     // Phase 2: ask all frozen peers to capture their member snapshot into a broker-held fd.
@@ -250,6 +361,7 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
         coord->member_count = out_n;
     }
 
+    if (exits_watch) kernel_wake_unwatch(inst->wake, exits_watch);
     kernel_wake_unwatch(inst->wake, &watch);
     kernel_blocker_destroy(&blocker);
     return error;
@@ -301,7 +413,7 @@ void posix_snapshot_leader_abort(Instance *inst, unsigned count) {
         int all_done = 1;
         for (unsigned i = 1; i < count; ++i) {
             uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
-            if (st != SNAPSHOT_MEMBER_DONE && st != SNAPSHOT_MEMBER_IDLE) all_done = 0;
+            if (st != SNAPSHOT_MEMBER_DONE && st != SNAPSHOT_MEMBER_IDLE && st != SNAPSHOT_MEMBER_ENDING) all_done = 0;
         }
         if (all_done) break;
         coord_wait_step(inst, &watch, &blocker, deadline);
@@ -381,9 +493,11 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FROZEN, memory_order_release);
     coord_ring(inst);
 
-    // Wait for leader to advance to CAPTURING or ABORT.
+    // Wait for leader to advance to CAPTURING or ABORT. A member that is a child of this process and
+    // ended meanwhile becomes a zombie once this worker takes its end in.
     uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
     while (st == SNAPSHOT_COORD_FREEZING) {
+        collect_member_ends(inst, coord, proc->pid);
         coord_wait_step(inst, watch, blocker, -1);
         st = atomic_load_explicit(&coord->state, memory_order_acquire);
     }
@@ -478,6 +592,24 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     coord_ring(inst);
 }
 
+// Sleeps until the epoch moves on from `seen` (a freeze begins or takes more members in), as the wake protocol has it (core/event/wake.h):
+// subscribe, arm, then look, so that a ring between the look and the sleep is not lost. Not a slice
+// of coord_wait_step's: the epoch is all it waits for, and nothing of the host's (a host process
+// gone) is polled meanwhile, so an idle process's thread sleeps until a snapshot is asked for, not
+// a hundred times a second for good, in every process of the instance. A process with no doorbell
+// (kernel_wake_arm: none free, or not in the process table yet) is rung by nobody, and looks again
+// every 10 ms as coord_wait_step does.
+static void idle_wait(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, uint32_t seen) {
+    KernelSnapshotCoord *coord = inst->snapshot_coord;
+    KernelWaiter waiter = {.blocker = blocker};
+    kernel_blocker_reset(blocker);
+    kernel_wq_add(&watch->queue, &waiter);
+    int armed = kernel_wake_arm(inst->wake, &coord->wake);
+    if (atomic_load_explicit(&coord->epoch, memory_order_acquire) == seen)
+        (void)kernel_blocker_wait_until(blocker, armed ? -1 : kernel_clock_monotonic_ns() + INT64_C(10000000));
+    kernel_wq_remove(&watch->queue, &waiter);
+}
+
 void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOps *ops, void *opaque) {
     Instance *inst = process ? process->instance : NULL;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
@@ -506,7 +638,10 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
             if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
             for (unsigned i = 1; i < count; ++i) {
                 if (coord->members[i].pid == my_pid) {
-                    if (atomic_load_explicit(&coord->members[i].status, memory_order_acquire) == SNAPSHOT_MEMBER_IDLE)
+                    // A process that is ending takes no part: what of it is left is its zombie, which
+                    // the leader waits for (posix_snapshot_leader_prepare).
+                    if (atomic_load_explicit(&coord->members[i].status, memory_order_acquire) == SNAPSHOT_MEMBER_IDLE &&
+                        (!inst->processes || kernel_ptable_ending(inst->processes, my_pid) == KERNEL_PID_LIVE))
                         peer_participate(process, inst, coord, &watch, &blocker, i, ops, opaque);
                     break;
                 }
@@ -514,7 +649,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
             continue;
         }
         started_freezing = 0;
-        coord_wait_step(inst, &watch, &blocker, -1);
+        idle_wait(inst, &watch, &blocker, ep);
     }
 }
 

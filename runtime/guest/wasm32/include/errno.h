@@ -24,8 +24,13 @@ int *__vmia_errno_location(void);
 #define ECONNABORTED 13
 #define ECONNREFUSED 14
 #define ECONNRESET  15
+#define EDEADLK     16
+#define EDESTADDRREQ 17
+#define EDOM        18
+#define EDQUOT      19
 #define EEXIST      20
 #define EFAULT      21
+#define EFBIG       22
 #define EHOSTUNREACH 23
 #define EILSEQ      25
 #define EINPROGRESS 26
@@ -36,11 +41,13 @@ int *__vmia_errno_location(void);
 #define EISDIR      31
 #define ELOOP       32
 #define EMFILE      33
+#define EMLINK      34
 #define EMSGSIZE    35
 #define ENAMETOOLONG 37
 #define ENETDOWN    38
 #define ENETRESET   39
 #define ENETUNREACH 40
+#define ENFILE      41
 #define ENOBUFS     42
 #define ENODEV      43
 #define ENOENT      44
@@ -55,6 +62,8 @@ int *__vmia_errno_location(void);
 #define ENOTSOCK    57
 #define ENOTSUP     58
 #define EOPNOTSUPP  ENOTSUP
+#define ENOTTY      59
+#define ENXIO       60
 #define EOVERFLOW   61
 #define EPERM       63
 #define EPIPE       64
@@ -67,6 +76,8 @@ int *__vmia_errno_location(void);
 #define ESRCH       71
 #define ETIMEDOUT   73
 #define EXDEV       75
+#define ERESTART    85
+#define ESHUTDOWN   108
 
 #ifdef __cplusplus
 }

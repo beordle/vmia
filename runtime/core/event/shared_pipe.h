@@ -10,6 +10,8 @@ enum {
     KERNEL_PIPE_MIN_CAPACITY = 2u * KERNEL_PIPE_BUF,
     KERNEL_PIPE_PAGES = KERNEL_PIPE_MAX_CAPACITY / KERNEL_PIPE_BUF,
     KERNEL_PIPE_POOL_PAGES = HOST_PIPE_POOL_BYTES / KERNEL_PIPE_BUF, // the host's (instance_limits.h)
+    KERNEL_PIPE_CHUNK_PAGES = 16, // 64 KiB per dynamic chunk
+    KERNEL_PIPE_CHUNKS = KERNEL_PIPE_POOL_PAGES / KERNEL_PIPE_CHUNK_PAGES,
 };
 _Static_assert(KERNEL_PIPE_POOL_PAGES <= UINT16_MAX + 1u, "a pipe page index must fit in its buffer");
 _Static_assert(KERNEL_PIPE_POOL_PAGES >= KERNEL_PIPE_PAGES && KERNEL_PIPE_POOL_PAGES % 64 == 0,
@@ -27,11 +29,20 @@ typedef struct {
 
 typedef struct {
     uint8_t *bytes;
+    uint8_t **chunks; // optional on-demand 64 KiB chunk table (HOST_PIPE_POOL_DYNAMIC)
     uint64_t *occupied;
     uint32_t pages;
     uint32_t *committed_bytes;
     int (*commit)(void *, size_t);
 } KernelPipeStorage;
+
+static inline uint8_t *kernel_pipe_page_ptr(const KernelPipeStorage *storage, unsigned page) {
+    if (storage->chunks) {
+        uint8_t *chunk = __atomic_load_n(&storage->chunks[page / KERNEL_PIPE_CHUNK_PAGES], __ATOMIC_ACQUIRE);
+        return chunk + (size_t)(page % KERNEL_PIPE_CHUNK_PAGES) * KERNEL_PIPE_BUF;
+    }
+    return storage->bytes + (size_t)page * KERNEL_PIPE_BUF;
+}
 
 static inline uint32_t kernel_pipe_data_capacity(const KernelPipeData *data) {
     return data->capacity ? data->capacity : KERNEL_PIPE_CAP;
@@ -45,11 +56,26 @@ uint32_t kernel_pipe_write_ready(const KernelPipeData *data, int readers);
 
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out, size_t size);
 int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *in, size_t size);
+// splice's and tee's view of the queue: up to `size` bytes from `skip` bytes into it, left where
+// they are (EAGAIN while there are writers and nothing past `skip`, 0 at the end); and the bytes a
+// write may put in it now, in whole buffers (EAGAIN while it is full, EPIPE without readers).
+int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out,
+                         size_t size, size_t skip);
+int64_t kernel_pipe_room(const KernelPipeData *data, int readers);
+// Linux's link_pipe and splice_pipe_to_pipe on two queues their callers hold locked: up to `size`
+// bytes from the front of `from` to the back of `to`, buffer by buffer with the bounds each has,
+// copied, and taken from `from` too where `move`. Does not wait: -EPIPE without readers of `to`,
+// 0 at the end of `from` (no writers), -EAGAIN while `from` is empty or `to` full.
+int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_storage, int writers, KernelPipeData *to,
+                         const KernelPipeStorage *to_storage, int readers, size_t size, int move);
 // Adds one buffer with the given bounds to a queue that has room for it.
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes);
 
+// A pipe of the instance. Its own lock word (shared_pipe.c, "Locks") guards its queue, its counts
+// and the records of its ends; the store's lock guards the slots.
 typedef struct {
+    _Atomic uint32_t lock;
     uint64_t device, inode;
     uint64_t reader_opens, writer_opens;
     uint32_t readers, writers;
@@ -65,15 +91,17 @@ typedef struct {
     KernelObjectId id;
     uint32_t pipe; // index + 1 while its description exists
     unsigned flags;
+    uint64_t writer_opens; // pipe->writer_opens at open time (for named FIFO POLLHUP semantics)
+    uint8_t had_writer;    // 1 if anonymous pipe or a writer was already open when this end opened
     GuestFileAsync async;
     uint32_t async_next;
 } KernelSharedFifoEnd;
 
 typedef struct {
-    _Atomic uint32_t lock;
+    _Atomic uint32_t lock; // the slots of pipes and ends, the pages reserved (shared_pipe.c, "Locks")
     uint32_t reserved_pages;
-    uint32_t committed_bytes;
-    uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64];
+    uint32_t committed_bytes;                       // atomic (core/event/pipe.c)
+    uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64]; // atomic (core/event/pipe.c)
     uint64_t anonymous_inode;
     // Bumped by a process of the instance that makes the first marker file of a host directory
     // mount (core/fs/hostfs.h): the others' hostfs look at the mount's root again.
@@ -88,7 +116,11 @@ typedef struct {
 } KernelSharedFifos;
 
 typedef struct {
+#ifdef HOST_PIPE_POOL_DYNAMIC
+    uint8_t *chunks[KERNEL_PIPE_CHUNKS];
+#else
     uint8_t bytes[KERNEL_PIPE_POOL_PAGES * KERNEL_PIPE_BUF];
+#endif
 } KernelPipePayloads;
 
 struct Instance;
@@ -97,6 +129,8 @@ typedef struct KernelFifoInodeOps {
     int (*stat)(struct Instance *instance, KernelObjectId id, KernelStat *out);
     int (*statfs)(struct Instance *instance, KernelObjectId id, KernelStatfs *out);
     int (*chmod)(struct Instance *instance, KernelObjectId id, uint32_t mode);
+    // uid, gid and mode (07777) as kernel_cred_may_chown decided them.
+    int (*chown)(struct Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode);
 } KernelFifoInodeOps;
 
 int kernel_shared_pipe_pair(struct Instance *instance, uint32_t capacity, unsigned flags, uint32_t uid, uint32_t gid,

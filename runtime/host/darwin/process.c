@@ -164,12 +164,17 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     char *environment[16];
     char trace_env[256];
     char oslog_env[256];
+    char crash_env[256];
     size_t envc = 0;
     // Forked guest workers (e.g. launchd -> WindowServer) may initialize the host Metal.framework
     // virtual GPU backend after fork() without exec(); set before libobjc's _objc_init() runs.
     environment[envc++] = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES";
     if (getenv("ELFRUN_GRAPHICS")) environment[envc++] = "ELFRUN_GRAPHICS=1";
     if (getenv("ELFRUN_UNSANDBOXED")) environment[envc++] = "ELFRUN_UNSANDBOXED=1";
+    if (getenv("ELFRUN_TRACE_SANDBOX")) environment[envc++] = "ELFRUN_TRACE_SANDBOX=1";
+    const char *crash_dir = getenv("ELFRUN_DARWIN_CRASH_DIR");
+    if (crash_dir && *crash_dir && snprintf(crash_env, sizeof(crash_env), "ELFRUN_DARWIN_CRASH_DIR=%s", crash_dir) < (int)sizeof(crash_env))
+        environment[envc++] = crash_env;
     if (!is_ir_jit_cache) {
         if (cache_read_fd >= 0) environment[envc++] = "ELFRUN_SHADOW_CACHE_READ=1";
         if (cache_write_fd >= 0) environment[envc++] = "ELFRUN_SHADOW_CACHE_WRITE=1";

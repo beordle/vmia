@@ -12,8 +12,10 @@ struct timespec {
     long tv_nsec;
 };
 
-#define CLOCK_REALTIME  0
-#define CLOCK_MONOTONIC 1
+#define CLOCK_REALTIME           0
+#define CLOCK_MONOTONIC          1
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID  3
 #define CLOCKS_PER_SEC  1000000L
 
 typedef long long clock_t;
@@ -33,6 +35,7 @@ struct tm {
 };
 
 int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int clock_getres(clockid_t clk_id, struct timespec *res);
 int nanosleep(const struct timespec *req, struct timespec *rem);
 time_t time(time_t *tloc);
 clock_t clock(void);
@@ -48,6 +51,10 @@ char *ctime_r(const time_t *timep, char *buf);
 char *asctime(const struct tm *tm);
 char *asctime_r(const struct tm *tm, char *buf);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
+extern long timezone;
+extern int daylight;
+extern char *tzname[2];
+void tzset(void);
 
 #ifdef __cplusplus
 }

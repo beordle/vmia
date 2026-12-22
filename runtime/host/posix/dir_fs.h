@@ -72,6 +72,15 @@ typedef struct {
     // Gives open regular file `file` the name `name` in `dir_fd`, as linkat of its /proc/self/fd
     // link with AT_SYMLINK_FOLLOW does (core/host_unnamed.h): 0, or -1 with errno.
     int (*link_file)(int file, int dir_fd, const char *name);
+    // Optional multi-component whole-path operations (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+    // RESOLVE_NO_MAGICLINKS) for fs_open_whole and fs_stat_whole when caged.
+    int (*open_no_links)(int dir_fd, const char *path, int flags);
+    // Returns 0 with stat_buf (and *owner_len = 0..24 owner xattr bytes when st_uid == getuid()),
+    // 1 with symlink target in link_buf (*link_len bytes) when !nofollow and leaf is a link,
+    // or -1 with errno.
+    int (*stat_whole)(int dir_fd, const char *path, int nofollow, void *stat_buf, size_t stat_size,
+                      unsigned char *owner_buf, size_t owner_cap, size_t *owner_len,
+                      char *link_buf, size_t link_cap, size_t *link_len);
 } DirFsBrokerOps;
 
 void dir_fs_set_broker(const DirFsBrokerOps *ops);

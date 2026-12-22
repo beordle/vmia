@@ -38,7 +38,6 @@ typedef struct KernelThreadBlocker {
     RecordProducer producer; // first publisher, immutable until reset
     uint64_t published_ns;
     _Atomic int signaled; // scheduler observes readiness without taking every blocker lock
-    int waiting;          // non-zero while a thread is asleep inside cond_wait under lock
     uint32_t events;
     KernelWakeCallback wake_cb;
     void *wake_ctx;
@@ -90,7 +89,10 @@ typedef struct KernelWaiterQueue {
     KernelWaiter *tail;
     _Atomic uint64_t rd_edge_gen;
     _Atomic uint64_t wr_edge_gen;
-    _Atomic uint32_t waiters; // Dekker-ordered count for lock-free empty notify
+    // The queue of a watch of a point of the instance (core/event/wake.h): that point, which a
+    // thread that sleeps on this queue alone may sleep for directly (kernel_wake_direct_wait).
+    // NULL for any other queue.
+    void *wake_point;
 } KernelWaiterQueue;
 
 void kernel_wq_init(KernelWaiterQueue *q);

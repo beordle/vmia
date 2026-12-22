@@ -290,11 +290,12 @@ static void x11_win_present_argb(void *ctx, uint32_t win_id, const void *pixels,
             if (img) {
                 d->XPutImage(d->dpy, w->win, w->gc, img, 0, 0, 0, 0, (unsigned int)width, (unsigned int)height);
                 d->XFlush(d->dpy);
+                // The bytes are ours, from our malloc: libX11's XDestroyImage would free them with
+                // the C library's free, which is not the allocator of this process's malloc.
+                img->data = NULL;
                 if (img->f.destroy_image) img->f.destroy_image(img);
-                else free(copy);
-            } else {
-                free(copy);
             }
+            free(copy);
         }
     }
     pthread_mutex_unlock(&d->lock);
@@ -381,6 +382,11 @@ void x11_display_poll(X11Display *d) {
             return NULL;                                          \
         }                                                         \
     } while (0)
+
+void x11_display_preload(void) {
+    // Never closed: the reference keeps the library mapped for x11_display_create.
+    if (!dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL)) (void)dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+}
 
 X11Display *x11_display_create(char *why, size_t why_size) {
     X11Display *d = calloc(1, sizeof(*d));

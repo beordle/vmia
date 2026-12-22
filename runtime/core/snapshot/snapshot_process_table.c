@@ -4,13 +4,15 @@
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // ---- Versions 1 through 3: the table's records, field by field -----------------------------------
 
 static int user_namespace_references(const KernelPidTable *table);
 
-static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) {
+// The groups: a list of the instance's as the credentials' own (the format has no limit but Linux's).
+static void put_credentials(SnapshotWriter *out, const KernelPidTable *table, const KernelCredentials *cred) {
     const uint32_t ids[] = {cred->uid, cred->euid, cred->suid, cred->fsuid, cred->gid, cred->egid, cred->sgid, cred->fsgid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, ids[i]);
     const uint64_t caps[] = {cred->cap_inheritable, cred->cap_permitted, cred->cap_effective, cred->cap_bounding,
@@ -18,12 +20,16 @@ static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) 
     for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) snapshot_put_u64(out, caps[i]);
     snapshot_put_u32(out, cred->securebits);
     snapshot_put_u8(out, cred->no_new_privs);
-    uint32_t groups = cred->ngroups < KERNEL_CRED_GROUPS ? cred->ngroups : KERNEL_CRED_GROUPS;
-    snapshot_put_u32(out, groups);
-    for (uint32_t i = 0; i < groups; ++i) snapshot_put_u32(out, cred->groups[i]);
+    const uint32_t *groups = cred->group_list ? kernel_group_lists_get(&table->group_lists, cred->group_list, cred->ngroups)
+                                              : cred->groups;
+    uint32_t count = !groups ? 0 : cred->group_list ? cred->ngroups
+                                 : cred->ngroups < KERNEL_CRED_GROUPS_INLINE ? cred->ngroups : KERNEL_CRED_GROUPS_INLINE;
+    snapshot_put_u32(out, count);
+    for (uint32_t i = 0; i < count; ++i) snapshot_put_u32(out, groups[i]);
 }
 
-static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRecord *record, const KernelPidProgram *program) {
+static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidTable *table, const KernelPidRecord *record,
+                       const KernelPidProgram *program) {
     size_t opened = snapshot_open_record(out);
     const int32_t ids[] = {record->id, record->tgid, record->parent, record->pgid, record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, (uint32_t)ids[i]);
@@ -31,7 +37,9 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     snapshot_put_u8(out, record->state);
     snapshot_put_u8(out, record->kind);
     snapshot_put_u8(out, record->exit_signal);
-    snapshot_put_u8(out, record->flags & (uint8_t)~KERNEL_PID_HOST_GONE);
+    // The mark of a change of RLIMIT_NOFILE not yet taken is not kept: the process took it as it
+    // wrote its PROCESS section (snapshot.c, put_process), whose soft limit is the record's then.
+    snapshot_put_u8(out, record->flags & (uint8_t)~(KERNEL_PID_HOST_GONE | KERNEL_PID_NOFILE_CHANGED));
     snapshot_put_u32(out, (uint32_t)record->status);
     snapshot_put_u64(out, record->user_ns);
     snapshot_put_u64(out, record->system_ns);
@@ -40,7 +48,7 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     char comm[KERNEL_PID_COMM + 1] = {0};
     memcpy(comm, record->comm, KERNEL_PID_COMM);
     snapshot_put_string(out, comm);
-    put_credentials(out, &record->cred);
+    put_credentials(out, table, &record->cred);
     char exe[KERNEL_PID_EXE + 1] = {0};
     memcpy(exe, program->exe, KERNEL_PID_EXE);
     snapshot_put_string(out, exe);
@@ -78,6 +86,26 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
         if (version >= 9) {
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
+        }
+        if (version >= 10) {
+            const KernelPidSched *sched = &record->sched;
+            snapshot_put_u64(out, sched->cpus);
+            snapshot_put_u16(out, sched->ioprio);
+            snapshot_put_u8(out, sched->policy);
+            snapshot_put_u8(out, sched->priority);
+            snapshot_put_u8(out, sched->reset_on_fork);
+            snapshot_put_u8(out, (uint8_t)(sched->nice + 20));
+            snapshot_put_u32(out, record->personality);
+        }
+        if (version >= 12) snapshot_put_u8(out, record->pdeath_signal);
+        if (version >= 13) { // the limits the process set or inherited: a mask, then (soft, hard) of each
+            uint32_t set = record->rlimits_set & 0xffffu;
+            snapshot_put_u32(out, set);
+            for (unsigned resource = 0; resource < 16; ++resource) {
+                if (!(set & (1u << resource))) continue;
+                snapshot_put_u64(out, record->rlimits[resource][0]);
+                snapshot_put_u64(out, record->rlimits[resource][1]);
+            }
         }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
@@ -130,7 +158,67 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
     }
 }
 
+// Whether some user namespace's max_user_namespaces is not what it was made with.
+static int user_namespace_limits_written(const KernelUserNamespaces *store) {
+    if (store->initial_limit_set) return 1;
+    for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i)
+        if (store->entries[i].id && store->entries[i].max_user_namespaces != INT32_MAX) return 1;
+    return 0;
+}
+
+// The limits, the initial namespace's and then each namespace's in id order, as
+// put_user_namespaces writes the namespaces.
+static void put_user_namespace_limits(SnapshotWriter *out, const KernelUserNamespaces *store) {
+    snapshot_put_u8(out, (uint8_t)(store->initial_limit_set != 0));
+    snapshot_put_u32(out, (uint32_t)store->initial_limit);
+    for (KernelUserNamespaceId after = 0;;) {
+        const KernelUserNamespace *ns = NULL;
+        for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+            const KernelUserNamespace *candidate = &store->entries[i];
+            if (candidate->id > after && (!ns || candidate->id < ns->id)) ns = candidate;
+        }
+        if (!ns) return;
+        snapshot_put_u32(out, (uint32_t)ns->max_user_namespaces);
+        after = ns->id;
+    }
+}
+
+static int get_user_namespace_limits(SnapshotReader *in, KernelUserNamespaces *store) {
+    uint8_t set = snapshot_get_u8(in);
+    int32_t initial = (int32_t)snapshot_get_u32(in);
+    if (set > 1 || initial < 0) return -LINUX_EINVAL;
+    store->initial_limit_set = set;
+    store->initial_limit = set ? initial : 0;
+    for (KernelUserNamespaceId after = 0;;) {
+        KernelUserNamespace *ns = NULL;
+        for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+            KernelUserNamespace *candidate = &store->entries[i];
+            if (candidate->id > after && (!ns || candidate->id < ns->id)) ns = candidate;
+        }
+        if (!ns) return in->error;
+        int32_t limit = (int32_t)snapshot_get_u32(in);
+        if (in->error || limit < 0) return -LINUX_EINVAL;
+        ns->max_user_namespaces = limit;
+        after = ns->id;
+    }
+}
+
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    // The instance's RLIMIT_NOFILE alone (the Linux worker always gives it, from its caller) does not
+    // need version 13: each process's soft limit is in its PROCESS section and its hard one in its
+    // LIMITS section, which a restore gives it (snapshot.c, finish_nofile), and a reader of 9 that
+    // does not know LIMITS gives it its own caller's hard limit. A limit a process set does.
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].state != KERNEL_PID_FREE && table->records[i].rlimits_set) return 13;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].pdeath_signal) return 12;
+    if (user_namespace_limits_written(&table->user_namespaces)) return 11;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidSched *sched = &table->records[i].sched;
+        if (sched->cpus || sched->ioprio || sched->policy || sched->priority || sched->reset_on_fork || sched->nice ||
+            table->records[i].personality)
+            return 10;
+    }
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 9;
     if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
@@ -175,7 +263,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) count += table->records[i].state != KERNEL_PID_FREE;
     snapshot_put_u32(out, count);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
-        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, &table->records[i], &table->programs[i]);
+        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, table, &table->records[i], &table->programs[i]);
     snapshot_put_u64(out, table->last_identity);
     if (version >= 4) {
         snapshot_put_u64(out, table->darwin_boot_salt[0]);
@@ -192,6 +280,12 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         snapshot_put_bytes(out, table->pid_namespaces, sizeof(table->pid_namespaces));
         snapshot_put_bytes(out, table->darwin_coalitions, sizeof(table->darwin_coalitions));
         snapshot_put_bytes(out, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+        for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+            const KernelDarwinSandboxPolicy *p = &table->darwin_sandbox_policies[i];
+            if (p->references && p->size && p->offset <= KERNEL_DARWIN_SANDBOX_POOL_BYTES &&
+                p->size <= KERNEL_DARWIN_SANDBOX_POOL_BYTES - p->offset)
+                snapshot_put_bytes(out, table->darwin_sandbox_pool + p->offset, p->size);
+        }
     }
     if (version >= 8) {
         uint32_t count = atomic_load_explicit(&table->darwin_container_count, memory_order_acquire);
@@ -200,6 +294,12 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
             snapshot_put_u32(out, table->darwin_containers[i].owner);
             snapshot_put_string(out, table->darwin_containers[i].path);
         }
+    }
+    if (version >= 11) put_user_namespace_limits(out, &table->user_namespaces);
+    if (version >= 13) { // the RLIMIT_NOFILE a process that set none has, the instance's, where given
+        snapshot_put_u8(out, table->nofile_given ? 1 : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[0] : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[1] : 0);
     }
 }
 
@@ -212,7 +312,8 @@ static void get_field(SnapshotReader *in, char *out, size_t capacity) {
     memcpy(out, text, strlen(text));
 }
 
-static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
+// More groups than the credentials keep become a list of `table`'s, which the record holds.
+static void get_credentials(SnapshotReader *in, KernelPidTable *table, KernelCredentials *cred) {
     uint32_t *ids[] = {&cred->uid, &cred->euid, &cred->suid, &cred->fsuid, &cred->gid, &cred->egid, &cred->sgid, &cred->fsgid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = snapshot_get_u32(in);
     uint64_t *caps[] = {&cred->cap_inheritable, &cred->cap_permitted, &cred->cap_effective, &cred->cap_bounding,
@@ -221,14 +322,30 @@ static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
     cred->securebits = snapshot_get_u32(in);
     cred->no_new_privs = snapshot_get_u8(in);
     cred->ngroups = snapshot_get_u32(in);
-    if (cred->ngroups > KERNEL_CRED_GROUPS) {
+    cred->group_list = 0;
+    if (cred->ngroups > KERNEL_NGROUPS_MAX || (size_t)cred->ngroups * 4 > in->size - in->position) {
         in->error = -LINUX_EINVAL;
         return;
     }
-    for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
+    if (cred->ngroups <= KERNEL_CRED_GROUPS_INLINE) {
+        for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
+        kernel_cred_sort_groups(cred->groups, cred->ngroups);
+        return;
+    }
+    uint32_t *groups = malloc((size_t)cred->ngroups * sizeof(*groups));
+    if (!groups) {
+        in->error = -LINUX_ENOMEM;
+        return;
+    }
+    for (uint32_t i = 0; i < cred->ngroups; ++i) groups[i] = snapshot_get_u32(in);
+    kernel_cred_sort_groups(groups, cred->ngroups);
+    if (!in->error && kernel_group_lists_add(&table->group_lists, groups, cred->ngroups, &cred->group_list))
+        in->error = -LINUX_ENOMEM;
+    free(groups);
 }
 
-static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *record, KernelPidProgram *program) {
+static void get_record(SnapshotReader *in, uint32_t version, KernelPidTable *table, KernelPidRecord *record,
+                       KernelPidProgram *program) {
     int32_t *ids[] = {&record->id, &record->tgid, &record->parent, &record->pgid, &record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = (int32_t)snapshot_get_u32(in);
     record->terminal = snapshot_get_u32(in);
@@ -242,7 +359,7 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
     record->start_ns = snapshot_get_u64(in);
     record->robust_list = snapshot_get_u64(in);
     get_field(in, record->comm, KERNEL_PID_COMM);
-    get_credentials(in, &record->cred);
+    get_credentials(in, table, &record->cred);
     get_field(in, program->exe, KERNEL_PID_EXE);
     program->cmdline_length = snapshot_get_u32(in);
     if (program->cmdline_length > KERNEL_PID_CMDLINE) {
@@ -289,6 +406,33 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
                 record->oom_score_adj = (int16_t)adj;
                 record->oom_score_adj_min = (int16_t)min;
+            }
+            if (version >= 10) {
+                KernelPidSched *sched = &record->sched;
+                sched->cpus = snapshot_get_u64(in);
+                sched->ioprio = snapshot_get_u16(in);
+                sched->policy = snapshot_get_u8(in);
+                sched->priority = snapshot_get_u8(in);
+                sched->reset_on_fork = snapshot_get_u8(in);
+                int nice = (int)snapshot_get_u8(in) - 20;
+                if (nice > 19 || sched->priority > 99 || sched->reset_on_fork > 1) in->error = -LINUX_EINVAL;
+                sched->nice = (int8_t)nice;
+                record->personality = snapshot_get_u32(in);
+            }
+            if (version >= 12) {
+                record->pdeath_signal = snapshot_get_u8(in);
+                if (record->pdeath_signal > KERNEL_PDEATH_SIGNAL_MAX) in->error = -LINUX_EINVAL;
+            }
+            if (version >= 13) {
+                uint32_t set = snapshot_get_u32(in);
+                if (set >> 16) in->error = -LINUX_EINVAL;
+                record->rlimits_set = set & 0xffffu;
+                for (unsigned resource = 0; resource < 16 && !in->error; ++resource) {
+                    if (!(set & (1u << resource))) continue;
+                    record->rlimits[resource][0] = snapshot_get_u64(in);
+                    record->rlimits[resource][1] = snapshot_get_u64(in);
+                    if (record->rlimits[resource][0] > record->rlimits[resource][1]) in->error = -LINUX_EINVAL;
+                }
             }
         } else {
             if (snapshot_more(in)) {
@@ -375,10 +519,10 @@ static void get_raw_record(SnapshotReader *in, const RawLayout *layout, KernelPi
     (void)snapshot_get_u32(in);
     for (uint32_t i = 0; i < RAW_GROUPS; ++i) {
         uint32_t group = snapshot_get_u32(in);
-        if (i < KERNEL_CRED_GROUPS) cred->groups[i] = group;
+        if (i < KERNEL_CRED_GROUPS_INLINE) cred->groups[i] = group;
     }
-    // The format's limit and the table's are equal today; each is checked so that either may change.
-    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS) in->error = -LINUX_EINVAL; // NOLINT(misc-redundant-expression)
+    // The format's limit and the credentials' own are equal today; each is checked so that either may change.
+    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS_INLINE) in->error = -LINUX_EINVAL; // NOLINT(misc-redundant-expression)
 }
 
 static void get_raw_program(SnapshotReader *in, KernelPidProgram *program) {
@@ -491,7 +635,7 @@ static int get_records(SnapshotReader *in, uint32_t version, KernelPidTable *tab
         if (snapshot_get_record(in, &in_record)) break;
         KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
         KernelPidProgram program = {0};
-        get_record(&in_record, version, &record, &program);
+        get_record(&in_record, version, table, &record, &program);
         if (in_record.error) {
             *why = "a record is damaged";
             return -LINUX_EINVAL;
@@ -552,6 +696,7 @@ static int get_user_namespaces(SnapshotReader *in, KernelPidTable *table) {
         ns.references = snapshot_get_u32(in);
         ns.parent_could_setfcap = snapshot_get_u8(in);
         ns.setgroups_allowed = snapshot_get_u8(in);
+        ns.max_user_namespaces = INT32_MAX; // version 11 says otherwise (get_user_namespace_limits)
         get_id_map(in, &ns.uid_map);
         get_id_map(in, &ns.gid_map);
         if (in->error || ns.id > last || ns.id <= store->last || kernel_userns_import(store, &ns)) return -LINUX_EINVAL;
@@ -584,6 +729,15 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         snapshot_get_bytes(in, table->pid_namespaces, sizeof(table->pid_namespaces));
         snapshot_get_bytes(in, table->darwin_coalitions, sizeof(table->darwin_coalitions));
         snapshot_get_bytes(in, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+        for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+            const KernelDarwinSandboxPolicy *p = &table->darwin_sandbox_policies[i];
+            if (!p->references || !p->size) continue;
+            if (p->offset > KERNEL_DARWIN_SANDBOX_POOL_BYTES || p->size > KERNEL_DARWIN_SANDBOX_POOL_BYTES - p->offset) {
+                in->error = -LINUX_EINVAL;
+                break;
+            }
+            snapshot_get_bytes(in, table->darwin_sandbox_pool + p->offset, p->size);
+        }
         uint32_t max_ns = 0;
         for (size_t ns = 0; ns < KERNEL_PID_NAMESPACES; ++ns)
             if (table->pid_namespaces[ns].id > max_ns) max_ns = table->pid_namespaces[ns].id;
@@ -608,6 +762,19 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         }
         if (error) *why = "invalid Darwin app container list";
         else atomic_store_explicit(&table->darwin_container_count, count, memory_order_release);
+    }
+    if (!error && version >= 11 && (error = get_user_namespace_limits(in, &table->user_namespaces)))
+        *why = "the user namespaces' limits are damaged";
+    if (!error && version >= 13) {
+        uint8_t given = snapshot_get_u8(in);
+        table->nofile[0] = snapshot_get_u64(in);
+        table->nofile[1] = snapshot_get_u64(in);
+        table->nofile_given = given;
+        if (in->error || given > 1 || table->nofile[0] > table->nofile[1] ||
+            (!given && (table->nofile[0] || table->nofile[1]))) {
+            *why = "its RLIMIT_NOFILE is damaged";
+            return -LINUX_EINVAL;
+        }
     }
     if (!error && snapshot_more(in)) {
         *why = "trailing bytes in process table";

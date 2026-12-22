@@ -43,6 +43,9 @@ void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const voi
 void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
+// Performs get/set/list/remove extended attribute operations on host descriptor `fd`,
+// hiding VMIA's internal `user.vmia.*` attributes from the guest.
+int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);
 
 // Unified POSIX multi-process snapshot description key & cross-host-process share_file helpers
 // (backed by Instance.snapshot_coord->shared_files[] and Instance.hold_handle/fetch_handle).
@@ -114,12 +117,38 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
 // and the fchmodat broker; an open file's times (futimens) go to the futimens
 // broker, which, as fchmod's, refuses a file on a read-only mount.
 void host_file_set_caged(int caged);
+// The worker opens no host path itself: its broker does (Linux without Landlock), and opens a
+// descriptor's file again for a magic link's reopen (KernelFileOps.reopen): `fn` takes the
+// descriptor and the host's open flags and returns a new descriptor, or -1 with errno.
+void host_file_set_reopen_broker(int (*fn)(int fd, int host_flags));
 void host_file_set_owner_broker(HostOwnerBroker broker);
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode));
 // A resolved path component. The broker never follows a final symlink. Returns -1 with errno on failure.
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow);
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));
+// A guest's extended attribute `attribute` (KXATTR_SET, _GET, _REMOVE; KXATTR_LIST lists the names,
+// `attribute` unused) of the file `name` in `dir`, as Linux's calls take value, size and flags
+// (KXATTR_CREATE, KXATTR_REPLACE). `name` NULL is the open file `dir` itself, by the f* calls alone
+// (EBADF for an O_PATH descriptor, as Linux's); "." is the file `dir` names, through its path where
+// it is an O_PATH descriptor. `name` is not followed when `nofollow`. host_xattr_at makes the call
+// itself; a caged worker, which has no attribute calls, has the broker make it (host/linux/broker.c,
+// BIO_XATTR), which never follows a name (the worker's walk has resolved its links) and refuses
+// vmia's own attributes (user.vmia.*). Return the size read or listed (0 for a write or a removal),
+// or -1 with errno.
+// vmia's own attributes (the owner record, the probe, Darwin's directory flags and storage labels)
+// are under this prefix: the guest never sees, sets or removes one.
+#define HOST_INTERNAL_XATTR_PREFIX "user.vmia."
+int host_xattr_is_internal(const char *name);
+typedef ssize_t (*HostXattrBroker)(int dir, const char *name, int nofollow, KernelXattrOperation op,
+                                   const char *attribute, void *value, size_t size, unsigned flags);
+ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                      void *value, size_t size, unsigned flags);
+void host_file_set_xattr_broker(HostXattrBroker broker);
+// host_xattr_at where this process may make it, or the broker: the size, or a negative Linux errno
+// (EOPNOTSUPP for a caged worker without the broker).
+int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags);
 // The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
 // reads the worker's /proc fdinfo: the cage opens no /proc path.
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));
@@ -133,6 +162,14 @@ int host_owner_write_fd(int fd, const KernelOwner *record);
 // The record of `name` in `dir`, a file this process has just made and nothing knows yet: in one call
 // where the host has setxattrat, else as host_owner_write_at.
 int host_owner_write_new(int dir, const char *name, const KernelOwner *record);
+// security.capability (core/task/cred.h) of `name` in `dir` ("." with an open file's descriptor):
+// kept in the file's owner record (core/fd/owner.h, version 3), never in the host's own attribute
+// of that name, which the host's kernel would act on. As an attribute call: KXATTR_GET, KXATTR_SET
+// (with KXATTR_CREATE or KXATTR_REPLACE) and KXATTR_REMOVE. host_owner_has_fcaps_at says whether
+// a list shows the name.
+int64_t host_owner_fcaps_at(int dir, const char *name, int nofollow, KernelXattrOperation op, void *value, size_t size,
+                            unsigned flags);
+int host_owner_has_fcaps_at(int dir, const char *name, int nofollow);
 // Whether this process may write the record of `name` in `dir` (core/fs/hostfs.h, may_record),
 // writing nothing: 0, or -LINUX_EACCES or -LINUX_EPERM where the host refuses this user,
 // -LINUX_EROFS on a read-only host mount, -LINUX_EOPNOTSUPP where it keeps no records, another

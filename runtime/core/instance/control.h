@@ -83,6 +83,10 @@ typedef struct {
     // ends (kernel_control_exited), with whatever holds the stream by then. Otherwise a negative
     // Linux errno with why in `message`, and no process. NULL when the host has no exec.
     int (*exec)(void *host, const ControlStream *stream, char *message, size_t capacity);
+    // `stop`: what the instance keeps for the next one before it ends (the translations it shared,
+    // refactor/30-persistent-translations.md), before the answer, so that an instance the client
+    // starts next finds it. NULL when it keeps nothing.
+    void (*keep)(void *host);
 } ControlHost;
 
 // In the instance: answers the one command of the client at `stream`.
@@ -90,9 +94,11 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host);
 
 // The same in two steps, for a host where the process that owns the endpoint is not the one that
 // can stop the guest (the Linux broker and the instance's first process): the owner takes the
-// command line off the stream, without its newline and however it waits for it, answers `stop`
-// itself (kernel_control_is_stop, kernel_control_answer), and hands the stream and the line to
-// the other, which goes on with kernel_control_serve_command.
+// command line off the stream, without its newline and however it waits for it, and hands the
+// stream and the line to the other, which goes on with kernel_control_serve_command. `stop` the
+// other carries out too, keeping what the instance keeps first; the owner ends the instance itself
+// should that not happen (kernel_control_is_stop): when it cannot hand the command over, or the
+// other does not end in time.
 // kernel_control_read_command is the plain way to take the line: it waits for the client, so it
 // is for an owner that gives each client a thread of its own. `line` holds CONTROL_LINE_BYTES.
 // Returns 0, or a negative Linux errno (-LINUX_EMSGSIZE for a line that is too long).

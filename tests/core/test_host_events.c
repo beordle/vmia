@@ -240,7 +240,7 @@ int main(void) {
 
     KernelInstanceShared *shared = test_instance_map();
     if (!shared) return check_result();
-    KernelLocalInstance instance;
+    KernelLocalInstance instance = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&instance, shared, 1, NULL, NULL, NULL), 0);
     instance.processes.self = process.pid = 1;
     process.instance = &instance.instance;

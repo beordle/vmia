@@ -75,6 +75,12 @@ static int64_t syscall_value(const GuestContext *regs) { return (int64_t)regs->x
 
 static void syscall_return(GuestContext *regs, int64_t value) { regs->x[0] = (uint64_t)value; }
 
+// Linux's arm64 reads the first from orig_x0, the call's first argument (x0 holds its result), which
+// args[0] holds already.
+static void syscall_arguments(const GuestContext *regs, uint64_t args[6]) {
+    for (int i = 1; i < 6; ++i) args[i] = regs->x[i];
+}
+
 // x8 still holds the number: only x0, the result, changed.
 static void syscall_restart(GuestContext *regs, uint64_t number) {
     (void)number;
@@ -109,10 +115,10 @@ static GuestRestart restart_kind(uint64_t number) {
         return GUEST_RESTART_NEVER;
     // fcntl, ioctl, flock, openat, read, write, readv, writev, pread64, pwrite64, preadv, pwritev,
     // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg,
-    // truncate
+    // truncate, mq_timedsend, mq_timedreceive
     case 25: case 29: case 32: case 56: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70:
     case 95: case 98: case 202: case 203: case 206: case 207: case 211: case 212: case 242: case 243: case 260: case 269:
-    case 45:
+    case 45: case 182: case 183:
         return GUEST_RESTART_SA_RESTART;
     default:
         return GUEST_RESTART_NO_HANDLER; // ppoll, pselect6, nanosleep, epoll_pwait, rt_sigsuspend, ...
@@ -242,6 +248,7 @@ const GuestAbi guest_abi_aarch64 = {
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
+    .syscall_arguments = syscall_arguments,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
     .context_save = context_save,

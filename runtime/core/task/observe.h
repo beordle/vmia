@@ -23,8 +23,9 @@ enum {
     KERNEL_WORK_REFRESH = KERNEL_PID_WORK_NEW, // look again at everything below
     KERNEL_WORK_SECCOMP = 1u << 1,             // a seccomp filter sees each call (kernel_seccomp_check)
     KERNEL_WORK_PERF = 1u << 2,                // perf events count the thread, or its process maps rings
-    KERNEL_WORK_TRACE = 1u << 3,               // --trace prints each call (linux_trace_syscall)
+    KERNEL_WORK_TRACE = 1u << 3,               // --trace prints each call (linux_trace_syscall), syscall-stats counts it
     KERNEL_WORK_PTRACE = 1u << 4,              // a tracer traces the thread (kernel_ptrace_syscall_enter)
+    KERNEL_WORK_SYSCALL_USER_DISPATCH = 1u << 5, // Syscall User Dispatch is on (kernel_syscall_user_dispatch_check)
     // Signals wait in the process table for the thread's process (kernel_ptable_queue_signal): the
     // thread takes them as its call ends (kernel_syscall_exit), so that what the sender did after
     // sending does not reach it first. Added by any sender, like KERNEL_WORK_REFRESH; cleared by the

@@ -125,8 +125,9 @@ typedef enum {
     IR_TRAP_ILLEGAL,       // an instruction the guest's CPU does not have (also its CPU model's: SIGILL)
     IR_TRAP_UNIMPLEMENTED, // one the front end does not translate yet: the guest sees SIGILL, the engine may say which
     IR_TRAP_DIVIDE,        // integer division by zero or overflow
-    IR_TRAP_BREAKPOINT,    // a breakpoint instruction; the trap's pc is the next instruction's
-    IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n)
+    IR_TRAP_BREAKPOINT,    // a breakpoint or other interrupt the instruction raises after it; the trap's pc is the
+                           // next instruction's, info names it (x86: the vector, 3, 4 or 1; AArch64: BRK's immediate)
+    IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n); info is its error code
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
     IR_TRAP_COUNT,
@@ -181,6 +182,7 @@ enum {
     // compute the cold values before k and apply each cold PUT before k whose killer is not
     // before k (ir_op_cold_put_applies).
     IR_OP_COLD = 1,
+    IR_OP_PC_REL = 2, // IR_CONST holds a guest PC/RIP-relative address; PIC back ends add pc_delta
 };
 
 typedef enum {
@@ -261,6 +263,9 @@ typedef struct IrGuest {
     // Optional 16-byte-aligned hot V128 offsets kept in host vector registers across chained JIT blocks.
     uint16_t vpinned_offsets[8];
     uint8_t vpinned_count;
+    // Optional guest stack/frame pointer offsets (e.g. RSP/RBP or SP/X29) routed to the stack superpage lane.
+    uint16_t stack_offsets[2];
+    uint8_t stack_offset_count;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };

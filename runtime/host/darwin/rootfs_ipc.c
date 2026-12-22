@@ -2,6 +2,7 @@
 // the launcher's answers.
 
 #include "rootfs.h"
+#include "../posix/direct_channel.h"
 #include "../posix/ipc.h"
 #include "instance_jobs.h"
 #include "host/posix/errno_map.h"
@@ -12,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -31,6 +33,7 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner;
     int32_t stage;
+    uint32_t xattr_size;
 } RootfsPacket;
 
 typedef struct {
@@ -46,60 +49,8 @@ typedef struct {
     RootfsMessage message;
 } RootfsFrame;
 
-typedef struct {
-    uint32_t pad, length;
-    RootfsReply reply;
-} RootfsReplyFrame;
-
 _Static_assert(offsetof(RootfsFrame, message) == offsetof(RootfsFrame, length) + sizeof(uint32_t),
                "direct frame length must immediately precede the packet");
-_Static_assert(offsetof(RootfsReplyFrame, reply) == offsetof(RootfsReplyFrame, length) + sizeof(uint32_t),
-               "direct reply length must immediately precede the reply");
-
-static size_t rootfs_reply_size(uint32_t query, uint32_t mode, const RootfsReply *r) {
-    const size_t hdr = offsetof(RootfsReply, stat);
-    if (r->error) return hdr;
-    if (query == ROOTFS_LIST_SMALL || query == ROOTFS_GETXATTR ||
-        query == ROOTFS_GETXATTR_FD || query == ROOTFS_LISTXATTR) {
-        if (r->outcome > 0 && (size_t)r->outcome <= sizeof(r->records))
-            return offsetof(RootfsReply, records) + (size_t)r->outcome;
-        return offsetof(RootfsReply, xattr_size) + sizeof(r->xattr_size);
-    }
-    if (r->outcome == KERNEL_FS_LINK || r->outcome == KERNEL_FS_RAW_LINK)
-        return offsetof(RootfsReply, path) + strnlen(r->path, sizeof(r->path) - 1) + 1;
-    if (r->outcome) return hdr;
-    switch (query) {
-    case ROOTFS_STAT:
-    case ROOTFS_STAT_WHOLE:
-    case ROOTFS_LOOKUP:
-    case ROOTFS_OVERLAY_OPEN_DIR:
-        return offsetof(RootfsReply, stat) + sizeof(r->stat);
-    case ROOTFS_OVERLAY_OPEN_READ:
-        return (r->layer & ROOTFS_LAYER_OPENED) ? hdr : offsetof(RootfsReply, stat) + sizeof(r->stat);
-    case ROOTFS_OVERLAY_STAT:
-        return (mode & ROOTFS_TREE_VOLUME) ? offsetof(RootfsReply, volume) + sizeof(r->volume)
-                                           : offsetof(RootfsReply, stat) + sizeof(r->stat);
-    case ROOTFS_STATFS:
-        return offsetof(RootfsReply, statfs) + sizeof(r->statfs);
-    case ROOTFS_READLINK:
-    case ROOTFS_DESCRIBE:
-        return offsetof(RootfsReply, path) + strnlen(r->path, sizeof(r->path) - 1) + 1;
-    case ROOTFS_RECORD_READ:
-    case ROOTFS_RECORD_FD:
-        return offsetof(RootfsReply, record) + sizeof(r->record);
-    case ROOTFS_ROOT_DEVICE_STATUS:
-        return offsetof(RootfsReply, root_device_status) + sizeof(r->root_device_status);
-    case ROOTFS_MEASURE_PLATFORM_CODE:
-        return offsetof(RootfsReply, code_digest) + sizeof(r->code_digest);
-    case ROOTFS_MOUNTS:
-    case ROOTFS_GETXATTR:
-    case ROOTFS_GETXATTR_FD:
-    case ROOTFS_LISTXATTR:
-        return sizeof(*r);
-    default:
-        return hdr;
-    }
-}
 
 int rootfs_host_error(int error) {
     error = -error;
@@ -148,98 +99,37 @@ int rootfs_read_payload(int fd, void *buffer, size_t size) {
     return 0;
 }
 
-// ---- The worker's side --------------------------------------------------------------------------
-
-static _Thread_local struct {
-    int fd;
-    int channel;
-    pid_t pid;
-    int disabled;
-} rootfs_direct = {.fd = -1};
-
-// One key for the lifetime of the host, one stream per calling thread.
-// The descriptor belongs to this thread even when pthread_exit ends it.
-static pthread_once_t direct_once = PTHREAD_ONCE_INIT;
-static pthread_key_t direct_key;
-static int direct_key_error;
-
-static void direct_close(void *value) { close((int)((uintptr_t)value - 1)); }
-
-static void direct_init(void) { direct_key_error = pthread_key_create(&direct_key, direct_close); }
-
-static void direct_reset(void) {
-    pthread_setspecific(direct_key, NULL);
-    close(rootfs_direct.fd);
-    rootfs_direct.fd = -1;
+int rootfs_payload_file(const void *buffer, size_t size) {
+    FILE *output = tmpfile();
+    if (!output) return -1;
+    int fd = -1, err = errno;
+    if (size && fwrite(buffer, 1, size, output) != size) {
+        err = EIO;
+    } else if (fflush(output) || (fd = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0) {
+        err = errno;
+    }
+    fclose(output);
+    if (fd < 0) errno = err;
+    return fd;
 }
 
+// ---- The worker's side --------------------------------------------------------------------------
+
+static _Thread_local PosixDirectClient rootfs_direct = {.fd = -1};
+
+static void direct_reset(void) { posix_direct_reset(&rootfs_direct); }
+
 static int stream_write_all(int fd, const void *buf, size_t size, const int *fds, size_t fd_count) {
-    const unsigned char *p = buf;
-    size_t sent_total = 0;
-    while (sent_total < size) {
-        ssize_t n = ipc_send_some(fd, p + sent_total, size - sent_total,
-                                  sent_total == 0 ? fds : NULL, sent_total == 0 ? fd_count : 0, 0);
-        if (n <= 0) return -1;
-        sent_total += (size_t)n;
-    }
-    return 0;
+    return posix_direct_write_all(fd, buf, size, fds, fd_count);
 }
 
 static int stream_read_all(int fd, void *buf, size_t size, int *fds, size_t fd_cap, size_t *fd_count) {
-    unsigned char *p = buf;
-    size_t got_total = 0;
-    if (fd_count) *fd_count = 0;
-    while (got_total < size) {
-        size_t c = 0;
-        ssize_t n = ipc_receive(fd, p + got_total, size - got_total,
-                                (got_total == 0 && fds) ? fds : NULL, (got_total == 0 && fds) ? fd_cap : 0, &c, 0);
-        if (n <= 0) return n == 0 ? -2 : -1;
-        if (got_total == 0 && fd_count) *fd_count = c;
-        got_total += (size_t)n;
-    }
-    return 0;
+    return posix_direct_read_all(fd, buf, size, fds, fd_cap, fd_count);
 }
 
 static int rootfs_ensure_direct(int channel) {
-    pid_t pid = getpid();
-    if (rootfs_direct.fd >= 0) {
-        if (rootfs_direct.pid == pid && rootfs_direct.channel == channel) return rootfs_direct.fd;
-        direct_reset();
-        rootfs_direct.disabled = 0;
-    }
-    if (rootfs_direct.disabled && rootfs_direct.pid == pid && rootfs_direct.channel == channel) return -1;
-    rootfs_direct.pid = pid;
-    rootfs_direct.channel = channel;
-
-    pthread_once(&direct_once, direct_init);
-    if (direct_key_error) return -1;
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
-        rootfs_direct.disabled = 1;
-        return -1;
-    }
-    fcntl(pair[0], F_SETFD, FD_CLOEXEC);
-    fcntl(pair[1], F_SETFD, FD_CLOEXEC);
     uint32_t magic = ROOTFS_ATTACH_MAGIC;
-    int err = ipc_send(channel, &magic, sizeof(magic), &pair[1], 1, 0);
-    if (err != 0) {
-        close(pair[1]);
-        close(pair[0]);
-        rootfs_direct.disabled = 1;
-        return -1;
-    }
-    // Keep pair[1] open until the broker acknowledges receipt so macOS XNU's unp_gc()
-    // cannot reap an in-flight SCM_RIGHTS stream socket under concurrent load.
-    uint32_t ack = 1;
-    int ar = stream_read_all(pair[0], &ack, sizeof(ack), NULL, 0, NULL);
-    close(pair[1]);
-    if (ar != 0 || ack != 0 || pthread_setspecific(direct_key, (void *)((uintptr_t)pair[0] + 1))) {
-        close(pair[0]);
-        rootfs_direct.disabled = 1;
-        return -1;
-    }
-    rootfs_direct.fd = pair[0];
-    return pair[0];
+    return posix_direct_ensure(&rootfs_direct, channel, &magic, sizeof(magic));
 }
 
 int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
@@ -250,15 +140,16 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     const char *other = request->paths[1] ? request->paths[1] : "";
     size_t first_length = strlen(path) + 1, next_length = strlen(other) + 1;
     if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return linux_errno_from_posix(ENAMETOOLONG);
-    RootfsFrame frame;
-    frame.message.header = (RootfsPacket){
+    if (request->xattr_size > KXATTR_VALUE_MAX) return linux_errno_from_posix(E2BIG);
+    RootfsFrame frame = {.message.header = {
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
         .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
         .times = {request->times[0], request->times[1]},
         .owner = request->owner, .stage = request->stage,
-    };
+        .xattr_size = (uint32_t)request->xattr_size,
+    }};
     int fds[4];
     size_t count = 0;
     for (int i = 0; i < 2; ++i)
@@ -266,17 +157,33 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
             frame.message.header.node_fds |= 1u << i;
             fds[count++] = request->nodes[i].fd;
         }
-    int pipe_fd = -1;
+    int pipe_fd = -1, xattr_fd = -1;
     size_t length = first_length + next_length;
     size_t bytes = sizeof(frame.message.header);
     if (length <= sizeof(frame.message.paths)) {
         memcpy(frame.message.paths, path, first_length);
         memcpy(frame.message.paths + first_length, other, next_length);
         bytes += length;
+        if (request->xattr_size && length + request->xattr_size <= sizeof(frame.message.paths)) {
+            memcpy(frame.message.paths + length, request->xattr_value, request->xattr_size);
+            bytes += request->xattr_size;
+        } else if (request->xattr_size) {
+            xattr_fd = rootfs_payload_file(request->xattr_value, request->xattr_size);
+            if (xattr_fd < 0) return linux_errno_from_posix(errno);
+            fds[count++] = xattr_fd;
+        }
     } else {
         pipe_fd = rootfs_payload_pipe(path, first_length, other, next_length);
         if (pipe_fd < 0) return linux_errno_from_posix(errno);
         fds[count++] = pipe_fd;
+        if (request->xattr_size) {
+            xattr_fd = rootfs_payload_file(request->xattr_value, request->xattr_size);
+            if (xattr_fd < 0) {
+                close(pipe_fd);
+                return linux_errno_from_posix(errno);
+            }
+            fds[count++] = xattr_fd;
+        }
     }
     int direct = rootfs_ensure_direct(channel);
     int result = -1;
@@ -285,32 +192,8 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         frame.length = (uint32_t)bytes;
         const unsigned char *start = (const unsigned char *)&frame + offsetof(RootfsFrame, length);
         if (stream_write_all(direct, start, sizeof(frame.length) + bytes, fds, count) == 0) {
-            RootfsReplyFrame rframe;
-            unsigned char *rstart = (unsigned char *)&rframe + offsetof(RootfsReplyFrame, length);
             size_t rcount = 0;
-            ssize_t head = ipc_receive(direct, rstart, sizeof(rframe.length) + sizeof(rframe.reply), file, 1, &rcount, 0);
-            int rok = 0;
-            if (head > 0) {
-                size_t got = (size_t)head;
-                if (got < sizeof(rframe.length)) {
-                    if (stream_read_all(direct, rstart + got, sizeof(rframe.length) - got, NULL, 0, NULL) == 0)
-                        got = sizeof(rframe.length);
-                    else
-                        got = 0;
-                }
-                if (got >= sizeof(rframe.length)) {
-                    size_t rlen = rframe.length;
-                    size_t have = got - sizeof(rframe.length);
-                    if (rlen >= offsetof(RootfsReply, stat) && rlen <= sizeof(rframe.reply) && have <= rlen) {
-                        if (have == rlen ||
-                            stream_read_all(direct, rstart + got, rlen - have, NULL, 0, NULL) == 0) {
-                            memcpy(reply, &rframe.reply, rlen);
-                            rok = 1;
-                        }
-                    }
-                }
-            }
-            if (rok) {
+            if (stream_read_all(direct, reply, sizeof(*reply), file, 1, &rcount) == 0) {
                 result = 0;
             } else {
                 error = EIO;
@@ -327,6 +210,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         error = errno;
     }
     if (pipe_fd >= 0) close(pipe_fd);
+    if (xattr_fd >= 0) close(xattr_fd);
     if (result) return linux_errno_from_posix(error);
     if (reply->error && *file >= 0) {
         close(*file);
@@ -340,29 +224,68 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
 // The request in `message`, with its paths in `storage` when they came through a pipe. `fds`
 // starts with the reply channel. Returns 0 or a host errno.
 static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds, size_t count,
-                  char storage[2 * ROOTFS_PATH_MAX], RootfsRequest *request) {
+                  char storage[2 * ROOTFS_PATH_MAX], RootfsRequest *request, void **xattr_alloc) {
+    *xattr_alloc = NULL;
     const RootfsPacket *packet = &message->header;
     unsigned query = packet->query;
-    if (query >= ROOTFS_QUERY_COUNT || (packet->node_fds & ~3u)) return EINVAL;
+    if (query >= ROOTFS_QUERY_COUNT || (packet->node_fds & ~3u) || packet->xattr_size > KXATTR_VALUE_MAX) return EINVAL;
     size_t first = packet->lengths[0], second = packet->lengths[1];
     if (!first || first > ROOTFS_PATH_MAX || !second || second > ROOTFS_PATH_MAX) return EINVAL;
     size_t total = first + second;
     const char *payload = message->paths;
+    const void *xattr_val = NULL;
+    if (packet->xattr_size && (total > sizeof(message->paths) || total + packet->xattr_size > sizeof(message->paths))) {
+        if (count < 2) return EINVAL;
+        int xfd = fds[--count];
+        void *buf = malloc(packet->xattr_size);
+        if (!buf) return ENOMEM;
+        size_t got = 0;
+        while (got < packet->xattr_size) {
+            ssize_t n = pread(xfd, (char *)buf + got, packet->xattr_size - got, (off_t)got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                int err = n < 0 ? errno : EIO;
+                free(buf);
+                return err;
+            }
+            got += (size_t)n;
+        }
+        *xattr_alloc = buf;
+        xattr_val = buf;
+    }
     if (total <= sizeof(message->paths)) {
-        if (bytes != sizeof(*packet) + total) return EINVAL;
+        size_t inline_x = (!xattr_val && packet->xattr_size) ? packet->xattr_size : 0;
+        if (bytes != sizeof(*packet) + total + inline_x) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EINVAL;
+        }
+        if (inline_x) xattr_val = message->paths + total;
     } else {
-        if (bytes != sizeof(*packet) || count < 2) return EINVAL;
+        if (bytes != sizeof(*packet) || count < 2) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EINVAL;
+        }
         int error = rootfs_read_payload(fds[--count], storage, total);
-        if (error) return error;
+        if (error) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return error;
+        }
         payload = storage;
     }
     if (payload[first - 1] || payload[total - 1] || memchr(payload, 0, first - 1) ||
-        memchr(payload + first, 0, second - 1))
+        memchr(payload + first, 0, second - 1)) {
+        free(*xattr_alloc);
+        *xattr_alloc = NULL;
         return EINVAL;
+    }
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
                                .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
                                .times = {packet->times[0], packet->times[1]},
-                               .owner = packet->owner, .stage = packet->stage};
+                               .owner = packet->owner, .stage = packet->stage,
+                               .xattr_value = xattr_val, .xattr_size = packet->xattr_size};
     size_t used = 1;
     // Only two-path queries (and ROOTFS_SETXATTR's payload pipe) take a second fd.
     int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK || query == ROOTFS_SETXATTR ? 2
@@ -370,25 +293,36 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
     for (int i = 0; i < 2; ++i) {
         request->nodes[i] = (RootfsNode){.fd = -1, .mount = packet->mounts[i]};
         if (i >= nodes) {
-            if (packet->node_fds & (1u << i)) return EINVAL;
+            if (packet->node_fds & (1u << i)) goto eacces_einval;
             continue;
         }
         if (packet->node_fds & (1u << i)) {
-            if (used == count) return EINVAL;
+            if (used == count) goto eacces_einval;
             request->nodes[i].fd = fds[used++];
         }
-        if (!(query == ROOTFS_SETXATTR && i == 1) && rootfs_check_node(fs, request->nodes[i])) return EACCES;
+        if (!(query == ROOTFS_SETXATTR && i == 1) && rootfs_check_node(fs, request->nodes[i])) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EACCES;
+        }
     }
-    return used == count ? 0 : EINVAL;
+    if (used != count) goto eacces_einval;
+    return 0;
+eacces_einval:
+    free(*xattr_alloc);
+    *xattr_alloc = NULL;
+    return EINVAL;
 }
 
 static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds, size_t count,
                     RootfsReply *reply, int *file) {
     char storage[2 * ROOTFS_PATH_MAX];
     RootfsRequest request;
-    int error = unpack(fs, message, bytes, fds, count, storage, &request);
+    void *xattr_alloc = NULL;
+    int error = unpack(fs, message, bytes, fds, count, storage, &request, &xattr_alloc);
     if (error) return linux_errno_from_posix(error);
     if (request.query == ROOTFS_MOUNTS) {
+        free(xattr_alloc);
         reply->mounts.count = fs->count;
         if (request.flags < fs->count) {
             reply->mounts.flags = fs->mounts[request.flags].flags;
@@ -404,7 +338,9 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
         reply->mounts.boot_code = fs->boot_code;
         return 0;
     }
-    return -rootfs_answer(fs, &request, reply, file);
+    int rc = -rootfs_answer(fs, &request, reply, file);
+    free(xattr_alloc);
+    return rc;
 }
 
 int rootfs_serve_direct(const Rootfs *fs, int channel) {
@@ -434,18 +370,11 @@ int rootfs_serve_direct(const Rootfs *fs, int channel) {
     int all_fds[5];
     all_fds[0] = channel;
     for (size_t i = 0; i < count; ++i) all_fds[1 + i] = fds[i];
-    RootfsReplyFrame rframe;
-    rframe.reply.error = 0;
-    rframe.reply.outcome = 0;
-    rframe.reply.layer = 0;
-    if (frame.message.header.query == ROOTFS_MOUNTS) memset(&rframe.reply.mounts, 0, sizeof(rframe.reply.mounts));
+    RootfsReply reply = {0};
     int file = -1;
-    rframe.reply.error = frame.message.header.magic == ROOTFS_REQUEST_MAGIC
-        ? received(fs, &frame.message, frame.length, all_fds, 1 + count, &rframe.reply, &file) : EINVAL;
-    size_t rlen = rootfs_reply_size(frame.message.header.query, frame.message.header.mode, &rframe.reply);
-    rframe.length = (uint32_t)rlen;
-    const unsigned char *rstart = (const unsigned char *)&rframe + offsetof(RootfsReplyFrame, length);
-    stream_write_all(channel, rstart, sizeof(rframe.length) + rlen, &file, file >= 0 ? 1 : 0);
+    reply.error = frame.message.header.magic == ROOTFS_REQUEST_MAGIC
+        ? received(fs, &frame.message, frame.length, all_fds, 1 + count, &reply, &file) : EINVAL;
+    stream_write_all(channel, &reply, sizeof(reply), &file, file >= 0 ? 1 : 0);
     if (file >= 0) close(file);
     for (size_t i = 0; i < count; ++i) close(fds[i]);
     return 1;

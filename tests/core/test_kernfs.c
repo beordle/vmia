@@ -63,6 +63,7 @@ static int64_t try_open(const char *path, int dir_required, uint64_t kflags, uin
     const KernelMount *mount = resolved.mount;
     error = mount->ops->open ? mount->ops->open(mount->fs, resolved.node, resolved.rest, kflags, mode, NULL, &opened)
                              : -LINUX_EPERM;
+    if (!error) kernel_path_stamp(&resolved, &opened.resource); // as the kernel's open does
     kernel_path_release(&resolved);
     return error ? error : kernel_files_install(files.table, &opened, kflags);
 }
@@ -227,7 +228,19 @@ static void check_procfs(GuestFdTable *table) {
     CHECK(length > 0);
     buffer[length > 0 ? length : 0] = 0;
     CHECK(strstr(buffer, "Name:\tapp\n") && strstr(buffer, "Pid:\t42\n"));
-    CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+    // Root's 0444 file: CAP_DAC_OVERRIDE lets root open it for writing, as Linux does, and the
+    // write is EINVAL; another user's open is EACCES.
+    int writer = (int)try_open("/proc/self/status", 0, KOPEN_WRONLY, 0);
+    CHECK(writer >= 0);
+    CHECK_EQ(write_fd(table, writer, "x"), -LINUX_EINVAL);
+    guest_fd_close(table, writer);
+    {
+        KernelTask *self = kernel_current;
+        KernelTask user = {.process = self->process, .has_cred = 1, .cred = kernel_cred_make(1000, 1000)};
+        kernel_current = &user;
+        CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+        kernel_current = self;
+    }
 
     int cmdline = (int)try_open("/proc/self/cmdline", 0, KOPEN_RDONLY, 0);
     CHECK_EQ(read_fd(table, cmdline, buffer, sizeof(buffer)), 9);
@@ -318,7 +331,7 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(kernel_ptable_add_process(&processes, 43, 42, 17, 0, 0, NULL), 43);
     char *argv[] = {"sleep", "30", NULL};
     CHECK_EQ(kernel_ptable_set_program(&processes, 43, "/bin/sleep", "/bin/busybox", 2, argv, NULL), 0);
-    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0);
+    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0, 0);
     CHECK(thread > 0);
     CHECK_EQ(kernel_ptable_add_process(&processes, 45, 42, 17, 0, 0, NULL), 45);
     kernel_ptable_exit(&processes, 45, 3 << 8);
@@ -335,10 +348,16 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     int error;
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
+    read_path(table, "/proc/43/syscall", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "running\n"));
     uint32_t slot = 0;
-    kernel_ptable_set_sleeping(&processes, 43, &slot, 1);
+    const KernelPidSleepCall nanosleep = {.number = 35, .args = {0x1000, 0}, .sp = 0x7ff0, .pc = 0x401234};
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 1, &nanosleep);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) S 42 42 42 0 -1 ", 27));
+    // The call it sleeps in, as it published it (/proc/PID/syscall, Linux's proc_pid_syscall).
+    read_path(table, "/proc/43/syscall", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "35 0x1000 0x0 0x0 0x0 0x0 0x0 0x7ff0 0x401234\n"));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
     CHECK(strstr(buffer, "Name:\tsleep\n") && strstr(buffer, "PPid:\t42\n") && strstr(buffer, "Threads:\t2\n"));
     CHECK(!strstr(buffer, "VmSize")); // its memory is not this process's to tell
@@ -348,14 +367,24 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!strcmp(buffer, "sleep\n"));
     CHECK_EQ(try_readlink("/proc/43/exe", buffer, sizeof(buffer)), 12);
     CHECK(!memcmp(buffer, "/bin/busybox", 12));
-    // What lives in the other process's memory: EACCES, as for a process that is not dumpable.
+    // What lives in the other process's memory and file table that process renders itself, asked
+    // through its relay (kernel_remote_proc_file): there is none here (gVisor's proc_test covers
+    // it, check U). Before asking, ptrace's READ_FSCREDS check, below for another user.
+    // Its descriptors are shown to a process ptrace lets look (READ_FSCREDS), by asking it; not to
+    // another user's process without CAP_SYS_PTRACE (check L's proc-other-fd lists a live one's).
+    KernelCredentials other_user = kernel_cred_make(4000, 4000);
+    CHECK_EQ(kernel_ptable_set_cred(&processes, 43, &other_user), 0);
+    KernelTask *caller = kernel_current;
+    KernelTask stranger = {.process = caller->process, .has_cred = 1, .cred = kernel_cred_make(1000, 1000)};
+    kernel_current = &stranger;
+    CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
+    CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
     read_path(table, "/proc/43/environ", buffer, sizeof(buffer), &error);
     CHECK_EQ(error, -LINUX_EACCES);
     read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
     CHECK_EQ(error, -LINUX_EACCES);
-    CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
-    CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
+    kernel_current = caller;
     KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/43/cwd", 1, &status), 0); // the link is there to see
     CHECK_EQ(status.mode, 0120777u);
@@ -375,11 +404,16 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     snprintf(expected, sizeof(expected), "%d (sleep) R 42 ", thread);
     CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
     uint32_t thread_slot = KERNEL_PID_SLOTS + 1; // not looked for yet: it searches
-    kernel_ptable_set_sleeping(&processes, thread, &thread_slot, 1);
+    kernel_ptable_set_sleeping(&processes, thread, &thread_slot, 1, NULL);
     read_path(table, path, buffer, sizeof(buffer), &error);
     snprintf(expected, sizeof(expected), "%d (sleep) S 42 ", thread);
     CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
-    kernel_ptable_set_sleeping(&processes, 43, &slot, 0);
+    // A sleep outside a known call: -1 and no registers.
+    snprintf(path, sizeof(path), "/proc/43/task/%d/syscall", thread);
+    read_path(table, path, buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "-1 0x0 0x0\n"));
+    snprintf(path, sizeof(path), "/proc/43/task/%d/stat", thread);
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 0, NULL);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
     snprintf(path, sizeof(path), "/proc/43/task/%d/task", thread);

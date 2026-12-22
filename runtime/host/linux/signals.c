@@ -242,6 +242,7 @@ static void default_action(int signal) {
 
 // Ends the process as Linux does when execve fails after the old program is gone.
 _Noreturn void linux_signals_die(int signal) {
+    kernel_ptable_exit_begin(NULL);
     default_action(signal);
     _exit(128 + signal);
 }

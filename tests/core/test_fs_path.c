@@ -49,12 +49,19 @@ static const KernelFsOps fake_ops = {
 static void close_fake(void *object) { free(object); }
 static const KernelFileOps fake_file_ops = {.close = close_fake};
 
-// An open directory of `fs` at `path`, as a descriptor.
-static int open_dir(GuestFdTable *table, FakeFs *fs, const char *path) {
+// An open directory of `fs` at `path`, as a descriptor, opened through the mount of `fs` in
+// `files`, as the kernel's open records it (GuestFdResource.mount_id, kernel_path_stamp).
+static int open_dir(const KernelFiles *files, GuestFdTable *table, FakeFs *fs, const char *path) {
     FakeDir *dir = calloc(1, sizeof(*dir));
     dir->fs = fs;
     strcpy(dir->path, path);
-    return guest_fd_add(table, (GuestFdResource){.metadata = dir, .kind = GUEST_FILE_KERNEL, .ops = &fake_file_ops}, 0);
+    uint32_t mount_id = 0;
+    for (unsigned i = 0; i < files->fs->mount_count; ++i)
+        if (files->fs->mounts[i].fs == fs) mount_id = files->fs->mounts[i].mountinfo_id;
+    return guest_fd_add(table,
+                        (GuestFdResource){.metadata = dir, .kind = GUEST_FILE_KERNEL, .ops = &fake_file_ops,
+                                          .mount_id = mount_id},
+                        0);
 }
 
 static const char *node_path(KernelFsNode node) {
@@ -496,7 +503,7 @@ int main(void) {
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "dev/shm/y", 0, "shm", "/", "y", 0));
 
     // A working directory inside the root file system.
-    int home = open_dir(&table, &root, "/home");
+    int home = open_dir(&files, &table, &root, "/home");
     KernelFsNode home_node;
     CHECK_EQ(fake_node_of(&root, guest_fd_get(&table, home), &home_node), 0);
     files.fs->cwd.node = home_node;
@@ -510,12 +517,12 @@ int main(void) {
 
     // Relative to a directory descriptor: its node is used while the path stays below it, and
     // released either way.
-    int usr = open_dir(&table, &root, "/usr");
+    int usr = open_dir(&files, &table, &root, "/usr");
     root.released = 0;
     CHECK(resolves(&files, usr, "lib/x.so", 0, "root", "/usr", "lib/x.so", 0));
     CHECK(resolves(&files, usr, "../proc/self", 0, "proc", "/", "self", 0));
     CHECK_EQ(root.released, 2);
-    int shm_dir = open_dir(&table, &shm, "/sub");
+    int shm_dir = open_dir(&files, &table, &shm, "/sub");
     CHECK(resolves(&files, shm_dir, "f", 0, "shm", "/sub", "f", 0));
     CHECK(resolves(&files, shm_dir, "../..", 0, "dev", "/", "", 0));
 
@@ -549,7 +556,7 @@ int main(void) {
     KernelFiles child;
     CHECK_EQ(kernel_files_inherit(&files, &child, &child_table, 1), 0);
     CHECK(fails(&child, usr, "x", 0, -LINUX_EBADF));
-    int child_dir = open_dir(&child_table, &root, "/usr");
+    int child_dir = open_dir(&child, &child_table, &root, "/usr");
     CHECK_EQ(kernel_files_fchdir(&child, child_dir), 0);
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "x", 0, "root", "/usr", "x", 0));
     int released = root.released;

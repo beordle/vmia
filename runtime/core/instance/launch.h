@@ -97,6 +97,11 @@ typedef enum { INSTANCE_PATH_NONE, INSTANCE_PATH_FILE, INSTANCE_PATH_DIRECTORY }
 InstancePathKind instance_path_kind(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
+// The same for a directory that is a guest's `/` (the default environment's upper layer, whose
+// attributes overlayfs shows as the root's): readable and searchable by every guest user, 0755
+// where the host keeps modes, while the state directory above it stays private to this user. One
+// that an earlier vmia made 0700 becomes 0755: no one chose that mode for `/`.
+int instance_make_guest_root(const char *path);
 // Calls `each` with each entry name (excluding "." and "..") in `directory`. Returns 0 when
 // `directory` does not exist; INSTANCE_FAILED with why on stderr on read error.
 int instance_list_dir(const char *directory, void (*each)(const char *name, void *context), void *context);

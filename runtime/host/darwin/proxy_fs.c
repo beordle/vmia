@@ -156,9 +156,34 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
 }
 
-static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value,
+                                const char *label) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {
+        .query = ROOTFS_SET_DIR_ATTRIBUTE,
+        .nodes = {node_at(fs, dir), {-1, fs->mount}},
+        .paths = {"", label ? label : ""},
+        .flags = value,
+        .mode = attribute,
+    };
     RootfsReply reply;
-    return call(opaque, ROOTFS_SET_DIR_ATTRIBUTE, dir, "", value, attribute, &reply, NULL);
+    int unused;
+    return -proxy_rootfs_call(fs->channel, &request, &reply, &unused);
+}
+
+static int fs_set_file_flags(void *opaque, KernelFsNode dir, const char *path, uint32_t value, int nofollow) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {
+        .query = ROOTFS_SET_DIR_ATTRIBUTE,
+        .nodes = {node_at(fs, dir), {-1, fs->mount}},
+        .paths = {path, ""},
+        .flags = value,
+        .mode = KERNEL_DIR_FILE_FLAGS,
+        .uid = nofollow ? 1u : 0u,
+    };
+    RootfsReply reply;
+    int unused;
+    return -proxy_rootfs_call(fs->channel, &request, &reply, &unused);
 }
 
 static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
@@ -424,6 +449,61 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int64_t proxy_xattr(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, const char *path,
+                           int nofollow, KernelXattrOperation op, const char *name, void *buf, size_t size,
+                           unsigned flags) {
+    if ((op == KXATTR_GET || op == KXATTR_LIST) && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
+    if (op == KXATTR_SET && size > KXATTR_VALUE_MAX) return -LINUX_E2BIG;
+    RootfsRequest request = {
+        .query = query,
+        .nodes = {node_at(fs, dir), {-1, fs->mount}},
+        .paths = {query == ROOTFS_XATTR_FD ? (name ? name : "") : (path ? path : ""),
+                  query == ROOTFS_XATTR_FD ? "" : (name ? name : "")},
+        .flags = op == KXATTR_SET ? (uint64_t)flags : (uint64_t)size,
+        .mode = (uint32_t)op,
+        .uid = (uint32_t)(nofollow != 0),
+        .xattr_value = op == KXATTR_SET ? buf : NULL,
+        .xattr_size = op == KXATTR_SET ? size : 0,
+    };
+    RootfsReply reply;
+    int value = -1;
+    int error = -proxy_rootfs_call(fs->channel, &request, &reply, &value);
+    if (error) {
+        if (value >= 0) close(value);
+        return error;
+    }
+    if (op != KXATTR_GET && op != KXATTR_LIST) {
+        if (value >= 0) close(value);
+        return 0;
+    }
+    if (!size || !reply.xattr.size) {
+        if (value >= 0) close(value);
+        return (int64_t)reply.xattr.size;
+    }
+    if (reply.xattr.size > size) {
+        if (value >= 0) close(value);
+        return -LINUX_EIO;
+    }
+    if (reply.xattr.size <= sizeof(reply.xattr.data)) {
+        if (value >= 0) close(value);
+        memcpy(buf, reply.xattr.data, (size_t)reply.xattr.size);
+        return (int64_t)reply.xattr.size;
+    }
+    if (value < 0) return -LINUX_EIO;
+    ssize_t got = 0;
+    while (got < (ssize_t)reply.xattr.size) {
+        ssize_t n = pread(value, (char *)buf + got, (size_t)reply.xattr.size - (size_t)got, (off_t)got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(value);
+            return -LINUX_EIO;
+        }
+        got += n;
+    }
+    close(value);
+    return got;
+}
+
 static int64_t fs_xattr_read(void *opaque, enum RootfsQuery query, KernelFsNode dir, const char *path,
                              int nofollow, const char *name, void *out, size_t cap) {
     const ProxyFs *fs = opaque;
@@ -549,6 +629,7 @@ const KernelFsOps proxy_fs_ops = {
     .listxattr = fs_listxattr,
     .removexattr = fs_removexattr,
     .set_dir_attribute = fs_set_dir_attribute,
+    .set_file_flags = fs_set_file_flags,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
@@ -823,6 +904,12 @@ int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[
     RootfsReply reply;
     int unused;
     return -rootfs_call(fs->channel, &request, &reply, &unused);
+}
+
+int64_t proxy_fs_file_xattr(const ProxyFs *fs, int fd, KernelXattrOperation op, const char *name, void *out,
+                            size_t size, unsigned flags) {
+    return proxy_xattr(fs, ROOTFS_XATTR_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, op, name,
+                       out, size, flags);
 }
 
 int64_t proxy_fs_file_getxattr(const ProxyFs *fs, int fd, const char *name, void *out, size_t capacity) {

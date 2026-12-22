@@ -73,7 +73,7 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
     unsigned char *index = NULL;
     banks->lock();
     if (area->format != SHADOW_SHARE_FORMAT || area->base != banks->base || area->bank_count != banks->count ||
-        area->full || (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
+        (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
         goto done;
     ShadowCacheHeader header = {.magic = SHADOW_CACHE_MAGIC, .format = SHADOW_CACHE_FORMAT, .bank_count = area->bank_count,
                              .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),
@@ -81,7 +81,12 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
     memcpy(header.build, banks->build, sizeof(header.build));
     uint64_t code = 0;
     for (uint32_t i = 0; i < area->bank_count; ++i) code += header.code_bytes[i] = bank_code_bytes(area->banks[i].code);
-    if (code > limit) {
+    // A file the next instance loads takes that much of its banks before it runs: more than half of
+    // them would leave it less room for what it translates anew than the file takes (code of a region
+    // at other addresses next time, refactor/30-persistent-translations.md section 4.5), and a full
+    // area sends every process back to translating for itself.
+    uint64_t capacity = (uint64_t)area->bank_count * bank_code_bytes(banks->layout.code_end);
+    if (code > limit || code > capacity / 2) {
         result = SHADOW_CACHE_TOO_LARGE;
         goto done;
     }

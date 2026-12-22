@@ -124,12 +124,21 @@ uint32_t shadow_aot_region(const ShadowAotImage *image, const ShadowShareRegionK
     return 0;
 }
 
-const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t region, uint64_t rip,
-                                        uint32_t fingerprint) {
+uint32_t shadow_aot_region_content(const ShadowAotImage *image, const ShadowShareRegionKey *key) {
+    for (uint32_t r = 0; r < image->header->region_count; ++r) {
+        const ShadowShareRegionKey *a = &image->regions[r];
+        if (a->kind == key->kind && !memcmp(a->identity, key->identity, sizeof(a->identity)) &&
+            (a->end - a->start) == (key->end - key->start))
+            return r + 1;
+    }
+    return 0;
+}
+
+const ShadowShareEntry *shadow_aot_find_offset(const ShadowAotImage *image, uint32_t region, uint32_t offset,
+                                               uint32_t fingerprint) {
     if (!region || region > image->header->region_count) return NULL;
     const ShadowShareRegionKey *key = &image->regions[region - 1];
-    if (rip < key->start || rip >= key->end) return NULL;
-    uint32_t offset = (uint32_t)(rip - key->start);
+    if (offset >= key->end - key->start) return NULL;
     size_t low = 0, high = image->header->entry_count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -140,6 +149,14 @@ const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t re
     const ShadowShareEntry *entry = low < image->header->entry_count ? &image->entries[low] : NULL;
     return entry && entry->fingerprint == fingerprint && entry->region == region && entry->offset == offset ? entry
                                                                                                           : NULL;
+}
+
+const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t region, uint64_t rip,
+                                        uint32_t fingerprint) {
+    if (!region || region > image->header->region_count) return NULL;
+    const ShadowShareRegionKey *key = &image->regions[region - 1];
+    if (rip < key->start || rip >= key->end) return NULL;
+    return shadow_aot_find_offset(image, region, (uint32_t)(rip - key->start), fingerprint);
 }
 
 const ShadowShareEntry *shadow_aot_entry_at(const ShadowAotImage *image, uint64_t offset) {

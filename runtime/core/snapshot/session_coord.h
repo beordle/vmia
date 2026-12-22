@@ -34,6 +34,10 @@ enum {
     // The peer took part and is stopping its threads (kernel_snapshot_freeze): a freeze that times
     // out with a peer here was answered, one with a peer IDLE never reached it.
     SNAPSHOT_MEMBER_FREEZING = 5,
+    // The leader found the member ending (kernel_ptable_ending) before it froze: it takes no part,
+    // and the leader waits for it to become a zombie (or a freed record), kept in the process table,
+    // and then counts it DONE (refactor/11-snapshot.md, "成员是冻结之后的进程").
+    SNAPSHOT_MEMBER_ENDING = 6,
 };
 
 enum {

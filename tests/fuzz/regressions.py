@@ -52,6 +52,16 @@ def pages_past_mappings(seed, kind):
     raise SystemExit(f"regressions: {seed} has no section {kind}")
 
 
+@regression("fuzz_elf")
+def ia32_header(seeds):
+    """The harness, not the parser: elf_machine has answered GUEST_I386 for an ELFCLASS32 EM_386
+    header since IA-32 programs run (core/task/elf.c), and fuzz_elf still asserted x86-64 or
+    AArch64. The input the fuzzer found, which now also plans as IA-32."""
+    del seeds
+    return bytes.fromhex(
+        "7f454c46010100000000006474 40f5520401030050 2f00000000000000 922800 12e7ededed ffffffff 0100000000000800000000 00".replace(" ", ""))
+
+
 @regression("fuzz_snapshot_restore")
 def pages_outside_mappings(seeds):
     """restore_pages (core/snapshot/snapshot.c): a run of pages that starts past the end of a
@@ -102,6 +112,34 @@ def tmpfs_run_past_the_snapshot(seeds):
     Fixed by restore_bytes, which takes the run's bytes from the input or fails before writing
     (found by check F on CI as a timeout, with the size above)."""
     return notes_file(seeds, 0x05FFFFFF0017, 0x1700000000)
+
+
+def after_header(seeds, section):
+    """plain.snap with `section` (its 16-byte head and payload) put right after the header's."""
+    data = (seeds / "fuzz_snapshot_restore" / "plain.snap").read_bytes()
+    payload, kind, length = next(snapshot_sections(data))
+    assert kind == 1, "a snapshot starts with its header"
+    return data[:payload + length] + section + data[payload + length:]
+
+
+SNAPSHOT_PROCESS_TABLE = 6
+SNAPSHOT_LAZY_TOC = 26
+
+
+@regression("fuzz_snapshot_restore")
+def empty_process_table(seeds):
+    """snapshot_get_view (core/snapshot/snapshot.c): a section of no bytes is read, when the
+    snapshot is streamed, from a reader over no buffer at all, and its empty view was NULL plus
+    nothing, which UndefinedBehaviorSanitizer reports. An empty view of no bytes is now a view."""
+    return after_header(seeds, struct.pack("<IIQ", SNAPSHOT_PROCESS_TABLE, 0, 0))
+
+
+@regression("fuzz_snapshot_restore")
+def lazy_toc_of_millions(seeds):
+    """restore_lazy_toc: the count of entries was believed before the record was asked whether it
+    holds them, and 0x0D000001 entries of 32 bytes is 6.5 GiB to allocate. Fixed: a count the
+    record's bytes cannot hold, 26 an entry, is damage."""
+    return after_header(seeds, struct.pack("<IIQI", SNAPSHOT_LAZY_TOC, 0, 4, 0x0D000001))
 
 
 def main():

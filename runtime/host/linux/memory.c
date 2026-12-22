@@ -2,7 +2,6 @@
 #include "broker.h"
 #include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
-#include "core/event/kernel_lock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,19 +26,31 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
-void linux_memory_read_lock(LinuxAddressSpace *space) {
-    kernel_rwlock_read_lock(space->lock);
-    kernel_mm_external_held(1);
+void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
+    if (!ia32 == !space->ia32) return;
+    if (ia32) {
+        space->wide.high = space->high;
+        space->wide.arena_low = space->arena_low;
+        space->wide.arena_end = space->arena_end;
+        space->wide.lib_hint_low = space->lib_hint_low;
+        space->wide.lib_hint_high = space->lib_hint_high;
+        space->high = LINUX_IA32_TASK_SIZE;
+        space->arena_end = LINUX_IA32_TASK_SIZE - LINUX_IA32_STACK_GAP;
+        space->arena_low = space->low;
+        space->lib_hint_low = space->lib_hint_high = 0;
+    } else {
+        space->high = space->wide.high;
+        space->arena_low = space->wide.arena_low;
+        space->arena_end = space->wide.arena_end;
+        space->lib_hint_low = space->wide.lib_hint_low;
+        space->lib_hint_high = space->wide.lib_hint_high;
+    }
+    space->ia32 = ia32;
 }
-void linux_memory_read_unlock(LinuxAddressSpace *space) {
-    kernel_mm_external_held(-1);
-    kernel_rwlock_read_unlock(space->lock);
-}
-int linux_memory_try_read_lock(LinuxAddressSpace *space) {
-    if (!kernel_rwlock_try_read_lock(space->lock)) return 0;
-    kernel_mm_external_held(1);
-    return 1;
-}
+
+void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
+void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
+int linux_memory_try_read_lock(LinuxAddressSpace *space) { return kernel_rwlock_try_read_lock(space->lock); }
 // The caller holds `lock` already: the dispatcher takes KernelLocks.mm for writing for the calls
 // that change the address space (KSYS_LOCK_MM_WRITE and KSYS_LOCK_ALL), and for reading, or
 // `files`, which stands in for it, for those that only read it (core/event/kernel_lock.h, fine
@@ -145,9 +156,18 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     return msync((void *)(uintptr_t)start, (size_t)size, (int)flags) ? -errno : 0;
 }
 
+// MmHost.held: the guest's pages are the host's, in one piece.
+static int host_held(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    uint64_t offset = 0;
+    int error = linux_memory_held((uintptr_t)guest_memory_data(space->memory, start), size, &offset, length);
+    *first = start + offset;
+    return error;
+}
+
 static const MmHost linux_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
-    .sync = host_sync, .file_granule = PAGE_BYTES,
+    .sync = host_sync, .held = host_held, .file_granule = PAGE_BYTES,
+    .move_grows_files = 1, // mremap of a mapping of the file's descriptor goes on in the file
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
@@ -214,6 +234,32 @@ int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint6
     return pagemap(space, start, size, map, 1);
 }
 
+int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes) {
+    uint64_t first = host / PAGE_BYTES, run_first = first, run_pages = 0;
+    int caged = linux_broker_is_caged(), fd = -1, error = 0;
+    if (!caged && (fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) < 0) return pagemap_failure();
+    // A part at a time where the scan is bounded (linux_pagemap_held): the first run is the first part's
+    // that has one, and goes on into the next while that one's starts where it ended.
+    for (uint64_t at = first, left = size / PAGE_BYTES; left;) {
+        uint64_t part_first = at, part_pages = 0, looked = 0;
+        error = caged ? linux_broker_held(at, left, &part_first, &part_pages, &looked) ? pagemap_failure() : 0
+                      : linux_pagemap_held(fd, at, left, &part_first, &part_pages, &looked);
+        if (!error && (!looked || looked > left)) error = -LINUX_EIO;
+        if (error) break;
+        if (run_pages && (!part_pages || part_first != at)) break; // it ended where the last part did
+        if (!run_pages) run_first = part_first;
+        run_pages += part_pages;
+        if (part_pages && part_first + part_pages < at + looked) break; // it ended in this part
+        at += looked;
+        left -= looked;
+    }
+    if (fd >= 0) close(fd);
+    if (error) return error;
+    *offset = run_pages ? (run_first - first) * PAGE_BYTES : 0;
+    *bytes = run_pages * PAGE_BYTES;
+    return 0;
+}
+
 // The interface: each change to the address space happens whole under the write lock, which the
 // caller holds, so that a reader never sees a mapping the host has changed but GuestMemory has
 // not, or the reverse.
@@ -243,8 +289,8 @@ void linux_memory_reset(LinuxAddressSpace *space) {
 }
 
 int linux_memory_shared(const LinuxAddressSpace *space) {
-    for (size_t i = 0; i < space->memory.region_count; ++i)
-        if (guest_region_at(&space->memory, i)->permissions & GUEST_SHARED) return 1;
+    for (const GuestRegion *r = guest_region_next(&space->memory, NULL); r; r = guest_region_next(&space->memory, r))
+        if (r->permissions & GUEST_SHARED) return 1;
     return 0;
 }
 
@@ -303,7 +349,10 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t address = mm_place(&memory, 0, size, permissions, 0);
+    // An IA-32 program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_ia32),
+    // as Linux's STACK_TOP; others' at the top of the arena.
+    int ia32 = space->ia32 && space->high - space->arena_end >= size;
+    int64_t address = mm_place(&memory, ia32 ? space->high - size : 0, size, permissions, ia32);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

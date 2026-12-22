@@ -355,7 +355,7 @@ void kernel_sched_blocker_ready(void *context, uint32_t events) {
     if (thread->state == KERNEL_THREAD_PARKED) {
         check_wait_locked(sched, thread);
         if (thread->state == KERNEL_THREAD_RUNNABLE) {
-            if (thread->pin_worker0) kernel_cond_broadcast(&sched->wakeup);
+            if (thread->pinned) kernel_cond_broadcast(&sched->wakeup);
             else kernel_cond_signal(&sched->wakeup);
         }
         poll = sched->poller_active;
@@ -521,9 +521,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     end_freeze_locked(sched);
     wake_ready_locked(sched);
     KernelSchedThread *thread = can_run_locked(sched) ? sched->runnable : NULL;
-    if (worker_id != 0) {
-        while (thread && thread->pin_worker0) thread = thread->next;
-    }
+    while (thread && !kernel_sched_may_run_on(thread, worker_id)) thread = thread->next;
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
         // A word that moved since the look (a callback's change of another's): the host only looks.
@@ -577,6 +575,8 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
             record_slice(task, cpu_ns, reason, depth);
         }
     }
+    // A sched_yield its worker did not end the slice at is over with the slice.
+    if (end != KERNEL_SLICE_GONE) task->yield_slice = 0;
     if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
         kernel_block_begin(task);
         thread->blocked = 1;
@@ -606,12 +606,15 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     // Collect passive changes before the last worker can go idle.
     wake_ready_locked(sched);
     int wake_others = (sched->runnable != NULL || sched->threads == 0);
-    if (!sched->threads || (sched->runnable && sched->runnable->pin_worker0))
+    if (!sched->threads || (sched->runnable && sched->runnable->pinned))
         kernel_cond_broadcast(&sched->wakeup);
     else if (sched->runnable && can_run_locked(sched)) kernel_cond_signal(&sched->wakeup);
     need_poller = sched->poller_active &&
                   (wake_others || (end == KERNEL_SLICE_PARKED && task->park.native_count) ||
-                   (thread->timer.queued && sched->timers == &thread->timer));
+                   (end != KERNEL_SLICE_GONE && thread->timer.queued && sched->timers == &thread->timer));
+    // Publish after every touch of `thread` so another worker reaping KERNEL_SLICE_GONE cannot
+    // free `thread` while this worker is still detaching it from the scheduler.
+    if (end == KERNEL_SLICE_GONE) atomic_store_explicit(&thread->gone_done, 1, memory_order_release);
     kernel_mutex_unlock(&sched->lock);
     wake_poller_if_needed(sched, need_poller);
     return 1;

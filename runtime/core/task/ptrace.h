@@ -94,6 +94,9 @@ int kernel_ptrace_hold(struct KernelTask *task, struct GuestContext *regs, Kerne
 // Once kernel_ptrace_hold returned 0: the stop is over. Returns the signal to deliver now (0:
 // none), with *info as the tracer left it.
 int kernel_ptrace_resume(struct KernelTask *task, LinuxSignalfdSiginfo *info);
+// Called as the thread leaves kernel_signal_hold back to guest code: arms the trap flag when its
+// tracer restarted it with PTRACE_SINGLESTEP.
+void kernel_ptrace_apply_step(struct KernelTask *task, struct GuestContext *regs);
 // The thread is to end (KernelTask.exiting, set before): a stop for its tracer it is held in ends
 // (kernel_process_end_apply, a process that ends alone in its host process).
 void kernel_ptrace_end(struct KernelTask *task);
@@ -108,7 +111,7 @@ int kernel_ptrace_syscall_enter(struct KernelTask *task, uint64_t number, const 
 // The same call, once seccomp's filters let it run, as it is about to (the dispatcher, for
 // KERNEL_WORK_PTRACE): 1 when it stops first, as kernel_ptrace_syscall_enter's do: the
 // PTRACE_EVENT_EXIT of exit and exit_group (Linux's do_exit, which seccomp's look precedes).
-int kernel_ptrace_syscall_run(struct KernelTask *task, uint64_t number, const uint64_t args[6]);
+int kernel_ptrace_syscall_run(struct KernelTask *task, GuestMachine machine, uint64_t number, const uint64_t args[6]);
 // The way out of a call that did not run (KernelTraceStop.before), under the SIGNAL class's locks,
 // with the registers of its call `number`: 1 when the thread is stopped now (kernel_signal_hold
 // goes on); 0 when it took a signal instead, and runs the call again once delivery is done.

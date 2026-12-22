@@ -37,7 +37,9 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine)
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
     void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-    if (prog_machine == GUEST_AARCH64) {
+    if (prog_machine == GUEST_I386) {
+        if (guest_vdso_build_ia32(vdso, page)) return -LINUX_ENOMEM;
+    } else if (prog_machine == GUEST_AARCH64) {
         if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
     } else {
         if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
@@ -84,14 +86,17 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     KernelExec *exec = &program->exec;
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
     // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
-    // growing above it, the interpreter and the vDSO top-down below the stack.
+    // growing above it, the interpreter and the vDSO top-down below the stack. An IA-32 program's
+    // is all in its 4 GiB (refactor/57-ia32.md).
+    int ia32 = program->image.machine == GUEST_I386;
+    linux_memory_set_ia32(space, ia32);
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
     KernelImageFile file = kernel_program_image(program);
     MmSpace layout = linux_memory_view(space);
     int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value};
+    *out = (LinuxProgram){.entry = program->image.entry.value, .ia32 = ia32};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
@@ -105,12 +110,6 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
-    GuestMachine host_machine =
-#if defined(__aarch64__)
-        GUEST_AARCH64;
-#else
-        GUEST_X86_64;
-#endif
 #if defined(__aarch64__)
     if (program->darwin_macho) {
         out->darwin_macho = 1;
@@ -134,9 +133,7 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         return 0;
     }
 #endif
-    GuestMachine prog_machine = host_machine;
-    (void)elf_machine(exec->contents.data, exec->contents.size, &prog_machine);
-    int64_t vdso = install_vdso(space, prog_machine);
+    int64_t vdso = install_vdso(space, program->image.machine);
     if (vdso < 0) return (int)vdso;
     out->vdso = (uint64_t)vdso;
     unsigned char random[16];

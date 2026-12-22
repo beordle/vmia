@@ -18,6 +18,8 @@ int kernel_darwin_proc_watch(struct KernelTask *task, uint64_t pid, uint32_t not
 void kernel_darwin_proc_event(const KernelProcessLifecycle *event, DarwinKevent *ready);
 void kernel_darwin_workqueue_proc_ready(struct KernelTask *task, const DarwinHost *darwin);
 void kernel_darwin_workqueue_proc_reset(struct KernelProcess *process);
+void kernel_darwin_workqueue_signal(struct KernelProcess *process, int linux_signal);
+void kernel_darwin_workqueue_flush_signals(struct KernelProcess *process);
 void kernel_darwin_workqueue_thread_exit(struct KernelTask *task, const DarwinHost *darwin);
 
 #endif

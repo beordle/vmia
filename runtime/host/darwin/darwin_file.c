@@ -410,8 +410,16 @@ static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.s
 static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
     const DarwinFile *file = object;
     const ProxyFs *fs = proxy_of(file);
-    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size)
+    return fs ? proxy_fs_file_xattr(fs, host_fd(file), KXATTR_GET, name, out, size, 0)
               : host_file_ops.getxattr(inner(object), name, out, size);
+}
+
+static int64_t file_xattr(void *object, KernelXattrOperation op, const char *name, void *value, size_t size,
+                          unsigned flags) {
+    const DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_xattr(fs, host_fd(file), op, name, value, size, flags)
+              : host_file_ops.xattr(inner(object), op, name, value, size, flags);
 }
 
 static int file_fsync(void *object, int data_only) {
@@ -537,6 +545,7 @@ const KernelFileOps darwin_file_ops = {
     .get_flags = file_get_flags,
     .stat = file_stat,
     .statfs = file_statfs,
+    .xattr = file_xattr,
     .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,

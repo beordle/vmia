@@ -95,6 +95,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     BOOL _ownsBytes;
     BOOL _isMmap;
     size_t _mappedSize;
+    void (^_deallocator)(void *, NSUInteger);
 }
 @end
 
@@ -130,6 +131,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     NSString *_fnName;
     uint32_t _handle;
     MTLFunctionType _funcType;
+    uint8_t _bitCodeHash[32];
 }
 @end
 
@@ -352,8 +354,14 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 @implementation VMIAMetalBuffer
 - (void)dealloc {
     if (_handle) [_device destroyHandle:_handle];
-    if (_isMmap && _bytes && _mappedSize) munmap(_bytes, _mappedSize);
-    else if (_ownsBytes && _bytes) free(_bytes);
+    if (_deallocator) {
+        _deallocator(_bytes, _length);
+        _deallocator = nil;
+    } else if (_isMmap && _bytes && _mappedSize) {
+        munmap(_bytes, _mappedSize);
+    } else if (_ownsBytes && _bytes) {
+        free(_bytes);
+    }
 }
 - (void *)contents { return _bytes; }
 - (NSUInteger)length { return _length; }
@@ -940,6 +948,17 @@ VMIA_CATCH_MISSING((_library && _library->_device) ? _library->_device->_connect
     (void)idx; (void)ba; if (refl) *refl = nil; return nil;
 }
 - (NSData *)bitcodeData { return nil; }
+- (const void *)bitCodeHash {
+    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t)_handle ^ ((uint64_t)(_library ? _library->_handle : 0) << 32);
+    const char *s = _fnName ? _fnName.UTF8String : "";
+    for (; *s; ++s) { h1 ^= (uint8_t)*s; h1 *= 1099511628211ULL; }
+    uint64_t h2 = h1 ^ 0x9e3779b97f4a7c15ULL;
+    memcpy(_bitCodeHash, &h1, 8);
+    memcpy(_bitCodeHash + 8, &h2, 8);
+    memcpy(_bitCodeHash + 16, &h1, 8);
+    memcpy(_bitCodeHash + 24, &h2, 8);
+    return _bitCodeHash;
+}
 - (id)returnType { return nil; }
 - (NSString *)filePath { return nil; }
 - (NSString *)unpackedFilePath { return nil; }
@@ -1132,7 +1151,12 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 }
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
     if (!block) return;
-    dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    // QuartzCore (CA::CASharedEvent::force_complete) can pass an IOSurfaceSharedEventListener
+    // here, which does not implement -[MTLSharedEventListener dispatchQueue].
+    dispatch_queue_t q = (listener && [listener respondsToSelector:@selector(dispatchQueue)])
+                             ? listener.dispatchQueue
+                             : NULL;
+    if (!q) q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_async(q, ^{
         block((id<MTLSharedEvent>)self, value);
     });
@@ -1295,6 +1319,10 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     VmiaGpuCmdBindSlot cmd = {{VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE, sizeof(cmd)}, h, (uint32_t)i};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
+- (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+    [self setFragmentTexture:t atIndex:ti];
+    [self setFragmentSamplerState:s atIndex:si];
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     uint32_t h = 0;
     if (t) {
@@ -1392,6 +1420,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
                                 ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi lodBias:(float)bias atIndex:(NSUInteger)idx {
+    (void)bias;
+    [self setFragmentSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:idx];
+}
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; ++i)
         if (s[i]) [self setFragmentSamplerState:s[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
@@ -1402,6 +1434,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_VERTEX_SAMPLER, sizeof(cmd)},
                                 ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi lodBias:(float)bias atIndex:(NSUInteger)idx {
+    (void)bias;
+    [self setVertexSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:idx];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; ++i)
@@ -2630,7 +2666,6 @@ static void vmia_adopt_metal_protocols(void) {
 }
 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator {
-    (void)deallocator;
     uint64_t inS[3] = {length, options, (uint64_t)(uintptr_t)pointer};
     uint64_t handle = 0;
     uint32_t outC = 1;
@@ -2643,6 +2678,7 @@ static void vmia_adopt_metal_protocols(void) {
     buf->_length = length;
     buf->_options = options;
     buf->_ownsBytes = NO;
+    buf->_deallocator = [deallocator copy];
     return (id<MTLBuffer>)buf;
 }
 
@@ -2699,16 +2735,19 @@ static void vmia_adopt_metal_protocols(void) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!desc || !iosurface) return nil;
+    size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
+    void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     void *base = IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
     size_t bpr = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     size_t psize = IOSurfaceGetAllocSize(iosurface);
-    if (plane > 0 || IOSurfaceGetPlaneCount(iosurface) > 1) {
+    size_t page = (size_t)getpagesize();
+    uint32_t fmt = (uint32_t)desc.pixelFormat;
+    BOOL isPlanarFmt = (fmt >= 500u && fmt < 550u) || fmt == 560u;
+    if (plane > 0 || planeCount > 1) {
         size_t ph = IOSurfaceGetHeightOfPlane(iosurface, plane);
-        size_t page = (size_t)getpagesize();
         size_t plane_bytes = (ph && bpr) ? ((ph * bpr + page - 1) & ~(page - 1)) : 0;
-        void *root_base = IOSurfaceGetBaseAddress(iosurface);
-        if (root_base && base && (uintptr_t)base >= (uintptr_t)root_base) {
-            size_t off = (size_t)((uintptr_t)base - (uintptr_t)root_base);
+        if (surfBase && base && (uintptr_t)base >= (uintptr_t)surfBase) {
+            size_t off = (size_t)((uintptr_t)base - (uintptr_t)surfBase);
             size_t rem = off < psize ? psize - off : 0;
             if (plane_bytes && plane_bytes <= rem) psize = plane_bytes;
             else psize = rem;
@@ -2718,9 +2757,8 @@ static void vmia_adopt_metal_protocols(void) {
     // Simulator's local IOSurface implementation allocates anonymous pages.
     // Turn the entire plane into a live shared mapping before the broker
     // imports it. The mapping keeps the object alive after the port is gone.
-    size_t page = (size_t)getpagesize();
-    if (!plane && !IOSurfaceGetPlaneCount(iosurface) &&
-        base && base == IOSurfaceGetBaseAddress(iosurface) && !((uintptr_t)base % page) &&
+    if (!plane && !planeCount &&
+        base && base == surfBase && !((uintptr_t)base % page) &&
         psize && !(psize % page) && psize <= 64u * 1024 * 1024 && bpr && desc.height <= psize / bpr &&
         desc.textureType == MTLTextureType2D && desc.width <= IOSurfaceGetWidth(iosurface) &&
         desc.height <= IOSurfaceGetHeight(iosurface)) {
@@ -2732,9 +2770,21 @@ static void vmia_adopt_metal_protocols(void) {
         mach_port_deallocate(mach_task_self(), entry);
     }
 #endif
+    uint32_t copyPlanes = (isPlanarFmt && planeCount <= 4) ? (uint32_t)planeCount : 0u;
+    void *guestAddr = (copyPlanes >= 2 && plane == 0 && surfBase) ? surfBase : base;
+    size_t spanSize = psize;
+    if (!isPlanarFmt && planeCount >= 2 && surfBase && base) {
+        uintptr_t sbase = (uintptr_t)surfBase;
+        uintptr_t pbase = (uintptr_t)base;
+        size_t poff = (pbase >= sbase) ? (size_t)(pbase - sbase) : 0;
+        size_t rem = (poff < psize) ? (psize - poff) : psize;
+        size_t planeBytes = bpr * desc.height;
+        size_t aligned = (planeBytes + page - 1) & ~(page - 1);
+        spanSize = (aligned && aligned <= rem) ? aligned : rem;
+    }
     VmiaGpuTextureDesc td = {
         .texture_type = (uint32_t)desc.textureType,
-        .pixel_format = (uint32_t)desc.pixelFormat,
+        .pixel_format = fmt,
         .width = (uint32_t)desc.width,
         .height = (uint32_t)desc.height,
         .depth = (uint32_t)desc.depth,
@@ -2745,9 +2795,31 @@ static void vmia_adopt_metal_protocols(void) {
         .storage_mode = (uint32_t)desc.storageMode,
         .bytes_per_row = (uint32_t)bpr,
         .has_surface = 1,
-        .guest_pixels_addr = (uint64_t)(uintptr_t)base,
-        .pixels_size = psize,
+        .guest_pixels_addr = (uint64_t)(uintptr_t)guestAddr,
+        .pixels_size = spanSize,
+        .surface_pixel_format = (uint32_t)IOSurfaceGetPixelFormat(iosurface),
+        .surface_plane = (uint32_t)plane,
+        .plane_count = copyPlanes,
     };
+    if (copyPlanes && surfBase) {
+        for (uint32_t p = 0; p < copyPlanes; ++p) {
+            uintptr_t pbase = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, p);
+            uintptr_t sbase = (uintptr_t)surfBase;
+            uint32_t pbpr = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(iosurface, p);
+            uint32_t ph = (uint32_t)IOSurfaceGetHeightOfPlane(iosurface, p);
+            uint64_t poff = pbase >= sbase ? (uint64_t)(pbase - sbase) : 0;
+            uint64_t psz = (uint64_t)pbpr * ph;
+            if (poff + psz > psize) psz = poff < psize ? (psize - poff) : 0;
+            td.planes[p] = (VmiaGpuSurfacePlane){
+                .width = (uint32_t)IOSurfaceGetWidthOfPlane(iosurface, p),
+                .height = ph,
+                .bytes_per_element = (uint32_t)IOSurfaceGetBytesPerElementOfPlane(iosurface, p),
+                .bytes_per_row = pbpr,
+                .offset = poff,
+                .size = psz,
+            };
+        }
+    }
     vmia_fill_swizzle(&td, desc);
     uint64_t handle = 0;
     uint32_t outC = 1;
@@ -2838,6 +2910,217 @@ static void vmia_adopt_metal_protocols(void) {
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
     return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+}
+static int32_t vmia_stitch_serialize_node(id node, NSMapTable *nodeMap, NSMutableData *nodeBuf, uint32_t *nextIndex) {
+    if (!node) return -1;
+    NSNumber *existing = [nodeMap objectForKey:node];
+    if (existing) return existing.intValue;
+
+    Class clsEarlyRet = NSClassFromString(@"MTLFunctionStitchingEarlyReturnNode");
+    Class clsFuncSPI = NSClassFromString(@"MTLFunctionStitchingFunctionNodeSPI");
+    Class clsTPIG = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInGrid");
+    Class clsTPITG = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInThreadgroup");
+    Class clsInBuf = NSClassFromString(@"MTLFunctionStitchingInputBuffer");
+    Class clsInBufAddr = NSClassFromString(@"MTLFunctionStitchingInputBufferAddress");
+    Class clsInTex = NSClassFromString(@"MTLFunctionStitchingInputTexture");
+    Class clsInSamp = NSClassFromString(@"MTLFunctionStitchingInputSampler");
+    Class clsInTG = NSClassFromString(@"MTLFunctionStitchingInputThreadgroup");
+    Class clsInIB = NSClassFromString(@"MTLFunctionStitchingInputImageblock");
+
+    VmiaGpuStitchedNodeHeader nh = {0};
+    NSString *name = nil;
+    NSArray *args = nil;
+    NSArray *ctrlDeps = nil;
+
+    if (clsEarlyRet && [node isKindOfClass:clsEarlyRet]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_EARLY_RETURN;
+        MTLFunctionStitchingFunctionNode *fn = (MTLFunctionStitchingFunctionNode *)node;
+        args = fn.arguments;
+        if ((!args || args.count == 0) && [node respondsToSelector:sel_registerName("condition")]) {
+            id cond = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("condition"));
+            if (cond) args = @[cond];
+        }
+        ctrlDeps = fn.controlDependencies;
+    } else if (clsFuncSPI && [node isKindOfClass:clsFuncSPI]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_FUNCTION_SPI;
+        MTLFunctionStitchingFunctionNode *fn = (MTLFunctionStitchingFunctionNode *)node;
+        name = fn.name;
+        args = fn.arguments;
+        ctrlDeps = fn.controlDependencies;
+        if ([node respondsToSelector:sel_registerName("isEarlyReturn")]) {
+            BOOL er = ((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isEarlyReturn"));
+            if (er) nh.flags |= VMIA_GPU_STITCH_NODE_IS_EARLY_RETURN;
+        }
+    } else if ([node isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_FUNCTION;
+        MTLFunctionStitchingFunctionNode *fn = (MTLFunctionStitchingFunctionNode *)node;
+        name = fn.name;
+        args = fn.arguments;
+        ctrlDeps = fn.controlDependencies;
+    } else if ([node isKindOfClass:[MTLFunctionStitchingInputNode class]]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT;
+        nh.value0 = (uint64_t)((MTLFunctionStitchingInputNode *)node).argumentIndex;
+    } else if (clsTPIG && [node isKindOfClass:clsTPIG]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_BUILTIN_TPIG;
+    } else if (clsTPITG && [node isKindOfClass:clsTPITG]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_BUILTIN_TPITG;
+    } else if (clsInBufAddr && [node isKindOfClass:clsInBufAddr]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_BUFFER_ADDR;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+        nh.value1 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("byteOffset"));
+        if (((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("dereference")))
+            nh.flags |= VMIA_GPU_STITCH_NODE_DEREF;
+    } else if (clsInBuf && [node isKindOfClass:clsInBuf]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_BUFFER;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+    } else if (clsInTex && [node isKindOfClass:clsInTex]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_TEXTURE;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+    } else if (clsInSamp && [node isKindOfClass:clsInSamp]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_SAMPLER;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+    } else if (clsInTG && [node isKindOfClass:clsInTG]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_THREADGROUP;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+    } else if (clsInIB && [node isKindOfClass:clsInIB]) {
+        nh.kind = VMIA_GPU_STITCH_NODE_INPUT_IMAGEBLOCK;
+        nh.value0 = (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(node, sel_registerName("bindIndex"));
+    } else {
+        return -2;
+    }
+
+    uint32_t argCount = (uint32_t)args.count;
+    uint32_t ctrlCount = (uint32_t)ctrlDeps.count;
+    uint32_t *argIdx = argCount ? malloc(argCount * sizeof(uint32_t)) : NULL;
+    uint32_t *ctrlIdx = ctrlCount ? malloc(ctrlCount * sizeof(uint32_t)) : NULL;
+    for (uint32_t i = 0; i < argCount; ++i) {
+        int32_t idx = vmia_stitch_serialize_node(args[i], nodeMap, nodeBuf, nextIndex);
+        if (idx < 0) { free(argIdx); free(ctrlIdx); return -2; }
+        argIdx[i] = (uint32_t)idx;
+    }
+    for (uint32_t i = 0; i < ctrlCount; ++i) {
+        int32_t idx = vmia_stitch_serialize_node(ctrlDeps[i], nodeMap, nodeBuf, nextIndex);
+        if (idx < 0) { free(argIdx); free(ctrlIdx); return -2; }
+        ctrlIdx[i] = (uint32_t)idx;
+    }
+
+    const char *nameUtf8 = name ? name.UTF8String : "";
+    nh.name_len = (uint32_t)strlen(nameUtf8);
+    nh.arg_count = argCount;
+    nh.ctrl_dep_count = ctrlCount;
+
+    uint32_t myIndex = (*nextIndex)++;
+    [nodeMap setObject:@(myIndex) forKey:node];
+
+    [nodeBuf appendBytes:&nh length:sizeof(nh)];
+    if (nh.name_len) [nodeBuf appendBytes:nameUtf8 length:nh.name_len];
+    if (argCount) [nodeBuf appendBytes:argIdx length:argCount * sizeof(uint32_t)];
+    if (ctrlCount) [nodeBuf appendBytes:ctrlIdx length:ctrlCount * sizeof(uint32_t)];
+    free(argIdx);
+    free(ctrlIdx);
+    return (int32_t)myIndex;
+}
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error {
+    if (!descriptor) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+        return nil;
+    }
+    Class clsDescSPI = NSClassFromString(@"MTLStitchedLibraryDescriptorSPI");
+    Class clsGraphSPI = NSClassFromString(@"MTLFunctionStitchingGraphSPI");
+    Class clsAttrKernel = NSClassFromString(@"MTLFunctionStitchingAttributeKernel");
+
+    NSArray<id<MTLFunction>> *funcs = descriptor.functions ?: @[];
+    NSArray<MTLFunctionStitchingGraph *> *graphs = descriptor.functionGraphs ?: @[];
+
+    VmiaGpuStitchedHeader hdr = {
+        .magic = VMIA_GPU_STITCH_MAGIC,
+        .flags = (clsDescSPI && [descriptor isKindOfClass:clsDescSPI]) ? VMIA_GPU_STITCH_DESC_SPI : 0u,
+        .options = (uint64_t)descriptor.options,
+        .function_count = (uint32_t)funcs.count,
+        .graph_count = (uint32_t)graphs.count,
+    };
+    NSMutableData *buf = [NSMutableData dataWithCapacity:4096];
+    [buf appendBytes:&hdr length:sizeof(hdr)];
+    for (id<MTLFunction> f in funcs) {
+        if (![f isKindOfClass:[VMIAMetalFunction class]]) {
+            if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+            return nil;
+        }
+        uint32_t fh = ((VMIAMetalFunction *)f)->_handle;
+        [buf appendBytes:&fh length:sizeof(fh)];
+    }
+
+    for (MTLFunctionStitchingGraph *g in graphs) {
+        NSMapTable *nodeMap = [NSMapTable mapTableWithKeyOptions:NSMapTableObjectPointerPersonality | NSMapTableStrongMemory
+                                                    valueOptions:NSMapTableStrongMemory];
+        NSMutableData *nodeBuf = [NSMutableData dataWithCapacity:1024];
+        uint32_t nextIndex = 0;
+
+        NSArray *gnodes = g.nodes ?: @[];
+        uint32_t gnodeCount = (uint32_t)gnodes.count;
+        uint32_t *gnodeIdx = gnodeCount ? malloc(gnodeCount * sizeof(uint32_t)) : NULL;
+        for (uint32_t i = 0; i < gnodeCount; ++i) {
+            int32_t idx = vmia_stitch_serialize_node(gnodes[i], nodeMap, nodeBuf, &nextIndex);
+            if (idx < 0) {
+                free(gnodeIdx);
+                if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+                return nil;
+            }
+            gnodeIdx[i] = (uint32_t)idx;
+        }
+        int32_t outIdx = -1;
+        if (g.outputNode) {
+            outIdx = vmia_stitch_serialize_node(g.outputNode, nodeMap, nodeBuf, &nextIndex);
+            if (outIdx < 0) {
+                free(gnodeIdx);
+                if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+                return nil;
+            }
+        }
+
+        uint32_t attrMask = 0;
+        for (id attr in (g.attributes ?: @[])) {
+            if ([attr isKindOfClass:[MTLFunctionStitchingAttributeAlwaysInline class]])
+                attrMask |= VMIA_GPU_STITCH_ATTR_ALWAYS_INLINE;
+            else if (clsAttrKernel && [attr isKindOfClass:clsAttrKernel])
+                attrMask |= VMIA_GPU_STITCH_ATTR_KERNEL;
+        }
+
+        const char *gnameUtf8 = g.functionName ? g.functionName.UTF8String : "";
+        VmiaGpuStitchedGraphHeader gh = {
+            .flags = (clsGraphSPI && [g isKindOfClass:clsGraphSPI]) ? VMIA_GPU_STITCH_GRAPH_SPI : 0u,
+            .attr_mask = attrMask,
+            .name_len = (uint32_t)strlen(gnameUtf8),
+            .total_node_count = nextIndex,
+            .graph_node_count = gnodeCount,
+            .output_node_index = outIdx,
+        };
+        [buf appendBytes:&gh length:sizeof(gh)];
+        if (gh.name_len) [buf appendBytes:gnameUtf8 length:gh.name_len];
+        [buf appendData:nodeBuf];
+        if (gnodeCount) [buf appendBytes:gnodeIdx length:gnodeCount * sizeof(uint32_t)];
+        free(gnodeIdx);
+    }
+
+    uint64_t inS[2] = {(uint64_t)(uintptr_t)buf.bytes, (uint64_t)buf.length};
+    uint64_t handle = 0;
+    uint32_t outC = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_CREATE_STITCHED_LIBRARY, inS, 2, &handle, &outC);
+    if (kr != KERN_SUCCESS || !handle) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:nil];
+        return nil;
+    }
+    VMIAMetalLibrary *lib = [VMIAMetalLibrary new];
+    lib->_device = self;
+    lib->_handle = (uint32_t)handle;
+    return (id<MTLLibrary>)lib;
+}
+- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                       completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+    if (completionHandler) completionHandler(lib, err);
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {

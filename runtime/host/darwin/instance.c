@@ -353,6 +353,11 @@ static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
+    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
+        *pid = 1;
+        munmap(data, size);
+        return 0;
+    }
     SnapshotSession *session = calloc(1, sizeof(*session));
     int is_session = session ? snapshot_session_read(data, size, session) : -ENOMEM;
     int error = EINVAL;
@@ -553,6 +558,7 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceFrameRequest frame;
         DarwinInstancePointerRequest pointer;
         DarwinInstanceKeyboardRequest keyboard;
+        DarwinInstanceHidEventRequest hid_event;
         DarwinInstanceClipboardSetRequest clipboard_set;
         DarwinInstanceClipboardGetRequest clipboard_get;
         DarwinInstanceOpenUrlRequest open_url;
@@ -588,6 +594,13 @@ static void request_member(int control, const char *worker, int broker, Member *
     if (size == sizeof(packet.keyboard) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_KEYBOARD && count == 1 && !request.options && !packet.keyboard.reserved) {
         instance_jobs_keyboard(jobs, packet.keyboard.report);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.hid_event) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_HID_EVENT && count == 1 && !request.options && !packet.hid_event.reserved) {
+        instance_jobs_hid_event(jobs, packet.hid_event.kind, packet.hid_event.flags,
+                                packet.hid_event.x, packet.hid_event.y, packet.hid_event.z);
         close(fds[0]);
         return;
     }
@@ -777,6 +790,12 @@ static int probe_session_file(int fd, uint32_t *out_count, uint32_t out_pids[SNA
     size_t size = (size_t)st.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
+    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
+        *out_count = 1;
+        out_pids[0] = 1;
+        munmap(data, size);
+        return 0;
+    }
     SnapshotSession *session = calloc(1, sizeof(*session));
     if (!session) {
         munmap(data, size);
@@ -906,9 +925,9 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                     };
                     error = start_boot_worker(&members[i], worker, service.broker[1], &start, streams, &opt, &service.jobs);
                     if (!error) {
-                        static struct pollfd drain[INSTANCE_SERVICE_WAITS_MAX];
+                        static struct pollfd drain[1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
                         for (int pass = 0; pass < 4; ++pass) {
-                            size_t n = instance_service_waits(&service, drain, INSTANCE_SERVICE_WAITS_MAX);
+                            size_t n = instance_service_waits(&service, drain, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
                             if (poll(drain, (nfds_t)n, 0) <= 0) break;
                             instance_service_step(&service, drain, n);
                         }
@@ -932,11 +951,11 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
         if (boot_stream[1] >= 0) { close(boot_stream[1]); boot_stream[1] = -1; }
     }
     int boot_status = -1;
-    static struct pollfd pollers[1 + INSTANCE_SERVICE_WAITS_MAX];
+    static struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        size_t count = instance_service_waits(&service, pollers + 1, INSTANCE_SERVICE_WAITS_MAX);
-        if (poll(pollers, (nfds_t)(1 + count), 100) < 0) {
+        size_t count = instance_service_waits(&service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
+        if (poll(pollers, (nfds_t)(1 + count), 20) < 0) {
             if (errno == EINTR) continue;
             error = errno;
             break;
@@ -947,17 +966,9 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
         if (pollers[0].revents & POLLIN)
             request_member(control, worker, service.broker[1], members, &stop, &service.jobs,
                            boot_darwin ? &boot_snap : NULL);
-        int check_reap = service.jobs_reaped;
-        if (!check_reap) {
-            for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
-                if (members[i].exited) { check_reap = 1; break; }
-            }
-        }
-        if (check_reap) {
-            for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
-                int code = reap_finished(&members[i], log);
-                if (boot_darwin && i == 0) boot_status = code;
-            }
+        for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
+            int code = reap_finished(&members[i], log);
+            if (boot_darwin && i == 0) boot_status = code;
         }
     }
     if (control >= 0) close(control);

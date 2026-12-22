@@ -325,6 +325,40 @@ static void emit_window_test(EmitCtx *c, unsigned result, unsigned address) {
     emit(c, 0xd340dc00u | (shift << 16) | (address << 5) | result); // ubfx bits [55:shift]
 }
 
+static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp);
+
+#ifdef __APPLE__
+static void emit_amx_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
+    VregWrap wrap;
+    int n = prepare_vreg_wrap(plan, &wrap);
+    uint32_t rw = n > 0 ? rewrite_vregs(insn, plan, &wrap) : insn;
+    unsigned eff_rt = rw & 31u;
+    if (n > 0) emit_vreg_prologue(c, &wrap);
+    if (c->window != AARCH64_WINDOW_NONE) {
+        // Apple AMX LDX/LDY/STX/STY/LDZ/STZ/LDZI/STZI carry control flags in bits [63:56]
+        // and the guest virtual address in bits [55:0]. emit_window_base() translates bits
+        // [55:0] via TBI-aware chunk/linear delta addition, preserving bits [63:56].
+        emit_window_base(c, eff_rt, 0);
+        emit(c, (rw & ~31u) | 26u);
+    } else if (c->fixed_window_bits) {
+        uint32_t low_insn = (rw & ~31u) | 26u;
+        emit_window_test(c, 26, eff_rt);
+        uint32_t cbz_idx = (uint32_t)c->len;
+        emit(c, FN_NOP); // Patched to `cbz x26, Llow_stub`
+        emit(c, rw);     // High-address fast path
+        uint32_t resume_idx = (uint32_t)c->len;
+        c->low_mem[c->low_mem_count++] = (LowMemStub){
+            .cbz_word_idx = cbz_idx, .resume_word_idx = resume_idx,
+            .guest_word = c->current_guest_word, .low_insn = low_insn,
+            .rn = (uint8_t)eff_rt, .writeback = 0,
+        };
+    } else {
+        emit(c, rw);
+    }
+    if (n > 0) emit_vreg_epilogue(c, &wrap);
+}
+#endif
+
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
     if (!c->fixed_window_bits) {
         emit(c, insn);
@@ -360,8 +394,6 @@ static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, uns
     emit_mem_redirect(c, rw, eff_rn, writeback);
     emit_vreg_epilogue(c, &wrap);
 }
-
-static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp);
 
 // Translate the effective guest address in x26 into a host address in x26,
 // unified across chunked/linear GuestWindow and legacy fixed_window_bits modes.
@@ -1825,7 +1857,18 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     case AARCH64_DECODED_NOTHING: return;
     case AARCH64_DECODED_NOP: emit(c, FN_NOP); return;
     case AARCH64_DECODED_COPY: emit(c, insn); return;
-    case AARCH64_DECODED_PLAIN: emit_wrapped_plain(c, insn, &d.plan); return;
+    case AARCH64_DECODED_PLAIN:
+#ifdef __APPLE__
+        if ((insn & 0xfffff000u) == 0x00201000u) {
+            unsigned amx_op = (insn >> 5) & 0x1fu;
+            if (amx_op <= 7u) {
+                emit_amx_mem(c, insn, &d.plan);
+                return;
+            }
+        }
+#endif
+        emit_wrapped_plain(c, insn, &d.plan);
+        return;
     case AARCH64_DECODED_DATA_SP:
         if (c->window && emit_window_sp(c, insn, &d.plan, d.logical, pc)) return;
         emit_wrapped_plain(c, insn, &d.plan);

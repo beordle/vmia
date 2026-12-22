@@ -20,6 +20,7 @@ typedef struct {
     uint32_t srv_handle;
     void *host_va;
     size_t length;
+    uint8_t gpu_writable;
 } ProxyShadowBuf;
 
 enum { PROXY_MAX_SHADOW_BUFS = 512 };
@@ -355,7 +356,19 @@ static void *proxy_texture_create(void *vctx, const KernelGpuContext *gctx, cons
     if (pctx->sock < 0)
         return darwin_host_metal_backend.texture_create(pctx->direct_ctx, gctx, desc, shared_pixels_host_va);
     VmiaGpuTextureDesc xdesc = *desc;
-    if (xdesc.backing_buffer) xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+    if (xdesc.backing_buffer) {
+        xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+        if (xdesc.backing_buffer) {
+            pthread_mutex_lock(&pctx->lock);
+            for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
+                if (pctx->shadow_bufs[i].srv_handle == xdesc.backing_buffer) {
+                    pctx->shadow_bufs[i].gpu_writable = 1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&pctx->lock);
+        }
+    }
     if (xdesc.parent_texture) xdesc.parent_texture = srv_handle(gctx, xdesc.parent_texture, VMIA_GPU_OBJ_TEXTURE);
     GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_TEXTURE_MEM, .payload_len = sizeof(xdesc)};
     GpuIpcResp resp = {0};
@@ -373,7 +386,19 @@ static void *proxy_texture_create_shared(void *vctx, const KernelGpuContext *gct
         return darwin_host_metal_backend.texture_create(pctx->direct_ctx, gctx, desc, (uint8_t *)ptr + fd_offset);
     }
     VmiaGpuTextureDesc xdesc = *desc;
-    if (xdesc.backing_buffer) xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+    if (xdesc.backing_buffer) {
+        xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+        if (xdesc.backing_buffer) {
+            pthread_mutex_lock(&pctx->lock);
+            for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
+                if (pctx->shadow_bufs[i].srv_handle == xdesc.backing_buffer) {
+                    pctx->shadow_bufs[i].gpu_writable = 1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&pctx->lock);
+        }
+    }
     if (xdesc.parent_texture) xdesc.parent_texture = srv_handle(gctx, xdesc.parent_texture, VMIA_GPU_OBJ_TEXTURE);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
@@ -408,6 +433,35 @@ static void *proxy_library_create_opts(void *vctx, const void *data, size_t size
 
 static void *proxy_library_create(void *vctx, const void *data, size_t size, int is_source) {
     return proxy_library_create_opts(vctx, data, size, is_source, 0, 0);
+}
+
+static void *proxy_stitched_library_create(void *vctx, const KernelGpuContext *gctx, const void *data, size_t size) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !data || size < sizeof(VmiaGpuStitchedHeader)) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.stitched_library_create(pctx->direct_ctx, gctx, data, size);
+    VmiaGpuStitchedHeader hdr;
+    memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != VMIA_GPU_STITCH_MAGIC) return NULL;
+    size_t fn_bytes = (size_t)hdr.function_count * sizeof(uint32_t);
+    if (hdr.function_count > 65536u || sizeof(hdr) + fn_bytes > size) return NULL;
+    uint8_t *copy = malloc(size);
+    if (!copy) return NULL;
+    memcpy(copy, data, size);
+    uint32_t *handles = (uint32_t *)(copy + sizeof(hdr));
+    for (uint32_t i = 0; i < hdr.function_count; ++i) {
+        handles[i] = srv_handle(gctx, handles[i], VMIA_GPU_OBJ_FUNCTION);
+    }
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_CREATE_STITCHED_LIBRARY,
+        .payload_len = (uint32_t)size,
+    };
+    GpuIpcResp resp = {0};
+    int rc = proxy_rpc(pctx, &req, copy, -1, &resp, NULL, 0, NULL);
+    free(copy);
+    if (rc != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
 }
 
 static int proxy_library_get_functions(void *vctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
@@ -715,7 +769,19 @@ static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     pthread_mutex_unlock(&pctx->lock);
 }
 
-static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, size_t len) {
+static void mark_shadow_buf_writable(GpuProxyCtx *pctx, uint32_t sh) {
+    if (!pctx || !sh) return;
+    pthread_mutex_lock(&pctx->lock);
+    for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
+        if (pctx->shadow_bufs[i].srv_handle == sh) {
+            pctx->shadow_bufs[i].gpu_writable = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pctx->lock);
+}
+
+static void translate_cmd_stream(GpuProxyCtx *pctx, const KernelGpuContext *gctx, uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off + sizeof(VmiaGpuCmdHeader) <= len) {
         VmiaGpuCmdHeader hdr;
@@ -771,6 +837,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 VmiaGpuCmdBindBuffer bb;
                 memcpy(&bb, cmd, sizeof(bb));
                 bb.handle = srv_handle(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
+                if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER) mark_shadow_buf_writable(pctx, bb.handle);
                 memcpy(cmd, &bb, sizeof(bb));
             }
             break;
@@ -827,6 +894,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 memcpy(&bc, cmd, sizeof(bc));
                 bc.src_buffer = srv_handle(gctx, bc.src_buffer, VMIA_GPU_OBJ_BUFFER);
                 bc.dst_buffer = srv_handle(gctx, bc.dst_buffer, VMIA_GPU_OBJ_BUFFER);
+                mark_shadow_buf_writable(pctx, bc.dst_buffer);
                 memcpy(cmd, &bc, sizeof(bc));
             }
             break;
@@ -835,6 +903,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 VmiaGpuCmdBlitFillBuf bf;
                 memcpy(&bf, cmd, sizeof(bf));
                 bf.buffer = srv_handle(gctx, bf.buffer, VMIA_GPU_OBJ_BUFFER);
+                mark_shadow_buf_writable(pctx, bf.buffer);
                 memcpy(cmd, &bf, sizeof(bf));
             }
             break;
@@ -1036,7 +1105,7 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
                 copy_owned = 1;
             }
             memcpy(copy, cmd_bytes, cmd_len);
-            translate_cmd_stream(gctx, copy, cmd_len);
+            translate_cmd_stream(pctx, gctx, copy, cmd_len);
             send_len = cmd_len;
         }
         uint64_t fence = pctx->next_fence++;
@@ -1072,7 +1141,7 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
             copy_owned = 1;
         }
         memcpy(copy, cmd_bytes, cmd_len);
-        translate_cmd_stream(gctx, copy, cmd_len);
+        translate_cmd_stream(pctx, gctx, copy, cmd_len);
         send_len = cmd_len;
     }
     GpuIpcReq req = {
@@ -1093,6 +1162,39 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
         }
     }
     return err;
+}
+
+static void readback_shadow_bufs(GpuProxyCtx *pctx) {
+    for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
+        pthread_mutex_lock(&pctx->lock);
+        ProxyShadowBuf sb = pctx->shadow_bufs[i];
+        pthread_mutex_unlock(&pctx->lock);
+        if (!sb.srv_handle || !sb.host_va || !sb.length || !sb.gpu_writable || sb.length > UINT64_C(64) * 1024 * 1024)
+            continue;
+        uint8_t *tmp = malloc(sb.length);
+        if (!tmp) continue;
+        GpuIpcReq rreq = {
+            .magic = GPU_IPC_MAGIC,
+            .op = GPU_IPC_READ_BUFFER,
+            .arg0 = sb.srv_handle,
+            .arg1 = sb.length,
+        };
+        GpuIpcResp rresp = {0};
+        if (proxy_rpc(pctx, &rreq, NULL, -1, &rresp, tmp, sb.length, NULL) == 0 && rresp.payload_len > 0) {
+            size_t got_len = rresp.payload_len < sb.length ? rresp.payload_len : sb.length;
+            kern_return_t kr = vm_write(mach_task_self(),
+                                        (vm_address_t)(uintptr_t)sb.host_va,
+                                        (vm_offset_t)(uintptr_t)tmp,
+                                        (mach_msg_type_number_t)got_len);
+            if (kr != KERN_SUCCESS) {
+                pthread_mutex_lock(&pctx->lock);
+                if (pctx->shadow_bufs[i].srv_handle == sb.srv_handle)
+                    pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
+                pthread_mutex_unlock(&pctx->lock);
+            }
+        }
+        free(tmp);
+    }
 }
 
 static int proxy_wait_fence(void *vctx, uint64_t fence) {
@@ -1132,6 +1234,7 @@ static int proxy_wait_fence(void *vctx, uint64_t fence) {
     GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_WAIT_FENCE, .arg0 = fence};
     GpuIpcResp resp = {0};
     int err = proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
+    if (!err) readback_shadow_bufs(pctx);
     if (!err && fence) {
         uint64_t prev = __atomic_load_n(&pctx->completed_fence, __ATOMIC_RELAXED);
         while (fence > prev &&
@@ -1192,6 +1295,7 @@ const KernelGpuBackend darwin_host_gpu_proxy_backend = {
     .texture_create_shared = proxy_texture_create_shared,
     .library_create = proxy_library_create,
     .library_create_opts = proxy_library_create_opts,
+    .stitched_library_create = proxy_stitched_library_create,
     .library_get_functions = proxy_library_get_functions,
     .get_function_type = proxy_get_function_type,
     .function_create = proxy_function_create,

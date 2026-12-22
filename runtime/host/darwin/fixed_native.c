@@ -48,6 +48,7 @@
 #include "host/posix/handoff.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
 
 #include <errno.h>
@@ -91,7 +92,7 @@ const DebugOptionInfo fixed_native_debug_options[] = {
     {"shadow-share", "auto|dual|jit|off",
      "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
-    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
     {"seccomp-trace", NULL, "report each system call a seccomp filter of the guest's blocks"},
     {NULL, NULL, NULL},
@@ -141,6 +142,7 @@ typedef struct DarwinThread {
     // Live only in a pthread started by fn_thread_start. Its original stack
     // belongs to libpthread, independently of the engine's dispatch stack.
     sigjmp_buf host_return;
+    _Atomic uintptr_t host_mach_thread;
     struct DarwinThread *next_buried;
 } DarwinThread;
 
@@ -275,10 +277,7 @@ static _Thread_local int in_engine_lock;
 
 static void lock_engine(void) {
     KernelRwLock *mm = engine_mm();
-    if (mm) {
-        kernel_rwlock_read_lock(mm);
-        kernel_mm_external_held(1);
-    }
+    if (mm) kernel_rwlock_read_lock(mm);
     pthread_mutex_lock(&engine.lock);
     in_engine_lock = 1;
     held_mm = mm;
@@ -289,10 +288,7 @@ static void unlock_engine(void) {
     held_mm = NULL;
     in_engine_lock = 0;
     pthread_mutex_unlock(&engine.lock);
-    if (mm) {
-        kernel_mm_external_held(-1);
-        kernel_rwlock_read_unlock(mm);
-    }
+    if (mm) kernel_rwlock_read_unlock(mm);
 }
 
 static int trylock_engine(void) {
@@ -302,7 +298,6 @@ static int trylock_engine(void) {
         if (mm) kernel_rwlock_read_unlock(mm);
         return 0;
     }
-    if (mm) kernel_mm_external_held(1);
     in_engine_lock = 1;
     held_mm = mm;
     return 1;
@@ -578,33 +573,101 @@ static void map_darwin_commpage(DarwinGuestSpace *space) {
         UINT64_C(0x0000000fffffc000),
     };
     MmSpace mm = darwin_space_mm(space);
-    int portable = debug_option("darwin-portable") != NULL;
     for (size_t cp = 0; cp < sizeof(commpage_pages) / sizeof(commpage_pages[0]); ++cp) {
         uint64_t commpage_addr = commpage_pages[cp];
         unsigned char buf[FN_PAGE_SIZE];
-        if (portable) {
-            if (commpage_addr == UINT64_C(0x0000000fffff8000)) continue;
-            kernel_darwin_commpage_fill(buf, page, page);
-        } else {
-            mach_vm_size_t out_size = 0;
-            if (mach_vm_read_overwrite(mach_task_self(), commpage_addr, page,
-                                       (mach_vm_address_t)(uintptr_t)buf, &out_size) != KERN_SUCCESS ||
-                out_size != page)
-                continue;
-        }
+        mach_vm_size_t out_size = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), commpage_addr, page,
+                                   (mach_vm_address_t)(uintptr_t)buf, &out_size) != KERN_SUCCESS ||
+            out_size != page)
+            continue;
         if (darwin_space_map(space, (void *)(uintptr_t)commpage_addr, page, PROT_READ | PROT_WRITE,
                              MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
             void *dst = darwin_space_at(space, commpage_addr);
             if (dst) memcpy(dst, buf, page);
             (void)mm.host->protect(&mm, commpage_addr, page, GUEST_READ);
+            (void)mm_record_map(memory, commpage_addr, page, GUEST_READ | GUEST_ANONYMOUS | GUEST_PERMANENT);
         }
     }
 }
 
+// Mach-O uses libsystem's signal trampoline, including for signals delivered
+// between translated instructions. Keep the interrupted red zone intact. All
+// pointers in these records are guest addresses, never host stack pointers.
+typedef struct {
+    ucontext_t context;
+    siginfo_t info;
+    _STRUCT_MCONTEXT64 machine;
+} DarwinSignalFrame;
+
+static int darwin_signal_frame(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *d) {
+    enum { RED_ZONE = 128, UC_FLAVOR = 30 };
+    uint64_t top = d->stack ? d->stack : regs->sp;
+    if (!d->action.restorer || top < sizeof(DarwinSignalFrame) + RED_ZONE) return -LINUX_EFAULT;
+    uint64_t sp = (top - RED_ZONE - sizeof(DarwinSignalFrame)) & ~UINT64_C(15);
+    if (sp < d->stack_base) return -LINUX_EFAULT;
+    DarwinSignalFrame frame = {0};
+    ucontext_t *uc = &frame.context;
+    uc->uc_sigmask = (sigset_t)kernel_darwin_signal_mask(d->saved_mask, 1);
+    uc->uc_onstack = !!(d->altstack.ss_flags & LINUX_SS_ONSTACK);
+    uc->uc_stack.ss_sp = (void *)(uintptr_t)d->altstack.ss_sp;
+    uc->uc_stack.ss_size = d->altstack.ss_size;
+    uc->uc_stack.ss_flags = d->altstack.ss_size ? uc->uc_onstack : SS_DISABLE;
+    uc->uc_mcsize = sizeof(frame.machine);
+    uc->uc_mcontext = (mcontext_t)(uintptr_t)(sp + offsetof(DarwinSignalFrame, machine));
+    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (d->signal - 1), 1);
+    if (!bit) return -LINUX_EINVAL;
+    frame.info.si_signo = __builtin_ctzll(bit) + 1;
+    frame.info.si_code = d->info.ssi_code == LINUX_SI_USER || d->info.ssi_code == LINUX_SI_TKILL
+                             ? SI_USER : d->info.ssi_code;
+    frame.info.si_pid = d->info.ssi_pid;
+    frame.info.si_uid = d->info.ssi_uid;
+    frame.info.si_status = d->info.ssi_status;
+    if (frame.info.si_signo == SIGCHLD && (frame.info.si_code == CLD_KILLED || frame.info.si_code == CLD_DUMPED))
+        frame.info.si_status = kernel_darwin_wait_status(frame.info.si_status);
+    frame.info.si_addr = (void *)(uintptr_t)d->info.ssi_addr;
+    _STRUCT_ARM_THREAD_STATE64 *ss = &frame.machine.__ss;
+    memcpy(ss->__x, regs->x, sizeof(ss->__x));
+    ss->__fp = regs->x[29];
+    ss->__lr = regs->x[30];
+    ss->__sp = regs->sp;
+    ss->__pc = regs->pc;
+    ss->__cpsr = (uint32_t)regs->pstate;
+    frame.machine.__es.__far = d->info.ssi_addr;
+    frame.machine.__es.__esr = (uint32_t)d->fault_esr;
+    frame.machine.__ns.__fpsr = regs->fpsr;
+    frame.machine.__ns.__fpcr = regs->fpcr;
+    if (regs->v) memcpy(frame.machine.__ns.__v, regs->v, sizeof(frame.machine.__ns.__v));
+    if (guest_copy_out(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
+    regs->sp = sp;
+    regs->pc = d->action.restorer;
+    regs->x[0] = d->action.handler;
+    regs->x[1] = UC_FLAVOR;
+    regs->x[2] = frame.info.si_signo;
+    regs->x[3] = sp + offsetof(DarwinSignalFrame, info);
+    regs->x[4] = sp + offsetof(DarwinSignalFrame, context);
+    regs->x[5] = 0;
+    return 0;
+}
+
+// sigreturn takes a pointer to the saved ucontext. Read the complete guest
+// state before committing any of it, and restore only the guest's NZCV bits.
 static int darwin_sigreturn(KernelTask *task, AArch64ThreadState *arch, uint64_t *pc) {
-    GuestContext regs = {.v = arch->saved_v};
-    int err = kernel_darwin_sigreturn(task, &regs, arch->saved_x[0]);
-    if (err) return err;
+    const GuestMemory *memory = task->process->memory;
+    ucontext_t uc;
+    _STRUCT_MCONTEXT64 mc;
+    if (guest_copy_in(memory, arch->saved_x[0], &uc, sizeof(uc)) ||
+        uc.uc_mcsize != sizeof(mc) ||
+        guest_copy_in(memory, (uintptr_t)uc.uc_mcontext, &mc, sizeof(mc))) return -LINUX_EFAULT;
+    const _STRUCT_ARM_THREAD_STATE64 *ss = &mc.__ss;
+    if (ss->__pc & 3) return -LINUX_EINVAL;
+    GuestContext regs = {.pc = ss->__pc, .sp = ss->__sp, .pstate = ss->__cpsr & 0xf0000000u,
+                         .fpsr = mc.__ns.__fpsr, .fpcr = mc.__ns.__fpcr, .v = arch->saved_v};
+    memcpy(regs.x, ss->__x, sizeof(ss->__x));
+    regs.x[29] = ss->__fp;
+    regs.x[30] = ss->__lr;
+    memcpy(regs.v, mc.__ns.__v, sizeof(mc.__ns.__v));
+    kernel_signal_swap_mask(task, kernel_darwin_signal_mask(uc.uc_sigmask, 0));
     *pc = aarch64_shadow_load_context(arch, &regs);
     return 0;
 }
@@ -613,7 +676,7 @@ static void select_signal_abi(FixedProcess *self, KernelProcess *process) {
     if (!process || process->machine != GUEST_AARCH64) return;
     if (engine.darwin_image) {
         self->macho_abi = guest_abi_aarch64;
-        self->macho_abi.signal_frame_push = kernel_darwin_signal_frame;
+        self->macho_abi.signal_frame_push = darwin_signal_frame;
         process->abi = &self->macho_abi;
     } else {
         process->abi = &guest_abi_aarch64;
@@ -668,7 +731,6 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         space->arena_low = 0;
         space->arena_end = 0;
     }
-    map_darwin_commpage(space);
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -836,17 +898,8 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
             (kernel_image_mappings(memory, program_file, program, prog_view.entry.value - program->entry.value) ||
              (has_interpreter && kernel_image_mappings(memory, interpreter_file, interpreter, loader_bias))))
             return "cannot record ELF file mappings";
-    } else {
-        qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
-        int ordered = 1;
-        for (size_t i = 0; i < memory->region_count; ++i) {
-            if (!regions[i].size || (i && regions[i - 1].start.value + regions[i - 1].size > regions[i].start.value)) {
-                ordered = 0;
-                break;
-            }
-        }
-        memory->regions_indexed = ordered;
     }
+    map_darwin_commpage(space);
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
     uint64_t boot_salt[2] = {0};
@@ -882,37 +935,14 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         memset(&cpu_aux, 0, sizeof(cpu_aux));
     }
     unsigned char *stack_host = darwin_space_at(space, (uintptr_t)stack);
-    char **darwin_envp = envp;
-    size_t darwin_envc = envc;
-    char **alloc_envp = NULL;
-    // libsystem_malloc tries to reserve Apple's nano zone at 0x600000000000 and prints a warning
-    // to stderr when stderr is a TTY and the guest window cannot reach 96 TiB. Set MallocNanoZone=0
-    // by default when unset so interactive shells/terminals stay clean.
-    if (image && engine.darwin_image && space->high <= UINT64_C(0x600000000000)) {
-        int has_nano = 0;
-        for (size_t i = 0; i < envc; ++i) {
-            if (envp[i] && !strncmp(envp[i], "MallocNanoZone=", 15)) { has_nano = 1; break; }
-        }
-        if (!has_nano) {
-            alloc_envp = malloc((envc + 2) * sizeof(*alloc_envp));
-            if (alloc_envp) {
-                if (envc) memcpy(alloc_envp, envp, envc * sizeof(*alloc_envp));
-                alloc_envp[envc] = "MallocNanoZone=0";
-                alloc_envp[envc + 1] = NULL;
-                darwin_envp = alloc_envp;
-                darwin_envc = envc + 1;
-            }
-        }
-    }
     int stack_error = (image && engine.darwin_image)
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,
-                             path, argc, argv, darwin_envc, darwin_envp, page, random,
+                             path, argc, argv, envc, envp, page, random,
                              &image->darwin_executable, boot_salt, sp)
         : guest_initial_stack(&prog_view, memory, stack_host,
                               (GuestAddress){loader_bias}, vdso_addr,
                               &cpu_aux, (const unsigned char *)random,
                               path, argc, argv, envc, envp, sp);
-    free(alloc_envp);
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = has_interpreter ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (image) {
@@ -1266,6 +1296,8 @@ static DarwinThread *find_thread_by_tid_locked(int32_t tid) {
 static void enter_thread(DarwinThread *st) {
     stack_t alt = {.ss_sp = st->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     if (sigaltstack(&alt, NULL)) darwin_host_end(125);
+    atomic_store_explicit(&st->host_mach_thread, (uintptr_t)pthread_mach_thread_np(pthread_self()),
+                          memory_order_release);
     darwin_guest_thread_enter(&st->thread);
 }
 
@@ -1562,7 +1594,7 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                 ++backlog_lines;
             }
         }
-    for (int hi = 0; hi < 2; ++hi) {
+    for (int hi = 0; hi < 3; ++hi) {
         uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
         uint32_t wp = process->darwin.hid_queues[hi].wake_port;
         if (!qa && !wp) continue;
@@ -1590,16 +1622,27 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                     (unsigned long long)dt->trace_arg0, (unsigned long long)dt->trace_arg1,
                     (unsigned long long)dt->trace_pc);
             if (dt->trace_syscall == -47 && dt->trace_arg0 >= 0x10000) {
+                uint64_t msg_addr = dt->trace_arg0;
+                uint32_t rcv_port = (uint32_t)(dt->trace_arg5 >> 32);
+                int is_vec = (dt->trace_arg1 & UINT64_C(0x100000000)) != 0;
+                if (is_vec) {
+                    struct { uint64_t data, receive; uint32_t sent, capacity; } vec = {0};
+                    if (!guest_copy_in(process->memory, dt->trace_arg0, &vec, sizeof(vec)))
+                        msg_addr = vec.data ? vec.data : vec.receive;
+                    else
+                        msg_addr = 0;
+                }
                 uint32_t hdr[6] = {0};
-                if (!guest_copy_in(process->memory, dt->trace_arg0, hdr, sizeof(hdr))) {
+                if (msg_addr >= 0x10000 && !guest_copy_in(process->memory, msg_addr, hdr, sizeof(hdr))) {
+                    uint32_t target_port = hdr[2] ? hdr[2] : rcv_port;
                     uint32_t ch = 0;
                     int32_t peer_pid = 0;
-                    if (hdr[2]) {
+                    if (target_port) {
                         for (size_t pg = 0; pg < DARWIN_PORT_PAGES && !ch; ++pg) {
                             const DarwinPort *page = process->darwin.port_pages[pg];
                             if (!page) continue;
                             for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
-                                if (page[i].name == hdr[2]) { ch = page[i].channel; break; }
+                                if (page[i].name == target_port) { ch = page[i].channel; break; }
                             }
                         }
                         if (ch && process->instance && process->instance->channels)
@@ -1665,10 +1708,69 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                 dprintf(fd, "\n");
             }
         } else {
-            dprintf(fd, "  TASK tid=%d port=%#x wl=%#llx mgr=%u USERSPACE last=%s(%lld) pc=%#llx\n",
+            uint64_t live_pc = 0, live_lr = 0, live_fp = dt->trace_fp;
+            uintptr_t host_pc = 0;
+            int in_shadow = 0;
+            DarwinThread *dth = engine_thread((DarwinGuestThread *)t);
+            mach_port_t mth = dth ? (mach_port_t)atomic_load_explicit(&dth->host_mach_thread, memory_order_acquire) : 0;
+            if (mth && mth != mach_thread_self() && thread_suspend(mth) == KERN_SUCCESS) {
+                arm_thread_state64_t ts;
+                mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+                kern_return_t kr = thread_get_state(mth, ARM_THREAD_STATE64, (thread_state_t)&ts, &count);
+                thread_resume(mth);
+                if (kr == KERN_SUCCESS) {
+                    host_pc = (uintptr_t)arm_thread_state64_get_pc(ts);
+                    FixedProcess *fp_proc = process_of(process);
+                    if (!engine.threaded && fp_proc && fp_proc->shadow)
+                        in_shadow = aarch64_shadow_find(fp_proc->shadow, host_pc, &live_pc);
+                    if (in_shadow) {
+                        live_fp = (uint64_t)arm_thread_state64_get_fp(ts);
+                        live_lr = (uint64_t)arm_thread_state64_get_lr(ts) & UINT64_C(0x0000ffffffffffff);
+                    }
+                }
+            }
+            dprintf(fd, "  TASK tid=%d port=%#x wl=%#llx mgr=%u USERSPACE last=%s(%lld) pc=%#llx",
                     t->tid, dt->self_port, (unsigned long long)dt->workloop, dt->event_manager,
                     darwin_syscall_name(dt->trace_syscall), (long long)dt->trace_syscall,
                     (unsigned long long)dt->trace_pc);
+            if (in_shadow) {
+                uint64_t cache = process->darwin.shared_cache_base;
+                if (cache && live_pc >= cache)
+                    dprintf(fd, " live_pc=%#llx(+%#llx) lr=%#llx fp=%#llx",
+                            (unsigned long long)live_pc, (unsigned long long)(live_pc - cache),
+                            (unsigned long long)live_lr, (unsigned long long)live_fp);
+                else
+                    dprintf(fd, " live_pc=%#llx lr=%#llx fp=%#llx",
+                            (unsigned long long)live_pc, (unsigned long long)live_lr,
+                            (unsigned long long)live_fp);
+            } else if (host_pc) {
+                dprintf(fd, " host_pc=%#llx", (unsigned long long)host_pc);
+            }
+            dprintf(fd, "\n");
+            if (live_fp >= 0x10000 && !(live_fp & 7)) {
+                uint64_t cache = process->darwin.shared_cache_base;
+                uint64_t fp_walk = live_fp;
+                dprintf(fd, "    BT:");
+                if (live_lr) {
+                    if (cache && live_lr >= cache)
+                        dprintf(fd, " %#llx(+%#llx)", (unsigned long long)live_lr,
+                                (unsigned long long)(live_lr - cache));
+                    else
+                        dprintf(fd, " %#llx", (unsigned long long)live_lr);
+                }
+                for (int f = 0; f < 24 && fp_walk >= 0x10000 && !(fp_walk & 7); ++f) {
+                    uint64_t pair[2] = {0, 0};
+                    if (guest_copy_in(process->memory, fp_walk, pair, sizeof(pair))) break;
+                    uint64_t lr = pair[1] & UINT64_C(0x0000ffffffffffff);
+                    if (cache && lr >= cache)
+                        dprintf(fd, " %#llx(+%#llx)", (unsigned long long)lr, (unsigned long long)(lr - cache));
+                    else
+                        dprintf(fd, " %#llx", (unsigned long long)lr);
+                    if (pair[0] <= fp_walk) break;
+                    fp_walk = pair[0];
+                }
+                dprintf(fd, "\n");
+            }
         }
         if ((dt->trace_syscall == 515 || dt->trace_syscall == 544) && dt->trace_arg1 >= 0x10000) {
             uint32_t word = 0;
@@ -1734,6 +1836,30 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
         dprintf(fd, "  WL[%zu] id=%#llx sp=%u dq_state=%#llx head=%#llx label='%s'\n",
                 i, (unsigned long long)wl->id, wl->spawning,
                 (unsigned long long)dq_state, (unsigned long long)head_ptr, label);
+    }
+    if (process->instance && process->instance->channels) {
+        for (size_t pg = 0; pg < DARWIN_PORT_PAGES; ++pg) {
+            const DarwinPort *page = process->darwin.port_pages[pg];
+            if (!page) continue;
+            for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+                const DarwinPort *port = &page[i];
+                if (!port->name || (!port->message_count && !port->sets &&
+                    port->channel != 100335 && port->channel != 68820)) continue;
+                uint32_t queued = 0;
+                if (port->channel)
+                    kernel_channel_debug_info(process->instance->channels, port->channel,
+                                              NULL, NULL, NULL, &queued, NULL);
+                dprintf(fd, "  P[%#x] kind=%u ch=%u own=%d q=%u msgs=%u sets=%u\n",
+                        port->name, port->kind, port->channel, port->channel_owner,
+                        queued, port->message_count, port->sets);
+            }
+        }
+    }
+    for (size_t s = 0; s < sizeof(process->darwin.kevents) / sizeof(process->darwin.kevents[0]); ++s) {
+        if (!process->darwin.kevents[s].active) continue;
+        dprintf(fd, "  KQ[%zu] kq=%d f=%d id=%#llx flags=%#x\n",
+                s, process->darwin.kevents[s].kq, process->darwin.kevents[s].filter,
+                (unsigned long long)process->darwin.kevents[s].ident, process->darwin.kevents[s].flags);
     }
     dprintf(fd, "=== END INSPECT ===\n");
 }
@@ -2107,7 +2233,7 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     KernelProcessTable *table = kernel_process_table(parent);
     unsigned options = request->flags & KERNEL_CLONE_CLEAR_SIGHAND ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
     int32_t pid = kernel_ptable_add_child(table, 0, task->tid, (int)(request->flags & KERNEL_CSIGNAL), 0, options);
-    error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
+    error = pid < 0 ? pid : kernel_ptable_establish_cred(table, pid, kernel_task_cred(task));
     // The child runs on this thread, in this host process, which is its host (core/task/vfork.h).
     KernelPidRecord self;
     if (!error) error = kernel_ptable_get(table, parent->pid, &self);
@@ -2178,7 +2304,30 @@ void fixed_native_fork_child(int host_writes) {
     state->clear_tid = state->robust_list_head = 0;
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
-    if (engine.darwin_image) kernel_darwin_fork(&darwin_guest_process()->darwin);
+    if (engine.darwin_image) {
+        kernel_darwin_fork(&darwin_guest_process()->darwin);
+        // XNU fork_create_child creates a fresh initial thread in the child: no inherited
+        // workqueue/workloop binding, old thread port (so thread_self_trap yields DARWIN_THREAD_SELF),
+        // special reply port, voucher, or per-thread credentials.
+        DarwinAbiThread *dt = &state->thread.task.darwin;
+        dt->stack_bottom = 0;
+        dt->pthread = 0;
+        dt->workloop = 0;
+        dt->self_port = 0;
+        dt->special_reply_port = 0;
+        dt->priority = 0;
+        dt->voucher = 0;
+        dt->restart_pending = 0;
+        dt->event_manager = 0;
+        dt->abi_lock_held = 0;
+        dt->has_thread_ids = 0;
+        memset(&dt->thread_cred, 0, sizeof(dt->thread_cred));
+        dt->cancel_state = 0;
+        dt->suspend_count = 0;
+        dt->suspend_blocker = NULL;
+        dt->receipt_pos = 0;
+        dt->kevent_fault_pos = 0;
+    }
     darwin_snapshot_gate_forked();
     darwin_guest_after_fork_ready();
     (void)darwin_snapshot_gate_start_peer(NULL);
@@ -2194,6 +2343,7 @@ static void process_ended(FixedProcess *self, int status);
 // them, its record. The last thread of the root ends the host process; the last of a process that
 // ends alone ends that process (kernel_inprocess_end), and the host process goes on.
 static _Noreturn void exit_thread(DarwinThread *state, int status) {
+    atomic_store_explicit(&state->host_mach_thread, 0, memory_order_release);
     KernelTask *task = &state->thread.task;
     FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
@@ -2303,21 +2453,26 @@ static uintptr_t enter_exec(FixedProcess *self, DarwinThread *state) {
 // deadlock with fixed_native_darwin_rendezvous) and never exit/fork/exec/deliver signals.
 // Keeping the thread pinned across these calls avoids two engine.lock acquisitions per syscall.
 static int darwin_syscall_can_stay_pinned(int64_t number) {
-    // Only register-only syscalls that never touch guest memory (which acquires mm read lock)
-    // or KSYS_LOCK_FD/abi_lock may stay pinned; otherwise a concurrent MM_WRITE -> exec_invalidate
-    // -> shadow_quiesce would AB-BA deadlock. Everything else uses lock-free park_fast/unpark_fast.
     switch (number) {
     case -28: // mach_task_self
-    case -59: case -60: case -61: // swtch_pri, swtch, thread_switch (sched_yield only)
+    case -89: // mach_timebase_info
     case 20:  // getpid
     case 24:  // getuid
     case 25:  // geteuid
     case 39:  // getppid
     case 43:  // getegid
     case 47:  // getgid
+    case 116: // gettimeofday
+    case 169: case 170: // csops, csops_audittoken
     case 178: case 179: case 180: // kdebug_trace*
+    case 199: // lseek
+    case 234: case 235: // getxattr, fgetxattr
+    case 302: case 303: case 304: // psynch_mutexdrop, psynch_cvbroad, psynch_cvsignal
+    case 308: case 309: case 312: // psynch_rw_unlock, psynch_rw_unlock2, psynch_cvclrprepost
     case 327: // issetugid
+    case 338: case 339: case 340: // stat64, fstat64, lstat64
     case 372: // thread_selfid
+    case 516: // ulock_wake
         return 1;
     default:
         return 0;
@@ -2328,25 +2483,18 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
     int64_t number = (int64_t)arch->saved_x[16];
-    FixedProcess *self = process_of(task->process);
     int stayed_pinned = darwin_syscall_can_stay_pinned(number) &&
                         !engine.threaded && !engine.trace && !arch->sync_hi &&
                         !gdb_rsp_active() &&
                         !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) &&
                         !atomic_load_explicit(&arch->shadow_reentry, memory_order_relaxed) &&
                         arch->shadow_link != NULL;
-    int parked_fast = 0;
     if (!stayed_pinned) {
-        if (number != 2 && number != 59 && number != 184 && number != 361 &&
-            !engine.trace && !gdb_rsp_active() &&
-            !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
-            parked_fast = aarch64_shadow_park_fast(self->shadow, arch);
-        if (!parked_fast) {
-            lock_engine();
-            aarch64_shadow_leave_locked(arch);
-            unlock_engine();
-        }
+        lock_engine();
+        aarch64_shadow_leave_locked(arch);
+        unlock_engine();
     }
+    FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     kernel_current = task;
     __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
@@ -2418,9 +2566,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     task->darwin.trace_syscall = number;
     task->darwin.trace_arg0 = arch->saved_x[0];
     task->darwin.trace_arg1 = arch->saved_x[1];
+    task->darwin.trace_arg5 = arch->saved_x[5];
     task->darwin.trace_pc = next_pc - 4;
     task->darwin.trace_fp = arch->saved_x[29];
-    task->darwin.trace_enter_ns = __builtin_expect(engine.trace, 0) ? kernel_clock_monotonic_ns() : 0;
+    task->darwin.trace_enter_ns = kernel_clock_monotonic_ns();
     task->darwin.trace_in_syscall = 1;
     if (task->record.log) record_enter(task, REC_DARWIN, (int)number, next_pc - 4);
     if (engine.trace && engine.darwin_image && number == 328 && arch->saved_x[1] == 6) {
@@ -2615,7 +2764,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 task->tid, (unsigned)task->darwin.self_port,
                 (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
     if (state->exec_pending) {
-        if (stayed_pinned || parked_fast) {
+        if (stayed_pinned) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2623,7 +2772,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         return enter_exec(self, state);
     }
     if (result.exited == GUEST_EXIT_THREAD) {
-        if (stayed_pinned || parked_fast) {
+        if (stayed_pinned) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2632,7 +2781,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         exit_thread(state, (int)result.value);
     }
     if (result.exited) {
-        if (stayed_pinned || parked_fast) {
+        if (stayed_pinned) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2649,8 +2798,34 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         report_stats();
         darwin_host_end(status);
     }
-    kernel_darwin_apply_syscall_result(number, result, second_result, NULL,
-                                       arch->saved_x, NULL, &arch->saved_nzcv, &arch->tls, &next_pc);
+    const uint64_t carry = UINT64_C(1) << 29;
+    if (number == DARWIN_SIGRETURN && !result.value) {
+        // The trampoline restored x0, x1 and NZCV along with the other registers.
+    } else if (result.value == -LINUX_ERESTARTNOINTR) {
+        // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
+        // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
+        // For WQOPS_THREAD_KEVENT_RETURN (0x100), the kevent changes were already applied
+        // before parking in return_worker(), so resume as plain WQOPS_THREAD_RETURN (0x40).
+        if (number == 368 && arch->saved_x[0] == 0x100) {
+            arch->saved_x[0] = 0x40;
+            arch->saved_x[1] = 0;
+            arch->saved_x[2] = 0;
+        }
+        next_pc -= 4;
+    } else if (number < 0) {
+        arch->saved_x[0] = result.value < 0 ? KERN_NOT_SUPPORTED : (uint64_t)result.value;
+    } else if ((number == 515 || number == 516 || number == 544) && (arch->saved_x[0] & 0x1000000u)) {
+        arch->saved_nzcv &= ~carry;
+        arch->saved_x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value) :
+                                             (uint64_t)result.value;
+    } else if (result.value < 0) {
+        arch->saved_nzcv |= carry;
+        arch->saved_x[0] = (uint64_t)darwin_abi_errno((int)-result.value);
+    } else {
+        arch->saved_nzcv &= ~carry;
+        arch->saved_x[0] = (uint64_t)result.value;
+        arch->saved_x[1] = second_result;
+    }
     if (continuation.pc) {
         darwin_thread_upcall(arch, &continuation);
         next_pc = continuation.pc;
@@ -2658,12 +2833,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // A sibling may have taken a shared signal since a masked wait returned.
     // Delivery also restores the saved mask when no handler runs.
     if (task->has_saved_mask || kernel_signal_deliverable(task)) {
-        if (stayed_pinned || parked_fast) {
+        if (stayed_pinned) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
             stayed_pinned = 0;
-            parked_fast = 0;
         }
         GuestContext regs = {.v = arch->saved_v};
         aarch64_shadow_save_context(&regs, arch, next_pc);
@@ -2681,16 +2855,6 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         lock_engine();
         aarch64_shadow_leave_locked(arch);
         uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
-        unlock_engine();
-        if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
-        return shadow;
-    }
-    if (parked_fast) {
-        uintptr_t shadow = aarch64_shadow_unpark_fast(self->shadow, arch, next_pc);
-        if (shadow) return shadow;
-        lock_engine();
-        aarch64_shadow_leave_locked(arch);
-        shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
         unlock_engine();
         if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
         return shadow;
@@ -2721,21 +2885,13 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     }
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
 
-    FixedProcess *self = process_of(task->process);
     // Out of translated code, the thread is the kernel's: the dispatcher takes the locks of the
     // call's class (core/syscall_table.c), and the calls this file answers itself take theirs.
-    int parked_fast = 0;
-    if (call.number != 220 && call.number != 435 && call.number != 221 &&
-        call.number != 139 && call.number != 93 && call.number != 94 &&
-        !engine.trace && !gdb_rsp_active() &&
-        !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
-        parked_fast = aarch64_shadow_park_fast(self->shadow, arch_state);
-    if (!parked_fast) {
-        lock_engine();
-        aarch64_shadow_leave_locked(arch_state);
-        unlock_engine();
-    }
+    lock_engine();
+    aarch64_shadow_leave_locked(arch_state);
+    unlock_engine();
     kernel_current = task;
+    FixedProcess *self = process_of(task->process);
     GuestMemory *memory = &self->space->memory;
     state->syscall_pc = next_pc;
     if (!kernel_seccomp_mode(task) && call.number == 113 && call.args[0] <= 7 && call.args[1]) {
@@ -2743,15 +2899,6 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         GuestSyscallResult res = linux_aarch64_syscall(task, &call);
         kernel_lock_release(task);
         arch_state->saved_x[0] = (uint64_t)res.value;
-        if (parked_fast) {
-            uintptr_t shadow = aarch64_shadow_unpark_fast(self->shadow, arch_state, next_pc);
-            if (shadow) return shadow;
-            lock_engine();
-            aarch64_shadow_leave_locked(arch_state);
-            shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
-            unlock_engine();
-            return shadow;
-        }
         return enter_guest(self, arch_state, next_pc);
     }
 
@@ -2918,13 +3065,6 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
-    if (parked_fast && (state->exec_pending || result.exited || task->has_saved_mask ||
-                        kernel_signal_deliverable(task) || !kernel_syscall_quiet(task))) {
-        lock_engine();
-        aarch64_shadow_leave_locked(arch_state);
-        unlock_engine();
-        parked_fast = 0;
-    }
     // execve replaced the program: the thread's state is the new program's, at its entry, and the
     // call ends as any other in those registers (a tracer's exit stop sees them).
     if (state->exec_pending) {
@@ -2957,17 +3097,7 @@ syscall_exit:
     }
     kernel_thread_syscall_end(&thread_host, task, &call, result);
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
-    uintptr_t shadow;
-    if (parked_fast) {
-        shadow = aarch64_shadow_unpark_fast(self->shadow, arch_state, next_pc);
-        if (shadow) return shadow;
-        lock_engine();
-        aarch64_shadow_leave_locked(arch_state);
-        shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
-        unlock_engine();
-    } else {
-        shadow = enter_guest(self, arch_state, next_pc);
-    }
+    uintptr_t shadow = enter_guest(self, arch_state, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
@@ -3026,9 +3156,17 @@ static void classify_fault(const GuestMemory *memory, int sig, unsigned esr, uin
         // protection faults deliver SIGSEGV while true past-EOF file faults stay SIGBUS.
         int is_write = (ec == 0x24) && ((esr & 0x40u) != 0);
         unsigned need = is_write ? GUEST_WRITE : (ec == 0x20 ? GUEST_EXEC : GUEST_READ);
-        size_t index = 0;
-        int matched = mm_find_region(memory, guest_addr, &index);
-        int perm_denied = matched && ((guest_region_at(memory, index)->permissions & need) != need);
+        size_t nregs = memory->region_count;
+        int matched = 0, perm_denied = 0;
+        for (size_t i = 0; i < nregs; ++i) {
+            const GuestRegion *entry = guest_region_at(memory, i);
+            uint64_t lo = entry->start.value;
+            if (guest_addr >= lo && guest_addr - lo < entry->size) {
+                matched = 1;
+                if ((entry->permissions & need) != need) perm_denied = 1;
+                break;
+            }
+        }
         if (perm_denied || !matched) {
             *linux_sig = 11; // Linux SIGSEGV
             *code = perm_denied ? SEGV_ACCERR_ : SEGV_MAPERR_;
@@ -3103,34 +3241,9 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     unsigned dfsc = esr & 0x3fu;
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) &&
         ((dfsc & 0x3c) == 0x0c || dfsc == 0x07) && !in_engine_lock) {
-        AArch64WriteFault wf;
-        AArch64WriteFault *wf_ptr = NULL;
-        uint64_t fault_gpc = 0;
-        if ((pc & 3u) == 0 && aarch64_shadow_find(self->shadow, pc, &fault_gpc)) {
-            wf.insn = *(const uint32_t *)pc;
-            for (int i = 0; i < 29; ++i) wf.regs.x[i] = ss->__x[i];
-            wf.regs.x[29] = __darwin_arm_thread_state64_get_fp(*ss);
-            wf.regs.x[30] = __darwin_arm_thread_state64_get_lr(*ss);
-            wf.regs.sp = __darwin_arm_thread_state64_get_sp(*ss);
-            wf.regs.v = (const unsigned char (*)[16])(const void *)uc->uc_mcontext->__ns.__v;
-            wf.host_address = raw_addr;
-            wf.writeback = -1;
-            wf.writeback_value = 0;
-            wf_ptr = &wf;
-        }
         lock_engine();
-        int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, wf_ptr);
+        int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, NULL);
         unlock_engine();
-        if (handled == AARCH64_WRITE_REPLAYED) {
-            __darwin_arm_thread_state64_set_pc_fptr(*ss, (void (*)(void))(pc + 4));
-            if (wf.writeback >= 0) {
-                if (wf.writeback < 29) ss->__x[wf.writeback] = wf.writeback_value;
-                else if (wf.writeback == 29) __darwin_arm_thread_state64_set_fp(*ss, wf.writeback_value);
-                else if (wf.writeback == 30) __darwin_arm_thread_state64_set_lr_fptr(*ss, (void (*)(void))wf.writeback_value);
-                else if (wf.writeback == 31) __darwin_arm_thread_state64_set_sp(*ss, wf.writeback_value);
-            }
-            return;
-        }
         if (handled) return;
     }
 
@@ -3223,7 +3336,6 @@ int fixed_native_darwin_rendezvous(KernelTask *caller) {
     // Enumerate `self->shadow->active` (maintained under `engine.lock`) rather than `process->tasks`.
     lock_engine_state();
     ++engine.rendezvous_waiters;
-    aarch64_shadow_slow_park_begin(self->shadow);
     for (;;) {
         size_t waiting = aarch64_shadow_rendezvous_kick_locked(self->shadow,
                                                                caller_thread ? &caller_thread->arch : NULL,
@@ -3235,7 +3347,6 @@ int fixed_native_darwin_rendezvous(KernelTask *caller) {
         }
         pthread_cond_timedwait_relative_np(&engine.rendezvous, &engine.lock, &retry);
     }
-    aarch64_shadow_slow_park_end(self->shadow);
     --engine.rendezvous_waiters;
     unlock_engine_state();
     return status;
@@ -3409,7 +3520,10 @@ static ShadowCacheBanks darwin_cache_banks(void *area, void (*lock)(void), void 
 static void darwin_shared_cache_keep(void) {
     if (shared_cache_write_fd < 0 || !shared_banks.base || !shared_engine_banks.area) return;
     const ShadowShareArea *area = shared_engine_banks.area;
-    if ((long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16) return;
+    if (area->format != SHADOW_SHARE_FORMAT || area->base != shared_banks.base ||
+        area->bank_count != shared_banks.count ||
+        (long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16)
+        return;
     // Serialize writes across forked workers using per-process POSIX record locks (fcntl F_SETLKW):
     // flock(2) is per open file description, which is shared across fork() and does not serialize workers.
     struct flock wlock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
@@ -3417,15 +3531,31 @@ static void darwin_shared_cache_keep(void) {
         if (errno != EINTR) return;
     }
     struct flock wunlock = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
-    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
-        struct stat st;
-        uint64_t code_bytes = 0;
-        for (uint32_t i = 0; i < area->bank_count; ++i)
-            if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
-                code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
-        if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= code_bytes + sizeof(ShadowCacheHeader)) {
-            (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
-            return;
+    uint64_t code_bytes = 0;
+    for (uint32_t i = 0; i < area->bank_count && i < SHADOW_SHARED_MAX_BANKS; ++i)
+        if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
+            code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
+    // No more than any budget of the directory (core/util/cache_budget.h).
+    const char *setting = debug_option("translation-cache-limit");
+    const uint64_t cache_limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
+    if (!code_bytes || code_bytes > cache_limit) {
+        (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
+        return;
+    }
+    // Skip redundant rewrites when another exiting worker already persisted equal or newer code.
+    struct stat st;
+    if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= sizeof(ShadowCacheHeader)) {
+        ShadowCacheHeader prev;
+        if (pread(shared_cache_write_fd, &prev, sizeof(prev), 0) == (ssize_t)sizeof(prev) &&
+            prev.magic == SHADOW_CACHE_MAGIC && prev.total_bytes == (uint64_t)st.st_size) {
+            uint64_t prev_code = 0;
+            for (uint32_t i = 0; i < prev.bank_count && i < SHADOW_SHARED_MAX_BANKS; ++i)
+                prev_code += prev.code_bytes[i];
+            if (code_bytes < prev_code + (UINT64_C(4) << 20) &&
+                !(shared_banks.mode == DARWIN_SHADOW_SHARE_JIT && code_bytes > prev_code)) {
+                (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
+                return;
+            }
         }
     }
     if (ftruncate(shared_cache_write_fd, 0) != 0 || lseek(shared_cache_write_fd, 0, SEEK_SET) != 0) {
@@ -3434,7 +3564,7 @@ static void darwin_shared_cache_keep(void) {
     }
     ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
     ShadowCacheSaved saved =
-        shadow_cache_save(&cb, shared_cache_loaded, UINT64_C(256) << 20, darwin_cache_write, &shared_cache_write_fd);
+        shadow_cache_save(&cb, shared_cache_loaded, cache_limit, darwin_cache_write, &shared_cache_write_fd);
     if (saved == SHADOW_CACHE_SAVED) {
         shared_cache_loaded = (long)area->entry_count;
     } else if (saved != SHADOW_CACHE_UNCHANGED) {
@@ -3497,7 +3627,7 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
         requested = DARWIN_SHADOW_SHARE_JIT;
         allow_fallback = 0;
     }
-    if (darwin_shared_banks_make(&shared_banks, SHADOW_SHARED_MAX_BANKS, requested, allow_fallback)) return NULL;
+    if (darwin_shared_banks_make(&shared_banks, 12, requested, allow_fallback)) return NULL;
     shared_base_instance = base_instance;
     shared_instance = local;
     void *area = local->shared->code_share_area.bytes;
@@ -3571,51 +3701,6 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
     mprotect(guest_memory_data(engine_memory(), guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
-// Writes through a temporary writable Mach remap alias so watched RWX pages can replay single
-// stores without mprotect/TLB shootdowns or full-page invalidation, enabling AArch64 trusted pages.
-static int write_guest(uint64_t guest_address, const void *bytes, size_t size) {
-    if (!size) return 0;
-    const GuestMemory *memory = engine_memory();
-    uintptr_t host_addr = (uintptr_t)guest_memory_data(memory, guest_address);
-    size_t page_size = memory->page_size ? memory->page_size : FN_PAGE_SIZE;
-    uintptr_t page = host_addr & ~(uintptr_t)(page_size - 1);
-    size_t off = host_addr - page;
-    if (off + size > page_size) return -1;
-    mach_vm_address_t alias = 0;
-    vm_prot_t cur_prot = 0, max_prot = 0;
-    kern_return_t kr = mach_vm_remap(mach_task_self(), &alias, page_size, 0,
-                                     VM_FLAGS_ANYWHERE, mach_task_self(), (mach_vm_address_t)page,
-                                     FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) return -1;
-    if (!(cur_prot & VM_PROT_WRITE)) {
-        kr = mach_vm_protect(mach_task_self(), alias, page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        if (kr != KERN_SUCCESS) {
-            mach_vm_deallocate(mach_task_self(), alias, page_size);
-            return -1;
-        }
-    }
-    void *dst = (void *)(uintptr_t)(alias + off);
-    if (size == 1) {
-        __atomic_store_n((uint8_t *)dst, *(const uint8_t *)bytes, __ATOMIC_RELAXED);
-    } else if (size == 2 && ((uintptr_t)dst & 1u) == 0) {
-        uint16_t v;
-        memcpy(&v, bytes, sizeof(v));
-        __atomic_store_n((uint16_t *)dst, v, __ATOMIC_RELAXED);
-    } else if (size == 4 && ((uintptr_t)dst & 3u) == 0) {
-        uint32_t v;
-        memcpy(&v, bytes, sizeof(v));
-        __atomic_store_n((uint32_t *)dst, v, __ATOMIC_RELAXED);
-    } else if (size == 8 && ((uintptr_t)dst & 7u) == 0) {
-        uint64_t v;
-        memcpy(&v, bytes, sizeof(v));
-        __atomic_store_n((uint64_t *)dst, v, __ATOMIC_RELAXED);
-    } else {
-        memcpy(dst, bytes, size);
-    }
-    mach_vm_deallocate(mach_task_self(), alias, page_size);
-    return 0;
-}
-
 int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
                                         const KernelTimespec *deadline, uint32_t tid) {
     return darwin_futex_wait_until(darwin_guest_futex_table(kernel_current->process), memory, NULL,
@@ -3639,7 +3724,6 @@ static AArch64ShadowHost shadow_host = {
     .patch_code = patch_code,
     .protect = protect,
     .protect_shared = protect_shared,
-    .write_guest = write_guest,
     .lock = lock_engine,
     .unlock = unlock_engine,
     .trylock = trylock_engine,
@@ -3672,7 +3756,9 @@ static void init_host(FixedProcess *self) {
 static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     FixedProcess *self = bind_space(space);
     self->process = darwin_guest_process();
-    engine.diagnostic_fd = diagnostic_fd;
+    int diag = diagnostic_fd >= 0 ? fcntl(diagnostic_fd, F_DUPFD_CLOEXEC, 3) : -1;
+    if (diag < 0) diag = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    engine.diagnostic_fd = diag;
     engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     if (debug_option("darwin-virtual-frame"))

@@ -42,7 +42,7 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     atomic_store_explicit(&b->signaled, 1, memory_order_release);
     cb = b->wake_cb;
     ctx = b->wake_ctx;
-    if (b->waiting) kernel_cond_signal(&b->cond);
+    kernel_cond_signal(&b->cond);
     kernel_mutex_unlock(&b->lock);
     if (cb) cb(ctx, events);
 }
@@ -63,15 +63,10 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task, i
             break;
         }
         int64_t rem = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
-        if (deadline_ns >= 0 && rem <= 0) {
-            result = -LINUX_ETIMEDOUT;
-        } else {
-            ++b->waiting;
-            if (task) result = kernel_cond_wait_guest(&b->cond, &b->lock, task, rem);
-            else if (rem < 0) result = kernel_cond_wait(&b->cond, &b->lock);
-            else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
-            --b->waiting;
-        }
+        if (deadline_ns >= 0 && rem <= 0) result = -LINUX_ETIMEDOUT;
+        else if (task) result = kernel_cond_wait_guest(&b->cond, &b->lock, task, rem);
+        else if (rem < 0) result = kernel_cond_wait(&b->cond, &b->lock);
+        else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
         // A host timeout can end marginally before the deadline; only the deadline decides.
         if (result == -LINUX_ETIMEDOUT && kernel_clock_monotonic_ns() < deadline_ns) result = 0;
         if (result) break;
@@ -84,24 +79,11 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task, i
 int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) { return wait(b, deadline_ns, NULL, 0); }
 
 static void lock_sleeping(KernelTask *task) {
-    for (;;) {
-        uint32_t idle = 0;
-        if (atomic_compare_exchange_weak_explicit(&task->sleeping_lock, &idle, 1u,
-                                                  memory_order_acquire, memory_order_relaxed))
-            return;
-        while (atomic_load_explicit(&task->sleeping_lock, memory_order_relaxed)) {
-#if defined(__x86_64__) || defined(__i386__)
-            __asm__ volatile("pause");
-#elif defined(__aarch64__)
-            __asm__ volatile("yield");
-#endif
-        }
-    }
+    uint32_t idle = 0;
+    while (!atomic_compare_exchange_weak(&task->sleeping_lock, &idle, 1)) idle = 0;
 }
 
-static void unlock_sleeping(KernelTask *task) {
-    atomic_store_explicit(&task->sleeping_lock, 0u, memory_order_release);
-}
+static void unlock_sleeping(KernelTask *task) { atomic_store(&task->sleeping_lock, 0); }
 
 static void set_sleeping(KernelTask *task, KernelThreadBlocker *b) {
     lock_sleeping(task);
@@ -162,7 +144,6 @@ void kernel_wq_forked(KernelWaiterQueue *q) {
     kernel_mutex_init(&q->lock);
     q->head = NULL;
     q->tail = NULL;
-    atomic_store_explicit(&q->waiters, 0u, memory_order_relaxed);
 }
 
 void kernel_wq_destroy(KernelWaiterQueue *q) {
@@ -179,7 +160,6 @@ void kernel_wq_add(KernelWaiterQueue *q, KernelWaiter *w) {
         else q->head = w;
         q->tail = w;
         w->linked = 1;
-        atomic_fetch_add_explicit(&q->waiters, 1u, memory_order_seq_cst);
     }
     kernel_mutex_unlock(&q->lock);
 }
@@ -195,7 +175,6 @@ void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w) {
         w->next = NULL;
         w->queue = NULL;
         w->linked = 0;
-        atomic_fetch_sub_explicit(&q->waiters, 1u, memory_order_relaxed);
     }
     kernel_mutex_unlock(&q->lock);
 }
@@ -203,12 +182,9 @@ void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w) {
 uint32_t kernel_wq_notify(KernelWaiterQueue *q, uint32_t events) {
     // 0x001=IN, 0x004=OUT, 0x008=ERR, 0x010=HUP, 0x2000=RDHUP
     if (events & (0x001u | 0x008u | 0x010u | 0x2000u))
-        atomic_fetch_add_explicit(&q->rd_edge_gen, 1, memory_order_release);
+        atomic_fetch_add_explicit(&q->rd_edge_gen, 1, memory_order_acq_rel);
     if (events & (0x004u | 0x008u | 0x010u))
-        atomic_fetch_add_explicit(&q->wr_edge_gen, 1, memory_order_release);
-    // Dekker-paired with kernel_wq_add's seq_cst waiters++ before the waiter re-checks readiness.
-    atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load_explicit(&q->waiters, memory_order_relaxed)) return 0;
+        atomic_fetch_add_explicit(&q->wr_edge_gen, 1, memory_order_acq_rel);
     kernel_mutex_lock(&q->lock);
     uint32_t notified = 0;
     for (KernelWaiter *w = q->head; w; w = w->next) {

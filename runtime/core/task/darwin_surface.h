@@ -10,6 +10,7 @@ uint32_t kernel_darwin_surface_lookup(struct KernelTask *task, const DarwinHost 
                                      KernelObjectId object, DarwinSurfaceInfo *info);
 KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t connection, uint32_t id);
 uint32_t kernel_darwin_surface_window_id(const DarwinAbiState *state, uint32_t connection, uint32_t id);
+int kernel_darwin_surface_layout(struct KernelTask *task, uint32_t id, DarwinSurfaceLayout *out);
 uint32_t kernel_darwin_scanout_present(struct KernelTask *task, uint32_t id);
 uint32_t kernel_darwin_scanout_copy(struct KernelTask *task, KernelObjectId *surface);
 void kernel_darwin_surface_cancel_view(struct KernelTask *task, uint32_t connection, uint32_t id);

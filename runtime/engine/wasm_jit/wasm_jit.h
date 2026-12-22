@@ -29,6 +29,7 @@ typedef enum {
     WASM_TRAP_STACK_OVERFLOW = 8,
     WASM_TRAP_IMPORT_MISSING = 9,
     WASM_TRAP_IMPORT_ABORT = 10,
+    WASM_TRAP_EXCEPTION = 11,
 } WasmTrap;
 
 typedef struct {
@@ -116,6 +117,15 @@ typedef struct WasmJitModule {
 
     WasmDataSeg *datas;
     uint32_t data_count;
+
+    // When non-zero, global.get/set dereference inst->global_ptrs[idx] (shared dylink.0 GOT slots).
+    int use_global_ptrs;
+    // When non-zero, linear memory sits in an 8 GiB (4 GiB + 4 GiB) guard-page reservation;
+    // loads/stores omit explicit bounds checks and rely on host fault-trapping -> WASM_TRAP_MEM_OOB.
+    int use_guard_pages;
+    // When non-zero, emit 100% position-independent AOT code that dispatches C helpers via
+    // inst->helpers[] instead of embedding runtime host pointers (zero relocations!).
+    int aot_pic;
 } WasmJitModule;
 
 struct WasmJitInstance;
@@ -124,6 +134,15 @@ struct WasmJitInstance;
 // args_and_results[0..max(params,results)). Return 0 on success, non-zero WasmTrap on abort.
 typedef int (*WasmJitImportFn)(struct WasmJitInstance *inst, uint32_t import_idx, uint64_t *args_and_results,
                                void *user_ctx);
+typedef int (*WasmJitExtCallFn)(struct WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_and_results,
+                                void *user_ctx);
+typedef int (*WasmJitExtIndirectFn)(struct WasmJitInstance *inst, uint32_t type_idx, uint32_t elem_idx,
+                                    uint64_t *args_and_results, void *user_ctx);
+typedef uint32_t (*WasmJitExtMemGrowFn)(struct WasmJitInstance *inst, uint32_t delta_pages, void *user_ctx);
+typedef uint32_t (*WasmJitExtAtomicNotifyFn)(struct WasmJitInstance *inst, uint32_t addr, uint32_t count,
+                                             void *user_ctx);
+typedef int32_t (*WasmJitExtAtomicWaitFn)(struct WasmJitInstance *inst, uint32_t addr, uint64_t expected,
+                                          int64_t timeout_ns, int is64, void *user_ctx);
 
 typedef int (*WasmJitEntryFn)(struct WasmJitInstance *inst, uint64_t *args_and_results);
 
@@ -145,8 +164,9 @@ typedef struct WasmJitInstance {
     uint64_t mem_size;      // bytes
     uint32_t mem_max_pages; // 65536 if unspecified
 
-    // Globals (raw 64-bit bit patterns).
+    // Globals (raw 64-bit bit patterns, or indirect pointers when module->use_global_ptrs != 0).
     uint64_t *globals;
+    uint64_t **global_ptrs;
     uint32_t global_count;
 
     // Indirect call table: func index (UINT32_MAX = null).
@@ -164,9 +184,17 @@ typedef struct WasmJitInstance {
     uint64_t *stack_end;
     uint64_t *sp; // current top of stack (for nested calls)
 
-    // Host import dispatcher.
+    // Host import & external VM dispatchers (NULL for standalone WasmJitInstance).
     WasmJitImportFn import_fn;
+    WasmJitExtCallFn ext_call;
+    WasmJitExtIndirectFn ext_call_indirect;
+    WasmJitExtMemGrowFn ext_mem_grow;
+    WasmJitExtAtomicNotifyFn ext_atomic_notify;
+    WasmJitExtAtomicWaitFn ext_atomic_wait;
     void *import_ctx;
+
+    // Position-independent AOT helper dispatch table (indexed by WasmJitHelperId).
+    const uintptr_t *helpers;
 
     // Last trap code (WasmTrap).
     uint32_t last_trap;
@@ -186,10 +214,15 @@ int32_t wasm_jit_module_find_import_global(const WasmJitModule *mod, const char 
 // Compiles all defined functions in `mod` into AArch64 machine code at `code_buf[0..cap_words)`.
 // Caller is responsible for W^X / icache flush before executing. Returns 0 or -1 on error/overflow.
 int wasm_jit_compile_a64(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out);
+// Partial compilation: compiles every supported function; unsupported functions get func_offsets[i] == SIZE_MAX.
+int wasm_jit_compile_a64_partial(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out,
+                                 uint32_t *out_compiled_count);
 
 // Compiles all defined functions in `mod` into x86-64 (System V AMD64 ABI) machine code at
 // `code_buf[0..cap_bytes)`. Returns 0 or -1 on error/overflow.
 int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out);
+int wasm_jit_compile_x64_partial(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out,
+                                 uint32_t *out_compiled_count);
 void wasm_jit_compiled_destroy(WasmJitCompiled *comp);
 
 // Initializes a runnable instance (allocates linear memory, globals, table, operand stack,
@@ -204,5 +237,9 @@ int wasm_jit_call(WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_and_r
 
 // Grows linear memory by `delta_pages`. Returns previous page count, or UINT32_MAX (-1) on failure.
 uint32_t wasm_jit_memory_grow(WasmJitInstance *inst, uint32_t delta_pages);
+
+// Returns the PIC AOT helper dispatch table for AArch64 / x86-64 (assigned to inst->helpers).
+const uintptr_t *wasm_jit_a64_helpers(void);
+const uintptr_t *wasm_jit_x64_helpers(void);
 
 #endif

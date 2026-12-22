@@ -340,6 +340,17 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
     return status;
 }
 
+int kernel_darwin_surface_layout(KernelTask *task, uint32_t id, DarwinSurfaceLayout *out) {
+    if (!task || !task->process || !out) return -LINUX_EINVAL;
+    const DarwinSurface *surface = task->process->darwin.surfaces;
+    for (; surface; surface = surface->next)
+        if (surface_id(surface) == id && surface->users) {
+            *out = surface->layout;
+            return 0;
+        }
+    return -LINUX_ENOENT;
+}
+
 uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     Instance *instance = task->process->instance;
     if (!instance || !instance->darwin_scanout || !instance->objects || !instance->processes ||

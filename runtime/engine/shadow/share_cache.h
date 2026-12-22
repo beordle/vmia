@@ -76,12 +76,13 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
 typedef enum {
     SHADOW_CACHE_SAVED,
     SHADOW_CACHE_UNCHANGED, // nothing to keep beyond the `loaded` entries the file had: no file written
-    SHADOW_CACHE_TOO_LARGE, // more code than `limit` bytes: no file written, and the old one should go
+    SHADOW_CACHE_TOO_LARGE, // more code than `limit` bytes or half the banks: no file written, and the old one should go
     SHADOW_CACHE_FAILED,    // the writer failed: what it wrote should go
 } ShadowCacheSaved;
 
 // Writes the instance's shared translations, under the area's lock, so that every link in the code
-// leads to a block the index has: when its banks' code is at most `limit` bytes and the index has
+// leads to a block the index has: when its banks' code is at most `limit` bytes and half of what the
+// banks can hold, and the index has
 // grown enough beyond the `loaded` entries the file had to be worth writing it all again
 // (SHADOW_CACHE_GROWTH): a program that runs as it ran before translates a few blocks each time (what
 // depends on its input, its environment, the time), which are not worth a write of the whole file.

@@ -13,7 +13,6 @@
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
-#include "core/task/task.h"
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 
@@ -26,7 +25,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -61,7 +59,6 @@ static struct {
     pthread_cond_t translated;
     uint64_t wakes;
     LinuxEngineSpace *spaces;
-    int darwin_syscalls;
     int gdb_first_stop;
     int initialized;
 } engine = {
@@ -91,10 +88,7 @@ static KernelRwLock *engine_mm(void) {
 
 static void lock_engine(void) {
     KernelRwLock *mm = engine_mm();
-    if (mm) {
-        kernel_rwlock_read_lock(mm);
-        kernel_mm_external_held(1);
-    }
+    if (mm) kernel_rwlock_read_lock(mm);
     pthread_mutex_lock(&engine.lock);
     held_mm = mm;
 }
@@ -103,10 +97,7 @@ static void unlock_engine(void) {
     KernelRwLock *mm = held_mm;
     held_mm = NULL;
     pthread_mutex_unlock(&engine.lock);
-    if (mm) {
-        kernel_mm_external_held(-1);
-        kernel_rwlock_read_unlock(mm);
-    }
+    if (mm) kernel_rwlock_read_unlock(mm);
 }
 
 static int trylock_engine(void) {
@@ -116,7 +107,6 @@ static int trylock_engine(void) {
         if (mm) kernel_rwlock_read_unlock(mm);
         return 0;
     }
-    if (mm) kernel_mm_external_held(1);
     held_mm = mm;
     return 1;
 }
@@ -238,12 +228,6 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         ucontext_t *uc = (ucontext_t *)context;
         uint64_t guest_pc = 0;
         if (aarch64_shadow_find(space->shadow, (uintptr_t)uc->uc_mcontext.pc, &guest_pc)) {
-            if (debug_option("shadow-faults")) {
-                uint32_t insn = 0;
-                memcpy(&insn, (const void *)(uintptr_t)guest_pc, sizeof(insn));
-                fprintf(stderr, "[shadow-fault] sig=%d code=%d si_addr=%p guest_pc=0x%llx insn=0x%08x\n",
-                        signal, info->si_code, info->si_addr, (unsigned long long)guest_pc, insn);
-            }
             AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)uc->uc_mcontext.regs[28];
             aarch64_shadow_defer_fault(state, signal, info->si_code, (uintptr_t)info->si_addr);
             if (signal == SIGBUS && info->si_code == BUS_ADRALN && fault_syndrome(uc) == FN_ESR_SP_ALIGNMENT)
@@ -255,26 +239,6 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     }
 
     // Unhandled host fault: restore default and re-raise.
-    if (debug_option("shadow-faults") && context) {
-        ucontext_t *uc = (ucontext_t *)context;
-        uint64_t fpc = (uint64_t)uc->uc_mcontext.pc;
-        fprintf(stderr, "[host-fault] sig=%d code=%d si_addr=%p pc=0x%llx lr=0x%llx\n",
-                signal, info ? info->si_code : 0, info ? info->si_addr : NULL,
-                (unsigned long long)fpc, (unsigned long long)uc->uc_mcontext.regs[30]);
-        FILE *mf = fopen("/proc/self/maps", "r");
-        if (mf) {
-            char line[512];
-            while (fgets(line, sizeof(line), mf)) {
-                unsigned long long lo = 0, hi = 0, off = 0;
-                if (sscanf(line, "%llx-%llx %*4s %llx", &lo, &hi, &off) == 3 && fpc >= lo && fpc < hi) {
-                    fprintf(stderr, "[host-fault] map off=0x%llx line=%s",
-                            (unsigned long long)(fpc - lo + off), line);
-                    break;
-                }
-            }
-            fclose(mf);
-        }
-    }
     struct sigaction def = {.sa_handler = SIG_DFL};
     sigemptyset(&def.sa_mask);
     sigaction(signal, &def, NULL);
@@ -285,16 +249,9 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
-    int is_darwin = st->owner->task && st->owner->task->process && st->owner->task->process->darwin.active;
-    uint64_t nr = is_darwin ? arch_state->saved_x[16] : arch_state->saved_x[8];
-    int parked_fast = 0;
-    if (!is_darwin && nr != 220 && nr != 435 && nr != 221 && nr != 139 && nr != 93 && nr != 94 && !gdb_rsp_active())
-        parked_fast = aarch64_shadow_park_fast(st->space->shadow, arch_state);
-    if (!parked_fast) {
-        lock_engine();
-        aarch64_shadow_leave_locked(arch_state);
-        unlock_engine();
-    }
+    lock_engine();
+    aarch64_shadow_leave_locked(arch_state);
+    unlock_engine();
 
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
@@ -304,35 +261,17 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     // safe point so pending signals / freeze requests are delivered promptly.
     atomic_store(&st->owner->interrupted, 0);
     GuestSyscall call = {
-        .number = is_darwin ? regs.x[16] : regs.x[8],
+        .number = regs.x[8],
         .args = {regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5]},
         .regs = &regs,
     };
     engine.handler(st->owner, &call);
-    if (atomic_exchange(&st->owner->interrupted, 0)) {
-        if (parked_fast) {
-            lock_engine();
-            aarch64_shadow_leave_locked(arch_state);
-            unlock_engine();
-            parked_fast = 0;
-        }
-        engine.safe_point(st->owner, &regs, NULL);
-    }
+    if (atomic_exchange(&st->owner->interrupted, 0)) engine.safe_point(st->owner, &regs, NULL);
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
 
-    uintptr_t shadow;
-    if (parked_fast) {
-        shadow = aarch64_shadow_unpark_fast(st->space->shadow, arch_state, pc);
-        if (shadow) return shadow;
-        lock_engine();
-        aarch64_shadow_leave_locked(arch_state);
-        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
-        unlock_engine();
-    } else {
-        lock_engine();
-        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
-        unlock_engine();
-    }
+    lock_engine();
+    uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
+    unlock_engine();
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
@@ -401,7 +340,6 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         .window = space->memory.window,
         .fixed_bias = &engine.fixed_bias,
         .redirect_low_window = &engine.redirect_low_window,
-        .darwin_syscalls = &engine.darwin_syscalls,
         .cpu = &engine.cpu,
         .isa = &engine.isa,
         .watch = 1,
@@ -505,23 +443,6 @@ static void shadow_exec(LinuxEngineSpace *space) {
 
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
-    engine.darwin_syscalls = program->darwin_macho ? 1 : 0;
-    const char *pauth_opt = debug_option("shadow-pauth");
-    if (pauth_opt && strcmp(pauth_opt, "soft") == 0) {
-        aarch64_shadow_set_host_pauth(0);
-    } else if (pauth_opt && strcmp(pauth_opt, "hw") == 0) {
-        aarch64_shadow_set_host_pauth(1);
-    } else {
-#ifdef AT_HWCAP
-        // Runtime PAuth environment sensing: passthrough hardware PAC when HWCAP_PACA (1<<30)
-        // is present (Graviton3+, AmpereOne, Apple Silicon Linux VM), else fall back to ARMv8.0
-        // software PAC strip (Raspberry Pi 4/5, Graviton2).
-        aarch64_shadow_set_host_pauth((getauxval(AT_HWCAP) & (1UL << 30)) != 0);
-#else
-        aarch64_shadow_set_host_pauth(0);
-#endif
-    }
-    if (program->darwin_macho) engine.isa.enforced = 0;
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
     st->start_pc = aarch64_shadow_load_context(&st->arch, &initial);
@@ -541,15 +462,6 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     if (stack) aarch64_set_guest_sp(&cst->arch, stack);
     cst->arch.tls = child->guest_fs;
     return 0;
-}
-
-void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
-    ShadowThread *st = shadow_of(thread);
-    if (!st || !regs) return;
-    memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
-    st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
-    st->arch.tls = tls;
-    thread->guest_fs = tls;
 }
 
 static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxEngineSpace *space, uint64_t stack) {
@@ -578,6 +490,13 @@ static void shadow_close(LinuxEngineSpace *space) {
 static void shadow_resume(LinuxGuestThread *thread) {
     ShadowThread *st = shadow_of(thread);
     uint64_t pc = st->start_pc;
+    if (atomic_exchange(&thread->interrupted, 0)) {
+        GuestContext regs;
+        aarch64_shadow_save_context(&regs, &st->arch, pc);
+        engine.safe_point(thread, &regs, NULL);
+        pc = aarch64_shadow_load_context(&st->arch, &regs);
+        st->start_pc = pc;
+    }
     lock_engine();
     if (engine.gdb_first_stop) {
         engine.gdb_first_stop = 0;
@@ -668,9 +587,6 @@ const LinuxEngine linux_shadow_engine = {
 };
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
-    {"shadow-pauth", "auto|hw|soft",
-     "control AArch64 PAC handling (auto detects HWCAP_PACA, hw passes through, soft uses ARMv8.0 strip)"},
-    {"shadow-faults", NULL, "log synchronous guest faults caught by the AArch64 shadow engine"},
     {NULL, NULL, NULL},
 };
 
@@ -680,3 +596,12 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
 }
 
 void linux_shadow_share_keep(void) {}
+
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
+    ShadowThread *st = shadow_of(thread);
+    if (!st || !regs) return;
+    memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
+    st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
+    st->arch.tls = tls;
+    thread->guest_fs = tls;
+}

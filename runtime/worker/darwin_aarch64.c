@@ -35,9 +35,12 @@
 #include "core/task/cred.h"
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_exec.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "host/posix/errno_map.h"
+#include "host/darwin/snapshot_gate.h"
+#include "wasm32_guest.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -65,11 +68,18 @@ static int report(const char *what) {
     return 125;
 }
 
+static const DebugOptionInfo wasm32_debug_options[] = {
+    {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
+    {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
+    {"wasm-interp", NULL, "force interpreter for native wasm32 guests (disable JIT)"},
+    {NULL, NULL, NULL},
+};
+
 // The debugging switches (core/util/debug_options.h): the engine's, its host's and the guest
 // window's (core/instance/window_setting.h).
 const DebugOptionInfo *const instance_debug_options[] = {
     aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, guest_primitives_debug_options,
-    hv_aarch64_debug_options,
+    hv_aarch64_debug_options, wasm32_debug_options,
     snapshot_session_debug_options, window_debug_options, darwin_gui_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
@@ -77,7 +87,7 @@ static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
                                .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true,
+                               .publish = true, .gui = true, .gui_host = true, .gui_screen = true, .gpu = true, .audio = true,
                                .boot_darwin = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
@@ -186,6 +196,13 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("worker requires its instance");
     execution.broker = WORKER_BROKER_FD;
     int restoring = start->restore;
+    int restoring_wasm = 0;
+    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) >= 0) {
+        uint8_t whead[8] = {0};
+        if (pread(WORKER_RESTORE_FD, whead, sizeof(whead), 0) == 8 && wasm32_is_snapshot_magic(whead, 8)) {
+            restoring_wasm = 1;
+        }
+    }
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
@@ -251,8 +268,15 @@ int darwin_worker_main(const WorkerStart *start) {
         guest_engine = &execution.subpage_engine;
     }
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
-                          restoring))
+                          restoring && !restoring_wasm))
         return report("cannot initialize guest descriptors");
+    darwin_guest_set_wasm32_runner(wasm32_guest_run);
+    static const DarwinWasm32SnapshotHooks wasm32_snap_hooks = {
+        .is_active = wasm32_guest_is_active,
+        .take = wasm32_guest_take_snapshot,
+        .resume = wasm32_guest_resume_snapshot,
+    };
+    darwin_snapshot_gate_set_wasm32_hooks(&wasm32_snap_hooks);
     if (ir_jit_x86_64 && darwin_guest_cpu()) {
         darwin_guest_show_cpu(darwin_guest_cpu());
         (void)kernel_signal_set_cpu(darwin_guest_process(), darwin_guest_cpu());
@@ -321,6 +345,30 @@ int darwin_worker_main(const WorkerStart *start) {
     else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
+        uint8_t head[8] = {0};
+        ssize_t got_head = pread(WORKER_RESTORE_FD, head, sizeof(head), 0);
+        if (got_head == 8 && wasm32_is_snapshot_magic(head, 8)) {
+            off_t sz = lseek(WORKER_RESTORE_FD, 0, SEEK_END);
+            if (sz > 0 && lseek(WORKER_RESTORE_FD, 0, SEEK_SET) == 0) {
+                uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+                if (!buf) return report("out of memory reading VMIAWASM snapshot");
+                size_t rd = 0;
+                while (rd < (size_t)sz) {
+                    ssize_t n = read(WORKER_RESTORE_FD, buf + rd, (size_t)sz - rd);
+                    if (n <= 0) break;
+                    rd += (size_t)n;
+                }
+                static const DarwinSnapshotEngine wasm32_snap_engine = {.diagnostic_fd = STDERR_FILENO};
+                if (snapshots && darwin_snapshot_gate_start(&wasm32_snap_engine))
+                    return report("cannot answer the snapshot gate");
+                worker_start_ready(start);
+                char werr[256] = {0};
+                int rc = wasm32_guest_restore(&main_thread.task, buf, rd, werr, sizeof(werr));
+                free(buf);
+                if (rc == 125 && werr[0]) return report(werr);
+                return rc;
+            }
+        }
         if (hv_aarch64_selected())
             return hv_aarch64_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
                                       snapshots, say_ready, start);
@@ -328,6 +376,32 @@ int darwin_worker_main(const WorkerStart *start) {
                                     snapshots, say_ready, start);
     }
     if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
+    // Native wasm32 guest dispatch (\0asm magic): runs unmodified wasm32-vmia-musl binaries directly!
+    if (start->argv.count > 0 && !boot_darwin) {
+        KernelExec wexec = {0};
+        if (kernel_exec_search(darwin_guest_process()->files, start->argv.items[0],
+                               start->argv.count, (char *const *)start->argv.items,
+                               start->env.count, (char *const *)start->env.items, &wexec) == 0) {
+            if (wasm32_is_magic(wexec.contents.data, wexec.contents.size)) {
+                const char *snap_out = debug_option("wasm-snap-out");
+                const char *snap_after_s = debug_option("wasm-snap-after");
+                uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+                static const DarwinSnapshotEngine wasm32_snap_engine = {.diagnostic_fd = STDERR_FILENO};
+                if (snapshots && darwin_snapshot_gate_start(&wasm32_snap_engine))
+                    return report("cannot answer the snapshot gate");
+                worker_start_ready(start);
+                char werr[256] = {0};
+                int rc = wasm32_guest_run(&main_thread.task, wexec.contents.data, wexec.contents.size,
+                                          wexec.program[0] ? wexec.program : start->argv.items[0],
+                                          wexec.argc, wexec.argv, wexec.envc, wexec.envp,
+                                          snapshots || (snap_out != NULL), snap_out, snap_after, werr, sizeof(werr));
+                kernel_exec_release(&wexec);
+                if (rc == 125 && werr[0]) return report(werr);
+                return rc;
+            }
+            kernel_exec_release(&wexec);
+        }
+    }
     GuestAddress sp, entry;
     char message[256];
     const char *error = aarch64_guest_first_program(&execution.space, start->argv.count, (char *const *)start->argv.items,

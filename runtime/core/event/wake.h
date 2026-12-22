@@ -85,7 +85,7 @@ typedef struct KernelWakeWatch {
 const KernelWakeHost *kernel_wake_host(void);
 
 // A process's view. Only the local index uses addresses, never the shared area.
-enum { KERNEL_WAKE_BUCKET_BITS = 8, KERNEL_WAKE_BUCKETS = 1 << KERNEL_WAKE_BUCKET_BITS };
+enum { KERNEL_WAKE_BUCKET_BITS = 8, KERNEL_WAKE_BUCKETS = 1 << KERNEL_WAKE_BUCKET_BITS, KERNEL_WAKE_STRIPES = 16 };
 typedef struct {
     KernelWakeArea *area;
     KernelProcessTable *table; // who this process is (its `self`, and its record's host process)
@@ -95,10 +95,15 @@ typedef struct {
     const KernelWakeHost *host;
     void *context;
     int32_t pid;   // the guest pid its doorbell is under; 0 until its first arm
-    // The list of watches (below the file locks, above the waiter queues' locks): written by watch
-    // and unwatch and the relay's pass, read by the fan out that ends every notification, which
-    // the threads of a process do beside each other (a send on one socket, a receive on another).
+    // The doorbell's setting up, and the relay's pass beside it.
     KernelRwLock lock;
+    // The list of watches (below the file locks and `lock`, above the waiter queues' locks), a lock
+    // for each stripe of its buckets, so that the threads of a process that notify different points
+    // (a send on one socket, a receive on another) share no lock's line: written by watch and
+    // unwatch and the relay's pass, read by the fan out that ends every notification.
+    struct {
+        _Alignas(64) KernelRwLock lock;
+    } stripes[KERNEL_WAKE_STRIPES];
     KernelWakeWatch *watches[KERNEL_WAKE_BUCKETS]; // watches of the same point are adjacent
     _Atomic uint32_t bucket_counts[KERNEL_WAKE_BUCKETS]; // lock-free empty-bucket check for notify_local
     // An optional process-local service on the same relay. The callback returns the delay until
@@ -190,8 +195,10 @@ void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWake
 // For temporary watches on a long-lived point with no independent subscriptions.
 // Disarm this process only when the last watch of that point is removed.
 void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch);
-// This process may wait for `point`: what it waits for was not ready.
-void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
+// This process may wait for `point`: what it waits for was not ready. 0 when this process has no
+// doorbell to be rung on (none is free, or it is not in the process table yet): a waiter then cannot
+// count on a ring and must look again by itself.
+int kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
 // This process no longer needs notifications from `point`.
 void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point);
 // What waiters of `point` wait for changed: GUEST_EVENT_IN, _HUP, _RDHUP and _ERR are the

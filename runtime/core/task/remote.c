@@ -4,13 +4,19 @@
 
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
+#include "core/task/clock.h"
 #include "core/task/ptrace.h"
+#include "core/task/seccomp.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -137,7 +143,131 @@ int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint32_t space, uint6
                     force ? KERNEL_REMOTE_FORCE_WRITE : KERNEL_REMOTE_WRITE);
 }
 
+int64_t kernel_remote_fd_link(KernelTask *task, int32_t pid, int fd, char *out, size_t capacity) {
+    if (!task || fd < 0 || !out || !capacity) return -LINUX_EINVAL;
+    size_t cap = capacity < KERNEL_TRANSFER_BLOCK ? capacity : KERNEL_TRANSFER_BLOCK;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LINK,
+                                   .target = pid, .address = (uint64_t)(unsigned)fd, .length = cap};
+    int64_t r = kernel_remote_call(task, &request, NULL, out, cap);
+    if (r < 0) return r;
+    out[cap - 1] = 0;
+    return r;
+}
+
+static KernelMmAreas areas_of(const GuestMemory *memory) {
+    return memory ? (KernelMmAreas){memory->program.arg_start, memory->program.arg_end, memory->program.env_start, memory->program.env_end}
+                  : (KernelMmAreas){0};
+}
+
+int kernel_remote_mm_areas(KernelTask *task, int32_t pid, KernelMmAreas *out) {
+    *out = (KernelMmAreas){0};
+    if (!task || !task->process) return -LINUX_ESRCH;
+    if (pid == task->process->pid) {
+        *out = areas_of(task->process->memory);
+        return 0;
+    }
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_MM_AREAS, .target = pid,
+                                   .length = sizeof(*out)};
+    int64_t result = kernel_remote_call(task, &request, NULL, out, sizeof(*out));
+    if (result >= 0 && request.size != sizeof(*out)) *out = (KernelMmAreas){0};
+    return result < 0 ? (int)result : 0;
+}
+
+int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int first, int32_t *fds, size_t max_fds) {
+    if (!task || !fds || !max_fds || first < 0) return -LINUX_EINVAL;
+    size_t cap = max_fds * sizeof(int32_t);
+    if (cap > KERNEL_TRANSFER_BLOCK) cap = (KERNEL_TRANSFER_BLOCK / sizeof(int32_t)) * sizeof(int32_t);
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LIST,
+                                   .target = pid, .address = (uint64_t)(unsigned)first, .length = cap};
+    return kernel_remote_call(task, &request, NULL, fds, cap);
+}
+
+// ---- What /proc/PID shows of a process -----------------------------------------------------------
+
+static void memory_sizes(const GuestMemory *memory, uint64_t *size, uint64_t *locked) {
+    *size = memory ? guest_total_vm(memory) : 0;
+    *locked = memory ? guest_locked_vm(memory) : 0;
+}
+
+// Of thread `thread`, under its process's SIGNAL locks (or by the thread itself).
+static void status_of(const KernelTask *thread, KernelTaskStatus *out) {
+    *out = (KernelTaskStatus){.umask = UINT32_MAX};
+    kernel_signal_status(thread, &out->signals);
+    const KernelProcess *process = thread->process;
+    if (process->files) out->umask = kernel_files_umask(process->files);
+    memory_sizes(process->memory, &out->vm_size, &out->vm_locked);
+    out->seccomp = (uint32_t)kernel_seccomp_mode(thread);
+    out->seccomp_filters = kernel_seccomp_filters(thread);
+}
+
+int kernel_remote_task_status(KernelTask *task, int32_t pid, int32_t tid, KernelTaskStatus *out) {
+    *out = (KernelTaskStatus){.umask = UINT32_MAX};
+    if (!task || !task->process) return -LINUX_ESRCH;
+    if (pid == task->process->pid) {
+        if (tid != task->tid) {
+            // Another thread of its own: the SIGNAL locks keep the thread list (they come after
+            // whatever a system call that opens a file holds).
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            KernelTask *thread = kernel_signal_thread(task->process, tid);
+            if (!thread) return -LINUX_ESRCH;
+            status_of(thread, out);
+        } else {
+            status_of(task, out);
+        }
+        return 0;
+    }
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_STATUS, .target = pid,
+                                   .address = (uint64_t)(uint32_t)tid, .length = sizeof(*out)};
+    int64_t result = kernel_remote_call(task, &request, NULL, out, sizeof(*out));
+    if (result >= 0 && request.size != sizeof(*out)) return -LINUX_ESRCH;
+    return result < 0 ? (int)result : 0;
+}
+
+int64_t kernel_remote_proc_file(KernelTask *task, int32_t pid, unsigned what, uint64_t offset, void *out,
+                                size_t capacity) {
+    if (!task || !out || !capacity) return -LINUX_EINVAL;
+    size_t cap = capacity < KERNEL_TRANSFER_BLOCK ? capacity : KERNEL_TRANSFER_BLOCK;
+    uint32_t kind = what;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_PROC_FILE,
+                                   .target = pid, .address = offset, .length = cap, .size = sizeof(kind)};
+    return kernel_remote_call(task, &request, &kind, out, cap);
+}
+
+int kernel_remote_cpu_time(KernelTask *task, int32_t pid, int32_t tid, uint64_t *user_ns, uint64_t *system_ns) {
+    if (!task || !user_ns || !system_ns) return -LINUX_EINVAL;
+    uint64_t times[2] = {0, 0};
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_CPU_TIME,
+                                   .target = pid, .address = (uint64_t)(uint32_t)tid, .length = sizeof(times)};
+    int64_t r = kernel_remote_call(task, &request, NULL, times, sizeof(times));
+    if (r < 0) return (int)r;
+    *user_ns = times[0];
+    *system_ns = times[1];
+    return 0;
+}
+
 // ---- The relay ----------------------------------------------------------------------------------
+
+// Bytes [request->address, + request->length) of `process`'s private /proc file, into `bytes`.
+static int64_t proc_file_piece(KernelProcess *process, const KernelRemoteRequest *request, unsigned char *bytes,
+                               size_t *out) {
+    uint32_t what;
+    if (request->size != sizeof(what)) return -LINUX_EINVAL;
+    memcpy(&what, bytes, sizeof(what));
+    char *data;
+    size_t length;
+    int error = kernel_procfs_private(process, what, &data, &length);
+    if (error) return error;
+    size_t piece = 0;
+    if (request->address < length) {
+        piece = length - (size_t)request->address;
+        if (piece > request->length) piece = (size_t)request->length;
+        if (piece > KERNEL_TRANSFER_BLOCK) piece = KERNEL_TRANSFER_BLOCK;
+        memcpy(bytes, data + request->address, piece);
+    }
+    free(data);
+    *out = piece;
+    return (int64_t)piece;
+}
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
 // that runs in it.
@@ -158,6 +288,66 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
             result = (int64_t)out;
         } else if (write && request.length == request.size) {
             result = (int64_t)move_memory(relay, request.address, bytes, (size_t)request.size, 1, force);
+        } else if (request.op == KERNEL_REMOTE_FD_LINK) {
+            int fd = (int)request.address;
+            GuestFileDescription *file = (fd >= 0 && process->files && process->files->table)
+                                             ? guest_fd_acquire(process->files->table, fd)
+                                             : NULL;
+            if (!file) {
+                result = -LINUX_ENOENT;
+            } else {
+                const GuestFdResource *res = guest_file_resource(file);
+                int err = kernel_files_describe_file(process->files, res, (char *)bytes, KERNEL_TRANSFER_BLOCK);
+                if (err && res->ops && res->ops->describe)
+                    err = res->ops->describe(res->metadata, (char *)bytes, KERNEL_TRANSFER_BLOCK);
+                if (err) snprintf((char *)bytes, KERNEL_TRANSFER_BLOCK, "anon_inode:[fd-%d]", fd);
+                guest_file_release(file);
+                out = strlen((char *)bytes) + 1;
+                result = (int64_t)(out - 1);
+            }
+        } else if (request.op == KERNEL_REMOTE_MM_AREAS) {
+            KernelMmAreas areas = areas_of(process->memory);
+            memcpy(bytes, &areas, sizeof(areas));
+            out = sizeof(areas);
+            result = 0;
+        } else if (request.op == KERNEL_REMOTE_STATUS) {
+            KernelTask *thread = kernel_signal_thread(process, (int32_t)request.address);
+            if (!thread) {
+                result = -LINUX_ESRCH;
+            } else {
+                KernelTaskStatus status;
+                status_of(thread, &status);
+                memcpy(bytes, &status, sizeof(status));
+                out = sizeof(status);
+                result = 0;
+            }
+        } else if (request.op == KERNEL_REMOTE_PROC_FILE) {
+            result = proc_file_piece(process, &request, bytes, &out);
+        } else if (request.op == KERNEL_REMOTE_FD_LIST) {
+            size_t max_n = (request.length < KERNEL_TRANSFER_BLOCK ? request.length : KERNEL_TRANSFER_BLOCK) /
+                           sizeof(int32_t);
+            int32_t *dst = (int32_t *)bytes;
+            size_t n = 0;
+            int first = request.address > INT32_MAX ? -1 : (int)request.address;
+            if (first >= 0 && process->files && process->files->table) {
+                for (int fd = guest_fd_next(process->files->table, first); fd >= 0 && n < max_n;
+                     fd = guest_fd_next(process->files->table, fd + 1))
+                    dst[n++] = fd;
+            }
+            out = n * sizeof(int32_t);
+            result = (int64_t)n;
+        } else if (request.op == KERNEL_REMOTE_CPU_TIME) {
+            KernelCpuTime cpu = {0, 0};
+            int32_t tid = (int32_t)(uint32_t)request.address;
+            int err = tid ? kernel_process_task_cpu(process, tid, &cpu) : kernel_process_cpu(process, &cpu);
+            if (err) {
+                result = err;
+            } else {
+                uint64_t times[2] = {cpu.user_ns, cpu.system_ns};
+                memcpy(bytes, times, sizeof(times));
+                out = sizeof(times);
+                result = 0;
+            }
         }
         kernel_ptable_remote_answer(table, slot, &request, result, bytes, out);
     }

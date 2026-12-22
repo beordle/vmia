@@ -50,6 +50,15 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
 // (core/task/clock.h).
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns);
+// IA-32's page (refactor/57-ia32.md): an ELF32 image whose functions enter the kernel with
+// int $0x80 and IA-32's numbers, as Linux's vdso32 does without its fast clocks:
+// __kernel_vsyscall (AT_SYSINFO, guest_vdso_ia32_entry), __kernel_sigreturn,
+// __kernel_rt_sigreturn and the __vdso_ clock functions.
+int guest_vdso_build_ia32(void *page, size_t page_size);
+GuestAddress guest_vdso_ia32_entry(GuestAddress base);
+// The restorers of IA-32's signal frames, in the page at `base`.
+GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base);
+GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 
@@ -88,8 +97,12 @@ void guest_vdso_clock_setup(const GuestVdsoCounter *counter);
 // is kept; another, or none, leaves the keeper without a page. A page that is on (a fork child's
 // copy of its parent's) gives the keeper the parameters to continue from.
 void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddress base, uint32_t version);
-// At a guest system call, before it takes any lock: refreshes the page when due.
+// At a guest system call, before it takes any lock: refreshes the page when due, or when the
+// instance's wall clock was set since (KernelClockWall.generation, core/task/clock.h).
 void guest_vdso_clock_tick(void);
+// The instance's wall clock was set by this process: the page shows it before the call returns,
+// unless the address space is busy (then at the next system call, as every other process's).
+void guest_vdso_clock_changed(void);
 // In the child of a host fork, on the thread that forked: a refresh another thread of the parent
 // was in the middle of is no longer.
 void guest_vdso_clock_forked(void);

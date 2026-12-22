@@ -71,6 +71,60 @@ tasks:
       - 'runtime/sources.txt'
       - 'tests/core/test_host_gles.c'
 
+  unit-vk-procs:
+    script: |
+      set -eu
+      python3 runtime/tools/gen_vk_procs.py --check
+      python3 runtime/tools/gen_gles_procs.py --check
+    inputs:
+      - 'runtime/tools/gen_vk_procs.py'
+      - 'runtime/tools/gen_gles_procs.py'
+      - 'runtime/guest/vulkan/vk_icd.c'
+      - 'runtime/guest/vulkan/vk_procs_gen.inc'
+      - 'runtime/guest/gles/gles2.c'
+      - 'runtime/guest/gles/gles_procs_gen.inc'
+
+  unit-webgpu-vk:
+    command: 'node tests/wasm/webgpu_vk_graphics.mjs'
+    inputs:
+      - 'runtime/embed/web/webgpu_vk.mjs'
+      - 'runtime/embed/web/glsl2wgsl.wasm'
+      - 'tests/wasm/webgpu_vk_graphics.mjs'
+
+  unit-worker-launch:
+    command: 'node tests/web/worker_launch_unit.mjs'
+    inputs:
+      - 'runtime/embed/web/worker.mjs'
+      - 'tests/web/worker_launch_unit.mjs'
+
+  unit-host-vk-native:
+    script: |
+      set -eu
+      mkdir -p "$VMIA_MOON_OUT/vk-native"
+      if [ "$(uname -s)" = "Darwin" ]; then
+        LIB="$VMIA_MOON_OUT/vk-native/libMoltenVK.dylib"
+        cc -shared -fPIC -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
+          tests/vulkan/mock_vk_lib.c -o "$LIB"
+        cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime tests/vulkan/test_host_vk_native.c \
+          runtime/host/vulkan/host_vk_native.c runtime/host/vulkan/host_vk.c \
+          -o "$VMIA_MOON_OUT/vk-native/test_host_vk_native"
+        DYLD_LIBRARY_PATH="$VMIA_MOON_OUT/vk-native" "$VMIA_MOON_OUT/vk-native/test_host_vk_native" "$LIB"
+      else
+        LIB="$VMIA_MOON_OUT/vk-native/libvulkan.so.1"
+        cc -shared -fPIC -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
+          tests/vulkan/mock_vk_lib.c -o "$LIB"
+        cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime tests/vulkan/test_host_vk_native.c \
+          runtime/host/vulkan/host_vk_native.c runtime/host/vulkan/host_vk.c -ldl \
+          -o "$VMIA_MOON_OUT/vk-native/test_host_vk_native"
+        LD_LIBRARY_PATH="$VMIA_MOON_OUT/vk-native" "$VMIA_MOON_OUT/vk-native/test_host_vk_native" "$LIB"
+      fi
+    inputs:
+      - 'runtime/host/vulkan/**/*'
+      - 'tests/vulkan/mock_vk_lib.c'
+      - 'tests/vulkan/test_host_vk_native.c'
+
   unit-aarch64-amx:
     script: |
       set -eu
@@ -319,6 +373,8 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'runtime/guest/gles/**/*'
 
   prepare-rootfs-x86_64:
@@ -330,6 +386,8 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'runtime/guest/gles/**/*'
 
   pack-rootfs-aarch64:
@@ -340,6 +398,8 @@ tasks:
     inputs:
       - 'tests/matrix/prepare_rootfs.sh'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'runtime/tools/pack_rootfs.py'
 
   pack-rootfs-x86_64:
@@ -350,6 +410,8 @@ tasks:
     inputs:
       - 'tests/matrix/prepare_rootfs.sh'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'runtime/tools/pack_rootfs.py'
 
   # ---- 3. Cross-host builds (6 targets, run in parallel) --------------------------------------
@@ -605,6 +667,8 @@ tasks:
       - 'runtime/host/darwin/fixed_native.*'
       - 'runtime/host/darwin/darwin_guest.*'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
 
   live-darwin-hv-gpu:
     command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --gpu --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/gl_triangle'
@@ -654,6 +718,8 @@ tasks:
       - 'runtime/host/darwin/hv_aarch64.*'
       - 'runtime/host/darwin/darwin_guest.*'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
 
   live-darwin-rosetta-core:
     script: |
@@ -672,6 +738,8 @@ tasks:
       - 'runtime/host/darwin/**/*'
       - 'runtime/worker/darwin_x86_64.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
 
   live-darwin-ir-jit-x86_64:
     script: |
@@ -970,6 +1038,8 @@ tasks:
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/nommu_mmap_test.c'
 
   live-wasm-js-runtimes:
@@ -994,18 +1064,50 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      # Threads that map, protect and unmap memory beside one that computes, on several workers:
+      # the native answer (refactor/34-wasm.md, section 4.0.1).
+      OUT3="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 1)"
+      echo "$OUT3"
+      test "$OUT3" = 'MM_CHURN_OK 3'
+      OUT4="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 4 0)"
+      echo "$OUT4"
+      test "$OUT4" = 'MM_CHURN_OK 4'
+      OUT5="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 2)"
+      echo "$OUT5"
+      test "$OUT5" = 'MM_CHURN_OK 3'
+      # The same while the main thread forks: what the others write stays the parent's (section 4.0.1).
+      OUT6="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 3)"
+      echo "$OUT6"
+      test "$OUT6" = 'MM_CHURN_OK 3'
+      # A process with 1800 MiB written and a second thread spawns and forks: the fork shares what it
+      # wrote, it copies nothing (section 4.0.1; a copy left no memory for the instance, status 125).
+      OUT7="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/spawn_big 1800 3)"
+      echo "$OUT7"
+      test "$OUT7" = 'SPAWN_BIG_OK 1800 3'
+      OUT8="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/spawn_big 1800 3 fork)"
+      echo "$OUT8"
+      test "$OUT8" = 'SPAWN_BIG_OK 1800 3'
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      node tests/wasm/native_wasm_mt.mjs "$WASM"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
       - 'runtime/core/event/**/*'
       - 'runtime/core/task/**/*'
+      - 'runtime/core/mm/**/*'
+      - 'runtime/core/syscall.c'
+      - 'runtime/core/host.h'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/native_wasm_mt.mjs'
 
   live-wasm-aarch64-node:
     script: |
@@ -1035,10 +1137,16 @@ tasks:
       - 'runtime/worker/wasm_aarch64.c'
       - 'runtime/worker/wasm_aot_rt.*'
       - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/core/mm/**/*'
+      - 'runtime/core/syscall.c'
+      - 'runtime/core/host.h'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/run_aarch64.sh'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
 
   live-wasm-mixed-node:
     script: |
@@ -1061,6 +1169,64 @@ tasks:
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/mixed_guest.c'
       - 'tests/wasm/run_mixed.sh'
+
+  build-guest-musl-sdk:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      python3 runtime/tools/build_guest_musl_sdk.py "$VMIA_MOON_OUT/wasm32-musl-sdk"
+    inputs:
+      - 'runtime/guest/wasm32/musl-arch/**/*'
+      - 'runtime/tools/build_guest_musl_sdk.py'
+
+  live-wasm32-distro:
+    script: |
+      set -eu
+      SDK="$VMIA_MOON_OUT/wasm32-musl-sdk"
+      WASM_ST="$VMIA_MOON_OUT/wasm/vmia.wasm"
+      WASM_MT="$VMIA_MOON_OUT/wasm-mt/vmia-mt.wasm"
+      node tests/wasm/native_wasm_dylink_advanced.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-adv"
+      node tests/wasm/native_wasm_mt_pthread.mjs "$WASM_MT" "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-mt"
+      node tests/wasm/native_wasm_sjlj_signal.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-sjlj"
+      if [ -x "$VMIA_MOON_OUT/rootfs-x86_64/sbin/apk" ]; then
+        node tests/wasm/native_wasm_apk_overlay.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/rootfs-x86_64" "$VMIA_MOON_OUT/wasm32-apk"
+      fi
+    deps: ['build-wasm', 'build-wasm-mt', 'build-guest-musl-sdk', 'prepare-rootfs-x86_64']
+    inputs:
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/wasm_dylink.mjs'
+      - 'runtime/embed/js/wasm_stream_instrument.mjs'
+      - 'runtime/embed/js/native_wasm_mt_worker.mjs'
+      - 'runtime/guest/wasm32/musl-arch/**/*'
+      - 'runtime/tools/vmia_mkapk.py'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'tests/wasm/native_wasm_dylink_advanced.mjs'
+      - 'tests/wasm/native_wasm_mt_pthread.mjs'
+      - 'tests/wasm/native_wasm_sjlj_signal.mjs'
+      - 'tests/wasm/native_wasm_apk_overlay.mjs'
+
+  live-wasm32-desktop-interop:
+    script: |
+      set -eu
+      SDK="$VMIA_MOON_OUT/wasm32-musl-sdk"
+      WASM_ST="$VMIA_MOON_OUT/wasm/vmia.wasm"
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      ADV="$VMIA_MOON_OUT/wasm32-adv"
+      node tests/wasm/native_wasm_dylink_advanced.mjs "$WASM_ST" "$SDK" "$ADV"
+      node tests/wasm/native_wasm_desktop_interop.mjs "$VMIA_ARM" "$WASM_ST" "$ADV" "" ""
+    deps: ['build-darwin-arm64', 'build-wasm', 'build-guest-musl-sdk']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/engine/wasm32/**/*'
+      - 'runtime/worker/wasm32_guest.*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/host/darwin/darwin_guest.*'
+      - 'runtime/host/darwin/instance.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/wasm_dylink.mjs'
+      - 'runtime/embed/js/wasm_stream_instrument.mjs'
+      - 'tests/wasm/native_wasm_desktop_interop.mjs'
 
   unit-aarch64-ir-diff:
     script: |
@@ -1166,6 +1332,8 @@ tasks:
       - 'runtime/worker/linux_x86_64.c'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 
@@ -1229,6 +1397,8 @@ tasks:
       - 'runtime/worker/linux_aarch64.c'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 
@@ -1518,7 +1688,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-host-vk-native', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
@@ -1566,12 +1736,12 @@ tasks:
   ci-linux-3:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm32-distro', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-compat', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-compat', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm32-distro', 'live-wasm32-desktop-interop', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-wine:
     command: 'true'

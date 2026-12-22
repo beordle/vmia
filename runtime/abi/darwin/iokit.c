@@ -425,6 +425,28 @@ static int write_binary(uint8_t **bytes, size_t *capacity, uint32_t tag, const v
     return 1;
 }
 
+static int write_binary_property(uint8_t **bytes, size_t *remaining, const DarwinIOProperty *property,
+                                 uint32_t end_bit) {
+    if (property->type == NUMBER) {
+        if (property->size > sizeof(uint64_t)) return 0;
+        uint64_t value = 0;
+        if (property->value && property->size) memcpy(&value, property->value, property->size);
+        return write_binary(bytes, remaining, NUMBER | 64u | end_bit, &value, sizeof(value));
+    }
+    return write_binary(bytes, remaining, property->type | property->size | end_bit, property->value, property->size);
+}
+
+static int write_binary_dict(uint8_t **bytes, size_t *remaining, const DarwinIOProperty *sub, uint32_t sub_count,
+                             uint32_t end_bit) {
+    if (!write_binary(bytes, remaining, DICTIONARY | sub_count | end_bit, NULL, 0)) return 0;
+    for (uint32_t j = 0; j < sub_count; ++j) {
+        size_t slen = strlen(sub[j].key) + 1;
+        if (!write_binary(bytes, remaining, SYMBOL | (uint32_t)slen, sub[j].key, slen)) return 0;
+        if (!write_binary_property(bytes, remaining, &sub[j], j + 1 == sub_count ? END : 0)) return 0;
+    }
+    return 1;
+}
+
 size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOProperty *properties,
                                size_t count, int dictionary) {
     size_t remaining = capacity;
@@ -433,6 +455,7 @@ size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOPr
     if (dictionary && !write_binary(&bytes, &remaining, END | DICTIONARY | (uint32_t)count, NULL, 0)) return 0;
     for (size_t i = 0; i < count; ++i) {
         const DarwinIOProperty *property = &properties[i];
+        uint32_t end_bit = (i + 1 == count ? END : 0);
         if (dictionary) {
             size_t length = strlen(property->key) + 1;
             if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)length, property->key, length)) return 0;
@@ -440,53 +463,27 @@ size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOPr
         if (property->type == DARWIN_IO_PROPERTY_ARRAY) {
             const DarwinIOProperty *items = property->value;
             uint32_t item_count = property->size;
-            if (!write_binary(&bytes, &remaining, ARRAY | item_count | (i + 1 == count ? END : 0), NULL, 0))
-                return 0;
+            if (!write_binary(&bytes, &remaining, ARRAY | item_count | end_bit, NULL, 0)) return 0;
             for (uint32_t k = 0; k < item_count; ++k) {
-                uint32_t end_bit = (k + 1 == item_count ? END : 0);
+                uint32_t item_end = (k + 1 == item_count ? END : 0);
                 if (items[k].type == DARWIN_IO_PROPERTY_DICT) {
-                    const DarwinIOProperty *sub = items[k].value;
-                    uint32_t sub_count = items[k].size;
-                    if (!write_binary(&bytes, &remaining, DICTIONARY | sub_count | end_bit, NULL, 0))
-                        return 0;
-                    for (uint32_t j = 0; j < sub_count; ++j) {
-                        size_t slen = strlen(sub[j].key) + 1;
-                        if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)slen, sub[j].key, slen)) return 0;
-                        uint32_t stag_len = sub[j].type == NUMBER ? 64u : sub[j].size;
-                        uint32_t stag = sub[j].type | stag_len | (j + 1 == sub_count ? END : 0);
-                        if (!write_binary(&bytes, &remaining, stag, sub[j].value, sub[j].size)) return 0;
-                    }
-                } else {
-                    uint32_t itag_len = items[k].type == NUMBER ? 64u : items[k].size;
-                    uint32_t itag = items[k].type | itag_len | end_bit;
-                    if (!write_binary(&bytes, &remaining, itag, items[k].value, items[k].size)) return 0;
+                    if (!write_binary_dict(&bytes, &remaining, items[k].value, items[k].size, item_end)) return 0;
+                } else if (!write_binary_property(&bytes, &remaining, &items[k], item_end)) {
+                    return 0;
                 }
             }
             continue;
         }
         if (property->type == DARWIN_IO_PROPERTY_DICT) {
-            const DarwinIOProperty *sub = property->value;
-            uint32_t sub_count = property->size;
-            if (!write_binary(&bytes, &remaining, DICTIONARY | sub_count | (i + 1 == count ? END : 0), NULL, 0))
-                return 0;
-            for (uint32_t j = 0; j < sub_count; ++j) {
-                size_t slen = strlen(sub[j].key) + 1;
-                if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)slen, sub[j].key, slen)) return 0;
-                uint32_t stag_len = sub[j].type == NUMBER ? 64u : sub[j].size;
-                uint32_t stag = sub[j].type | stag_len | (j + 1 == sub_count ? END : 0);
-                if (!write_binary(&bytes, &remaining, stag, sub[j].value, sub[j].size)) return 0;
-            }
+            if (!write_binary_dict(&bytes, &remaining, property->value, property->size, end_bit)) return 0;
             continue;
         }
         if (property->type == DARWIN_IO_PROPERTY_BOOL) {
             uint32_t bval = property->value && *(const uint64_t *)property->value ? 1u : 0u;
-            uint32_t tag = BOOLEAN | bval | (i + 1 == count ? END : 0);
-            if (!write_binary(&bytes, &remaining, tag, NULL, 0)) return 0;
+            if (!write_binary(&bytes, &remaining, BOOLEAN | bval | end_bit, NULL, 0)) return 0;
             continue;
         }
-        uint32_t tag_len = property->type == NUMBER ? 64u : property->size;
-        uint32_t tag = property->type | tag_len | (i + 1 == count ? END : 0);
-        if (!write_binary(&bytes, &remaining, tag, property->value, property->size)) return 0;
+        if (!write_binary_property(&bytes, &remaining, property, end_bit)) return 0;
     }
     return capacity - remaining;
 }

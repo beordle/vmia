@@ -7,34 +7,13 @@
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
+#include "core/guest.h"
 #include "core/instance/record_mm.h"
-
-static KernelLocks *locks_of(const KernelTask *task);
-static _Thread_local int mm_external_held;
-
-void kernel_mm_external_held(int delta) { mm_external_held += delta; }
-
-static int mm_read_guard_enter(const GuestMemory *memory) {
-    if (mm_external_held > 0) return 0;
-    KernelTask *task = kernel_current;
-    if (!task || !task->process || task->process->memory != memory) return 0;
-    if (task->locks_held & KERNEL_HELD_MEMORY) return 0;
-    if (task->block_depth) return 0;
-    kernel_rwlock_read_lock(&locks_of(task)->mm);
-    return 1;
-}
-
-static void mm_read_guard_leave(int token) {
-    if (!token) return;
-    KernelTask *task = kernel_current;
-    kernel_rwlock_read_unlock(&locks_of(task)->mm);
-}
 
 void kernel_locks_init(KernelLocks *locks) {
     kernel_rwlock_init(&locks->mm);
     kernel_rwlock_init(&locks->files);
     kernel_mutex_init(&locks->signals);
-    guest_memory_set_read_guard(mm_read_guard_enter, mm_read_guard_leave);
 }
 
 // The locks `cls` stands for, as KERNEL_HELD_* bits.
@@ -124,7 +103,11 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     if ((missing & KERNEL_HELD_FILES) && (held & KERNEL_HELD_FILES_READ))
         lock_bug("read lock of files cannot become a write lock", held, wanted);
     if (rank(held) >= lowest_rank(missing)) lock_bug("lock order", held, wanted);
+    // --debug syscall-stats: how long the call waited for the address space (core/trace.c).
+    int64_t began = (missing & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE))
+                        ? linux_syscall_stats_mm_wait_begin(task) : -1;
     take(locks, missing);
+    if (began >= 0) linux_syscall_stats_mm_wait_end(task, began);
     task->locks_held = held | missing;
 }
 
@@ -153,7 +136,6 @@ int kernel_lock_files_shared(const KernelTask *task) {
 }
 
 void kernel_locks_after_fork(KernelTask *task) {
-    mm_external_held = 0;
     KernelLocks *locks = locks_of(task);
     if (task->block_depth) lock_bug("fork while blocked", task->locks_held, 0);
     kernel_locks_init(locks);

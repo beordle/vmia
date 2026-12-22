@@ -27,7 +27,7 @@ int main(void) {
         if (length == sizeof(content) - 1) return 4;
     }
     close(fd);
-    if (strcmp(content, "nodev\tfuse\nnodev\tbinfmt_misc\nnodev\ttmpfs\nnodev\tdebugfs\n")) return 5;
+    if (strcmp(content, "nodev\tfuse\nnodev\tbinfmt_misc\nnodev\ttmpfs\nnodev\tdebugfs\nnodev\tcgroup\nnodev\tcgroup2\nnodev\tcpuset\n")) return 5;
     printf("%s", content);
     return 0;
 }

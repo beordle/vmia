@@ -6,8 +6,8 @@
 // fixed-address (-no-pie): the 32-bit code and its data lie below 4 GiB.
 //
 // What the code does while it steps: a loop, CALL and RET, PUSHF (whose image has TF), a REP MOVSB
-// (the CPU traps after each iteration), a system call, and a fault, whose SIGSEGV comes instead of
-// the step's trap.
+// (the CPU traps after each iteration) and one with an FS source, a system call, and a fault, whose
+// SIGSEGV comes instead of the step's trap.
 
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -36,6 +36,10 @@ __asm__(".text\n"
         "2: lea 7(%rax), %rax\n ret\n"
         "3: pushfq\n pop %rbx\n and $0x100, %ebx\n add %rbx, %rax\n"
         " lea step_buffer(%rip), %rsi\n lea step_buffer+16(%rip), %rdi\n mov $3, %ecx\n rep movsb\n"
+        // the same with an FS source (the engine's: X86_SYSTEM_SEGMENT_STRING), FS:0 musl's thread
+        // pointer, the FS base
+        " mov %fs:0, %rdx\n lea step_buffer(%rip), %rsi\n sub %rdx, %rsi\n lea step_buffer+32(%rip), %rdi\n"
+        " mov $3, %ecx\n rep movsb %fs:(%rsi), %es:(%rdi)\n"
         " mov $39, %eax\n syscall\n" // getpid
         " mov $5, %eax\n"
         " pushfq\n andq $~0x100, (%rsp)\n popfq\n"

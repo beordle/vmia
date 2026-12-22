@@ -52,7 +52,13 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 `TCFLSH`、`TCXONC`、`TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK`（无事可做）、`TIOCEXCL`/`TIOCNXCL`
 （接受，不排他）、`TIOCGETD`/`TIOCSETD`（只有 `N_TTY`）、master 上的 `TIOCGPTN`、`TIOCSPTLCK`、
 `TIOCGPTLCK`、`TIOCGPTPEER`（`core/fd/sys_file.c` 调 `kernel_pty_open_peer`，会话首进程不带
-`O_NOCTTY` 时取得它作控制终端）。其余是 `ENOTTY`。
+`O_NOCTTY` 时取得它作控制终端）。`TCGETS2`、`TCSETS2`/`TCSETSW2`/`TCSETSF2` 是 `struct termios2`
+（`KernelTermios2`）：线路像 Linux 的 `ktermios` 一样存着输入、输出速度（`KernelTtyLine.ispeed`、`ospeed`），
+设置时按 Linux 的 `set_termios` 算（`kernel_tty_set_termios2`）：输出取 `CBAUD` 代码的速度，代码是 `BOTHER`
+时取 `TCSETS2` 给的；输入取 `CIBAUD` 的，为 `B0` 时同输出，为 `BOTHER` 时取给的。旧的 `TCSETS` 用线路已有的
+速度走同一条路，所以保留 `BOTHER` 代码时速度不变（`tests/linux/pty.c` 的 `speeds-*`，本机与 worker 一致；
+`tests/core/test_tty.c` 的 `test_speeds`）。速度随线路进快照（伪终端记录的版本 1；版本 0 的记录按代码算出速度）。
+其余是 `ENOTTY`。
 
 信号驱动 I/O（`F_SETOWN`、`F_SETSIG`、`O_ASYNC`，`core/fd/fasync.h`）记在共享的端点里（`KernelPtyEnd.async`）：对端写来可读的东西（replica 的输出、键入成行的输入、回显）时发 `POLL_IN`，读走后有了空间时发 `POLL_OUT`；关闭和挂断不发，和 Linux 的 `pty_close`、`tty_vhangup` 一样（smoke 的 `async-terminal`）。
 
@@ -294,7 +300,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 **`?restore=URL`**：页面取整个快照（`fetch`，任何 http 或 https 的 URL，跨源的要有 CORS，`/s` 给 `access-control-allow-origin: *`），然后和 Load 一样恢复（6.5 节：eager，按段读，根按 SHA-256 配，不配时 `--remap /`）。取不到（404：过期、删了、写错）或者恢复不了时，原因写在终端上和状态栏里，不会是空白的终端。原来按区间懒读的恢复还在，`?restore=URL&lazy=1`。
 
-**恢复后的屏幕**（2026-12-14 修）：以前打开分享链接（或 Open file… 载入会话）后终端一片空白，按一个键才出提示符。页面的终端是新的（`terminal.reset()`），快照里没有屏幕的内容（屏幕是 xterm.js 的，不是 guest 的），shell 停在读键上，什么也不写。真的终端接上一个跑着的会话时（dtach、abduco 接上时发 SIGWINCH；Linux 上终端仿真器可以对 master 用 `TIOCSIG`）告诉前台进程组窗口变了，shell 重画提示符和正在编辑的行，全屏程序重画屏幕。原来缺两样：(1) `TIOCSWINSZ` 只在大小变了时发 SIGWINCH（同 Linux），同样大小的窗口打开链接就没有信号；现在恢复出的控制台接上页面的终端时调 `kernel_pty_console_attached`（`core/tty/pty.h`）：设大小，不管变没变都给前台组发 SIGWINCH，`wasm_x86_64.c`、`wasm_aarch64.c` 经 `wasm_stdio_attached` 调它；(2) 就算发了也到不了 shell：恢复的进程表里每个进程的宿主都清成 0（`snapshot_process_table.c` 的 `take_record`），WebAssembly 的 worker（还有 `esp32_x86_64.c`）只给非首进程重新 `kernel_ptable_set_host`，首进程（shell，pid 1）的宿主一直是 0，`signal_group` 跳过宿主为 0 的进程，所以恢复后发给 shell 所在进程组的信号（SIGWINCH、终端的 SIGINT、`kill(0, …)`）都丢了；改法是首进程也 set_host。检查 H 的 `shareCase`：另一个访客打开链接后，不按键，屏幕上就有提示符。原生 `vmia restore` 接到调用者的终端上时同样空白、要按键（大小变了的话 pty_bridge 发的 SIGWINCH 能让它重画）：在 `linux_x86_64.c` 接上终端时调同一个函数试过，提示符没有出来，原因没查（信号在那一刻排进去后没有送到恢复出来的线程？），没改，记在 TODO.md。
+**恢复后的屏幕**（2026-12-14 修）：以前打开分享链接（或 Open file… 载入会话）后终端一片空白，按一个键才出提示符。页面的终端是新的（`terminal.reset()`），快照里没有屏幕的内容（屏幕是 xterm.js 的，不是 guest 的），shell 停在读键上，什么也不写。真的终端接上一个跑着的会话时（dtach、abduco 接上时发 SIGWINCH；Linux 上终端仿真器可以对 master 用 `TIOCSIG`）告诉前台进程组窗口变了，shell 重画提示符和正在编辑的行，全屏程序重画屏幕。原来缺两样：(1) `TIOCSWINSZ` 只在大小变了时发 SIGWINCH（同 Linux），同样大小的窗口打开链接就没有信号；现在恢复出的控制台接上页面的终端时调 `kernel_pty_console_attached`（`core/tty/pty.h`）：设大小，不管变没变都给前台组发 SIGWINCH，`wasm_x86_64.c`、`wasm_aarch64.c` 经 `wasm_stdio_attached` 调它；(2) 就算发了也到不了 shell：恢复的进程表里每个进程的宿主都清成 0（`snapshot_process_table.c` 的 `take_record`），WebAssembly 的 worker（还有 `esp32_x86_64.c`）只给非首进程重新 `kernel_ptable_set_host`，首进程（shell，pid 1）的宿主一直是 0，`signal_group` 跳过宿主为 0 的进程，所以恢复后发给 shell 所在进程组的信号（SIGWINCH、终端的 SIGINT、`kill(0, …)`）都丢了；改法是首进程也 set_host。检查 H 的 `shareCase`：另一个访客打开链接后，不按键，屏幕上就有提示符。原生 `vmia restore` 接到调用者的终端上时同样空白、要按键（大小变了的话 pty_bridge 发的 SIGWINCH 能让它重画）：根因是 `linux_x86_64.c` 的 `run_on_dispatch_stack` 仅在 `program != NULL` 时才检查 `kernel_signal_deliverable`，且 `shadow_x86_64.c` / `shadow_aarch64.c` 的 `shadow_resume` 未消费 `thread->interrupted`，导致恢复主线程启动前 `kernel_pty_console_attached` 排入的 `SIGWINCH` 在进入首条 guest 指令前未被投递；现已统一在 `run_on_dispatch_stack` 与 `shadow_resume` 入口检查并投递待决信号。
 
 **有程序在跑的会话也能分享**：shell 前台有程序（`top`、`vi`、一个循环里的 `sleep`）时快照是多进程的会话，第一节是 `SNAPSHOT_SESSION`（14），不是 `SNAPSHOT_HEADER`；`/s` 的检查（`snapshots.mjs` 的 `sectionWalker`）以前只认后者，上传得到 400 "its first section is not its header"。现在两者都认，后面照样要正好铺满到结束节；`snapshots_unit.mjs` 加了一例，原生 `vmia snapshot` 拍的一个两进程会话（`tests/web/snapshots_unit.mjs FILE`）也过。
 
@@ -327,6 +333,9 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
   `O_NONBLOCK` 之外的 `TIOCEXCL` 排他。
 - 经 `sendfile`、`splice` 写到 master 的字节照样进行规程（它们走 `write`），但 `copy_between`
   在满时仍然就地等（34 第 13.1 节）。
+- master 写入时行规程的输入满了就是 `EAGAIN`（或等）：Linux 先放进端口的 flip 缓冲区（几十 KiB），行规程
+  有空时再取，所以一次写 4100 字节能成功（gVisor `NoncanonBigWrite`、`SwitchNoncanonToCanon*Big`、`CanonDiscard`）。
+  要做就在 `KernelPty` 里加这一级队列，快照格式随之加一项。
 - 快照：描述符是 core 伪终端的进程不能快照（`vmia snapshot` 说 `descriptor N (/dev/pts/M) cannot be saved`），行规程的状态还没有存的格式。
 - `stat` 的时间是 0。
 

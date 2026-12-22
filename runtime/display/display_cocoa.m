@@ -72,6 +72,7 @@ static uint32_t mac_keycode_to_linux(unsigned short kc) {
         [0x32] = 41,  // `
         [0x33] = 14,  // BackSpace
         [0x35] = 1,   // Escape
+        [0x36] = 126, // Right Command -> Right Super
         [0x37] = 125, // Left Command -> Super
         [0x38] = 42,  // Left Shift
         [0x39] = 58,  // CapsLock
@@ -185,6 +186,7 @@ typedef struct {
 struct CocoaDisplay {
     HostDisplayCallbacks cb;
     NSMutableDictionary<NSNumber *, VmiaWindowController *> *windows;
+    id sys_event_monitor;
     char dump_png_path[512];
     int dumped_png;
     int stopped;
@@ -384,9 +386,38 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (void)otherMouseDown:(NSEvent *)e { [self sendButton:DISPLAY_BTN_MIDDLE pressed:1 event:e]; }
 - (void)otherMouseUp:(NSEvent *)e   { [self sendButton:DISPLAY_BTN_MIDDLE pressed:0 event:e]; }
 
+static uint32_t cocoa_phase_to_display(NSEventPhase phase) {
+    switch (phase) {
+    case NSEventPhaseBegan:      return DISPLAY_PHASE_BEGAN;
+    case NSEventPhaseChanged:    return DISPLAY_PHASE_CHANGED;
+    case NSEventPhaseEnded:      return DISPLAY_PHASE_ENDED;
+    case NSEventPhaseCancelled:  return DISPLAY_PHASE_CANCELLED;
+    case NSEventPhaseMayBegin:   return DISPLAY_PHASE_MAY_BEGIN;
+    default:                     return DISPLAY_PHASE_NONE;
+    }
+}
+
+static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
+    switch (phase) {
+    case NSEventPhaseBegan:   return 1;
+    case NSEventPhaseChanged: return 2;
+    case NSEventPhaseEnded:   return 3;
+    default:                  return 0;
+    }
+}
+
 - (void)scrollWheel:(NSEvent *)e {
     if (!_display) return;
     uint32_t t = cocoa_now_ms();
+    if (_display->cb.on_scroll_precise) {
+        int precise = e.hasPreciseScrollingDeltas ? 1 : 0;
+        uint32_t phase = cocoa_phase_to_display(e.phase);
+        uint32_t momentum = cocoa_momentum_to_display(e.momentumPhase);
+        _display->cb.on_scroll_precise(_display->cb.ctx, _winId, e.scrollingDeltaX, e.scrollingDeltaY,
+                                       phase, momentum, precise, t);
+        return;
+    }
+    if (!_display->cb.on_pointer_axis) return;
     double mul = e.hasPreciseScrollingDeltas ? 1.0 : 12.0;
     if (_display->cb.on_scroll_phase &&
         (e.phase != NSEventPhaseNone || e.momentumPhase != NSEventPhaseNone)) {
@@ -405,17 +436,38 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (void)magnifyWithEvent:(NSEvent *)e {
     if (_display && _display->cb.on_gesture_magnify)
         _display->cb.on_gesture_magnify(_display->cb.ctx, _winId, e.magnification, (uint32_t)e.phase, cocoa_now_ms());
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_MAGNIFY,
+                            e.magnification, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
 }
 
 - (void)rotateWithEvent:(NSEvent *)e {
     if (_display && _display->cb.on_gesture_rotate)
         _display->cb.on_gesture_rotate(_display->cb.ctx, _winId, e.rotation, (uint32_t)e.phase, cocoa_now_ms());
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_ROTATE,
+                            e.rotation, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
+}
+
+- (void)swipeWithEvent:(NSEvent *)e {
+    if (!_display || !_display->cb.on_gesture) return;
+    uint32_t mask = 0;
+    if (e.deltaX > 0) mask = 8u;      // right
+    else if (e.deltaX < 0) mask = 4u; // left
+    else if (e.deltaY > 0) mask = 1u; // up
+    else if (e.deltaY < 0) mask = 2u; // down
+    if (!mask) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_SWIPE,
+                            1.0, mask, DISPLAY_PHASE_ENDED, cocoa_now_ms());
 }
 
 - (void)smartMagnifyWithEvent:(NSEvent *)e {
     (void)e;
     if (_display && _display->cb.on_gesture_smart_magnify)
         _display->cb.on_gesture_smart_magnify(_display->cb.ctx, _winId, cocoa_now_ms());
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_SMART_MAGNIFY,
+                            0.0, 0, DISPLAY_PHASE_NONE, cocoa_now_ms());
 }
 
 - (void)sendRawKey:(NSEvent *)e pressed:(uint32_t)pressed {
@@ -1247,8 +1299,46 @@ CocoaDisplay *cocoa_display_create(const char *dump_png) {
     return d;
 }
 
+static int cocoa_media_key_to_hid(int keyCode, uint16_t *outPage, uint16_t *outUsage) {
+    switch (keyCode) {
+    case 0:  *outPage = 0x0c; *outUsage = 0x00e9; return 1; // NX_KEYTYPE_SOUND_UP
+    case 1:  *outPage = 0x0c; *outUsage = 0x00ea; return 1; // NX_KEYTYPE_SOUND_DOWN
+    case 2:  *outPage = 0x0c; *outUsage = 0x006f; return 1; // NX_KEYTYPE_BRIGHTNESS_UP
+    case 3:  *outPage = 0x0c; *outUsage = 0x0070; return 1; // NX_KEYTYPE_BRIGHTNESS_DOWN
+    case 7:  *outPage = 0x0c; *outUsage = 0x00e2; return 1; // NX_KEYTYPE_MUTE
+    case 14: *outPage = 0x0c; *outUsage = 0x00b8; return 1; // NX_KEYTYPE_EJECT
+    case 16: *outPage = 0x0c; *outUsage = 0x00cd; return 1; // NX_KEYTYPE_PLAY
+    case 17:
+    case 19: *outPage = 0x0c; *outUsage = 0x00b5; return 1; // NX_KEYTYPE_NEXT / FAST
+    case 18:
+    case 20: *outPage = 0x0c; *outUsage = 0x00b6; return 1; // NX_KEYTYPE_PREVIOUS / REWIND
+    case 21: *outPage = 0xff01; *outUsage = 0x0009; return 1; // NX_KEYTYPE_ILLUMINATION_UP
+    case 22: *outPage = 0xff01; *outUsage = 0x0008; return 1; // NX_KEYTYPE_ILLUMINATION_DOWN
+    default: return 0;
+    }
+}
+
 void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb) {
-    if (d && cb) d->cb = *cb;
+    if (!d || !cb) return;
+    d->cb = *cb;
+    if (d->cb.on_consumer_key && !d->sys_event_monitor) {
+        d->sys_event_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined
+            handler:^NSEvent *(NSEvent *e) {
+                if (e.type == NSEventTypeSystemDefined && e.subtype == 8 && d->cb.on_consumer_key && [NSApp keyWindow]) {
+                    int keyCode = (int)((e.data1 & 0xFFFF0000) >> 16);
+                    int keyFlags = (int)(e.data1 & 0x0000FFFF);
+                    int state = (keyFlags & 0xFF00) >> 8;
+                    if (state == 0x0A || state == 0x0B) {
+                        uint16_t page = 0, usage = 0;
+                        if (cocoa_media_key_to_hid(keyCode, &page, &usage)) {
+                            d->cb.on_consumer_key(d->cb.ctx, 1, page, usage, state == 0x0A ? 1u : 0u, cocoa_now_ms());
+                            return nil;
+                        }
+                    }
+                }
+                return e;
+            }];
+    }
 }
 
 HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
@@ -1305,6 +1395,10 @@ void cocoa_display_stop(CocoaDisplay *d) {
 void cocoa_display_destroy(CocoaDisplay *d) {
     if (!d) return;
     @autoreleasepool {
+        if (d->sys_event_monitor) {
+            [NSEvent removeMonitor:d->sys_event_monitor];
+            d->sys_event_monitor = nil;
+        }
         for (NSNumber *key in [d->windows allKeys]) {
             VmiaWindowController *ctrl = d->windows[key];
             ctrl->_display = NULL;

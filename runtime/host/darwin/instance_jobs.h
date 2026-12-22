@@ -109,6 +109,7 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);
 int instance_jobs_camera(InstanceJobs *instance, int present);
 void instance_jobs_pointer(InstanceJobs *instance, uint32_t x, uint32_t y, uint32_t buttons);
 void instance_jobs_keyboard(InstanceJobs *instance, uint64_t report);
+void instance_jobs_hid_event(InstanceJobs *instance, uint32_t kind, uint32_t flags, int32_t x, int32_t y, int32_t z);
 void instance_jobs_clipboard_set(InstanceJobs *instance, const char *utf8, uint32_t length);
 int instance_jobs_clipboard_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceClipboardReply *reply,
                                 char *buf, size_t cap);

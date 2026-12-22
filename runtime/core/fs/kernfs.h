@@ -16,6 +16,7 @@
 #include "core/fd/serial.h"
 #include "abi/cpu_model.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -59,6 +60,58 @@ int kernel_text_after_fork(KernelGeneratedText *text, int in_child);
 void kernel_text_close(KernelGeneratedText *text);
 // The text of shared description `id`, which this process of `instance` holds.
 int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id);
+// An open directory that its file system opens again by its path (overlayfs, indexfs: one whose
+// nodes are its process's), once a second process holds its description: the text names it (its
+// path in the file system, what must still be there, and its status for a process that cannot find
+// it there any more), and the instance's description of the text keeps its position (the text's
+// offset) and status flags. The file system keeps the directory's flags but O_PATH in `text` from
+// its open on, and its position as the text's offset, so that nothing moves when it is shared.
+//
+// KernelFileOps.share with `create` (a send, an exec's handoff): the text made of `path` and
+// `name`, or, once it is shared, written again with them (where the directory is now, for the
+// processes that open it from here on); `path` NULL keeps the text as it is (a holder that does
+// not know where the directory is). Then the description, as kernel_text_share. Adopt: the text of
+// shared description `id`, with *name and its path in `path`; -ESTALE when it is no such text.
+typedef struct {
+    uint64_t dev, ino;   // the directory's (an overlay: its bottom layer's), as it was opened
+    uint32_t path_only;  // opened with O_PATH (KOPEN_PATH, or 0), which the text's flags do not hold
+    KernelStat status;   // its fstat when the text was written (nlink 0: it was removed)
+} KernelDirectoryName;
+int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
+                                int create, KernelObjectId *id);
+int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
+                                size_t cap, KernelDirectoryName *name);
+// Where the description is: its position (the text's offset) and how many times any of its holders
+// read it on from position 0 (`rewinds`), which a holder that lists the directory for itself compares
+// with the count it listed at (Linux's overlayfs lists a directory again at position 0, for every
+// holder of the struct file). Read together. An unshared text's count is 0: its process is its one
+// reader.
+typedef struct {
+    int64_t position;
+    uint64_t rewinds;
+} KernelDirectoryMark;
+int kernel_text_directory_mark(KernelGeneratedText *text, KernelDirectoryMark *out);
+// The position becomes `next` if the mark is still *expected, at once for every holder of the
+// description, as getdents moves it under Linux's f_pos_lock, and a move from position 0 counts one
+// rewind more in the same step (expected->rewinds: the new count): 1; 0 with *expected the mark
+// now, where another holder moved it or read on from 0 meanwhile (the caller reads again from
+// there); or a negative errno. Of holders that read from 0 at once, one moves and the others read on
+// after it, as under f_pos_lock: none undoes another's read.
+int kernel_text_move(KernelGeneratedText *text, KernelDirectoryMark *expected, int64_t next);
+// F_SETFL of such a directory, as Linux's setfl: O_APPEND, O_NONBLOCK and O_NOATIME change, the rest
+// stays; O_DIRECT is EINVAL (a directory has no direct I/O).
+int kernel_text_directory_set_flags(KernelGeneratedText *text, unsigned flags);
+// F_GETFL's flags of a directory opened with `kflags`, as Linux's f_flags: the open's but those that
+// acted at the open alone (O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_CLOEXEC), O_LARGEFILE as a 64-bit
+// kernel forces it; with O_PATH, O_DIRECTORY and O_NOFOLLOW alone.
+unsigned kernel_directory_status_flags(uint64_t kflags);
+// Whether a directory may be opened with `kflags`, as Linux decides it (do_open, may_open,
+// do_dentry_open): -EISDIR to write it, truncate it (O_TRUNC asks for write access, even with
+// O_RDONLY) or create it, then -EINVAL for O_DIRECT, which no directory can do; 0 otherwise and for
+// O_PATH, which takes none of these.
+int kernel_directory_open_error(uint64_t kflags);
+// KernelFileOps.share's identity of such a directory.
+enum { KERNEL_SHARED_DIRECTORY = 1 };
 // Snapshot: the file as a generated file (KERNEL_SNAPSHOT_FILE_GENERATED): its text, read as far as
 // it is, which a restore gives back as such.
 struct SnapshotWriter;
@@ -74,6 +127,22 @@ int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size
 // `id` whose identity is `identity` (KernelFileOps.share), for a process of `instance` that holds
 // it; `fs` is then what its directories answer kernel_generated_node_of for.
 int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file);
+// A blob opened for no file system (kernel_blob_open's fs_ops NULL) that a mount at `fs` of `fs_ops`
+// serves (core/fs/filemount.h) becomes that mount's, so that it travels as its other files do. 1
+// when `file` is such a blob, now the mount's; 0 for any other file. *fs_magic: its file system's.
+int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic);
+// The path inside its file system a blob that kernel_blob_open just made was opened by ("" for the
+// root of a file mount), which /proc/PID/fd names it by (kernel_blob_describe), as Linux's d_path
+// names a file of /proc or /sys where the path is the one Linux's would be (not under /proc/net or
+// /sys/class/net, which are directories here and symbolic links there: refactor/07-instance.md).
+// Nothing for any other file; without memory the blob has none, and /proc/PID/fd names it as a
+// file of no path.
+void kernel_blob_name(KernelOpened *opened, const char *path);
+// KernelFsOps.describe_file for a blob that file system `fs_ops` at `fs` (as kernel_generated_owns
+// takes them) made and named: "/" and its path. -ENOENT for any other file, and for a blob of no
+// path (one another process made, a restored one).
+int kernel_blob_describe(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file, char *out,
+                         size_t cap);
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
                            uint64_t identity, int64_t fs_magic, GuestFdResource *out);
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.
@@ -103,6 +172,7 @@ void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid
 // Node operations of generated file systems, and the path inside fs that (dir, path) names.
 int kernel_generated_path(KernelFsNode dir, const char *path, char *out, size_t cap);
 int kernel_generated_describe(void *fs, KernelFsNode node, char *out, size_t cap);
+int kernel_generated_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap);
 int kernel_generated_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out);
 void kernel_generated_node_release(void *fs, KernelFsNode node);
 
@@ -140,7 +210,62 @@ typedef struct KernelProcFs {
     GuestFileDescription *exe_file;
     char cmdline[4096];
     size_t cmdline_len;
+    // A proc file system mount(2) made (kernel_proc_fs_type): the process's own procfs, whose
+    // fields it shows through, and that mount's options (KERNEL_PROC_*), as this process last saw its
+    // record. NULL and unused in the process's own, whose options are its instance's
+    // (Instance.proc_options): the /proc it starts with.
+    struct KernelProcFs *process;
+    _Atomic uint64_t mount_options;
 } KernelProcFs;
+
+// A procfs's options, one word (refactor/15-credentials.md, section 30): hidepid= in the low
+// byte (Linux's enum proc_hidepid), KERNEL_PROC_GID when gid= is set, and the gid (canonical) in
+// the high 32 bits.
+enum {
+    KERNEL_PROC_HIDEPID_OFF = 0,
+    KERNEL_PROC_HIDEPID_NO_ACCESS = 1,
+    KERNEL_PROC_HIDEPID_INVISIBLE = 2,
+    KERNEL_PROC_HIDEPID_NOT_PTRACEABLE = 4,
+    KERNEL_PROC_HIDEPID_MASK = 0xff,
+    KERNEL_PROC_GID = 0x100,
+};
+// Parses mount(2)'s options string for proc onto *options (what it does not name stays, as a
+// remount keeps it): hidepid=0|1|2|4|off|noaccess|invisible|ptraceable and gid=N (the caller's id).
+// 0, or -LINUX_EINVAL for another option or value.
+int kernel_proc_options_parse(const char *data, uint64_t *options);
+// The ",gid=N,hidepid=NAME" /proc/mounts shows after the mount's flags ("" for none).
+void kernel_proc_options_text(uint64_t options, char *out, size_t cap);
+// The options of procfs `fs`, a mount's or the process's own.
+uint64_t kernel_procfs_options(const KernelProcFs *fs);
+// The process's own procfs of `fs`, which may be a mount(2)'s.
+static inline KernelProcFs *kernel_procfs_process(const KernelProcFs *fs) {
+    return fs->process ? fs->process : (KernelProcFs *)fs;
+}
+// mount -o remount of a procfs: `mount` is the mount, `flags` KERNEL_MOUNT_*, `data` its options.
+int kernel_procfs_remount(struct Instance *instance, KernelFiles *files, const KernelMount *mount, const char *data,
+                          unsigned flags);
+// mount -t proc (core/fs/sys_mount.c).
+struct KernelFsType;
+extern const struct KernelFsType kernel_proc_fs_type;
+// The files of /proc/PID that come from the process's own address space and file state, which
+// Linux reads through its mm and fs_struct: maps, environ, auxv, and the targets of the cwd and root
+// links (as the mount namespace sees them, with their NUL). The process itself renders its own;
+// another's its relay renders (KERNEL_REMOTE_PROC_FILE, core/task/remote.h), with the address
+// space and the file state held as they are (KSYS_LOCK_MM_READ and KSYS_LOCK_PATH).
+// fdinfo/N comes the same way, its descriptor number the request's argument (Linux's
+// proc_fdinfo_access_allowed asks ptrace's READ_FSCREDS of it as of the others).
+typedef enum {
+    KERNEL_PROC_PRIVATE_MAPS = 1, KERNEL_PROC_PRIVATE_ENVIRON, KERNEL_PROC_PRIVATE_AUXV,
+    KERNEL_PROC_PRIVATE_CWD, KERNEL_PROC_PRIVATE_ROOT, KERNEL_PROC_PRIVATE_FDINFO,
+} KernelProcPrivate;
+// A request: the file in its low 8 bits, an argument above them (fdinfo's descriptor).
+enum { KERNEL_PROC_PRIVATE_KIND = 0xff, KERNEL_PROC_PRIVATE_ARGUMENT_SHIFT = 8 };
+static inline uint32_t kernel_proc_private_request(KernelProcPrivate what, uint32_t argument) {
+    return (uint32_t)what | argument << KERNEL_PROC_PRIVATE_ARGUMENT_SHIFT;
+}
+// `process`'s file: 0 with *data (malloc'd) and *length, or a negative errno.
+struct KernelProcess;
+int kernel_procfs_private(const struct KernelProcess *process, uint32_t request, char **data, size_t *length);
 
 extern const KernelFsOps kernel_procfs_ops;
 extern const struct KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind;
@@ -186,11 +311,23 @@ void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file);
 
 extern const KernelFsOps kernel_devfs_ops;
 
+// Opens the character device `major`:`minor` as a device node of another file system names it
+// (Linux's chrdev_open): the memory devices of devfs (1:3 null, 1:5 zero, 1:7 full, 1:8 random,
+// 1:9 urandom). -LINUX_ENXIO for a number no driver here has, as Linux for one nobody registered.
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out);
+
 // ---- sysfs and the default /etc files ---------------------------------------------------------
 
 // Neither has state: mount them with a NULL instance.
 extern const KernelFsOps kernel_sysfs_ops;
 extern const KernelFsOps kernel_tracefs_ops;
+// mount -t tracefs (core/fs/trace.h).
+extern const struct KernelFsType kernel_tracefs_type;
+// tracefs's file at `path` (its path in tracefs) where tracefs is directory `base` of the generated
+// file system `fs_ops` at `fs` (debugfs's "tracing", core/fs/power.c): its directories are listings
+// of that file system at `base`/`path`, and its ring files say they were opened there.
+int kernel_tracefs_open_below(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *path,
+                              uint64_t flags, KernelOpened *out);
 // resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
 // The default /etc files that make up the guest's network identity (core/net/identity.h): their
 // names, NULL-terminated, and the open of one of them as the source of a file mount

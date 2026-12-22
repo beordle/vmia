@@ -29,6 +29,7 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
+#    tests/external/test_stage.py: U's stage and launches under umask 0077;
 #    refactor/49-results.md), the performance matrix's records, retention and tables
 #    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
 #    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
@@ -58,7 +59,7 @@
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
-# X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
+# X  the IR block cache: read-only reuse and the keys of links (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
 #    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
@@ -89,11 +90,14 @@
 #    (tests/wasm/run.sh), OCI image packaging and file-backed execution (tests/wasm/image_tool.py),
 #    adaptive and path-guided JIT, translation cache sizing and executable
 #    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
-#    (tests/wasm/jit_reuse.mjs), large restored AOT windows and hot profile export
+#    (tests/wasm/jit_reuse.mjs), the live JIT's memory bounded while a guest keeps making code
+#    hot, its modules let go of and their table slots used again (tests/wasm/jit_churn.c,
+#    tests/wasm/jit_churn.mjs), large restored AOT windows and hot profile export
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
-#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs),
+#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs), the interpreter's links between
+#    blocks with two processes' other code at one address (tests/linux/chain_owner.c),
 #    each command again recording a profile and again with the image of code made ahead
 #    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
 #    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
@@ -101,7 +105,7 @@
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
-#    mixed-module calls, returns, shared memory-access templates, edge registers, measured branch
+#    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access templates, edge registers, measured branch
 #    specialization, profile isolation, scratch-only helper writes, cold SSA recovery and code size
 #    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
@@ -116,7 +120,9 @@
 #    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
 #    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
-#    context and natively (section 6.7). First, the wisp.me homepage (website/, through its Worker)
+#    context and natively (section 6.7); the instance's screen (?gui-settings=screen=WxH,wayland=off,
+#    refactor/40-display.md section 8) shows tests/android/screen.c's framebuffer, a click and two
+#    touches reach its touchscreen (OUT_DIR/H/screen.png). First, the wisp.me homepage (website/, through its Worker)
 #    in Chromium at 390 and 1280 px, both languages, with no console error and nothing off its own
 #    origin (tests/website/home.mjs; it needs no VMIA_TEST_ROOTFS). Skipped without Node,
 #    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
@@ -137,8 +143,9 @@
 #    paths, not the development level.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
-#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
-#    Skipped where wine is missing.
+#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine; where
+#    Xvfb is, the instance's screen (--gui=screen=) in a Win32 window, clicked through XTest
+#    (tests/windows/xscreen.py). Skipped where wine is missing.
 # N  Windows x64 worker sends guest sockets through SOCKS5 and HTTP CONNECT proxies under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -158,9 +165,10 @@
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. gVisor's
-#    guard subset (about 475 cases across the syscall families) runs on linux-native and the Linux
-#    worker only. Needs an x86-64 Linux host and python3; skipped on other machines. Builds and the
-#    native results are kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full,
+#    guard subset (about 1200 cases across the syscall families) runs on linux-native and the Linux
+#    worker only, and its root guard (about 340, the guest as root: "Identities" in
+#    tests/external/README.md) on the same two as root. Needs an x86-64 Linux host and python3;
+#    skipped on other machines. Builds and the native results are kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full,
 #    not the development level: a cold run builds both suites (minutes). The full matrix (every
 #    case of both suites) is sh tests/external/nightly.sh OUT.
 # P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
@@ -236,7 +244,7 @@ runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
 tests/elf-runtime/test_baseline.py  A
-tests/elf-runtime/backends.py       U
+tests/elf-runtime/backends.py       AU
 tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
@@ -445,6 +453,14 @@ tests/ios/strcmp.c                  G
 tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
+runtime/display/screen.*            BCJLHS
+runtime/display/png.*               BJL
+runtime/display/display_headless.*  BJL
+runtime/display/gui_linux.*         BJL
+runtime/display/gui.*               BCJLHS
+runtime/display/gui_win32.*         CS
+runtime/display/display_win32.*     CS
+runtime/display/display_wasm.*      BHV
 runtime/display/*                   BJ
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX
@@ -462,6 +478,7 @@ tests/android/boot_kernel.c         I
 tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
+tests/android/screen.c              LHS
 tests/android/*                     L
 tests/cli/*.c                       EJ
 tests/cli/*                         E
@@ -474,7 +491,10 @@ tests/linux/loopback.c              LN
 tests/linux/scope*                  ILS
 tests/linux/dlopen.c                LKS
 tests/linux/share.c                 LS
+tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
+tests/linux/chain_owner.c           V
+tests/linux/fork_after_write.c      V
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K
@@ -498,6 +518,8 @@ tests/snapshot-lazy/*               Z
 runtime/host/esp32/*                Q
 runtime/embed/esp32/*               Q
 runtime/worker/esp32_*              Q
+tests/external/test_stage.py        A
+tests/external/matrix.py            AU
 tests/external/*                    U
 tests/vdebug/*                      L
 runtime/tools/vtrace_darwin/*       I
@@ -649,12 +671,13 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
-             python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
+             python3 "$runtime/../tests/perf/test_matrix.py" &&
+             python3 "$runtime/../tests/external/test_stage.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
-        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py)"
+        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py)"
         return
     elif ! { python3 "$runtime/../tests/release/runner_policy.py" &&
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
@@ -925,7 +948,9 @@ check_V() {
         check_step "$out/V.log" run env ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" &&
         check_step "$out/V.log" ir_diff env ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" &&
         check_step "$out/V.log" sdk check_wasm_sdk; then
-        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
+        # What did not run says so in the verdict: each check a step skipped, and why (not one
+        # that passed, as 'wasm: no program ok').
+        grep -E '^(wasm|ir_diff): (no |.*skipped)' "$out/V.log" | grep -v ' ok$' | sed 's/^/    /' || :
         pass V
     else
         # A failed case's lines may be far above the end: those of the guests' checks that did not
@@ -1238,11 +1263,18 @@ check_external_suites() {
             python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
                 >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
             if [ "$name" = gvisor ]; then
-                # The guard (gvisor/subsets/guard.txt): about 475 cases across the syscall families that
+                # The guard (gvisor/subsets/guard.txt): about 1200 cases across the syscall families that
                 # pass under the Linux worker, against the native run; x86-64 Linux only, no wine.
                 python3 "$suite" --suite gvisor --subset guard --cell x86_64-linux-native \
                     --cell x86_64-linux-worker-shadow --work "$out/U" --results "$out/U/results-guard" \
                     --zig "$zig" --jobs "$u_jobs" >"$out/U-guard.log" 2>&1 || echo gvisor-guard >>"$out/U-$name.failed"
+                # The root guard (gvisor/subsets/guard-root.txt): the guest as root, so that several
+                # users' credentials and ownership are compared with Linux's. The native side runs as
+                # root only on a root runner; elsewhere it is the committed oracle/x86_64+root.txt.
+                python3 "$suite" --suite gvisor --subset guard-root --cell x86_64-linux-native+root \
+                    --cell x86_64-linux-worker-shadow+root --work "$out/U" --results "$out/U/results-guard-root" \
+                    --zig "$zig" --jobs "$u_jobs" >"$out/U-guard-root.log" 2>&1 ||
+                    echo gvisor-guard-root >>"$out/U-$name.failed"
             fi
             python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
                 --work "$out/U" --zig "$zig" --jobs "$u_jobs" >>"$out/U-$name.log" 2>&1 ||
@@ -1259,7 +1291,8 @@ check_external_suites() {
     done
     grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U.log" | sed 's/^/  /' || true
     grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U-guard.log" | sed 's/^/  gvisor guard: /' || true
-    cat "$out/U-guard.log" >>"$out/U.log"
+    grep -E '^x86_64-[a-z0-9@+-]+: [0-9]+/[0-9]+ valid' "$out/U-guard-root.log" | sed 's/^/  gvisor root guard: /' || true
+    cat "$out/U-guard.log" "$out/U-guard-root.log" >>"$out/U.log"
     if [ -n "$u_failed" ]; then
         sed 's/^/    /' "$out/U.log" | tail -n 40
         printf '  external suites:%s\n' "$u_failed"
@@ -1312,7 +1345,7 @@ check_darwin_gpu_proxy() {
     gpu_src=$(runtime_target_sources "$runtime" test-darwin-gpu-proxy) &&
     gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
     xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \
-        -framework Foundation -framework Metal -o "$out/I.gpu-proxy" &&
+        -framework Foundation -framework Metal -framework IOSurface -o "$out/I.gpu-proxy" &&
     gpu_guest=$(runtime_target_sources "$runtime" test-darwin-gpu-guest) &&
     xcrun clang -O2 -Wall -Wextra -Werror -I "$runtime" "$gpu_guest" \
         -framework CoreFoundation -framework IOKit -o "$out/I.gpu-guest" || return 1

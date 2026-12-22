@@ -413,6 +413,20 @@ void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
     release_view(jobs, shared);
 }
 
+void instance_jobs_hid_event(InstanceJobs *jobs, uint32_t kind, uint32_t flags, int32_t x, int32_t y, int32_t z) {
+    KernelInstanceShared *shared = shared_view(jobs);
+    if (!shared) return;
+    KernelDarwinDevices *devices = &shared->darwin_devices;
+    uint64_t next = atomic_load_explicit(&devices->hid_event_seq, memory_order_relaxed) + 1;
+    devices->hid_events[next % KERNEL_DARWIN_HID_RING_SIZE] = (KernelDarwinHidEvent){
+        .kind = kind, .flags = flags, .x = x, .y = y, .z = z, .reserved = 0,
+    };
+    atomic_store_explicit(&devices->hid_event_seq, next, memory_order_release);
+    atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
+    instance_jobs_wake_host_requests(jobs, shared);
+    release_view(jobs, shared);
+}
+
 void instance_jobs_clipboard_set(InstanceJobs *jobs, const char *utf8, uint32_t length) {
     if (length > KERNEL_DARWIN_CLIPBOARD_MAX) length = KERNEL_DARWIN_CLIPBOARD_MAX;
     KernelInstanceShared *shared = shared_view(jobs);

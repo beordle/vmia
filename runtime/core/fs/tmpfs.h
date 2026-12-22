@@ -73,7 +73,7 @@ enum {
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 6,
+    KERNEL_TMPFS_VERSION = 7,
     KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
     KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
@@ -95,6 +95,7 @@ typedef struct {
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
     uint32_t seals;
     uint32_t xattrs;         // number of extended attributes this inode owns
+    uint32_t rdev_major, rdev_minor; // a character or block device node's device (init_special_inode)
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
@@ -280,6 +281,17 @@ int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource);
 // errno.
 int kernel_tmpfs_text_create(struct Instance *instance, const void *text, size_t size, unsigned flags,
                              int64_t offset, GuestFdResource *out, KernelObjectId *id);
+// Such a text, `resource`, written again from byte `at` with `size` bytes of `text` (no further than
+// it reaches: its size stays), at once for every reader (a read of it whole sees the old bytes or
+// the new). 0 or a negative errno.
+int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size);
+// Its description's offset and the count the text holds at byte `at` (a uint64_t of the host's), read
+// together, at once for every process that holds the description. 0 or a negative errno.
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count);
+// Its description's offset becomes `next` if it is still *offset and the count at `at` still *count,
+// and a move from offset 0 raises the count by one in the same step (*count: the new count): 1; 0
+// with both as they are now; or a negative errno.
+int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next);
 // ---- System V shared memory (core/ipc/sysvipc.h) ------------------------------------------------
 //
 // A segment's bytes are an unnamed regular file of the instance's "/dev/shm" store (Linux's shm is
@@ -381,5 +393,6 @@ int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t
 // does for an open file.
 int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_t *handle, uint64_t *capacity,
                              uint64_t *identity);
+int kernel_tmpfs_node_read(KernelTmpFs *fs, uint64_t ino, uint64_t offset, void *dst, size_t size);
 
 #endif

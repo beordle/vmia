@@ -244,8 +244,9 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid);
 // The robust list (set_robust_list) at `head_addr` of thread `tid`, which ends: each futex on it,
 // and the one it was taking or freeing (list_op_pending), whose word still names `tid` (the
 // guest's tid, as libc wrote it) gets FUTEX_OWNER_DIED in place of its owner, and a waiter wakes
-// (every waiter of a PI futex). Callable from a host signal handler where `words` are.
+// (every waiter of a PI futex). `pointer_bytes` is the list's pointer width: 8, or 4 for IA-32's
+// struct compat_robust_list_head. Callable from a host signal handler where `words` are.
 void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *memory, uint64_t head_addr,
-                                   uint32_t tid);
+                                   uint32_t tid, size_t pointer_bytes);
 
 #endif

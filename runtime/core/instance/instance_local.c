@@ -44,19 +44,19 @@ static int release_hold(void *context, int64_t hold) {
 // references on its next lookup or file operation under the store lock.
 static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     Instance *instance = context;
-    if (retired_rights & (1u << KERNEL_UNIX_RIGHT_SOCKET)) {
+    if (retired_rights & (1u << KERNEL_FILE_RIGHT_SOCKET)) {
         if (instance->reap_sockets) instance->reap_sockets(instance);
         kernel_udp_reap(instance);
         // A TCP socket's endpoint is its description's: a description a dropped message carried
         // ended without a close.
         if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     }
-    if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
-    if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
-                          (1u << KERNEL_UNIX_RIGHT_FIFO) | (1u << KERNEL_UNIX_RIGHT_HANDLE)))
+    if (retired_rights & (1u << KERNEL_FILE_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
+    if (retired_rights & ((1u << KERNEL_FILE_RIGHT_SOCKET) | (1u << KERNEL_FILE_RIGHT_EVENT) |
+                          (1u << KERNEL_FILE_RIGHT_FIFO) | (1u << KERNEL_FILE_RIGHT_HANDLE)))
         kernel_shared_epoll_reap(instance);
-    if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_TMPFS) | (1u << KERNEL_UNIX_RIGHT_FIFO) |
-                          (1u << KERNEL_UNIX_RIGHT_ENDPOINT)))
+    if (retired_rights & ((1u << KERNEL_FILE_RIGHT_TMPFS) | (1u << KERNEL_FILE_RIGHT_FIFO) |
+                          (1u << KERNEL_FILE_RIGHT_ENDPOINT)))
         kernel_instance_file_locks_reap(instance, 0);
 }
 
@@ -120,10 +120,15 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     // A process that joins a restored instance by itself (not a fork, whose offset is its
     // parent's) reads the instance's monotonic clock, not the host's (core/task/clock.h).
     if (!format) kernel_clock_join(&shared->clock);
-    *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
+    kernel_clock_attach(&shared->clock.wall); // the instance's wall clock, which its guests may set
+    // Not `*local = (KernelLocalInstance){...}`: that writes the whole of it, the table of this
+    // process's views of shared descriptions too (KERNEL_OBJECTS pointers, half a megabyte, which
+    // the compiler may build on the stack first), whose pages are touched only as descriptions are
+    // used. The caller gives it zeroed (instance.h).
+    memset(local, 0, offsetof(KernelLocalInstance, description_entries));
+    local->instance = (Instance){.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
-                     .channels = &local->channels, .mounts = shared->mounts, .binfmt = &shared->binfmt,
+                     .channels = &local->channels, .mounts = shared->mounts, .binfmt = &shared->binfmt, .cgroups = &shared->cgroups,
                      .fuse = &shared->fuse,
                      .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
@@ -137,10 +142,13 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fifos = &shared->fifos, .ptys = &shared->ptys,
                      .snapshot_coord = &shared->snapshot_coord, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
-                     .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
-                     .pressure_attr = &shared->pressure_attr, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .camera = &shared->camera, .screen = &shared->screen, .binder = &shared->binder, .power = &shared->power,
+                     .pressure_attr = &shared->pressure_attr, .proc_options = &shared->proc_options, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .mmap_rnd_compat_bits = &shared->mmap_rnd_compat_bits,
                      .clock = &shared->clock,
                      .uevents = &shared->uevents,
+                     .kmsg = &shared->kmsg,
+                     .trace = &shared->trace,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
                      .darwin_keyboard = &shared->darwin_keyboard,
                      .darwin_display_mode = &shared->darwin_display_mode,
@@ -149,11 +157,12 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .darwin_devices = &shared->darwin_devices,
                      .darwin_fileports = &shared->darwin_fileports,
-                     .netlink = &shared->netlink},
-        .shared = shared,
-        .dns_map = {.apply = local_dns_map},
-        .dns_cache = {.apply = local_dns_cache}};
+                     .netlink = &shared->netlink};
+    local->shared = shared;
+    local->dns_map = (KernelDnsMapAccess){.apply = local_dns_map};
+    local->dns_cache = (KernelDnsCacheAccess){.apply = local_dns_cache};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
+    kernel_cred_group_lists_attach(&shared->processes.group_lists);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
@@ -205,12 +214,15 @@ void kernel_local_instance_free(KernelLocalInstance *local) {
 }
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
+    if (local->shared && kernel_clock_wall() == &local->shared->clock.wall) kernel_clock_attach(NULL);
     kernel_tmpfs_rights_destroy(&local->instance);
     kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
     kernel_mutex_destroy(&local->fuse_devices.lock);
     guest_description_files_destroy(&local->description_files);
+    // Zeroed, as kernel_local_instance_init takes it again.
+    memset(local, 0, sizeof(*local));
 }
 
 void kernel_local_instance_forked(KernelLocalInstance *local) {
@@ -343,6 +355,7 @@ static void release_process(Instance *instance, int64_t host, int32_t pid) {
     kernel_objects_process_gone(instance->objects, pid);
     kernel_perf_process_gone(instance->perf, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
+    kernel_mount_space_process_gone(instance, pid);
 }
 
 // What the instance's objects do once their holders are gone: the descriptions, sockets and pipe
@@ -379,17 +392,11 @@ int kernel_instance_ending(Instance *instance) {
     return first.state != KERNEL_PID_RUNNING && first.state != KERNEL_PID_STOPPED;
 }
 
-int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
-                                     uint64_t system_ns) {
-    if (!instance || !instance->processes) return 0;
-    keepers_process_gone(instance->keepers, host);
-    ProcessGone gone = {.instance = instance, .host = host};
-    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
-                                          release_before_exit, &gone);
-    if (pid <= 0) return 0;
+// The table took in the end of guest process `pid` (> 0), whose host process was `host`.
+static void process_went(Instance *instance, int64_t host, int32_t pid, const ProcessGone *gone) {
     // A process that ended itself (kernel_process_exit) was a zombie before its host process went:
     // what it held goes now.
-    if (gone.first != pid) {
+    if (gone->first != pid) {
         release_process(instance, host, pid);
         reap_released(instance);
     }
@@ -398,7 +405,37 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
         kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
     }
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
+}
+
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns) {
+    if (!instance || !instance->processes) return 0;
+    keepers_process_gone(instance->keepers, host);
+    ProcessGone gone = {.instance = instance, .host = host};
+    KernelPidReaping unfinished;
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
+                                          release_before_exit, &gone, &unfinished);
+    if (pid <= 0) return 0;
+    process_went(instance, host, pid, &gone);
+    // The host child whose end it was taking in when it was killed (kernel_ptable_reap_begin), and
+    // what that one was taking in, in turn.
+    while (unfinished.pid) {
+        KernelPidReaping reaping = unfinished;
+        keepers_process_gone(instance->keepers, reaping.host);
+        ProcessGone child = {.instance = instance, .host = reaping.host};
+        int32_t ended = kernel_ptable_reaped_exited(instance->processes, &reaping, release_before_exit, &child,
+                                                    &unfinished);
+        if (ended > 0) process_went(instance, reaping.host, ended, &child);
+    }
     return pid;
+}
+
+void kernel_instance_reap_begin(Instance *instance, int64_t reaper, int64_t child, int status) {
+    if (instance && instance->processes) kernel_ptable_reap_begin(instance->processes, reaper, child, status);
+}
+
+void kernel_instance_reap_end(Instance *instance, int64_t reaper) {
+    if (instance && instance->processes) kernel_ptable_reap_end(instance->processes, reaper);
 }
 
 int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host) {

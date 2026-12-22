@@ -287,6 +287,7 @@ static int signalfd_snapshot(void *object, SnapshotWriter *out) {
 }
 
 static const KernelFileOps signalfd_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .snapshot = signalfd_snapshot,
     .read = signalfd_read,

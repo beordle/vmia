@@ -5,8 +5,10 @@
 //
 // With ?gui (or ?gui=COMMAND, words split at spaces) the page is a desktop instead
 // (refactor/40-display.md): the guest runs COMMAND (by default a weston desktop) with a Wayland
-// compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel
-// and keys go to the worker; the terminal shows what the guest writes. ?screen=webgl2 or 2d asks
+// compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel,
+// fingers and keys go to the worker; the terminal shows what the guest writes. ?gui-settings=SETTINGS
+// is --gui=SETTINGS: screen=WxH,wayland=off gives the guest a screen (/dev/fb0) and a touchscreen
+// over it instead of a Wayland display (refactor/40-display.md, section 8). ?screen=webgl2 or 2d asks
 // for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas). When the way it draws
 // is lost (a WebGPU device, a WebGL2 context), the worker asks for a new canvas (`need-canvas`) and
 // draws on it the next way: the input is taken on #screen, the canvas's container, which stays.
@@ -221,7 +223,7 @@ const showHint = () => {
       code(`irm ${new URL('install.ps1', location.href).href} | iex`), '), click Download, then run ',
       code(`vmia restore ${SAVED_NAME}`), '.'),
     tag('p', {}, 'Open file… (or a file dropped on the page) takes a saved session back, or a native ',
-      code('vmia snapshot'), ' from any host; a Linux program (a static or musl x86-64 or AArch64 ELF file) runs in the shell.'));
+      code('vmia snapshot'), ' from any host; a Linux or Wasm32 program (a static or musl x86-64/AArch64 ELF or .wasm file) runs in the shell.'));
 };
 showHint();
 localBtn?.toggleAttribute('hidden', Boolean(gui));
@@ -364,6 +366,19 @@ function elfInfo(bytes) {
 
 // Runs an ELF file in the session's shell: written to /tmp/NAME (mode 0755) and typed at the prompt
 // (worker.mjs, drop_file). A file this page cannot run says why, on the terminal too.
+async function runWasm(name, bytes) {
+  const refuse = text => {
+    terminal.write(`\r\n\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaRan = {name, error: text};
+  };
+  if (!live || pipeMode || gui) return refuse(`${name}: there is no shell to run it in: reload the page for one`);
+  globalThis.vmiaRan = {name, machine: 'wasm32', interp: null};
+  say(`Running /tmp/${name} (Wasm32 native)`);
+  worker.postMessage({type: 'drop_file', name, bytes: bytes.buffer, autoRun: true}, [bytes.buffer]);
+  terminal.focus();
+}
+
 async function runElf(name, bytes) {
   const info = elfInfo(bytes);
   const refuse = text => {
@@ -404,9 +419,15 @@ fetch('examples/examples.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() 
 async function load(file, {ask = true, label = file?.name} = {}) {
   if (!file) return;
   const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-  if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+  const isElf = head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46;
+  const isWasm = head[0] === 0x00 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d;
+  if (isElf) {
     const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program';
     return runElf(name, new Uint8Array(await file.arrayBuffer()));
+  }
+  if (isWasm) {
+    const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program.wasm';
+    return runWasm(name, new Uint8Array(await file.arrayBuffer()));
   }
   if (ask && live && !confirm(`Replace the running session with ${file.name}?`)) return;
   saving = false;
@@ -419,8 +440,10 @@ async function load(file, {ask = true, label = file?.name} = {}) {
   terminal.options.convertEol = false;
   globalThis.vmiaLoaded = undefined;
   say(`Loading ${label}…`);
+  // The same GPU and audio as a shell started here: a session saved with a driver file open
+  // reopens it by path, which only an instance with the GPU's drivers has.
   worker.postMessage({type: 'start', load: file, loadName: label, size: {cols: terminal.cols, rows: terminal.rows},
-                      ...settings, restore: undefined, postcopy: undefined});
+                      gpu, audio, ...settings, restore: undefined, postcopy: undefined});
 }
 saveBtn?.addEventListener('click', () => save(false));
 shareBtn?.addEventListener('click', share);
@@ -445,11 +468,131 @@ addEventListener('drop', event => {
   load(event.dataTransfer.files[0]);
 });
 
+const aotPill = document.getElementById('aotPill');
+aotPill?.addEventListener('click', () => {
+  if (!worker || aotPill.classList.contains('busy')) return;
+  aotPill.classList.add('busy');
+  aotPill.textContent = '⚡ Deep optimizing (Tier-2)…';
+  worker.postMessage({type: 'optimize_now'});
+});
+
+const installBtn = document.getElementById('installBtn');
+const installCard = document.getElementById('installCard');
+const installTitle = document.getElementById('installTitle');
+const installPct = document.getElementById('installPct');
+const installFill = document.getElementById('installFill');
+const installDetail = document.getElementById('installDetail');
+const installReloadBtn = document.getElementById('installReloadBtn');
+const installClearBtn = document.getElementById('installClearBtn');
+const installCloseBtn = document.getElementById('installCloseBtn');
+let installState = {available: false, installed: false, size: 0, busy: false};
+
+function renderInstallBtn() {
+  if (!installBtn) return;
+  installBtn.hidden = !installState.available;
+  installBtn.disabled = !live || installState.busy;
+  installBtn.classList.toggle('installed', installState.installed && !installState.busy);
+  installBtn.classList.toggle('busy', installState.busy);
+  if (installState.busy) {
+    installBtn.textContent = '📦 Installing…';
+  } else if (installState.installed) {
+    installBtn.textContent = `⚡ Installed (${mib(installState.size)})`;
+    installBtn.title = 'App installed in OPFS (AOT + warm snapshot). Click to re-capture & optimize, or manage cache.';
+  } else {
+    installBtn.textContent = '📦 Install';
+    installBtn.title = 'Install app to browser OPFS: pre-compile AOT modules + save warm snapshot for ~2s instant-boot';
+  }
+}
+
+installBtn?.addEventListener('click', () => {
+  if (!worker || !live || installState.busy) return;
+  installState.busy = true;
+  renderInstallBtn();
+  if (installCard) {
+    installCard.hidden = false;
+    installTitle.textContent = 'Installing & Optimizing App…';
+    installPct.textContent = '5%';
+    installFill.style.width = '5%';
+    installDetail.textContent = 'Compiling hot AOT regions & preparing warm snapshot…';
+    installReloadBtn.hidden = true;
+    installClearBtn.hidden = true;
+  }
+  worker.postMessage({type: 'install_app'});
+});
+installReloadBtn?.addEventListener('click', () => location.reload());
+installClearBtn?.addEventListener('click', () => {
+  worker?.postMessage({type: 'uninstall_app'});
+  if (installCard) installCard.hidden = true;
+});
+installCloseBtn?.addEventListener('click', () => {
+  if (installCard) installCard.hidden = true;
+});
+
+function handleInstallProgress(data) {
+  globalThis.vmiaInstallProgress = data;
+  if (!installCard) return;
+  installCard.hidden = false;
+  const pct = Math.max(0, Math.min(100, Number(data.pct) || 0));
+  installPct.textContent = `${pct}%`;
+  installFill.style.width = `${pct}%`;
+  installDetail.textContent = data.detail || '';
+  if (data.phase === 'done') {
+    installState.busy = false;
+    installTitle.textContent = data.snapSaved ? '⚡ App Installed (Instant-Boot Ready)' : '⚡ AOT Optimized (OPFS)';
+    installReloadBtn.hidden = !data.snapSaved;
+    installClearBtn.hidden = !data.snapSaved;
+    renderInstallBtn();
+  } else if (data.phase === 'error') {
+    installState.busy = false;
+    installTitle.textContent = 'Install Failed';
+    installReloadBtn.hidden = true;
+    installClearBtn.hidden = !installState.installed;
+    renderInstallBtn();
+  }
+}
+
+function updateAotPill(info) {
+  if (!aotPill || !info || !info.enabled) return;
+  const c = info.counts || {aot: 0, interpreted: 0};
+  const total = (c.aot || 0) + (c.interpreted || 0);
+  const pct = total > 0 ? ((c.aot / total) * 100).toFixed(1) : '0.0';
+  const built = (info.made?.built || 0) + (info.made?.kept || 0);
+  const sup = info.superBuilt || 0;
+  aotPill.hidden = false;
+  if (info.busySuper) {
+    aotPill.classList.add('busy');
+    aotPill.textContent = `⚡ Deep optimizing (Tier-2)… ${pct}%`;
+  } else if (info.pending) {
+    aotPill.classList.add('busy');
+    aotPill.textContent = `⚡ Optimizing… ${built} mods · ${pct}%`;
+  } else if (total > 0 || built > 0) {
+    aotPill.classList.remove('busy');
+    aotPill.textContent = sup
+      ? `⚡ Optimized (T2×${sup} · ${pct}%)`
+      : `⚡ Optimized (${built} mods · ${pct}%)`;
+  }
+}
+
+let ioHideTimer = null;
+const ioPill = document.getElementById('io-pill');
+const ioLabel = ioPill?.querySelector('.label');
+function updateIoPill({active, inflight, blocks}) {
+  if (!ioPill || !ioLabel) return;
+  clearTimeout(ioHideTimer);
+  if (active && inflight > 0) {
+    ioLabel.textContent = `Loading cold data (${inflight} req · ${blocks} MiB)…`;
+    ioPill.classList.add('visible');
+  } else {
+    ioHideTimer = setTimeout(() => ioPill.classList.remove('visible'), 180);
+  }
+}
+
 function fromWorker({data}) {
   switch (data.type) {
   case 'trail': step(data.text, data.replace); break;
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
+  case 'io': updateIoPill(data); break;
   case 'started': workerStarted = true; break;
   case 'fatal': workerFailed(data.text); break;
   case 'ready':
@@ -464,9 +607,11 @@ function fromWorker({data}) {
       globalThis.vmiaLoaded = {text: data.text, terminal: data.terminal};
     }
     controls();
+    renderInstallBtn();
     if (!gui) terminal.focus();
     break;
   case 'saved': saved(data); break;
+  case 'webview_cmd': handleWebviewCmd(data.json); break;
   case 'dropped': globalThis.vmiaRan = {...globalThis.vmiaRan, path: data.path}; break;
   case 'pushed':
     pushed();
@@ -477,7 +622,9 @@ function fromWorker({data}) {
     pushing = false;
     if (pushBackBtn) pushBackBtn.disabled = true;
     live = false;
+    installState.busy = false;
     controls();
+    renderInstallBtn();
     say(`The ${globalThis.vmiaLoaded ? 'loaded program' : 'shell'} ended with status ${data.status}. ` +
         'Open a saved session (Open file…), or reload the page for a new shell.');
     break;
@@ -502,7 +649,18 @@ function fromWorker({data}) {
     say(data.text);
     globalThis.vmiaDrawnWith = data.kind;
     break;
-  case 'aot': globalThis.vmiaAot = data.aot; break;
+  case 'aot':
+    globalThis.vmiaAot = data.aot;
+    updateAotPill(data.aot);
+    break;
+  case 'install_state':
+    installState = {...installState, available: Boolean(data.available), installed: Boolean(data.installed), size: data.size || 0};
+    globalThis.vmiaInstallState = data;
+    renderInstallBtn();
+    break;
+  case 'install_progress':
+    handleInstallProgress(data);
+    break;
   case 'audio-open': audioPlayer?.open(data.id, data.rate, data.channels, data.bits); break;
   case 'audio-write': audioPlayer?.write(data.id, data.pcm); break;
   case 'audio-close': audioPlayer?.close(data.id); break;
@@ -552,8 +710,9 @@ if (pushBackBtn) {
 }
 
 const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
-                  preload: query.get('preload'), translate: query.get('translate'),
-                  restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
+                  preload: query.get('preload'), translate: query.get('translate'), mt: query.get('mt'),
+                  noWarm: query.get('noWarm') ?? query.get('nowarm'),
+                  restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};
 if (gui) startDesktop();
 else if (restoreLink) openShared(restoreLink);
 else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
@@ -589,6 +748,193 @@ async function openShared(link) {
   await load(new File([blob], name), {ask: false, label: 'a shared session'});
 }
 
+// Host-offloaded native browser <iframe> manager for guest WebView shims (EXT_VMIA_WEBVIEW).
+const webviews = new Map();
+const wvOrigin = {x: 0, y: 0};
+let wvObscured = false;
+let wvUserAgent = '';
+const wvRegisteredHandlers = new Set();
+
+function syncWebviewName(entry) {
+  const scripts = [...entry.userScripts];
+  for (const name of wvRegisteredHandlers) {
+    const key = JSON.stringify(name);
+    const alias = `if(window.webkit&&window.webkit.messageHandlers)window[${key}]=window.webkit.messageHandlers[${key}];`;
+    if (!scripts.includes(alias)) scripts.unshift(alias);
+  }
+  const payload = JSON.stringify({
+    vmiaWv: entry.id,
+    ua: wvUserAgent,
+    scripts,
+  });
+  entry.iframe.name = payload;
+  try {
+    if (entry.iframe.contentWindow) entry.iframe.contentWindow.name = payload;
+  } catch {}
+}
+
+function applyWebviewRect(entry) {
+  const st = entry.iframe.style;
+  st.left = `${(entry.x || 0) + wvOrigin.x}px`;
+  st.top = `${(entry.y || 0) + wvOrigin.y}px`;
+  st.width = `${Math.max(0, entry.w || 0)}px`;
+  st.height = `${Math.max(0, entry.h || 0)}px`;
+  st.display = (entry.v && !wvObscured) ? 'block' : 'none';
+}
+
+function mapWebviewUri(uri) {
+  if (!uri || uri === 'about:blank') return 'about:blank';
+  if (uri.startsWith('file:')) {
+    const rest = uri.replace(/^file:\/*/, '');
+    return `/guest-fs/${rest}`;
+  }
+  return uri;
+}
+
+function getOrCreateWebview(id) {
+  let entry = webviews.get(id);
+  if (entry) return entry;
+  const screen = document.getElementById('screen');
+  if (!screen) return null;
+  const iframe = document.createElement('iframe');
+  iframe.className = 'vmia-webview';
+  iframe.style.cssText = 'position:absolute;border:0;background:#fff;z-index:2;display:none;';
+  entry = {id, iframe, loaded: false, pendingJs: [], userScripts: []};
+  syncWebviewName(entry);
+  function evalInWebview(iframe, req, code) {
+    const win = iframe.contentWindow;
+    if (!win) return;
+    try {
+      if (typeof win.__vmiaEval === 'function') { win.__vmiaEval(req, code); return; }
+    } catch {}
+    try { Window.prototype.postMessage.call(win, {type: 'vmia-wv-eval', req, code}, '*'); } catch {}
+  }
+  iframe.addEventListener('load', () => {
+    entry.loaded = true;
+    const queued = entry.pendingJs.splice(0);
+    for (const q of queued) evalInWebview(iframe, q.req, q.code);
+    worker?.postMessage({type: 'webview_event', json: JSON.stringify({op: 'load', id, ev: 3})});
+  });
+  screen.appendChild(iframe);
+  webviews.set(id, entry);
+  return entry;
+}
+
+function handleWebviewCmd(raw) {
+  let cmd;
+  try { cmd = JSON.parse(raw); } catch { return; }
+  if (cmd.op === 'origin') {
+    wvOrigin.x = cmd.x | 0;
+    wvOrigin.y = cmd.y | 0;
+    for (const entry of webviews.values()) applyWebviewRect(entry);
+    return;
+  }
+  if (cmd.op === 'obscured') {
+    wvObscured = Boolean(cmd.obscured);
+    for (const entry of webviews.values()) applyWebviewRect(entry);
+    return;
+  }
+  if (cmd.op === 'ua') {
+    wvUserAgent = String(cmd.ua || '');
+    for (const entry of webviews.values()) {
+      syncWebviewName(entry);
+      try {
+        if (entry.loaded && typeof entry.iframe.contentWindow?.__vmiaSetUa === 'function') {
+          entry.iframe.contentWindow.__vmiaSetUa(wvUserAgent);
+        }
+      } catch {}
+    }
+    return;
+  }
+  const id = cmd.id | 0;
+  if (!id) return;
+  if (cmd.op === 'create') {
+    getOrCreateWebview(id);
+  } else if (cmd.op === 'reg') {
+    const entry = getOrCreateWebview(id);
+    if (!entry || !cmd.name) return;
+    const hname = String(cmd.name);
+    wvRegisteredHandlers.add(hname);
+    const key = JSON.stringify(hname);
+    const alias = `if(window.webkit&&window.webkit.messageHandlers)window[${key}]=window.webkit.messageHandlers[${key}];`;
+    for (const wv of webviews.values()) {
+      syncWebviewName(wv);
+      try { wv.iframe.contentWindow?.__vmiaEval?.(0, alias); } catch {}
+    }
+    if (!entry.userScripts.includes(alias)) {
+      entry.userScripts.push(alias);
+      if (!entry.loaded) entry.pendingJs.push({req: 0, code: alias});
+    }
+  } else if (cmd.op === 'add_script') {
+    const entry = getOrCreateWebview(id);
+    if (!entry) return;
+    if (cmd.code) {
+      entry.userScripts.push(cmd.code);
+      syncWebviewName(entry);
+      try { entry.iframe.contentWindow?.__vmiaEval?.(0, cmd.code); } catch {}
+      if (!entry.loaded) entry.pendingJs.push({req: 0, code: cmd.code});
+    }
+  } else if (cmd.op === 'rect') {
+    const entry = getOrCreateWebview(id);
+    if (!entry) return;
+    entry.x = cmd.x | 0;
+    entry.y = cmd.y | 0;
+    entry.w = cmd.w | 0;
+    entry.h = cmd.h | 0;
+    entry.v = cmd.v ? 1 : 0;
+    applyWebviewRect(entry);
+  } else if (cmd.op === 'load') {
+    const entry = getOrCreateWebview(id);
+    if (!entry) return;
+    syncWebviewName(entry);
+    const mapped = mapWebviewUri(cmd.uri || '');
+    entry.loaded = false;
+    entry.iframe.src = mapped;
+  } else if (cmd.op === 'html') {
+    const entry = getOrCreateWebview(id);
+    if (!entry) return;
+    syncWebviewName(entry);
+    entry.loaded = false;
+    entry.iframe.srcdoc = cmd.html || '';
+  } else if (cmd.op === 'js') {
+    const entry = getOrCreateWebview(id);
+    if (!entry) return;
+    const req = cmd.req || 0, code = cmd.code || '';
+    if (entry.loaded && entry.iframe.contentWindow) {
+      const win = entry.iframe.contentWindow;
+      let ran = false;
+      try { if (typeof win.__vmiaEval === 'function') { win.__vmiaEval(req, code); ran = true; } } catch {}
+      if (!ran) {
+        try { Window.prototype.postMessage.call(win, {type: 'vmia-wv-eval', req, code}, '*'); } catch {}
+      }
+    } else {
+      entry.pendingJs.push({req, code});
+    }
+  } else if (cmd.op === 'destroy') {
+    const entry = webviews.get(id);
+    if (entry) {
+      entry.iframe.remove();
+      webviews.delete(id);
+    }
+  }
+}
+
+window.addEventListener('message', event => {
+  const d = event.data;
+  if (!d || typeof d !== 'object') return;
+  if (d.type === 'vmia-wv-msg' && d.id) {
+    worker?.postMessage({
+      type: 'webview_event',
+      json: JSON.stringify({op: 'msg', id: d.id, handler: String(d.handler || 'wx'), isObj: d.isObj ? 1 : 0, val: String(d.val || '')}),
+    });
+  } else if (d.type === 'vmia-wv-res' && d.req) {
+    worker?.postMessage({
+      type: 'webview_event',
+      json: JSON.stringify({op: 'js_res', req: d.req, isObj: d.isObj ? 1 : 0, val: String(d.val || '')}),
+    });
+  }
+});
+
 // The desktop's canvas, handed to the worker, and the input on it.
 function startDesktop() {
   document.body.classList.add('desktop');
@@ -601,21 +947,44 @@ function startDesktop() {
   const {width, height, ratio} = screenSize();
   const canvas = offscreen(element.querySelector('canvas'));
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
-  worker.postMessage({type: 'start', gui, gpu, audio, canvas, width, height, ratio, prefer, ...settings}, [canvas]);
-  new ResizeObserver(() => worker.postMessage({type: 'screen', ...screenSize()})).observe(element);
+  // ?gui-settings=SETTINGS: --gui=SETTINGS (run_spec.h's run_gui_parse), as screen=480x800,wayland=off
+  // for a guest that draws on the instance's screen (/dev/fb0) and reads its touchscreen.
+  const guiSettings = query.get('gui-settings') || undefined;
+  worker.postMessage({type: 'start', gui, guiSettings, gpu, audio, canvas, width, height, ratio, prefer, ...settings},
+                     [canvas]);
+  let resizeTimer = 0;
+  new ResizeObserver(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => worker.postMessage({type: 'screen', ...screenSize()}), 50);
+  }).observe(element);
   const at = event => {
     const rect = element.getBoundingClientRect();
     return {x: event.clientX - rect.left, y: event.clientY - rect.top};
   };
-  element.addEventListener('pointermove', event => worker.postMessage({type: 'pointer', ...at(event)}));
-  element.addEventListener('pointerleave', () => worker.postMessage({type: 'leave'}));
+  // A finger of a touchscreen is a finger, each by its pointerId (desktop.mjs, `touch`); the mouse
+  // and a pen are the pointer.
+  const touch = (event, phase) => worker.postMessage({type: 'touch', id: event.pointerId, phase, ...at(event)});
+  element.addEventListener('pointermove', event => {
+    if (event.pointerType === 'touch') touch(event, 'move');
+    else worker.postMessage({type: 'pointer', ...at(event)});
+  });
+  element.addEventListener('pointerleave', event => {
+    if (event.pointerType !== 'touch') worker.postMessage({type: 'leave'});
+  });
   element.addEventListener('pointerdown', event => {
     element.focus();
     element.setPointerCapture(event.pointerId);
+    if (event.pointerType === 'touch') return touch(event, 'down');
     worker.postMessage({type: 'pointer', ...at(event)});
     worker.postMessage({type: 'button', button: event.button, pressed: true});
   });
-  element.addEventListener('pointerup', event => worker.postMessage({type: 'button', button: event.button, pressed: false}));
+  element.addEventListener('pointerup', event => {
+    if (event.pointerType === 'touch') touch(event, 'up');
+    else worker.postMessage({type: 'button', button: event.button, pressed: false});
+  });
+  element.addEventListener('pointercancel', event => {
+    if (event.pointerType === 'touch') touch(event, 'cancel');
+  });
   element.addEventListener('contextmenu', event => event.preventDefault());
   element.addEventListener('wheel', event => {
     event.preventDefault();

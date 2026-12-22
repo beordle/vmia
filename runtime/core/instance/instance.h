@@ -15,6 +15,7 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/screen.h"
 #include "core/instance/binder_state.h"
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
@@ -36,6 +37,8 @@
 #include "core/net/socket_state.h"
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
+#include "core/fs/kmsg.h"
+#include "core/fs/trace.h"
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
@@ -43,6 +46,7 @@
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/fs/cgroup.h"
 #include "core/instance/power.h"
 #include "core/task/clock.h"
 
@@ -152,6 +156,25 @@ typedef struct KernelDarwinIdentity {
     char boot_session[37];
 } KernelDarwinIdentity;
 
+enum {
+    KERNEL_DARWIN_HID_RING_SIZE = 64,
+    KERNEL_DARWIN_HID_EV_SCROLL = 1,       // High-precision smooth trackpad scroll (x/y = 16.16 fixed px, flags = phase|(momentum<<8)|(is_pixel<<16))
+    KERNEL_DARWIN_HID_EV_SCALE = 2,        // Pinch zoom (x = 16.16 fixed magnification, flags = phase)
+    KERNEL_DARWIN_HID_EV_ROTATION = 3,     // Two-finger rotation (y = 16.16 fixed degrees, flags = phase)
+    KERNEL_DARWIN_HID_EV_SWIPE = 4,        // 3/4-finger swipe (z = swipeMask, x = 16.16 fixed progress, flags = phase|(is_dock<<16))
+    KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE = 5,  // Smart magnify (two-finger double-tap)
+    KERNEL_DARWIN_HID_EV_CONSUMER_KEY = 6, // Media / consumer key (x = usage_page, y = usage, flags = down)
+};
+
+typedef struct KernelDarwinHidEvent {
+    uint32_t kind;
+    uint32_t flags;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t reserved;
+} KernelDarwinHidEvent;
+
 // Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
 // (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
 typedef struct KernelDarwinDevices {
@@ -167,6 +190,8 @@ typedef struct KernelDarwinDevices {
     // Transient. The display control loop is the sole producer.
     _Atomic uint64_t pointer_sequence;
     _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
+    _Atomic uint64_t hid_event_seq;
+    KernelDarwinHidEvent hid_events[KERNEL_DARWIN_HID_RING_SIZE];
 } KernelDarwinDevices;
 
 enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };
@@ -187,7 +212,19 @@ typedef struct {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+// vm.mmap_rnd_bits and vm.mmap_rnd_compat_bits (core/fs/procfs.c): the instance's policy, as
+// Linux's sysctls hold it, in the range Linux's configuration gives the guest's architecture
+// (CONFIG_ARCH_MMAP_RND_[COMPAT_]BITS_MIN and _MAX). Its minimum is what it reads before anyone
+// writes it. AArch64 is 4 KiB pages' with a 48-bit address space; its minimum is the most macOS's
+// window (host/darwin/window_memory.c) keeps, which is what honours it. x86-64's is Linux's.
 enum { KERNEL_ASLR_BITS_DEFAULT = 24, KERNEL_ASLR_BITS_MAX = 33 };
+typedef struct {
+    uint32_t min, max, compat_min, compat_max;
+} KernelAslrRange;
+static inline KernelAslrRange kernel_aslr_range(int aarch64) {
+    return aarch64 ? (KernelAslrRange){KERNEL_ASLR_BITS_DEFAULT, KERNEL_ASLR_BITS_MAX, 16, 16}
+                   : (KernelAslrRange){28, 32, 8, 16};
+}
 struct Instance {
     struct KernelRecording *record;
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
@@ -195,11 +232,16 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    KernelScreen *screen; // the framebuffer and its touchscreen (core/instance/screen.h)
     KernelBinder *binder;
     KernelPower *power;
     KernelAttribute *pressure_attr;
+    // The options of the /proc every process starts with (core/fs/kernfs.h, KERNEL_PROC_*): what
+    // mount -o remount of it sets, for every process of the instance.
+    _Atomic uint64_t *proc_options;
     int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
+    _Atomic uint32_t *mmap_rnd_compat_bits; // the same for 32-bit programs
     KernelClockShare *clock; // the instance's clock offset, which a restore publishes (core/task/clock.h)
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
@@ -219,6 +261,8 @@ struct Instance {
     struct KernelCloudFs *workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
+    KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)
+    KernelTrace *trace;           // tracefs's ring buffer (core/fs/trace.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -243,6 +287,7 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelBinfmtMisc *binfmt;
+    KernelCgroups *cgroups; // the instance's control groups (core/fs/cgroup.h)
     KernelFuseShared *fuse;
     // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
     // the channels wakes. NULL: the device does not open.
@@ -395,6 +440,7 @@ typedef struct {
     KernelChannelArea channels;
     KernelMountSpace mounts[KERNEL_MOUNT_NAMESPACES];
     KernelBinfmtMisc binfmt;
+    KernelCgroups cgroups;
     KernelFuseShared fuse;
     KernelWakeArea wake;
     KernelWakePoint task_exits; // transient, as the wake area
@@ -414,12 +460,15 @@ typedef struct {
     KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
+    KernelScreen screen; // transient: a snapshot refuses while one of its files is open
     KernelBinder binder;
     int64_t boot_mono_ns, boot_continuous_ns;
     KernelClockShare clock; // host state too: the offset a restore set (core/task/clock.h)
     KernelPower power;
     KernelAttribute pressure_attr;
+    _Atomic uint64_t proc_options; // transient: a snapshot does not keep a remount of /proc
     _Atomic uint32_t mmap_rnd_bits;
+    _Atomic uint32_t mmap_rnd_compat_bits;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
@@ -431,6 +480,8 @@ typedef struct {
     KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
+    KernelKmsg kmsg;             // transient: the kernel's log (core/fs/kmsg.h)
+    KernelTrace trace;           // transient: tracefs's ring buffer (core/fs/trace.h)
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
@@ -474,9 +525,13 @@ typedef struct {
 // reads), else the one another process of the instance formatted (a fork child's). Either way the
 // process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
 // are the host's part of the process table, `wake` its wake-ups (core/event/wake.h; NULL: none but
-// within a process). 0 or a negative Linux errno.
+// within a process). 0 or a negative Linux errno. `local` is given zeroed (a static's,
+// kernel_local_instance_alloc's, or as kernel_local_instance_destroy leaves it): its views of
+// shared descriptions and of tmpfs mounts are not written here, so that their pages (more than half
+// a megabyte) are touched only as they are used.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
+// Lets go of what kernel_local_instance_init set up, and zeroes `local`.
 void kernel_local_instance_destroy(KernelLocalInstance *local);
 // A KernelLocalInstance of its own on the heap, zeroed, for a process whose view is not a static
 // (a test, a supervisor's short-lived view): its alignment is a cache line's (KernelPerf keeps its
@@ -535,6 +590,14 @@ void kernel_instance_kept(Instance *instance, int64_t host, int64_t keeper);
 // calls it first, then reaps, then reports the death (kernel_instance_process_gone): until then
 // the id stays the dead process's, so nothing the keeper reads is another's.
 void kernel_instance_process_ending(Instance *instance, int64_t host);
+
+// Host process `reaper`, which reaps its own host children, is about to reap host child `child`,
+// which ended with host wait status `status`, and to report it (kernel_instance_process_gone);
+// kernel_instance_reap_end once it has. Should `reaper` be killed between the two (a cgroup's
+// processes are killed together), the report of its own end finishes the child's
+// (kernel_ptable_reap_begin): reaped, the child's host process can be seen ending by no one else.
+void kernel_instance_reap_begin(Instance *instance, int64_t reaper, int64_t child, int status);
+void kernel_instance_reap_end(Instance *instance, int64_t reaper);
 
 // The host process of live guest process `pid` (not a zombie, its host process not gone), as a
 // broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.

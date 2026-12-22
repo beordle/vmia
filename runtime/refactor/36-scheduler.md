@@ -70,6 +70,7 @@ worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线
 
 1. 线程停在调用上（上一个时间片返回了 `KERNEL_SLICE_PARKED`）：再调同一个系统调用。返回 `KERNEL_PARK` 就再返回 `PARKED`。
 2. 否则这是一个安全点：`kernel_signal_hold(task, regs, &thread->hold)`，返回 1 就返回 `HELD`；`task->exiting` 就结束线程。然后接着跑 guest 代码，直到时间片用完（`YIELD`）或遇到系统调用。
+3. 系统调用返回之后问一次 `kernel_task_take_yield`：guest 调了 `sched_yield`，就在返回处结束时间片（`YIELD`）。`sched_yield` 在有调度器的线程上（`KernelTask.sched` 不为空）不让出宿主线程（那样 M:1 下什么也没让出），只记下 `KernelTask.yield_slice`；worker 不问也不要紧，调度器在时间片结束时把它清掉。1:1 的线程照旧 `host_thread_yield`。wasm 的两个 worker、esp32 的 worker 和 Darwin 的 HV 引擎都问（HV 原先在 worker 里认调用号 124，现在不认号）。
 3. 系统调用照常：`kernel_syscall_exit`、`kernel_lock_release`；结束线程时先 `kernel_task_unlink`（这会叫醒等它的 execve），返回 `GONE`。
 
 线程的 guest 状态（寄存器、翻译引擎的线程状态）都在 worker 自己的线程记录里，`KernelSchedThread` 嵌在其中。clone 不再开宿主线程，而是 `kernel_sched_add`。

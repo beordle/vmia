@@ -24,7 +24,7 @@ void darwin_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *m
                                    uint64_t head_addr, uint32_t tid) {
     KernelFutexWords words;
     kernel_futex_table_words(&words, table, NULL, 0);
-    kernel_futex_exit_robust_list(&words, memory, head_addr, tid);
+    kernel_futex_exit_robust_list(&words, memory, head_addr, tid, 8);
 }
 
 int64_t darwin_futex_tid(KernelFutexTable *table, const GuestMemory *memory, const uint64_t args[6], uint32_t tid) {

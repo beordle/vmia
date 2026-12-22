@@ -40,8 +40,12 @@ static unsigned char *build(int version, const Item *items, size_t count, size_t
         put64(at, pool);
         put64(at + 8, data);
         put64(at + 16, length);
-        if (version >= 2) put64(at + 24, items[i].mode);
-        if (version == 3) put64(at + 32, (uint64_t)(2000 + i) << 32 | (1000 + i));
+        if (version == 2) put64(at + 24, items[i].mode);
+        if (version == 3) {
+            uint32_t mtime = (uint32_t)(1700000000u + i);
+            put64(at + 24, ((uint64_t)mtime << 32) | items[i].mode);
+            put64(at + 32, (uint64_t)(2000 + i) << 32 | (1000 + i));
+        }
         strcpy((char *)image + pool, items[i].path);
         pool += strlen(items[i].path) + 1;
         memcpy(image + data, items[i].data ? items[i].data : "", length);
@@ -303,7 +307,11 @@ static void test_open_flags(void) {
     CHECK_EQ(open_errno("etc/passwd", KOPEN_CREAT), 0); // nothing to create
     CHECK_EQ(open_errno("etc", KOPEN_WRONLY), -LINUX_EISDIR);
     CHECK_EQ(open_errno("etc", KOPEN_CREAT), -LINUX_EISDIR);
-    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), 0);
+    // O_TRUNC asks to write, which no directory may (Linux's may_open: EISDIR, before EROFS), and
+    // no directory has direct I/O (EINVAL).
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), -LINUX_EISDIR);
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_DIRECT), -LINUX_EINVAL);
+    CHECK_EQ(open_errno("etc", KOPEN_PATH | KOPEN_TRUNC | KOPEN_DIRECT), 0);
     CHECK_EQ(open_errno("etc/passwd", KOPEN_DIRECTORY), -LINUX_ENOTDIR);
     CHECK_EQ(open_errno("etc/up", KOPEN_DIRECTORY), 0);
     CHECK_EQ(open_errno("bin/sh", KOPEN_NOFOLLOW), -LINUX_ELOOP);
@@ -371,6 +379,7 @@ static void test_mounted(void) {
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
     KernelOpened opened;
     CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, NULL, &opened), 0);
+    kernel_path_stamp(&path, &opened.resource); // as the kernel's open does
     kernel_path_release(&path);
     int lib = kernel_files_install(&table, &opened, 0);
     CHECK(lib >= 0);
@@ -423,24 +432,30 @@ static void test_owners(void) {
     CHECK_EQ(status.uid, 1000);
     CHECK_EQ(status.gid, 2000);
     CHECK_EQ(status.mode, T_DIR | 0750);
+    CHECK_EQ(status.mtime.sec, 1700000000);
+    CHECK_EQ(status.mtime.nsec, 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 1001);
     CHECK_EQ(status.gid, 2001);
     CHECK_EQ(status.mode, T_REG | 04755);
+    CHECK_EQ(status.mtime.sec, 1700000001);
     CHECK_EQ(status.size, 2);
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "c/d", 1, &status), 0);
     CHECK_EQ(status.uid, 1002);
-    // A directory only the paths imply is root's.
+    CHECK_EQ(status.mtime.sec, 1700000002);
+    // A directory only the paths imply is root's (mtime 0).
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "c", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.gid, 0);
-    // ELFROOT2's files are root's.
+    CHECK_EQ(status.mtime.sec, 0);
+    // ELFROOT2's files are root's (mtime 0).
     kernel_imagefs_destroy(&owned);
     free(image);
     image = build(2, items, 3, &size);
     CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
+    CHECK_EQ(status.mtime.sec, 0);
     CHECK_EQ(status.mode, T_REG | 04755);
     kernel_imagefs_destroy(&owned);
     free(image);

@@ -59,11 +59,55 @@
 //                           Then the same of a program it starts with posix_spawn ("spawned clock
 //                           kept")
 //   snapshot clock-now FILE writes its CLOCK_MONOTONIC time to FILE (through FILE.new, renamed)
+//   snapshot fork-later FORK_FILE GO_FILE  has no child, prints "ready" and waits for FORK_FILE;
+//                           then forks a child that waits for GO_FILE and exits 7, and waits for
+//                           it: prints "child 7" and "PASSED". run.sh makes FORK_FILE while a
+//                           snapshot waits before the freeze (`--debug snapshot-hold`)
+//   snapshot protnone GO_FILE  writes bytes into memory that then allows nothing: a mapping written
+//                           and mprotect'ed PROT_NONE, and part of a 1 GiB PROT_NONE reservation
+//                           made readable and writable, written, and made PROT_NONE again; prints
+//                           "ready" and waits for GO_FILE (@MS: for MS milliseconds of the
+//                           monotonic clock, which a restore goes on with: what tests/wasm's
+//                           snapshot_ready.mjs gives); then makes both readable and finds the
+//                           bytes kept ("protnone kept", "reservation kept"), the reservation's
+//                           other pages zero ("reservation zero"), and prints "PASSED"
+//   snapshot exit-held      forks a child that ends at once with exit (SYS_exit, its only thread:
+//                           not exit_group), and waits for it: prints "child 7" and "PASSED". Under
+//                           `--debug snapshot-exit-hold` the child's worker holds it mid-exit
+//                           (first thread gone, not yet a zombie) until a snapshot has listed it
+//   snapshot limits GO_FILE forks a child that keeps the limits it started with, sets its own
+//                           RLIMIT_NOFILE to 300/3000 (at most its hard limit) and RLIMIT_NPROC to
+//                           77/777, prints "ready" and waits for GO_FILE, which holds the hard
+//                           RLIMIT_NOFILE of the restore's caller (0: as high as before). Then each
+//                           process's limits must be what it had, the hard RLIMIT_NOFILE at most
+//                           that, the soft at most the hard, and descriptors given up to the soft
+//                           one: prints "limits own ok", "limits inherited ok" and "PASSED"
+//   snapshot limits-prlimit GO_FILE  forks a child that sleeps 3 s in one nanosleep; prlimit sets
+//                           its RLIMIT_NOFILE to 64 and its hard one, and prints "ready" before the
+//                           child makes another call. Then, once GO_FILE (as for limits) is there,
+//                           the child's limit must be 64, the hard one at most GO_FILE's, and its
+//                           last descriptor 63: prints "limits prlimit ok" and "PASSED"
+//   snapshot limits-none GO_FILE  sets no limit: prints "ready", and once GO_FILE (as for limits)
+//                           is there its RLIMIT_NOFILE must be what it started with, the hard one at
+//                           most GO_FILE's: prints "limits none ok" and "PASSED"
+//   snapshot limits-zero GO_FILE  forks two children that set RLIMIT_NOFILE to {0, 0} (as OpenSSH's
+//                           preauth child does) and {0, 5}, and prints "ready" once both have.
+//                           Once GO_FILE is there (what it holds is not read), the parent sends
+//                           each child SIGUSR1; then each child's limits must be what it set, no
+//                           descriptor is given (EMFILE), and the second's soft limit rises to 5
+//                           and gives descriptor 4: prints "limits {0, 0} ok", "limits {0, 5} ok"
+//                           and "PASSED"
+//   snapshot listing DIR COUNT GO_FILE  reads COUNT entries of DIR, one getdents each, prints "ready"
+//                           and waits for GO_FILE; then reads on to the end and compares what it
+//                           read, before and after, with DIR's names: "listing kept" when it read
+//                           each once (a directory part way through its listing in a snapshot
+//                           goes on from where it was), else which it read how often
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -88,6 +132,7 @@
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <spawn.h>
@@ -481,6 +526,25 @@ static int mapped(const char *path) {
     return counter(60);
 }
 
+static int mapped_ro(const char *path, const char *go) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096) || pwrite(fd, "ro-mapped-snapshot-ok", 22, 0) != 22)
+        return fail("cannot create the read-only file to map");
+    close(fd);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return fail("cannot reopen read-only file");
+    char *page = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) return fail("cannot map the read-only file shared");
+    close(fd);
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    if (memcmp(page, "ro-mapped-snapshot-ok", 22) != 0) return fail("read-only mapped bytes changed");
+    if (!mprotect(page, 4096, PROT_READ | PROT_WRITE) || errno != EACCES)
+        return fail("read-only shared mapping became writable");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 static int shm(const char *go) {
     if (mkdir("/dev/shm/dir", 0750) && errno != EEXIST) return fail("cannot make /dev/shm/dir");
     int file = open("/dev/shm/dir/file", O_RDWR | O_CREAT | O_TRUNC, 0640);
@@ -696,6 +760,281 @@ static int lazy_readers(void) {
     return 7;
 }
 
+// A process forked after the snapshot began but before the instance froze (refactor/11-snapshot.md,
+// "会话快照模型"): the processes saved are those there once it is frozen.
+static int fork_later(const char *fork_file, const char *go) {
+    dprintf(1, "ready\n");
+    while (access(fork_file, F_OK)) pause_ms(5);
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        while (access(go, F_OK)) pause_ms(10);
+        _exit(7);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return 3;
+    dprintf(1, "child %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 7;
+    dprintf(1, ok ? "PASSED\n" : "FAILED\n");
+    return !ok;
+}
+
+// Memory that allows nothing keeps what was written into it before (Linux keeps the pages; so must
+// a snapshot).
+static int protnone(const char *go) {
+    enum { SMALL = 16 * 4096, USED = 32 * 4096 };
+    const size_t reserved = (size_t)1 << 30, used_at = (size_t)300 << 20;
+    unsigned char *small = mmap(NULL, SMALL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *big = mmap(NULL, reserved, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (small == MAP_FAILED || big == MAP_FAILED) return 3;
+    for (size_t i = 0; i < SMALL; ++i) small[i] = (unsigned char)(i * 7 + 1);
+    unsigned char *used = big + used_at;
+    if (mprotect(used, USED, PROT_READ | PROT_WRITE)) return 4;
+    // Every page but the last two written; those stay zero.
+    for (size_t i = 0; i < USED - 2 * 4096; ++i) used[i] = (unsigned char)(i * 13 + 5);
+    if (mprotect(small, SMALL, PROT_NONE) || mprotect(used, USED, PROT_NONE)) return 5;
+    dprintf(1, "ready\n");
+    if (go[0] == '@') {
+        for (int64_t until = monotonic_ns() + atoll(go + 1) * 1000000; monotonic_ns() < until;) pause_ms(10);
+    } else {
+        while (access(go, F_OK)) pause_ms(10);
+    }
+    if (mprotect(small, SMALL, PROT_READ) || mprotect(big, reserved, PROT_READ)) return 6;
+    int small_kept = 1, big_kept = 1, zero = 1;
+    for (size_t i = 0; i < SMALL; ++i) small_kept &= small[i] == (unsigned char)(i * 7 + 1);
+    for (size_t i = 0; i < USED; ++i)
+        big_kept &= used[i] == (i < USED - 2 * 4096 ? (unsigned char)(i * 13 + 5) : 0);
+    for (size_t at = 0; at < reserved; at += (size_t)1 << 20) // a byte of every MiB around the part used
+        if (at < used_at || at >= used_at + USED) zero &= big[at] == 0 && big[at + 4095] == 0;
+    dprintf(1, "protnone %s\n", small_kept ? "kept" : "lost");
+    dprintf(1, "reservation %s\n", big_kept ? "kept" : "lost");
+    dprintf(1, "reservation %s\n", zero ? "zero" : "not zero");
+    int ok = small_kept && big_kept && zero;
+    dprintf(1, ok ? "PASSED\n" : "FAILED\n");
+    return !ok;
+}
+
+static int exit_held(void) {
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) syscall(SYS_exit, 7);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return 3;
+    dprintf(1, "child %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 7;
+    dprintf(1, ok ? "PASSED\n" : "FAILED\n");
+    return !ok;
+}
+
+// GO_FILE's number, once it is there.
+static unsigned long wait_cap(const char *go) {
+    while (access(go, F_OK)) pause_ms(10);
+    char text[32] = {0};
+    int fd = open(go, O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, text, sizeof(text) - 1) < 0) text[0] = 0;
+        close(fd);
+    }
+    return strtoul(text, NULL, 10);
+}
+
+// RLIMIT_NOFILE is `want`, its hard limit at most `cap` (0: none), and RLIMIT_NPROC `nproc` when it
+// is not NULL; the last descriptor given is the soft limit less one, where that is few enough to try.
+static int limits_kept(const char *who, struct rlimit want, unsigned long cap, const struct rlimit *nproc) {
+    if (cap && want.rlim_max > cap) want.rlim_max = cap;
+    if (want.rlim_cur > want.rlim_max) want.rlim_cur = want.rlim_max;
+    struct rlimit seen, procs;
+    int ok = !getrlimit(RLIMIT_NOFILE, &seen) && seen.rlim_cur == want.rlim_cur && seen.rlim_max == want.rlim_max;
+    if (!ok)
+        dprintf(1, "limits %s: RLIMIT_NOFILE %lu/%lu, wanted %lu/%lu\n", who, (unsigned long)seen.rlim_cur,
+                (unsigned long)seen.rlim_max, (unsigned long)want.rlim_cur, (unsigned long)want.rlim_max);
+    if (nproc && (getrlimit(RLIMIT_NPROC, &procs) || procs.rlim_cur != nproc->rlim_cur ||
+                  procs.rlim_max != nproc->rlim_max)) {
+        dprintf(1, "limits %s: RLIMIT_NPROC %lu/%lu\n", who, (unsigned long)procs.rlim_cur, (unsigned long)procs.rlim_max);
+        ok = 0;
+    }
+    if (ok && want.rlim_cur <= 4096) {
+        int last = -1, error = 0;
+        for (;;) {
+            int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                error = errno;
+                break;
+            }
+            last = fd;
+            if ((rlim_t)fd > want.rlim_cur) break;
+        }
+        if (last != (int)want.rlim_cur - 1 || error != EMFILE) {
+            dprintf(1, "limits %s: the last descriptor %d, then %s\n", who, last, error ? strerror(error) : "none");
+            ok = 0;
+        }
+    }
+    if (ok) dprintf(1, "limits %s ok\n", who);
+    return ok;
+}
+
+static int limits(const char *go) {
+    struct rlimit start, own, nproc = {77, 777};
+    if (getrlimit(RLIMIT_NOFILE, &start)) return 1;
+    pid_t child = fork();
+    if (child == 0) _exit(limits_kept("inherited", start, wait_cap(go), NULL) ? 0 : 1);
+    own.rlim_max = start.rlim_max < 3000 ? start.rlim_max : 3000;
+    own.rlim_cur = own.rlim_max < 300 ? own.rlim_max : 300;
+    if (child < 0 || setrlimit(RLIMIT_NOFILE, &own) || setrlimit(RLIMIT_NPROC, &nproc)) {
+        dprintf(1, "limits: cannot set up (%s)\n", strerror(errno));
+        return 1;
+    }
+    dprintf(1, "ready\n");
+    int ok = limits_kept("own", own, wait_cap(go), &nproc);
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) ok = 0;
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
+// prlimit on a child blocked in one call: what it changed is the child's after a restore too, though
+// the child made no call between the two.
+static int limits_prlimit(const char *go) {
+    struct rlimit start;
+    if (getrlimit(RLIMIT_NOFILE, &start)) return 1;
+    struct rlimit want = {64, start.rlim_max};
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec sleep = {3, 0};
+        while (nanosleep(&sleep, &sleep) && errno == EINTR) continue;
+        _exit(limits_kept("prlimit", want, wait_cap(go), NULL) ? 0 : 1);
+    }
+    pause_ms(200); // the child is in nanosleep() by now
+    if (child < 0 || prlimit(child, RLIMIT_NOFILE, &want, NULL)) {
+        dprintf(1, "limits-prlimit: cannot set up (%s)\n", strerror(errno));
+        return 1;
+    }
+    dprintf(1, "ready\n");
+    int status, ok = 1;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) ok = 0;
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
+// A process that set no limit keeps the ones it started with, the instance's.
+static int limits_none(const char *go) {
+    struct rlimit start;
+    if (getrlimit(RLIMIT_NOFILE, &start)) return 1;
+    dprintf(1, "ready\n");
+    int ok = limits_kept("none", start, wait_cap(go), NULL);
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
+// A child at `want` (soft 0) whose descriptors are 0, 1 and 2: once its parent has sent SIGUSR1,
+// which stays blocked and pending (it looks with sigpending: no descriptor is needed), its limits
+// are still `want`, no descriptor is given, and where the hard limit is above 0 the soft one rises to
+// it and gives descriptors up to it less one again.
+static int limits_zero_child(struct rlimit want) {
+    char who[32];
+    snprintf(who, sizeof(who), "{%lu, %lu}", (unsigned long)want.rlim_cur, (unsigned long)want.rlim_max);
+    for (sigset_t pending; sigpending(&pending) || !sigismember(&pending, SIGUSR1);) pause_ms(10);
+    struct rlimit seen;
+    if (getrlimit(RLIMIT_NOFILE, &seen) || seen.rlim_cur != want.rlim_cur || seen.rlim_max != want.rlim_max) {
+        dprintf(1, "limits %s: RLIMIT_NOFILE %lu/%lu\n", who, (unsigned long)seen.rlim_cur, (unsigned long)seen.rlim_max);
+        return 1;
+    }
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0 || errno != EMFILE) {
+        dprintf(1, "limits %s: open gives %d (%s), not EMFILE\n", who, fd, fd < 0 ? strerror(errno) : "");
+        return 1;
+    }
+    if (want.rlim_max) {
+        want.rlim_cur = want.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &want)) {
+            dprintf(1, "limits %s: raising the soft limit: %s\n", who, strerror(errno));
+            return 1;
+        }
+        int last = -1, error = 0;
+        while ((fd = open("/dev/null", O_RDONLY)) >= 0 && fd < 64) last = fd;
+        error = fd < 0 ? errno : 0;
+        if (last != (int)want.rlim_cur - 1 || error != EMFILE) {
+            dprintf(1, "limits %s: the last descriptor %d, then %s\n", who, last, error ? strerror(error) : "none");
+            return 1;
+        }
+    }
+    dprintf(1, "limits %s ok\n", who);
+    return 0;
+}
+
+// RLIMIT_NOFILE with a soft limit of 0, and a hard one of 0 too: Linux allows both.
+static int limits_zero(const char *go) {
+    const struct rlimit limits[] = {{0, 0}, {0, 5}};
+    pid_t children[2];
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &signals, NULL)) return 1;
+    for (int i = 0; i < 2; ++i) {
+        children[i] = fork();
+        if (children[i] == 0) {
+            for (int fd = 3; fd < 100; ++fd) close(fd);
+            _exit(setrlimit(RLIMIT_NOFILE, &limits[i]) ? 1 : limits_zero_child(limits[i]));
+        }
+        // Ready once the child's limit is set, which prlimit reads.
+        struct rlimit seen = {1, 1};
+        while (children[i] > 0 && !prlimit(children[i], RLIMIT_NOFILE, NULL, &seen) &&
+               (seen.rlim_cur != limits[i].rlim_cur || seen.rlim_max != limits[i].rlim_max))
+            pause_ms(10);
+        if (children[i] < 0 || seen.rlim_cur != limits[i].rlim_cur || seen.rlim_max != limits[i].rlim_max) {
+            dprintf(1, "limits-zero: cannot set up (%s)\n", strerror(errno));
+            return 1;
+        }
+    }
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    int ok = 1;
+    for (int i = 0; i < 2; ++i) {
+        int status;
+        if (kill(children[i], SIGUSR1) || waitpid(children[i], &status, 0) != children[i] || !WIFEXITED(status) || WEXITSTATUS(status)) ok = 0;
+    }
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
+// One entry of `fd` per getdents (the smallest buffer it fits): 1 with its name, 0 at the end.
+static int listing_next(int fd, char name[256]) {
+    char buffer[24 + 256];
+    long count = -1;
+    errno = EINVAL;
+    for (size_t size = 24; size <= sizeof(buffer) && count < 0 && errno == EINVAL; size += 8)
+        count = syscall(SYS_getdents64, fd, buffer, size);
+    if (count <= 0) return count < 0 ? -1 : 0;
+    snprintf(name, 256, "%.255s", buffer + 19);
+    return 1;
+}
+
+enum { LISTING_MAX = 256 };
+static char listing_read[LISTING_MAX][256];
+
+static int listing(const char *directory, int count, const char *go) {
+    int fd = open(directory, O_RDONLY | O_DIRECTORY), read_count = 0, got;
+    if (fd < 0) return fail("open the directory");
+    while (read_count < count && (got = listing_next(fd, listing_read[read_count])) == 1) ++read_count;
+    dprintf(1, "read %d, ready\n", read_count);
+    while (access(go, F_OK)) pause_ms(10);
+    while (read_count < LISTING_MAX && (got = listing_next(fd, listing_read[read_count])) == 1) ++read_count;
+    if (got < 0) return fail("getdents");
+    DIR *names = opendir(directory);
+    if (!names) return fail("opendir");
+    int wrong = 0, total = 0;
+    for (struct dirent *entry; (entry = readdir(names));) {
+        int seen = 0;
+        for (int at = 0; at < read_count; ++at) seen += !strcmp(listing_read[at], entry->d_name);
+        if (seen != 1) dprintf(1, "listing: %s read %d times\n", entry->d_name, seen), wrong = 1;
+        ++total;
+    }
+    closedir(names);
+    if (total != read_count) dprintf(1, "listing: %d read, %d names\n", read_count, total), wrong = 1;
+    if (!wrong) dprintf(1, "listing kept\n");
+    return wrong;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
@@ -707,11 +1046,20 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "mapped-ro")) return mapped_ro(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "sysv")) return sysv(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "locks")) return locks(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "fork-later")) return fork_later(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "exit-held")) return exit_held();
+    if (argc == 3 && !strcmp(argv[1], "limits")) return limits(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-prlimit")) return limits_prlimit(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-none")) return limits_none(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-zero")) return limits_zero(argv[2]);
+    if (argc == 5 && !strcmp(argv[1], "listing")) return listing(argv[2], atoi(argv[3]), argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "protnone")) return protnone(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

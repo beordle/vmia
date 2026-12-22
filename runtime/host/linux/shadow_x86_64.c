@@ -28,6 +28,7 @@
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
 #include "../../engine/shadow/share_cache.h"
+#include "core/util/cache_budget.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
@@ -55,11 +56,16 @@
 
 _Static_assert(offsetof(LinuxGuestThread, engine_state) == X86_THREAD_BLOCK_STATE, "thread block: state");
 _Static_assert(offsetof(LinuxGuestThread, self) == X86_THREAD_BLOCK_SELF, "thread block: self");
+_Static_assert(offsetof(LinuxGuestThread, tid) == 16, "thread block: tid (the signal shells)");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_r11) == 0x20, "thread block: hybrid_r11");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_target) == 0x38, "thread block: hybrid_target");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_rax) == 0x40, "thread block: hybrid_rax");
 _Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168, "ucontext: REG_RIP");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_ERR]) == 192, "ucontext: REG_ERR");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_TRAPNO]) == 200, "ucontext: REG_TRAPNO");
 _Static_assert((MM_ARENA_END >> 32) == 0x5000, "MM_ARENA_END >> 32");
+_Static_assert(X86_NATIVE_FS_HOST == 0 && X86_NATIVE_FS_GUEST == 1 && X86_NATIVE_FS_SIGNAL == 2,
+               "the signal shells' in_native_fs values");
 
 enum {
     PAGE_BYTES = 4096,
@@ -93,6 +99,11 @@ static struct {
     // block, its window word (X86_WINDOW_SLOT) or r15 (X86_WINDOW_REG).
     enum { VARIANT_GS, VARIANT_SLOT, VARIANT_REG } window_variant;
 } engine;
+
+// Whether a guest process of this host process runs guest code natively (--debug shadow-hybrid,
+// no guest window): only then is a guest thread's GS its thread block, which the signal shells ask
+// about a fault above the arena. Set once, never cleared; a fork's child has it.
+unsigned char linux_hybrid_native_live __attribute__((visibility("hidden")));
 
 // Whether `window`'s code finds the base in the thread block's window words (the slot and reg
 // variants), whose GS base is then the thread block as without a window.
@@ -509,8 +520,6 @@ static int sparse_memfd(const char *name, size_t size) {
 
 // ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
 
-#define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
-
 static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
     return hash;
@@ -597,8 +606,10 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 void linux_shadow_share_keep(void) {
     if (!shared.base || !shared.area || !shared.keeping) return;
     shared.keeping = 0; // once
+    // No more than any budget of the directory: the broker holds the directory to its own
+    // (core/util/cache_budget.h), and drops this file if it alone is larger.
     const char *setting = debug_option("translation-cache-limit");
-    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
+    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
     // A new file, which the broker puts in the old one's place (linux_broker_cache).
     int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
     ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
@@ -609,12 +620,16 @@ void linux_shadow_share_keep(void) {
     }
     LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED ? LINUX_BROKER_CACHE_KEEP
                             : saved == SHADOW_CACHE_TOO_LARGE ? LINUX_BROKER_CACHE_DROP : LINUX_BROKER_CACHE_DISCARD;
-    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED) saved = SHADOW_CACHE_FAILED;
+    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED)
+        saved = errno == EFBIG ? SHADOW_CACHE_TOO_LARGE : SHADOW_CACHE_FAILED;
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
                 saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
                                          : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
 }
+
+// X86ShadowHost.report_id: the host process's id names the engine's reports.
+static long report_id(void) { return (long)getpid(); }
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
@@ -622,7 +637,7 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
     {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
-    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
     {"shadow-hybrid", NULL, "experimental: run baseline-clean pages natively via 3-insn seccomp-bpf + NX fallback"},
     {NULL, NULL, NULL},
@@ -643,7 +658,10 @@ static int map_banks(unsigned char *base, size_t count, int code, int cells) {
     return 0;
 }
 
+static void perf_map_open(void); // --debug shadow-perfmap, below
+
 void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
+    if (debug_option("shadow-perfmap")) perf_map_open(); // before the cage, which opens no path
     if (debug_option("shadow-no-share")) return;
     size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
     unsigned char *base = NULL;
@@ -945,7 +963,7 @@ __asm__(
     "    ret\n"
     "linux_hybrid_fs_window_end:\n"
     "\n"
-    ".macro linux_hybrid_sig_shell name, target\n"
+        ".macro linux_hybrid_sig_shell name, target\n"
     ".p2align 4\n"
     ".globl \\name\n"
     ".type \\name, @function\n"
@@ -958,7 +976,40 @@ __asm__(
     "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
     "    sub %rax, %r10\n"
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
-    "    jae \\target\n"
+    "    jb 1f\n"
+    // The worker's own code, unless native guest code jumped here, which is where an instruction
+    // fetch faults: guest memory above the arena (a guest's MAP_FIXED). Only where guest code runs
+    // natively at all (linux_hybrid_native_live), a SIGSEGV of a #PF (trap 14) whose error code has
+    // instruction fetch (16) asks which thread it is: a guest thread's GS is its thread block,
+    // whose tid is the host thread's own. A thread the worker started from a guest thread has
+    // that thread's GS (clone copies it) but another tid; any other thread's GS is 0.
+    // arch_prctl(ARCH_GET_GS) and gettid: two calls, beside a fault that is rare.
+    "    cmpb $0, linux_hybrid_native_live(%rip)\n"
+    "    je \\target\n"
+    "    cmp $11, %edi\n"
+    "    jne \\target\n"
+    "    cmpq $14, 200(%rdx)\n"
+    "    jne \\target\n"
+    "    testb $0x10, 192(%rdx)\n"
+    "    jz \\target\n"
+    "    push %rdi\n"
+    "    push %rsi\n"
+    "    push %rdx\n"
+    "    push $0\n"
+    "    mov $158, %eax\n"
+    "    mov $0x1004, %edi\n"
+    "    mov %rsp, %rsi\n"
+    "    syscall\n"
+    "    mov $186, %eax\n"
+    "    syscall\n"
+    "    pop %r10\n"
+    "    pop %rdx\n"
+    "    pop %rsi\n"
+    "    pop %rdi\n"
+    "    test %r10, %r10\n"
+    "    jz \\target\n"
+    "    cmp 16(%r10), %eax\n"
+    "    jne \\target\n"
     "1:\n"
     "    push %rbx\n"
     "    push %r12\n"
@@ -969,18 +1020,32 @@ __asm__(
     "    jz 2f\n"
     "    cmpl $0, 3496(%r12)\n"
     "    je 2f\n"
+    // FS is the guest's: the worker's again for the handler. The handler sees 2 in in_native_fs
+    // where the signal interrupted native guest code (wherever its PC is: an instruction fetch's
+    // is the target's), and 0 in the window, the worker's own way in and out; r13 keeps the PC,
+    // which the handler leaves as it is to have the instruction go again.
+    "    mov 168(%rbx), %r13\n"
+    "    mov %r13, %r10\n"
+    "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
+    "    sub %rax, %r10\n"
+    "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
+    "    jb 11f\n"
+    "    movl $2, 3496(%r12)\n"
+    "    jmp 12f\n"
+    "11:\n"
     "    movl $0, 3496(%r12)\n"
-    "    mov 3488(%r12), %r13\n"
+    "12:\n"
+    "    mov 3488(%r12), %rax\n"
     "    cmpl $0, 3500(%r12)\n"
     "    je 10f\n"
-    "    wrfsbase %r13\n"
+    "    wrfsbase %rax\n"
     "    jmp 2f\n"
     "10:\n"
     "    push %rdi\n"
     "    push %rsi\n"
+    "    mov %rax, %rsi\n"
     "    mov $158, %eax\n"
     "    mov $0x1002, %edi\n"
-    "    mov %r13, %rsi\n"
     "    syscall\n"
     "    pop %rsi\n"
     "    pop %rdi\n"
@@ -998,6 +1063,14 @@ __asm__(
     "    sub %rax, %r10\n"
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
     "    jb linux_hybrid_sig_return_native\n"
+    // Above the arena: native again only where the signal took native code and the handler
+    // retries its instruction (a page made, a lazy snapshot's page brought in, a watched write).
+    "    cmpl $2, 3496(%r12)\n"
+    "    jne 4f\n"
+    "    cmp %r13, 168(%rbx)\n"
+    "    je linux_hybrid_sig_return_native\n"
+    "4:\n"
+    "    movl $0, 3496(%r12)\n"
     "3:\n"
     "    pop %r13\n"
     "    pop %r12\n"
@@ -1037,12 +1110,16 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // Experimental (--debug shadow-hybrid): instruction fetch on an NX guest shadow page
-        // from native code (PF_INSTR = 0x10). Enter the shadow translation directly.
+        // from native code (PF_INSTR = 0x10). Enter the shadow translation directly. The target
+        // may be above the arena (guest memory at an address of its own), where the signal shell
+        // left 2 in in_native_fs for a thread it took from native code.
         const ucontext_t *uc = context;
         uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         uintptr_t faddr = (uintptr_t)info->si_addr;
-        if ((uc->uc_mcontext.gregs[REG_ERR] & 0x10) && rip < MM_ARENA_END && faddr - rip < 16) {
-            X86ThreadState *own = thread_state(linux_thread_current());
+        X86ThreadState *from = thread_state(linux_thread_current());
+        int from_native = from && from->in_native_fs == X86_NATIVE_FS_SIGNAL;
+        if ((uc->uc_mcontext.gregs[REG_ERR] & 0x10) && (rip < MM_ARENA_END || from_native) && faddr - rip < 16) {
+            X86ThreadState *own = from;
             LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
             uint64_t rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
             uintptr_t pc = eng ? x86_shadow_hybrid_enter(eng->shadow, own, (uint64_t)rip, (uint64_t)faddr, rsp) : 0;
@@ -1107,10 +1184,35 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
             return;
         }
     }
-    // This handler can interrupt the worker itself. Keep the diagnostic async-signal-safe.
+    // This handler can interrupt the worker itself. Keep the diagnostic async-signal-safe: where
+    // the host faulted (its PC, the address, the CPU's trap and error code) and whether the
+    // faulting thread runs a guest, to find the fault in the worker's binary (addr2line).
     if (engine.trace_faults && signal == SIGSEGV) {
-        static const char message[] = "vmia-x86-shadow: unhandled host SIGSEGV\n";
-        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        // "... at host PC 0x... (0x... into the worker's image), address 0x..., code 0x..., trap
+        // 0x..., error 0x..., in a guest thread": formatted by hand. The image's offset is what
+        // addr2line takes.
+        // The linker defines it (the image's ELF header); its name is the linker's, not one to choose.
+        extern const char __ehdr_start[]; // NOLINT(bugprone-reserved-identifier): defined by the linker
+        const ucontext_t *uc = context;
+        char message[320];
+        size_t n = 0;
+        const char *parts[] = {"vmia-x86-shadow: unhandled host SIGSEGV at host PC ", " (", " into the image), address ",
+                               ", code ", ", trap ", ", error ",
+                               state ? ", in a guest thread\n" : ", in no guest thread\n"};
+        uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+        uint64_t values[] = {pc, pc - (uint64_t)(uintptr_t)__ehdr_start, (uint64_t)(uintptr_t)info->si_addr,
+                             (uint64_t)(uint32_t)info->si_code, (uint64_t)uc->uc_mcontext.gregs[REG_TRAPNO],
+                             (uint64_t)uc->uc_mcontext.gregs[REG_ERR]};
+        enum { VALUES = sizeof(values) / sizeof(values[0]) };
+        for (int part = 0; part <= VALUES; ++part) {
+            for (const char *c = parts[part]; *c; ++c) message[n++] = *c;
+            if (part == VALUES) break;
+            message[n++] = '0', message[n++] = 'x';
+            int digits = 1;
+            while (digits < 16 && values[part] >> (4 * digits)) ++digits;
+            for (int d = digits - 1; d >= 0; --d) message[n++] = "0123456789abcdef"[(values[part] >> (4 * d)) & 15u];
+        }
+        (void)write(STDERR_FILENO, message, n);
     }
     // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -1158,8 +1260,9 @@ static void worker_context(GuestContext *regs, LinuxGuestThread *thread, X86Thre
 }
 
 static void engine_context(X86ThreadState *state, LinuxGuestThread *thread, const GuestContext *regs) {
-    x86_shadow_load_context(state, regs);
     state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
+    x86_shadow_load_context(state, regs); // an FS selector the context changes brings its base
+    thread->guest_fs = state->fs_base;
 }
 
 static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
@@ -1179,6 +1282,19 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
                 lazy ? atomic_load_explicit(&lazy->missing_count, memory_order_acquire) : (size_t)0,
                 lazy ? snapshot_lazy_chunk_ready(lazy, signal->address) : 0,
                 retry->retried && retry->address == signal->address);
+        // The file the faulting code is in, as /proc/PID/maps would name it: its device, inode and
+        // the offset of rip in it. Read without the memory's lock: a report, not a decision.
+        const GuestMemory *memory = &shadow_space_of(state)->space->memory;
+        for (const GuestRegion *region = guest_region_next(memory, NULL); region;
+             region = guest_region_next(memory, region)) {
+            if (regs.rip < region->start.value || regs.rip - region->start.value >= region->size) continue;
+            fprintf(stderr, "vmia-x86-shadow: rip in %#llx-%#llx dev=%#llx ino=%llu offset=%#llx\n",
+                    (unsigned long long)region->start.value,
+                    (unsigned long long)(region->start.value + region->size),
+                    (unsigned long long)region->mapping.dev, (unsigned long long)region->mapping.ino,
+                    (unsigned long long)(region->mapping.offset + regs.rip - region->start.value));
+            break;
+        }
     }
     KernelGuestFault fault;
     if (signal)
@@ -1194,17 +1310,28 @@ static void shadow_kick(LinuxGuestThread *thread);
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
 // --debug shadow-perfmap: perf's map of translated code (X86ShadowHost.name_code), which perf reads
-// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
-// starts. A forked child opens its own as it names code; where it cannot, its names go on to the
-// parent's map.
+// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened before the worker
+// enters its cage (linux_shadow_share_reserve), and again as the engine starts where that was not
+// done (--debug no-seccomp, --unsafe). A forked child opens its own as it names code; where it
+// cannot, its names go on to the parent's map. A caged worker opens no path: the cage without
+// Landlock kills the process at the first open (syscall_filter.h), and with Landlock /tmp is not
+// the worker's to write. Its processes all write the first worker's map, which names the shared
+// banks' code at the same addresses in each of them (perf finds it by PID: link it as
+// /tmp/perf-CHILD.map).
 static struct {
     int fd;
     pid_t pid;
+    int reopen; // after a fork, in the child
 } perf_map = {.fd = -1};
 
 static void perf_map_open(void) {
-    char path[64];
     pid_t pid = getpid();
+    if (linux_broker_is_caged() && perf_map.fd >= 0) {
+        perf_map.pid = pid; // the inherited map, from now on without asking again
+        return;
+    }
+    if (linux_broker_is_caged()) return;
+    char path[64];
     snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)pid);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
@@ -1214,7 +1341,12 @@ static void perf_map_open(void) {
 }
 
 static void name_code(uintptr_t start, size_t size, const char *name) {
-    if (perf_map.pid != getpid()) perf_map_open();
+    // A forked child (fork_child) opens its own: no getpid for each name, which cost as much as
+    // the write.
+    if (perf_map.reopen) {
+        perf_map.reopen = 0;
+        perf_map_open();
+    }
     if (perf_map.fd < 0) return;
     char line[128];
     int length = snprintf(line, sizeof(line), "%lx %zx %s\n", (unsigned long)start, size, name);
@@ -1236,6 +1368,7 @@ static void fork_parent(void) {
 // After a guest fork, in the child: the forking thread is the only one, in its own space, and
 // the engines' locks, which it took for the fork, are let go.
 static void fork_child(void) {
+    if (perf_map.fd >= 0) perf_map.reopen = 1;
     X86ThreadState *state = thread_state(linux_thread_current());
     for (LinuxEngineSpace *space = engine.spaces; space; space = space->next) {
         x86_shadow_thread_alone(space->shadow, state && state->engine == space->shadow ? state : NULL);
@@ -1321,6 +1454,10 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     // (every space of the process has the same kind of window).
     if (window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG)
         x86_window_reg_slot = (int32_t)offsetof(LinuxGuestThread, window_words);
+    // Guest code runs natively (--debug shadow-hybrid) where no guest window is: then a guest
+    // thread's GS is its thread block, which the signal shells read for a fault above the arena.
+    int native = engine.hybrid_allowed && !guest_window_active(&space->window.view);
+    if (native) __atomic_store_n(&linux_hybrid_native_live, 1, __ATOMIC_RELAXED);
     const X86ShadowHost host = {
         .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
@@ -1338,18 +1475,21 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
-        .protect_exec = engine.hybrid_allowed && !guest_window_active(&space->window.view) ? protect_exec : NULL,
+        .protect_exec = native ? protect_exec : NULL,
         .hybrid_arena_end = MM_ARENA_END,
         .hybrid_enter_tramp = engine.has_fsgsbase ? (uintptr_t)linux_hybrid_enter_native_fsgsbase
                                                   : (uintptr_t)linux_hybrid_enter_native_syscall,
         .hybrid_all = debug_option("shadow-hybrid") && !strcmp(debug_option("shadow-hybrid"), "all"),
         .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
+        .ia32_syscalls = 1, // core/syscall_ia32.c
         .safe_point = engine.safe_point ? safe_point : NULL,
         .kick = engine.safe_point ? shadow_kick_state : NULL,
         .policy = engine.insn_policy,
         .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
+        .stats = debug_option("shadow-stats") != NULL || debug_option("shadow-trap-sites") != NULL,
+        .report_id = report_id,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,
     };
@@ -1388,7 +1528,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     unsigned long fs_base = 0;
     if (syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base)) return "cannot read the FS base";
     x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)fs_base);
-    if (debug_option("shadow-perfmap")) perf_map_open();
+    if (debug_option("shadow-perfmap") && perf_map.pid != getpid()) perf_map_open();
     shared_banks_start(config);
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both
     // processes then share the banks' memfds (writable_code):
@@ -1483,6 +1623,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (program->ia32) x86_shadow_thread_ia32(&shadow->state);
     if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
@@ -1517,6 +1658,7 @@ static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
 
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
+    if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(state);
     enter_translated(state, x86_shadow_continue(state));
 }
 
@@ -1554,7 +1696,22 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
-    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats(state->engine);
+    if (state->ia32_call) { // int $0x80: IA-32's number in eax, its arguments in ebx, ecx, edx, esi, edi, ebp
+        state->ia32_call = 0;
+        call = (GuestSyscall){
+            .number = (uint32_t)state->saved_rax,
+            .args = {(uint32_t)state->saved_rbx, (uint32_t)state->saved_rcx, (uint32_t)state->saved_rdx,
+                     (uint32_t)state->saved_rsi, (uint32_t)state->saved_rdi, (uint32_t)state->saved_rbp},
+            .abi = GUEST_I386,
+            .regs = &regs,
+        };
+    }
+    if (call.number == SYS_exit_group) {
+        if (engine.print_stats) x86_shadow_print_stats(state->engine); // with the trap sites
+        else x86_shadow_print_trap_sites(state->engine);
+    } else {
+        x86_shadow_trap_sites_due(state->engine); // --debug shadow-trap-sites=SECONDS
+    }
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
     return x86_shadow_continue(state);
@@ -1585,6 +1742,25 @@ static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64
     return result;
 }
 
+static int64_t shadow_tls_area(LinuxGuestThread *thread, int set, LinuxUserDesc *desc) {
+    X86TlsDescriptor tls = {.entry = desc->entry, .base = desc->base, .limit = desc->limit, .flags = desc->flags};
+    int64_t result = x86_shadow_tls_area(&shadow_of(thread)->state, set, &tls);
+    *desc = (LinuxUserDesc){.entry = tls.entry, .base = tls.base, .limit = tls.limit, .flags = tls.flags};
+    return result;
+}
+
+static int64_t shadow_modify_ldt(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes,
+                                 size_t size) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    X86TlsDescriptor ldt = desc ? (X86TlsDescriptor){.entry = desc->entry, .base = desc->base, .limit = desc->limit,
+                                                      .flags = desc->flags}
+                                : (X86TlsDescriptor){0};
+    state->fs_base = thread->guest_fs;
+    int64_t result = x86_shadow_modify_ldt(state, desc ? &ldt : NULL, old_mode, bytes, size);
+    thread->guest_fs = state->fs_base;
+    return result;
+}
+
 static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
     X86ThreadState *state = &shadow_of(thread)->state;
     state->fs_base = thread->guest_fs;
@@ -1598,7 +1774,7 @@ void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t 
 }
 
 // LinuxEngine.exec: the program the engine translated goes.
-static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_reset_all(space->shadow); }
+static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_exec(space->shadow); }
 
 const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
@@ -1619,6 +1795,8 @@ const LinuxEngine linux_shadow_engine = {
     .signal_frame = shadow_signal_frame,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .tls_area = shadow_tls_area,
+    .modify_ldt = shadow_modify_ldt,
     .mapped_file = linux_shadow_mapped_file,
 };
 

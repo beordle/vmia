@@ -135,7 +135,7 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
 }
 
 int environment_prepare(const DefaultEnvironment *environment, const char *platform) {
-    if (instance_make_directory(environment->home) || instance_make_directory(environment->layer)) return INSTANCE_FAILED;
+    if (instance_make_directory(environment->home) || instance_make_guest_root(environment->layer)) return INSTANCE_FAILED;
     if (instance_path_kind(environment->root) != INSTANCE_PATH_NONE) return 0;
     if (instance_make_directory(environment->image)) return INSTANCE_FAILED;
     return fetch_image(environment, platform);

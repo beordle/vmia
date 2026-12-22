@@ -16,6 +16,7 @@
 #include "kernfs.h"
 #include "listing.h"
 #include "core/fs/dcache.h"
+#include "core/fd/shared_status.h"
 #include "../linux_errno.h"
 #include "../host_sync.h"
 
@@ -330,8 +331,11 @@ typedef struct {
     KernelIndexFs *fs;
     IndexDir *dir;
     KernelMutex lock;
-    int64_t position; // a getdents position: 0 ".", 1 "..", 2 + i the directory's entry i
-    unsigned open_flags;
+    // Its position (the text's offset: 0 ".", 1 "..", 2 + i the directory's entry i) and status
+    // flags but O_PATH: its process's, until a second process holds the description; then the
+    // instance's, with the directory's path (kernel_text_share_directory).
+    KernelGeneratedText text;
+    unsigned path_only; // KOPEN_PATH or 0
 } IndexFile;
 
 static int64_t directory_read(void *object, void *buffer, size_t length, unsigned open_flags) {
@@ -339,43 +343,62 @@ static int64_t directory_read(void *object, void *buffer, size_t length, unsigne
     return -LINUX_EISDIR;
 }
 
+// The records from `position` on that fit in `capacity` (*next: the position after them): their
+// length, or -EINVAL when not even the first fits.
+static int64_t fill_records(const IndexFile *file, const IndexContents *contents, int64_t position, void *buffer,
+                            size_t capacity, int64_t *next) {
+    size_t written = 0, record = 1;
+    while (record && position >= 0 && (uint64_t)position < contents->count + 2) {
+        const IndexEntry *entry;
+        const char *name;
+        if (position < 2) {
+            const IndexDir *dir = position && file->dir->parent ? file->dir->parent : file->dir;
+            entry = dir->self;
+            name = position ? ".." : ".";
+        } else {
+            entry = &contents->entries[position - 2];
+            name = entry->name;
+        }
+        record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, entry->status.ino, position + 1,
+                                 kernel_dirent_type(entry->status.mode), name);
+        if (record) ++position;
+        written += record;
+    }
+    *next = position;
+    // A buffer too small for even one entry is EINVAL; the end of the directory is 0.
+    return !record && !written ? -LINUX_EINVAL : (int64_t)written;
+}
+
 static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
     IndexFile *file = object;
     IndexContents *contents;
     int error = contents_of(file->fs, file->dir, &contents);
     if (error) return error;
-    size_t written = 0, record = 1;
     kernel_mutex_lock(&file->lock);
-    while (record && file->position >= 0 && (uint64_t)file->position < contents->count + 2) {
-        const IndexEntry *entry;
-        const char *name;
-        if (file->position < 2) {
-            const IndexDir *dir = file->position && file->dir->parent ? file->dir->parent : file->dir;
-            entry = dir->self;
-            name = file->position ? ".." : ".";
-        } else {
-            entry = &contents->entries[file->position - 2];
-            name = entry->name;
-        }
-        record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, entry->status.ino, file->position + 1,
-                                 kernel_dirent_type(entry->status.mode), name);
-        if (record) ++file->position;
-        written += record;
+    KernelDirectoryMark mark;
+    int64_t written = kernel_text_directory_mark(&file->text, &mark);
+    while (!written) {
+        int64_t next;
+        written = fill_records(file, contents, mark.position, buffer, capacity, &next);
+        if (written <= 0 || next == mark.position) break;
+        // As under Linux's f_pos_lock, whichever holder of the description reads: from where it is,
+        // which another process may have moved since it was read (the entries are the same in each,
+        // and never change: a read from the start needs no new listing).
+        int moved = kernel_text_move(&file->text, &mark, next);
+        if (moved <= 0) written = moved; // 0: another holder moved it, read again from there
     }
     kernel_mutex_unlock(&file->lock);
-    // A buffer too small for even one entry is EINVAL; the end of the directory is 0.
-    return !record && !written ? -LINUX_EINVAL : (int64_t)written;
+    return written;
 }
 
 static int64_t directory_lseek(void *object, int64_t offset, int whence) {
     IndexFile *file = object;
     if (whence != 0 && whence != 1) return -LINUX_EINVAL;
     kernel_mutex_lock(&file->lock);
-    int64_t next;
-    int valid = !__builtin_add_overflow(whence ? file->position : 0, offset, &next) && next >= 0;
-    if (valid) file->position = next;
+    // One step of the description's (an offset that would not be positive is EINVAL).
+    int64_t next = kernel_text_lseek(&file->text, offset, whence);
     kernel_mutex_unlock(&file->lock);
-    return valid ? next : -LINUX_EINVAL;
+    return next;
 }
 
 static int directory_stat(void *object, KernelStat *out) {
@@ -394,16 +417,67 @@ static int directory_statfs(void *object, KernelStatfs *out) {
     return read_only_statfs(((IndexFile *)object)->fs, out);
 }
 
-static int directory_get_flags(void *object) { return (int)((IndexFile *)object)->open_flags; }
+// Under the file's lock, which orders a share against every other reader of its text.
+static int directory_get_flags(void *object) {
+    IndexFile *file = object;
+    kernel_mutex_lock(&file->lock);
+    unsigned flags = kernel_text_flags(&file->text) | file->path_only;
+    kernel_mutex_unlock(&file->lock);
+    return (int)flags;
+}
 
 static int directory_set_flags(void *object, unsigned flags) {
     IndexFile *file = object;
-    file->open_flags = (file->open_flags & ~(unsigned)KOPEN_NONBLOCK) | (flags & KOPEN_NONBLOCK);
-    return 0;
+    kernel_mutex_lock(&file->lock);
+    int error = kernel_text_directory_set_flags(&file->text, flags);
+    kernel_mutex_unlock(&file->lock);
+    return error;
+}
+
+// KernelFileOps.share: the text names the directory by its path, which nothing changes (an index
+// is immutable): it is written once, at the first share.
+static int directory_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    IndexFile *file = object;
+    *identity = KERNEL_SHARED_DIRECTORY;
+    kernel_mutex_lock(&file->lock);
+    char path[KERNEL_PATH_MAX] = "";
+    const KernelStat *status = &file->dir->self->status;
+    KernelDirectoryName name = {.dev = status->dev, .ino = status->ino, .path_only = file->path_only,
+                                .status = *status};
+    int naming = create && !kernel_text_shared(&file->text);
+    int shared = naming ? dir_path(file->dir, path, sizeof(path)) : 0;
+    if (!shared) shared = kernel_text_share_directory(&file->text, naming ? path : NULL, &name, create, id);
+    kernel_mutex_unlock(&file->lock);
+    return shared;
+}
+
+static void directory_description_created(void *object, GuestFileDescription *wrapper) {
+    IndexFile *file = object;
+    kernel_mutex_lock(&file->lock);
+    kernel_text_created(&file->text, wrapper);
+    kernel_mutex_unlock(&file->lock);
+}
+
+// fork copies a directory of its process's own; one whose description is the instance's already,
+// the child holds too.
+static int directory_fork_prepare(void *object, int32_t child, int undo) {
+    IndexFile *file = object;
+    kernel_mutex_lock(&file->lock);
+    int shared = kernel_text_shared(&file->text) ? kernel_text_fork_prepare(&file->text, child, undo) : 0;
+    kernel_mutex_unlock(&file->lock);
+    return shared;
+}
+
+// The child's copy of the lock is as the host's fork found it: another thread's at that moment.
+static int directory_after_fork(void *object, int in_child) {
+    IndexFile *file = object;
+    if (in_child) kernel_mutex_init(&file->lock);
+    return kernel_text_after_fork(&file->text, in_child);
 }
 
 static void directory_close(void *object) {
     IndexFile *file = object;
+    kernel_text_close(&file->text);
     kernel_mutex_destroy(&file->lock);
     free(file);
 }
@@ -412,6 +486,7 @@ static void directory_close(void *object) {
 // the tables alone: F_SETFL); what it lists is the index's. Its getdents may fill the directory
 // from the source: an index whose source does not allow threads at once has the serial ones.
 static const KernelFileOps directory_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -420,11 +495,17 @@ static const KernelFileOps directory_ops = {
     .set_flags = directory_set_flags,
     .stat = directory_stat,
     .statfs = directory_statfs,
+    .description_created = directory_description_created,
+    .fork_prepare = directory_fork_prepare,
+    .after_fork = directory_after_fork,
+    .share = directory_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = directory_close,
     .concurrent = 1,
 };
 
 static const KernelFileOps serial_directory_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -433,6 +514,11 @@ static const KernelFileOps serial_directory_ops = {
     .set_flags = directory_set_flags,
     .stat = directory_stat,
     .statfs = directory_statfs,
+    .description_created = directory_description_created,
+    .fork_prepare = directory_fork_prepare,
+    .after_fork = directory_after_fork,
+    .share = directory_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = directory_close,
 };
 
@@ -461,7 +547,7 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
     int directory = is_directory(entry), link = is_type(entry->status.mode, MODE_LINK);
     if (link && !(kflags & KOPEN_PATH)) return -LINUX_ELOOP;
     if ((kflags & KOPEN_DIRECTORY) && !directory) return -LINUX_ENOTDIR;
-    if (directory && (writes || create)) return -LINUX_EISDIR;
+    if (directory && (error = kernel_directory_open_error(kflags))) return error;
     int regular = is_type(entry->status.mode, MODE_REGULAR);
     if (regular && (writes || ((kflags & KOPEN_TRUNC) && !(kflags & KOPEN_PATH)))) return -LINUX_EROFS;
     if (!directory) {
@@ -478,7 +564,8 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
     *file = (IndexFile){
         .fs = fs,
         .dir = entry->dir,
-        .open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)) | KOPEN_DIRECTORY,
+        .text.flags = kernel_directory_status_flags(kflags) & ~(unsigned)KOPEN_PATH,
+        .path_only = (unsigned)(kflags & KOPEN_PATH),
     };
     kernel_mutex_init(&file->lock);
     out->resource = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL,
@@ -551,6 +638,36 @@ static int indexfs_describe_file(void *instance, const GuestFdResource *resource
     return fs->source->describe_file ? fs->source->describe_file(fs->object, resource, out, cap) : -LINUX_ENOENT;
 }
 
+static int indexfs_owns(void *instance, const GuestFdResource *file) { return own_directory(instance, file) != NULL; }
+
+// The open directory of shared description `id` (directory_share), which this process holds.
+static int indexfs_adopt_description(void *instance, struct Instance *owner, KernelObjectId id, uint64_t identity,
+                                     GuestFdResource *out) {
+    KernelIndexFs *fs = instance;
+    if (identity != KERNEL_SHARED_DIRECTORY) return -LINUX_ESTALE;
+    KernelGeneratedText text;
+    KernelDirectoryName name;
+    char path[KERNEL_PATH_MAX];
+    int error = kernel_text_adopt_directory(&text, owner, id, path, sizeof(path), &name);
+    if (error) return error;
+    KernelOpened opened = {0};
+    uint64_t kflags = KOPEN_RDONLY | KOPEN_DIRECTORY | (name.path_only ? KOPEN_PATH : 0);
+    error = indexfs_open(fs, dir_node(fs, fs->root), path, kflags, 0, NULL, &opened);
+    IndexFile *file = error ? NULL : (IndexFile *)own_directory(fs, kernel_opened_resource(&opened));
+    if (!error && (!file || file->dir->self->status.dev != name.dev || file->dir->self->status.ino != name.ino)) {
+        kernel_opened_release(&opened);
+        error = -LINUX_ESTALE;
+    }
+    if (error) {
+        kernel_text_close(&text);
+        return error;
+    }
+    kernel_text_close(&file->text);
+    file->text = text;
+    *out = *kernel_opened_resource(&opened);
+    return 0;
+}
+
 static int indexfs_node_of(void *instance, const GuestFdResource *resource, KernelFsNode *out) {
     const KernelIndexFs *fs = instance;
     const IndexFile *file = own_directory(fs, resource);
@@ -571,6 +688,8 @@ static int indexfs_snapshot(void *instance, KernelFsSnapshot *out) {
 
 const KernelFsOps kernel_indexfs_ops = {
     .open = indexfs_open,
+    .owns = indexfs_owns,
+    .adopt_description = indexfs_adopt_description,
     .stat = indexfs_stat,
     .lookup = indexfs_lookup,
     .cache_policy = indexfs_cache_policy,
@@ -586,6 +705,8 @@ const KernelFsOps kernel_indexfs_ops = {
 
 const KernelFsOps kernel_indexfs_serial_ops = {
     .open = indexfs_open,
+    .owns = indexfs_owns,
+    .adopt_description = indexfs_adopt_description,
     .stat = indexfs_stat,
     .lookup = indexfs_lookup,
     .cache_policy = indexfs_cache_policy,

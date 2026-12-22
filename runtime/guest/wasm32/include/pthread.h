@@ -29,7 +29,7 @@ typedef unsigned int pthread_key_t;
 #define PTHREAD_CREATE_JOINABLE   0
 #define PTHREAD_CREATE_DETACHED   1
 
-static inline pthread_t pthread_self(void) { return 1; }
+pthread_t pthread_self(void);
 static inline int pthread_equal(pthread_t a, pthread_t b) { return a == b; }
 static inline int pthread_attr_init(pthread_attr_t *a) { if (a) *a = 0; return 0; }
 static inline int pthread_attr_destroy(pthread_attr_t *a) { (void)a; return 0; }
@@ -38,22 +38,22 @@ static inline int pthread_attr_setstacksize(pthread_attr_t *a, size_t sz) { (voi
 static inline int pthread_mutexattr_init(pthread_mutexattr_t *a) { if (a) *a = 0; return 0; }
 static inline int pthread_mutexattr_destroy(pthread_mutexattr_t *a) { (void)a; return 0; }
 static inline int pthread_mutexattr_settype(pthread_mutexattr_t *a, int t) { if (a) *a = t; return 0; }
-static inline int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a) { (void)a; if (m) *m = 0; return 0; }
-static inline int pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
-static inline int pthread_mutex_lock(pthread_mutex_t *m) { (void)m; return 0; }
-static inline int pthread_mutex_trylock(pthread_mutex_t *m) { (void)m; return 0; }
-static inline int pthread_mutex_unlock(pthread_mutex_t *m) { (void)m; return 0; }
-static inline int pthread_condattr_init(pthread_condattr_t *a) { if (a) *a = 0; return 0; }
-static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
+int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a);
+int pthread_mutex_destroy(pthread_mutex_t *m);
+int pthread_mutex_lock(pthread_mutex_t *m);
+int pthread_mutex_trylock(pthread_mutex_t *m);
+int pthread_mutex_unlock(pthread_mutex_t *m);
+int pthread_condattr_init(pthread_condattr_t *a);
+int pthread_condattr_destroy(pthread_condattr_t *a);
 static inline int pthread_condattr_setclock(pthread_condattr_t *a, clockid_t c) { if (a) *a = c; return 0; }
-static inline int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a) { (void)a; if (c) *c = 0; return 0; }
-static inline int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }
-static inline int pthread_cond_signal(pthread_cond_t *c) { (void)c; return 0; }
-static inline int pthread_cond_broadcast(pthread_cond_t *c) { (void)c; return 0; }
-static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { (void)c; (void)m; return 0; }
-static inline int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime) {
-    (void)c; (void)m; (void)abstime; return 0;
-}
+int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a);
+int pthread_cond_destroy(pthread_cond_t *c);
+int pthread_cond_signal(pthread_cond_t *c);
+int pthread_cond_broadcast(pthread_cond_t *c);
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime);
+static inline int pthread_rwlockattr_init(pthread_rwlockattr_t *a) { if (a) *a = 0; return 0; }
+static inline int pthread_rwlockattr_destroy(pthread_rwlockattr_t *a) { (void)a; return 0; }
 static inline int pthread_rwlock_init(pthread_rwlock_t *l, const pthread_rwlockattr_t *a) { (void)a; if (l) *l = 0; return 0; }
 static inline int pthread_rwlock_destroy(pthread_rwlock_t *l) { (void)l; return 0; }
 static inline int pthread_rwlock_rdlock(pthread_rwlock_t *l) { (void)l; return 0; }

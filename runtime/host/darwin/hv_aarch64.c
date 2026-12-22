@@ -68,7 +68,7 @@
 // ---- Debug Options ------------------------------------------------------------------------------
 
 const DebugOptionInfo hv_aarch64_debug_options[] = {
-    {"engine", "VALUE", "alias for --engine (auto, shadow, or hv)"},
+    {"engine", "auto|shadow|hv", "alias for --engine"},
     {"boot-clock", NULL, "start guest monotonic and boot clocks when the instance begins"},
     {"psi-5.10", NULL, "use Linux 5.10 memory PSI trigger windows"},
     {"aarch64-4k", NULL, "use 4 KiB AArch64 guest pages with --engine hv"},
@@ -589,7 +589,6 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
         return 1;
 
     kernel_rwlock_read_lock(&proc->process->locks.mm);
-    kernel_mm_external_held(1);
     const GuestRegion *region = &mem->stack;
     if (page_va - region->start.value >= region->size) {
         size_t index = 0;
@@ -654,7 +653,6 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
             pthread_mutex_unlock(&proc->pt_lock);
         }
     }
-    kernel_mm_external_held(-1);
     kernel_rwlock_read_unlock(&proc->process->locks.mm);
     return fault;
 }
@@ -1196,7 +1194,6 @@ static void hv_thread_finish(HvThread *t) {
     if (t->clear_tid) {
         GuestAddress address = {.value = t->clear_tid};
         kernel_rwlock_read_lock(&proc->process->locks.mm);
-    kernel_mm_external_held(1);
         if (!(t->clear_tid & 3) &&
             guest_memory_piece_prefix(&proc->space->memory, address, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t)) {
             _Atomic uint32_t *word = (_Atomic uint32_t *)guest_memory_data(&proc->space->memory, t->clear_tid);
@@ -1205,7 +1202,6 @@ static void hv_thread_finish(HvThread *t) {
             uint32_t zero = 0;
             guest_copy_out(&proc->space->memory, t->clear_tid, &zero, sizeof(zero));
         }
-        kernel_mm_external_held(-1);
     kernel_rwlock_read_unlock(&proc->process->locks.mm);
         GuestSyscall fc = {.number = 98 /* futex */};
         fc.args[0] = t->clear_tid;
@@ -1334,7 +1330,7 @@ static int hv_dispatch_syscall(HvThread *t) {
     kernel_syscall_exit(task, call->number, result.value);
     kernel_lock_release(task);
     task->regs = NULL;
-    return t->sched.lent || call->number == 124 /* sched_yield */ ? 3 : 0;
+    return t->sched.lent || kernel_task_take_yield(task) ? 3 : 0;
 }
 
 // ---- M:N Slice Execution (KernelSchedRun) -------------------------------------------------------

@@ -1,8 +1,10 @@
 // The interpreter's block cache under a budget (runtime/arch/ir/ir_cache.h): blocks are counted in
 // generations, the oldest go past the budget, and a block that keeps running stays however many
 // others come and go; askers that share the cache (IrCacheHost.owner) use each other's blocks
-// where their code is the same, and not where it differs. The code is a page of one-instruction
-// blocks (RET), read from a buffer (another asker's, another buffer).
+// where their code is the same, and not where it differs; a thread's links to blocks
+// (ir_cache_links) last only while it takes them from the same cache, none of whose blocks went,
+// for the same asker, mappings and mode. The code is a page of one-instruction blocks (RET), read
+// from a buffer (another asker's, another buffer).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_cache.h"
@@ -117,6 +119,60 @@ int main(void) {
     CHECK(ir_cache_block(&shared, &first, block(4)) != NULL);
     CHECK_EQ(lifted, 1);
     ir_cache_destroy(&shared);
+
+    // Links. Two caches as alike as can be (two workers' of vmia-mt.wasm, which a thread moves
+    // between): the same count of blocks let go of, the same asker, mappings and mode. A link made
+    // to a block of one must not survive a step from the other, whose blocks are not the ones it
+    // leads into: the first cache may free them while the thread runs on the second.
+    static IrInterp in; // 40 KiB: not on the stack
+    ir_interp_init(&in);
+    IrCache one, two;
+    CHECK_EQ(ir_cache_init(&one, 8, 0), 0);
+    CHECK_EQ(ir_cache_init(&two, 8, 0), 0);
+    const IrInterpCode *a = ir_cache_block(&one, &host, block(1));
+    CHECK(a != NULL);
+    ir_cache_links(&in, &one, 5, 9, 0);
+    ir_interp_link(&in, block(1), a);
+    CHECK(ir_interp_linked(&in, block(1), a));
+    ir_cache_links(&in, &one, 5, 9, 0); // nothing changed: the link stays
+    CHECK(ir_interp_linked(&in, block(1), a));
+    CHECK_EQ(one.aged, two.aged);
+    ir_cache_links(&in, &two, 5, 9, 0); // the other cache
+    CHECK(!ir_interp_linked(&in, block(1), a));
+    CHECK_EQ(in.links[(block(1) ^ (block(1) >> 12)) & (IR_INTERP_LINKS - 1)].code, NULL);
+    // Each part of the key on its own: another asker, other mappings, another mode, blocks let go.
+    for (int part = 0; part < 4; ++part) {
+        ir_cache_links(&in, &one, 5, 9, 0);
+        ir_interp_link(&in, block(1), a);
+        if (part == 0) ir_cache_links(&in, &one, 6, 9, 0);
+        if (part == 1) ir_cache_links(&in, &one, 5, 10, 0);
+        if (part == 2) ir_cache_links(&in, &one, 5, 9, 1);
+        if (part == 3) {
+            ++one.aged; // as drop_blocks does when blocks go
+            ir_cache_links(&in, &one, 5, 9, 0);
+        }
+        CHECK(!ir_interp_linked(&in, block(1), a));
+    }
+    // ir_interp_invalidate: the links go at the next ir_cache_links, whatever its key.
+    ir_cache_links(&in, &one, 5, 9, 0);
+    ir_interp_link(&in, block(1), a);
+    ir_interp_invalidate(&in);
+    ir_cache_links(&in, &one, 5, 9, 0);
+    CHECK(!ir_interp_linked(&in, block(1), a));
+    // A block lifted again in its place (another asker's code there): the link is not followed.
+    ir_interp_link(&in, block(1), a);
+    uint64_t stamp = a->stamp;
+    memcpy(other, code, sizeof other);
+    other[STRIDE] = 0x90;
+    const IrCacheHost elsewhere = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 3};
+    CHECK(ir_cache_block(&one, &elsewhere, block(1)) == a);
+    CHECK(a->stamp != stamp);
+    CHECK(!ir_interp_linked(&in, block(1), a));
+    // A link is 16 bytes on every host (no copy of the address: the block has it).
+    CHECK_EQ(sizeof(IrInterpLink), 16);
+    ir_interp_destroy(&in);
+    ir_cache_destroy(&one);
+    ir_cache_destroy(&two);
 
     printf("%zu bytes a block; a budget of %zu kept the hot block\n", per_block, budget);
     return 0;

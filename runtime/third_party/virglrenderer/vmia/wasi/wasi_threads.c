@@ -7,36 +7,38 @@
 #include <errno.h>
 #include <string.h>
 
-int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attributes) {
+#define VMIA_WASI_WEAK __attribute__((weak))
+
+VMIA_WASI_WEAK int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attributes) {
     (void)attributes;
     memset(mutex, 0, sizeof(*mutex));
     return 0;
 }
-int pthread_mutex_destroy(pthread_mutex_t *mutex) { return (void)mutex, 0; }
-int pthread_mutex_lock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
-int pthread_mutex_trylock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
-int pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline) {
+VMIA_WASI_WEAK int pthread_mutex_destroy(pthread_mutex_t *mutex) { return (void)mutex, 0; }
+VMIA_WASI_WEAK int pthread_mutex_lock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
+VMIA_WASI_WEAK int pthread_mutex_trylock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
+VMIA_WASI_WEAK int pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline) {
     return (void)mutex, (void)deadline, 0;
 }
-int pthread_mutex_unlock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
-int pthread_mutexattr_init(pthread_mutexattr_t *attributes) { return (void)attributes, 0; }
-int pthread_mutexattr_settype(pthread_mutexattr_t *attributes, int type) { return (void)attributes, (void)type, 0; }
-int pthread_mutexattr_destroy(pthread_mutexattr_t *attributes) { return (void)attributes, 0; }
+VMIA_WASI_WEAK int pthread_mutex_unlock(pthread_mutex_t *mutex) { return (void)mutex, 0; }
+VMIA_WASI_WEAK int pthread_mutexattr_init(pthread_mutexattr_t *attributes) { return (void)attributes, 0; }
+VMIA_WASI_WEAK int pthread_mutexattr_settype(pthread_mutexattr_t *attributes, int type) { return (void)attributes, (void)type, 0; }
+VMIA_WASI_WEAK int pthread_mutexattr_destroy(pthread_mutexattr_t *attributes) { return (void)attributes, 0; }
 
-int pthread_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes) {
+VMIA_WASI_WEAK int pthread_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes) {
     (void)attributes;
     memset(condition, 0, sizeof(*condition));
     return 0;
 }
-int pthread_cond_destroy(pthread_cond_t *condition) { return (void)condition, 0; }
-int pthread_cond_wait(pthread_cond_t *condition, pthread_mutex_t *mutex) {
+VMIA_WASI_WEAK int pthread_cond_destroy(pthread_cond_t *condition) { return (void)condition, 0; }
+VMIA_WASI_WEAK int pthread_cond_wait(pthread_cond_t *condition, pthread_mutex_t *mutex) {
     return (void)condition, (void)mutex, EDEADLK;
 }
-int pthread_cond_timedwait(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline) {
+VMIA_WASI_WEAK int pthread_cond_timedwait(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline) {
     return (void)condition, (void)mutex, (void)deadline, ETIMEDOUT;
 }
-int pthread_cond_signal(pthread_cond_t *condition) { return (void)condition, 0; }
-int pthread_cond_broadcast(pthread_cond_t *condition) { return (void)condition, 0; }
+VMIA_WASI_WEAK int pthread_cond_signal(pthread_cond_t *condition) { return (void)condition, 0; }
+VMIA_WASI_WEAK int pthread_cond_broadcast(pthread_cond_t *condition) { return (void)condition, 0; }
 
 int pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*start)(void *), void *argument) {
     (void)thread, (void)attributes, (void)start, (void)argument;

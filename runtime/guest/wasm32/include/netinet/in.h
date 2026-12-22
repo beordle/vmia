@@ -48,14 +48,20 @@ struct sockaddr_in6 {
 
 #define INET_ADDRSTRLEN   16
 #define INET6_ADDRSTRLEN  46
+#define IPPORT_RESERVED   1024
 
 #define IPPROTO_IP   0
 #define IPPROTO_ICMP 1
 #define IPPROTO_TCP  6
 #define IPPROTO_UDP  17
-#define IPPROTO_IPV6 41
+#define IPPROTO_IPV6   41
+#define IPPROTO_ICMPV6 58
 
 #define IP_TTL                  2
+#define IP_MTU_DISCOVER         10
+#define IP_PMTUDISC_DONT        0
+#define IP_PMTUDISC_WANT        1
+#define IP_PMTUDISC_DO          2
 #define IP_MULTICAST_IF         32
 #define IP_MULTICAST_TTL        33
 #define IP_MULTICAST_LOOP       34
@@ -112,6 +118,9 @@ static inline uint32_t htonl(uint32_t x) {
            ((x & 0x0000ff00u) << 8)  | ((x & 0x000000ffu) << 24);
 }
 static inline uint32_t ntohl(uint32_t x) { return htonl(x); }
+
+#define IN6ADDR_ANY_INIT      {{{0}}}
+#define IN6ADDR_LOOPBACK_INIT {{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}}}
 
 extern const struct in6_addr in6addr_any;
 extern const struct in6_addr in6addr_loopback;

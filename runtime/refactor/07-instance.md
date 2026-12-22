@@ -123,7 +123,21 @@ exit signal, flags, wait status, an event counter, uid, host process and host th
 system time, start time, `comm`, and the thread's robust list head), and beside each slot what its process runs
 (`KernelPidProgram`: the executable's path and the command line, 256 bytes each), which the
 process publishes at its start and at each `execve` and a fork inherits; other processes'
-`/proc/<pid>` reads it there rather than from that process's memory. Nothing in it is a pointer,
+`/proc/<pid>` reads it there rather than from that process's memory. Beside each slot too, the
+system call its thread sleeps in (`KernelPidSleepCall`: number, six arguments, stack pointer and
+program counter), which the thread writes before it sets `sleeping` (`kernel_task_sleeping`, from
+`KernelTask.call`, the call the dispatcher runs) and `/proc/ID/syscall` and
+`/proc/ID/task/TID/syscall` show, as Linux's `proc_pid_syscall`: how a person finds what a hung
+process of the instance waits for, from `vmia exec` (`tests/linux/proc_syscall.c`, check L). The
+call stays the thread's while its signals are delivered after it (`kernel_thread_syscall_end`),
+so a SIGSTOP that ends a `pause` shows `pause` with the PC it returns to (`KernelTask.call_pc`: the
+restart moves the guest's PC back before the stop parks the thread, Linux's after). As Linux's
+`collect_syscall`, only the number is the call's: the arguments (`GuestAbi.syscall_arguments`),
+SP and PC are the registers as they are now, so a stop that comes after a handler's frame was set
+up on the way back shows the handler's entry, its arguments and its frame's SP (entering a handler
+clears `call_pc`). A stop at a safe point outside a call shows `-1 SP PC` of where the guest was
+(`KernelTask.regs`); a zombie reads `-1 0x0 0x0`, as Linux's whose stack is gone, and so does a
+group's first thread that exited before the others (`KernelPidRecord.leader_exited`). Nothing in it is a pointer,
 so it works mapped at any address in any process, and the bytes are the snapshot:
 `kernel_ptable_check` accepts a copy whose header matches (version 2, with the program array and the robust list heads). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan
@@ -145,6 +159,21 @@ Critical sections are short and never block; notifications are sent after the lo
 The table lock is separate from the process's kernel locks (`core/kernel_lock.h`): the process
 calls take only MMR in `core/syscall_table.c` (getpid, getppid and gettid none), and wait4 and
 waitid are marked BLOCK, so their sleep lets go of what the caller holds (`kernel_block_begin`).
+
+**A reaper that ends while reaping.** A host process learns of its host child's end from
+`waitid(WNOWAIT)`, reaps it with `wait4` and then reports it (`kernel_instance_process_gone`,
+`kernel_ptable_host_exited`). Killed between the two (a cgroup's processes are killed together:
+Android's `KillProcessGroup` kills the service, its children and their reapers at once), it used to
+take the report with it: the child's record stayed alive forever, listed in `cgroup.procs` and never
+reaped by its guest parent, and init waited out its whole retry window. Before `wait4` the reaper
+now writes on its own record which child it is reaping (`kernel_ptable_reap_begin`: the child's guest
+pid and host identity, with the wait status of `waitid`) and clears it once the report is made
+(`kernel_ptable_reap_end`). When the reaper's own end is reported, the marker is handed back as
+unfinished (`kernel_ptable_host_exited`'s last argument) and the child's end is finished as if it had
+been reported (`kernel_ptable_reaped_exited`), and so on down a chain of reapers that ended together.
+The record is matched by pid and identity, not by host pid, which the host may have given again.
+Linux host only (`host/linux/host_process.c` `linux_reap_child`); the Darwin and Windows reapers do
+not mark yet. Unit test: `tests/core/test_process_table.c` (reaper, child, grandchild).
 
 **Wakeups.** Each process record has an event counter, bumped whenever something its waits
 care about changes (a child exits, stops or continues; an orphan is reparented to it). wait4 and
@@ -319,7 +348,7 @@ process groups and `kill(-1)` work on every host with a table. `F_GETLK` reports
 
 **同一进程内的等待点索引。** `KernelWake` 的 256 个桶只保存本进程的指针，不改变实例共享区。每个桶中，同一 `KernelWakePoint` 的监听项连续排列，依次保留各自的输入和输出序号。本地通知只查目标所在的桶。移除临时监听时，查看相邻两项即可判断当前进程是否还有该点的监听。
 
-跨进程通知只提供门铃序号。中继持写锁逐组检查，整次检查对监听项数为线性复杂度。一个组中有任意队列非空时，必须保留订阅。全部为空时，先清掉本进程的位，再检查一次。若有线程并发入队，则恢复订阅并通知这一组的所有队列。不同进程的订阅位各自保留。`test_wake.c` 使用多于桶数的等待点，交错注册两组监听，覆盖哈希冲突、独立通知、空队列清理和最后一次取消。
+跨进程通知只提供门铃序号。中继持写锁检查本进程 arm 过的点（`KernelWake.armed`，一个最多 512 个点的开放寻址集合），每点找到它的监听组检查一次，代价与 arm 过的点数成正比，不与本进程的监听项总数成正比：一个服务进程（Wine 的 wineserver）监听每个客户的管道和 socket，几千项，而一次门铃通常只关于一个点。`kernel_wake_arm` 不论位原来是否已置都把点记进集合：门铃号可以从已退出的进程那里接过来，它留在点上的位还在，只在 0 变 1 时登记会漏掉这样的点，它的门铃来了也没人看（推理所得，没有测试能稳定造出接手的门铃号）。集合里的点可能已过时（位已清、监听已摘），检查时找不到监听就丢掉，不读点的内存；监听在位已置时才挂上的，挂上时登记。集合满了置 `armed_full`，下一次检查退回遍历全部监听并重新登记。一个组中有任意队列非空时，必须保留订阅，点留在集合里。全部为空时，先清掉本进程的位，再检查一次。若有线程并发入队，则恢复订阅并通知这一组的所有队列。不同进程的订阅位各自保留。监听自己的点没动时（输入、输出序号都等于已见的），`notify_watch` 只读两次计数，不做原子交换。`test_wake.c` 使用多于桶数的等待点，交错注册两组监听，覆盖哈希冲突、独立通知、空队列清理和最后一次取消。
 
 **Darwin 消息通道的唤醒。** 普通消息、一次性回复以及携带接收权的消息入队后，
 通道在锁内记录接收者，释放锁后通知接收者的 relay。再向 `host_requests` 广播会让每个
@@ -389,6 +418,8 @@ program terminates leaves its robust lists unwalked.
 ## 进展
 
 **打开文件自己报告名字（7.1 的前置）。** `readlink("/proc/self/fd/N")` 依次问：挂载表（`KernelFsOps.describe_file`，连同每个挂载的下层 `KernelMount.fallback`）；打开文件自己（`KernelFileOps.describe`，管道、socket 和内核的匿名对象给出 Linux 的 `pipe:[ino]`、`socket:[ino]`、`anon_inode:[eventfd]` 等形式）；最后才是 `KernelProcFs.describe_host_fd`，现在只有 macOS worker 设置它。Linux worker 和 Windows worker 的 `describe_host_file` 已删除，`windows/mounts.c` 的全局指针 `described` 随之删除。
+
+**生成的文件的名字。** procfs、sysfs、tracefs 打开时把生成的文件（blob）记下它在文件系统里的路径（`kernel_blob_name`），它们的 `describe_file` 先问 `kernel_blob_describe`；文件挂载（`/etc/hosts`、`/etc/resolv.conf`、`/etc/hostname`、GPU 的清单，`core/fs/filemount.c`）的文件就是挂载点本身，`fm_describe_file` 给出 `/`，`describe_in` 再加上挂载点的路径。原先这些文件谁都不认领，`readlink` 落到打开文件自己的 `anon_inode:[fd-3]`，而原生给出路径（`/etc/hosts`、`/proc/version`、`/proc/PID/status`、`/sys/devices/system/cpu/online`）；经 `/proc/self/fd` 找文件路径的程序（Wine 解析路径时就这样做）因此找不到文件。进程目录里不是一次生成的文本的文件也一样：`oom_score_adj`（`OomFile.path`）、`uid_map`、`gid_map`、`setgroups`（`kernel_proc_userns_name`、`kernel_proc_userns_describe`）和 `fdinfo/N`（`ProcFdInfo` 的 pid、tid、fd，经线程目录打开的带上 `task/TID`）由 `procfs_describe_file` 按打开时的进程命名，`/proc/self/oom_score_adj` 是 `/proc/PID/oom_score_adj`；原先它们是 `anon_inode:[fd-3]`。测试：`tests/linux/fd_paths.c`（check L，`fd_paths-native`、`shadow-fd_paths`、`shadow-fd_paths-window`、`shadow-fd_paths-alpine`），自己的和 fork 出的子进程经 `/proc/PARENT/fd` 看的都与 Linux 给的名字相同（`/proc/self/...` 按 pid，线程目录里的 `status` 和 `fdinfo/0` 也测）；worker 下只有原生跳过的路径（`--skippable`）可以打不开，别的打不开算失败。没做的：经 `SCM_RIGHTS`、exec 的交接或快照恢复在另一个进程里重做的 blob（`kernel_generated_adopt`）不带路径，仍是 `anon_inode:[fd-3]`，恢复的 `fdinfo` 不记得是经线程目录打开的。`/proc/net/*` 和 `/sys/class/net/IF/*` 按打开它们的路径命名（`/proc/net/dev`、`/sys/class/net/lo/address`），Linux 给的是 `/proc/PID/net/dev` 和 `/sys/devices/virtual/net/lo/address`：Linux 的 `/proc/net` 是指向 `self/net` 的符号链接，`/sys/class/net/IF` 是指向 `/sys/devices/...` 的符号链接，这里两者都是目录，而 `/proc/PID/net` 和 `/sys/devices/virtual/net` 不存在，按 Linux 的名字命名就会给出 guest 里打不开的路径；要先把这两处的布局改成 Linux 的（目录在 `/proc/PID/net`、`/sys/devices/...`，原处是符号链接），名字随之就对了。命名空间的句柄（`/proc/PID/ns/*` 打开的）照旧。
 
 **7.1 已完成（macOS 除外）。** `core/scope.h` 定义 `KernelScope`；`KernelFileOps` 有 `scope` 和可选的 `after_fork`。`core/`、`host/posix/`、`windows/` 的每一张表都填了作用域。`kernel_files_after_fork`（`core/fs.h`）对每个打开文件描述各调用一次 `after_fork`，子进程里失败的描述被关闭；Linux worker 在 `fork_host` 的父子两侧调用，Windows x64 worker 在 `spawn_child` 成功之后和 `restore_fork` 收养描述符之后调用。`tests/core/test_scope.c` 从源代码里找出所有表（所以 Windows 的表在 Linux 上也受检查），豁免名单逐条写明理由，名单里多余的条目同样算失败。目前这两个宿主上没有对象需要 `after_fork`。
 

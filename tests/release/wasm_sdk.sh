@@ -25,4 +25,10 @@ sh "$root/runtime/tools/build_web.sh" --sdk "$sdk" root site
 grep -q 'Michael Ringgaard' site/LICENSES.txt
 grep -q 'Yann Collet' site/LICENSES.txt
 cp "$root/tests/release/test_wasm_sdk.mjs" .
-node test_wasm_sdk.mjs "$version" "$commit" "$root"
+# It runs a guest in vmia.wasm: within a limit (tests/wasm/bounded.py), and a hang fails by name.
+status=0
+python3 "$root/tests/wasm/bounded.py" 1800 "$work/.ended" node test_wasm_sdk.mjs "$version" "$commit" "$root" || status=$?
+if [ -e "$work/.ended" ]; then
+    printf '%s\n' 'wasm: SDK: test_wasm_sdk.mjs did not end in 1800 s, ended'
+fi
+exit "$status"

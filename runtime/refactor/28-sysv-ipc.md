@@ -112,3 +112,65 @@ LTP 余下的 `shmctl05` 要 `remap_file_pages`，不是 SysV。`shmctl01` 时�
 - 唤醒是广播：等待者醒来重新看条件，没有 Linux 那样按到达顺序逐个尝试挂起的操作，所以多个等待者谁先拿到不保证是先来的那个。
 - `GETNCNT`、`GETZCNT` 的等待登记最多 1024 个，超出的不计数。
 - 恢复一个 `IPC_RMID` 之后仍被附着的段：附着的字节都在，但它的节点在恢复结束时随 tmpfs 的收尾释放，之后再按 id `shmat` 它得 `EIDRM`（Linux 允许）。
+
+## 5. POSIX 消息队列
+
+`mq_open`、`mq_unlink`、`mq_timedsend`、`mq_timedreceive`、`mq_notify`、`mq_getsetattr`，以及 `mqueue` 文件系统，由 `core/ipc/mqueue.c` 在 Linux、Windows、macOS 上同一份实现，语义按 Linux 的 `ipc/mqueue.c`。
+
+### 5.1 记录放在 System V 的那段共享内存里
+
+队列不另起一块实例内存，而是 `KernelSysvArea` 尾部的两张表（`core/ipc/sysvipc.h`，格式版本 2）：
+
+| 表 | 记录数 | 说明 |
+| --- | --- | --- |
+| 队列 `KernelMqQueue` | 256（`fs.mqueue.queues_max` 的默认值） | 名字、属主和权限、`mq_attr`、消息链表头、通知登记、已删除标记、打开计数 |
+| 打开 `KernelMqOpen` | 1024 | 一个打开描述：哪个队列（序号防重用）、`O_NONBLOCK`、读位置 |
+
+两张表都用 `core/instance/slot_pool.h` 的空闲位图。消息本身复用 System V 的消息池（`kernel_ipc_message_new` 等），所以 System V 和 POSIX 共用一个锁、一个池、一组唤醒点。为此把两者共有的部分从 `sysvipc.c` 搬到 `core/ipc/ipc_area.{h,c}`：取得这段内存和它的锁（`kernel_ipc_space`、`kernel_ipc_lock`）、按对象种类和下标算唤醒点（`kernel_ipc_point`，种类多了一个 `KERNEL_IPC_MQUEUE`）、消息池。
+
+锁只有一个：这段内存的锁字（持有者死了会被接管），只护记录本身；持锁时不睡、不发信号、不碰 netlink。发信号和投递 netlink 的 cookie 都是先在锁内把要做的事抄下（`Notice`），放锁后再做。
+
+### 5.2 打开描述是实例对象
+
+一个 `mq_open` 得到的描述和 netlink、伪终端的一样是实例级的打开文件（`KSCOPE_INSTANCE`）：`kernel_object_get` 一个 `KERNEL_OBJECT_MQUEUE`，槽位指向 `KernelMqOpen`；fork 时 `kernel_object_hold`，跨进程传递时由 `core/task/shared_file.c` 按 `KERNEL_REMADE_BY_MQUEUE` 在接收方重建（`kernel_mqueue_adopt`）。所以 fork 出的子进程改 `O_NONBLOCK`，父进程看得到，和 Linux 一样。
+
+队列的寿命：`mq_unlink` 只标记已删除并让出名字；最后一个打开描述关掉之后（打开计数为零）队列和它的消息才收走（`reap`）。死掉的进程留下的打开记录由对象表的引用计数判定，下一次任何调用时收走。
+
+### 5.3 通知和 `flush`
+
+- `SIGEV_SIGNAL`：在空队列收到第一条消息且没有接收者在等时，给登记的进程排一个 `si_code = SI_MESGQ` 的信号（发送者的 pid 和 uid、登记时的值），然后撤销登记，与 Linux 的 `__do_notify` 相同。登记的进程已死的，按没有登记处理。
+- `SIGEV_THREAD`：musl 和 glibc 的做法是开一个 netlink 套接字，把 32 字节 cookie 交给内核。这里 `mq_notify` 认出那个描述是 netlink 套接字（`kernel_netlink_description`），拿一个不属于任何进程的引用（`kernel_object_inflight_take`），通知时把 cookie 投进它的接收队列（`kernel_netlink_post`），最后一字节是 `NOTIFY_WOKENUP`；登记被撤销时投 `NOTIFY_REMOVED`。
+- 登记随登记者的任何一次 `close` 撤销（Linux 的 `mqueue_flush_file`）。为此 `KernelFileOps` 加了一个 `flush`：描述符被关掉时调用，不管描述是否还有别的引用（`core/fd/fd_table.c` 的 `descriptor_closed`，记录锁的释放也搬到这里，03-files.md）。
+
+### 5.4 等待
+
+阻塞的发送和接收睡在队列的唤醒点上。睡眠本身原先是 System V 专用的 `kernel_ipc_sleep_*`，它其实只依赖"一个 wake 加一个唤醒点"，所以提成通用的 `core/event/point_sleep.{h,c}`（`KernelPointSleep`）：能 park 的调用 park，否则就地睡；System V 在它上面只多保存 semop 的等待登记（`release` 钩子）。netlink 套接字的阻塞接收也用它（见 5.6）。
+
+超时是 `CLOCK_REALTIME` 的绝对时间：每次睡之前换算成单调时钟的截止时间，醒来后按实时时钟重新判断，所以 park 后重跑看到的是同一个截止时间。`mq_timedsend`、`mq_timedreceive` 按 `SA_RESTART` 重启（`abi/*/signal_frame.c` 的 `restart_kind`）。
+
+### 5.5 `mqueue` 文件系统
+
+`mount -t mqueue none DIR` 得到的目录列出全部队列（`DT_REG`），根目录 `041777`。在里面 `open(O_CREAT)` 用默认属性建队列，`unlink` 等于 `mq_unlink`（但别人的队列是 `EPERM`，因为根目录有粘滞位），`chmod` 改权限，`mkdir`、`symlink`、`rename`、`link`、`mknod` 都是 `EPERM`。打开一个队列文件得到的就是同一种描述：`read` 给出 `QSIZE:… NOTIFY:… SIGNO:… NOTIFY_PID:…` 一行，`write` 是 `EINVAL`，`mq_send`、`mq_getattr` 照样能用。
+
+`/proc/sys/fs/mqueue/` 下五项是只读的 Linux 默认值（`KERNEL_MQ_*`），`RLIMIT_MSGQUEUE` 默认 819200 字节，按 Linux 的公式记账（消息字节数加每条消息和每个优先级的开销），超出得 `EMFILE`。
+
+### 5.6 netlink 的阻塞接收
+
+之前 netlink 套接字的 `recv`、`read` 在没有消息时总是返回 `EAGAIN`，因为原有的使用者（路由查询、udev 监听）都是先 `poll` 或者请求后立刻有回答。musl 的 `SIGEV_THREAD` 线程直接阻塞在 `recv` 上，于是补上 Linux 的语义：阻塞的套接字在空队列上睡到有消息（`MSG_DONTWAIT` 和 `O_NONBLOCK` 除外），睡在套接字自己的唤醒点上，每次投递放锁后都会通知它。`SO_RCVTIMEO` 还不生效。
+
+### 5.7 测试
+
+- `tests/linux/mqueue.c`（`mqueue-host`、`shadow-mqueue`，check L）：名字规则、按优先级取消息、非阻塞和超时、另一个进程唤醒阻塞的收和发、fork 共享描述的 `O_NONBLOCK`、`SIGEV_SIGNAL` 的 `si_code`/值/发送者、`SIGEV_THREAD`、删除后仍可用、`/proc/sys/fs/mqueue`、`RLIMIT_MSGQUEUE`。先在宿主内核上跑。
+- gVisor `mq_test`：普通身份 10 例，Linux worker 和 wine 下的 Windows worker 都通过；root 身份 17/18（多了挂载、`OpenAsFile`、`UnlinkAsFile`、DAC 豁免几例）。都加进了 guard 和 root guard。
+- LTP `mq_notify01`、`mq_notify02`、`mq_timedreceive01`、`mq_timedsend01`：Linux worker 和 wine 下都通过，预期失败已删除。
+
+结果（2026-12-19，本机 Linux x86-64；wine 在本机跑）。macOS 只编译过。
+
+### 5.8 没做的、与 Linux 的差别
+
+- IPC 命名空间：`unshare(CLONE_NEWIPC)` 仍是 `EINVAL`，所以 gVisor 的 `ChangeIpcNamespace` 记为预期失败；所有进程看到同一组队列。
+- 快照：实例里只要还有队列，`vmia snapshot` 就拒绝（"POSIX message queues are not saved"）。保存需要一节自己的格式：队列、消息、通知登记、打开描述。
+- `fs.mqueue` 的五个值只读，不能改。
+- 停在 park 里的接收者不算进"有接收者在等"，所以在这种时刻发来的第一条消息可能仍触发通知（Linux 不会）。
+- 唤醒是广播，等待者醒来重新看条件，不保证先来先得（与 System V 相同）。
+- 队列不能改属主（`chown`）；`/proc/PID/fd` 里的路径是 `/名字`，不带挂载点。

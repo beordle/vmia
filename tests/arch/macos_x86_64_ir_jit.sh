@@ -1471,9 +1471,62 @@ __attribute__((noinline)) static uint64_t bench_aes_clmul(uint32_t iters) {
     return out[0] ^ out[1];
 }
 
+__attribute__((noinline)) static uint64_t bench_mem_stream(uint8_t *buf, size_t nbytes, uint32_t passes) {
+    // Unaligned + cross-4K-page 256-bit AVX2 array streaming (exercises Envelope CSE + rw_ext superpage).
+    // Offset by 19 bytes so every 4 KiB page boundary is straddled by unaligned vmovdqu loads/stores!
+    uint8_t *p = buf + 19;
+    size_t len = (nbytes - 64) & ~(size_t)63u;
+    __m256i k = _mm256_set1_epi32(0x13579bdf);
+    __m256i acc = _mm256_setzero_si256();
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        for (size_t off = 0; off < len; off += 64) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(p + off));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + off + 32));
+            v0 = _mm256_add_epi32(v0, k);
+            v1 = _mm256_xor_si256(v1, v0);
+            _mm256_storeu_si256((__m256i *)(p + off), v0);
+            _mm256_storeu_si256((__m256i *)(p + off + 32), v1);
+            acc = _mm256_xor_si256(acc, v1);
+        }
+    }
+    _Alignas(32) uint64_t out[4];
+    _mm256_store_si256((__m256i *)out, acc);
+    return out[0] ^ out[1] ^ out[2] ^ out[3];
+}
+
+__attribute__((noinline)) static uint64_t stack_churn_rec(uint32_t depth, uint64_t seed) {
+    // Local stack frame array + callee-saved push/pop spills (exercises chained SUB Envelope CSE + stk_ext).
+    volatile uint64_t frame[8];
+    frame[0] = seed ^ UINT64_C(0x1111111111111111);
+    frame[1] = seed + 0x22222222ULL;
+    frame[2] = (seed << 7) ^ frame[0];
+    frame[3] = (seed >> 5) + frame[1];
+    frame[4] = frame[2] + frame[3];
+    frame[5] = frame[4] ^ UINT64_C(0x9e3779b97f4a7c15);
+    frame[6] = frame[5] * 3ULL + depth;
+    frame[7] = frame[6] ^ frame[0];
+    uint64_t r = frame[7];
+    if (depth > 0) {
+        r ^= stack_churn_rec(depth - 1u, r + 1u);
+    }
+    return r + frame[1] + frame[3] + frame[5];
+}
+
+__attribute__((noinline)) static uint64_t bench_stack_churn(uint32_t iters) {
+    uint64_t acc = UINT64_C(0x243f6a8885a308d3);
+    for (uint32_t i = 0; i < iters; ++i) {
+        acc ^= stack_churn_rec(16u, acc + i);
+    }
+    return acc;
+}
+
 int main(void) {
+    static uint8_t stream_buf[2u * 1024u * 1024u + 128u];
+    for (size_t i = 0; i < sizeof(stream_buf); ++i) stream_buf[i] = (uint8_t)(i * 37u + 13u);
+
     // Warm up JIT / Rosetta translation & direct block-chaining tables before timing pure compute:
-    volatile uint64_t warm = bench_scalar_crc(2048) ^ bench_fma256(2048) ^ bench_aes_clmul(2048);
+    volatile uint64_t warm = bench_scalar_crc(2048) ^ bench_fma256(2048) ^ bench_aes_clmul(2048) ^
+                             bench_mem_stream(stream_buf, 65536u, 2u) ^ bench_stack_churn(64u);
     (void)warm;
 
     uint64_t t0 = now_ns();
@@ -1483,12 +1536,18 @@ int main(void) {
     uint64_t t2 = now_ns();
     uint64_t h3 = bench_aes_clmul(2000000u);
     uint64_t t3 = now_ns();
+    uint64_t h4 = bench_mem_stream(stream_buf, 2u * 1024u * 1024u, 32u); // 64 MB read + 64 MB write = 128 MB
+    uint64_t t4 = now_ns();
+    uint64_t h5 = bench_stack_churn(40000u); // 40k * 17 = 680k stack frames
+    uint64_t t5 = now_ns();
 
-    printf("PURE_COMPUTE_OK hash=%016llx scalar_ms=%.2f fma_ms=%.2f aes_ms=%.2f\n",
-           (unsigned long long)(h1 ^ h2 ^ h3),
+    printf("PURE_COMPUTE_OK hash=%016llx scalar_ms=%.2f fma_ms=%.2f aes_ms=%.2f stream_ms=%.2f stack_ms=%.2f\n",
+           (unsigned long long)(h1 ^ h2 ^ h3 ^ h4 ^ h5),
            (double)(t1 - t0) / 1e6,
            (double)(t2 - t1) / 1e6,
-           (double)(t3 - t2) / 1e6);
+           (double)(t3 - t2) / 1e6,
+           (double)(t4 - t3) / 1e6,
+           (double)(t5 - t4) / 1e6);
     return 0;
 }
 EOF
@@ -1597,7 +1656,7 @@ rc_pcc, out_pcc, t_pcc = run("VMIA arm64 PureCompute (cold)", [vmia_arm64, "run"
 assert rc_pcc == 0 and "PURE_COMPUTE_OK " in out_pcc, f"pure_compute cold rc={rc_pcc} out={out_pcc!r}"
 rc_pcw, out_pcw, t_pcw = run("VMIA arm64 PureCompute (warm)", [vmia_arm64, "run", "--root", root, "/pure_compute.elf"])
 assert rc_pcw == 0 and "PURE_COMPUTE_OK " in out_pcw, f"pure_compute warm rc={rc_pcw} out={out_pcw!r}"
-m_pcj = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+)", out_pcw)
+m_pcj = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+) stream_ms=([0-9.]+) stack_ms=([0-9.]+)", out_pcw)
 assert m_pcj is not None, f"bad pure_compute out={out_pcw!r}"
 
 if vmia_rosetta:
@@ -1613,16 +1672,18 @@ if vmia_rosetta:
     print(f"  Parity (FMA+AES+Media): EXACT MATCH | Cold {t_fmc:.1f}ms / Warm {t_fmw:.1f}ms vs Rosetta2 {t_fmr:.1f}ms ({t_fmw / t_fmr:.2f}x)")
     rc_pcr, out_pcr, t_pcr = run("VMIA Rosetta 2 PureCompute", [vmia_rosetta, "run", "--root", root, "/pure_compute.elf"])
     assert rc_pcr == 0 and "PURE_COMPUTE_OK " in out_pcr, f"pure_compute rosetta rc={rc_pcr} out={out_pcr!r}"
-    m_pcr = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+)", out_pcr)
+    m_pcr = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+) stream_ms=([0-9.]+) stack_ms=([0-9.]+)", out_pcr)
     assert m_pcr is not None and m_pcr.group(1) == m_pcj.group(1), f"pure_compute hash mismatch: {out_pcw!r} != {out_pcr!r}"
-    js, jf, ja = float(m_pcj.group(2)), float(m_pcj.group(3)), float(m_pcj.group(4))
-    rs, rf, ra = float(m_pcr.group(2)), float(m_pcr.group(3)), float(m_pcr.group(4))
-    j_tot, r_tot = js + jf + ja, rs + rf + ra
-    print(f"  Pure-Compute Kernel Head-to-Head (in-guest CLOCK_MONOTONIC, 0ms spawn floor, hash={m_pcj.group(1)}):")
-    print(f"    scalar_crc ( 5M iters): IR-JIT {js:6.2f}ms ({5.0/(js/1000.0):6.1f} Miter/s) vs Rosetta2 {rs:6.2f}ms ({5.0/(rs/1000.0):6.1f} Miter/s) -> {js/max(rs,0.01):.2f}x")
-    print(f"    fma256     (64 MFLOPs): IR-JIT {jf:6.2f}ms ({0.064/(jf/1000.0):6.2f} GFLOPS ) vs Rosetta2 {rf:6.2f}ms ({0.064/(rf/1000.0):6.2f} GFLOPS ) -> {jf/max(rf,0.01):.2f}x")
-    print(f"    aes_clmul  (32 MB    ): IR-JIT {ja:6.2f}ms ({32.0/(ja/1000.0):6.1f} MB/s   ) vs Rosetta2 {ra:6.2f}ms ({32.0/(ra/1000.0):6.1f} MB/s   ) -> {ja/max(ra,0.01):.2f}x")
-    print(f"    TOTAL PURE KERNEL TIME: IR-JIT {j_tot:6.2f}ms vs Rosetta2 {r_tot:6.2f}ms ({j_tot/max(r_tot,0.01):.2f}x)")
+    js, jf, ja, jm, jk = (float(m_pcj.group(i)) for i in range(2, 7))
+    rs, rf, ra, rm, rk = (float(m_pcr.group(i)) for i in range(2, 7))
+    j_tot, r_tot = js + jf + ja + jm + jk, rs + rf + ra + rm + rk
+    print(f"  Pure-Compute & Memory Kernel Head-to-Head (in-guest CLOCK_MONOTONIC, 0ms spawn floor, hash={m_pcj.group(1)}):")
+    print(f"    scalar_crc  ( 5M iters): IR-JIT {js:6.2f}ms ({5.0/(js/1000.0):6.1f} Miter/s) vs Rosetta2 {rs:6.2f}ms ({5.0/(rs/1000.0):6.1f} Miter/s) -> {js/max(rs,0.01):.2f}x")
+    print(f"    fma256      (64 MFLOPs): IR-JIT {jf:6.2f}ms ({0.064/(jf/1000.0):6.2f} GFLOPS ) vs Rosetta2 {rf:6.2f}ms ({0.064/(rf/1000.0):6.2f} GFLOPS ) -> {jf/max(rf,0.01):.2f}x")
+    print(f"    aes_clmul   (32 MB    ): IR-JIT {ja:6.2f}ms ({32.0/(ja/1000.0):6.1f} MB/s   ) vs Rosetta2 {ra:6.2f}ms ({32.0/(ra/1000.0):6.1f} MB/s   ) -> {ja/max(ra,0.01):.2f}x")
+    print(f"    avx2_stream (128 MB   ): IR-JIT {jm:6.2f}ms ({0.128/(jm/1000.0):6.2f} GB/s   ) vs Rosetta2 {rm:6.2f}ms ({0.128/(rm/1000.0):6.2f} GB/s   ) -> {jm/max(rm,0.01):.2f}x")
+    print(f"    stack_churn (680k frm ): IR-JIT {jk:6.2f}ms ({0.680/(jk/1000.0):6.2f} Mfrm/s ) vs Rosetta2 {rk:6.2f}ms ({0.680/(rk/1000.0):6.2f} Mfrm/s ) -> {jk/max(rk,0.01):.2f}x")
+    print(f"    TOTAL PURE KERNEL TIME : IR-JIT {j_tot:6.2f}ms vs Rosetta2 {r_tot:6.2f}ms ({j_tot/max(r_tot,0.01):.2f}x)")
 PY
 
 printf 'MACOS_X86_64_IR_JIT_OK\n'

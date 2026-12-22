@@ -10,6 +10,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "engine/wasm32/wasm32_vm.h"
 #include "display/display_cocoa.h"
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
@@ -74,6 +75,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -85,6 +87,9 @@ enum {
     LINUX_O_NONBLOCK = KOPEN_NONBLOCK, LINUX_O_CLOEXEC = KOPEN_CLOEXEC,
     LINUX_MAP_DENYWRITE = 0x0800, LINUX_MAP_EXECUTABLE = 0x1000,
     LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_STACK = 0x20000,
+    // RLIMIT_NOFILE of a Darwin guest's first process, soft and hard: what it had while the
+    // descriptor table had a fixed size (core/fd/fd_table.h).
+    DARWIN_FD_LIMIT = 4096,
 };
 
 // One guest process this host process runs (darwin_guest.h): its kernel process and what is its own
@@ -368,9 +373,9 @@ static _Thread_local DarwinGuestThread *current_thread;
 
 int32_t darwin_guest_thread_id(const KernelTask *thread) {
     KernelProcessTable *table = kernel_process_table(thread->process);
-    int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, 0);
+    int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, thread->tid, 0);
     if (tid < 0) return tid;
-    int error = kernel_ptable_set_cred(table, tid, kernel_task_cred(thread));
+    int error = kernel_ptable_establish_cred(table, tid, kernel_task_cred(thread));
     if (error) kernel_ptable_remove_thread(table, tid);
     return error ? error : tid;
 }
@@ -867,7 +872,7 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->process->files;
-    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
+    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], 8, &program.exec);
     if (!result)
         result = root.process.machine == GUEST_AARCH64
                      ? prepare_program(files, &program)
@@ -914,8 +919,16 @@ typedef struct DarwinExec {
     int ready;
 } DarwinExec;
 
+static DarwinWasm32Runner wasm32_runner;
+
+void darwin_guest_set_wasm32_runner(DarwinWasm32Runner runner) { wasm32_runner = runner; }
+
 static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = GUEST_AARCH64;
+        return 0;
+    }
     return root.process.machine == GUEST_AARCH64
                ? prepare_program(files, program)
                : kernel_program_prepare(files, root.process.machine, program);
@@ -923,6 +936,7 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
 
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
 }
 
@@ -950,11 +964,28 @@ static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *prog
 
 static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
     (void)context, (void)caller;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->build ? task.engine->build(program) : 0;
 }
 
 static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
-    (void)context, (void)caller;
+    DarwinExec *exec = context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        darwin_guest_show_program(program);
+        if (exec && exec->ready >= 0) {
+            char installed = 1;
+            send(exec->ready, &installed, sizeof(installed), MSG_NOSIGNAL);
+            close(exec->ready);
+            exec->ready = -1;
+        }
+        char werr[256] = {0};
+        int rc = wasm32_runner(caller, program->exec.contents.data, program->exec.contents.size,
+                               program->exec.program[0] ? program->exec.program : program->exec.path,
+                               program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                               0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     int error = task.engine->replace(program);
     if (!error) darwin_guest_show_program(program);
     return error;
@@ -1174,8 +1205,9 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     for (size_t i = 0; i < 16; ++i)
         root.rlimits[i][0] = root.rlimits[i][1] = UINT64_MAX;
     root.rlimits[3][0] = MM_STACK_BYTES;
-    root.rlimits[7][0] = root.rlimits[7][1] = GUEST_FD_LIMIT;
+    root.rlimits[7][0] = root.rlimits[7][1] = DARWIN_FD_LIMIT;
     guest_fd_table_init(&root.files);
+    guest_fd_set_limit(&root.files, DARWIN_FD_LIMIT);
     if (darwin_instance_shared_attach(&shared_instance, broker)) return -1;
     // The successful mapping lives until host process exit.
     if (task.lifetime) atomic_store_explicit(&task.history, shared_instance.instance.record, memory_order_release);
@@ -1314,9 +1346,21 @@ int darwin_guest_checkpoint_restored(void) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
         int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
         if (in_dup >= 0 && out_dup >= 0) {
+            GuestFileDescription *notify = guest_file_retain(master);
             if (posix_pty_bridge_attach(master, in_dup, out_dup, -1)) {
                 close(in_dup);
                 close(out_dup);
+                guest_file_release(notify);
+            } else {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                unsigned cols = ws.ws_col ? ws.ws_col : 80;
+                unsigned rows = ws.ws_row ? ws.ws_row : 24;
+                (void)kernel_pty_console_attached(guest_file_resource(notify), cols, rows);
+                guest_file_release(notify);
             }
         } else {
             if (in_dup >= 0) close(in_dup);
@@ -1691,6 +1735,7 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_file_locks_before_fork();
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
+    if (!pid) kernel_ptable_after_fork();
     int error = errno;
     // fork copies descriptors, but not the thread blocked on the lifetime socket.
     if (!pid && task.lifetime && start_lifetime_watch()) _exit(125);
@@ -2554,7 +2599,8 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
         }
     }
     KernelVforkChild *child = kernel_vfork_child(caller->process);
-    kernel_vfork_unshare_files(child);
+    GuestFdTable *shared; // its own table already (fork_inline_exec): nothing that can fail
+    if (kernel_vfork_unshare_files(child, &shared)) _exit(125);
     guest_fd_table_restore(&root.files, &child->files);
     kernel_files_move(&root.kernel_files, &child->kernel_files, &root.files);
     kernel_seccomp_after_fork(&root.process, caller);
@@ -2573,8 +2619,18 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     int32_t guest = caller->process->pid;
     int error = prepare_fork_poll_descriptions(files->table);
     if (error) return error;
+    // The vfork child's own copy of the descriptors it shares (CLONE_FILES), made here, where
+    // without memory for it the call fails with ENOMEM, rather than in the host's fork child, which
+    // could only lose them; this process goes back to the shared table once the child is made.
+    KernelVforkChild *vforked = kernel_vfork_child(caller->process);
+    GuestFdTable *shared = NULL;
+    if (vforked && (error = kernel_vfork_unshare_files(vforked, &shared))) return error;
     int ready[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) {
+        error = -darwin_linux_errno(errno);
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
+        return error;
+    }
     error = kernel_files_fork_prepare(files, guest, 0);
     int files_prepared = !error;
     if (!error) error = kernel_objects_fork(current()->memory, guest, 0);
@@ -2612,10 +2668,12 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
         }
         if (memory_prepared) kernel_objects_fork(current()->memory, guest, 1);
         if (files_prepared) kernel_files_fork_prepare(files, guest, 1);
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
         return error;
     }
     kernel_ptable_set_host(table, guest, host, 0);
     kernel_files_after_fork(files, 0);
+    if (vforked) kernel_vfork_rejoin_files(vforked, shared);
     byte = 1;
     // Once registered, the native child owns the completion. If it dies
     // before installing the image, its wait status is still for this PID.
@@ -2674,9 +2732,10 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
         if (!getrusage(RUSAGE_SELF, &own))
             kernel_ptable_exit_usage(&shared_instance.processes, root.process.pid, usage_ns(own.ru_utime),
                                      usage_ns(own.ru_stime));
-        return;
+    } else {
+        darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
     }
-    darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
+    kernel_ptable_exit_begin(&shared_instance.processes);
 }
 
 void darwin_guest_on_exit(int status) { darwin_guest_on_exit_locked(status, 0); }

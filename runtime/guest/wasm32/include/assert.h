@@ -9,4 +9,8 @@
 #define assert(expr) ((expr) ? (void)0 : abort())
 #endif
 
+#if !defined(__cplusplus) && !defined(static_assert)
+#define static_assert _Static_assert
+#endif
+
 #endif

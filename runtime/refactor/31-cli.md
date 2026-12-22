@@ -127,6 +127,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 
 统一为 macOS 的做法：guest 从一份固定的默认值开始（`PATH`、`HOME`、`TERM` 取调用者的、`LANG`），`-e NAME=VALUE` 设置，`-e NAME` 从调用者传入，`--env-host` 传入全部。理由是宿主的环境变量对 Linux 程序大多没有意义（Windows 的 `Path`、macOS 的 `DYLD_*`），而且会泄漏进快照。
 
+umask 也不取调用者的：guest 的第一个进程从 022 开始（`core/fd/files.c` 的 `kernel_files_init`；Linux worker 自己的 umask 是 0，`worker/linux_x86_64.c`，guest 的 umask 由 core 扣），每个宿主都一样。这和原生不同：原生的子进程继承调用者的 umask，umask 为 077 的用户在原生下建的文件是 0600，在 vmia 下是 0644。是否改为继承（`RunSpec` 带上调用者的 umask，快照照旧记 guest 自己的）还没有定，没有实现。`tests/external` 的每个用例原生和 worker 下都以 022 启动（`backends.py` 的 `execute`），所以 U 看不出这个差别。
+
 ## 3. 环境变量的去向
 
 `VMIA_HOME` 保留：它决定状态放在哪里，要在解析任何命令之前知道。其余全部删除。
@@ -151,7 +153,25 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_WAYLAND_SOCK`、`ELFRUN_VIRGL_SOCK`、`ELFRUN_TRAY_SOCK` | 不再是用户可见的配置：`--gui` 时由 `cli/` 放进 `RunSpec` |
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
-**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
+**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表。未知的键、缺了值或不要值却给了值，是 vmia 看不懂的命令行：说出是哪个开关，以 2 结束（`cli/main.c`、`vmia.wasm` 的 `cli/embed.c`；起初是 125，与宿主不接受一个设置时混在一起，检查 L 的 `debug-unknown`、`debug-missing-value` 和检查 V 的同名两项）。值写错了也是：开关表里每一项的值的写法（`DebugOptionInfo.value`）就是它的格式，`debug_options_set` 在解析时按它查，
+各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`、
+`:` 和 `,` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
+`:`、`,` 或结尾（`gui-tap` 的 `X,Y` 是两个十进制数；合并 main 之前 `,` 不是分隔，`gui-tap=10,20` 被当作一个不是数的值拒绝，检查 L 的 `shadow-android-screen` 因此失败）：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
+`FILE`、`PATH`、`DIR` 是任意文本（值余下的全部），别的名字（`N`、`MIB`、`COUNT`、`GIB`、`SHIFT`……）是十进制数；
+数都不带符号、空格和后缀，超过 64 位的拒。同一个键在两张表里时（macOS 的 `engine`：`jit|threaded|threaded-only`
+和 `auto|shadow|hv`）两种写法都收。表里所有的开关都是这样查的，没有留给读者查格式的。
+
+格式说不出的，是读它的层查的范围和组合，不对时各层的结果不同，照实列出：`jit-budget`（`vmia.wasm`，0 到 4096，
+39-aot.md 10.14）以 2 结束；`window` 的范围（`linear:GIB` 是 4 的倍数、`SHIFT` 是 21 到 40、至多 65536 GiB，
+`window_setting_parse`）和 `shadow-banks` 的范围（`COUNT` 2 到 256，`BYTES` 16528 到 64 MiB，shadow 引擎创建时）
+以 125 结束，和 worker 不接受的别的设置（`-p`、`--user`）一样，是起 worker 之后才知道的（`shadow-banks` 的原因由引擎
+给出，`x86_shadow_init_why`，Linux、macOS 和 Windows x64 的 worker 都把它打在 stderr 上；Windows 的那一处只编过，没跑）；macOS 的 `hv-vcpus`
+超出 1 到 16 时被忽略，用默认值（只编过，没跑）。起初只有未知的键和缺值、多值是 2：`gdb=abc`、`gdb=99999999`
+要到 shadow 引擎起来时才被拒，以 125 结束；`translation-cache-limit=abc`、`aot=bogus` 不报错，当作默认值；
+`window=bogus` 以 125 结束，`shadow-banks=abc` 被忽略；`aot-jit` 不给值反而被拒。检查 E（`tests/cli/test_command.c`
+的 `typed` 表，逐项收或拒，含方括号、几个选项和文本）、L（`debug-not-a-port`、`debug-port-too-large`、
+`debug-not-bytes`、`debug-window-not-its-format`、`debug-banks-not-its-format`、`debug-banks-out-of-range`）、
+V（`debug-not-one-of`：`aot=bogus`）。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
@@ -273,7 +293,7 @@ $VMIA_HOME/
 
 - Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。`exec`（5.1）、`shell`（2.1）和 `-d`（5.2）后来实现了。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 和 macOS 的传输在 `host/posix/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
-- **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`posix_control_hand`/`posix_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
+- **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 不管 guest 在做什么都要结束实例：broker 把它交给第一个进程，由它先存下共享的翻译（30-persistent-translations.md 第 4.1 节）再像 SIGKILL 那样结束 pid 1；交不过去，或 10 秒后 pid 1 还在，broker 自己杀。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`posix_control_hand`/`posix_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
 - 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_interp_debug_options`（`interp`、`interp-stats`，37 第 9 节）、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
 - 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
 

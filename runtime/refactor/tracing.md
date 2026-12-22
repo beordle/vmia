@@ -93,6 +93,17 @@ python3 runtime/tools/trace_report.py "$(command -v vmia)" /tmp/boot.vmtrace --t
 - `--record-full` 模式下，支持计时的执行引擎额外记录 `sched.execution`。每个有引擎入口的非终止片汇总 `entries`、引擎墙钟 `engine_wall_ns`、引擎调用消耗的 worker CPU `engine_cpu_ns` 和片内其余 CPU `runtime_cpu_ns`。采样失败或差值不一致时两项 CPU 输出 null。引擎区间包含进出虚拟化的开销，不能据此推算纯客体指令时间。逐次采样有额外成本，性能基线应使用普通模式。
 - `memory.map` 记录宿主按需映射调用。普通模式按片汇总，完整模式逐次写入。`mapping` 汇总 `map_calls`、成功的 `map_bytes`、调用墙钟 `map_ns`、成功的多页 `batches` 和 `failures`。重映射重复计数，不能用累计字节替代常驻内存。调用耗时不包含页表遍历和更新。
 
+### 每个线程的系统调用：`--debug syscall-stats=SECONDS`
+
+```sh
+vmia run --debug syscall-stats=5 --root / /usr/bin/wine app.exe 2> calls.txt
+grep vmia-syscalls calls.txt | sort -k9 -n -r | head
+```
+
+像 `strace -c`，但按线程、按时段：每个客体线程数自己的系统调用，按调用号记次数和墙钟时间（在调用里的时间，等待也算），每 SECONDS 秒打一行 `vmia-syscalls: pid P tid T in S s: N calls; NAME COUNT MS ...`（最多的 8 种），线程结束时把剩下的再打一行。计数在线程自己的 `KernelTask.syscall_stats` 里（第一次调用时分配），不加锁；没有调用的线程不打。每行一次写出，实例里的进程共用 stderr 也不会混行。停放的调用（`KERNEL_PARK`）在它重新运行到结束时才算一次，时间从重新运行算起，所以一次阻塞的 `read` 的等待落在它最后那次运行里。它借 `--trace` 的观察位（`KERNEL_WORK_TRACE`），开着时每次调用多两次时钟读。SECONDS 为 0 时只在线程结束时打。实例有共享的门铃时（Linux），行尾还有本进程门铃的三个计数：`doorbell rings R fan-outs F direct D`，即按响门铃的次数、中继线程扇出的次数、以及通知方直接叫醒睡眠者的次数（14-unix-sockets.md 7.1 节）。check L 的 `shadow-syscall-stats` 看它的一行。
+
+用在 Bambu Connect 上（TODO.md 的 Bambu 条目，第五轮）：Wine 服务器一个线程每 5 秒四五十万次调用，Chrome 的 IO 线程每 5 秒五万次左右的服务器请求，每次的 `read` 平均等 80 到 120 µs。原生的对照用 `/proc/PID/task/TID/io` 的 `syscr`/`syscw`。
+
 ## 容量诊断
 
 `resource.limit` 是内核分配失败时的瞬时事件。各分配器在判断失败时记录同一时刻的已用量 `used`、上限 `capacity`、本次请求 `requested`、单位 `unit` 和负错误码 `result`。三个量均按分配器实际计费口径统计。若总空闲量够但找不到连续区间，申请仍可能失败。按 `identity` 和 `call` 对应同一次系统调用，避免用接近的时间猜归属。该事件不改写当前等待，也不占用事务编号。

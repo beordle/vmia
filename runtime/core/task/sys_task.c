@@ -1,5 +1,6 @@
 #include "core/task/sys_task.h"
 #include "core/task/observe.h"
+#include "core/task/ptrace.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
 #include "core/linux_errno.h"
@@ -104,19 +105,9 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
                          KernelCloneArgs *out) {
     if (size > memory->page_size) return -LINUX_E2BIG;
     if (size < offsetof(LinuxClone3Args, set_tid)) return -LINUX_EINVAL;
-    if (size > UINT64_MAX - address) return -LINUX_EFAULT;
-    LinuxClone3Args args = {0};
-    // Longer versions are accepted when every byte beyond this implementation is zero.
-    for (size_t offset = sizeof(args); offset < size;) {
-        unsigned char tail[64];
-        static const unsigned char zero[sizeof(tail)];
-        size_t count = size - offset < sizeof(tail) ? (size_t)(size - offset) : sizeof(tail);
-        if (guest_copy_in(memory, address + offset, tail, count)) return -LINUX_EFAULT;
-        if (memcmp(tail, zero, count)) return -LINUX_E2BIG;
-        offset += count;
-    }
-    size_t known = size < sizeof(args) ? (size_t)size : sizeof(args);
-    if (guest_copy_in(memory, address, &args, known)) return -LINUX_EFAULT;
+    LinuxClone3Args args;
+    int error = guest_copy_struct_in(memory, address, size, &args, sizeof(args));
+    if (error) return error;
     if (args.flags & (KERNEL_CSIGNAL | KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
     const uint64_t conflicting = KERNEL_CLONE_SIGHAND | KERNEL_CLONE_CLEAR_SIGHAND;
     if ((args.flags & conflicting) == conflicting) return -LINUX_EINVAL;
@@ -186,7 +177,10 @@ int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_
         if (!private) return -LINUX_ENOMEM;
         atomic_store(&private->refs, 1);
         guest_fd_table_init(&private->table);
-        guest_fd_table_copy(source->table, &private->table);
+        if (guest_fd_table_copy(source->table, &private->table)) {
+            free(private);
+            return -LINUX_ENOMEM;
+        }
         table = &private->table;
     }
     KernelFiles copy = {0};
@@ -225,11 +219,46 @@ KernelFiles *kernel_task_files(const KernelTask *task) {
                ? (KernelFiles *)&task->private_files : task->process->files;
 }
 
+static int has_own_files(const KernelTask *task) {
+    return task->private_files.fs && task->files_owner == task->process;
+}
+
+int kernel_task_fork_prepare_files(KernelTask *task, int32_t child, int undo) {
+    KernelFiles *process = task->process->files;
+    return kernel_files_fork_prepare_with(process, has_own_files(task) ? &task->private_files : NULL, child, undo);
+}
+
+void kernel_task_files_become_process(KernelTask *task, KernelFiles *files, GuestFdTable *table) {
+    if (!has_own_files(task)) return;
+    KernelFiles *mine = &task->private_files;
+    KernelTaskFdTable *own = task->private_fd_table;
+    if (own && mine->table == &own->table) {
+        // The thread's own descriptors become the process's; the process's go, letting go of the
+        // holds the parent took for them (kernel_task_fork_prepare_files).
+        if (atomic_load(&own->refs) == 1) {
+            guest_fd_table_restore(table, &own->table);
+        } else {
+            guest_fd_table_close_all(table);
+            guest_fd_table_copy(&own->table, table);
+        }
+        mine->table = table;
+    }
+    // The process's context (cwd, root, mounts) goes too, and the thread's is the process's.
+    kernel_files_move(files, mine, table);
+    task->private_files = (KernelFiles){0};
+    task->private_fd_table = NULL;
+    if (own && atomic_fetch_sub(&own->refs, 1) == 1) {
+        guest_fd_table_close_all(&own->table);
+        free(own);
+    }
+}
+
 void kernel_task_release(KernelTask *task) {
     release_private_files(task);
     kernel_seccomp_clear(task);
     kernel_park_release(task);
     kernel_call_memory_release(task);
+    linux_syscall_stats_release(task);
 }
 
 void kernel_task_link(KernelTask *task) {
@@ -239,6 +268,7 @@ void kernel_task_link(KernelTask *task) {
     kernel_cpu_join(task);
     kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }
 
 void kernel_task_publish_mountns(const KernelTask *task) {
@@ -251,6 +281,7 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
     task->tid = tid;
     kernel_task_publish_mountns(task);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }
 
 void kernel_task_unlink(KernelTask *task) {
@@ -278,4 +309,5 @@ void kernel_task_alone(KernelTask *task) {
     kernel_cpu_join(task);
     kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }

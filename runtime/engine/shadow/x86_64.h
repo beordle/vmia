@@ -251,6 +251,10 @@ typedef struct {
     void (*unsupported_compat_mode)(uint64_t guest_rip);
     // Run a bounded slice of guest compatibility-mode code on the dispatch stack.
     void (*run_compat)(X86ThreadState *state);
+    // Nonzero: the host answers int $0x80 as Linux does, as IA-32's system call of any process
+    // (x86_shadow_host_syscall with X86ThreadState.ia32_call set; refactor/57-ia32.md). Zero: the
+    // engine answers set_thread_area alone and every other number with ENOSYS (x86_shadow_compat_syscall).
+    int ia32_syscalls;
     // A safe point (signal NULL) or a synchronous signal of the guest instruction at
     // state->saved_rip, on the thread's dispatch stack with every guest register in `state`: the
     // host delivers its signals there, changing the state, or ends the thread and does not
@@ -290,6 +294,10 @@ typedef struct {
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
+    int stats; // measure per-block translate/learn/lock timings (--debug shadow-stats)
+    // Optional: what names the process in the engine's reports (--debug shadow-trap-sites), the
+    // host process's id.
+    long (*report_id)(void);
     // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
     // engine's own pace (the watch's holds and audits) runs on it, not on the guest's clock,
     // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the
@@ -339,6 +347,27 @@ const char *x86_shadow_configure(const char *insn_policy, const char *cpu, X86In
 // (core/syscall_fast.h), for the thread's kernel task (X86ThreadState.task) when the host gave it
 // one.
 uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip);
+// A Linux IA-32 TLS descriptor: struct user_desc, its flag bits as Linux packs them after base_addr
+// and limit (seg_32bit, contents, read_exec_only, limit_in_pages, seg_not_present, useable).
+typedef struct {
+    int32_t entry;
+    uint32_t base, limit, flags;
+} X86TlsDescriptor;
+// set_thread_area (`set`) and get_thread_area on the thread's GDT TLS entries, without guest
+// memory: the caller copied the descriptor in and copies it out. Entry -1 allocates a free entry,
+// whose number set_thread_area writes back to desc->entry. 0, -EINVAL or -ESRCH.
+int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc);
+// modify_ldt(2) on the local descriptor table of the thread's address space, as Linux's
+// arch/x86/kernel/ldt.c, without guest memory. Reading (`desc` NULL) copies up to `size` bytes of
+// the table's descriptors to `bytes` and returns how many there are (0 for no table); the caller
+// fills the rest of the guest's buffer with zeros. Writing installs `desc` (a user_desc, flags as
+// X86TlsDescriptor's, bit 7 `lm`), in the old mode (func 1) or the new (0x11): 0 or -EINVAL. An FS
+// or GS that selects the entry keeps its base until it is loaded again, as on Linux.
+int64_t x86_shadow_modify_ldt(X86ThreadState *state, const X86TlsDescriptor *desc, int old_mode, void *bytes,
+                              size_t size);
+// The guest of the space runs a new program (execve): its translations go, and its LDT, which
+// Linux's new mm does not have.
+void x86_shadow_exec(X86ShadowSpace *engine);
 // The translation of the block at state->saved_rip, translating it first if needed, for the thread
 // to go on there, as after a system call or when it starts: where the guest cannot execute, the
 // host's safe_point gets SIGSEGV for it (when there is one). From then on the engine lists the
@@ -381,6 +410,9 @@ int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64
 // the program's.
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp);
+// The thread set up by x86_shadow_thread_init starts an IA-32 program: in compatibility mode, with
+// the selectors Linux's start_thread_ia32 loads (CS 0x23; DS, ES and SS 0x2b; FS and GS 0).
+void x86_shadow_thread_ia32(X86ThreadState *state);
 // Guest memory [start, start + size) of `engine`, page aligned, is now a new private mapping of
 // `file`, a host file (its stat the host's, the same in every instance), from `offset` on,
 // executable and not writable: code whose translations the processes of the instance may share
@@ -447,8 +479,8 @@ void x86_shadow_request_safe_point(X86ThreadState *state);
 // toward its safe point. In translated code at a block entry the thread is stopped at once
 // (x86_64_shadow_interrupt_trampoline); elsewhere in translated code it single-steps (the trap
 // flag): the host calls this again on each step's trap. In the dispatcher's way back into
-// translated code it goes back to the check. Returns whether it changed `regs`.
-// Async-signal-safe.
+// translated code it goes back to the check. Returns whether it changed `regs`: never for a state
+// not yet started or restored (no engine), which runs no translated code. Async-signal-safe.
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
 // A host trap or fault (signal, with Linux's si_code and address) interrupted the thread of
 // `state` at `regs`: when that was in translated code and the host has safe points, changes
@@ -479,6 +511,15 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
     uint64_t blocks_translated; // when the guest first jumped there (--debug shadow-trace lists them)
+    // Host time the translator took for the blocks translate_locked asked of it (outside the lock).
+    uint64_t translate_ns;
+    // Host time of the engine's locked way (continue_learning past continue_unlocked: the lookup
+    // that missed, the translation, the links), and of that the waits for the memory's lock
+    // (X86ShadowHost.lock_memory, which a change to the address space holds for writing) and for the
+    // engine's own lock. Their ratio to the process's CPU time says what new code costs it.
+    uint64_t learn_ns;
+    uint64_t memory_wait_ns;
+    uint64_t lock_wait_ns;
     uint64_t direct_patches;
     uint64_t invalidations;
     // Writes that faulted on a watched page; of those, the ones replayed, and the pages a burst of
@@ -534,6 +575,11 @@ typedef struct {
     uint64_t shared_full;
     // Threads stopped where they were in shared code (divert_locked), rather than diverted.
     uint64_t shared_diversions;
+    // Kicks toward a safe point (x86_shadow_steer): requests that found the thread in translated
+    // code, the single steps (host TF traps) they took on the way, and how many stopped at once.
+    uint64_t kicks;
+    uint64_t kick_steps;
+    uint64_t kick_stops_at_once;
     uint64_t hybrid_native_pages;
     uint64_t hybrid_shadow_pages;
     uint64_t hybrid_fs_rejects;
@@ -553,6 +599,16 @@ typedef struct {
 // whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns
 // 0.
 int x86_shadow_divert_threads(X86ShadowSpace *engine);
+
+// --debug shadow-trap-sites=SECONDS (engine/shadow/switches.c): the engine counts, per guest
+// RIP, each way out of translated code that is not a system call or a branch: traps (the
+// instruction policy's, the system instructions', stale checked code), the safe points kicks
+// stopped threads at, write-watch faults and the guest's faults. This prints the counts, most
+// first, with the counters of kicks and steps, to stderr; with SECONDS above 0, the engine also prints
+// them every SECONDS from its trap path, and the host may call it at system calls (x86_shadow_trap_sites_due).
+void x86_shadow_print_trap_sites(X86ShadowSpace *engine);
+// Prints them when SECONDS have gone by since the last time. Not for a signal handler.
+void x86_shadow_trap_sites_due(X86ShadowSpace *engine);
 
 X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine);
 // Writes the statistics as one line to stderr, starting with "vmia-x86-shadow: stats ".

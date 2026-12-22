@@ -10,12 +10,6 @@
 
 enum { NOMMU_PAGE = 4096 };
 
-struct NommuHighBand {
-    uint64_t base;
-    GuestPaged paged;
-    void *tables;
-};
-
 static NommuSpace *space_of(const MmSpace *view) { return view->context; }
 
 static unsigned page_access(unsigned access) {
@@ -31,37 +25,26 @@ static uint64_t high_band_bytes(const NommuSpace *space) {
     return UINT64_C(1) << space->config->high_band_shift;
 }
 
-static GuestPaged *band_for(NommuSpace *space, uint64_t guest, int create, uint64_t *base) {
-    const NommuSpaceConfig *cfg = space->config;
-    if (guest < cfg->low_bytes) {
+// The window that holds `guest`, and where it starts: the low window, or a band (made where there is
+// none and `create`; else NULL). *band is the band, NULL for the low window.
+static GuestPaged *window_for(NommuSpace *space, uint64_t guest, int create, uint64_t *base,
+                              GuestPagedBand **band) {
+    *band = NULL;
+    if (guest < space->config->low_bytes) {
         *base = 0;
         return &space->paged;
     }
-    uint64_t band_size = high_band_bytes(space);
-    uint64_t band_base = guest & ~(band_size - 1);
-    for (size_t i = 0; i < space->high_band_count; ++i) {
-        if (space->high_bands[i].base == band_base) {
-            *base = band_base;
-            return &space->high_bands[i].paged;
-        }
-    }
-    if (!create) return NULL;
-    if (space->high_band_count == space->high_band_capacity) {
-        size_t cap = space->high_band_capacity ? space->high_band_capacity * 2 : 4;
-        NommuHighBand *grown = realloc(space->high_bands, cap * sizeof(*grown));
-        if (!grown) return NULL;
-        space->high_bands = grown;
-        space->high_band_capacity = cap;
-    }
-    size_t tbytes = guest_paged_table_bytes(cfg->chunk_shift, band_size);
-    void *tables = calloc(1, tbytes);
-    if (!tables) return NULL;
-    NommuHighBand *band = &space->high_bands[space->high_band_count++];
-    band->base = band_base;
-    band->tables = tables;
-    guest_paged_init(&band->paged, cfg->chunks, cfg->chunk_shift, band_size, tables);
-    *base = band_base;
-    return &band->paged;
+    GuestPagedBand *found = create ? guest_paged_bands_make(&space->bands, guest)
+                                   : guest_paged_bands_find(&space->bands, guest);
+    if (!found) return NULL;
+    *base = guest_paged_band_base(&space->bands, found);
+    *band = found;
+    return &found->paged;
+}
+
+static GuestPaged *band_for(NommuSpace *space, uint64_t guest, int create, uint64_t *base) {
+    GuestPagedBand *band;
+    return window_for(space, guest, create, base, &band);
 }
 
 static const GuestWindow *high_window_cb(const GuestWindow *window, uint64_t guest, uint64_t *base) {
@@ -84,13 +67,22 @@ static uint64_t band_piece(const NommuSpace *space, uint64_t at, uint64_t remain
     return remaining < avail ? remaining : avail;
 }
 
+// A band nothing is mapped in any more goes (core/mm/guest_paged_bands.h).
+static void settle(NommuSpace *space, GuestPagedBand *band) {
+    if (band) guest_paged_bands_settle(&space->bands, band);
+}
+
 static int paged_map(NommuSpace *space, uint64_t start, uint64_t size, unsigned access) {
     for (uint64_t done = 0; done < size;) {
         uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
-        GuestPaged *band = band_for(space, at, 1, &base);
-        if (!band) return -LINUX_ENOMEM;
-        int error = guest_paged_map(band, at - base, piece, access);
-        if (error) return error;
+        GuestPagedBand *band;
+        GuestPaged *window = window_for(space, at, 1, &base, &band);
+        if (!window) return -LINUX_ENOMEM;
+        int error = guest_paged_map(window, at - base, piece, access);
+        if (error) {
+            settle(space, band);
+            return error;
+        }
         done += piece;
     }
     return 0;
@@ -99,10 +91,14 @@ static int paged_map(NommuSpace *space, uint64_t start, uint64_t size, unsigned 
 static int paged_map_bytes(NommuSpace *space, uint64_t start, uint64_t size, unsigned access, uintptr_t bytes) {
     for (uint64_t done = 0; done < size;) {
         uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
-        GuestPaged *band = band_for(space, at, 1, &base);
-        if (!band) return -LINUX_ENOMEM;
-        int error = guest_paged_map_bytes(band, at - base, piece, access, bytes + (uintptr_t)done);
-        if (error) return error;
+        GuestPagedBand *band;
+        GuestPaged *window = window_for(space, at, 1, &base, &band);
+        if (!window) return -LINUX_ENOMEM;
+        int error = guest_paged_map_bytes(window, at - base, piece, access, bytes + (uintptr_t)done);
+        if (error) {
+            settle(space, band);
+            return error;
+        }
         done += piece;
     }
     return 0;
@@ -111,10 +107,42 @@ static int paged_map_bytes(NommuSpace *space, uint64_t start, uint64_t size, uns
 static void paged_unmap(NommuSpace *space, uint64_t start, uint64_t size) {
     for (uint64_t done = 0; done < size;) {
         uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
-        GuestPaged *band = band_for(space, at, 0, &base);
-        if (band) guest_paged_unmap(band, at - base, piece);
+        GuestPagedBand *band;
+        GuestPaged *window = window_for(space, at, 0, &base, &band);
+        if (window) guest_paged_unmap(window, at - base, piece);
+        settle(space, band);
         done += piece;
     }
+}
+
+// An inaccessible reservation: private anonymous memory that allows nothing. Its pages are left
+// unmapped in the tables (a band of the address space is made only once something in it is mapped
+// accessible or holds bytes), so that a reservation of a terabyte (V8's sandbox) costs nothing. A
+// page of a mapping (core's regions) that the tables do not have mapped is such a page: zeroes,
+// inaccessible. What was mapped there before goes, as with any new mapping.
+static int map_anonymous(NommuSpace *space, uint64_t start, uint64_t size, unsigned bits) {
+    if (bits) return paged_map(space, start, size, bits);
+    paged_unmap(space, start, size);
+    return 0;
+}
+
+// The pages of [start, start + size) (part of mappings) left out of the tables (map_anonymous) are
+// mapped there with `bits`, as the mapping's pages the tables have. 0 or -ENOMEM, with nothing
+// changed in the piece that failed.
+static int paged_bring_in(NommuSpace *space, uint64_t start, uint64_t size, unsigned bits) {
+    for (uint64_t done = 0; done < size;) {
+        uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
+        GuestPagedBand *band;
+        GuestPaged *window = window_for(space, at, 1, &base, &band);
+        if (!window) return -LINUX_ENOMEM;
+        int error = guest_paged_map_unmapped(window, at - base, piece, bits);
+        if (error) {
+            settle(space, band);
+            return error;
+        }
+        done += piece;
+    }
+    return 0;
 }
 
 static void paged_protect(NommuSpace *space, uint64_t start, uint64_t size, unsigned access) {
@@ -139,15 +167,40 @@ static int paged_zero(NommuSpace *space, uint64_t start, uint64_t size) {
     return 0;
 }
 
+// Whether a page of [start, start + size) of `window` is mapped.
+static int any_mapped(const GuestPaged *window, uint64_t start, uint64_t size) {
+    for (uint64_t page = start / NOMMU_PAGE; page < (start + size) / NOMMU_PAGE; ++page)
+        if (window->pages[page]) return 1;
+    return 0;
+}
+
+// The child's [start, start + size), just mapped as the parent's region is (MmHost.copy), holds what
+// the parent's does. Where the parent has nothing in its tables (an inaccessible reservation it never
+// made accessible) the child has nothing either; where it has pages the child left out, the child
+// maps them too, inaccessible as its mapping is, for their bytes.
 static int paged_fork(NommuSpace *child, NommuSpace *parent, uint64_t start, uint64_t size) {
     for (uint64_t done = 0; done < size;) {
         uint64_t at = start + done, piece = band_piece(parent, at, size - done), cb = 0, pb = 0;
         GuestPaged *pband = band_for(parent, at, 0, &pb);
-        GuestPaged *cband = band_for(child, at, 1, &cb);
+        if (!pband || !any_mapped(pband, at - pb, piece)) {
+            done += piece;
+            continue;
+        }
+        GuestPagedBand *band;
+        GuestPaged *cband = window_for(child, at, 1, &cb, &band);
         if (!cband) return -LINUX_ENOMEM;
-        if (pband) {
-            int error = guest_paged_fork(cband, pband, at - cb, piece);
-            if (error) return error;
+        int error = 0;
+        for (uint64_t page = (at - pb) / NOMMU_PAGE; !error && page < (at - pb + piece) / NOMMU_PAGE;) {
+            uint64_t run = page;
+            while (run < (at - pb + piece) / NOMMU_PAGE && pband->pages[run] && !cband->pages[run]) ++run;
+            if (run > page)
+                error = guest_paged_map(cband, page * NOMMU_PAGE, (run - page) * NOMMU_PAGE, 0);
+            page = run > page ? run : page + 1;
+        }
+        if (!error) error = guest_paged_fork(cband, pband, at - cb, piece);
+        if (error) {
+            settle(child, band);
+            return error;
         }
         done += piece;
     }
@@ -158,11 +211,18 @@ static int paged_share(NommuSpace *child, NommuSpace *parent, uint64_t start, ui
     for (uint64_t done = 0; done < size;) {
         uint64_t at = start + done, piece = band_piece(parent, at, size - done), cb = 0, pb = 0;
         GuestPaged *pband = band_for(parent, at, 0, &pb);
-        GuestPaged *cband = band_for(child, at, 1, &cb);
-        if (!pband) return -LINUX_EFAULT;
+        GuestPagedBand *band;
+        GuestPaged *cband = window_for(child, at, 1, &cb, &band);
+        if (!pband) {
+            settle(child, band);
+            return -LINUX_EFAULT;
+        }
         if (!cband) return -LINUX_ENOMEM;
         int error = guest_paged_share(cband, pband, at - cb, piece, access);
-        if (error) return error;
+        if (error) {
+            settle(child, band);
+            return error;
+        }
         done += piece;
     }
     return 0;
@@ -208,15 +268,23 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
     MmSource kept;
-    if (source && !source->contents && !(flags & MM_SHARED) && !nommu_file_source(source->host_file, &kept))
-        source = &kept;
+    if (source && !source->contents && !(flags & MM_SHARED)) {
+        if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE && source->host_file >= 0) {
+            WasmObject *object = wasm_object(source->host_file);
+            kept = (MmSource){.host_file = -1, .contents = object->bytes, .length = object->capacity, .lasting = 1};
+            source = &kept;
+        } else if (!nommu_file_source(source->host_file, &kept)) {
+            source = &kept;
+        }
+    }
     if (source && !source->contents) return -LINUX_ENODEV;
     if (source && (flags & MM_SHARED)) {
         if (!source->shared_no_write) return -LINUX_ENODEV;
         if (access & GUEST_WRITE) return -LINUX_EACCES;
     }
     unsigned kind = !source && (flags & MM_SHARED) ? GUEST_PAGED_SHARED : 0;
-    int error = paged_map(space, start, size, page_access(access) | kind);
+    int error = !source && !kind && !access ? map_anonymous(space, start, size, 0)
+                                            : paged_map(space, start, size, page_access(access) | kind);
     if (error) return error;
     changed(view, start, size);
     if (source && offset < source->length) {
@@ -237,9 +305,16 @@ static int host_unmap(const MmSpace *view, uint64_t start, uint64_t size) {
     return 0;
 }
 
+// What a reservation left out of the tables (map_anonymous) has: they get it once it allows
+// anything. Taking access away leaves it out.
 static int host_protect(const MmSpace *view, uint64_t start, uint64_t size, unsigned access) {
+    NommuSpace *space = space_of(view);
+    if (access) {
+        int error = paged_bring_in(space, start, size, 0);
+        if (error) return error;
+    }
     if (access & GUEST_WRITE) changed(view, start, size);
-    paged_protect(space_of(view), start, size, page_access(access));
+    paged_protect(space, start, size, page_access(access));
     return 0;
 }
 
@@ -271,16 +346,92 @@ static int host_share(const MmSpace *view, uint64_t start, uint64_t size, unsign
     return paged_share(space_of(view), space_of(from), start, size, page_access(access));
 }
 
+// Whether the bytes of [start, start + size) of `window`, within one chunk, are the chunk of zeroes:
+// nothing to copy (memory never written; not a page apart, or one whose bytes are still to come in,
+// GUEST_WINDOW_PAGE_LAZY, which a read brings in).
+static int zero_piece(const GuestPaged *window, uint64_t start, uint64_t size) {
+    if (window->slot[start >> window->view.shift] != window->host->zero) return 0;
+    for (uint64_t page = start / NOMMU_PAGE; page < (start + size) / NOMMU_PAGE; ++page)
+        if (window->pages[page] & (GUEST_WINDOW_PAGE_APART | GUEST_WINDOW_PAGE_LAZY)) return 0;
+    return 1;
+}
+
+// The bytes of the pages of [old, old + size) that the tables have go to the same places of
+// [to, to + size), which does not overlap it, a chunk at a time (never more than that on the host's
+// heap: a move may be of terabytes), skipping what reads as zeroes. With `bring`, the destination is
+// part of a reservation (map_anonymous) and its pages are mapped first, inaccessible, only where the
+// old ones are in the tables, so that what was left out stays out. 0, or -ENOMEM with the
+// destination's pages that `bring` mapped still mapped (the caller unmaps the destination).
+static int move_bytes(NommuSpace *space, uint64_t old, uint64_t to, uint64_t size, int bring) {
+    uint64_t chunk = UINT64_C(1) << space->config->chunk_shift;
+    unsigned char *buffer = NULL;
+    int error = 0;
+    for (uint64_t done = 0; !error && done < size;) {
+        uint64_t at = old + done, piece = band_piece(space, at, size - done), base = 0;
+        const GuestPaged *window = band_for(space, at, 0, &base);
+        if (!window) {
+            done += piece;
+            continue;
+        }
+        uint64_t first = (at - base) / NOMMU_PAGE, end = first + piece / NOMMU_PAGE;
+        for (uint64_t page = first; !error && page < end;) {
+            if (!window->pages[page]) {
+                ++page;
+                continue;
+            }
+            uint64_t run = page;
+            while (run < end && window->pages[run]) ++run;
+            uint64_t from = base + page * NOMMU_PAGE, length = (run - page) * NOMMU_PAGE;
+            uint64_t into = to + (from - old);
+            if (bring) error = paged_map(space, into, length, 0);
+            for (uint64_t moved = 0; !error && moved < length;) {
+                uint64_t part = chunk - ((from + moved) & (chunk - 1));
+                if (part > length - moved) part = length - moved;
+                if (!zero_piece(window, from + moved - base, part)) {
+                    if (!buffer && !(buffer = malloc((size_t)chunk))) {
+                        error = -LINUX_ENOMEM;
+                        break;
+                    }
+                    guest_memory_read(&space->memory, from + moved, buffer, (size_t)part);
+                    guest_memory_write(&space->memory, into + moved, buffer, (size_t)part);
+                }
+                moved += part;
+            }
+            page = run;
+        }
+        done += piece;
+    }
+    free(buffer);
+    return error;
+}
+
 static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                      unsigned flags) {
     NommuSpace *space = space_of(view);
     uint64_t obase = 0;
+    uint64_t kept = old_size < new_size ? old_size : new_size;
     GuestPaged *oband = band_for(space, old, 0, &obase);
-    if (!oband) return -LINUX_EFAULT;
+    if (!oband || !(oband->pages[(old - obase) / NOMMU_PAGE] & (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE |
+                                                              GUEST_PAGED_SHARED))) {
+        // Private memory that allows nothing: a reservation, which the tables may have left out
+        // (map_anonymous), all of it or but the pages that hold bytes. Those pages move; the rest
+        // stays out of the tables, at the new place too, however large the reservation.
+        changed(view, old, old_size);
+        changed(view, to, new_size);
+        if (to == old) return 0; // grown in place: the new part is left out too
+        map_anonymous(space, to, new_size, 0);
+        int error = move_bytes(space, old, to, kept, 1);
+        if (error) {
+            paged_unmap(space, to, new_size);
+            return error;
+        }
+        if (flags & MM_KEEP_OLD) return paged_zero(space, old, old_size);
+        paged_unmap(space, old, old_size);
+        return 0;
+    }
     uint8_t first = oband->pages[(old - obase) / NOMMU_PAGE];
     unsigned access = first & (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE);
     unsigned kind = first & GUEST_PAGED_SHARED;
-    uint64_t kept = old_size < new_size ? old_size : new_size;
     changed(view, old, old_size);
     changed(view, to, new_size);
     uintptr_t bytes = kind ? guest_window_paged_host(&space->paged.view, old) : 0;
@@ -314,23 +465,75 @@ static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint6
             guest_paged_unmap(band, to - tbase, new_size);
         if (error) return error;
         if (flags & MM_KEEP_OLD) return guest_paged_zero(band, old - obase, old_size);
-        guest_paged_unmap(band, old - obase, old_size);
+        paged_unmap(space, old, old_size);
         return 0;
     }
     int error = paged_map(space, to, new_size, access | kind);
-    if (error) return error;
-    unsigned char *tmp = kept ? malloc((size_t)kept) : NULL;
-    if (kept && !tmp) {
+    if (!error) error = move_bytes(space, old, to, kept, 0);
+    if (error) {
         paged_unmap(space, to, new_size);
-        return -LINUX_ENOMEM;
-    }
-    if (kept) {
-        guest_memory_read(&space->memory, old, tmp, (size_t)kept);
-        guest_memory_write(&space->memory, to, tmp, (size_t)kept);
-        free(tmp);
+        return error;
     }
     if (flags & MM_KEEP_OLD) return paged_zero(space, old, old_size);
     paged_unmap(space, old, old_size);
+    return 0;
+}
+
+static int host_untouched(const MmSpace *view, uint64_t start, uint64_t size, unsigned char *map) {
+    NommuSpace *space = space_of(view);
+    const uint64_t low_bytes = space->config->low_bytes;
+    const uint64_t band_size = UINT64_C(1) << space->config->high_band_shift;
+    const unsigned chunk_shift = space->config->chunk_shift;
+    uint64_t offset = 0;
+    while (offset < size) {
+        uint64_t guest = start + offset;
+        uint64_t base = 0;
+        GuestPaged *gp = band_for(space, guest, 0, &base);
+        uint64_t span_end = (guest < low_bytes) ? low_bytes : ((guest & ~(band_size - 1)) + band_size);
+        uint64_t step = span_end - guest;
+        if (step > size - offset) step = size - offset;
+        uint64_t pages = step >> GUEST_WINDOW_PAGE_SHIFT;
+        uint64_t out_i = offset >> GUEST_WINDOW_PAGE_SHIFT;
+        if (!gp) {
+            memset(map + out_i, 1, (size_t)pages);
+        } else {
+            uint64_t rel = guest - base;
+            uintptr_t zero = gp->host->zero;
+            for (uint64_t i = 0; i < pages; ++i) {
+                uint64_t a = rel + (i << GUEST_WINDOW_PAGE_SHIFT);
+                uintptr_t slot = gp->slot[a >> chunk_shift];
+                uint8_t fl = gp->pages[a >> GUEST_WINDOW_PAGE_SHIFT];
+                map[out_i + i] = ((slot == 0 || slot == zero) && !(fl & (GUEST_WINDOW_PAGE_APART | GUEST_WINDOW_PAGE_LAZY))) ? 1 : 0;
+            }
+        }
+        offset += step;
+    }
+    return 0;
+}
+
+// MmHost.held: the first run of pages of [start, start + size) in the tables (an inaccessible
+// reservation's pages are not, map_anonymous, but for those used before it went PROT_NONE). A piece
+// with no band is skipped whole: a terabyte reservation of which a page was used costs a lookup per
+// band of it.
+static int host_held(const MmSpace *view, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    NommuSpace *space = space_of(view);
+    uint64_t begun = 0, run = 0;
+    for (uint64_t done = 0; done < size;) {
+        uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
+        const GuestPaged *window = band_for(space, at, 0, &base);
+        for (uint64_t page = 0; window && page < piece; page += NOMMU_PAGE) {
+            if (window->pages[(at - base + page) / NOMMU_PAGE]) {
+                if (!run) begun = at + page;
+                run += NOMMU_PAGE;
+            } else if (run) {
+                break;
+            }
+        }
+        if (run && (!window || run < at + piece - begun)) break; // the run ended in this piece
+        done += piece;
+    }
+    *first = run ? begun : start;
+    *length = run;
     return 0;
 }
 
@@ -342,6 +545,8 @@ static const MmHost nommu_mm_host = {
     .move = host_move,
     .share = host_share,
     .copy = host_copy,
+    .untouched = host_untouched,
+    .held = host_held,
     .file_granule = NOMMU_PAGE,
     .reads_in_place = 1,
     .file_keep = nommu_file_keep,
@@ -349,16 +554,7 @@ static const MmHost nommu_mm_host = {
     .unwritten = nommu_file_unwritten,
 };
 
-static void clear_high_bands(NommuSpace *space) {
-    for (size_t i = 0; i < space->high_band_count; ++i) {
-        guest_paged_clear(&space->high_bands[i].paged);
-        free(space->high_bands[i].tables);
-    }
-    free(space->high_bands);
-    space->high_bands = NULL;
-    space->high_band_count = 0;
-    space->high_band_capacity = 0;
-}
+static void clear_high_bands(NommuSpace *space) { guest_paged_bands_clear(&space->bands); }
 
 int nommu_space_init(NommuSpace *space, const NommuSpaceConfig *config, size_t page_size) {
     *space = (NommuSpace){0};
@@ -368,6 +564,7 @@ int nommu_space_init(NommuSpace *space, const NommuSpaceConfig *config, size_t p
     space->config = config;
     space->tables = tables;
     guest_paged_init(&space->paged, config->chunks, config->chunk_shift, config->low_bytes, tables);
+    guest_paged_bands_init(&space->bands, config->chunks, config->chunk_shift, config->high_band_shift);
     space->paged.view.high_window = high_window_cb;
     space->paged.high_paged = high_paged_cb;
     space->memory = (GuestMemory){.page_size = page_size, .window = &space->paged.view, .paged = &space->paged};
@@ -384,31 +581,31 @@ void nommu_space_enable_64bit(NommuSpace *space) {
 int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t *base,
                                const uintptr_t **load, const uintptr_t **store) {
     if (!space || !space->config || guest < space->config->low_bytes) return 0;
-    uint64_t band_base = guest & ~(high_band_bytes(space) - 1);
-    for (size_t i = 0; i < space->high_band_count; ++i) {
-        if (space->high_bands[i].base == band_base) {
-            if (base) *base = band_base;
-            if (load) *load = space->high_bands[i].paged.view.load;
-            if (store) *store = space->high_bands[i].paged.view.store;
-            return 1;
-        }
-    }
-    return 0;
+    const GuestPagedBand *band = guest_paged_bands_find(&space->bands, guest);
+    if (!band) return 0;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
+    if (load) *load = band->paged.view.load;
+    if (store) *store = band->paged.view.store;
+    return 1;
 }
+
+size_t nommu_space_high_band_count(const NommuSpace *space) { return space ? guest_paged_bands_count(&space->bands) : 0; }
 
 int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *base,
                              const uintptr_t **load, const uintptr_t **store) {
-    if (!space || index >= space->high_band_count) return 0;
-    if (base) *base = space->high_bands[index].base;
-    if (load) *load = space->high_bands[index].paged.view.load;
-    if (store) *store = space->high_bands[index].paged.view.store;
+    const GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;
+    if (!band) return 0;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
+    if (load) *load = band->paged.view.load;
+    if (store) *store = band->paged.view.store;
     return 1;
 }
 
 GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base) {
-    if (!space || index >= space->high_band_count) return NULL;
-    if (base) *base = space->high_bands[index].base;
-    return &space->high_bands[index].paged;
+    GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;
+    if (!band) return NULL;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
+    return &band->paged;
 }
 
 MmSpace nommu_space_view(NommuSpace *space) {
@@ -447,6 +644,7 @@ void nommu_space_reset(NommuSpace *space) {
 static void free_window_tables(NommuSpace *space) {
     const NommuSpaceConfig *cfg = space->config;
     void *tables = space->tables;
+    guest_paged_destroy(&space->paged);
     if (cfg && cfg->free_tables) {
         cfg->free_tables(tables, guest_paged_table_bytes(cfg->chunk_shift, cfg->low_bytes));
     } else {

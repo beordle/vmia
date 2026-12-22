@@ -90,7 +90,9 @@
 #include "core/instance/launch.h"
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
+#include "wasm32_guest.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/snapshot_lazy.h"
@@ -129,7 +131,6 @@
 #define LINUX_ISA_TRANSLATOR aarch64_isa_translator
 #else
 #include "../abi/x86_64/context.h"
-#include "../abi/x86_64/unmap_exit.h"
 #include "arch/ir/emit_x86_64.h"
 #include "worker/cross_aarch64_elf.h"
 #define LINUX_GUEST_MACHINE GUEST_X86_64
@@ -178,6 +179,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/task.h"
 #include "core/task/timer.h"
+#include "abi/x86_64/user_desc.h"
 #include "core/task/vdso.h"
 #include "../core/fs/builtin.h"
 #include "../host/posix/dir_fs.h"
@@ -265,6 +267,12 @@ static WorkerThread *task_thread(KernelTask *task) {
 
 struct WorkerVfork;
 
+typedef struct LinuxSnapshotMapping {
+    struct LinuxSnapshotMapping *next;
+    KernelObjectId object;
+    char path[];
+} LinuxSnapshotMapping;
+
 // One guest process the worker runs, and what is its own: its kernel process, its memory, its
 // descriptors and file state, its threads, its part in the host's signals. Everything else of the
 // worker (`worker`, below) is the instance's, which all of its guest processes share. A worker
@@ -319,6 +327,7 @@ typedef struct WorkerProcess {
     // thread's exit call gave it, unless an end with a status was asked for (kernel_process_ending).
     int ended;
     int exit_code;
+    LinuxSnapshotMapping *snapshot_mappings; // read-only shared host file mappings by object id
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -363,6 +372,8 @@ static struct {
     char cpu_features[1024];
     PosixControlName control_name; // --name, until the broker has it (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (HostTask.test_handle) answers
+    int attach_kick;       // --debug attach-kick: each guest thread is kicked once attached (run_on_dispatch_stack)
+    WorkerProcess *restoring_process; // active target during kernel_snapshot_restore for mapped_file_handle
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
     uint32_t host_terminal;
@@ -425,7 +436,10 @@ typedef struct WorkerVfork {
 static WorkerVfork *vfork_child(KernelProcess *process) { return (WorkerVfork *)kernel_vfork_child(process); }
 
 // The descriptors of the process `task` runs for (KernelProcess.files: a vfork child's own).
-static GuestFdTable *files_of(const KernelTask *task) { return kernel_process_fds(task->process); }
+// The task's descriptors: a thread made without CLONE_FILES has a table of its own, and so does
+// a process its fork made (core/task/sys_task.h, kernel_task_files), as Linux's files_struct is the
+// task's.
+static GuestFdTable *files_of(const KernelTask *task) { return kernel_task_files(task)->table; }
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -489,6 +503,37 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 #endif
 }
 
+static void free_snapshot_mappings(WorkerProcess *self) {
+    while (self->snapshot_mappings) {
+        LinuxSnapshotMapping *next = self->snapshot_mappings->next;
+        free(self->snapshot_mappings);
+        self->snapshot_mappings = next;
+    }
+}
+
+static void remember_snapshot_mapping(WorkerProcess *self, const GuestFdResource *file, KernelObjectId object) {
+    if (!self || !kernel_object_valid(object) || !self->space.memory.objects) return;
+    LinuxSnapshotMapping **entry = &self->snapshot_mappings;
+    while (*entry) {
+        LinuxSnapshotMapping *mapping = *entry;
+        if (kernel_object_same(mapping->object, object)) return;
+        if (!kernel_object_live(self->space.memory.objects, mapping->object)) {
+            *entry = mapping->next;
+            free(mapping);
+        } else {
+            entry = &mapping->next;
+        }
+    }
+    char path[KERNEL_PATH_MAX];
+    if (kernel_files_describe_file(&self->kernel_files, file, path, sizeof(path))) return;
+    size_t length = strlen(path) + 1;
+    LinuxSnapshotMapping *mapping = malloc(sizeof(*mapping) + length);
+    if (!mapping) return;
+    *mapping = (LinuxSnapshotMapping){.next = self->snapshot_mappings, .object = object};
+    memcpy(mapping->path, path, length);
+    self->snapshot_mappings = mapping;
+}
+
 // mmap of open file `file` (args[4], its descriptor, unused here).
 static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6],
                              GuestMapping mapping) {
@@ -531,11 +576,20 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         source.host_file = handle;
         source.object = kernel_object_tmpfs_key(identity);
     } else if (source.host_file >= 0 && shared && host->ops->stat && !host->ops->stat(host->metadata, &status)) {
+        int acc = fcntl((int)source.host_file, F_GETFL);
+        if (acc >= 0 && (acc & O_ACCMODE) == O_RDONLY) {
+            if (args[2] & PROT_WRITE) return -LINUX_EACCES;
+            source.shared_no_write = 1;
+        } else {
+            source.writable = 1;
+        }
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
+    if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
+        remember_snapshot_mapping(self, file, kernel_object_lookup(self->space.memory.objects, &source.object));
     return address;
 }
 
@@ -641,7 +695,7 @@ static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart
         return files_error;
     }
     if (darwin_thread) child->task.darwin = *darwin_thread;
-    int32_t tid = kernel_ptable_add_thread(processes(), parent->process->pid, 0);
+    int32_t tid = kernel_ptable_add_thread(processes(), parent->process->pid, 0, 0);
     if (tid < 0) {
         kernel_task_release(&child->task);
         free(child);
@@ -1063,18 +1117,20 @@ static int64_t fork_inprocess(KernelTask *task, const KernelCloneArgs *request, 
 static int64_t exec_inprocess(KernelTask *task, LinuxPreparedProgram *prepared);
 static void end_alone_process(struct WorkerProcess *self);
 static WorkerProcess *make_process(void);
+static void program_installed(WorkerProcess *self, const LinuxProgram *start);
 static const KernelInprocessOps inprocess_ops;
 static void set_process_info(WorkerProcess *self);
 
 // linux_process_fork for guest process `pid`, which `task` forks.
 static pid_t fork_child(KernelTask *task, int32_t pid, uint64_t flags) {
     // The instance's holders of the files the child inherits count it first:
-    // those of the process the task runs for, which is a vfork child's when one becomes a process;
-    // and the holders of the objects its memory maps (core/instance/object.h).
+    // those of the process the task runs for, which is a vfork child's when one becomes a process,
+    // and the task's own when it has them (kernel_task_fork_prepare_files); and the holders of the
+    // objects its memory maps (core/instance/object.h).
     KernelFiles *files = task->process->files;
     const GuestMemory *memory = task->process->memory;
-    int prepared = kernel_files_fork_prepare(files, pid, 0);
-    if (!prepared && (prepared = kernel_objects_fork(memory, pid, 0))) kernel_files_fork_prepare(files, pid, 1);
+    int prepared = kernel_task_fork_prepare_files(task, pid, 0);
+    if (!prepared && (prepared = kernel_objects_fork(memory, pid, 0))) kernel_task_fork_prepare_files(task, pid, 1);
     if (prepared < 0) {
         errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
         return -1;
@@ -1082,7 +1138,7 @@ static pid_t fork_child(KernelTask *task, int32_t pid, uint64_t flags) {
     pid_t host = linux_process_fork(&worker.process_host, files, task, pid, flags);
     if (host < 0) {
         int error = errno;
-        kernel_files_fork_prepare(files, pid, 1);
+        kernel_task_fork_prepare_files(task, pid, 1);
         kernel_objects_fork(memory, pid, 1);
         errno = error;
     }
@@ -1121,7 +1177,21 @@ static void receive_signals(KernelProcess *process) {
 static void authorize_serial_ports(const RunSpec *spec);
 static const char *translation_cache(const RunSpec *spec, char *out, size_t size);
 
+// RLIMIT_NOFILE as this process had it from its caller, before the broker raises its own (a
+// native child inherits its parent's): what the instance's processes start with, at most what a
+// descriptor table holds (fs.nr_open).
+static void caller_nofile(uint64_t out[2]) {
+    struct rlimit files;
+    out[0] = GUEST_FD_DEFAULT_SOFT;
+    out[1] = GUEST_FD_DEFAULT_HARD;
+    if (getrlimit(RLIMIT_NOFILE, &files)) return;
+    out[1] = files.rlim_max == RLIM_INFINITY || files.rlim_max > GUEST_FD_LIMIT ? GUEST_FD_LIMIT : files.rlim_max;
+    out[0] = files.rlim_cur == RLIM_INFINITY || files.rlim_cur > out[1] ? out[1] : files.rlim_cur;
+}
+
 static void open_instance(WorkerProcess *self) {
+    uint64_t nofile[2];
+    caller_nofile(nofile);
     KernelRecording *recording = NULL;
     if (worker.spec->record) {
         int output;
@@ -1142,7 +1212,9 @@ static void open_instance(WorkerProcess *self) {
     authorize_serial_ports(worker.spec);
     // The broker's, which names the files there (host/linux/broker.h, linux_broker_cache).
     char kept[KERNEL_PATH_MAX];
-    linux_broker_set_translation_cache(translation_cache(worker.spec, kept, sizeof(kept)));
+    const char *budget = debug_option("translation-cache-limit");
+    linux_broker_set_translation_cache(translation_cache(worker.spec, kept, sizeof(kept)),
+                                       budget ? strtoull(budget, NULL, 0) : 0);
     if (!worker.multi) {
         const RunSpec *spec = worker.spec;
         linux_broker_set_serials(&worker.serial);
@@ -1160,9 +1232,11 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
+    kernel_ptable_set_nofile(processes(), nofile[0], nofile[1]);
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
+    kernel_host_ready_set_poll_many(&worker.instance.host_ready, host_events_poll_ready_many);
     if (worker.multi) {
         linux_broker_start_inprocess(&worker.instance.instance, worker.spec->egress, linux_signals_stop_host);
     } else {
@@ -1210,6 +1284,38 @@ static void *thread_main(void *argument) {
     return NULL;
 }
 
+// CLONE_SETTLS (Linux's copy_thread): x86-64's TLS is FS's base, below TASK_SIZE_MAX (else
+// EPERM); an IA-32 process's names a struct user_desc, which the new thread's TLS entry is set
+// from (*ia32 then, and *desc read and checked: EFAULT, EINVAL), as do_set_thread_area sets the
+// child's. A vfork child's, which runs on its parent's thread, is not taken (refactor/57-ia32.md).
+#if !defined(__aarch64__)
+static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxUserDesc *desc, int *ia32) {
+    *ia32 = 0;
+    if (!(request->flags & KERNEL_CLONE_SETTLS) || self->process.machine != GUEST_X86_64) return 0;
+    if (self->process.abi->machine != GUEST_I386) return request->tls >= self->space.high ? -LINUX_EPERM : 0;
+    if (request->flags & KERNEL_CLONE_VFORK) return 0;
+    if (guest_copy_in(&self->space.memory, request->tls, desc, sizeof(*desc))) return -LINUX_EFAULT;
+    // Linux's child takes the entry the descriptor names; it allocates none (-1 is EINVAL). The
+    // descriptor is one set_thread_area takes (x86_shadow_tls_area): Linux's tls_desc_okay.
+    if (desc->entry < 12 || desc->entry > 14 || !x86_user_desc_tls_okay(desc->base, desc->limit, desc->flags))
+        return -LINUX_EINVAL;
+    *ia32 = 1;
+    return 0;
+}
+
+// Sets the new thread's IA-32 TLS entry clone_tls read and checked.
+static void clone_tls_apply(LinuxGuestThread *thread, LinuxUserDesc *desc) { worker.engine->tls_area(thread, 1, desc); }
+#else
+// An AArch64 guest's TLS is the register the clone sets; it has no IA-32 entries.
+static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxUserDesc *desc, int *ia32) {
+    (void)self, (void)request, (void)desc;
+    *ia32 = 0;
+    return 0;
+}
+
+static void clone_tls_apply(LinuxGuestThread *thread, LinuxUserDesc *desc) { (void)thread, (void)desc; }
+#endif
+
 // A thread of this process (HostTask.clone_thread, with KernelCloneArgs and the guest tid): a host
 // thread that starts in a copy of the caller's guest state, whose host tid it returns. It waits for the process lock, which the caller holds
 // until its clone call is done, before it runs guest code.
@@ -1217,15 +1323,17 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
                                .child_tid = args[3], .tls = args[4]};
     WorkerProcess *self = worker_process(worker_thread(parent)->task.process);
-    if (self->process.machine == GUEST_X86_64 && (request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self->space.high)
-        return -LINUX_EPERM;
+    LinuxUserDesc tls;
+    int ia32_tls = 0;
+    int tls_error = clone_tls(self, &request, &tls, &ia32_tls);
+    if (tls_error) return tls_error;
     // Sharing files or fs state across distinct guest processes requires the
     // in-process table. A host fork would silently give the child a copy.
     if (!worker.multi && (request.flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) &&
         !(request.flags & KERNEL_CLONE_VM)) return -LINUX_EOPNOTSUPP;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
-    child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
+    child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS && !ia32_tls ? request.tls : parent->guest_fs;
     kernel_task_clone(&child->task, &worker_thread(parent)->task, 1);
     int files_error = kernel_task_clone_files(&child->task, &worker_thread(parent)->task, request.flags);
     if (files_error) {
@@ -1238,6 +1346,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
         child->guest.clear_child_tid = request.child_tid;
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
+    if (!error && ia32_tls) clone_tls_apply(&child->guest, &tls); // checked (clone_tls)
     if (error) {
         kernel_task_release(&child->task);
         free(child);
@@ -1279,23 +1388,28 @@ static int64_t start_thread(WorkerThread *child) {
 static void a64_jit_on_root_exit(void);
 #endif
 
+// The instance ends with its first process (host/linux/broker.h), as it exits or as `vmia stop`
+// ends it: what it shared is complete now, and is kept for the next instance
+// (refactor/30-persistent-translations.md). Once: the engines keep it at most once.
+static void keep_translations(void) {
+    linux_shadow_share_keep();
+#if !defined(__aarch64__)
+    a64_jit_on_root_exit();
+#endif
+}
+
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
-    // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
-    if (self->process.pid == 1) {
-        linux_shadow_share_keep();
-#if !defined(__aarch64__)
-        a64_jit_on_root_exit();
-#endif
-    }
+    if (self->process.pid == 1) keep_translations();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     posix_pty_bridge_flush();
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
+    kernel_ptable_exit_begin(processes());
     _exit(status);
 }
 
@@ -1304,10 +1418,13 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     WorkerProcess *self = worker_process(task->process);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    task->exit_code = status;
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
     if (self->live_threads == 1) {
         if (!ends_alone(self)) {
             kernel_lock_release(task);
+            // The process table has the process ending now (kernel_ptable_ending); a test holds it so.
+            posix_snapshot_debug_exit_hold(self->process.instance, self->process.pid);
             exit_process(self, status);
         }
         // The host process goes on: run_thread ends the guest process once the thread is let go of.
@@ -1368,7 +1485,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     child->thread = gettid();
     child->next_running = self->running_vforks;
     self->running_vforks = child;
-    if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
+    if ((request->flags & KERNEL_CLONE_SETTLS) && self->process.abi->machine != GUEST_I386) thread->guest_fs = request->tls;
     thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     if (request->stack) self->process.abi->set_stack_pointer(task->regs, request->stack);
     return 0;
@@ -1489,7 +1606,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     self->live_threads = 1;
     KernelVforkChild *child = kernel_vfork_child(task->process);
     if (child) {
-        kernel_vfork_unshare_files(child);
+        // Its own table already (fork_process made it before the host's fork, where a failure was
+        // the call's): nothing to copy, and nothing that can fail.
+        GuestFdTable *shared;
+        if (kernel_vfork_unshare_files(child, &shared)) fail("cannot copy the descriptors of a fork child");
         guest_fd_table_restore(&self->files, &child->files);
         kernel_files_move(&self->kernel_files, &child->kernel_files, &self->files);
     }
@@ -1505,7 +1625,11 @@ static void become_child_process(KernelTask *task, int32_t pid) {
 #if defined(__aarch64__)
     if (self->process.darwin.active) kernel_darwin_fork(&self->process.darwin);
 #endif
-    kernel_files_after_fork(&self->kernel_files, 1);
+    // Every description the parent prepared for the child is told it is the child's, with the
+    // child's pid: the forking thread's and, if it has its own, the process's, which then go.
+    kernel_files_after_fork_with(&self->kernel_files, kernel_task_files(task), 1);
+    // Linux's child has the forking thread's files: they are the process's now.
+    kernel_task_files_become_process(task, &self->kernel_files, &self->files);
     kernel_host_ready_resume(&worker.instance.host_ready);
     receive_signals(&self->process);
     if (kernel_ptable_needs_child_receiver(processes(), pid) && linux_signals_watch_children(&self->process))
@@ -1523,19 +1647,31 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     WorkerProcess *self = worker_process(task->process);
     KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
                                .child_tid = args[3], .tls = args[4]};
-    if (self->process.machine == GUEST_X86_64 && (request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self->space.high)
-        return -LINUX_EPERM;
+    LinuxUserDesc tls;
+    int ia32_tls = 0;
+    int tls_error = clone_tls(self, &request, &tls, &ia32_tls);
+    if (tls_error) return tls_error;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
     int error = linux_signals_watch_children(task->process);
     if (error) return error;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
     if (worker.multi) return fork_inprocess(task, &request, (int32_t)args[5]);
+    // A vfork child that shares its parent's descriptors (CLONE_FILES) forks a copy of them, made
+    // here so that without memory for it fork fails with ENOMEM (Linux's dup_fd); the new process
+    // keeps it (become_child_process), and this one goes back to the parent's.
+    KernelVforkChild *vforked = kernel_vfork_child(task->process);
+    GuestFdTable *shared = NULL;
+    if (vforked && (error = kernel_vfork_unshare_files(vforked, &shared))) return error;
     pid_t pid = fork_child(task, (int32_t)args[5], request.flags);
-    if (pid < 0) return -errno;
-    if (pid) return pid;
+    if (pid) {
+        int forked = pid < 0 ? -errno : pid;
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
+        return forked;
+    }
     become_child_process(task, (int32_t)args[5]);
     keep_shared_memory(self); // inherited (a vfork child's execve starts with none)
-    if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
+    if (ia32_tls) clone_tls_apply(thread, &tls); // checked before the fork (clone_tls)
+    else if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
     thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0;
     if (request.stack) self->process.abi->set_stack_pointer(task->regs, request.stack);
     return 0;
@@ -1559,6 +1695,7 @@ __attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) 
 __attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(worker_process(task->process), status); }
 __attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
     (void)task;
+    kernel_ptable_exit_begin(processes());
     linux_signals_die(signal);
 }
 
@@ -1605,6 +1742,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         free(child);
         return error;
     }
+    linux_memory_set_ia32(&child->space, worker_process(creator->process)->space.ia32);
     child->space.memory.objects = worker_process(creator->process)->space.memory.objects;
     if (worker.engine->open(&child->space, &child->engine)) {
         linux_memory_destroy(&child->space);
@@ -1651,10 +1789,7 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program,
                                       &worker.cpu_aux, &first->start_program);
     if (!error) {
-        if (self->process.machine == GUEST_AARCH64)
-            self->process.vdso_sigreturn =
-                first->start_program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){first->start_program.vdso}).value
-                                          : 0;
+        program_installed(self, &first->start_program);
 #if defined(__aarch64__)
         (void)kernel_darwin_activate_process(
             &self->process, &first->task, linux_darwin_host(), first->start_program.darwin_macho,
@@ -1687,6 +1822,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     if (self->engine) worker.engine->close(self->engine);
     linux_memory_destroy(&self->space);
     linux_program_release(&self->current_program);
+    free_snapshot_mappings(self);
     free(self); // no signalfd names it now (kernel_signalfd_process_end)
 }
 
@@ -1762,8 +1898,30 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
 
 // KernelExecHost.replace: the engine forgets the old program's code, the address space its
 // mappings, and the new program is installed in it.
+static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
+    KernelProcess *proc = (KernelProcess *)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = proc ? proc->machine : LINUX_GUEST_MACHINE;
+        return 0;
+    }
+    GuestMachine target = proc ? kernel_program_machine(proc, &program->exec) : LINUX_GUEST_MACHINE;
+    return kernel_program_prepare(files, target, program);
+}
+
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
     (void)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        WorkerProcess *self = worker_process(task->process);
+        kernel_process_show(&self->process, &program->exec);
+        kernel_task_name_after(task, &program->exec);
+        char werr[256] = {0};
+        int rc = wasm32_guest_run(task, program->exec.contents.data, program->exec.contents.size,
+                                  program->exec.program[0] ? program->exec.program : program->exec.path,
+                                  program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                                  0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     if (self->space.memory.lazy) {
@@ -1791,8 +1949,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
 #endif
         return error;
     }
-    if (self->process.machine == GUEST_AARCH64)
-        self->process.vdso_sigreturn = start.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start.vdso}).value : 0;
+    program_installed(self, &start);
 #if defined(__aarch64__)
     (void)kernel_darwin_activate_process(
         &self->process, task, linux_darwin_host(), start.darwin_macho,
@@ -1807,7 +1964,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
 
 #if defined(__aarch64__)
 static int exec_prepare_darwin(void *context, KernelFiles *files, KernelProgram *program) {
-    (void)context;
+    int err = exec_prepare(context, files, program);
+    if (err) return err;
     return kernel_program_prepare_darwin(files, program);
 }
 #endif
@@ -1815,6 +1973,8 @@ static int exec_prepare_darwin(void *context, KernelFiles *files, KernelProgram 
 static const KernelExecHost exec_host = {
 #if defined(__aarch64__)
     .prepare = exec_prepare_darwin,
+#else
+    .prepare = exec_prepare,
 #endif
     .start_elsewhere = exec_elsewhere,
     .replace = exec_replace,
@@ -1823,7 +1983,7 @@ static const KernelExecHost exec_host = {
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
     if (gate_err) return gate_err;
-    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
+    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, task->process);
 }
 
 // Ports the host may reach the guest's sockets at (-p):
@@ -1890,6 +2050,16 @@ static int64_t task_set_tid_address(KernelTask *task, uint64_t address) {
 static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
     return worker.engine->arch_prctl(&task_thread(task)->guest, code, address);
 }
+#if !defined(__aarch64__)
+static int64_t task_modify_ldt(KernelTask *task, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size) {
+    return worker.engine->modify_ldt ? worker.engine->modify_ldt(&task_thread(task)->guest, desc, old_mode, bytes, size)
+                                     : -LINUX_ENOSYS;
+}
+
+static int64_t task_tls_area(KernelTask *task, int set, LinuxUserDesc *desc) {
+    return worker.engine->tls_area ? worker.engine->tls_area(&task_thread(task)->guest, set, desc) : -LINUX_ENOSYS;
+}
+#endif
 static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     worker.engine->thread_bases(&task_thread(task)->guest, set, bases);
 }
@@ -1901,6 +2071,10 @@ static const HostMem host_mem = {
 static const HostTask host_task = {
     .clone_thread = task_clone_thread, .fork = fork_process, .execve = exec_program, .futex = futex,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
+#if !defined(__aarch64__)
+    .tls_area = task_tls_area,
+    .modify_ldt = task_modify_ldt,
+#endif
     .usage = usage, .test_handle = test_handle, .clone_fs_vfork = 1,
 };
 
@@ -1911,13 +2085,9 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
 #if !defined(__aarch64__)
-    GuestSyscallResult result = task->process->machine == GUEST_AARCH64
-                                    ? linux_aarch64_syscall(task, call)
-                                    : LINUX_GUEST_SYSCALL(task, call);
-    if (task->process->machine == GUEST_X86_64 &&
-        call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
-        x86_unmap_exits_thread(task->process->memory, call))
-        result.exited = GUEST_EXIT_THREAD;
+    GuestSyscallResult result = task->process->machine == GUEST_AARCH64 ? linux_aarch64_syscall(task, call)
+                                : call->abi == GUEST_I386             ? linux_ia32_syscall(task, call)
+                                                                      : LINUX_GUEST_SYSCALL(task, call);
 #else
     if (task->process->darwin.active) {
         KernelTask *prev_current = kernel_current;
@@ -1986,6 +2156,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     thread->guest.task = &thread->task;
     int error = worker.engine->attach(&thread->guest, worker_process(thread->task.process)->engine,
                                       dispatch + sizeof(dispatch));
+    // A kick can come from here on, before the thread has its registers (restore, start below):
+    // another thread's signal for it, or a restored terminal's SIGWINCH (kernel_pty_console_attached).
+    // --debug attach-kick sends one here, where a busy host delivers one now and then.
+    if (!error && worker.attach_kick) linux_thread_kick(&thread->guest);
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
         uint64_t bases[2] = {thread->guest.guest_fs, thread->restored_gs};
@@ -2008,9 +2182,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     // thread waits likewise until its creator has listed it (start_child).
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
-    // A new program looks at what it is to take before its first instruction, as Linux's return to
-    // user mode does: its tracer's stop (kernel_ptrace_program_started), signals sent meanwhile.
-    if (program && kernel_signal_deliverable(&thread->task)) atomic_store(&thread->guest.interrupted, 1);
+    // A thread entering guest code (a new program, a restored thread with signals queued by
+    // console attach, or a newly cloned thread) looks at deliverable signals before its first
+    // instruction, as Linux's return to user mode does.
+    if (kernel_signal_deliverable(&thread->task)) atomic_store(&thread->guest.interrupted, 1);
     if (program) worker.engine->start(&thread->guest, program, NULL);
     worker.engine->resume(&thread->guest);
     abort(); // resume does not return
@@ -2535,7 +2710,7 @@ static void a64_jit_on_root_exit(void) {
         size_t mused = 0, cused = 0;
         ir_jit_share_stats(&a64_jit.share, &pub, NULL, &mused, &cused);
         const char *lim_opt = debug_option("translation-cache-limit");
-        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : (UINT64_C(32) * 1024u * 1024u);
+        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST; // the broker's budget after
         if ((uint64_t)mused + (uint64_t)cused > limit) {
             int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
             if (fd >= 0) (void)close(fd);
@@ -2936,8 +3111,9 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     if (!worker.dev_inbox.count) return 0;
     if (!worker.gui && kernel_snapshot_device_inbox_has_type(&worker.dev_inbox, "display.wayland")) {
         char why[160] = "cannot initialize headless display";
-        worker.gui = linux_gui_start("headless", &worker.instance.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
+        const RunGui headless = {.display = "headless", .wayland = true};
+        worker.gui = linux_gui_start(&headless, &worker.instance.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, NULL, why, sizeof(why));
     }
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
@@ -2956,6 +3132,38 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
+static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
+    WorkerProcess *self = host;
+    if (!(region->permissions & GUEST_SHARED_NO_WRITE) || (region->permissions & GUEST_WRITE)) return -LINUX_ENOTSUP;
+    const LinuxSnapshotMapping *mapping = self->snapshot_mappings;
+    while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
+    if (!mapping) return -LINUX_ENOTSUP;
+    size_t length = strlen(mapping->path) + 1;
+    if (length > cap) return -LINUX_ENAMETOOLONG;
+    GuestFileDescription *description;
+    int error = kernel_files_open(&self->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
+    if (error) return error;
+    const GuestFdResource *file = guest_file_resource(description);
+    KernelObjectKey key;
+    error = self->space.memory.objects ? kernel_object_key(self->space.memory.objects, region->object, &key)
+                                       : -LINUX_ENOTSUP;
+    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
+    guest_file_release(description);
+    if (error) return error;
+    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
+        return -LINUX_ESTALE;
+    memcpy(path, mapping->path, length);
+    return 0;
+}
+
+static int64_t linux_mapped_file_handle(const GuestFdResource *file, KernelObjectId object) {
+    const GuestFdResource *host = guest_resource_host_file(file);
+    int fd = host_file_fd(host);
+    if (fd < 0) return -LINUX_ENODEV;
+    remember_snapshot_mapping(worker.restoring_process, file, object);
+    return fd;
+}
+
 static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
                                  int (*emit)(void *, const void *, size_t), void *context,
                                  char *err_msg, size_t err_cap) {
@@ -2967,7 +3175,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
         .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
-        .thread_state = thread_state, .session_member = role,
+        .thread_state = thread_state, .mapped_file = linux_mapped_file, .session_member = role,
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
         .compress_blocks = 1};
@@ -3017,6 +3225,7 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     save->untouched = untouched_pages;
     save->host = self;
     save->thread_state = thread_state;
+    save->mapped_file = linux_mapped_file;
     save->description_key = linux_description_key;
     save->compress_blocks = 1;
     return NULL;
@@ -3042,6 +3251,9 @@ static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
 // writes its standalone or SNAPSHOT_SESSION image through `emit`.
 static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
                          void *context, char *message, size_t capacity) {
+    if (wasm32_guest_is_active()) {
+        return wasm32_guest_take_snapshot(emit, context, message, capacity);
+    }
     WorkerProcess *self = host;
     KernelTask *control_task = &self->control_task;
     if (kernel_camera_generation(self->process.instance)) {
@@ -3078,19 +3290,21 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
-    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
-    unsigned count = 1;
-    if (inst && inst->processes) {
-        if (posix_snapshot_collect_live_pids(inst, self->process.pid, pids, &count)) {
-            snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
-            return -LINUX_ENOSPC;
-        }
-    } else {
-        pids[0] = (uint32_t)self->process.pid;
-    }
-
+    posix_snapshot_debug_hold(inst, self->process.pid);
     kernel_snapshot_freeze(control_task);
     kernel_signal_receive_children(processes(), &self->process, NULL);
+
+    // The processes saved are those the instance has once this one is frozen (refactor/11-snapshot.md,
+    // "会话快照模型"): a child it forked before is in the table by now, and alone it forks no more.
+    // Listed before the freeze, a child forked in between was no member, and a standalone
+    // capture refused it as "another process".
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned count = 1;
+    pids[0] = (uint32_t)self->process.pid;
+    if (inst && inst->processes && posix_snapshot_collect_live_pids(inst, self->process.pid, pids, &count)) {
+        snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
+        return -LINUX_ENOSPC;
+    }
 
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;
@@ -3113,6 +3327,15 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
 // ControlHost.resume: lets the stopped process(es) go on, or ends them once published.
 static void resume_snapshot(void *host, int end) {
+    if (wasm32_guest_is_active()) {
+        if (end) {
+            posix_control_release(&worker.control_name);
+            wasm32_guest_resume_snapshot(1);
+            _exit(0);
+        }
+        wasm32_guest_resume_snapshot(0);
+        return;
+    }
     WorkerProcess *self = host;
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
@@ -3127,11 +3350,27 @@ static void resume_snapshot(void *host, int end) {
     kernel_snapshot_resume(&self->control_task);
 }
 
+// ControlHost.keep: `stop` ends the instance as SIGKILL ends pid 1, which keeps the translations
+// the instance shared first, as its exit would.
+static void keep_on_stop(void *host) {
+    (void)host;
+    keep_translations();
+}
+
 // ControlHost.stop where the broker is in-process: the instance ends as the broker process ends it,
 // as SIGKILL ends pid 1. The client has its answer.
 static void stop_instance(void *host) {
     (void)host;
     posix_control_release(&worker.control_name);
+    _exit(137);
+}
+
+// ControlHost.stop in the first process, which the broker hands `stop` (host/linux/broker.c,
+// carry_out_control): pid 1 ends as SIGKILL ends it, and the broker ends the instance with it as
+// ever. The client has its answer.
+static void stop_first(void *host) {
+    (void)host;
+    linux_signal_self(SIGKILL);
     _exit(137);
 }
 
@@ -3181,13 +3420,14 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
 }
 
 // The control thread: carries out the commands of the instance's control channel that the broker
-// hands this process, the first of the instance, one at a time (`stop` the broker carries out
-// itself). It takes no signal: the guest's go to its own threads.
+// hands this process, the first of the instance, one at a time (`stop` too, which the broker
+// carries out itself should this process not end in time). It takes no signal: the guest's go to
+// its own threads.
 static void *control_main(void *argument) {
     WorkerProcess *self = argument;
     int pair = self->control;
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, self, exec_command};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop};
     for (;;) {
         int client;
         char line[CONTROL_LINE_BYTES];
@@ -3223,7 +3463,7 @@ static void *control_client_main(void *argument) {
     ControlClient client = *(ControlClient *)argument;
     free(argument);
     WorkerProcess *self = client.process;
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
     ControlStream stream = posix_control_stream(&client.client);
@@ -3349,6 +3589,19 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             fprintf(stderr, "vmia: cannot read the snapshot %s: %s\n", path, why);
             _exit(EXIT_WORKER_FAILURE);
         }
+        if ((size_t)status.st_size >= 8 && wasm32_is_snapshot_magic((const uint8_t *)data, (size_t)status.st_size)) {
+            install_standard_streams(self);
+            if (kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
+                fail("cannot enter the process table");
+            start_control(self);
+            char werr[256] = {0};
+            int rc = wasm32_guest_restore(&self->main_thread.task, (const uint8_t *)data, (size_t)status.st_size,
+                                          werr, sizeof(werr));
+            munmap(data, (size_t)status.st_size);
+            close(fd);
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
     }
     char *remap;
     if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
@@ -3401,8 +3654,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
+        .mapped_file_handle = linux_mapped_file_handle,
         .extra_section = linux_extra_section_cb,
         .open_base_source = snapshot_http_open_base_source};
+    worker.restoring_process = self;
     int error = 0;
 
     if (is_session == 1 && sess_src->session.members > 1) {
@@ -3532,6 +3787,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                      "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
+    worker.restoring_process = NULL;
     if (!error) error = linux_restore_devices(self, &restore);
     if (!error && self->restoring.count && worker.spec && worker.spec->standby)
         error = handoff_exchange("READY\n", 6, 'G');
@@ -3583,7 +3839,15 @@ static void start_restored_threads(WorkerProcess *self) {
 }
 
 #if !defined(__aarch64__)
+// Whether this worker runs IA-32 programs (KernelProcess.ia32, refactor/57-ia32.md): the shadow
+// engine does, with the process's memory in the host's own address space (not a guest window).
+static int runs_ia32(void) {
+    return chosen_engine()->tls_area && worker.window.kind == WINDOW_SETTING_NONE;
+}
+
 static GuestMachine detect_and_configure_guest_arch(WorkerProcess *self, const KernelExec *exec) {
+    self->process.ia32 = (uint8_t)runs_ia32();
+    if (exec && kernel_program_machine(&self->process, exec) == GUEST_I386) return GUEST_I386;
     GuestMachine elf_mach = GUEST_ANY;
     if (exec && elf_machine(exec->contents.data, exec->contents.size, &elf_mach) == 0 && elf_mach == GUEST_AARCH64) {
         char cpu_err[256] = {0};
@@ -3632,14 +3896,19 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
 #endif
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
-    if (!error && self->process.machine == GUEST_AARCH64) {
-        self->process.vdso_sigreturn = program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
+    if (!error) {
+        program_installed(self, program);
 #if defined(__aarch64__)
-        kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), program->darwin_macho);
-        self->process.darwin.active = program->darwin_macho ? 1u : 0u;
-        if (program->darwin_macho)
-            kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
-        linux_apply_darwin_exec(&self->process, &dinfo);
+        if (self->process.machine == GUEST_AARCH64) {
+            kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), program->darwin_macho);
+            self->process.darwin.active = program->darwin_macho ? 1u : 0u;
+            if (program->darwin_macho)
+                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
+            linux_apply_darwin_exec(&self->process, &dinfo);
+        } else {
+            free(dinfo.der_ent);
+            free(dinfo.xml_ent);
+        }
 #endif
     } else {
 #if defined(__aarch64__)
@@ -3704,19 +3973,23 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
         linux_capture_darwin_exec(&dinfo, &prepared->program);
 #endif
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
-        if (!error && self->process.machine == GUEST_AARCH64) {
-            self->process.vdso_sigreturn =
-                program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
+        if (!error) {
+            program_installed(self, program);
 #if defined(__aarch64__)
-            (void)kernel_darwin_activate_process(
-                &self->process, task, linux_darwin_host(), program->darwin_macho,
-                prepared->program.exec.envp, prepared->program.exec.envc,
-                NULL, NULL, 0);
-            linux_apply_darwin_exec(&self->process, &dinfo);
-            if (program->darwin_macho && debug_option("darwin-virtual-frame"))
-                kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
-            if (program->darwin_macho && debug_option("darwin-virtual-events"))
-                kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+            if (self->process.machine == GUEST_AARCH64) {
+                (void)kernel_darwin_activate_process(
+                    &self->process, task, linux_darwin_host(), program->darwin_macho,
+                    prepared->program.exec.envp, prepared->program.exec.envc,
+                    NULL, NULL, 0);
+                linux_apply_darwin_exec(&self->process, &dinfo);
+                if (program->darwin_macho && debug_option("darwin-virtual-frame"))
+                    kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
+                if (program->darwin_macho && debug_option("darwin-virtual-events"))
+                    kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+            } else {
+                free(dinfo.der_ent);
+                free(dinfo.xml_ent);
+            }
 #endif
         } else {
 #if defined(__aarch64__)
@@ -3751,6 +4024,24 @@ static void receive_child_signals(LinuxSignals *signals) {
             kernel_signal_receive_children(processes(), process, task);
     }
     kernel_signal_receive_children(processes(), &self->process, NULL);
+}
+
+// The process runs the program `start` installed: the ABI its system calls and signal frames
+// follow (an IA-32 program's, or the worker's own), and where its handlers return without
+// SA_RESTORER (KernelProcess.vdso_sigreturn): AArch64's vDSO trampoline; IA-32's two, the rt
+// frame's and the old one's (vdso_sigreturn_legacy).
+static void program_installed(WorkerProcess *self, const LinuxProgram *start) {
+#if !defined(__aarch64__)
+    if (self->process.machine == GUEST_X86_64) {
+        self->process.abi = start->ia32 ? &guest_abi_ia32 : &guest_abi_x86_64;
+        GuestAddress vdso = {start->vdso};
+        self->process.vdso_sigreturn = start->ia32 ? guest_vdso_ia32_rt_sigreturn(vdso).value : 0;
+        self->process.vdso_sigreturn_legacy = start->ia32 ? guest_vdso_ia32_sigreturn(vdso).value : 0;
+        return;
+    }
+#endif
+    if (self->process.machine == GUEST_AARCH64)
+        self->process.vdso_sigreturn = start->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start->vdso}).value : 0;
 }
 
 // A guest process of this host process, empty: what main sets up, or a fork child (new_child). NULL
@@ -3795,16 +4086,24 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"syscall-stats", "SECONDS",
+     "each guest thread counts its system calls and their time, and says which every SECONDS (0: as it ends; as strace -c)"},
+    {"attach-kick", NULL, "for tests: kick each guest thread once it is attached to the engine, before it has its registers"},
+    {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
+    {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
+    {"wasm-interp", NULL, "force interpreter for native wasm32 guests (disable JIT)"},
     {NULL, NULL, NULL},
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
 #if defined(__aarch64__)
     aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    linux_gui_debug_options, NULL,
 #else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    linux_gui_debug_options, NULL,
 #endif
 };
 
@@ -3812,7 +4111,7 @@ static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
-    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true,
+    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true, .gui_screen = true,
 #if defined(__aarch64__)
     .boot_darwin = true,
 #endif
@@ -3880,6 +4179,8 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .fchmod = linux_broker_fchmod,
     .forget_dir = linux_broker_forget_dir,
     .link_file = linux_broker_link_file,
+    .open_no_links = linux_broker_open_no_links,
+    .stat_whole = linux_broker_stat_whole,
 };
 
 static void enter_worker_cage(const RunSpec *spec, int restore) {
@@ -3893,6 +4194,8 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     host_file_set_caged(1);
     // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
     host_file_set_owner_broker(linux_broker_owner);
+    // A guest's own extended attributes: the cage has no attribute calls (BIO_XATTR).
+    host_file_set_xattr_broker(linux_broker_xattr);
     host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
@@ -3905,6 +4208,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
+    host_file_set_reopen_broker(linux_broker_reopen);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
@@ -3986,6 +4290,11 @@ int instance_run(const RunSpec *spec) {
     int waiting_for_cut = spec->handoff && spec->standby && !strcmp(spec->standby, "-");
     if (spec->handoff && !waiting_for_cut) open_handoff(spec);
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
+    const char *stats = debug_option("syscall-stats");
+    if (stats) { // 0: only as each thread ends
+        double seconds = strtod(stats, NULL);
+        linux_syscall_stats_set(seconds > 0 && seconds < 9e9 ? (int64_t)(seconds * 1e9) : INT64_MAX);
+    }
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
@@ -4028,6 +4337,15 @@ int instance_run(const RunSpec *spec) {
 #if !defined(__aarch64__)
     a64_jit_capture_build();
 #endif
+    // The file --debug gui-dump-png names, opened before the sandbox, which grants no such path.
+    FILE *gui_dump = spec->gui && debug_option("gui-dump-png") ? fopen(debug_option("gui-dump-png"), "wb") : NULL;
+    if (spec->gui && debug_option("gui-dump-png") && !gui_dump) fail("cannot open the file of --debug gui-dump-png");
+    RunGui gui = {0};
+    if (spec->gui) {
+        char why[160] = "cannot initialize display";
+        if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
+        linux_gui_prepare(&gui); // what the display loads from the host's files, before the sandbox
+    }
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
@@ -4051,10 +4369,14 @@ int instance_run(const RunSpec *spec) {
     // The instance's first process publishes its ports, before any fork.
     publish_ports(&spec->publish);
     worker.test_hooks = debug_option("test-hooks") != NULL;
+    worker.attach_kick = debug_option("attach-kick") != NULL;
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
     guest_fd_table_init(&self->files);
+    uint64_t nofile[2];
+    kernel_ptable_nofile(processes(), nofile);
+    guest_fd_set_limit(&self->files, (int)nofile[0]);
     host_events_init(&self->files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems(self);
@@ -4077,8 +4399,8 @@ int instance_run(const RunSpec *spec) {
 #endif
     if (spec->gui) {
         char why[160] = "cannot initialize display";
-        worker.gui = linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
+        worker.gui = linux_gui_start(&gui, &worker.instance.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, gui_dump, why, sizeof(why));
         if (!worker.gui) fail(why);
     }
 
@@ -4126,13 +4448,17 @@ int instance_run(const RunSpec *spec) {
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
+        GuestFileDescription *restored_pty_notify = NULL;
         if (!kernel_pty_attach_console(&worker.instance.instance, &self->files, &restored_pty) && restored_pty) {
             int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
             int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
             if (in_dup >= 0 && out_dup >= 0) {
+                restored_pty_notify = guest_file_retain(restored_pty);
                 if (posix_pty_bridge_attach(restored_pty, in_dup, out_dup, -1)) {
                     close(in_dup);
                     close(out_dup);
+                    guest_file_release(restored_pty_notify);
+                    restored_pty_notify = NULL;
                 }
             } else {
                 if (in_dup >= 0) close(in_dup);
@@ -4148,6 +4474,23 @@ int instance_run(const RunSpec *spec) {
 #endif
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
+        if (restored_pty_notify) {
+            // Now that start_restored_threads has registered host PID/TID and armed signal delivery,
+            // update the console size and send SIGWINCH so a restored shell redraws its prompt.
+            unsigned cols = spec->tty_cols > 0 ? (unsigned)spec->tty_cols : 0;
+            unsigned rows = spec->tty_rows > 0 ? (unsigned)spec->tty_rows : 0;
+            if (!cols || !rows) {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                if (!cols) cols = ws.ws_col ? ws.ws_col : 80;
+                if (!rows) rows = ws.ws_row ? ws.ws_row : 24;
+            }
+            (void)kernel_pty_console_attached(guest_file_resource(restored_pty_notify), cols, rows);
+            guest_file_release(restored_pty_notify);
+        }
         start_control(self);
         posix_detach_ready();
         run_thread(&self->main_thread, NULL, NULL);
@@ -4203,6 +4546,24 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
+        if (!error && wasm32_is_magic(prepared->program.exec.contents.data, prepared->program.exec.contents.size)) {
+            kernel_process_show(&self->process, &prepared->program.exec);
+            kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+            if (!started) start_control(self);
+            const char *snap_out = debug_option("wasm-snap-out");
+            const char *snap_after_s = debug_option("wasm-snap-after");
+            uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+            int enable_asyncify = (spec->name && spec->name[0]) || (snap_out != NULL);
+            char werr[256] = {0};
+            int rc = wasm32_guest_run(&self->main_thread.task, prepared->program.exec.contents.data,
+                                      prepared->program.exec.contents.size,
+                                      prepared->program.exec.program[0] ? prepared->program.exec.program : path,
+                                      prepared->program.exec.argc, prepared->program.exec.argv,
+                                      prepared->program.exec.envc, prepared->program.exec.envp,
+                                      enable_asyncify, snap_out, snap_after, werr, sizeof(werr));
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
         if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
@@ -4237,10 +4598,9 @@ int instance_run(const RunSpec *spec) {
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
-        if (self->process.machine == GUEST_AARCH64) {
-            self->process.vdso_sigreturn =
-                program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program.vdso}).value : 0;
+        program_installed(self, &program);
 #if defined(__aarch64__)
+        if (self->process.machine == GUEST_AARCH64) {
             if (spec->boot_darwin && processes() && processes()->records) {
                 processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
                 (void)kernel_ptable_darwin_start_init(processes(), self->process.pid);
@@ -4254,8 +4614,8 @@ int instance_run(const RunSpec *spec) {
                 kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
             if (program.darwin_macho && debug_option("darwin-virtual-events"))
                 kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
-#endif
         }
+#endif
         posix_detach_ready();
     }
     set_process_info(self);

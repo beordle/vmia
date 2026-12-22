@@ -15,6 +15,7 @@
 
 #include "core/event/wake.h"
 #include "core/guest.h"
+#include "core/instance/slot_pool.h"
 #include "core/types.h"
 
 #include <stdatomic.h>
@@ -83,7 +84,7 @@ enum {
     KERNEL_SYSV_WAITERS = HOST_SYSV_WAITERS,      // semop sleepers counted for GETNCNT and GETZCNT
     KERNEL_SYSV_WAKES = HOST_SYSV_WAKES,         // wake points, shared by the objects whose index they hash
     KERNEL_SYSV_MAGIC = 0x56535953,  // "SYSV"
-    KERNEL_SYSV_VERSION = 1,
+    KERNEL_SYSV_VERSION = 2, // 2: POSIX message queues
 };
 
 // Linux's 64-bit layouts, the same for x86-64 and aarch64 (struct ipc64_perm, msqid64_ds,
@@ -198,6 +199,56 @@ typedef struct {
     int32_t pid;
 } KernelSysvWaiter;
 
+// POSIX message queues (core/ipc/mqueue.h, refactor/28-sysv-ipc.md section 9): the instance's
+// queues, by name, and their open file descriptions, which every process holding one shares
+// (fork, SCM_RIGHTS, exec), each the record of its object (KERNEL_OBJECT_MQUEUE). A queue goes once
+// its name is gone and no description names it; a description once no process holds its object.
+enum {
+    KERNEL_MQ_QUEUES = 256,  // Linux's default queues_max (fs.mqueue.queues_max)
+    KERNEL_MQ_OPENS = 1024,  // open descriptions of every queue
+    KERNEL_MQ_NAME = 255,    // NAME_MAX
+    KERNEL_MQ_COOKIE = 32,   // NOTIFY_COOKIE_LEN: SIGEV_THREAD's message
+    // fs.mqueue's settings, Linux's defaults (/proc/sys/fs/mqueue shows them; read only).
+    KERNEL_MQ_MSG_MAX = 10, KERNEL_MQ_MSGSIZE_MAX = 8192,
+    KERNEL_MQ_MSG_DEFAULT = 10, KERNEL_MQ_MSGSIZE_DEFAULT = 8192,
+};
+
+typedef struct {
+    uint8_t unlinked;    // mq_unlink: it goes with its last open description
+    uint8_t notify;      // a process is registered (mq_notify): notify_pid
+    uint8_t notify_kind; // its SIGEV_*, kept after it goes (the status line's NOTIFY)
+    uint8_t reserved0;
+    uint16_t seq;        // changes each time the record is used again
+    uint16_t reserved1;
+    uint32_t mode, uid, gid; // its permissions and owner
+    uint32_t user;       // the real uid of its creator, whose RLIMIT_MSGQUEUE its size counts against
+    uint32_t opens;      // open descriptions that name it
+    uint32_t receivers;  // receivers asleep on it: a message for them notifies no one
+    uint32_t first;      // its messages (index + 1 in KernelSysvArea.messages), whose type is the
+                         // priority: highest first, oldest first within one
+    int64_t maxmsg, msgsize, curmsgs;
+    uint64_t bytes;      // of its messages (QSIZE)
+    int32_t notify_pid;  // the registered process (canonical), with `notify`
+    uint32_t notify_signo;
+    uint64_t notify_value;
+    uint64_t ino;        // its inode number
+    KernelObjectId notify_socket; // SIGEV_THREAD: the netlink socket the cookie goes to, held by an
+                                  // in-flight reference (core/instance/object.h)
+    unsigned char cookie[KERNEL_MQ_COOKIE];
+    int64_t atime, mtime, ctime; // realtime nanoseconds
+    char name[KERNEL_MQ_NAME + 1];
+} KernelMqQueue;
+
+typedef struct {
+    KernelObjectId id; // its object; {0, 0} in a free record
+    uint32_t queue;    // index + 1
+    uint16_t seq;      // the queue's when opened
+    uint16_t reserved;
+    uint32_t flags;    // its status flags (the access mode, O_NONBLOCK)
+    uint32_t reserved2;
+    uint64_t position; // read(2) of the queue's status line
+} KernelMqOpen;
+
 typedef struct {
     uint32_t magic, version, size, reserved;
     _Atomic uint32_t lock;
@@ -229,6 +280,13 @@ typedef struct {
     KernelSysvBuddyUnit sem_units[KERNEL_SYSV_SEMS];
     int16_t undo_values[KERNEL_SYSV_UNDO_VALUES];
     KernelSysvBuddyUnit undo_units[KERNEL_SYSV_UNDO_VALUES];
+    uint16_t mq_seq; // the next queue's
+    uint16_t reserved3;
+    uint32_t reserved4;
+    KERNEL_SLOT_POOL_STORAGE(mq_queue_pool, KERNEL_MQ_QUEUES);
+    KERNEL_SLOT_POOL_STORAGE(mq_open_pool, KERNEL_MQ_OPENS);
+    KernelMqQueue mq_queues[KERNEL_MQ_QUEUES];
+    KernelMqOpen mq_opens[KERNEL_MQ_OPENS];
 } KernelSysvArea;
 
 void kernel_sysv_format(KernelSysvArea *area);
@@ -257,6 +315,11 @@ typedef struct {
 } KernelSysvMapper;
 int64_t kernel_sysv_call(struct KernelTask *task, const struct GuestMemory *memory, const KernelSysvMapper *mapper,
                          unsigned operation, const uint64_t args[5]);
+
+// Opens the tmpfs backing resource of a System V shared memory segment by `id` (for in-host
+// services such as the X11 MIT-SHM server). Returns 0 on success, else negative Linux errno.
+int kernel_sysv_shm_open_resource(struct Instance *instance, int32_t id, int writable,
+                                  struct GuestFdResource *out_file, size_t *out_size);
 
 // /proc/sysvipc/msg, sem and shm (kind 0, 1, 2): every object, as Linux lists them. A string of
 // *length bytes the caller frees, or NULL.

@@ -8,6 +8,16 @@
 
 enum { WIN32_MAX_WINDOWS = 32 };
 
+// Windows 8's pointer input (winuser.h's, named here: older headers have none), which a touchscreen's
+// fingers come as; the mouse's comes as WM_MOUSEMOVE and the buttons' messages.
+enum {
+    VMIA_WM_POINTERUPDATE = 0x0245,
+    VMIA_WM_POINTERDOWN = 0x0246,
+    VMIA_WM_POINTERUP = 0x0247,
+    VMIA_PT_TOUCH = 2,
+    VMIA_POINTER_MESSAGE_FLAG_CANCELED = 0x8000, // in HIWORD(wParam)
+};
+
 typedef struct {
     int used;
     uint32_t id;
@@ -44,6 +54,11 @@ struct Win32Display {
     int (WINAPI *GetSystemMetrics)(int);
     LONG_PTR (WINAPI *SetWindowLongPtrW)(HWND, int, LONG_PTR);
     LONG_PTR (WINAPI *GetWindowLongPtrW)(HWND, int);
+    // Optional: Windows 8's pointer input, and the mouse's capture.
+    BOOL (WINAPI *GetPointerType)(UINT32, DWORD *);
+    BOOL (WINAPI *ScreenToClient)(HWND, LPPOINT);
+    HWND (WINAPI *SetCapture)(HWND);
+    BOOL (WINAPI *ReleaseCapture)(void);
     int (WINAPI *StretchDIBits)(HDC, int, int, int, int, int, int, int, int, const void *,
                                 const BITMAPINFO *, UINT, DWORD);
 };
@@ -104,14 +119,40 @@ static LRESULT CALLBACK vmia_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
-            if (d->cb.on_pointer_button)
-                d->cb.on_pointer_button(d->cb.ctx, win_id, DISPLAY_BTN_LEFT, msg == WM_LBUTTONDOWN, ts);
-            return 0;
         case WM_RBUTTONDOWN:
-        case WM_RBUTTONUP:
+        case WM_RBUTTONUP: {
+            int pressed = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN;
+            // Where it was pressed (no WM_MOUSEMOVE need come before), and the window keeps the
+            // mouse until it is let go, outside it too.
+            if (pressed && d->cb.on_pointer_motion)
+                d->cb.on_pointer_motion(d->cb.ctx, win_id, (double)(short)LOWORD(lp), (double)(short)HIWORD(lp), ts);
+            if (pressed && d->SetCapture) d->SetCapture(hwnd);
+            if (!pressed && d->ReleaseCapture) d->ReleaseCapture();
             if (d->cb.on_pointer_button)
-                d->cb.on_pointer_button(d->cb.ctx, win_id, DISPLAY_BTN_RIGHT, msg == WM_RBUTTONDOWN, ts);
+                d->cb.on_pointer_button(d->cb.ctx, win_id,
+                                        msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? DISPLAY_BTN_LEFT : DISPLAY_BTN_RIGHT,
+                                        pressed, ts);
             return 0;
+        }
+        case VMIA_WM_POINTERDOWN:
+        case VMIA_WM_POINTERUPDATE:
+        case VMIA_WM_POINTERUP: {
+            // A finger of a touchscreen: its own id from down to up. Taken here, DefWindowProc
+            // makes no mouse messages of it; a pen's or the mouse's pointer it does make them of.
+            UINT32 pointer = LOWORD(wp);
+            DWORD type = 0;
+            if (!d->cb.on_touch || !d->GetPointerType || !d->ScreenToClient || !d->GetPointerType(pointer, &type) ||
+                type != VMIA_PT_TOUCH)
+                break;
+            POINT at = {(short)LOWORD(lp), (short)HIWORD(lp)}; // the screen's coordinates
+            d->ScreenToClient(hwnd, &at);
+            uint32_t phase = msg == VMIA_WM_POINTERDOWN ? DISPLAY_TOUCH_DOWN
+                             : msg == VMIA_WM_POINTERUPDATE ? DISPLAY_TOUCH_MOTION
+                             : (HIWORD(wp) & VMIA_POINTER_MESSAGE_FLAG_CANCELED) ? DISPLAY_TOUCH_CANCEL
+                                                                                 : DISPLAY_TOUCH_UP;
+            d->cb.on_touch(d->cb.ctx, win_id, pointer, phase, (double)at.x, (double)at.y, ts);
+            return 0;
+        }
         case WM_KEYDOWN:
         case WM_KEYUP:
             if (d->cb.on_key) {
@@ -315,6 +356,10 @@ Win32Display *win32_display_create(char *why, size_t why_size) {
     LOAD_W32(user32, ReleaseDC, "ReleaseDC");
     LOAD_W32(user32, GetSystemMetrics, "GetSystemMetrics");
     LOAD_W32(gdi32, StretchDIBits, "StretchDIBits");
+    *(void **)&d->GetPointerType = (void *)GetProcAddress(d->user32, "GetPointerType"); // Windows 8
+    *(void **)&d->ScreenToClient = (void *)GetProcAddress(d->user32, "ScreenToClient");
+    *(void **)&d->SetCapture = (void *)GetProcAddress(d->user32, "SetCapture");
+    *(void **)&d->ReleaseCapture = (void *)GetProcAddress(d->user32, "ReleaseCapture");
 
     g_win32_display = d;
     WNDCLASSEXW wc;

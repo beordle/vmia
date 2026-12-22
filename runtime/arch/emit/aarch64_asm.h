@@ -593,6 +593,39 @@ static inline void a64_str_reg(A64Buf *b, unsigned size_log2, unsigned rt, unsig
     a64_emit(b, (size_log2 << 30) | 0x38206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
+// Unscaled signed 9-bit byte-offset [-256, 255] load/store (scalar 1/2/4/8B and 128-bit Q).
+static inline void a64_ldur(A64Buf *b, unsigned size_log2, unsigned rt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, (size_log2 << 30) | 0x38400000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static inline void a64_stur(A64Buf *b, unsigned size_log2, unsigned rt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, (size_log2 << 30) | 0x38000000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static inline void a64_ldur_q(A64Buf *b, unsigned vt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3cc00000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_stur_q(A64Buf *b, unsigned vt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3c800000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
 // 64-bit register pair load/store (byte_offset must be multiple of 8 in [-512, 504]).
 static inline void a64_pair64(A64Buf *b, uint32_t base_op, unsigned rt, unsigned rt2, unsigned rn, int32_t byte_offset) {
     int32_t imm7 = byte_offset >> 3;

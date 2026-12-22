@@ -262,54 +262,6 @@ static void code_signature(const unsigned char *data, size_t size, size_t file_o
     }
 }
 
-typedef struct {
-    const uint8_t *bytes;
-    size_t size;
-} DerData;
-
-static int der_read(DerData *input, uint8_t *tag, DerData *value) {
-    if (input->size < 2) return 0;
-    *tag = input->bytes[0];
-    size_t length = input->bytes[1], header = 2;
-    if ((*tag & 0x1f) == 0x1f) return 0;
-    if (length & 0x80) {
-        size_t count = length & 0x7f;
-        if (!count || count > sizeof(length) || count > input->size - header || !input->bytes[header]) return 0;
-        length = 0;
-        while (count--) length = (length << 8) | input->bytes[header++];
-        if (length < 128) return 0;
-    }
-    if (length > input->size - header) return 0;
-    *value = (DerData){input->bytes + header, length};
-    input->bytes += header + length;
-    input->size -= header + length;
-    return 1;
-}
-
-int darwin_der_entitlement_enabled(const uint8_t *bytes, size_t size, const char *name) {
-    enum { BLOB_HEADER = 8, APPLICATION = 0x70, DICTIONARY = 0xb0, INTEGER = 2,
-           SEQUENCE = 0x30, UTF8_STRING = 0x0c, BOOLEAN = 1 };
-    if (!bytes || !name || size < BLOB_HEADER || __builtin_bswap32(word(bytes)) != UINT32_C(0xfade7172) ||
-        __builtin_bswap32(word(bytes + 4)) != size) return 0;
-    DerData blob = {bytes + BLOB_HEADER, size - BLOB_HEADER}, app, version, dict;
-    uint8_t tag;
-    if (!der_read(&blob, &tag, &app) || tag != APPLICATION || blob.size ||
-        !der_read(&app, &tag, &version) || tag != INTEGER || version.size != 1 || version.bytes[0] != 1 ||
-        !der_read(&app, &tag, &dict) || tag != DICTIONARY || app.size) return 0;
-    size_t length = strlen(name);
-    int found = 0;
-    while (dict.size) {
-        DerData pair, key, value;
-        if (!der_read(&dict, &tag, &pair) || tag != SEQUENCE ||
-            !der_read(&pair, &tag, &key) || tag != UTF8_STRING ||
-            !der_read(&pair, &tag, &value) || pair.size) return 0;
-        if (key.size != length || memcmp(key.bytes, name, length)) continue;
-        if (found || tag != BOOLEAN || value.size != 1 || value.bytes[0] != 0xff) return 0;
-        found = 1;
-    }
-    return found;
-}
-
 int darwin_macho_candidate(const unsigned char *bytes, size_t length) {
     if (length < sizeof(uint32_t)) return 0;
     uint32_t magic = word(bytes);
