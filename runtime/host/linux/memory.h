@@ -27,9 +27,9 @@ typedef struct {
     // Optional architecture-portable arena [arena_low, arena_end) inside [low, high) (0: use MM_ARENA).
     uint64_t arena_low, arena_end;
     uint64_t lib_hint_low, lib_hint_high;
-    // An IA-32 program's space (linux_memory_set_ia32): the window and arena are its 4 GiB, and
-    // `wide` keeps what they were for a 64-bit program.
-    int ia32;
+    // A 32-bit program's space (linux_memory_set_compat32), GUEST_I386 or GUEST_ARM: the window and
+    // arena are its 4 GiB, and `wide` keeps what they were for a 64-bit program (GUEST_ANY).
+    GuestMachine compat32;
     struct { uint64_t high, arena_low, arena_end, lib_hint_low, lib_hint_high; } wide;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
@@ -61,15 +61,16 @@ int linux_memory_zero_tail(void *host, uint64_t size, int protection, int fd, ui
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
 
-// An empty space (a new one, or after linux_memory_reset) for an IA-32 program (`ia32`), whose
-// window ends at IA-32's TASK_SIZE (LINUX_IA32_TASK_SIZE) as Linux gives a compat task, and whose
+// An empty space (a new one, or after linux_memory_reset) for a program of the 32-bit ABI
+// `compat32`, whose window ends at the ABI's TASK_SIZE (LINUX_IA32_TASK_SIZE, GUEST_ARM_TASK_SIZE; an
+// ARM program's vectors page lies above it) as Linux gives a compat task, and whose
 // arena, where mmap places from the top down, ends a stack gap below it at Linux's mmap_base:
-// RLIMIT_STACK and the guard gap, at least 128 MiB (LINUX_IA32_STACK_GAP). An IA-32 program
+// RLIMIT_STACK and the guard gap, at least 128 MiB (LINUX_COMPAT32_STACK_GAP). A 32-bit program
 // counts on it: bionic's ziparchive checks that a name in a mapped archive lies below
 // start + 0xffffff, which wraps for a mapping just under 4 GiB. Or back to the 64-bit program's
-// window and arena it had.
-enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_IA32_STACK_GAP = 128u << 20 };
-void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32);
+// window and arena it had (GUEST_ANY).
+enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_COMPAT32_STACK_GAP = 128u << 20 };
+void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32);
 
 // An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to
 // GUEST_WINDOW_ALIGN: the guest's alone, from `low` up, everything the guest leaves to the kernel
@@ -120,6 +121,9 @@ int linux_memory_shared(const LinuxAddressSpace *space);
 // Maps the main thread's stack, `size` bytes read-write, where the layout puts what the loader
 // maps first (core/mm/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
 // the lowest address or a negative Linux errno.
+// Maps an ARM program's vectors page (core/task/vdso.h, guest_kuser_build): above the window, so that
+// no system call of the program's reaches it. 0 or -errno.
+int linux_memory_map_vectors(LinuxAddressSpace *space);
 int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size);
 
 // Maps [start, start + size) read-write for the loader (core/mm/mm.h's mm_place): at exactly `start`

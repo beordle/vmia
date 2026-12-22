@@ -31,9 +31,11 @@ struct KernelSignalDispositions;
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
-    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
-    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
-    uint8_t ia32;
+    // The 32-bit ABI whose programs the worker runs too, as Linux's compat layers do, or 0: GUEST_I386
+    // beside x86-64 (refactor/57-ia32.md), GUEST_ARM beside AArch64 (58-arm32.md). Such an ELF is
+    // prepared as that machine (kernel_program_machine), and `abi` says which the process runs now;
+    // `machine` stays the 64-bit one.
+    uint8_t compat32;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -71,8 +73,8 @@ typedef struct KernelProcess {
     struct KernelSignalDispositions *shared_dispositions;
     struct KernelProcess *disposition_next;
     uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
-    // An IA-32 program's handler without SA_SIGINFO, whose frame is the old one, returns to the
-    // vDSO's __kernel_sigreturn instead (refactor/57-ia32.md); 0 for the others.
+    // A 32-bit program's handler without SA_SIGINFO, whose frame is the old one, returns to the
+    // trampoline of sigreturn instead (refactor/57-ia32.md); 0 for the others.
     uint64_t vdso_sigreturn_legacy;
     // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
     // default model's: guest_cpu_model_default).
@@ -382,7 +384,7 @@ static inline void kernel_process_inherit_kind(KernelProcess *child, const Kerne
     child->machine = parent->machine;
     child->abi = parent->abi;
     child->dual_isa = parent->dual_isa;
-    child->ia32 = parent->ia32;
+    child->compat32 = parent->compat32;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
     child->signal_layout = parent->signal_layout;

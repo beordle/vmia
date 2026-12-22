@@ -17,6 +17,10 @@ typedef struct { uint32_t value; } GuestGid;
 // GUEST_ARM is a 32-bit ARM program's (EABI, refactor/58-arm32.md).
 typedef enum { GUEST_ANY = 0, GUEST_I386 = 3, GUEST_ARM = 40, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
+// Whether `machine` is one of the 32-bit ABIs: ELFCLASS32 files, 32-bit words on the stack and in
+// what a system call reads.
+static inline int guest_machine_is_32bit(GuestMachine machine) { return machine == GUEST_I386 || machine == GUEST_ARM; }
+
 // A kernel object's number in its instance's object table (core/instance/object.h), the same in every
 // process: `index` names a record, `generation` the use of it. {0, 0}: no object.
 typedef struct { uint32_t index, generation; } KernelObjectId;

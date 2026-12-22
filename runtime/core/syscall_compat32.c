@@ -580,7 +580,7 @@ static GuestSyscallResult with_siginfo_in(Compat32 *c, uint64_t number, int slot
         LinuxSigInfo32 narrow;
         LinuxSigInfo wide;
         if (in(c, c->a[slot], &narrow, sizeof(narrow))) return value(-LINUX_EFAULT);
-        kernel_siginfo_from_ia32(&narrow, &wide, 0);
+        kernel_siginfo_from_compat32(&narrow, &wide, 0);
         if (!(args[slot] = put(c, &wide, sizeof(wide)))) return value(-LINUX_EFAULT);
     }
     return x86(c, number, args[0], args[1], args[2], args[3], args[4], args[5]);
@@ -590,7 +590,7 @@ static int siginfo_out(Compat32 *c, uint64_t wide_at, uint64_t to, int child_eve
     LinuxSigInfo wide;
     LinuxSigInfo32 narrow;
     if (in(c, wide_at, &wide, sizeof(wide))) return -LINUX_EFAULT;
-    kernel_siginfo_to_ia32(&wide, &narrow, child_event);
+    kernel_siginfo_to_compat32(&wide, &narrow, child_event);
     return out(c, to, &narrow, sizeof(narrow));
 }
 

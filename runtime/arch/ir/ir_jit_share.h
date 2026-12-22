@@ -122,11 +122,11 @@ int ir_jit_share_save(IrJitShare *share,
                       IrJitShareWriteFn write_fn, void *io_ctx);
 
 // Restores a persisted cache into an initialized `share`, validating `expected_build`, structural
-// bounds, FNV-1a checksum, and `expected_guest` helper table, relocating all ASLR pointers in
+// bounds, FNV-1a checksum, and the helper table of each entry's guest, one of `guests`, relocating all ASLR pointers in
 // `meta_buf` and `code_buf`, and performing a single batch icache flush. On any failure resets
 // `share` to an empty valid cache and returns -1.
 int ir_jit_share_load(IrJitShare *share,
-                      const IrGuest *expected_guest,
+                      const IrGuest *const *guests, size_t guest_count,
                       const IrJitShareBuildId *expected_build,
                       IrJitShareReadFn read_fn, void *io_ctx);
 

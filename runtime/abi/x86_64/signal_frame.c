@@ -106,22 +106,6 @@ GuestContext *guest_x86_context_save(const GuestContext *regs) {
 
 void guest_x86_context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
 
-static GuestRestart restart_kind(uint64_t number) {
-    switch (number) {
-    case 15: case 128: // rt_sigreturn, rt_sigtimedwait
-        return GUEST_RESTART_NEVER;
-    // read, write, ioctl, pread64, pwrite64, readv, writev, sendto, recvfrom, sendmsg, recvmsg,
-    // accept, connect, wait4, fcntl, flock, accept4, preadv, pwritev, recvmmsg, sendmmsg, futex, waitid, openat, open,
-    // truncate, mq_timedsend, mq_timedreceive
-    case 0: case 1: case 16: case 17: case 18: case 19: case 20: case 44: case 45: case 46: case 47:
-    case 43: case 42: case 61: case 72: case 73: case 288: case 295: case 296: case 299: case 307: case 202: case 247:
-    case 257: case 2: case 76: case 242: case 243:
-        return GUEST_RESTART_SA_RESTART;
-    default:
-        return GUEST_RESTART_NO_HANDLER; // pause, poll, select, nanosleep, epoll_wait, sigsuspend, ...
-    }
-}
-
 // ---- The fpstate --------------------------------------------------------------------------------
 //
 // The engine keeps the guest's vector registers in an XSAVE area of the host's standard format
@@ -548,7 +532,7 @@ const GuestAbi guest_abi_x86_64 = {
     .syscall_return = syscall_return,
     .syscall_arguments = syscall_arguments,
     .syscall_restart = syscall_restart,
-    .restart_kind = restart_kind,
+    .restart_kind = guest_restart_x86_64,
     .context_save = guest_x86_context_save,
     .context_load = guest_x86_context_load,
     .signal_frame_push = frame_push,

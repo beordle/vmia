@@ -59,6 +59,14 @@ GuestAddress guest_vdso_ia32_entry(GuestAddress base);
 // The restorers of IA-32's signal frames, in the page at `base`.
 GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base);
 GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base);
+// ARM's vectors page (refactor/58-arm32.md), where Linux has the helpers programs call at fixed
+// addresses (Documentation/arch/arm/kernel_user_helpers.rst: __kuser_cmpxchg64 at 0xffff0f60 to
+// __kuser_helper_version at 0xffff0ffc), and here the restorers of its signal frames too. ARM has no
+// vDSO otherwise: its C libraries then make system calls.
+#define GUEST_KUSER_BASE UINT64_C(0xffff0000)
+int guest_kuser_build(void *page, size_t page_size);
+GuestAddress guest_kuser_sigreturn(void);
+GuestAddress guest_kuser_rt_sigreturn(void);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 

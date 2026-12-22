@@ -209,6 +209,11 @@ typedef struct {
     uint64_t hwcap, hwcap2;
     const char *platform;
     uint64_t minsigstksz;
+    // What a program of the machine's 32-bit ABI is told instead (IA-32's, ARM's).
+    struct {
+        uint64_t hwcap, hwcap2;
+        const char *platform;
+    } compat32;
 } GuestCpuAux;
 
 // argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be

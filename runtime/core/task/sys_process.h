@@ -122,6 +122,12 @@ void kernel_task_name_after(KernelTask *task, const KernelExec *program);
 // execve went past the point of no return in `task`: the process runs `program` now
 // (kernel_process_show), and the thread is its first one, whose tid is the pid.
 void kernel_process_exec(KernelTask *task, const KernelExec *program);
+// The program the process runs is one of `abi`: its own machine's, or the 32-bit ABI's beside it
+// (KernelProcess.compat32). Sets KernelProcess.abi, and with it whose structures the files write.
+void kernel_process_follow_abi(KernelProcess *process, const struct GuestAbi *abi);
+// Whose structures its system calls read and write in core: x86-64's for a 32-bit ABI, whose calls
+// are converted to x86-64's (core/syscall_compat32.h), else the process's machine's.
+GuestMachine kernel_call_machine(const KernelProcess *process);
 
 // A thread ends, its process's last one too: the futexes its robust list holds are released
 // (kernel_futex_exit_robust_list), and a thread other than the first leaves the table. The host

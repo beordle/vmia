@@ -1439,7 +1439,8 @@ static int fuse_type_attach(struct Instance *instance, const KernelMountRecord *
         return error;
     }
     memcpy(&fs->options, record->options, sizeof(fs->options));
-    fs->machine = files->machine;
+    // The protocol's O_* flags are the machine's, not those of the calls a 32-bit program's become.
+    fs->machine = kernel_current ? kernel_current->process->machine : files->machine;
     // Linux numbers the anonymous devices of such mounts from 0:x; one per record keeps st_dev
     // apart from the other mounts'.
     fs->dev_minor = fs->options.reserved ? fs->options.reserved : 64 + record->id;

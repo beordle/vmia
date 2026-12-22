@@ -85,12 +85,6 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
 static void syscall_entry_view(GuestContext *regs) { regs->rax = (uint32_t)-LINUX_ENOSYS; }
 static void syscall_rerun(GuestContext *regs, uint64_t number) { syscall_restart(regs, number); }
 
-// Each IA-32 call restarts as the x86-64 call it runs as: core asks with that call's number
-// (core/task/sys_signal.c), UINT64_MAX for one that has none.
-static GuestRestart restart_kind(uint64_t number) {
-    return number == UINT64_MAX ? GUEST_RESTART_NO_HANDLER : guest_abi_x86_64.restart_kind(number);
-}
-
 // ---- The i387 header (struct fregs_state) -------------------------------------------------------
 //
 // Linux puts it before the image of an IA-32 frame (convert_from_fxsr), and a sigreturn takes the
@@ -220,7 +214,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
         sigcontext(regs, fpstate, mask_low, &frame.uc.mcontext);
         LinuxSigInfo info;
         kernel_siginfo_encode(&delivery->info, &info);
-        kernel_siginfo_to_ia32(&info, &frame.info, delivery->info.child_event);
+        kernel_siginfo_to_compat32(&info, &frame.info, delivery->info.child_event);
         if (guest_copy_out(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
         regs->rdx = (uint32_t)frame.pinfo;
         regs->rcx = (uint32_t)frame.puc;
@@ -377,7 +371,7 @@ const GuestAbi guest_abi_ia32 = {
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
     .syscall_restart = syscall_restart,
-    .restart_kind = restart_kind,
+    .restart_kind = guest_restart_x86_64,
     .context_save = guest_x86_context_save,
     .context_load = guest_x86_context_load,
     .signal_frame_push = frame_push,

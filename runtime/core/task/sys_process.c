@@ -635,9 +635,18 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
-// struct robust_list_head: three pointer-wide words (IA-32's compat_robust_list_head 12 bytes).
+GuestMachine kernel_call_machine(const KernelProcess *process) {
+    return process->abi && guest_machine_is_32bit(process->abi->machine) ? GUEST_X86_64 : process->machine;
+}
+
+void kernel_process_follow_abi(KernelProcess *process, const GuestAbi *abi) {
+    process->abi = abi;
+    kernel_files_set_machine(process->files, kernel_call_machine(process));
+}
+
+// struct robust_list_head: three pointer-wide words (a 32-bit ABI's compat_robust_list_head 12 bytes).
 static size_t robust_width(const KernelProcess *process) {
-    return process->abi && process->abi->machine == GUEST_I386 ? 4 : 8;
+    return process->abi && guest_machine_is_32bit(process->abi->machine) ? 4 : 8;
 }
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {

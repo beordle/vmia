@@ -2289,7 +2289,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
     // An IA-32 program's state (its ABI, its threads' TLS descriptors) has no record in the format
     // yet (refactor/57-ia32.md).
-    if (process->abi->machine == GUEST_I386)
+    if (guest_machine_is_32bit(process->abi->machine))
         return FAIL(save, -LINUX_ENOTSUP, "an IA-32 program runs in the instance, which a snapshot does not save yet");
     // A perf event counts and samples live tasks into host memory: nothing a restore could make
     // again (refactor/perf-events.md).

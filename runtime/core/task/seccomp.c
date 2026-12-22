@@ -311,6 +311,7 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
         .nr = (int32_t)call->number,
         .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7)
                 : machine == GUEST_I386   ? UINT32_C(0x40000003) // AUDIT_ARCH_I386: IA-32's numbers
+                : machine == GUEST_ARM    ? UINT32_C(0x40000028) // AUDIT_ARCH_ARM
                                           : UINT32_C(0xc000003e),
     };
     if (call->regs && task->process->abi && task->process->abi->program_counter)
@@ -344,7 +345,7 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
         };
         kernel_observe_exit(task, KERNEL_EXIT_STATE); // raised as the call returns (kernel_syscall_exit)
         // Linux rolls the result register back to its value at the syscall instruction.
-        *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 ? (int64_t)input.args[0] : (int64_t)call->number};
+        *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 || machine == GUEST_ARM ? (int64_t)input.args[0] : (int64_t)call->number};
         return 1;
     case KILL_THREAD:
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);

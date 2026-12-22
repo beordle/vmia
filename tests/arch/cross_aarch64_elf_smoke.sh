@@ -4,7 +4,7 @@
 #   on an x86-64 host via VMIA's cross-arch IR JIT (aarch64/lift.c -> ir_jit.c -> emit_x86_64.c).
 #
 #   - When invoked with `/path/to/vmia` on Linux x86-64: runs `vmia run --root ... /musl_a64.elf`
-#     directly through `worker/linux_x86_64.c` + `worker/cross_aarch64_elf.c` + `core/`.
+#     directly through `worker/linux_x86_64.c` + `worker/cross_elf.c` + `core/`.
 #   - On any x86-64 / macOS Rosetta host (without args): runs the full-musl AArch64 ELF directly
 #     through `ir_jit_run` (`aarch64/lift.c` -> `ir_x64_emit`) with real ELF auxv & musl syscalls.
 set -eu

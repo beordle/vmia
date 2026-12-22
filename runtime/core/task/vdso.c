@@ -466,6 +466,43 @@ GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base) {
 }
 #undef AT
 
+// ---- ARM's vectors page (refactor/58-arm32.md) ------------------------------------------------
+//
+// Each helper is where kernel_user_helpers.rst puts it. They are exclusive loops between barriers.
+enum { KUSER_SIGRETURN = 0x500, KUSER_RT_SIGRETURN = 0x508 };
+
+int guest_kuser_build(void *page, size_t page_size) {
+    static const uint32_t sigreturn[] = {0xe3a07077, 0xef000000};    // mov r7, #119; svc #0
+    static const uint32_t rt_sigreturn[] = {0xe3a070ad, 0xef000000}; // mov r7, #173; svc #0
+    static const uint32_t cmpxchg64[] = {
+        0xe92d00f0, 0xe1c040d0, 0xe1c160d0, 0xf57ff05b, // push {r4-r7}; ldrd r4, r5, [r0]; ldrd r6, r7, [r1]; dmb ish
+        0xe1b20f9f, 0xe0303004, 0x00313005,             // 1: ldrexd r0, r1, [r2]; eors r3, r0, r4; eorseq r3, r1, r5
+        0x01a23f96, 0x03330001, 0x0afffff9,             // strexdeq r3, r6, r7, [r2]; teqeq r3, #1; beq 1b
+        0xf57ff05b, 0xe2730000, 0xe8bd00f0, 0xe12fff1e, // dmb ish; rsbs r0, r3, #0; pop {r4-r7}; bx lr
+    };
+    static const uint32_t memory_barrier[] = {0xf57ff05b, 0xe12fff1e}; // dmb ish; bx lr
+    static const uint32_t cmpxchg[] = {
+        0xf57ff05b, 0xe1923f9f, 0xe0533000, 0x01823f91, // dmb ish; 1: ldrex r3, [r2]; subs r3, r3, r0; strexeq r3, r1, [r2]
+        0x03330001, 0x0afffffa, 0xe2730000, 0xeaffffef, // teqeq r3, #1; beq 1b; rsbs r0, r3, #0; b __kuser_memory_barrier
+    };
+    static const uint32_t get_tls[] = {0xee1d0f70, 0xe12fff1e}; // mrc p15, 0, r0, c13, c0, 3; bx lr
+    static const uint32_t version = 5;
+    if (page_size < 4096) return -1;
+    unsigned char *at = page;
+    memset(at, 0, page_size);
+    memcpy(at + KUSER_SIGRETURN, sigreturn, sizeof(sigreturn));
+    memcpy(at + KUSER_RT_SIGRETURN, rt_sigreturn, sizeof(rt_sigreturn));
+    memcpy(at + 0xf60, cmpxchg64, sizeof(cmpxchg64));
+    memcpy(at + 0xfa0, memory_barrier, sizeof(memory_barrier));
+    memcpy(at + 0xfc0, cmpxchg, sizeof(cmpxchg));
+    memcpy(at + 0xfe0, get_tls, sizeof(get_tls));
+    memcpy(at + 0xffc, &version, sizeof(version));
+    return 0;
+}
+
+GuestAddress guest_kuser_sigreturn(void) { return (GuestAddress){GUEST_KUSER_BASE + KUSER_SIGRETURN}; }
+GuestAddress guest_kuser_rt_sigreturn(void) { return (GuestAddress){GUEST_KUSER_BASE + KUSER_RT_SIGRETURN}; }
+
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns) {
     if (!page || !freq_hz) return;

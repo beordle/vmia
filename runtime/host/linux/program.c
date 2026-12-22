@@ -28,8 +28,10 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`).
+// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`): its address,
+// or 0 for ARM, which has none.
 static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine) {
+    if (prog_machine == GUEST_ARM) return linux_memory_map_vectors(space);
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
@@ -63,17 +65,17 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     KernelExec *exec = &program->exec;
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
     // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
-    // growing above it, the interpreter and the vDSO top-down below the stack. An IA-32 program's
-    // is all in its 4 GiB (refactor/57-ia32.md).
-    int ia32 = program->image.machine == GUEST_I386;
-    linux_memory_set_ia32(space, ia32);
+    // growing above it, the interpreter and the vDSO top-down below the stack. A 32-bit program's
+    // is all in its 4 GiB (refactor/57-ia32.md, 58-arm32.md).
+    GuestMachine machine = program->image.machine;
+    linux_memory_set_compat32(space, guest_machine_is_32bit(machine) ? machine : GUEST_ANY);
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
     KernelImageFile file = kernel_program_image(program);
     MmSpace layout = linux_memory_view(space);
     int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value, .ia32 = ia32};
+    *out = (LinuxProgram){.entry = program->image.entry.value, .machine = machine};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.

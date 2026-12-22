@@ -1,6 +1,8 @@
 #include "memory.h"
 #include "broker.h"
 #include "host/posix/errno_map.h"
+#include "abi/guest_abi.h"
+#include "core/task/vdso.h"
 #include "core/mm/mm.h"
 
 #include <errno.h>
@@ -26,26 +28,28 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
-void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
-    if (!ia32 == !space->ia32) return;
-    if (ia32) {
+void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32) {
+    if (compat32 == space->compat32) return;
+    if (compat32 && !space->compat32) {
         space->wide.high = space->high;
         space->wide.arena_low = space->arena_low;
         space->wide.arena_end = space->arena_end;
         space->wide.lib_hint_low = space->lib_hint_low;
         space->wide.lib_hint_high = space->lib_hint_high;
-        space->high = LINUX_IA32_TASK_SIZE;
-        space->arena_end = LINUX_IA32_TASK_SIZE - LINUX_IA32_STACK_GAP;
         space->arena_low = space->low;
         space->lib_hint_low = space->lib_hint_high = 0;
-    } else {
+    } else if (!compat32) {
         space->high = space->wide.high;
         space->arena_low = space->wide.arena_low;
         space->arena_end = space->wide.arena_end;
         space->lib_hint_low = space->wide.lib_hint_low;
         space->lib_hint_high = space->wide.lib_hint_high;
     }
-    space->ia32 = ia32;
+    if (compat32) {
+        space->high = compat32 == GUEST_ARM ? GUEST_ARM_TASK_SIZE : LINUX_IA32_TASK_SIZE;
+        space->arena_end = space->high - LINUX_COMPAT32_STACK_GAP;
+    }
+    space->compat32 = compat32;
 }
 
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
@@ -280,10 +284,17 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) 
     return result;
 }
 
+// The window with what the kernel itself keeps above it: an ARM program's vectors page.
+static MmSpace whole(LinuxAddressSpace *space) {
+    MmSpace memory = view(space);
+    if (space->compat32 == GUEST_ARM) memory.high = GUEST_KUSER_BASE + space->memory.page_size;
+    return memory;
+}
+
 void linux_memory_reset(LinuxAddressSpace *space) {
     change_begin(space);
-    MmSpace memory = view(space);
-    mm_unmap(&memory, space->low, space->high - space->low);
+    MmSpace memory = whole(space);
+    mm_unmap(&memory, memory.low, memory.high - memory.low);
     space->brk_start = space->brk = 0;
     change_end(space);
 }
@@ -345,14 +356,27 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
     return result;
 }
 
+int linux_memory_map_vectors(LinuxAddressSpace *space) {
+    change_begin(space);
+    MmSpace memory = whole(space);
+    const uint64_t page = memory.high - GUEST_KUSER_BASE;
+    int64_t result = mm_place(&memory, GUEST_KUSER_BASE, page, GUEST_READ | GUEST_WRITE, 1);
+    if (result >= 0)
+        result = guest_kuser_build(guest_memory_data(&space->memory, GUEST_KUSER_BASE), page)
+                     ? -LINUX_ENOMEM
+                     : mm_protect(&memory, GUEST_KUSER_BASE, page, PROT_READ | PROT_EXEC);
+    change_end(space);
+    return result < 0 ? (int)result : 0;
+}
+
 int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    // An IA-32 program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_ia32),
+    // A 32-bit program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_compat32),
     // as Linux's STACK_TOP; others' at the top of the arena.
-    int ia32 = space->ia32 && space->high - space->arena_end >= size;
-    int64_t address = mm_place(&memory, ia32 ? space->high - size : 0, size, permissions, ia32);
+    int narrow = space->compat32 && space->high - space->arena_end >= size;
+    int64_t address = mm_place(&memory, narrow ? space->high - size : 0, size, permissions, narrow);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

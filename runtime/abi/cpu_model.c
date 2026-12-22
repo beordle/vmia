@@ -416,10 +416,22 @@ void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
     if (model->machine == GUEST_AARCH64) {
         *out = (GuestCpuAux){.hwcap = model->words[GUEST_CPU_AARCH64_HWCAP],
                              .hwcap2 = model->words[GUEST_CPU_AARCH64_HWCAP2], .platform = "aarch64"};
+        // What arm64's compat layer shows an ARM program of a CPU with AArch32's VFPv4 and NEON, which
+        // the front end runs whatever the model (arch/arm). Its crypto extensions the front end lacks.
+        enum {
+            ARM_HWCAP = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 12 | 1 << 13 | // half thumb fastmult vfp edsp neon vfpv3
+                        1 << 15 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20, // tls vfpv4 idiva idivt vfpd32 lpae
+            ARM_HWCAP2_CRC32 = 1 << 4,
+        };
+        out->compat32.hwcap = ARM_HWCAP;
+        out->compat32.hwcap2 = ARM_HWCAP2_CRC32;
+        out->compat32.platform = "v7l";
     } else {
         // Linux's x86 AT_HWCAP is CPUID 1 EDX. Its AT_HWCAP2 (ring-3 MWAIT, FSGSBASE) stays 0: the
         // engines keep the guest's FS base themselves.
         *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1], .hwcap2 = 0, .platform = "x86_64"};
+        out->compat32.hwcap = out->hwcap;
+        out->compat32.platform = "i686";
     }
     out->minsigstksz = frame.min_stack;
 }

@@ -75,7 +75,12 @@ static void trap(ArmLift *l, IrTrapKind kind, uint64_t pc, uint64_t info) {
 }
 static uint64_t here(const ArmLift *l) { return arm_pc(l->at, l->thumb, l->it); }
 
-void arm_undefined(ArmLift *l, uint32_t insn) { trap(l, IR_TRAP_ILLEGAL, here(l), insn); }
+// Three undefined instructions are what debuggers and compilers' traps use for a breakpoint, which
+// Linux makes of them (arm64's aarch32_break_handler).
+void arm_undefined(ArmLift *l, uint32_t insn) {
+    int breakpoint = l->thumb ? insn == 0xde01 || insn == 0xf7f0a000 : (insn & 0x0fffffff) == 0x07f001f0;
+    trap(l, breakpoint ? IR_TRAP_BREAKPOINT : IR_TRAP_ILLEGAL, here(l), insn);
+}
 void arm_unimplemented(ArmLift *l, uint32_t insn) { trap(l, IR_TRAP_UNIMPLEMENTED, here(l), insn); }
 // Linux reports a BKPT at the instruction itself.
 void arm_breakpoint(ArmLift *l, uint32_t imm) { trap(l, IR_TRAP_BREAKPOINT, here(l), imm); }

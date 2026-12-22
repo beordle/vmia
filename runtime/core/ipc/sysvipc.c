@@ -17,6 +17,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/clock.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_process.h"
 #include "core/task/task.h"
 
 #include <assert.h>
@@ -663,7 +664,7 @@ typedef struct {
 _Static_assert(sizeof(LinuxSemidDsX86) == 104, "Linux x86-64 semid64_ds");
 
 static int machine_is_x86(const KernelTask *task) {
-    return task && task->process && task->process->machine == GUEST_X86_64;
+    return task && task->process && kernel_call_machine(task->process) == GUEST_X86_64;
 }
 
 static int put_semid(const GuestMemory *memory, const KernelTask *task, uint64_t address, const LinuxSemidDs *ds) {

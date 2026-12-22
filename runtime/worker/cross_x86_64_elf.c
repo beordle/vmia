@@ -1468,7 +1468,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
         int rfd = g_x64.cache_read_fd;
         g_x64.cache_read_fd = -1;
         if (g_x64.share_enabled && g_x64.have_build_id && !debug_option("no-translation-cache")) {
-            (void)ir_jit_share_load(&g_x64.share, &x86_ir_guest, &g_x64.build_id, cross_x64_fd_read, &rfd);
+            (void)ir_jit_share_load(&g_x64.share, (const IrGuest *const[]){&x86_ir_guest}, 1, &g_x64.build_id, cross_x64_fd_read, &rfd);
         }
         (void)close(rfd);
     }

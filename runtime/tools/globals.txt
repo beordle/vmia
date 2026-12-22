@@ -145,8 +145,6 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
-worker/cross_aarch64_elf.c g_aarch64_abi_4k host  4 KiB-page variant of guest_abi_aarch64, initialized once
-worker/cross_aarch64_elf.c g_aarch64_abi_4k_ready host  whether g_aarch64_abi_4k was initialized
 worker/linux_x86_64.c a64_jit host  the AArch64 IR JIT engine's settings and shared translation cache
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory

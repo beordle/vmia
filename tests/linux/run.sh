@@ -319,6 +319,12 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
 "$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
+# 32-bit ARM programs in an AArch64 process (runtime/refactor/58-arm32.md), as A32 and as Thumb-2 code.
+for arch in arm thumb; do
+    "$zig" cc -target $arch-linux-musleabihf -mcpu=cortex_a15 -O1 -static -Wall -Wextra -Werror -pthread \
+        "$here/arm32.c" -o "$out/arm32_$arch"
+done
+"$zig" cc -target aarch64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/arm32.c" -o "$out/arm32_from64"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -3763,6 +3769,20 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# ARM programs, each at the end execing an AArch64 one; the first started by an AArch64 one. The same
+# programs run under qemu-arm, where there is one.
+expect arm32-a32 0 timeout 60 $run --root / "$out/arm32_from64" "$out/arm32_arm" "$out/cross_aarch64" "$out"
+expect arm32-t32 0 timeout 60 $run --root / "$out/arm32_thumb" "$out/cross_aarch64" "$out"
+for test_name in arm32-a32 arm32-t32; do
+    expect_line $test_name stdout PASSED
+    expect_line $test_name stdout 'AARCH64_ON_X86_64_LINUX_OK'
+done
+if command -v qemu-arm >/dev/null 2>&1; then
+    expect arm32-a32-qemu 0 timeout 60 qemu-arm "$out/arm32_arm" -qemu
+    expect arm32-t32-qemu 0 timeout 60 qemu-arm "$out/arm32_thumb" -qemu
+else
+    echo "arm32: not compared with qemu-arm, which is not here"
+fi
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

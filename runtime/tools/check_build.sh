@@ -431,7 +431,8 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              JLR
-runtime/worker/cross_aarch64_elf.*  JLRKX
+runtime/worker/cross_elf.*  JLRKX
+runtime/worker/cross_a*_elf.*  JLRKX
 runtime/worker/cross_x86_64_elf.*   BG
 runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
