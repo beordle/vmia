@@ -64,6 +64,10 @@ typedef struct {
     // now on: the guest may write them, or the window wrote them.
     void (*dirty)(void *context, uintptr_t at, size_t size);
     void *context;
+    // Optional: deduplicate a private read-only chunk against an identical read-only chunk held by
+    // another window. Returns a held peer chunk (refcount already incremented; caller drops `chunk`
+    // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers).
+    uintptr_t (*dedup_ro)(void *context, uintptr_t chunk);
 } GuestPagedHost;
 
 typedef struct GuestPagedApart GuestPagedApart; // guest_paged_apart.c

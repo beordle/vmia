@@ -313,12 +313,26 @@ int guest_paged_empty(const GuestPaged *window) {
 
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {
     uint64_t first = start / PAGE, end = (start + size) / PAGE, per = pages_per_chunk(window);
+    int try_dedup = !(access & GUEST_WINDOW_PAGE_WRITE) && window->host->dedup_ro != NULL;
     while (first < end) { // each mapped page keeps whether it is shared memory
         uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
         if (window->slot[chunk]) {
             for (uint64_t page = first; page < stop; ++page)
                 if (window->pages[page])
                     window->pages[page] = (uint8_t)(page_bits(access) | (window->pages[page] & (SHARED | APART | LAZY)));
+            if (try_dedup && window->slot[chunk] != window->host->zero) {
+                unsigned any = 0;
+                for (uint64_t p = chunk * per; p < (chunk + 1) * per; ++p) any |= window->pages[p];
+                if ((any & GUEST_WINDOW_PAGE_MAPPED) &&
+                    !(any & (GUEST_WINDOW_PAGE_WRITE | SHARED | APART | LAZY))) {
+                    uintptr_t cur = window->slot[chunk];
+                    uintptr_t peer = window->host->dedup_ro(window->host->context, cur);
+                    if (peer && peer != cur) {
+                        window->slot[chunk] = peer;
+                        let_go(window, cur);
+                    }
+                }
+            }
             settle(window, chunk);
         }
         first = stop;

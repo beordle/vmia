@@ -21,12 +21,22 @@ enum {
     GROW_CHUNKS = 16,                             // 1 MiB
     MEMORY_CHUNKS = 1 << (32 - WASM_CHUNK_SHIFT), // max chunks in wasm32 linear memory
     WASM_HIGH_BAND_SHIFT = 26,                    // 64 MiB sparse high bands
+    RO_DEDUP_SLOTS = 16384,                       // 256 KiB open-addressing table for 64 KiB RO chunks
 };
 _Static_assert(PAGES <= 16, "a chunk's dirty bits are 16");
+_Static_assert((RO_DEDUP_SLOTS & (RO_DEDUP_SLOTS - 1)) == 0, "RO_DEDUP_SLOTS must be power of two");
+
+typedef struct {
+    uint64_t hash;
+    uintptr_t chunk;
+} RoDedupEntry;
 
 static uint16_t dirty[MEMORY_CHUNKS];
 static uint32_t holders[MEMORY_CHUNKS];
 static uint8_t chunk_bits[MEMORY_CHUNKS / 8];
+static uint16_t ro_slot[MEMORY_CHUNKS]; // 0 = not indexed; else (slot + 1) in ro_table
+static RoDedupEntry ro_table[RO_DEDUP_SLOTS];
+static KernelMutex ro_lock;
 static uintptr_t *free_chunks;
 static size_t free_count, free_capacity;
 static KernelMutex pool_lock; // free_chunks and pooled_tables
@@ -120,6 +130,101 @@ static void hold_chunk(void *context, uintptr_t chunk) {
     if (object) wasm_object_hold(object);
 }
 
+static uint64_t hash_chunk(uintptr_t chunk) {
+    const uint64_t *p = (const uint64_t *)chunk;
+    uint64_t h1 = UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t h2 = UINT64_C(0xbf58476d1ce4e5b9);
+    for (size_t i = 0; i < WASM_CHUNK_BYTES / 16; ++i) {
+        h1 = (h1 ^ p[2 * i]) * UINT64_C(0x94d049bb133111eb);
+        h2 = (h2 ^ p[2 * i + 1]) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+    uint64_t h = h1 ^ (h2 >> 17) ^ (h2 << 47);
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return h ? h : 1u;
+}
+
+// O(1) eviction when a previously read-only chunk becomes writable, cleared, or freed.
+static void ro_dedup_evict(uintptr_t chunk) {
+    size_t n = number(chunk);
+    if (__atomic_load_n(&ro_slot[n], __ATOMIC_ACQUIRE) == 0) return;
+    kernel_mutex_lock(&ro_lock);
+    uint16_t s = __atomic_load_n(&ro_slot[n], __ATOMIC_RELAXED);
+    if (s) {
+        size_t idx = (size_t)(s - 1u);
+        if (ro_table[idx].chunk == chunk) {
+            ro_table[idx].chunk = 0;
+            ro_table[idx].hash = 0;
+        }
+        __atomic_store_n(&ro_slot[n], 0, __ATOMIC_RELEASE);
+    }
+    kernel_mutex_unlock(&ro_lock);
+}
+
+static int try_hold_live_chunk(uintptr_t chunk) {
+    size_t n = number(chunk);
+    uint32_t h = __atomic_load_n(&holders[n], __ATOMIC_ACQUIRE);
+    while (h > 0) {
+        if (__atomic_compare_exchange_n(&holders[n], &h, h + 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+    return 0;
+}
+
+static void give_chunk(void *context, uintptr_t chunk);
+
+static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
+    (void)context;
+    if (!chunk || lent(chunk)) return 0;
+    size_t n = number(chunk);
+    // Already indexed (or shared via an earlier dedup): nothing more to do.
+    if (__atomic_load_n(&ro_slot[n], __ATOMIC_ACQUIRE) != 0) return 0;
+    uint64_t h = hash_chunk(chunk);
+    size_t mask = RO_DEDUP_SLOTS - 1u;
+    size_t base = (size_t)(h & mask);
+    uintptr_t candidate = 0;
+    kernel_mutex_lock(&ro_lock);
+    // Re-check under lock in case another thread indexed `chunk` concurrently.
+    if (__atomic_load_n(&ro_slot[n], __ATOMIC_RELAXED) != 0) {
+        kernel_mutex_unlock(&ro_lock);
+        return 0;
+    }
+    size_t empty_slot = RO_DEDUP_SLOTS;
+    for (size_t probe = 0; probe < 8; ++probe) {
+        size_t idx = (base + probe) & mask;
+        uintptr_t peer = ro_table[idx].chunk;
+        if (!peer) {
+            if (empty_slot == RO_DEDUP_SLOTS) empty_slot = idx;
+            continue;
+        }
+        if (peer == chunk) {
+            kernel_mutex_unlock(&ro_lock);
+            return 0;
+        }
+        if (ro_table[idx].hash == h && try_hold_live_chunk(peer)) {
+            candidate = peer;
+            break;
+        }
+    }
+    if (!candidate) {
+        size_t dst = empty_slot < RO_DEDUP_SLOTS ? empty_slot : base;
+        uintptr_t old = ro_table[dst].chunk;
+        if (old) __atomic_store_n(&ro_slot[number(old)], 0, __ATOMIC_RELEASE);
+        ro_table[dst] = (RoDedupEntry){.hash = h, .chunk = chunk};
+        __atomic_store_n(&ro_slot[n], (uint16_t)(dst + 1u), __ATOMIC_RELEASE);
+        kernel_mutex_unlock(&ro_lock);
+        return 0;
+    }
+    kernel_mutex_unlock(&ro_lock);
+    // Verify full 64 KiB byte equality outside ro_lock while holding a live ref on `candidate`.
+    if (memcmp((const void *)candidate, (const void *)chunk, WASM_CHUNK_BYTES) == 0) return candidate;
+    give_chunk(NULL, candidate);
+    return 0;
+}
+
 static void give_chunk(void *context, uintptr_t chunk) {
     (void)context;
     if (lent(chunk)) {
@@ -128,6 +233,7 @@ static void give_chunk(void *context, uintptr_t chunk) {
         return;
     }
     if (__atomic_sub_fetch(&holders[number(chunk)], 1, __ATOMIC_ACQ_REL)) return;
+    ro_dedup_evict(chunk);
     pool_chunk(chunk);
 }
 
@@ -143,12 +249,18 @@ static unsigned pages_of(uintptr_t at, size_t size) {
 
 static void clear_range(void *context, uintptr_t at, size_t size) {
     (void)context;
-    clear_pages(at & ~(uintptr_t)(WASM_CHUNK_BYTES - 1), pages_of(at, size) & dirty[number(at)]);
+    uintptr_t chunk = at & ~(uintptr_t)(WASM_CHUNK_BYTES - 1);
+    if (!lent(chunk)) ro_dedup_evict(chunk);
+    clear_pages(chunk, pages_of(at, size) & dirty[number(at)]);
 }
 
 static void dirty_range(void *context, uintptr_t at, size_t size) {
     (void)context;
-    if (!lent(at & ~(uintptr_t)(WASM_CHUNK_BYTES - 1))) dirty[number(at)] |= (uint16_t)pages_of(at, size);
+    uintptr_t chunk = at & ~(uintptr_t)(WASM_CHUNK_BYTES - 1);
+    if (!lent(chunk)) {
+        ro_dedup_evict(chunk);
+        dirty[number(at)] |= (uint16_t)pages_of(at, size);
+    }
 }
 
 // Once, by the first space; under pool_lock, as two workers may make their first space at once.
@@ -162,7 +274,8 @@ static int zero_chunk(void) {
         } else {
             clear_pages(zero, dirty[number(zero)]);
             chunks = (GuestPagedHost){.zero = zero, .copy = copy_chunk, .hold = hold_chunk, .give = give_chunk,
-                                      .shared = shared_chunk, .clear = clear_range, .dirty = dirty_range};
+                                      .shared = shared_chunk, .clear = clear_range, .dirty = dirty_range,
+                                      .dedup_ro = dedup_ro_chunk};
         }
     }
     kernel_mutex_unlock(&pool_lock);
