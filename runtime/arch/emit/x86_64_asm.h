@@ -794,6 +794,13 @@ static inline void x64_cvttps2dq(X64Buf *b, unsigned d, unsigned s) {
     x64_u8(b, 0x0fu); x64_u8(b, 0x5bu);
     x64_modrm_reg(b, d, s);
 }
+// MOVSD xmm, xmm (sd) or MOVSS xmm, xmm: d's low 8 (4) bytes become s's, the rest of d stays.
+static inline void x64_movs_rr(X64Buf *b, int sd, unsigned d, unsigned s) {
+    x64_u8(b, sd ? 0xf2u : 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x10u);
+    x64_modrm_reg(b, d, s);
+}
 // MOVQ xmm, xmm: the low 8 bytes, the high 8 zeroed.
 static inline void x64_movq_rr(X64Buf *b, unsigned d, unsigned s) {
     x64_u8(b, 0xf3u);

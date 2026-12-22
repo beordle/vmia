@@ -261,6 +261,10 @@ The first public development line. Everything below is new to users of this repo
   condition that follows it, in ARM, Thumb (IT blocks) or AArch64 code, is one host compare and
   branch or conditional move. Loops of compares, selects and carries run 10% to 40% faster;
   translations kept from earlier versions are made again.
+- AArch64 guests on an x86-64 host: a scalar floating-point result (`FADD`, `FSUB`, `FMUL`, `FDIV`,
+  `SCVTF`, `FMOV` ..) is written to its register with one host instruction, where the eight host
+  registers that hold guest vector registers were stored and reloaded twice: loops of double
+  arithmetic run three to nine times faster.
 - AArch64 guests: the SHA-256 instructions (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`) run as
   the host's own SHA extensions on an x86-64 host that has them (and as the same instructions on an
   AArch64 host) instead of a call into the instruction interpreter each: a loop of them runs about

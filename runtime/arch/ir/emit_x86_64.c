@@ -1185,6 +1185,20 @@ static void emit_x64_vpins_spill(X64EmitState *e) {
         x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
 }
 
+// The pinned registers that hold some of the state's [off, off + bytes), and only those: to the
+// state, and from it.
+static void emit_x64_vpins_spill_span(X64EmitState *e, uint64_t off, unsigned bytes) {
+    for (unsigned p = 0; p < e->nvpinned; ++p)
+        if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
+            x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
+}
+
+static void emit_x64_vpins_load_span(X64EmitState *e, uint64_t off, unsigned bytes) {
+    for (unsigned p = 0; p < e->nvpinned; ++p)
+        if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
+            x64_movdqu_load_disp(&e->buf, e->vpin_reg[p], RX_STATE, (int32_t)e->vpin_off[p]);
+}
+
 static int find_exact_vpin(const X64EmitState *e, uint64_t off) {
     for (unsigned p = 0; p < e->nvpinned; ++p) {
         if (off == e->vpin_off[p]) return (int)p;
@@ -1307,6 +1321,52 @@ static unsigned x64_use(X64EmitState *st, IrValue v, unsigned scratch) {
 // The register the operation's result is made in: its own, or `scratch`.
 static unsigned x64_def(const X64EmitState *st, uint32_t i, unsigned scratch) {
     return st->ra.reg_of[i] >= 0 ? (unsigned)st->ra.reg_of[i] : scratch;
+}
+
+// A PUT of an integer to part of a pinned vector register (AArch64's scalar results: the value to
+// the low half, zero to the high one; AArch32's D registers, the halves of a Q): done on the
+// register, where an instruction or two do it. Returns 0 when it is not one of these, and the
+// caller stores to the state between a spill and a load of that register. *paired is the PUT of
+// zero to the high half that the instruction made here has done as well, when there is one: the
+// next operation that makes code (constants aside).
+static int emit_x64_put_vpin_part(X64EmitState *st, uint32_t i, IrValue *paired) {
+    X64Buf *b = &st->buf;
+    const IrBlock *block = st->block;
+    const IrOp *op = &block->ops[i];
+    IrType sty = (IrType)op->sty;
+    if (sty != IR_I64 && sty != IR_I32) return 0;
+    for (unsigned p = 0; p < st->nvpinned; ++p) {
+        uint64_t base = st->vpin_off[p];
+        unsigned pin = st->vpin_reg[p];
+        int32_t imm = 0;
+        if (sty == IR_I64 && op->imm == base + 8u) {
+            if (x64_val_imm(st, op->a, 1, &imm) && imm == 0) {
+                x64_movq_rr(b, pin, pin);
+            } else {
+                x64_mov_to_xmm(b, 1, 0, x64_use(st, op->a, X64_RAX));
+                x64_sse_pbin(b, 0x6cu, pin, 0); // punpcklqdq: the low half stays, the high one is xmm0's
+            }
+            return 1;
+        }
+        if (op->imm != base) continue;
+        if (sty == IR_I32) {
+            x64_mov_to_xmm(b, 0, 0, x64_use(st, op->a, X64_RAX));
+            x64_movs_rr(b, 0, pin, 0);
+            return 1;
+        }
+        uint32_t j = i + 1u;
+        while (j < block->nops && ((block->ops[j].flags & IR_OP_COLD) || st->ra.dead[j] || block->ops[j].op == IR_CONST)) ++j;
+        if (j < block->nops && block->ops[j].op == IR_PUT && (IrType)block->ops[j].sty == IR_I64 &&
+            block->ops[j].imm == base + 8u && x64_val_imm(st, block->ops[j].a, 1, &imm) && imm == 0) {
+            x64_mov_to_xmm(b, 1, pin, x64_use(st, op->a, X64_RAX)); // movq: the high half zeroed
+            *paired = j;
+        } else {
+            x64_mov_to_xmm(b, 1, 0, x64_use(st, op->a, X64_RAX));
+            x64_movs_rr(b, 1, pin, 0);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 // An operand as the host's flags name it (X64EmitState.hf) for a comparison of type sty: the value
@@ -3003,9 +3063,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     }
 
     uint32_t side_link = IR_JIT_LINK_SIDE; // the next side exit's link slot
+    IrValue paired_put = IR_NONE; // a PUT the one before it has done (emit_x64_put_vpin_part)
     for (uint32_t i = 0; i < block->nops; ++i) {
         const IrOp *op = &block->ops[i];
-        if ((op->flags & IR_OP_COLD) || st.ra.dead[i]) continue;
+        if ((op->flags & IR_OP_COLD) || st.ra.dead[i] || i == paired_put) continue;
         IrType ty = (IrType)op->ty;
         IrType sty = (IrType)op->sty;
         int is64 = (ty == IR_I64);
@@ -3043,7 +3104,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 x64_mov_from_xmm(b, is64, dst, st.vpin_reg[vpin]);
                 emit_store_val(b, dst, i);
             } else {
-                if (has_any_vpin_overlap(&st, op->imm, ir_type_bytes(ty))) emit_x64_vpins_spill(&st);
+                emit_x64_vpins_spill_span(&st, op->imm, ir_type_bytes(ty));
                 if (ty == IR_V128) {
                     unsigned vd = emit_x64_dst_v128(&st, 0, i);
                     x64_movdqu_load_disp(b, vd, RX_STATE, (int32_t)op->imm);
@@ -3078,9 +3139,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             }
             if (sty == IR_V128 && vpin >= 0) {
                 emit_x64_load_v128(&st, st.vpin_reg[vpin], op->a);
+            } else if (emit_x64_put_vpin_part(&st, i, &paired_put)) {
+                // done on the pinned register
             } else {
-                int vov = has_any_vpin_overlap(&st, op->imm, ir_type_bytes(sty));
-                if (vov) emit_x64_vpins_spill(&st);
+                emit_x64_vpins_spill_span(&st, op->imm, ir_type_bytes(sty));
                 if (sty == IR_V128) {
                     unsigned va = emit_x64_get_v128(&st, 0, op->a);
                     x64_movdqu_store_disp(b, RX_STATE, (int32_t)op->imm, va);
@@ -3093,7 +3155,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                                        x64_use(&st, op->a, X64_RAX));
                     }
                 }
-                if (vov) emit_x64_vpins_load(&st);
+                emit_x64_vpins_load_span(&st, op->imm, ir_type_bytes(sty));
             }
             x64_flags_kept(&st, op_pos); // moves and stores
             break;

@@ -59,6 +59,8 @@ typedef struct {
     unsigned char v[32];
     unsigned char scratch[32];
     uint32_t f[8]; // flags: 0 or 1 each (xflag_guest)
+    uint64_t pad;
+    unsigned char q[4][16]; // vector registers the back end keeps in host registers (xvpin_guest)
 } XTestState;
 
 static uint64_t xtest_helper_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
@@ -955,6 +957,147 @@ static void test_x64_flags(void) {
         }
         ir_block_destroy(&b);
     }
+    munmap(jit, jsz);
+}
+
+// ---- Parts of pinned vector registers (refactor/56-host-emit.md, "钉住的向量寄存器的部分读写") ----
+// A guest whose vector registers the back end keeps in host registers for the block
+// (IrGuest.vpinned_offsets): integers of every width written to and read from any bytes of them
+// (a scalar result's two writes, the value to the low half and zero to the high one, with and
+// without a constant between them, alone and in the other order; the halves and quarters; bytes
+// across two registers), between whole registers read, combined and written, helper calls that
+// read the state, accesses that fault and early exits. Against the interpreter, which has only
+// the state.
+
+static const IrGuest xvpin_guest = {
+    .name = "xvpin", .state_size = sizeof(XTestState),
+    .pc_offset = (uint32_t)offsetof(XTestState, pc),
+    .scratch_offset = (uint32_t)offsetof(XTestState, scratch),
+    .scratch_size = sizeof(((XTestState *)0)->scratch),
+    .vpinned_offsets = {(uint16_t)offsetof(XTestState, q[0]), (uint16_t)offsetof(XTestState, q[1]),
+                        (uint16_t)offsetof(XTestState, q[2]), (uint16_t)offsetof(XTestState, q[3])},
+    .vpinned_count = 4,
+    .helpers = xtest_helpers, .helper_count = 1,
+};
+
+static void xvpin_block(IrBlock *b, uint64_t *seed, int steps, int with_mem) {
+    static const IrType widths[4] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    const uint32_t q0 = (uint32_t)offsetof(XTestState, q);
+    XFlagGen gen = {.b = b, .seed = seed};
+    XFlagGen *g = &gen;
+    uint64_t pc = 0x4000;
+    ir_begin_insn(b, pc);
+    for (int r = 0; r < 4; ++r) g->ints[g->ni++] = ir_get(b, IR_I64, (uint32_t)(r * 8u));
+    for (int k = 0; k < steps; ++k) {
+        ir_begin_insn(b, pc += 4);
+        uint64_t pick = xflag_rand(g, with_mem ? 20u : 17u);
+        uint32_t reg = q0 + 16u * (uint32_t)xflag_rand(g, 4);
+        if (pick < 4) {
+            // A scalar result: the value to the low half, zero to the high one.
+            IrValue v = xflag_int(g, IR_I64, 6);
+            unsigned how = (unsigned)xflag_rand(g, 8);
+            if (how == 0) {
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+                ir_put(b, reg, v);
+            } else if (how == 1) {
+                ir_put(b, reg, v);
+            } else if (how == 2) {
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            } else if (how == 3) {
+                ir_put(b, reg, v);
+                ir_put(b, reg + 8u, xflag_int(g, IR_I64, 4));
+            } else if (how == 4) {
+                ir_put(b, reg, v);
+                ir_put(b, 32, xflag_int(g, IR_I64, 0)); // not a constant between: two instructions
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            } else {
+                ir_put(b, reg, v);
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            }
+        } else if (pick < 7) {
+            // Any width at any bytes, across two registers and past the last one too.
+            IrType ty = widths[xflag_rand(g, 4)];
+            uint32_t off = xflag_rand(g, 3) ? reg + (uint32_t)xflag_rand(g, 4) * ir_type_bytes(ty) % 16u
+                                            : q0 + (uint32_t)xflag_rand(g, 64u - ir_type_bytes(ty) + 1u);
+            IrValue v = xflag_int(g, IR_I64, 4);
+            ir_put(b, off, ty == IR_I64 ? v : ir_conv(b, IR_TRUNC, ty, v));
+        } else if (pick < 10) {
+            IrType ty = widths[xflag_rand(g, 4)];
+            uint32_t off = xflag_rand(g, 3) ? reg + (uint32_t)xflag_rand(g, 4) * ir_type_bytes(ty) % 16u
+                                            : q0 + (uint32_t)xflag_rand(g, 64u - ir_type_bytes(ty) + 1u);
+            IrValue v = ir_get(b, ty, off);
+            xflag_push_int(g, ty == IR_I64 ? v : ir_conv(b, xflag_rand(g, 2) ? IR_ZEXT : IR_SEXT, IR_I64, v));
+        } else if (pick < 13) {
+            // Whole registers: read, combined, written to a register or beside them.
+            IrValue x = ir_get(b, IR_V128, reg), y = ir_get(b, IR_V128, q0 + 16u * (uint32_t)xflag_rand(g, 4));
+            IrValue v = xflag_rand(g, 3) ? ir_bin(b, xflag_rand(g, 2) ? IR_XOR : IR_OR, x, y) : x;
+            ir_put(b, xflag_rand(g, 4) ? q0 + 16u * (uint32_t)xflag_rand(g, 4) : (uint32_t)offsetof(XTestState, v), v);
+        } else if (pick == 13) {
+            xflag_push_int(g, ir_call(b, &xtest_helper, IR_I64, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 0)));
+        } else if (pick == 14) {
+            IrValue c = ir_cmp(b, IR_LTU, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 3));
+            if (xflag_rand(g, 4) == 0) ir_exit_if(b, c, IR_TRAP_DIVIDE, 0x77u + (uint64_t)k);
+            else ir_exit_if(b, c, IR_TRAP_NONE, 0x9000u + (uint64_t)k * 4u);
+        } else if (pick < 17) {
+            xflag_push_int(g, ir_bin(b, xflag_rand(g, 2) ? IR_ADD : IR_XOR, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 4)));
+        } else {
+            IrValue addr = ir_bin(b, IR_AND, xflag_int(g, IR_I64, 0), ir_const(b, IR_I64, xflag_rand(g, 8) == 0 ? 0x3fffu : 0x1fffu));
+            if (pick == 17) xflag_push_int(g, ir_load(b, IR_I64, addr, 0));
+            else ir_store(b, addr, xflag_int(g, IR_I32, 4), 0);
+        }
+    }
+    ir_begin_insn(b, pc += 4);
+    for (int r = 0; r < 3; ++r) ir_put(b, (uint32_t)((5 + r) * 8u), xflag_int(g, IR_I64, 0));
+    ir_term_jump(b, 0x8000);
+}
+
+static void test_x64_vpin_parts(void) {
+    size_t jsz = 1u << 20;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+    static XBigRam ram;
+    uint64_t seed = UINT64_C(0x7670696e2d707574);
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+    uint64_t blocks0 = xisel_blocks, faults0 = xisel_faults, exits0 = xisel_side_exits;
+    for (int iter = 0; iter < 6000; ++iter) {
+        int mode = iter % 4;
+        IrBlock b;
+        ir_block_init(&b, &xvpin_guest);
+        xvpin_block(&b, &seed, 3 + (int)(xorshift64(&seed) % 26u), mode != XISEL_PLAIN);
+        if ((iter / 4) & 1) ir_optimize(&b);
+        ram.ro_start = mode == XISEL_FAST_CALLBACKS ? 6000u : 0u;
+        for (int run = 0; run < 2; ++run) {
+            XTestState st;
+            xisel_state(&st, &seed);
+            for (size_t i = 0; i < sizeof(st.q); ++i) ((unsigned char *)st.q)[i] = (unsigned char)xorshift64(&seed);
+            for (size_t i = 0; i < sizeof(st.v); ++i) st.v[i] = (unsigned char)xorshift64(&seed);
+            diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+        }
+        ir_block_destroy(&b);
+    }
+    CHECK(xisel_blocks - blocks0 == 12000u);
+    CHECK(xisel_faults - faults0 > 50u);
+    CHECK(xisel_side_exits - exits0 > 200u);
+
+    // What the two writes of a scalar result cost: with only that in a block, the code holds no
+    // store of a vector register to the state between its entry and its exit (MOVDQU m128, xmm:
+    // F3 [REX] 0F 7F) but the four at the block's end.
+    IrBlock b;
+    ir_block_init(&b, &xvpin_guest);
+    ir_begin_insn(&b, 0x4000);
+    ir_put(&b, (uint32_t)offsetof(XTestState, q[1]), ir_bin(&b, IR_ADD, ir_get(&b, IR_I64, 0), ir_get(&b, IR_I64, (uint32_t)offsetof(XTestState, q[2]))));
+    ir_put(&b, (uint32_t)offsetof(XTestState, q[1]) + 8u, ir_const(&b, IR_I64, 0));
+    ir_term_jump(&b, 0x4004);
+    size_t n = 0, stores = 0;
+    CHECK_EQ(ir_x64_emit_jit(&b, jit, jsz, &n), 0); // the registers are pinned in this form only
+    for (size_t i = 0; i + 4 < n; ++i) {
+        size_t k = i;
+        if (jit[k] != 0xf3) continue;
+        if ((jit[k + 1] & 0xf0) == 0x40) ++k;
+        stores += jit[k + 1] == 0x0f && jit[k + 2] == 0x7f && (jit[k + 3] & 0xc0) != 0xc0;
+    }
+    CHECK_EQ(stores, 4u);
+    ir_block_destroy(&b);
     munmap(jit, jsz);
 }
 
@@ -2009,6 +2152,7 @@ int main(void) {
     test_live_ir_x64();
     test_x64_isel();
     test_x64_flags();
+    test_x64_vpin_parts();
     test_ir_opt_inverted_comparison();
     test_ir_opt_flag_conditions();
     test_ir_opt_commutative_constant();
