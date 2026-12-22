@@ -358,6 +358,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- AArch64 and AArch32 guests on an x86-64 host: a condition tested after a vector register was set
+  to zero since the comparison, as in `cmp; movi v0.2d, #0; csel`, took the wrong side. ReDroid
+  10's `keystore` crashed on it (a null pointer read in `authToken2HidlVec`).
 - AArch64 and AArch32 guests on an x86-64 host: a store to a page that mprotect had just made
   read-only, or an access to one just unmapped, went to the host's page instead of raising SIGSEGV
   (and could end the worker); and code in a private mapping of a file, changed through a shared

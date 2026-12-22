@@ -544,7 +544,9 @@ ARM 客体的 N、Z、C、V 在状态里各是一个 `uint32_t`，值只有 0 �
 - 宿主标志描述 `X64EmitState.hf`：记下最近一条设置标志的指令是什么（`cmp a, b` / `sub`，或 `add a, b`，或
   只定义了 Z、S 的逻辑运算）、操作数和结果是哪些 IR 值、以及此后代码写到了哪里。只有当 `hf.pos` 等于当前
   发射位置时它才有效；不改标志的指令（`mov`、`lea`、`setcc`、`movzx`、读写状态槽）发完后用 `x64_flags_kept`
-  把位置跟上，其余任何发射都让它自动失效，不需要逐处作废。
+  把位置跟上，其余任何发射都让它自动失效，不需要逐处作废。告诉 `x64_flags_kept`「这段不改标志」的代码里，
+  每一条指令都得真的不改：取操作数用 `x64_use_keep_flags` / `emit_load_val_ex(..., keep_flags = 1)`，常量 0
+  发成 `mov r32, 0` 而不是 `xor`（见下面「`PUT` 里的 `xor` 毁掉宿主标志」）。
 - `x64_flags_hold()`：一个比较若能由当前宿主标志直接回答，就不再发 `cmp`：同操作数或交换操作数的六种比较、
   结果与 0 的比较（ZF/SF）、加法的进位（`res <u lhs`，CF）、`ADDV`/`SUBV`（OF）。于是一条 `CMP x, y` 是
   一条 `cmp` 加四条 `setcc byte [state+off]`；`SUBS` 是 `sub` 加四条 `setcc`。
@@ -604,6 +606,19 @@ ARM 客体的 N、Z、C、V 在状态里各是一个 `uint32_t`，值只有 0 �
   比较与使用之间出错时信号帧里的标志（处理函数还改写它们）；标志全冷时出错的帧；系统调用里到达的信号的帧；
   定时器信号打断循环时帧里的标志。输出与 qemu 对同一文件的输出逐字相同，并存为
   `cross_flags.aarch64.txt`/`cross_flags.aarch32.txt`（没有 qemu 时只与存的比，有 qemu 时两者都比）。
+- **`PUT` 里的 `xor` 毁掉宿主标志（已修）。** `IR_PUT` 发完后调 `x64_flags_kept`，但它取操作数用的是
+  `x64_use`，常量 0 在那里发成 `xor eax, eax`：ZF=1、CF=0。能走到这条路的是往钉住的向量寄存器写整数的
+  `emit_x64_put_vpin_part`（`movq xmm, rax`，常量不能作立即数）。于是 AArch64 的
+  `cmp w8, #0x45; movi v0.2d, #0; csel w8, w8, w22, lo` 发成 `cmp r9d, 0x45; setcc ×4; xor eax, eax;
+  movq xmm8, rax; cmovae r9d, esi`，`cmovae` 读到的是 `xor` 的标志，恒取 w22。`hidl_vec::resize`
+  内联后正是这个形状，ReDroid 10 的 keystore（`authToken2HidlVec`）每次走到都从空指针拷 0x45 字节而崩溃。
+  现在 `PUT` 的各条路取操作数都用 `x64_use_keep_flags`；`IR_JIT_SHARE_DISK_VERSION` 升到 19，
+  之前留在盘上的翻译不再取用。验证：`test_x64_flags` 第 4 段（带 `flags_bool` 且有钉住
+  向量寄存器的测试客体 `xflagpin_guest`：比较写四个标志槽之后、`SELECT` 与分支之前夹一个 `PUT`，九种目标
+  × 五种来源 × 两种宽度）在修之前 252 处不一致；检查 L 的 `irjit-aarch64-closure`
+  （`tests/linux/cross_aarch64.c` 的 `flags_kept`：`cmp` 与 `csel`/`cset`/`b.cond` 之间夹 `movi`、`fmov dN, xzr`、
+  `fmov sN, wzr`、`movi dN, #0`、`fmov dN, xM`）在修之前以 `flags_kept: 1` 失败。arm64 后端没有这个问题：
+  它不记宿主标志描述，装常量的 `movz`/`movk` 也不改标志。
 - 故意改坏后的结果：把一处条件映射改错（结果与 0 的 `LTS` 取 `NS` 而不是 `S`）时
   `test_host_emit_x86_64` 报 19135 处不一致；`flags_condition` 的 GE 不交换操作数时单元测试 160 处失败、
   两个 AArch32 客体用例失败；`x64_flags_hold` 不检查发射位置（用了过期的宿主标志）时单元测试 254 处不一致、

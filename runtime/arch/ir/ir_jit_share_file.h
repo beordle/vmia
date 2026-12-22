@@ -34,7 +34,9 @@
 // 18: a 16-byte store from the state copied as two 8-byte halves (refactor/56-host-emit.md, section 7);
 // blobs found through an index and taken one at a time; records packed; kept by use
 // (refactor/30-persistent-translations.md, section 14)
-#define IR_JIT_SHARE_DISK_VERSION 18u
+// 19: no XOR between a comparison and the uses of its flags (refactor/56-host-emit.md, "条件标志"):
+// translations kept from before took the wrong side of such a condition
+#define IR_JIT_SHARE_DISK_VERSION 19u
 
 enum {
     IR_JIT_SHARE_HOST_AARCH64 = 1u,

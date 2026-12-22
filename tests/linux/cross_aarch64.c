@@ -583,6 +583,66 @@ static int memory_events(void) {
     return result;
 }
 
+// A comparison's flags read after a vector register was written in between (flags_kept): the
+// conditions of the CSEL, the CSET and the branch are the comparison's, whatever the write of the
+// register does on the host. The registers written are zeroed, in each way the compilers do it, or
+// take a general register's value.
+__asm__(".text\n"
+        ".globl flags_kept_movi\n"
+        "flags_kept_movi:\n"
+        "  cmp w0, #0x45\n"
+        "  movi v0.2d, #0\n"
+        "  csel w0, w0, w1, lo\n"
+        "  ret\n"
+        ".globl flags_kept_fmov64\n"
+        "flags_kept_fmov64:\n"
+        "  cmp x0, #0x45\n"
+        "  fmov d1, xzr\n"
+        "  csel x0, x0, x1, hi\n"
+        "  ret\n"
+        ".globl flags_kept_fmov32\n"
+        "flags_kept_fmov32:\n"
+        "  cmp w0, #0x45\n"
+        "  fmov s2, wzr\n"
+        "  cset w0, ge\n"
+        "  ret\n"
+        ".globl flags_kept_branch\n"
+        "flags_kept_branch:\n"
+        "  cmp w0, w1\n"
+        "  movi d3, #0\n"
+        "  b.lo 1f\n"
+        "  mov w0, #7\n"
+        "  ret\n"
+        "1: mov w0, #9\n"
+        "  ret\n"
+        ".globl flags_kept_value\n"
+        "flags_kept_value:\n"
+        "  cmp x0, x1\n"
+        "  fmov d4, x2\n"
+        "  csel x0, x0, x1, ne\n"
+        "  fmov x3, d4\n"
+        "  add x0, x0, x3\n"
+        "  ret\n");
+uint32_t flags_kept_movi(uint32_t a, uint32_t b);
+uint64_t flags_kept_fmov64(uint64_t a, uint64_t b);
+uint32_t flags_kept_fmov32(int32_t a);
+uint32_t flags_kept_branch(uint32_t a, uint32_t b);
+uint64_t flags_kept_value(uint64_t a, uint64_t b, uint64_t c);
+
+static int flags_kept(void) {
+    static const uint64_t vals[] = {0, 1, 0x44, 0x45, 0x46, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+        volatile uint64_t v = vals[i];
+        uint32_t w = (uint32_t)v;
+        if (flags_kept_movi(w, 0x1000) != (w < 0x45 ? w : 0x1000)) return 1 + (int)i * 10;
+        if (flags_kept_fmov64(v, 0x1000) != (v > 0x45 ? v : 0x1000)) return 2 + (int)i * 10;
+        if (flags_kept_fmov32((int32_t)w) != ((int32_t)w >= 0x45)) return 3 + (int)i * 10;
+        if (flags_kept_branch(w, 0x45) != (w < 0x45 ? 9u : 7u)) return 4 + (int)i * 10;
+        if (flags_kept_value(v, 0x45, 0) != v || flags_kept_value(v, v, 5) != v + 5) return 5 + (int)i * 10;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
     if (argc == 2 && strcmp(argv[1], "code-events") == 0) {
@@ -603,6 +663,11 @@ int main(int argc, char **argv) {
     struct utsname uts;
     if (uname(&uts) != 0 || strcmp(uts.machine, "aarch64") != 0) return 3;
     if (crc_checks()) return 22;
+    int kept = flags_kept();
+    if (kept) {
+        printf("flags_kept: %d\n", kept);
+        return 25;
+    }
     int views = code_views();
     if (views) {
         printf("code_views: %d\n", views);

@@ -702,6 +702,21 @@ static const IrGuest xflag_guest = {
     .helpers = xtest_helpers, .helper_count = 1,
 };
 
+// The same with vector registers the back end keeps in host registers (section 4 of test_x64_flags).
+static const IrGuest xflagpin_guest = {
+    .name = "xflagpin", .state_size = sizeof(XTestState),
+    .pc_offset = (uint32_t)offsetof(XTestState, pc),
+    .scratch_offset = (uint32_t)offsetof(XTestState, scratch),
+    .scratch_size = sizeof(((XTestState *)0)->scratch),
+    .flags_offset = (uint32_t)offsetof(XTestState, f),
+    .flags_size = sizeof(((XTestState *)0)->f),
+    .flags_bool = 1,
+    .vpinned_offsets = {(uint16_t)offsetof(XTestState, q[0]), (uint16_t)offsetof(XTestState, q[1]),
+                        (uint16_t)offsetof(XTestState, q[2]), (uint16_t)offsetof(XTestState, q[3])},
+    .vpinned_count = 4,
+    .helpers = xtest_helpers, .helper_count = 1,
+};
+
 enum { XFLAG_CMPS = 8 };
 static const IrOpcode xflag_cmps[XFLAG_CMPS] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES, IR_ADDV, IR_SUBV};
 
@@ -956,6 +971,62 @@ static void test_x64_flags(void) {
             }
         }
         ir_block_destroy(&b);
+    }
+
+    // 4. A PUT between a comparison's flag writes and its uses, of each kind the emitter says keeps
+    //    the host's flags: a constant (zero among them: no XOR may make it) or a register, to a
+    //    general register's slot, to a flag's, and to the halves and the low quarter of a vector
+    //    register kept in a host register (a scalar result: the value low, zero high).
+    for (unsigned width = 0; width < 2; ++width) {
+        for (unsigned kind = 0; kind < 9; ++kind) {
+            for (unsigned src = 0; src < 5; ++src) {
+                static const uint64_t consts[4] = {0, 1, UINT64_C(0x123456789a), UINT64_MAX};
+                const uint32_t q1 = (uint32_t)offsetof(XTestState, q[1]);
+                IrType ty = width ? IR_I64 : IR_I32;
+                IrBlock b;
+                ir_block_init(&b, &xflagpin_guest);
+                ir_begin_insn(&b, 0x4000);
+                IrValue x = ir_get(&b, IR_I64, 0), y = ir_get(&b, IR_I64, 8);
+                IrValue v64 = src < 4 ? ir_const(&b, IR_I64, consts[src]) : ir_get(&b, IR_I64, 16);
+                IrValue v32 = src < 4 ? ir_const(&b, IR_I32, consts[src]) : ir_conv(&b, IR_TRUNC, IR_I32, v64);
+                IrValue zero = ir_const(&b, IR_I64, 0);
+                if (!width) x = ir_conv(&b, IR_TRUNC, ty, x), y = ir_conv(&b, IR_TRUNC, ty, y);
+                if (kind & 1u) y = ir_const(&b, ty, 0x45);
+                IrValue res = ir_bin(&b, IR_SUB, x, y);
+                ir_put(&b, xflag_slot(0), ir_cmp(&b, IR_LTS, res, ir_const(&b, ty, 0)));
+                ir_put(&b, xflag_slot(1), ir_cmp(&b, IR_EQ, res, ir_const(&b, ty, 0)));
+                ir_put(&b, xflag_slot(2), ir_cmp(&b, IR_LEU, y, x));
+                ir_put(&b, xflag_slot(3), ir_cmp(&b, IR_SUBV, x, y));
+                ir_begin_insn(&b, 0x4004);
+                switch (kind) {
+                case 0: case 1: ir_put(&b, q1, v64), ir_put(&b, q1 + 8u, zero); break; // a scalar result
+                case 2: ir_put(&b, q1, v64); break;
+                case 3: ir_put(&b, q1 + 8u, v64); break;
+                case 4: ir_put(&b, q1, v32); break;
+                case 5: ir_put(&b, q1 + 8u, zero), ir_put(&b, q1, v64); break;
+                case 6: ir_put(&b, 48, v64); break;
+                case 7: ir_put(&b, xflag_slot(5), ir_bin(&b, IR_AND, v32, ir_const(&b, IR_I32, 1))); break;
+                default: ir_put(&b, q1 + 4u, v32); break; // not on the register: through the state
+                }
+                ir_begin_insn(&b, 0x4008);
+                IrValue lo = ir_cmp(&b, IR_LTU, x, y);
+                ir_put(&b, 40, ir_select(&b, lo, ir_get(&b, IR_I64, 0), ir_get(&b, IR_I64, 24)));
+                ir_term_branch(&b, lo, 0x8000, 0x8800);
+                if (src & 1u) ir_optimize(&b);
+                for (unsigned i = 0; i < NEDGE; ++i) {
+                    XTestState st;
+                    xisel_state(&st, &seed);
+                    st.r[0] = edge[i];
+                    st.r[1] = edge[(i * 7u + kind) % NEDGE];
+                    for (unsigned k = 0; k < 8; ++k) st.f[k] = (i + k) & 1u;
+                    ram.ro_start = 0;
+                    for (int mode = 0; mode < 4; ++mode) diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+                    st.r[1] = 0x45;
+                    diff_x64_isel(jit, jsz, &b, &st, &ram, XISEL_FAST_LINEAR);
+                }
+                ir_block_destroy(&b);
+            }
+        }
     }
     munmap(jit, jsz);
 }
