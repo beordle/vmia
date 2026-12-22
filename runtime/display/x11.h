@@ -56,6 +56,7 @@ int x11_server_dispatch(X11Server *srv, int *moved);
 void x11_server_callbacks(X11Server *srv, HostDisplayCallbacks *out);
 int x11_server_snapshot_save(const X11Server *srv, struct SnapshotWriter *out, const X11SnapshotOps *ops);
 int x11_server_snapshot_restore(X11Server *srv, struct SnapshotReader *in, const X11SnapshotOps *ops);
+void x11_present_gpu_windows(X11Server *srv);
 
 #ifdef __cplusplus
 }

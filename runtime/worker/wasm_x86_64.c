@@ -1412,12 +1412,25 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     uint64_t start;
     size_t size;
     profile_window(r, pc, &start, &size);
-    if (guest_memory_ready(memory, start, size) || tls_lazy_pending) return NULL;
+    aot_mt_unlock();
+    if (guest_memory_ready(memory, start, size) || tls_lazy_pending) {
+        aot_mt_lock();
+        return NULL;
+    }
     unsigned char *copy = malloc(size);
-    if (!copy) return NULL;
+    if (!copy) {
+        aot_mt_lock();
+        return NULL;
+    }
     guest_memory_read(memory, start, copy, size);
     ShadowContentIdentity content = {.size = size};
     sha256(copy, size, content.sha256);
+    aot_mt_lock();
+    AotMapping *existing = mapping_at(self, pc, compat);
+    if (existing) {
+        free(copy);
+        return existing;
+    }
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, 0),
                           .generation = aot.generation - 1};
     mapping.key.identity[5] = compat ? 1 : 0;
@@ -1454,6 +1467,7 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
 // content-addressed PIC AOT images can match it across ASLR base addresses.
 static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int compat) {
     if (aot.off || !aot.image_count) return NULL;
+    if (self->space.memory.lazy && tls_worker_id != 0) return NULL;
     size_t idx = 0;
     const GuestMemory *memory = &self->space.memory;
     if (!mm_find_region(memory, pc, &idx)) return NULL;
@@ -1464,13 +1478,25 @@ static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int 
     size_t size;
     profile_window(r, pc, &start, &size);
     if (!image_has_size(size)) return NULL;
-    if (guest_memory_ready(memory, start, size) || tls_lazy_pending) return NULL;
+    // Release aot_mt_lock before faulting lazy pages or hashing large regions (avoids AB-BA
+    // deadlock with mm/lazy locks and prevents blocking helper workers during SHA-256).
+    aot_mt_unlock();
+    if (guest_memory_ready(memory, start, size) || tls_lazy_pending) {
+        aot_mt_lock();
+        return NULL;
+    }
     unsigned char *copy = malloc(size);
-    if (!copy) return NULL;
+    if (!copy) {
+        aot_mt_lock();
+        return NULL;
+    }
     guest_memory_read(memory, start, copy, size);
     ShadowContentIdentity content = {.size = size};
     sha256(copy, size, content.sha256);
     free(copy);
+    aot_mt_lock();
+    AotMapping *existing = mapping_at(self, pc, compat);
+    if (existing) return existing;
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, 0),
                           .generation = aot.generation - 1};
     mapping.key.identity[5] = compat ? 1 : 0;
@@ -5203,7 +5229,7 @@ static int wasm_gles_dev_restore(void *ctx, uint16_t format_version, const struc
     (void)files; (void)shared_objects;
     if (format_version != 1) return -LINUX_ENOTSUP;
     uint32_t len = snapshot_get_u32(in);
-    if (in->error || len > (64u << 20)) return -LINUX_EINVAL;
+    if (in->error || len > (128u << 20)) return -LINUX_EINVAL;
     uint8_t *buf = len ? malloc(len) : NULL;
     if (len && !buf) return -LINUX_ENOMEM;
     if (len) snapshot_get_bytes(in, buf, len);
@@ -5230,17 +5256,17 @@ static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
     int err = 0;
-    if (display_gui_wayland(worker.display)) {
+    if (!err && worker.gles) {
+        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
+        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
+    }
+    if (!err && display_gui_wayland(worker.display)) {
         KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(display_gui_wayland(worker.display), RUN_DISPLAY_WAYLAND);
         err = kernel_snapshot_devices_add(&devs, &wl_dev);
     }
     if (!err && worker.x11) {
         KernelSnapshotDevice x11_dev = x11_kernel_snapshot_device(worker.x11, "x11-0");
         err = kernel_snapshot_devices_add(&devs, &x11_dev);
-    }
-    if (!err && worker.gles) {
-        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
-        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
     }
     if (!err) err = kernel_snapshot_devices_save(&devs, out);
     kernel_snapshot_devices_destroy(&devs);
@@ -5256,6 +5282,7 @@ static int wasm_snapshot_stream_emit(void *ctx, const void *data, size_t size) {
 
 static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
                                     uint64_t (*desc_key)(const GuestFdResource *),
+                                    SnapshotColdPoolInternFn cold_pool_intern, void *cold_pool_ctx,
                                     int (*emit)(void *, const void *, size_t), void *emit_ctx,
                                     char *err_msg, size_t err_cap) {
     if (snapshot_lazy_active(self->space.memory.lazy) && !snapshot_lazy_has_remote_ref(self->space.memory.lazy)) {
@@ -5312,7 +5339,9 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
         .session_member = role,
         .description_key = desc_key,
         .compress_blocks = 1,
-        .stream_direct = (emit == wasm_stream_emit) ? 1 : 0,
+        .stream_direct = (emit == wasm_stream_emit || emit == wasm_snapshot_stream_emit) ? 1 : 0,
+        .cold_pool_intern = cold_pool_intern,
+        .cold_pool_context = cold_pool_ctx,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && (worker.display || worker.x11 || worker.gles)) ? wasm_extra_save_cb : NULL,
     };
     if (!save.stream_direct) {
@@ -5335,9 +5364,11 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
 }
 
 static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
-                                 uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
-                                 char *err_msg, size_t err_cap) {
-    int err = save_one_wasm_process_to(self, role, desc_key, snapshot_collect, out_buf, err_msg, err_cap);
+                                 uint64_t (*desc_key)(const GuestFdResource *),
+                                 SnapshotColdPoolInternFn cold_pool_intern, void *cold_pool_ctx,
+                                 SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+    int err = save_one_wasm_process_to(self, role, desc_key, cold_pool_intern, cold_pool_ctx,
+                                       snapshot_collect, out_buf, err_msg, err_cap);
     if (err) {
         if (out_buf) { free(out_buf->data); *out_buf = (SnapshotBuffer){0}; }
     }
@@ -5346,7 +5377,15 @@ static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
 
 typedef struct {
     WasmProcess *procs[SNAPSHOT_SESSION_LIMIT];
+    SnapshotColdPoolInternFn cold_pool_intern;
+    void *cold_pool_ctx;
 } WasmSessionSaveCtx;
+
+static void wasm_set_cold_pool_cb(void *host, SnapshotColdPoolInternFn intern, void *intern_ctx) {
+    WasmSessionSaveCtx *ctx = host;
+    ctx->cold_pool_intern = intern;
+    ctx->cold_pool_ctx = intern_ctx;
+}
 
 static int wasm_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
@@ -5354,6 +5393,7 @@ static int wasm_capture_member_cb(void *host, unsigned index, uint32_t pid, Snap
     WasmSessionSaveCtx *ctx = host;
     int err = save_one_wasm_process(ctx->procs[index], role,
                                     role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
+                                    ctx->cold_pool_intern, ctx->cold_pool_ctx,
                                     out_buf, err_msg, err_cap);
     if (!err && out_buf->data && out_buf->size && out_buf->capacity > out_buf->size) {
         void *shrunk = realloc(out_buf->data, out_buf->size);
@@ -5426,7 +5466,10 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
 
     char err_msg[256] = {0};
     SnapshotBuffer out_buf = {0};
-    const KernelSnapshotSessionSaveOps ops = {.capture_member = wasm_capture_member_cb};
+    const KernelSnapshotSessionSaveOps ops = {
+        .capture_member = wasm_capture_member_cb,
+        .set_cold_pool = wasm_set_cold_pool_cb,
+    };
     int err = kernel_snapshot_session_save(snapshot_collect, &out_buf, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
 #ifdef __wasm_atomics__
@@ -5497,10 +5540,13 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
     char err_msg[256] = {0};
     int err;
     if (proc_count == 1 && emit == wasm_stream_emit) {
-        err = save_one_wasm_process_to(ctx.procs[0], SNAPSHOT_STANDALONE, NULL,
+        err = save_one_wasm_process_to(ctx.procs[0], SNAPSHOT_STANDALONE, NULL, NULL, NULL,
                                        emit, NULL, err_msg, sizeof(err_msg));
     } else {
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = wasm_capture_member_cb};
+        const KernelSnapshotSessionSaveOps ops = {
+            .capture_member = wasm_capture_member_cb,
+            .set_cold_pool = wasm_set_cold_pool_cb,
+        };
         err = kernel_snapshot_session_save(emit, NULL, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
     }
@@ -5562,7 +5608,7 @@ WASM_EXPORT("vmia_snapshot_member_stream") int32_t vmia_snapshot_member_stream(u
     char err_msg[256] = {0};
     int err = save_one_wasm_process(worker.stream_procs[idx], role,
                                     role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
-                                    NULL, err_msg, sizeof(err_msg));
+                                    NULL, NULL, NULL, err_msg, sizeof(err_msg));
     if (err) {
         if (err_msg[0]) snapshot_refused("%s", err_msg);
         else snapshot_refused("member %u save failed (%d)", idx, err);
@@ -5727,7 +5773,11 @@ static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_ob
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
     int err = 0;
-    if (display_gui_wayland(worker.display)) {
+    if (!err && worker.gles) {
+        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
+        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
+    }
+    if (!err && display_gui_wayland(worker.display)) {
         KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(display_gui_wayland(worker.display), RUN_DISPLAY_WAYLAND);
         err = kernel_snapshot_devices_add(&devs, &wl_dev);
     }
@@ -5735,14 +5785,11 @@ static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_ob
         KernelSnapshotDevice x11_dev = x11_kernel_snapshot_device(worker.x11, "x11-0");
         err = kernel_snapshot_devices_add(&devs, &x11_dev);
     }
-    if (!err && worker.gles) {
-        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
-        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
-    }
     if (!err) {
         err = kernel_snapshot_device_inbox_restore_all(&h->dev_inbox, &devs, &h->leader->kernel_files,
                                                        shared_objects, err_msg, err_cap);
     }
+    if (!err && worker.x11 && worker.gles) x11_kernel_present_gpu(worker.x11);
     kernel_snapshot_devices_destroy(&devs);
     kernel_snapshot_device_inbox_destroy(&h->dev_inbox);
     return err;
