@@ -64,6 +64,11 @@ typedef struct IrJitStats {
     uint64_t shared_compiled;   // blocks newly compiled and published into IrJitShare
     uint64_t chain_flushes;     // times the chain table, return stack and link slots were all emptied
     uint64_t links_made;        // link slots filled
+    uint64_t lookups;           // blocks asked of the block cache (ir_jit_run, ir_jit_step, a call's return)
+    uint64_t revalidations;     // of them, kept blocks whose guest code was read and compared again
+    uint64_t evictions;         // blocks that took the slot of another block
+    uint64_t space_hits;        // blocks adopted from what the address space already found (IrJitSpace)
+    uint64_t unshared;          // blocks made the thread's own: compiled into its arena or interpreted
     // How blocks left, counted only while ir_jit_count_exits is on (IrJitExitKind); of each kind,
     // how many found the next block neither in the chain table nor (a return) on top of the return
     // stack; and the returns that the return stack's top answered.
@@ -74,6 +79,43 @@ typedef struct IrJitStats {
 
 typedef struct IrJitSlot IrJitSlot;
 
+// What the threads of one guest address space know together, each with an IrJit of its own, and
+// what the address space's kernel tells them (refactor/56-host-emit.md, section 7, IrJitSpace). The kernel is
+// the one that changes mappings, so it says which range each change touched, and everything derived
+// from memory outside that range stays as it is:
+//   - `code`: the ranges in which guest code may have changed without a store of the guest's to a
+//     writable page: executable memory unmapped, mapped over, moved or given other permissions, and
+//     a shared view mapped of a file that an executable private mapping also shows. Its count is the
+//     generation (IrCacheHost.generation). A kept block none of the ranges since it was last checked
+//     touches is not read again; one they touch, or checked longer ago than the log goes back, is.
+//   - `memory`: every range whose pages may have gone or lost an access. A thread drops what its TLB
+//     and extents hold of them (ir_jit_tlb_forget) the next time it enters ir_jit_run.
+//   - `found`: the pool's blocks (IrJitShare) that a thread found to be the code at an address, by
+//     reading and comparing it, each with `code`'s count then. Another thread takes one without the
+//     file's identity, the pool's directory or the comparison, when no change since touches it; one
+//     a change touches, or older than the log, is looked for in the pool again.
+// Whoever tells of a change does so before making it and with no thread of the address space inside
+// ir_jit_run or ir_jit_step (the Linux worker: the address space's lock held for writing). A host
+// process forked with the address space keeps all three: its memory is the same.
+typedef struct IrJitSpace {
+    IrCodeSync code;
+    IrCodeSync memory;
+    // 2^bits blocks in sets of two, two words each (where the block is in the pool and how far from
+    // where it was made it runs, 0 empty; `code`'s count when it was last known good). NULL: none.
+    _Atomic uint64_t *found;
+    uint32_t found_mask;
+} IrJitSpace;
+
+// Zeroes `space` and gives it a table of 2^bits found blocks (0: none). 0, or -1 without memory.
+int ir_jit_space_init(IrJitSpace *space, unsigned bits);
+void ir_jit_space_destroy(IrJitSpace *space);
+// Code in [lo, hi) may change: what was kept or found of it is read again, and the generation moves.
+void ir_jit_space_code_changed(IrJitSpace *space, uint64_t lo, uint64_t hi);
+// Pages in [lo, hi) may go or lose an access.
+void ir_jit_space_memory_changed(IrJitSpace *space, uint64_t lo, uint64_t hi);
+// A new program: nothing found, every range changed.
+void ir_jit_space_reset(IrJitSpace *space);
+
 typedef struct IrJit {
     IrJitEmitFn emit;
     IrJitExecOps exec_ops;
@@ -82,6 +124,8 @@ typedef struct IrJit {
     size_t code_used;
 
     IrJitSlot *slots;
+    uint64_t *slot_keys; // each slot's guest PC + 1, 0 for an empty one: a set's keys are one cache line
+    struct IrJitOwn *owns; // the blocks that are this JIT's own, each in its slot (ir_jit.c)
     uint32_t slot_mask; // sets minus 1: IR_JIT_WAYS slots each, the least recently looked up one replaced
     uint32_t use_clock; // counts lookups (IrJitSlot.used)
     uint32_t slot_count;
@@ -96,6 +140,7 @@ typedef struct IrJit {
     uint64_t fast_gen;
     uint64_t fast_sync; // IrCacheHost.code_sync's count the chains were made under
     uint64_t fast_owner;
+    uint64_t fast_memory; // IrJitSpace.memory's count the TLB and extents were last brought up to
     const void *fast_mem_ctx;
     int fast_enabled;
     // The link slots given to this JIT's own blocks (IrBlock.link_base); the pool gives its own.
@@ -112,6 +157,13 @@ typedef struct IrJit {
     IrJitShareStage share_stage; // where this JIT's blocks are made before they are published
     IrJitShareKeyFn share_key_fn;
     void *share_key_ctx;
+    IrJitSpace *space; // the address space's (ir_jit_attach_space), or NULL
+
+    // Where a block is lifted before it is known whose it is: the pool's (copied there) or the
+    // slot's own (swapped into it). With the guest code it was lifted from.
+    IrBlock lift;
+    uint8_t *lift_code;
+    size_t lift_code_cap;
 } IrJit;
 
 // Gives a context its link slots (IrJitFastCtx.links), empty, and takes them back. ir_jit_init and
@@ -137,6 +189,10 @@ void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host);
 // Attaches an optional cross-thread / cross-process shared native code cache for
 // read-only file-backed guest mappings (main ELF, ld.so, and .so shared libraries).
 void ir_jit_attach_share(IrJit *jit, IrJitShare *share, IrJitShareKeyFn key_fn, void *key_ctx);
+
+// Attaches what the threads of the JIT's address space share (IrJitSpace), or NULL. `host->generation`
+// of every later call must then be `&space->code.count`.
+void ir_jit_attach_space(IrJit *jit, IrJitSpace *space);
 
 // Counts how blocks leave in IrJitStats.exits, for measuring: while on, no block chains to the next
 // (each returns to ir_jit_run, which counts it and says what the chain table would have answered).

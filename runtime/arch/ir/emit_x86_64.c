@@ -198,6 +198,12 @@ static void ir_x64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *sta
     ir_jit_exit_trap(b, op_idx, state, exit, values);
 }
 
+// Whether the access of a TLB miss is a stack access, which only filling an extent asks: not
+// worked out where no extent can be filled.
+static inline int x64_miss_is_stack(const IrJitFastCtx *fast, const IrBlock *b, uint32_t op_idx, uint64_t addr) {
+    return !ir_jit_no_extent(fast, addr) && ir_jit_op_is_stack(b, op_idx);
+}
+
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in RDI..R9).
 static uint64_t ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
                                      IrJitFastCtx *fast, uint64_t addr, uint32_t op_and_size) {
@@ -205,7 +211,7 @@ static uint64_t ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemo
     uint32_t size = op_and_size >> 24;
     int fault = 0;
     fast->exit->kind = 0;
-    uint64_t val = ir_jit_tlb_load_slow(mem, fast, addr, size, ir_jit_op_is_stack(b, op_idx), &fault);
+    uint64_t val = ir_jit_tlb_load_slow(mem, fast, addr, size, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
     if (fault != 0) fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 0, fast->exit);
     return val;
 }
@@ -215,7 +221,7 @@ static int ir_x64_tlb_store_miss(const IrBlock *b, void *state, const IrMemory *
     uint32_t info = fast->cur_op_info;
     uint32_t op_idx = info & 0xffffffu;
     uint32_t size = info >> 24;
-    int fault = ir_jit_tlb_store_slow(mem, fast, addr, val, size, ir_jit_op_is_stack(b, op_idx));
+    int fault = ir_jit_tlb_store_slow(mem, fast, addr, val, size, x64_miss_is_stack(fast, b, op_idx, addr));
     if (fault != 0) {
         fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 1, fast->exit);
         return 1;
@@ -227,7 +233,7 @@ static int ir_x64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemo
                                      IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     int fault = 0;
-    IrV128 v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, ir_jit_op_is_stack(b, op_idx), &fault);
+    IrV128 v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
     if (fault != 0) {
         fill_fault(b, op, state, fast->values, fault, addr, 0, fast->exit);
         return 1;
@@ -241,7 +247,7 @@ static int ir_x64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMem
                                       IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     IrV128 v = {fast->values[2u * op->b], fast->values[2u * op->b + 1u]};
-    int fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux, ir_jit_op_is_stack(b, op_idx));
+    int fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux, x64_miss_is_stack(fast, b, op_idx, addr));
     if (fault != 0) {
         fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
         return 1;
@@ -259,7 +265,7 @@ static int ir_x64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMe
         fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
         return 1;
     }
-    ir_jit_tlb_try_fill_extent(mem, fast, addr, ir_jit_op_is_stack(b, op_idx));
+    ir_jit_tlb_try_fill_extent(mem, fast, addr, x64_miss_is_stack(fast, b, op_idx, addr));
     return 0;
 }
 

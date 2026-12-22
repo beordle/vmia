@@ -3681,6 +3681,12 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# What the translator keeps without reading it again, and each kernel event that ends that
+# (refactor/56-host-emit.md, section 7, IrJitSpace): the number printed is the event that did not reach it.
+expect irjit-aarch64-code-events 0 $run --root / "$out/cross_aarch64" code-events
+expect_line irjit-aarch64-code-events stdout 'code_events: 0'
+expect irjit-aarch64-memory-events 0 $run --root / "$out/cross_aarch64" memory-events
+expect_line irjit-aarch64-memory-events stdout 'memory_events: 0'
 # An AArch32 program on the same path, in compat mode (cross_aarch32.c): what it prints is what
 # qemu-arm prints for the same file; without qemu-arm, its last line alone.
 qemu_a32=$(command -v qemu-arm-static || command -v qemu-arm || :)
@@ -3761,6 +3767,9 @@ a64_cache_home=$out/a64-cache-home
 rm -rf "$a64_cache_home"
 a64_cached="$vmia run $run_options --debug shadow-stats --root /"
 a64_share() { sed -n "s/^\[ir-jit-share\] .* $2=\([0-9]*\).*/\1/p" "$out/$1.err" | tail -n 1; }
+# The blocks the threads of an address space took from what another found there (IrJitSpace.found:
+# no pool lookup), most of any process.
+a64_space_hits() { sed -n 's/^\[ir-jit\] .* space_hits=\([0-9]*\).*/\1/p' "$out/$1.err" | sort -n | tail -n 1; }
 # Blocks linked to one another (runtime/refactor/56-host-emit.md, section 7, "块出口") come apart when the
 # code they lead to is rewritten, replaced or unmapped, and signals get in while they spin
 # (cross_aarch64_link.c): the lines are the ones qemu-aarch64 prints, when it is there. Run a second
@@ -3805,13 +3814,14 @@ share_check irjit-aarch64-cache-warm "the second run took the first one's transl
      [ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge "$(a64_share irjit-aarch64-cache-cold published)" ]'
 # An AArch32 program's translations are in the same pool and file: a Thumb block cannot move (its
 # addresses are constants), so it is found by its address too, and its key holds the instruction
-# set and IT state. The forked children take the parent's, and the second run the first one's.
+# set and IT state. The threads and the forked children take the parent's (from the pool, or from
+# what the address space already found of it), and the second run the first one's.
 a32_cache_home=$out/a32-cache-home
 rm -rf "$a32_cache_home"
 expect irjit-aarch32-cache-cold 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
 share_check irjit-aarch32-cache-cold "the children took the parent's translations" \
     '[ "$(a64_share irjit-aarch32-cache-cold published)" -ge 100 ] &&
-     [ "$(a64_share irjit-aarch32-cache-cold hits)" -ge 50 ]'
+     [ "$(( $(a64_share irjit-aarch32-cache-cold hits) + $(a64_space_hits irjit-aarch32-cache-cold) ))" -ge 50 ]'
 expect irjit-aarch32-cache-warm 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
 share_check irjit-aarch32-cache-warm "the second run took the first one's translations" \
     '[ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge 100 ] &&

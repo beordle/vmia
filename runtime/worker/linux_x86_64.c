@@ -2127,8 +2127,7 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
 
 typedef struct {
     LinuxAddressSpace *space;
-    _Atomic uint64_t map_gen;
-    IrCodeSync code_sync; // what the threads' IC IVAU named (arch/ir/ir_cache.h)
+    CrossAArch64Space shared; // what its threads share and its kernel tells them (worker/cross_aarch64_elf.h)
 } A64JitSpace;
 
 typedef struct {
@@ -2185,34 +2184,16 @@ static void a64_jit_on_fault(int signal, siginfo_t *info, void *context) {
     linux_signal_self(signal);
 }
 
-// Whether [start, start + size) holds memory guest code runs from now (core/mm tells of a change
-// before it makes it). map_gen keeps only translations (and the chains and file memos made with
-// them), and those come from executable memory alone (guest_read_code asks for GUEST_EXEC): a
-// change elsewhere cannot make one stale, and code that becomes executable is translated as it
-// then is, its old translations having gone when it stopped being so. The heap's madvise, munmap
-// and mprotect, which a Java runtime makes all the time, so leave the generation alone, and every
-// block need not read its code again after each. A new shared view is the exception: it is told
-// of apart (a64_jit_shared_view), as code written through it changes another view's.
-static int a64_jit_runs_code(const GuestMemory *memory, uint64_t start, size_t size) {
-    uint64_t end = (uint64_t)size > UINT64_MAX - start ? UINT64_MAX : start + size;
-    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
-         p = guest_region_overlapping(memory, start, end, p))
-        if (p->permissions & GUEST_EXEC) return 1;
-    const uint64_t stack = memory->stack.start.value;
-    return memory->stack.size && (memory->stack.permissions & GUEST_EXEC) && start < stack + memory->stack.size &&
-           end > stack;
-}
-
+// core/mm tells of a change of the address space before it makes it, with the address space locked
+// for writing: which range, so that only what came from that range goes (cross_aarch64_space_*).
 static void a64_jit_invalidate(void *backend, uint64_t start, size_t size) {
     A64JitSpace *esp = backend;
-    if (!a64_jit_runs_code(&esp->space->memory, start, size)) return;
-    atomic_fetch_add_explicit(&esp->map_gen, 1, memory_order_release);
+    cross_aarch64_space_invalidate(&esp->shared, &esp->space->memory, start, size);
 }
 
 static void a64_jit_shared_view(void *backend, uint64_t start, size_t size) {
-    (void)start;
-    (void)size;
-    atomic_fetch_add_explicit(&((A64JitSpace *)backend)->map_gen, 1, memory_order_release);
+    A64JitSpace *esp = backend;
+    cross_aarch64_space_shared_view(&esp->shared, &esp->space->memory, start, size);
 }
 
 static void a64_jit_noop(void *backend) { (void)backend; }
@@ -2221,7 +2202,7 @@ static void a64_jit_noop(void *backend) { (void)backend; }
 // cacheflush (core/syscall_arm32.c), told as an AArch64 thread's IC IVAU is.
 static void a64_jit_code_sync(void *backend, uint64_t start, size_t size) {
     A64JitSpace *esp = backend;
-    ir_code_sync_note(&esp->code_sync, start, size > UINT64_MAX - start ? UINT64_MAX : start + size);
+    ir_code_sync_note(&esp->shared.code_sync, start, size > UINT64_MAX - start ? UINT64_MAX : start + size);
 }
 
 static const ExecHooks a64_jit_exec_hooks = {
@@ -2372,6 +2353,7 @@ static void a64_jit_dump_counts(void) {
     };
     static const char *const more[CROSS_AARCH64_JIT_COUNTS] = {
         "ras_hits", "compiled", "shared_hits", "executed", "smc", "arena_flushes", "chain_flushes", "links",
+        "lookups", "revalidated", "evicted", "space_hits", "unshared",
     };
     char line[768];
     int at = 0;
@@ -2448,14 +2430,16 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
 
 static const char *a64_jit_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
     A64JitSpace *esp = calloc(1, sizeof(*esp));
-    if (!esp) return "no memory for AArch64 IR JIT space";
+    if (!esp || cross_aarch64_space_init(&esp->shared) != 0) {
+        free(esp);
+        return "no memory for AArch64 IR JIT space";
+    }
     esp->space = space;
     if (a64_jit.share_enabled && !guest_window_active(&space->window.view) && !space->arena_end &&
         space->low <= UINT64_C(0x180000000000) && space->high >= UINT64_C(0x400000000000)) {
         space->lib_hint_low = UINT64_C(0x180000000000);
         space->lib_hint_high = UINT64_C(0x380000000000);
     }
-    atomic_init(&esp->map_gen, 1);
     exec_hooks_set(&space->memory, &a64_jit_exec_hooks, esp);
     *opened = (LinuxEngineSpace *)(void *)esp;
     return NULL;
@@ -2485,10 +2469,10 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
     jt->arena_cap = cap;
     jt->space = esp;
     jt->core = parent
-                   ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->map_gen,
-                                                &esp->code_sync, &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
-                   : cross_aarch64_thread_new(&esp->space->memory, &esp->map_gen, &esp->code_sync,
-                                              &worker.cpu, NULL, ir_x64_emit_jit, arena, cap);
+                   ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->shared,
+                                                &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
+                   : cross_aarch64_thread_new(&esp->space->memory, &esp->shared, &worker.cpu, NULL,
+                                              ir_x64_emit_jit, arena, cap);
     if (!jt->core) {
         munmap(arena, cap);
         free(jt);
@@ -2517,7 +2501,7 @@ static int a64_jit_attach(LinuxGuestThread *thread, LinuxEngineSpace *engine_spa
 }
 
 static void a64_jit_exec(LinuxEngineSpace *engine_space) {
-    a64_jit_invalidate(engine_space, 0, 0);
+    cross_aarch64_space_exec(&((A64JitSpace *)(void *)engine_space)->shared);
 }
 
 static void a64_jit_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
@@ -2552,6 +2536,7 @@ static int a64_jit_fork(LinuxGuestThread *parent, LinuxGuestThread *child,
 static void a64_jit_close(LinuxEngineSpace *engine_space) {
     A64JitSpace *esp = (A64JitSpace *)(void *)engine_space;
     if (esp->space->memory.exec_backend == esp) exec_hooks_set(&esp->space->memory, NULL, NULL);
+    cross_aarch64_space_destroy(&esp->shared);
     free(esp);
 }
 

@@ -38,6 +38,7 @@ uint64_t dso_entry(uint64_t x) {
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -421,8 +422,179 @@ static int moved_code(void) {
     return 0;
 }
 
+// Code and memory the guest's kernel changed, not a store of the guest's (code_events,
+// memory_events): the translator keeps what it made from memory no kernel event touched without
+// reading it again, so each event must reach it (refactor/56-host-emit.md, section 7, IrJitSpace). Each code is
+// "mov w0, #imm; ret" run until it is kept and linked to, then changed by one event.
+static int code_file(unsigned imm) {
+    int fd = memfd_create("code", 0);
+    uint32_t code[2] = {mov_w0(imm), 0xd65f03c0u};
+    if (fd < 0 || ftruncate(fd, 4096) != 0 || pwrite(fd, code, sizeof(code), 0) != (ssize_t)sizeof(code)) return -1;
+    return fd;
+}
+__attribute__((noinline)) static int hot(void *code, int want) {
+    int (*fn)(void) = (int (*)(void))code;
+    for (int i = 0; i < 3000; ++i)
+        if (fn() != want) return 1;
+    return 0;
+}
+static int code_events(void) {
+    int fd7 = code_file(7), fd8 = code_file(8), fd30 = code_file(30), fd40 = code_file(40);
+    if (fd7 < 0 || fd8 < 0 || fd30 < 0 || fd40 < 0) return 90;
+    // Unmapped, and another file's code mapped at the same address; then mapped over in one call.
+    uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd7, 0);
+    if (p == MAP_FAILED || hot(p, 7)) return 91;
+    munmap(p, 4096);
+    if (mmap(p, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd8, 0) != (void *)p) return 92;
+    if (hot(p, 8)) return 1;
+    if (mmap(p, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd7, 0) != (void *)p) return 92;
+    if (hot(p, 7)) return 2;
+    // A shared view of the file mapped after its private code ran, and written: once, and again.
+    uint32_t *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd7, 0);
+    if (w == MAP_FAILED) return 93;
+    set_code(w, 9, p);
+    if (hot(p, 9)) return 3;
+    set_code(w, 10, p);
+    if (hot(p, 10)) return 4;
+    // The same with the shared view put over memory that was there (MAP_FIXED).
+    uint32_t *p8 = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd8, 0);
+    uint32_t *w8 = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p8 == MAP_FAILED || w8 == MAP_FAILED || hot(p8, 8)) return 94;
+    if (mmap(w8, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd8, 0) != (void *)w8) return 94;
+    set_code(w8, 11, p8);
+    if (hot(p8, 11)) return 5;
+    // Executable memory made writable as well, written, written again, and read-only again.
+    uint32_t *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (own == MAP_FAILED) return 95;
+    set_code(own, 20, own);
+    if (mprotect(own, 4096, PROT_READ | PROT_EXEC) != 0 || hot(own, 20)) return 95;
+    if (mprotect(own, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return 95;
+    set_code(own, 21, own);
+    if (hot(own, 21)) return 6;
+    set_code(own, 22, own);
+    if (hot(own, 22)) return 7;
+    if (mprotect(own, 4096, PROT_READ | PROT_EXEC) != 0 || hot(own, 22)) return 8;
+    // Read-only code written through /proc/self/mem, as a debugger pokes it.
+    int mem = open("/proc/self/mem", O_RDWR);
+    uint32_t poke = mov_w0(23);
+    if (mem < 0 || pwrite(mem, &poke, sizeof(poke), (off_t)(uintptr_t)own) != (ssize_t)sizeof(poke)) return 96;
+    close(mem);
+    __builtin___clear_cache((char *)own, (char *)own + 8);
+    if (hot(own, 23)) return 9;
+    // A private page of a file given back (MADV_DONTNEED): the file's code is there again.
+    uint32_t *priv = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd40, 0);
+    if (priv == MAP_FAILED) return 97;
+    set_code(priv, 41, priv);
+    if (mprotect(priv, 4096, PROT_READ | PROT_EXEC) != 0 || hot(priv, 41)) return 97;
+    if (madvise(priv, 4096, MADV_DONTNEED) != 0) return 97;
+    __builtin___clear_cache((char *)priv, (char *)priv + 8);
+    if (hot(priv, 40)) return 10;
+    // A forked child has what its parent translated: its own changes are its own.
+    pid_t pid = fork();
+    if (pid < 0) return 98;
+    if (pid == 0) {
+        if (hot(p, 10) || hot(own, 23)) _exit(11);
+        munmap(p, 4096);
+        if (mmap(p, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd30, 0) != (void *)p) _exit(98);
+        if (hot(p, 30)) _exit(12);
+        if (mprotect(own, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) _exit(98);
+        set_code(own, 31, own);
+        if (hot(own, 31)) _exit(13);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 98;
+    if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+    if (hot(p, 10) || hot(own, 23)) return 14;
+    munmap(priv, 4096);
+    munmap(own, 4096);
+    munmap(w8, 4096);
+    munmap(p8, 4096);
+    munmap(w, 4096);
+    munmap(p, 4096);
+    close(fd7), close(fd8), close(fd30), close(fd40);
+    return 0;
+}
+
+static sigjmp_buf g_event_jmp;
+static void event_segv(int sig) {
+    (void)sig;
+    siglongjmp(g_event_jmp, 1);
+}
+// 1 when the access faulted, 0 when it went through.
+__attribute__((noinline)) static int faults(volatile unsigned char *at, int write) {
+    if (sigsetjmp(g_event_jmp, 1)) return 1;
+    if (write) {
+        *at = 0x5a;
+    } else {
+        volatile unsigned char sink = *at;
+        (void)sink;
+    }
+    return 0;
+}
+__attribute__((noinline)) static unsigned long touch(volatile unsigned char *at, size_t bytes, int write) {
+    unsigned long sum = 0;
+    for (int round = 0; round < 64; ++round)
+        for (size_t i = 0; i < bytes; i += 512) {
+            if (write) at[i] = (unsigned char)(i >> 9);
+            sum += at[i];
+        }
+    return sum;
+}
+static int memory_events(void) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = event_segv;
+    if (sigaction(SIGSEGV, &sa, &old) != 0) return 90;
+    int result = 0;
+    const size_t big = 4u << 20;
+    unsigned char *a = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *b = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED || b == MAP_FAILED) return 91;
+    // A page written, then read-only: the next store faults, a load does not.
+    touch(a, 3 * 4096, 1);
+    if (mprotect(a + 4096, 4096, PROT_READ) != 0) return 92;
+    if (!faults(a + 4096 + 8, 1)) result = 1;
+    else if (faults(a + 4096 + 8, 0) || faults(a + 8, 1) || faults(a + 2 * 4096 + 8, 1)) result = 2;
+    // Without access: a load faults too.
+    touch(a, 4096, 0);
+    if (!result && (mprotect(a, 4096, PROT_NONE) != 0 || !faults(a + 16, 0))) result = 3;
+    // Unmapped.
+    touch(a + 2 * 4096, 4096, 1);
+    if (!result && (munmap(a + 2 * 4096, 4096) != 0 || !faults(a + 2 * 4096 + 24, 0) || !faults(a + 2 * 4096 + 24, 1)))
+        result = 4;
+    // Unmapped and mapped again at the same address: the new memory's zeroes, not the old bytes.
+    touch(a + 4096, 4096, 0);
+    if (!result) {
+        munmap(a + 4096, 4096);
+        unsigned char *again = mmap(a + 4096, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (again != a + 4096 || touch(again, 4096, 0) != 0) result = 5;
+    }
+    // A large mapping, known whole after its first accesses: one page of it read-only, one given
+    // back (zeroes again), one unmapped.
+    touch(b, big, 1);
+    if (!result && (mprotect(b + 64 * 4096, 4096, PROT_READ) != 0 || !faults(b + 64 * 4096 + 32, 1))) result = 6;
+    if (!result && (madvise(b + 128 * 4096, 4096, MADV_DONTNEED) != 0 || touch(b + 128 * 4096, 4096, 0) != 0)) result = 7;
+    if (!result && (munmap(b + 256 * 4096, 4096) != 0 || !faults(b + 256 * 4096 + 40, 1))) result = 8;
+    if (!result && (faults(b + 63 * 4096, 1) || faults(b + 257 * 4096, 1))) result = 9;
+    munmap(a, 3 * 4096);
+    munmap(b, big);
+    sigaction(SIGSEGV, &old, NULL);
+    return result;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
+    if (argc == 2 && strcmp(argv[1], "code-events") == 0) {
+        int events = code_events();
+        printf("code_events: %d\n", events);
+        return events != 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "memory-events") == 0) {
+        int events = memory_events();
+        printf("memory_events: %d\n", events);
+        return events != 0;
+    }
     if (argc < 2) return 2;
     const char *dir = argv[1];
     char self_path[512];

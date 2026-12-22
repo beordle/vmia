@@ -223,6 +223,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- AArch64 and AArch32 guests on an x86-64 host spend less time managing translations. The guest's
+  kernel tells the translator which range of memory each mmap, mprotect, munmap or madvise changes:
+  translated code outside it is kept without being read and compared again, and the threads of a
+  process take the blocks another of them already found. A pair of registers stored to the stack
+  (every function's prologue) no longer waits on the host's store buffer. An arm64 Android image
+  boots in 43-50 s where it took 59-66 s (4 cores, no kept translations); translations kept from
+  earlier versions are made again (`runtime/refactor/56-host-emit.md`).
 - AArch64 and AArch32 guests on an x86-64 host: integer code is translated to shorter host code.
   Operations work on the registers their values are in, with constants as immediates; a comparison
   feeds its branch or conditional move directly; values stay in registers across guest memory
@@ -331,6 +338,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- AArch64 and AArch32 guests on an x86-64 host: a store to a page that mprotect had just made
+  read-only, or an access to one just unmapped, went to the host's page instead of raising SIGSEGV
+  (and could end the worker); and code in a private mapping of a file, changed through a shared
+  mapping of the same file made after it first ran, kept running as it was.
 - A thread waiting in a system call no longer spins at full CPU after a signal it blocks was sent to
   its process (a child's SIGCHLD, for one): the wait answers the interrupt and passes the signal on
   to a thread that takes it, as Linux's `recalc_sigpending` does. Android's installd hung so during

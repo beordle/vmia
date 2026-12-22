@@ -673,6 +673,131 @@ x86-64 发射器在快路径形式下把客体的前八个向量寄存器整块�
 的这几条仍是整数类型的 IR；`IR_STORE_STATE` 碰到钉住区域时仍整组写回；arm64 发射器和 wasm 后端没有动
 （它们没有这个代价）。没有在别的宿主上跑。
 
+### 地址空间的内核知识：按范围失效（`IrJitSpace`，`ir_jit.c`、`worker/cross_aarch64_elf.c`，`IR_JIT_SHARE_DISK_VERSION = 17`）
+
+客体的内核就是 vmia 自己（`core/mm`）：每次 mmap、mprotect、munmap、madvise、调试器的写，都先经它。它知道哪段
+内存变了，所以引擎不必在每个块上重新确认「代码没变、页还在」。此前只有一个代次（`map_gen`）：变一次，线程的
+每个块下次被查到时都重读代码比较一次，TLB、链表、链接槽全清。
+
+**量出来的**（arm64 ReDroid 10 开机，4 核，`perf record -a -g`，帧指针构建；计数来自 `--debug shadow-stats`，
+fork 的子进程带着父进程的计数，所以各进程之和偏大，只比前后）：
+
+| | 之前 | 现在 |
+| --- | ---: | ---: |
+| 执行的块 | 1869 M | 1869 M |
+| 进 `lookup_or_compile` | 19.6 M | 10.4 M |
+| 重读代码比较（`slot_code_matches`） | 6.0 M | 0 |
+| 槽被别的块挤掉 | 3.05 M | 0.56 M |
+| 从池里按文件找（读代码、比较字节） | 3.26 M | 1.01 M |
+| 从地址空间已找到的表里取 | — | 0.33 M |
+| 链表整清 | 9962 | 384 |
+
+之前代次变的原因：有可执行内存的变动 211 次，新建共享视图 9509 次（每个进程约 170 次，Binder、ashmem、
+图形缓冲区）。`memcmp` 的 4.2% 里 3.5% 在池的查找（`entry_bytes_match_host`），0.7% 在 `slot_code_matches`；
+`accessible` 的 3.9% 里 2.4% 来自 TLB 未命中（`guest_page_host`）；`guest_tree_region` 大半来自
+`guest_extent_host`，它 55–92% 的时候答「这里没有区间」。
+
+**现在的规则**，每条写成「内核保证什么；什么事件让它作废」：
+
+1. *块的代码没变。* `IrJitSpace.code` 是一个带范围的日志（`IrCodeSync`，32 项），它的计数就是代次。块上次核对
+   以来的每个事件范围都不碰它，就不重读（`slot_code_matches`）；日志翻过去了或碰到了才读。保证：翻译只来自可执行
+   内存，块所在的映射不可写、不共享、同一文件没有共享视图时，它的字节只能被映射的变动改。事件：
+   `ExecHooks.invalidate`（munmap、覆盖映射、mremap、mprotect、丢页的 madvise、`/proc/pid/mem` 与 ptrace 的强制
+   写，都在改之前、地址空间写锁下调用）范围内有可执行内存时记一条；`ExecHooks.shared_view` 见第 3 条；execve
+   全部作废（`ir_jit_space_reset`；原来 `a64_jit_exec` 用空范围调 `invalidate`，什么也不做）。
+2. *页还在、权限没变*（TLB 与 `stk_ext`/`rw_ext`）。`IrJitSpace.memory` 记每个 `invalidate` 的范围，不管有没有
+   代码；线程下次进 `ir_jit_run` 时只丢这些范围（`ir_jit_tlb_forget`），超过 32 条才全清。这同时修了一个错：
+   代次只为可执行范围变之后，数据页 mprotect 成只读或 munmap 后，TLB 里的旧项还在，客体的写直接落到宿主页上
+   （宿主 SIGSEGV，worker 死）。`guest_extent_host` 答「没有」时带回整个区域的范围，记在
+   `IrJitFastCtx.no_ext_lo/hi`，同一区域不再问；同一个事件作废它。
+3. *私有可执行文件映射的字节不被别的视图改。* 同一地址空间里新建一个可写（或能变成可写：没有
+   `GUEST_SHARED_NO_WRITE`/may-not-write）的共享文件视图时，`cross_aarch64_space_shared_view` 找出映射同一文件
+   （设备号、inode）的私有可执行映射，只让它们的范围作废，并把文件记进 `CrossAArch64Space.shared_files`：此后
+   这些映射算「可写」（`region_code_writable`），不进池，按 IC IVAU / cacheflush 的日志核对。认不出文件身份的
+   共享视图让所有文件映射都算可写。原来每个共享视图都让全部块作废，而且只在建视图那一刻：之后经视图写的代码，
+   只要私有映射自己不可写，就永远看不到（`code_events` 的第 4 步在旧代码上失败）。为了让引擎能看到新视图映射的
+   是什么，`core/mm/mm.c` 的 `map_new` 改成记录区域之后再调 `exec_shared_view`，`MAP_FIXED` 那条路径原来不调，
+   现在也调。
+4. *地址空间里已经核对过的池块*（`IrJitSpace.found`，2^16 项的两路表；每项两个字：池内偏移 + 运行地址与制作
+   地址之差，和核对它时 `code` 的计数）。一个线程从池里按文件、偏移找到并比较过字节的块，同一地址空间的别的
+   线程（和它自己被挤掉之后）按 pc 直接取，不问文件身份、不查池的目录、不比较：条件同第 1 条，那一项的计数
+   以来的事件都不碰它（碰到的、比日志还旧的，回到池里重新找、重新比较）。保证同第 1、3 条。事件只记日志，
+   不扫表。两个字之间没有锁：写的线程都持着地址空间的读锁，它核对到写入之间计数不会动。宿主 fork 的子进程
+   原样继承这张表和线程自己的槽、链接（内存相同）。
+5. 槽改小了（72 字节；线程自己的块的 `IrBlock`、解释器代码、原字节移到按需分配的 `IrJitOwn`，串成一条链，
+   销毁和清私有代码时只走这条链，不碰没用过的槽），键单独放一个数组（一组 4 个键一条缓存行），AArch64 线程的
+   槽从 2^13 加到 2^15。
+
+**x86-64 后端的 `IR_STORE_STATE`（16 字节）**：AArch64 的 `STP Xa, Xb` 是两次 8 字节 `PUT` 到状态的暂存槽再一条
+16 字节的 `IR_STORE_STATE`；发射器原来用一次 `movdqu` 读这 16 字节，读不到存储缓冲里两条 8 字节写的转发，每个函数
+的序言都等一次。现在 16 字节的拷贝是经 RDX 的两次 8 字节读写（32 字节的仍是 `movdqu`，那是一对 Q 寄存器）。只在
+TLB 或区间已确认整段可写的宿主页上执行，两半都不会出错；跨页、缺页仍走原来的慢路径，出错时的状态不变。
+
+**结果**（同一台 4 核机器，与另一组测量共用，每次开机前等别的实例结束、删掉翻译缓存；交替各 3 次）：
+
+| 开机到 `sys.boot_completed`（秒） | 之前 | 现在 |
+| --- | --- | --- |
+| 机器上别的负载小（各自单独跑的几次） | 59、66 | 43、48、48、50 |
+| 交替，机器上另有一组检查在跑（load 3–10） | 68、63、61 | 64、49、50 |
+| 交替，机器上另有几个 Android 实例在开机（load 6–30） | 55、89、68 | 43、失败一次（见下）、82 |
+
+机器很吵：同一个构建相邻两次能差 1.5 倍，所以只能说「负载相近时少 1/5 左右」。整机 profile（62 秒，`perf record -a`）
+里别的任务占的份额每次不同，所以按翻译出的代码的样本数为 100 来比：
+
+| | 之前 | 现在 |
+| --- | ---: | ---: |
+| vmia 自己的 C 代码合计（不算实例结束时存缓存的 `ir_jit_share_save`，它只落在前一次的窗口里） | 178 | 146 |
+| 占（自己 + 翻译代码）的比例 | 64% | 59% |
+| `lookup_or_compile` | 20.7 | 15.5 |
+| `memcmp` | 15.7 | 3.6 |
+| `accessible` | 14.0 | 12.1 |
+| `ir_x64_emit_impl` + `ir_optimize` | 18.3 | 19.4 |
+| `memcpy` | 9.5 | 8.6 |
+| `ir_jit_share_lookup` | 8.6 | 2.6 |
+| `guest_tree_region` | 8.5 | 4.7 |
+| `ir_x64_helper_op` | 7.7 | 10.3 |
+| `ir_x64_tlb_load_miss` | 5.7 | 5.5 |
+| `mm_find_region` | 4.0 | 2.4 |
+| `ir_jit_decompose_addr_key` | 3.3 | 2.8 |
+| `slot_clear_code` | 3.1 | 0.7 |
+| `mem_read_slow` | 1.9 | 3.3 |
+| `compile_slot` | 1.3 | 5.8 |
+
+剩下的：`lookup_or_compile` 是每个线程对它跑到的每个块查一次自己的槽（每个线程的槽表是冷的）；翻译本身
+（`ir_x64_emit_impl`、`ir_optimize`）是删了缓存的第一次开机才有的；`accessible` 来自 4 KiB TLB 的未命中；
+`ir_x64_helper_op`、`mem_read_slow` 是 AArch32 的对齐访存走 helper。
+
+基准程序（静态 AArch64，`int`/`mem`/`fp`/`libc` 四项的秒数，交替 3 次的中位数；原生 x86-64 为 0.40/0.28/0.10/0.19）：
+之前 1.32/0.40/0.26/2.59，现在 1.20/0.36/0.33/2.05（`fp` 的差别在各次的起伏之内）。`libc` 一项（malloc、字符串、格式化，函数调用密）从原生的
+13.6 倍到 10.8 倍，其中 `STP` 的改动和槽、TLB 的改动没有分开量。
+
+
+**验证**：`irjit-aarch64-code-events`（检查 L；`tests/linux/cross_aarch64.c` 的 `code_events`：munmap 后同地址映射
+另一个文件、原地覆盖映射、代码跑过之后才建的共享视图写两次、`MAP_FIXED` 的共享视图、RX→RWX 后写、
+`/proc/self/mem` 写只读代码、`MADV_DONTNEED` 让私有页回到文件内容、fork 后子进程改而父进程不变；qemu-aarch64
+跑出同样的结果）、`irjit-aarch64-memory-events`（数据页 mprotect 只读/无权限、munmap、同地址重映射、大映射中间
+一页只读/丢弃/取消映射之后的访问）、`tests/arch/ir_jit_cross_arch.sh` 的 `test_ir_jit_space`（第二个线程全部从表里
+取、别处的事件不引起任何重读、事件范围内的新字节被执行）。故意改坏时：`found` 不看日志或不记 `code` 日志，
+`code_events` 报 1；别名视图不作废，报 3；不记共享文件，报 4；`MAP_FIXED` 不调 `shared_view`，报 5；不记
+`memory` 日志、`ir_jit_tlb_forget` 不丢区间或不丢 TLB 项，`memory-events` 里 worker 崩溃；单元测试在 `found` 不看日志时报
+-25，在每个事件都记成全范围时报 -7。旧代码（改动前）在 `code_events` 报 4，`memory-events` 里崩溃。
+
+**没做的、没跑的**：
+- 新构建的 13 次开机里有一次失败（机器上同时有另外几个 Android 实例在开机、load 约 30、同一个内存 cgroup 里
+  有 OOM 杀进程的那一轮）：`keystore` 的一个新线程在 `libkeymaster4support.so` 里读到一个刚写成 0 的栈上字段
+  不是 0，空指针 SIGSEGV，随后 system_server 退出、实例结束。之后 6 次开机和一个「不断新建线程 + 并发
+  mmap/mprotect/munmap」的压力程序（base 与新构建各 1500 轮）都没有再出现；原因没有找到，也不能排除是这次
+  改动引入的。改动前的构建在约 10 次开机里没有失败。
+- 别的进程经共享映射或 `write(2)` 改一个本进程私有只读映射着的文件，不是本地址空间的事件，和以前一样看不到。
+- ptrace 的 POKE 没有单独的测试；它和 `/proc/pid/mem` 的写走同一条路（`MmHost` 的强制写经 `mm_protect`）。
+- 池的查找仍比较字节（`entry_bytes_match_host`）：没有用「这一页映射以来没被写过」来省掉它。
+- 代次变时链表和链接槽仍整清（现在一次开机 391 次）。
+- 标量的 `IR_MEM_ALIGNED` 访存（AArch32 的 LDM/POP、LDRD、LDREX、VFP）在 x86-64 后端仍经通用 helper
+  （`ir_x64_helper_op`、`mem_read_slow`）；`STP Wa, Wb` 和一对 S 寄存器（8 字节的 `IR_STORE_STATE`）也是。
+- TLB 仍是 256 项直接映射；它的未命中是 `accessible` 剩下的来源。
+- arm64 发射器（`emit_aarch64.c`）、wasm worker、`cross_x86_64_elf.c` 没有接 `IrJitSpace`（`jit->space` 为空时
+  行为与以前相同）；只编译过，没有在 macOS 或 AArch64 宿主上跑。
+
 ## 8. 验证与后续方向
 
 - **已验证**：

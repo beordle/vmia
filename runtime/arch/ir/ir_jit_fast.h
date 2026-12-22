@@ -135,6 +135,9 @@ _Static_assert(sizeof(IrJitReloc) == 8, "IrJitReloc must be 8 bytes");
 // have READ (and WRITE + exclusive ownership if `write != 0`), else NULL.
 // Sets `*cow_split = 1` whenever making the page writable may have relocated CoW sibling pages.
 typedef void *(*IrJitPageHostFn)(void *ctx, uint64_t page_addr, int write, int *cow_split);
+// The extent that holds `addr`: 1 with `*out` filled, else 0. With 0 it may leave in `*out` the
+// range [base, end) around `addr` in which it would answer 0 for every address until the memory's
+// layout changes there (limit256 0; end 0 when it does not say).
 typedef int (*IrJitExtentFn)(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stack);
 
 typedef struct IrJitFastCtx {
@@ -162,6 +165,12 @@ typedef struct IrJitFastCtx {
     uint32_t link_notes_len;
     IrJitLinkNote *link_notes; // IR_JIT_LINK_NOTES of them: every link made since the last flush
     uint64_t link_epoch;       // counts the flushes: a list of notes kept from before one is void
+    // Guest memory [no_ext_lo, no_ext_hi) in which extent_host last found no extent, as it said
+    // itself (IrJitExtentFn): it is not asked again for an address there. Kept only where every
+    // change of the memory's layout is told (no_ext_keep: ir_jit_attach_space), and forgotten with
+    // the TLB.
+    uint64_t no_ext_lo, no_ext_hi;
+    int no_ext_keep;
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
@@ -171,7 +180,38 @@ static inline uint32_t ir_jit_chain_index(uint64_t pc) {
 static inline void ir_jit_tlb_flush(IrJitFastCtx *fast) {
     fast->stk_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
     fast->rw_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
+    fast->no_ext_lo = fast->no_ext_hi = 0;
     memset(fast->tlb, 0xff, sizeof(fast->tlb));
+}
+
+// Whether extent_host is known to have no extent for `addr` (IrJitFastCtx.no_ext_lo).
+static inline int ir_jit_no_extent(const IrJitFastCtx *fast, uint64_t addr) {
+    return addr - fast->no_ext_lo < fast->no_ext_hi - fast->no_ext_lo;
+}
+
+// Drops what the TLB and the extents hold of guest memory in [lo, hi).
+static inline void ir_jit_tlb_forget(IrJitFastCtx *fast, uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
+    if (fast->no_ext_lo < hi && lo < fast->no_ext_hi) fast->no_ext_lo = fast->no_ext_hi = 0;
+    IrJitExtent *ext[2] = {&fast->stk_ext, &fast->rw_ext};
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (ext[i]->limit256 != 0 && ext[i]->base < hi && lo < ext[i]->end)
+            *ext[i] = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
+    }
+    uint64_t first = lo >> 12, last = (hi - 1u) >> 12;
+    if (last - first < IR_JIT_TLB_SIZE) {
+        for (uint64_t tag = first; tag <= last; ++tag) {
+            IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
+            if (e->rtag == tag) e->rtag = ~UINT64_C(0);
+            if (e->wtag == tag) e->wtag = ~UINT64_C(0);
+        }
+        return;
+    }
+    for (unsigned i = 0; i < IR_JIT_TLB_SIZE; ++i) {
+        IrJitTlbEntry *e = &fast->tlb[i];
+        if (e->rtag >= first && e->rtag <= last) e->rtag = ~UINT64_C(0);
+        if (e->wtag >= first && e->wtag <= last) e->wtag = ~UINT64_C(0);
+    }
 }
 
 static inline void ir_jit_tlb_try_fill_extent(const IrMemory *m, IrJitFastCtx *fast,
@@ -188,12 +228,16 @@ static inline void ir_jit_tlb_try_fill_extent(const IrMemory *m, IrJitFastCtx *f
         fast->rw_ext = ext;
         return;
     }
-    if (fast->extent_host) {
+    if (fast->extent_host && !ir_jit_no_extent(fast, addr)) {
         IrJitExtent ext = {0};
         int is_stk = 0;
-        if (fast->extent_host(fast->page_ctx, addr, &ext, &is_stk) &&
-            ext.end > ext.base && (ext.end - ext.base) >= 4096u &&
-            ext.limit256 == (ext.end - ext.base) - IR_JIT_ENV_MAX_SPAN) {
+        if (!fast->extent_host(fast->page_ctx, addr, &ext, &is_stk)) {
+            if (fast->no_ext_keep && ext.base <= addr && addr < ext.end) {
+                fast->no_ext_lo = ext.base;
+                fast->no_ext_hi = ext.end;
+            }
+        } else if (ext.end > ext.base && (ext.end - ext.base) >= 4096u &&
+                   ext.limit256 == (ext.end - ext.base) - IR_JIT_ENV_MAX_SPAN) {
             if (want_stack) {
                 fast->stk_ext = ext;
             } else if (is_stk) {

@@ -61,16 +61,47 @@ void cross_aarch64_program_abi(KernelProcess *process, GuestMachine program, con
 // or an AArch32 program's compat hwcaps and "v8l" (aarch32_hwcap).
 void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out);
 
+// What the threads of one guest address space share, and what its kernel (core/mm, through the
+// worker's ExecHooks) tells them of its changes (refactor/56-host-emit.md, section 7, IrJitSpace). The worker
+// that owns the address space owns this, and calls the functions below with the address space
+// locked against its threads running (the Linux worker: its lock held for writing; a host fork's
+// child keeps the parent's as it is, its memory being the same).
+typedef struct CrossAArch64Space {
+    IrJitSpace jit;       // the changes by range, and the blocks its threads found (arch/ir/ir_jit.h)
+    IrCodeSync code_sync; // what the threads' IC IVAU and cacheflush named (arch/ir/ir_cache.h)
+    // The files a shared view was mapped of since the program started (a hash of each one's device
+    // and inode, 0 empty): a private executable mapping of one of them shows what the shared view
+    // writes, so its code is code a store can change (guest_code_writable), like the view's own.
+    uint64_t *shared_files;
+    uint32_t shared_cap, shared_len;
+    int shared_unknown; // a shared view of a file that has no identity was mapped: any file may be it
+} CrossAArch64Space;
+
+// 0, or -1 without memory.
+int cross_aarch64_space_init(CrossAArch64Space *space);
+void cross_aarch64_space_destroy(CrossAArch64Space *space);
+// The address space starts another program (execve): nothing of the old one counts.
+void cross_aarch64_space_exec(CrossAArch64Space *space);
+// ExecHooks.invalidate: the contents or permissions of [start, start + size) of `memory` are about
+// to change. The threads' TLBs forget the range; when it holds memory code runs from, what was
+// translated from it is read again.
+void cross_aarch64_space_invalidate(CrossAArch64Space *space, const GuestMemory *memory, uint64_t start,
+                                    size_t size);
+// ExecHooks.shared_view: [start, start + size) of `memory` is a new shared view. Only when a private
+// executable mapping shows the same file is any translation touched: that mapping's.
+void cross_aarch64_space_shared_view(CrossAArch64Space *space, const GuestMemory *memory, uint64_t start,
+                                     size_t size);
+
 // Per-thread AArch64 CPU + IR JIT state for multi-process / multi-thread workers (`linux_x86_64.c`).
-CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64_t *map_gen,
-                                             IrCodeSync *code_sync, const GuestCpuModel *cpu,
+CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, CrossAArch64Space *space,
+                                             const GuestCpuModel *cpu,
                                              const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
                                              void *jit_arena, size_t jit_arena_cap);
 
 CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
                                                const void *parent_opaque_regs,
-                                               GuestMemory *memory, _Atomic uint64_t *map_gen,
-                                               IrCodeSync *code_sync, const GuestCpuModel *cpu,
+                                               GuestMemory *memory, CrossAArch64Space *space,
+                                               const GuestCpuModel *cpu,
                                                const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
                                                void *jit_arena, size_t jit_arena_cap,
                                                uint64_t stack, uint64_t tls);
@@ -83,8 +114,9 @@ void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share)
 void cross_aarch64_thread_count_exits(CrossAArch64Thread *t, int on);
 // The thread's IR JIT counters since they were last taken, added to `into`: IrJitStats' exits, then
 // its exit_misses, then CROSS_AARCH64_JIT_COUNTS more: exit_ras_hits, jit_compiled, shared_hits,
-// jit_executed, smc_invalidations, arena_flushes, chain_flushes, links_made.
-enum { CROSS_AARCH64_JIT_COUNTS = 8, CROSS_AARCH64_EXIT_COUNTS = 2 * IR_JIT_EXIT_KINDS + CROSS_AARCH64_JIT_COUNTS };
+// jit_executed, smc_invalidations, arena_flushes, chain_flushes, links_made, lookups, revalidations,
+// evictions, space_hits, unshared.
+enum { CROSS_AARCH64_JIT_COUNTS = 13, CROSS_AARCH64_EXIT_COUNTS = 2 * IR_JIT_EXIT_KINDS + CROSS_AARCH64_JIT_COUNTS };
 void cross_aarch64_thread_take_counts(CrossAArch64Thread *t, _Atomic uint64_t into[CROSS_AARCH64_EXIT_COUNTS]);
 
 // Starts the program at `entry`: an AArch32 one (refactor/58-aarch32.md) when `aarch32`, whose

@@ -1940,6 +1940,132 @@ static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
     return 0;
 }
 
+// What the threads of one address space share (IrJitSpace): a second thread takes the blocks the
+// first found without asking the pool; a change of code elsewhere costs a kept block nothing; a
+// change where a block lies ends what was found there, and the new bytes run.
+static int space_run_image(const char *elf_path, const char *want_msg, IrJitShare *share, IrJitSpace *space,
+                           TestShareRegion *reg, IrJit *jit, uint8_t *priv, size_t priv_cap, uint64_t owner,
+                           int twice, uint64_t *entry_pc) {
+    GuestImage img;
+    if (load_elf(elf_path, &img) != 0) return -1;
+    if (entry_pc) *entry_pc = img.entry;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (ir_jit_init(jit, host_ir_emit, priv, priv_cap, &eops, 14) != 0) { free(img.mem); return -2; }
+    ir_jit_enable_fast(jit, NULL, NULL);
+    ir_jit_attach_share(jit, share, test_share_key_cb, reg);
+    ir_jit_attach_space(jit, space);
+    int rc = 0;
+    for (int round = 0; rc == 0 && round < (twice ? 2 : 1); ++round) {
+        if (round == 1) {
+            // Code changed where this program has none: nothing kept is read again.
+            ir_jit_space_code_changed(space, 0x7000000u, 0x7001000u);
+            GuestImage again;
+            if (load_elf(elf_path, &again) != 0) { rc = -3; break; }
+            free(img.mem);
+            img = again;
+        }
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+        st.pc = img.entry; st.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st; x86_cpu_state_init(&st, NULL);
+        st.rip = img.entry; st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host = {.ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space->code.count, .owner = owner};
+        uint64_t made = jit->stats.revalidations + jit->stats.shared_hits + jit->stats.space_hits + jit->stats.jit_compiled;
+        while (!img.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(jit, &host, &st, &mem, 100000, &ran, &ex) != 0) { rc = -4; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img, &st)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -5; break; }
+        }
+        if (rc == 0 && (img.exit_code != 42 || strcmp(img.out_buf, want_msg) != 0)) rc = -6;
+        if (rc == 0 && round == 1 &&
+            made != jit->stats.revalidations + jit->stats.shared_hits + jit->stats.space_hits + jit->stats.jit_compiled)
+            rc = -7;
+    }
+    free(img.mem);
+    return rc;
+}
+
+static int test_ir_jit_space(const char *elf_path, const char *want_msg) {
+    size_t meta_cap = 2u * 1024u * 1024u, code_cap = 512u * 1024u, priv_cap = 65536u;
+    void *meta_buf = NULL;
+    if (posix_memalign(&meta_buf, 16, meta_cap) != 0 || !meta_buf) return -20;
+    uint8_t *code_buf = alloc_exec(code_cap), *priv = alloc_exec(priv_cap);
+    IrJitShareExecOps sops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    IrJitShare share;
+    IrJitSpace space;
+    if (!code_buf || !priv || ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0 ||
+        ir_jit_space_init(&space, 12) != 0)
+        return -21;
+#if defined(IRJIT_GUEST_AARCH64) && defined(__x86_64__)
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 1);
+#else
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 0);
+#endif
+    TestShareRegion reg = {.code_lo = 0, .code_hi = 0x800000u, .ino = 0x554433u};
+    uint64_t entry_pc = 0;
+    int rc = 0;
+    IrJit first, second, third;
+    // The first thread makes the blocks, and runs them again after a change elsewhere.
+    rc = space_run_image(elf_path, want_msg, &share, &space, &reg, &first, priv, priv_cap, 11, 1, &entry_pc);
+    uint64_t made = rc == 0 ? first.stats.shared_compiled : 0;
+    if (rc == 0 && (made == 0 || first.stats.revalidations != 0)) rc = -22;
+    if (rc > -2) ir_jit_destroy(&first);
+    // The second takes them from what the first found: the pool is not asked.
+    if (rc == 0) {
+        rc = space_run_image(elf_path, want_msg, &share, &space, &reg, &second, priv, priv_cap, 12, 0, NULL);
+        if (rc == 0 && (second.stats.space_hits != made || second.stats.shared_hits != 0 || second.stats.jit_compiled != 0))
+            rc = -23;
+        if (rc > -2) ir_jit_destroy(&second);
+    }
+    // Other code at the entry, and the change told: the new code runs, nothing found is taken.
+    if (rc == 0) {
+        GuestImage img = {0};
+        img.size = GUEST_ARENA_SIZE;
+        img.mem = (uint8_t *)calloc(1, img.size);
+        IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+        if (!img.mem || ir_jit_init(&third, host_ir_emit, priv, priv_cap, &eops, 6) != 0) return -24;
+        ir_jit_enable_fast(&third, NULL, NULL);
+        ir_jit_attach_share(&third, &share, test_share_key_cb, &reg);
+        ir_jit_attach_space(&third, &space);
+        IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+        IrExit ex = {0};
+        ir_jit_space_code_changed(&space, entry_pc, entry_pc + 8u);
+#if defined(IRJIT_GUEST_AARCH64)
+        uint32_t mut[2] = {0xd2866660u, 0xd4000001u}; // movz x0, #0x3333; svc #0
+        memcpy(img.mem + entry_pc, mut, sizeof(mut));
+        AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+        st.pc = entry_pc;
+        IrCacheHost host = {.ctx = &img, .guest = &aarch64_ir_guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space.code.count, .owner = 13};
+        if (ir_jit_step(&third, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x3333u ||
+            third.stats.space_hits != 0 || third.stats.shared_hits != 0) rc = -25;
+#elif defined(IRJIT_GUEST_X86_64)
+        uint8_t mut[7] = {0xb8, 0x33, 0x33, 0x00, 0x00, 0x0f, 0x05}; // mov eax, 0x3333; syscall
+        memcpy(img.mem + entry_pc, mut, sizeof(mut));
+        X86CpuState st; x86_cpu_state_init(&st, NULL);
+        st.rip = entry_pc;
+        IrCacheHost host = {.ctx = &img, .guest = &x86_ir_guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space.code.count, .owner = 13};
+        if (ir_jit_step(&third, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.gpr[X86_RAX] != 0x3333u ||
+            third.stats.space_hits != 0 || third.stats.shared_hits != 0) rc = -25;
+#endif
+        ir_jit_destroy(&third);
+        free(img.mem);
+    }
+    ir_jit_space_destroy(&space);
+    munmap(priv, priv_cap);
+    munmap(code_buf, code_cap);
+    free(meta_buf);
+    return rc;
+}
+
 typedef struct {
     uint8_t *buf;
     size_t len, cap, pos;
@@ -2593,6 +2719,11 @@ int main(int argc, char **argv) {
     int share_rc = test_ir_jit_share(elf_o2, msg2);
     if (share_rc != 0) {
         fprintf(stderr, "%s: IrJitShare cross-process cache test failed (%d)\n", label, share_rc);
+        return 6;
+    }
+    int space_rc = test_ir_jit_space(elf_o2, msg2);
+    if (space_rc != 0) {
+        fprintf(stderr, "%s: IrJitSpace address-space test failed (%d)\n", label, space_rc);
         return 6;
     }
 

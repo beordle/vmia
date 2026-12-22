@@ -58,6 +58,16 @@ static inline int ir_code_sync_untouched(const IrCodeSync *sync, uint64_t since,
     return 1;
 }
 
+// The range that count `n` named, if the log still holds it whole: 1, else 0.
+static inline int ir_code_sync_range(const IrCodeSync *sync, uint64_t n, uint64_t *lo, uint64_t *hi) {
+    const __typeof__(sync->log[0]) *e = &sync->log[n % IR_CODE_SYNC_LOG];
+    if (atomic_load_explicit(&e->seq, memory_order_acquire) != n) return 0;
+    *lo = atomic_load_explicit(&e->lo, memory_order_relaxed);
+    *hi = atomic_load_explicit(&e->hi, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    return atomic_load_explicit(&e->seq, memory_order_relaxed) == n;
+}
+
 typedef struct IrCacheHost {
     void *ctx;
     const IrGuest *guest;
