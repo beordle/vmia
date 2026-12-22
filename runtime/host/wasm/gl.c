@@ -17,6 +17,10 @@ GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
 // Nonzero while an asynchronous backend (WebGPU mapAsync) has a pending readback.
 GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
+GL_IMPORT(vmia_gpu_snapshot_supported) int gl_snapshot_supported(void);
+GL_IMPORT(vmia_gpu_snapshot_save_size) uint32_t gl_snapshot_save_size(void);
+GL_IMPORT(vmia_gpu_snapshot_save_copy) int gl_snapshot_save_copy(void *dst, uint32_t cap);
+GL_IMPORT(vmia_gpu_snapshot_restore) int gl_snapshot_restore(const void *src, uint32_t len);
 GL_IMPORT(glVertexAttrib4f) void gl_vertex_attrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
 GL_IMPORT(glGetUniformBlockIndex) GLuint gl_get_uniform_block_index(GLuint prog, const GLchar *name);
@@ -287,8 +291,28 @@ static void gles_copy_buf_sub(void *ctx, uint32_t rt, uint32_t wt, uint64_t ro, 
     gl_copy_buffer_sub_data(rt, wt, (uint32_t)ro, (uint32_t)wo, (uint32_t)sz);
 }
 
+static int gles_snapshot_save(void *ctx, uint8_t **out_buf, size_t *out_len) {
+    (void)ctx;
+    *out_buf = NULL;
+    *out_len = 0;
+    uint32_t sz = gl_snapshot_save_size();
+    if (!sz) return 0;
+    uint8_t *buf = malloc(sz);
+    if (!buf) return -12; // -ENOMEM
+    int got = gl_snapshot_save_copy(buf, sz);
+    if (got < 0) { free(buf); return -5; }
+    *out_buf = buf;
+    *out_len = (size_t)got;
+    return 0;
+}
+static int gles_snapshot_restore(void *ctx, const uint8_t *buf, size_t len) {
+    (void)ctx;
+    if (!len) return 0;
+    return gl_snapshot_restore(buf, (uint32_t)len) == 0 ? 0 : -5;
+}
+
 const HostGlesApi *wasm_gles_api(void) {
-    static const HostGlesApi api = {
+    static HostGlesApi api = {
         .context_create = context_create, .context_destroy = context_destroy, .make_current = make_current,
         .get_string = gles_get_string, .get_error = gles_get_error, .get_integerv = gles_get_integerv,
         .flush = gles_flush, .finish = gles_finish,
@@ -328,5 +352,12 @@ const HostGlesApi *wasm_gles_api(void) {
         .bind_buffer_range = gles_bind_buf_range,
         .copy_buffer_sub_data = gles_copy_buf_sub,
     };
+    if (gl_snapshot_supported()) {
+        api.snapshot_save = gles_snapshot_save;
+        api.snapshot_restore = gles_snapshot_restore;
+    } else {
+        api.snapshot_save = NULL;
+        api.snapshot_restore = NULL;
+    }
     return &api;
 }

@@ -5218,8 +5218,25 @@ static int wasm_gles_dev_save(void *ctx, SnapshotWriter *out) {
     size_t len = 0;
     int err = host_gles_snapshot_save((HostGles *)ctx, &buf, &len);
     if (err) return err;
+    uint8_t codec = 0;
+    uint8_t *comp = NULL;
+    size_t stored = len;
+    if (len >= 64) {
+        comp = malloc(len);
+        size_t comp_len = 0;
+        if (comp && snapshot_lz4_compress(buf, len, comp, len, &comp_len) == 0 && comp_len + 16 < len) {
+            codec = 1;
+            stored = comp_len;
+        } else {
+            free(comp);
+            comp = NULL;
+        }
+    }
     snapshot_put_u32(out, (uint32_t)len);
-    if (len) snapshot_put_bytes(out, buf, len);
+    snapshot_put_u32(out, (uint32_t)stored);
+    snapshot_put_u8(out, codec);
+    if (stored) snapshot_put_bytes(out, codec ? comp : buf, stored);
+    free(comp);
     free(buf);
     return out->error;
 }
@@ -5227,14 +5244,39 @@ static int wasm_gles_dev_save(void *ctx, SnapshotWriter *out) {
 static int wasm_gles_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     (void)files; (void)shared_objects;
-    if (format_version != 1) return -LINUX_ENOTSUP;
-    uint32_t len = snapshot_get_u32(in);
-    if (in->error || len > (128u << 20)) return -LINUX_EINVAL;
-    uint8_t *buf = len ? malloc(len) : NULL;
-    if (len && !buf) return -LINUX_ENOMEM;
-    if (len) snapshot_get_bytes(in, buf, len);
-    int err = in->error ? in->error : host_gles_snapshot_restore((HostGles *)ctx, buf, len);
-    free(buf);
+    if (format_version == 1) {
+        uint32_t len = snapshot_get_u32(in);
+        if (in->error || len > (128u << 20)) return -LINUX_EINVAL;
+        uint8_t *buf = len ? malloc(len) : NULL;
+        if (len && !buf) return -LINUX_ENOMEM;
+        if (len) snapshot_get_bytes(in, buf, len);
+        int err = in->error ? in->error : host_gles_snapshot_restore((HostGles *)ctx, buf, len);
+        free(buf);
+        return err;
+    }
+    if (format_version != 2) return -LINUX_ENOTSUP;
+    uint32_t raw_len = snapshot_get_u32(in);
+    uint32_t stored_len = snapshot_get_u32(in);
+    uint8_t codec = snapshot_get_u8(in);
+    if (in->error || raw_len > (128u << 20) || stored_len > (128u << 20) || (codec != 0 && codec != 1))
+        return -LINUX_EINVAL;
+    if (codec == 0) {
+        if (stored_len != raw_len) return -LINUX_EINVAL;
+        uint8_t *buf = raw_len ? malloc(raw_len) : NULL;
+        if (raw_len && !buf) return -LINUX_ENOMEM;
+        if (raw_len) snapshot_get_bytes(in, buf, raw_len);
+        int err = in->error ? in->error : host_gles_snapshot_restore((HostGles *)ctx, buf, raw_len);
+        free(buf);
+        return err;
+    }
+    uint8_t *comp = stored_len ? malloc(stored_len) : NULL;
+    uint8_t *raw = raw_len ? malloc(raw_len) : NULL;
+    if ((stored_len && !comp) || (raw_len && !raw)) { free(comp); free(raw); return -LINUX_ENOMEM; }
+    if (stored_len) snapshot_get_bytes(in, comp, stored_len);
+    int err = in->error ? in->error : snapshot_lz4_decompress(comp, stored_len, raw, raw_len);
+    free(comp);
+    if (!err) err = host_gles_snapshot_restore((HostGles *)ctx, raw, raw_len);
+    free(raw);
     return err;
 }
 
@@ -5242,7 +5284,7 @@ static KernelSnapshotDevice wasm_gles_snapshot_device(HostGles *gles) {
     return (KernelSnapshotDevice){
         .device_type = "display.gpu",
         .instance_name = "gpu-0",
-        .format_version = 1,
+        .format_version = 2,
         .flags = 0,
         .ctx = gles,
         .save = wasm_gles_dev_save,
