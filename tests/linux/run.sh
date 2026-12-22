@@ -324,6 +324,12 @@ done
 for isa in arm thumb; do
     "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -m$isa "$here/cross_flags.c" -o "$out/cross_flags_$isa"
 done
+# A breakpoint instruction as the SIGTRAP handler sees it (cross_brk.c), for AArch64, ARM and Thumb.
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_brk.c" -o "$out/cross_brk_aarch64"
+for isa in arm thumb; do
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -Wall -Wextra -Werror -m$isa "$here/cross_brk.c" \
+        -o "$out/cross_brk_$isa"
+done
 # AArch64 functions an x86-64 program runs through /dev/vmia-isa (isa_call.c): a position-independent
 # blob with its table first (isa_arm.ld), which the program embeds, and the same functions as an
 # AArch64 program for qemu-aarch64 (isa_arm.c, ISA_ORACLE).
@@ -3745,6 +3751,19 @@ for isa in arm thumb hf_arm hf_thumb; do
         expect_same $name "$out/cross_aarch32_$isa.want"
     else
         selected $name && printf '%s: no qemu-arm on PATH: its output not compared\n' "$name"
+    fi
+done
+# BRK and BKPT leave the pc at the instruction, which is si_addr, as Linux does; what qemu-user prints
+# for the same programs, where it is there.
+for isa in aarch64 arm thumb; do
+    name=irjit-brk-$isa
+    expect $name 0 $run --root / "$out/cross_brk_$isa"
+    expect_line $name stdout 'trap 3: pc +0, si_addr +0, code 1, returned 42'
+    qemu=$qemu_a32
+    [ $isa = aarch64 ] && qemu=$(command -v qemu-aarch64-static || command -v qemu-aarch64 || :)
+    if [ -n "$qemu" ] && selected $name; then
+        "$qemu" "$out/cross_brk_$isa" >"$out/cross_brk_$isa.want"
+        expect_same $name "$out/cross_brk_$isa.want"
     fi
 done
 # An execve from AArch64 to AArch32 and back in one process: the new program's ABI and auxiliary

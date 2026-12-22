@@ -136,10 +136,9 @@ int a32_svc(A32Lift *L) {
     return A32_ENDED;
 }
 
-// As AArch64's BRK: the trap's pc is the next instruction's (the engine steps back over the
-// instruction, 4 bytes in A32 and 2 in T32, where the signal reports the BKPT itself).
+// As AArch64's BRK: the trap's pc is the BKPT itself, which Linux reports.
 int a32_bkpt(A32Lift *L, uint32_t imm) {
-    ir_term_trap(B, IR_TRAP_BREAKPOINT, L->next_key, imm);
+    ir_term_trap(B, IR_TRAP_BREAKPOINT, L->key, imm);
     return A32_ENDED;
 }
 

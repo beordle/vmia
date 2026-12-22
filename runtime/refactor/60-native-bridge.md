@@ -260,7 +260,7 @@ arm64 程序）时 `isas` 为 0，`RUN` 得 `ENOTTY`。
 | 1 `HVC` | 执行到 `hvc #imm16` | imm16 | 0 | 这条指令之后 |
 | 2 `SYSCALL` | `svc`，x8 在转发位图里 | 0 | x8 的值 | `svc` 之后 |
 | 3 `SIGNAL` | 线程有事要回 x86 办：有信号可投递，或线程被踢、进程在冻结或结束（5.3 节）。**可能是虚的**（见下） | 0 | 0 | 被打断处（被打断的系统调用已按 Linux 的规则重启或得 `EINTR`） |
-| 4 `FAULT` | ARM 指令的同步故障或陷阱（缺页、未定义指令、`brk`、不对齐的 pc） | 低 16 位信号号，高 16 位 `si_code` | `si_addr` | 出故障的指令（`brk` 例外：翻译器把 pc 留在它之后，90-known-defects.md） |
+| 4 `FAULT` | ARM 指令的同步故障或陷阱（缺页、未定义指令、`brk`、不对齐的 pc） | 低 16 位信号号，高 16 位 `si_code` | `si_addr` | 出故障的指令（`brk` 也是：pc 留在它上面，要继续的一方自己跳过） |
 
 - `hvc` 在 EL0 是未定义指令，Linux 给 SIGILL。在本设备的 ARM 模式里它被定义成"交回调用者"：只改变了
   原本会崩溃的程序的行为。除此之外 ARM 代码看到的是 arm64 Linux 的用户态。返回 x86 不需要魔法地址：
@@ -924,8 +924,8 @@ x86-64 Linux 上；下面"第 0 步之后"列出它们没有覆盖的。第 1 �
 - 检查 K（LeakSanitizer、UBSan 的 worker）没有带着 `isa_call` 跑过。
 - `--isa` 实例里每次改地址空间多出的一次失效通知的开销（5.1 节第 2 条），以及它对不用设备的进程
   （安卓的 system_server）的影响：没有量。
-- FPCR 的舍入模式、FPSR 的累积标志在标量浮点上不起作用，`brk` 之后 pc 的位置：是翻译器已知的缺陷
-  （90-known-defects.md），ARM 模式原样继承，`isa_call.c` 不测前者、按现状测后者。
+- FPCR 的舍入模式、FPSR 的累积标志在标量浮点上不起作用：是翻译器已知的缺陷（90-known-defects.md），
+  ARM 模式原样继承，`isa_call.c` 不测。
 - AArch64 Linux、macOS、Windows、WebAssembly 宿主：`--isa` 的拒绝和设备的代码只编译过。
 
 第 1 步以后的：

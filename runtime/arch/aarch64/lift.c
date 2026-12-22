@@ -1265,7 +1265,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 return 1;
             }
             if ((insn & 0xffe0001fu) == 0xd4200000u) { // BRK
-                ir_term_trap(b, IR_TRAP_BREAKPOINT, pc + 4u, (insn >> 5) & 0xffffu);
+                ir_term_trap(b, IR_TRAP_BREAKPOINT, pc, (insn >> 5) & 0xffffu); // Linux leaves the pc at it
                 return 1;
             }
             ir_term_trap(b, IR_TRAP_ILLEGAL, pc, insn);

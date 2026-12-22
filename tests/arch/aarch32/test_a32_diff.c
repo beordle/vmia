@@ -1264,8 +1264,7 @@ static void run_here(const Case *c, const A32CaseOut *want, int mode, Outcome *o
             break;
         default:
             if (e.trap == IR_TRAP_BREAKPOINT) {
-                o->signo = SIGTRAP_;
-                key -= (key & 1) ? 2 : 4; // the BKPT's own address, as Linux reports it
+                o->signo = SIGTRAP_; // the pc is the BKPT's own, as Linux reports it
             } else if (e.trap == IR_TRAP_GENERAL) {
                 o->signo = SIGBUS_;
             } else {

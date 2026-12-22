@@ -415,11 +415,9 @@ static void test_fault(void) {
     arm_prepare(&run, ARM_EMPTY);
     run.pc = (uint64_t)(uintptr_t)words;
     expect_fault(&run, SIGILL, ILL_ILLOPC, run.pc, run.pc);
-    // (The translator leaves pc after a brk, where Linux leaves it at it: refactor/90-known-defects.md.
-    // What the device says is what the signal says.)
     arm_prepare(&run, ARM_EMPTY);
     run.pc = (uint64_t)(uintptr_t)words + 4;
-    expect_fault(&run, SIGTRAP, TRAP_BRKPT, run.pc + 4, run.pc + 4);
+    expect_fault(&run, SIGTRAP, TRAP_BRKPT, run.pc, run.pc);
     CHECK(munmap(words, 2 * (size_t)page) == 0);
     CHECK(collatz(97) == 118);
     CHECK(sigaction(SIGSEGV, &old[0], NULL) == 0 && sigaction(SIGILL, &old[1], NULL) == 0 &&

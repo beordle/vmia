@@ -135,8 +135,9 @@ typedef enum {
     IR_TRAP_ILLEGAL,       // an instruction the guest's CPU does not have (also its CPU model's: SIGILL)
     IR_TRAP_UNIMPLEMENTED, // one the front end does not translate yet: the guest sees SIGILL, the engine may say which
     IR_TRAP_DIVIDE,        // integer division by zero or overflow
-    IR_TRAP_BREAKPOINT,    // a breakpoint or other interrupt the instruction raises after it; the trap's pc is the
-                           // next instruction's, info names it (x86: the vector, 3, 4 or 1; AArch64: BRK's immediate)
+    IR_TRAP_BREAKPOINT,    // a breakpoint or other interrupt instruction; info names it (x86: the vector, 3, 4 or 1;
+                           // AArch64, AArch32: the immediate of BRK or BKPT). The trap's pc is what Linux reports:
+                           // the next instruction's on x86, the breakpoint's own on ARM
     IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n); info is its error code
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
