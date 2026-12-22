@@ -60,6 +60,7 @@ bounded "$script_limit" native_wasm_dylink_advanced.mjs "$node" "$repo/tests/was
     "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
 bounded "$script_limit" native_wasm_sjlj_signal.mjs "$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" \
     "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
+zig=${ZIG:-zig}
 # 32-bit ARM programs (tests/linux/arm32.c; refactor/58-arm32.md), A32 and Thumb-2, each execing an
 # AArch64 program, and one an AArch64 program execs.
 mkdir -p "$out/arm32/bin" "$out/arm32/tmp"
@@ -215,7 +216,6 @@ else
     failures=$((failures + 1))
 fi
 
-zig=${ZIG:-zig}
 # Three dynamically linked guests, one loader, and three independent tiers.
 # aot-profile disables live compilation on AOT misses, so the image alone must
 # account for every intrinsic hit in the final run.
