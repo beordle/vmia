@@ -1360,8 +1360,8 @@ static int cache_build(void) {
                          (uint64_t)status.st_mtim.tv_sec * UINT64_C(1000000000) + (uint64_t)status.st_mtim.tv_nsec,
                          (uint64_t)status.st_ctim.tv_sec * UINT64_C(1000000000) + (uint64_t)status.st_ctim.tv_nsec};
     uint64_t hash = UINT64_C(0xcbf29ce484222325);
-    for (size_t i = 0; i < sizeof(words); ++i) {
-        hash ^= ((const unsigned char *)words)[i];
+    for (size_t i = 0; i < sizeof(words); ++i) { // the words' bytes, lowest first
+        hash ^= (words[i / 8] >> (8 * (i % 8))) & 0xffu;
         hash *= UINT64_C(0x100000001b3);
     }
     snprintf(cache.build, sizeof(cache.build), "%016llx-", (unsigned long long)hash);
