@@ -371,10 +371,11 @@ static void test_environment(void) {
     free(env.items);
     spec.gui = "";
     CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
-    CHECK_EQ(env.count, 6);
-    if (env.count == 6) {
+    CHECK_EQ(env.count, 7);
+    if (env.count == 7) {
         CHECK_STR(env.items[4], "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
         CHECK_STR(env.items[5], "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+        CHECK_STR(env.items[6], "DISPLAY=:0");
     }
     free(env.items);
     spec.gui = NULL;

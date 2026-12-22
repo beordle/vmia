@@ -26,6 +26,7 @@ ZIG="${ZIG:-zig}"
 
 GLESV2_SRCS="$(runtime_target_sources "$RUNTIME" guest-glesv2)"
 EGL_SRCS="$(runtime_target_sources "$RUNTIME" guest-egl)"
+GL_SRCS="$(runtime_target_sources "$RUNTIME" guest-gl)"
 VULKAN_SRCS="$(runtime_target_sources "$RUNTIME" guest-vulkan)"
 
 build_one() {
@@ -51,12 +52,20 @@ build_one() {
         -o "$dir/libEGL.so.1"
     # shellcheck disable=SC2086
     "$ZIG" cc $CFLAGS \
+        -Wl,-soname,libGL.so.1 -Wl,--allow-shlib-undefined \
+        $GL_SRCS \
+        "$dir/libGLESv2.so.2" \
+        -o "$dir/libGL.so.1"
+    # shellcheck disable=SC2086
+    "$ZIG" cc $CFLAGS \
         -Wl,-soname,libvulkan_vmia.so -Wl,--no-undefined \
         $VULKAN_SRCS \
         -o "$dir/libvulkan_vmia.so"
     ln -sf libGLESv2.so.2 "$dir/libGLESv2.so"
     ln -sf libEGL.so.1 "$dir/libEGL.so"
-    echo "built $arch: $dir/libGLESv2.so.2 ($(wc -c < "$dir/libGLESv2.so.2" | tr -d ' ') bytes), $dir/libEGL.so.1 ($(wc -c < "$dir/libEGL.so.1" | tr -d ' ') bytes), $dir/libvulkan_vmia.so ($(wc -c < "$dir/libvulkan_vmia.so" | tr -d ' ') bytes)"
+    ln -sf libGL.so.1 "$dir/libGL.so"
+    ln -sf libGL.so.1 "$dir/libGLX.so.0"
+    echo "built $arch: $dir/libGLESv2.so.2 ($(wc -c < "$dir/libGLESv2.so.2" | tr -d ' ') bytes), $dir/libEGL.so.1 ($(wc -c < "$dir/libEGL.so.1" | tr -d ' ') bytes), $dir/libGL.so.1 ($(wc -c < "$dir/libGL.so.1" | tr -d ' ') bytes), $dir/libvulkan_vmia.so ($(wc -c < "$dir/libvulkan_vmia.so" | tr -d ' ') bytes)"
 }
 
 case "$ARCH" in

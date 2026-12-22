@@ -91,6 +91,11 @@ typedef enum GlesOpcode {
     GLES_OP_UNIFORM_BLOCK_BINDING = 77, // u32 prog_gid, u32 block_index, u32 binding_point
     GLES_OP_BIND_BUFFER_RANGE = 78, // u32 target, u32 index, u32 buf_gid, u64 offset, u64 size (size=0 => whole buffer)
     GLES_OP_COPY_BUFFER_SUB_DATA = 79, // u32 read_target, u32 write_target, u64 read_off, u64 write_off, u64 size
+    GLES_OP_UNIFORM_MATRIX3FV = 80,   // i32 loc, i32 count, u32 transpose, f32[9*count]
+    GLES_OP_DEPTH_MASK = 81,          // u32 flag
+    GLES_OP_COLOR_MASK = 82,          // u32 r, u32 g, u32 b, u32 a
+    GLES_OP_VERTEX_ATTRIB_DIVISOR = 83, // u32 index, u32 divisor
+    GLES_OP_DRAW_ELEMENTS_INSTANCED = 84, // u32 mode, i32 count, u32 type, u64 offset, i32 primcount
 } GlesOpcode;
 
 #endif

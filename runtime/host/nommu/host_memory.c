@@ -103,6 +103,14 @@ void wasm_object_open(WasmObject *object) {
     kernel_mutex_unlock(&objects_lock);
 }
 
+int wasm_object_is_idle(const WasmObject *object) {
+    if (!object) return 0;
+    kernel_mutex_lock(&objects_lock);
+    int idle = (object->open == 1 && object->views == 0 && object->held == 0);
+    kernel_mutex_unlock(&objects_lock);
+    return idle;
+}
+
 uint64_t host_memory_capacity(uint64_t requested) {
     if (requested > UINT64_MAX - (GRANULE - 1)) return UINT64_MAX & ~(uint64_t)(GRANULE - 1);
     uint64_t capacity = (requested + GRANULE - 1) & ~(uint64_t)(GRANULE - 1);
@@ -119,7 +127,7 @@ int host_memory_create(uint64_t capacity, int64_t *handle) {
     WasmObject *object = calloc(1, sizeof(*object));
     uint64_t words = (capacity / WASM_OBJECT_PAGE + 63) / 64;
     uint64_t *pages = object ? calloc((size_t)words, sizeof(*pages)) : NULL;
-    unsigned char *bytes = pages ? aligned_alloc(WASM_OBJECT_ALIGN, (size_t)capacity) : NULL;
+    unsigned char *bytes = pages ? malloc((size_t)capacity) : NULL;
     if (!bytes) {
         free(pages);
         free(object);

@@ -88,6 +88,12 @@ struct GlesNativeLoader {
     void (GL_APIENTRY *glUniform3f)(GLint, GLfloat, GLfloat, GLfloat);
     void (GL_APIENTRY *glUniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
     void (GL_APIENTRY *glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
+    void (GL_APIENTRY *glUniformMatrix3fv)(GLint, GLsizei, GLboolean, const GLfloat *);
+    void (GL_APIENTRY *glDepthMask)(GLboolean);
+    void (GL_APIENTRY *glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+    void (GL_APIENTRY *glVertexAttribDivisor)(GLuint, GLuint);
+    void (GL_APIENTRY *glDrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
+    void (GL_APIENTRY *glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 
     void (GL_APIENTRY *glGenBuffers)(GLsizei, GLuint *);
     void (GL_APIENTRY *glDeleteBuffers)(GLsizei, const GLuint *);
@@ -134,7 +140,8 @@ static void load_procs(GlesNativeLoader *l) {
     LOAD(glLinkProgram); LOAD(glGetProgramiv); LOAD(glGetProgramInfoLog); LOAD(glUseProgram);
     LOAD(glGetUniformLocation); LOAD(glGetAttribLocation);
     LOAD(glUniform1i); LOAD(glUniform1f); LOAD(glUniform2f); LOAD(glUniform3f); LOAD(glUniform4f);
-    LOAD(glUniformMatrix4fv);
+    LOAD(glUniformMatrix4fv); LOAD(glUniformMatrix3fv); LOAD(glDepthMask); LOAD(glColorMask);
+    LOAD(glVertexAttribDivisor); LOAD(glDrawElementsInstanced); LOAD(glBlitFramebuffer);
     LOAD(glGenBuffers); LOAD(glDeleteBuffers); LOAD(glBindBuffer); LOAD(glBufferData); LOAD(glBufferSubData);
     LOAD(glGenVertexArrays); LOAD(glDeleteVertexArrays); LOAD(glBindVertexArray);
     LOAD(glEnableVertexAttribArray); LOAD(glDisableVertexAttribArray); LOAD(glVertexAttribPointer);
@@ -338,6 +345,26 @@ static void cb_uniform4f(void *ctx, int32_t loc, float v0, float v1, float v2, f
 static void cb_uniform_matrix4fv(void *ctx, int32_t loc, int32_t cnt, uint8_t tr, const float *v) {
     GlesNativeLoader *l = ctx; if (l->glUniformMatrix4fv) l->glUniformMatrix4fv(loc, cnt, tr, v);
 }
+static void cb_uniform_matrix3fv(void *ctx, int32_t loc, int32_t cnt, uint8_t tr, const float *v) {
+    GlesNativeLoader *l = ctx; if (l->glUniformMatrix3fv) l->glUniformMatrix3fv(loc, cnt, tr, v);
+}
+static void cb_depth_mask(void *ctx, uint8_t flag) { GlesNativeLoader *l = ctx; if (l->glDepthMask) l->glDepthMask(flag); }
+static void cb_color_mask(void *ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    GlesNativeLoader *l = ctx; if (l->glColorMask) l->glColorMask(r, g, b, a);
+}
+static void cb_vertex_attrib_divisor(void *ctx, uint32_t idx, uint32_t div) {
+    GlesNativeLoader *l = ctx; if (l->glVertexAttribDivisor) l->glVertexAttribDivisor(idx, div);
+}
+static void cb_draw_elements_instanced(void *ctx, uint32_t mode, int32_t count, uint32_t type, uint64_t off, int32_t prim) {
+    GlesNativeLoader *l = ctx;
+    if (l->glDrawElementsInstanced) l->glDrawElementsInstanced(mode, count, type, (const void *)(uintptr_t)off, prim);
+}
+static void cb_blit_framebuffer(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                                int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                                uint32_t mask, uint32_t filter) {
+    GlesNativeLoader *l = ctx;
+    if (l->glBlitFramebuffer) l->glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
 
 static void cb_gen_buffers(void *ctx, int32_t n, uint32_t *ids) { GlesNativeLoader *l = ctx; if (l->glGenBuffers) l->glGenBuffers(n, ids); }
 static void cb_delete_buffers(void *ctx, int32_t n, const uint32_t *ids) { GlesNativeLoader *l = ctx; if (l->glDeleteBuffers) l->glDeleteBuffers(n, ids); }
@@ -407,6 +434,9 @@ GlesNativeLoader *gles_native_loader_new(const GlesNativeBackend *backend, HostG
         .get_uniform_location = cb_get_uniform_location, .get_attrib_location = cb_get_attrib_location,
         .uniform1i = cb_uniform1i, .uniform1f = cb_uniform1f, .uniform2f = cb_uniform2f,
         .uniform3f = cb_uniform3f, .uniform4f = cb_uniform4f, .uniform_matrix4fv = cb_uniform_matrix4fv,
+        .uniform_matrix3fv = cb_uniform_matrix3fv, .depth_mask = cb_depth_mask, .color_mask = cb_color_mask,
+        .vertex_attrib_divisor = cb_vertex_attrib_divisor, .draw_elements_instanced = cb_draw_elements_instanced,
+        .blit_framebuffer = cb_blit_framebuffer,
         .gen_buffers = cb_gen_buffers, .delete_buffers = cb_delete_buffers, .bind_buffer = cb_bind_buffer,
         .buffer_data = cb_buffer_data, .buffer_sub_data = cb_buffer_sub_data,
         .gen_vertex_arrays = cb_gen_vertex_arrays, .delete_vertex_arrays = cb_delete_vertex_arrays,

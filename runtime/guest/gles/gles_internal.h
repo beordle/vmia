@@ -10,6 +10,7 @@ void vmia_gles_ctx_destroy(VmiaGlesCtx *ctx);
 int vmia_gles_ctx_make_current(VmiaGlesCtx *ctx);
 void vmia_gles_ctx_flush(VmiaGlesCtx *ctx);
 void vmia_gles_set_default_fbo(uint32_t fbo);
+void vmia_gles_set_viewport_hook(void (*fn)(int32_t w, int32_t h));
 int vmia_gles_export_rb_dmabuf(uint32_t rb_id, int32_t w, int32_t h);
 int vmia_gles_ctx_lost(void);
 void *vmia_gles_lookup_proc(const char *name);

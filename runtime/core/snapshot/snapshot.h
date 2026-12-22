@@ -134,6 +134,8 @@ void snapshot_writer_init(SnapshotWriter *writer, int (*emit)(void *context, con
 void snapshot_begin(SnapshotWriter *writer, uint32_t type, uint32_t flags);
 void snapshot_end(SnapshotWriter *writer);
 void snapshot_section(SnapshotWriter *writer, uint32_t type, uint32_t flags, const void *data, size_t size);
+void snapshot_section_header(SnapshotWriter *writer, uint32_t type, uint32_t flags, uint64_t size);
+void snapshot_section_chunk(SnapshotWriter *writer, const void *data, size_t size);
 // Drops the open section, as if it had not begun.
 void snapshot_cancel(SnapshotWriter *writer);
 void snapshot_put_u8(SnapshotWriter *writer, uint8_t value);
@@ -228,11 +230,16 @@ void snapshot_session_source_release(SnapshotSessionSource *out);
 struct KernelSnapshotRestore;
 struct KernelSnapshotObject;
 
+typedef int (*SnapshotColdPoolInternFn)(void *context, const unsigned char *data, uint32_t len, uint64_t *out_off);
+
 // Unified multi-process snapshot session save (core/snapshot/session_format.c): every host
 // supplies only how it captures one member process into a SnapshotBuffer.
 typedef struct KernelSnapshotSessionSaveOps {
     int (*capture_member)(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
                           SnapshotBuffer *out_buf, char *err_msg, size_t err_cap);
+    // Optional: receives the session's shared ColdPool intern callback before capturing members
+    // so cold pages stream straight into the chunked ColdPool without buffering SNAPSHOT_COLD_BLOB.
+    void (*set_cold_pool)(void *host, SnapshotColdPoolInternFn intern, void *intern_ctx);
 } KernelSnapshotSessionSaveOps;
 
 // Saves 1..SNAPSHOT_SESSION_LIMIT processes (SNAPSHOT_STANDALONE if count == 1, else
@@ -441,9 +448,16 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // When nonzero, stream compressed/raw page sections directly to the writer without
+    // buffering all Tier-1/2 cold pages in an in-memory SnapshotBuffer (avoids wasm32 OOM).
+    int stream_direct;
 #ifdef VMIA_HANDOFF_PROFILE
     long long match_ns, compress_ns, matched_bytes, compressed_input, reused_bytes;
 #endif
+    // Optional: streams Tier-1/2 cold page payloads directly into a shared session ColdPool
+    // (emitting SNAPSHOT_LAZY_TOC v1 and no SNAPSHOT_COLD_BLOB) to avoid buffering 100+ MiB per process.
+    SnapshotColdPoolInternFn cold_pool_intern;
+    void *cold_pool_context;
     // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
     int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed

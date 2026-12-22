@@ -59,6 +59,15 @@ export class Desktop {
     this.#screen = screen;
     if (!screen) return;
     for (const window of this.#windows.values()) {
+      if (window.gpuFrame && screen.presentGpuTexture) {
+        const gf = window.gpuFrame;
+        const tex = this.#gl?.getExportedTexture?.(gf.resource);
+        if (tex) {
+          const flipY = Boolean(this.#gl?.isYFlipped?.(gf.resource));
+          screen.presentGpuTexture(window.id, tex, gf.width, gf.height, gf.alpha, flipY);
+        }
+        continue;
+      }
       const frame = window.frame;
       if (!frame) continue;
       screen.upload(window.id, frame.pixels, frame.width, frame.height, frame.width * 4, frame.alpha);
@@ -69,18 +78,32 @@ export class Desktop {
 
   // The window's frame, kept while the screen can be lost or there is none: one buffer a window,
   // made again only when its size changes.
-  #keep(window, pixels, width, height, stride, alpha) {
+  #keep(window, pixels, width, height, stride, alpha, damage) {
     if (this.#screen && !this.#screen.lost) {
       window.frame = null;
       return;
     }
     const row = width * 4;
     let frame = window.frame;
-    if (!frame || frame.width !== width || frame.height !== height)
-      frame = window.frame = {pixels: new Uint8Array(row * height), width, height, alpha};
+    const same = frame && frame.width === width && frame.height === height;
+    if (!same) frame = window.frame = {pixels: new Uint8Array(row * height), width, height, alpha};
     frame.alpha = alpha;
-    if (stride === row) frame.pixels.set(pixels.subarray(0, row * height));
-    else for (let y = 0; y < height; ++y) frame.pixels.set(pixels.subarray(y * stride, y * stride + row), y * row);
+    if (same && damage) {
+      const {x: dx, y: dy, width: dw, height: dh} = damage;
+      if (dx === 0 && dw === width && stride === row) {
+        frame.pixels.set(pixels.subarray(dy * stride, (dy + dh) * stride), dy * row);
+      } else {
+        const drow = dw * 4;
+        for (let y = dy; y < dy + dh; ++y) {
+          const srcOff = y * stride + dx * 4;
+          frame.pixels.set(pixels.subarray(srcOff, srcOff + drow), y * row + dx * 4);
+        }
+      }
+    } else if (stride === row) {
+      frame.pixels.set(pixels.subarray(0, row * height));
+    } else {
+      for (let y = 0; y < height; ++y) frame.pixels.set(pixels.subarray(y * stride, y * stride + row), y * row);
+    }
   }
 
   // ---- What the guest's compositor shows (vmia.mjs's `display`) -----------------------------------
@@ -95,6 +118,18 @@ export class Desktop {
       } else {
         window.x = owner.x + x, window.y = owner.y + y;
       }
+    } else if ((width >= this.#width - 8 && height >= this.#height - 8) ||
+               (width >= 600 && height >= 400 && (width >= this.#width * 0.75 || height >= this.#height * 0.75))) {
+      window.x = 0;
+      window.y = 0;
+      window.state = 'maximize';
+      if (width !== this.#width || height !== this.#height) {
+        this.#vmia.configure(id, this.#width, this.#height, true, false);
+      }
+    } else if (this.#windows.size > 0) {
+      // Center secondary toplevel dialogs/splash windows in the viewport so their titlebar is never clipped.
+      window.x = Math.max(0, Math.round((this.#width - width) / 2));
+      window.y = Math.max(0, Math.round((this.#height - height) / 2));
     } else {
       const step = 32 * (this.#next++ % 8);
       window.x = Math.max(0, Math.min(this.#width - width, 48 + step));
@@ -178,11 +213,77 @@ export class Desktop {
 
   clipboard() {}
 
-  present(id, pixels, {width, height, stride, scale, alpha}) {
+  #wvOriginX = null;
+  #wvOriginY = null;
+  #wvObscured = false;
+
+  #syncWebviewOrigin() {
+    let topIdx = -1;
+    let top = null;
+    for (let i = this.#order.length - 1; i >= 0; --i) {
+      const w = this.#windows.get(this.#order[i]);
+      if (w && w.shown && !w.parent) { top = w; topIdx = i; break; }
+    }
+    if (!top) return;
+    const ox = Math.round(top.x || 0), oy = Math.round(top.y || 0);
+    if (ox !== this.#wvOriginX || oy !== this.#wvOriginY) {
+      this.#wvOriginX = ox;
+      this.#wvOriginY = oy;
+      postMessage({type: 'webview_cmd', json: JSON.stringify({op: 'origin', x: ox, y: oy})});
+    }
+    // Hide native <iframe> overlays whenever a dialog, popup, or dropdown menu is stacked above
+    // the main toplevel window so modal dialogs are never hidden behind z-index:2 iframes.
+    let obscured = false;
+    for (let i = topIdx + 1; i < this.#order.length; ++i) {
+      const w = this.#windows.get(this.#order[i]);
+      if (w && w.shown && !w.isGpuSubsurface) { obscured = true; break; }
+    }
+    // Also hide if a second separate toplevel dialog is shown above the primary window.
+    if (!obscured && this.#windows.size > 1) {
+      for (let i = 0; i < topIdx; ++i) {
+        const w = this.#windows.get(this.#order[i]);
+        if (w && w.shown && !w.parent && w.width >= 600 && w.height >= 400) {
+          // `top` itself is a smaller dialog/popup above the main app window.
+          if (top.width < w.width || top.height < w.height) { obscured = true; break; }
+        }
+      }
+    }
+    if (obscured !== this.#wvObscured) {
+      this.#wvObscured = obscured;
+      postMessage({type: 'webview_cmd', json: JSON.stringify({op: 'obscured', obscured: obscured ? 1 : 0})});
+    }
+  }
+
+  webviewCmd(json) {
+    this.#syncWebviewOrigin();
+    postMessage({type: 'webview_cmd', json});
+  }
+
+  imeCursor(id, rect) {
+    const window = this.#windows.get(id);
+    if (!window || !rect) return null;
+    return {
+      x: window.x + (rect.x || 0),
+      y: window.y + (rect.y || 0),
+      width: Math.max(1, rect.width || 2),
+      height: Math.max(12, rect.height || 20),
+    };
+  }
+
+  policy(id, limits) {
+    const window = this.#windows.get(id);
+    if (!window || !limits) return;
+    window.minWidth = Math.max(0, limits.minWidth || 0);
+    window.minHeight = Math.max(0, limits.minHeight || 0);
+    window.maxWidth = Math.max(0, limits.maxWidth || 0);
+    window.maxHeight = Math.max(0, limits.maxHeight || 0);
+  }
+
+  present(id, pixels, {width, height, stride, scale, alpha, damage = null}) {
     const window = this.#windows.get(id);
     if (!window) return;
-    this.#keep(window, pixels, width, height, stride, alpha);
-    this.#screen?.upload(id, pixels, width, height, stride, alpha);
+    this.#keep(window, pixels, width, height, stride, alpha, damage);
+    this.#screen?.upload(id, pixels, width, height, stride, alpha, damage);
     window.scale = scale || 1;
     window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;
@@ -193,15 +294,25 @@ export class Desktop {
     const window = this.#windows.get(id);
     if (!window) return;
     if (window.parent) window.isGpuSubsurface = true;
+    window.gpuFrame = {resource, width, height, scale: scale || 1, alpha};
     const texture = this.#gl?.getExportedTexture?.(resource);
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
-      this.#screen.presentGpuTexture(id, texture, width, height, alpha);
+      const flipY = Boolean(this.#gl?.isYFlipped?.(resource));
+      this.#screen.presentGpuTexture(id, texture, width, height, alpha, flipY);
+    } else if (this.#screen?.presentGpuCanvas && this.#gl?.blitExportedToCanvas) {
+      const srcCanvas = this.#gl.blitExportedToCanvas(resource, width, height);
+      if (!srcCanvas) return;
+      window.frame = null;
+      this.#screen.presentGpuCanvas(id, srcCanvas, width, height, alpha);
     } else if (this.#gl?.readExportedPixels) {
       const pixels = this.#gl.readExportedPixels(resource, width, height);
       if (!pixels) return;
       this.#keep(window, pixels, width, height, width * 4, alpha);
       this.#screen?.upload(id, pixels, width, height, width * 4, alpha);
+    } else if (!this.#screen) {
+      // Screen not attached yet (e.g. during snapshot restore): gpuFrame is saved for replaceScreen().
+      window.frame = null;
     } else {
       return;
     }
@@ -218,22 +329,48 @@ export class Desktop {
     case 'screen': {
       this.#width = message.width, this.#height = message.height, this.#ratio = message.ratio || 1;
       for (const window of this.#windows.values()) {
-        if (window.state === 'maximize') this.#vmia.configure(window.id, this.#width, this.#height, true, false);
+        if (window.parent) continue;
+        if (window.state === 'maximize' ||
+            (window.shown && window.width >= 600 && window.height >= 400)) {
+          window.x = 0;
+          window.y = 0;
+          window.state = 'maximize';
+          this.#vmia.configure(window.id, this.#width, this.#height, true, false);
+        } else {
+          window.x = Math.max(0, Math.min(window.x, Math.max(0, this.#width - window.width)));
+          window.y = Math.max(0, Math.min(window.y, Math.max(0, this.#height - window.height)));
+        }
       }
       this.#redraw();
       break;
     }
     case 'pointer': this.#motion(message.x, message.y); break;
+    case 'relative_pointer': {
+      const target = this.#grab || this.#focus || this.#hover;
+      if (target && typeof this.#vmia.relativePointer === 'function')
+        this.#vmia.relativePointer(target, message.dx || 0, message.dy || 0);
+      break;
+    }
     case 'leave':
       if (this.#hover && !this.#pressed) this.#vmia.leave(this.#hover), this.#hover = 0;
       break;
     case 'button': this.#button(message.button, message.pressed); break;
     case 'touch': this.#touch(message.id, message.phase, message.x, message.y); break;
     case 'wheel': {
-      const target = this.#grab || this.#hover;
+      const target = this.#grab || this.#hover || this.#focus;
       if (!target) break;
-      if (message.dy) this.#vmia.axis(target, 0, message.dy);
-      if (message.dx) this.#vmia.axis(target, 1, message.dx);
+      if (message.precise && typeof this.#vmia.scrollPrecise === 'function') {
+        this.#vmia.scrollPrecise(target, message.dx || 0, message.dy || 0, message.phase || 0, message.momentum || 0, true);
+      } else {
+        if (message.dy) this.#vmia.axis(target, 0, message.dy);
+        if (message.dx) this.#vmia.axis(target, 1, message.dx);
+      }
+      break;
+    }
+    case 'gesture': {
+      const target = this.#grab || this.#hover || this.#focus;
+      if (!target || typeof this.#vmia.gesture !== 'function') break;
+      this.#vmia.gesture(target, message.kind || 1, message.value || 0, message.mask || 0, message.phase || 2);
       break;
     }
     case 'key': {
@@ -242,6 +379,32 @@ export class Desktop {
       const modifiers = (message.shift ? MOD_SHIFT : 0) | (message.ctrl ? MOD_CTRL : 0) | (message.alt ? MOD_ALT : 0) |
                         (message.meta ? MOD_META : 0);
       this.#vmia.key(this.#focus, code, message.pressed, modifiers, message.capsLock ? MOD_LOCK : 0);
+      break;
+    }
+    case 'ime_preedit':
+      if (this.#focus && typeof this.#vmia.imePreedit === 'function') {
+        const text = String(message.text || '');
+        const len = new TextEncoder().encode(text).length;
+        this.#vmia.imePreedit(this.#focus, text, message.cursorBegin ?? len, message.cursorEnd ?? len);
+      }
+      break;
+    case 'ime_commit':
+      if (this.#focus && typeof this.#vmia.imeCommit === 'function') {
+        const text = String(message.text || '');
+        if (text) this.#vmia.imeCommit(this.#focus, text);
+      }
+      break;
+    case 'drop_files': {
+      const x = Number(message.x) || 0;
+      const y = Number(message.y) || 0;
+      const target = this.#under(x, y) || this.#focus || this.#hover;
+      const uriList = String(message.uriList || '');
+      if (target && uriList && typeof this.#vmia.dropFiles === 'function') {
+        const win = this.#windows.get(target);
+        const wx = win ? Math.max(0, x - win.x) : x;
+        const wy = win ? Math.max(0, y - win.y) : y;
+        this.#vmia.dropFiles(target, wx, wy, uriList);
+      }
       break;
     }
     }
@@ -370,6 +533,7 @@ export class Desktop {
 
   // Draws soon, once however many frames came, at most every 16 ms.
   #redraw() {
+    this.#syncWebviewOrigin();
     if (this.#due) return;
     this.#due = true;
     const draw = () => {
@@ -388,9 +552,11 @@ export class Desktop {
     // A timer, not requestAnimationFrame: in a worker that the guest keeps busy (vmia.mjs runs it
     // in turns of the event loop, back to back), Chromium gives a worker's animation frames once.
     const wait = Math.max(0, this.#drawn + 16 - performance.now());
-    setTimeout(() => {
+    const run = () => {
       this.#drawn = performance.now();
       draw();
-    }, wait);
+    };
+    if (wait === 0) queueMicrotask(run);
+    else setTimeout(run, wait);
   }
 }
