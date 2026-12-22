@@ -37,6 +37,10 @@ static uint8_t chunk_bits[MEMORY_CHUNKS / 8];
 static uint16_t ro_slot[MEMORY_CHUNKS]; // 0 = not indexed; else (slot + 1) in ro_table
 static RoDedupEntry ro_table[RO_DEDUP_SLOTS];
 static KernelMutex ro_lock;
+static uint64_t stat_total_chunks;
+static uint64_t stat_table_bytes;
+static uint64_t stat_dedup_hits;
+static uint64_t stat_dedup_indexed;
 static uintptr_t *free_chunks;
 static size_t free_count, free_capacity;
 static KernelMutex pool_lock; // free_chunks and pooled_tables
@@ -80,6 +84,7 @@ static uintptr_t fresh_chunk_locked(void) {
         unsigned char *fresh = wasm_memory_fresh((size_t)count * WASM_CHUNK_BYTES);
         if (!fresh) fresh = wasm_memory_fresh(WASM_CHUNK_BYTES), count = 1;
         if (!fresh) return 0;
+        stat_total_chunks += (uint64_t)count;
         for (int i = 0; i < count; ++i) {
             size_t n = number((uintptr_t)fresh) + (size_t)i;
             __atomic_fetch_or(&chunk_bits[n / 8], (uint8_t)(1u << (n % 8)), __ATOMIC_RELEASE);
@@ -158,6 +163,7 @@ static void ro_dedup_evict(uintptr_t chunk) {
         if (ro_table[idx].chunk == chunk) {
             ro_table[idx].chunk = 0;
             ro_table[idx].hash = 0;
+            if (stat_dedup_indexed) --stat_dedup_indexed;
         }
         __atomic_store_n(&ro_slot[n], 0, __ATOMIC_RELEASE);
     }
@@ -213,6 +219,7 @@ static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
         size_t dst = empty_slot < RO_DEDUP_SLOTS ? empty_slot : base;
         uintptr_t old = ro_table[dst].chunk;
         if (old) __atomic_store_n(&ro_slot[number(old)], 0, __ATOMIC_RELEASE);
+        else ++stat_dedup_indexed;
         ro_table[dst] = (RoDedupEntry){.hash = h, .chunk = chunk};
         __atomic_store_n(&ro_slot[n], (uint16_t)(dst + 1u), __ATOMIC_RELEASE);
         kernel_mutex_unlock(&ro_lock);
@@ -220,7 +227,10 @@ static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
     }
     kernel_mutex_unlock(&ro_lock);
     // Verify full 64 KiB byte equality outside ro_lock while holding a live ref on `candidate`.
-    if (memcmp((const void *)candidate, (const void *)chunk, WASM_CHUNK_BYTES) == 0) return candidate;
+    if (memcmp((const void *)candidate, (const void *)chunk, WASM_CHUNK_BYTES) == 0) {
+        __atomic_fetch_add(&stat_dedup_hits, 1, __ATOMIC_RELAXED);
+        return candidate;
+    }
     give_chunk(NULL, candidate);
     return 0;
 }
@@ -296,7 +306,26 @@ static void *wasm_alloc_tables(size_t bytes) {
         memset(tables, 0, sizeof(PooledTables));
         return tables;
     }
-    return wasm_memory_fresh(bytes);
+    void *fresh = wasm_memory_fresh(bytes);
+    if (fresh) __atomic_fetch_add(&stat_table_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+    return fresh;
+}
+
+void wasm_memory_stats(WasmMemoryStats *out) {
+    if (!out) return;
+    kernel_mutex_lock(&pool_lock);
+    uint64_t total = stat_total_chunks;
+    uint64_t free_n = (uint64_t)free_count;
+    kernel_mutex_unlock(&pool_lock);
+    kernel_mutex_lock(&ro_lock);
+    uint64_t indexed = stat_dedup_indexed;
+    kernel_mutex_unlock(&ro_lock);
+    out->total_chunks = total;
+    out->free_chunks = free_n;
+    out->live_chunks = total > free_n ? total - free_n : 0;
+    out->dedup_hits = __atomic_load_n(&stat_dedup_hits, __ATOMIC_RELAXED);
+    out->dedup_indexed = indexed;
+    out->table_bytes = __atomic_load_n(&stat_table_bytes, __ATOMIC_RELAXED);
 }
 
 static void wasm_free_tables(void *tables, size_t bytes) {

@@ -962,6 +962,17 @@ WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
     out[0] = aot.blocks, out[1] = aot.misses, out[2] = aot.loaded, out[3] = units;
 }
 
+WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
+    WasmMemoryStats st = {0};
+    wasm_memory_stats(&st);
+    out[0] = st.total_chunks;
+    out[1] = st.live_chunks;
+    out[2] = st.free_chunks;
+    out[3] = st.dedup_hits;
+    out[4] = st.dedup_indexed;
+    out[5] = st.table_bytes;
+}
+
 // Records the blocks the interpreter runs that no image has, from now on (as --debug aot-profile).
 WASM_EXPORT("vmia_aot_record") void vmia_aot_record(void) { aot.profiling = 1; }
 
