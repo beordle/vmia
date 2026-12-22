@@ -560,6 +560,8 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 16, &info->device_type, 4);
     if (info->device_name[0]) vk_memcpy(p + 20, info->device_name, 256);
     else vk_memcpy(p + 20, "VMIA Virtual Vulkan GPU", 24);
+    static const unsigned char k_cache_uuid[16] = {'V','M','I','A','W','E','B','G','P','U','V','K','1','1','0','1'};
+    vk_memcpy(p + 276, k_cache_uuid, 16);
     // Populate WebGPU-guaranteed VkPhysicalDeviceLimits (exact Khronos vulkan_core.h offsets, starts at 296)
     uint32_t lim_u32 = 8192;
     vk_memcpy(p + 296, &lim_u32, 4); // maxImageDimension1D
@@ -5485,8 +5487,21 @@ static void vkCmdExecuteCommands_impl(VmiaCmdBuf *cb, uint32_t cnt, const void *
 static void vkCmdSetDeviceMask_impl(VmiaCmdBuf *cb, uint32_t mask) { (void)cb; (void)mask; }
 static void vkTrimCommandPool_impl(VmiaDevice *d, VkHandle64 pool, uint32_t flags) { (void)d; (void)pool; (void)flags; }
 static VkResult vkGetPipelineCacheData_impl(VmiaDevice *d, VkHandle64 cache, size_t *sz, void *data) {
-    (void)d; (void)cache; (void)data;
-    if (sz) *sz = 0;
+    (void)cache;
+    if (!sz) return VK_SUCCESS;
+    if (!data) { *sz = 32u; return VK_SUCCESS; }
+    if (*sz < 32u) { *sz = 0u; return (VkResult)5; } // VK_INCOMPLETE
+    unsigned char *p = (unsigned char *)data;
+    uint32_t hdr_sz = 32u, hdr_ver = 1u;
+    uint32_t vid = (d && d->inst) ? d->inst->info.vendor_id : 0u;
+    uint32_t did = (d && d->inst) ? d->inst->info.device_id : 0u;
+    static const unsigned char k_cache_uuid[16] = {'V','M','I','A','W','E','B','G','P','U','V','K','1','1','0','1'};
+    vk_memcpy(p + 0, &hdr_sz, 4);
+    vk_memcpy(p + 4, &hdr_ver, 4);
+    vk_memcpy(p + 8, &vid, 4);
+    vk_memcpy(p + 12, &did, 4);
+    vk_memcpy(p + 16, k_cache_uuid, 16);
+    *sz = 32u;
     return VK_SUCCESS;
 }
 static VkResult vkMergePipelineCaches_impl(VmiaDevice *d, VkHandle64 dst, uint32_t cnt, const VkHandle64 *srcs) { (void)d; (void)dst; (void)cnt; (void)srcs; return VK_SUCCESS; }
