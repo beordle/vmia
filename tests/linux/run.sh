@@ -324,6 +324,15 @@ done
 for isa in arm thumb; do
     "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -m$isa "$here/cross_flags.c" -o "$out/cross_flags_$isa"
 done
+# AArch64 functions an x86-64 program runs through /dev/vmia-isa (isa_call.c): a position-independent
+# blob with its table first (isa_arm.ld), which the program embeds, and the same functions as an
+# AArch64 program for qemu-aarch64 (isa_arm.c, ISA_ORACLE).
+"$zig" cc -target aarch64-linux-musl -O2 -nostdlib -static -ffreestanding -fno-builtin -fPIE -fno-stack-protector \
+    -Wall -Wextra -Werror -Wl,-T,"$here/isa_arm.ld" -Wl,--build-id=none -Wl,-e,0 "$here/isa_arm.c" -o "$out/isa_arm.elf"
+"$zig" objcopy -O binary "$out/isa_arm.elf" "$out/isa_arm.bin"
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror -DISA_ORACLE "$here/isa_arm.c" -o "$out/isa_arm_oracle"
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread -Wall -Wextra -Werror -I"$here/../../runtime/core/fs" \
+    -DISA_BLOB="\"$out/isa_arm.bin\"" "$here/isa_call.c" -o "$out/isa_call"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -3890,6 +3899,55 @@ done
 share_check irjit-aarch32-moved-12 "code mapped at more addresses is not translated again" \
     '[ "$(a64_share irjit-aarch32-moved-2 published)" -ge 50 ] &&
      [ "$(a64_share irjit-aarch32-moved-12 published)" -le "$(( $(a64_share irjit-aarch32-moved-2 published) + 8 ))" ]'
+# AArch64 code on the threads of an x86-64 process (vmia run --isa aarch64, /dev/vmia-isa;
+# runtime/refactor/60-native-bridge.md, isa_call.c): calls with integer and floating-point
+# arguments, AArch64 system calls with AArch64's structures, hvc exits and nested calls, faults,
+# signals in AArch64 code, two threads in it at once, fork and execve with the device open. No
+# native run has the device: the program checks stated values, and what its functions that only
+# compute return is what isa_values.txt holds, which is what qemu-aarch64 prints for the same
+# functions (checked here when qemu is there). Without --isa the device is not there, and the
+# program says so.
+expect isa-call 0 timeout 300 $run --isa aarch64 --root / "$out/isa_call"
+expect_line isa-call stdout 'isa_call: ok'
+if selected isa-call; then
+    grep -v '^isa_call: ' "$out/isa-call.out" >"$out/isa-call.values" || :
+    if cmp -s "$out/isa-call.values" "$here/isa_values.txt"; then
+        passed=$((passed + 1))
+    else
+        printf 'isa-call: the functions did not return what %s holds\n' "isa_values.txt"
+        diff "$here/isa_values.txt" "$out/isa-call.values" | head -n 20 | sed 's/^/    /'
+        failed="$failed isa-call-values"
+    fi
+    if [ -n "$qemu_a64" ]; then
+        if "$qemu_a64" -cpu cortex-a53 "$out/isa_arm_oracle" >"$out/isa_arm_oracle.out" &&
+                cmp -s "$out/isa_arm_oracle.out" "$here/isa_values.txt"; then
+            passed=$((passed + 1))
+        else
+            printf 'isa-call: %s does not print what isa_values.txt holds\n' "$qemu_a64"
+            diff "$here/isa_values.txt" "$out/isa_arm_oracle.out" | head -n 20 | sed 's/^/    /'
+            failed="$failed isa-call-oracle"
+        fi
+    else
+        printf 'isa-call: no qemu-aarch64 on PATH: compared with what qemu printed (isa_values.txt), not with qemu\n'
+    fi
+fi
+expect isa-call-absent 0 $run --root / "$out/isa_call"
+expect_line isa-call-absent stdout 'isa_call: no /dev/vmia-isa'
+# The AArch64 code's translations are in the pool an AArch64 instance's are in, and kept in its file:
+# the second run takes what the first made of the code it maps from the same file.
+isa_cache_home=$out/isa-cache-home
+rm -rf "$isa_cache_home"
+for name in isa-call-cache-cold isa-call-cache-warm; do
+    expect $name 0 timeout 300 env VMIA_HOME="$isa_cache_home" $a64_cached --isa aarch64 "$out/isa_call" --code "$out/isa_arm.bin"
+    expect_line $name stdout 'isa_call: ok'
+done
+share_check isa-call-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share isa-call-cache-cold published)" -ge 30 ] && [ "$(a64_share isa-call-cache-warm loaded)" -ge 30 ] &&
+     [ "$(a64_share isa-call-cache-warm published)" -lt "$(a64_share isa-call-cache-cold published)" ]'
+# A snapshot does not save a thread's AArch64 state or the device: with the device open it is
+# refused, and the guest goes on.
+snapshot_run isa-call-held 'isa_call: holding' --isa aarch64 --cpu x86-64-v2 --root / "$out/isa_call" --hold
+expect_line isa-call-held-snapshot stderr 'vmia: no snapshot: a process has the ISA bridge open, which a snapshot does not save yet'
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

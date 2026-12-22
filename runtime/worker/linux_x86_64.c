@@ -126,6 +126,7 @@
 #include "../abi/x86_64/context.h"
 #include "arch/ir/emit_x86_64.h"
 #include "worker/cross_aarch64_elf.h"
+#include "core/fs/isa_dev.h"
 #define LINUX_GUEST_MACHINE GUEST_X86_64
 #define LINUX_GUEST_ABI guest_abi_x86_64
 #define LINUX_GUEST_SYSCALL linux_x86_64_syscall
@@ -252,6 +253,9 @@ typedef struct WorkerThread {
     int first_of_process;
     const LinuxProgram *start;
     LinuxProgram start_program;
+    // An x86-64 process's thread that ran AArch64 code (isa_run, refactor/60-native-bridge.md): its
+    // AArch64 executor, an A64JitThread, from its first VMIA_ISA_RUN to its end. NULL otherwise.
+    void *isa;
 } WorkerThread;
 
 static WorkerThread *task_thread(KernelTask *task) {
@@ -286,6 +290,9 @@ typedef struct WorkerProcess {
     int lazy_fd;
     int lazy_is_http;
     LinuxEngineSpace *engine; // what the engine made of the code in `space` (LinuxEngine.open)
+    // With --isa aarch64, in an x86-64 process: what the AArch64 executors of its threads share of
+    // `space` (an A64JitSpace), told of the space's changes beside the engine (isa_open). NULL otherwise.
+    void *isa;
     GuestFdTable files;
     KernelFiles kernel_files;
     // Its sockets, over its descriptors and file state (KernelProcess.files, .sockets); a vfork
@@ -333,6 +340,11 @@ static struct {
     const LinuxEngine *engine;
 #if defined(__aarch64__)
     GuestAbi arm_abi;
+#else
+    // --isa aarch64 (refactor/60-native-bridge.md): what /dev/vmia-isa says of the AArch64 code this
+    // worker runs on the threads of its x86-64 processes (Instance.isa), and the CPU that code is shown.
+    KernelIsa isa;
+    GuestCpuModel isa_cpu;
 #endif
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
@@ -1010,6 +1022,11 @@ static int64_t start_thread(WorkerThread *child) {
 static void a64_jit_on_root_exit(void);
 static void a64_jit_dump_counts(void);
 #endif
+// The AArch64 half of an x86-64 process (--isa aarch64, below): nothing on a host without it.
+static void isa_open(WorkerProcess *self, int forked);
+static void isa_close(WorkerProcess *self);
+static void isa_exec(WorkerProcess *self, WorkerThread *thread);
+static void isa_thread_free(WorkerThread *thread);
 
 // The instance ends with its first process (host/linux/broker.h), as it exits or as `vmia stop`
 // ends it: what it shared is complete now, and is kept for the next instance
@@ -1179,6 +1196,7 @@ static void forget_threads(WorkerProcess *self, KernelTask **tasks, const Kernel
         }
         WorkerThread *thread = task_thread(other);
         worker.engine->forget(&thread->guest);
+        isa_thread_free(thread);
         kernel_task_release(other);
         if (thread != &self->main_thread) free(thread);
     }
@@ -1190,6 +1208,7 @@ static void forget_ending(WorkerProcess *self) {
     for (WorkerThread *thread = self->ending, *next; thread; thread = next) {
         next = thread->next_ending;
         worker.engine->forget(&thread->guest);
+        isa_thread_free(thread);
         kernel_task_release(&thread->task);
         if (thread != &self->main_thread) free(thread);
         else thread->ending = 0;
@@ -1373,6 +1392,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         free(child);
         return -LINUX_ENOMEM;
     }
+    isa_open(child, 1);
     child->main_thread.guest.task = &child->main_thread.task;
     *out = child_of(child);
     return 0;
@@ -1441,6 +1461,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     (void)context;
     WorkerProcess *self = child->host;
     linux_signals_close(&self->signals);
+    isa_close(self);
     if (self->engine) worker.engine->close(self->engine);
     linux_memory_destroy(&self->space);
     linux_program_release(&self->current_program);
@@ -1551,6 +1572,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         linux_snapshot_lazy_stop(&self->lazy_host);
     }
     worker.engine->exec(self->engine);
+    isa_exec(self, task_thread(task));
     linux_memory_reset(&self->space);
     thread->guest_fs = 0;
     thread->clear_child_tid = 0;
@@ -1680,6 +1702,10 @@ static const HostTask host_task = {
 };
 
 
+#if !defined(__aarch64__)
+static void isa_run(LinuxGuestThread *thread, GuestSyscall *call);
+#endif
+
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
@@ -1692,6 +1718,14 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
                                                                           : LINUX_GUEST_SYSCALL(task, call);
 #else
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
+#endif
+#if !defined(__aarch64__)
+    // An ioctl that took a VMIA_ISA_RUN (core/fs/isa_dev.h): the thread runs the AArch64 code before
+    // the ioctl ends, with none of its locks.
+    if (__builtin_expect(task->isa != NULL, 0) && kernel_isa_pending(task) && !result.exited) {
+        isa_run(thread, call);
+        return;
+    }
 #endif
     kernel_thread_syscall_end(&thread_host, task, call, result);
 }
@@ -1767,6 +1801,7 @@ static void run_thread(WorkerThread *thread, const LinuxProgram *program, Thread
     if (!setjmp(thread->exit)) run_on_dispatch_stack(thread, program, start);
     WorkerProcess *self = worker_process(thread->task.process);
     worker.engine->detach(&thread->guest);
+    isa_thread_free(thread);
     kernel_task_release(&thread->task);
     KernelLockHold hold = {0};
     int last = 0; // the last thread of a guest process that ends alone (exit_thread)
@@ -2124,6 +2159,15 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
 // giving unmodified dynamic and static AArch64 Linux ELFs full host-CoW `fork()`, inline `vfork()`,
 // `execve()`, `clone(CLONE_THREAD)` pthreads with per-thread executable arenas + `map_gen` TLB/chain
 // invalidation, and real AArch64 Linux `rt_sigframe` delivery.
+//
+// Two layers (refactor/60-native-bridge.md, section 5.1). The executor is what runs AArch64 code on
+// a thread and knows nothing of what the thread is otherwise: the instance's shared pool
+// (a64_exec_init), an address space's part (A64JitSpace: a64_exec_space_new) and a thread's
+// (A64JitThread: a64_jit_alloc_thread), run slice by slice (cross_aarch64_thread_run_slice). The
+// engine shell makes a LinuxEngine of it for a process that is AArch64 throughout: the host's
+// signals, the address space's ExecHooks, the registers at start, clone and fork, the loop that
+// never returns (a64_jit_resume). A thread of an x86-64 process uses the executor alone, under the
+// shadow engine (isa_run, below).
 
 typedef struct {
     LinuxAddressSpace *space;
@@ -2164,6 +2208,7 @@ static struct {
     int cache_keeping;
     int cache_saved;
     int stats_dumped;
+    int exec_ready;  // a64_exec_init ran in this host process, or in one it was forked from
     int count_exits; // --debug ir-jit-exits
     int count_jit;   // that, or --debug shadow-stats: the threads' counters are gathered
     _Atomic uint64_t counts[CROSS_AARCH64_EXIT_COUNTS]; // what this process's threads counted
@@ -2422,18 +2467,12 @@ static void a64_share_unlock(void *ctx, _Atomic uint32_t *word) {
     kernel_ptable_unlock_word(word);
 }
 
-static const char *a64_jit_init(const LinuxEngineConfig *config) {
-    a64_jit.handler = config->handler;
-    a64_jit.safe_point = config->safe_point;
-    a64_jit.sent_signal = config->sent_signal;
+// The executor's part of a host process, once: the pool its instance's processes share translations
+// in, made by the first of them to get here and inherited by those forked from it, and what it counts.
+static void a64_exec_init(void) {
+    if (a64_jit.exec_ready) return;
+    a64_jit.exec_ready = 1;
     if (!a64_jit.root_pid) a64_jit.root_pid = getpid();
-    struct sigaction action = {.sa_sigaction = a64_jit_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigemptyset(&action.sa_mask);
-    sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
-    const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
-    for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
-        if (sigaction(caught[i], &action, NULL)) return "cannot install AArch64 IR JIT signal handlers";
-
     const char *share_opt = debug_option("shadow-share");
     int want_share = !(share_opt && strcmp(share_opt, "off") == 0);
     if (want_share && !a64_jit.share_enabled) {
@@ -2458,16 +2497,42 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
     a64_jit.count_exits = debug_option("ir-jit-exits") != NULL;
     a64_jit.count_jit = a64_jit.count_exits || debug_option("shadow-stats") != NULL;
     if (debug_option("shadow-stats") != NULL) (void)atexit(a64_jit_dump_stats_atexit);
+}
+
+static const char *a64_jit_init(const LinuxEngineConfig *config) {
+    a64_jit.handler = config->handler;
+    a64_jit.safe_point = config->safe_point;
+    a64_jit.sent_signal = config->sent_signal;
+    struct sigaction action = {.sa_sigaction = a64_jit_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
+    const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
+        if (sigaction(caught[i], &action, NULL)) return "cannot install AArch64 IR JIT signal handlers";
+    a64_exec_init();
     return NULL;
 }
 
-static const char *a64_jit_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
+// The executor's part of the address space `space`: nothing is told of the space's changes until
+// its owner says who is (the engine's exec_hooks_set, or isa_open's exec_hooks_also).
+static A64JitSpace *a64_exec_space_new(LinuxAddressSpace *space) {
     A64JitSpace *esp = calloc(1, sizeof(*esp));
     if (!esp || cross_aarch64_space_init(&esp->shared) != 0) {
         free(esp);
-        return "no memory for AArch64 IR JIT space";
+        return NULL;
     }
     esp->space = space;
+    return esp;
+}
+
+static void a64_exec_space_free(A64JitSpace *esp) {
+    cross_aarch64_space_destroy(&esp->shared);
+    free(esp);
+}
+
+static const char *a64_jit_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
+    A64JitSpace *esp = a64_exec_space_new(space);
+    if (!esp) return "no memory for AArch64 IR JIT space";
     if (a64_jit.share_enabled && !guest_window_active(&space->window.view) && !space->arena_end &&
         space->low <= UINT64_C(0x180000000000) && space->high >= UINT64_C(0x400000000000)) {
         space->lib_hint_low = UINT64_C(0x180000000000);
@@ -2485,7 +2550,7 @@ static void a64_jit_free_thread(A64JitThread *jt) {
     free(jt);
 }
 
-static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *parent,
+static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const GuestCpuModel *cpu, const A64JitThread *parent,
                                           const void *parent_regs,
                                           uint64_t stack, uint64_t tls) {
     size_t cap = a64_jit.share_enabled ? A64_PRIVATE_JIT_BYTES
@@ -2503,8 +2568,8 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
     jt->space = esp;
     jt->core = parent
                    ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->shared,
-                                                &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
-                   : cross_aarch64_thread_new(&esp->space->memory, &esp->shared, &worker.cpu, NULL,
+                                                cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
+                   : cross_aarch64_thread_new(&esp->space->memory, &esp->shared, cpu, NULL,
                                               ir_x64_emit_jit, arena, cap);
     if (!jt->core) {
         munmap(arena, cap);
@@ -2521,7 +2586,7 @@ static int a64_jit_attach(LinuxGuestThread *thread, LinuxEngineSpace *engine_spa
     A64JitSpace *esp = (A64JitSpace *)(void *)engine_space;
     A64JitThread *jt = a64_jit_of(thread);
     int created = !jt;
-    if (created && !(jt = a64_jit_alloc_thread(esp, NULL, NULL, 0, thread->guest_fs))) return -LINUX_ENOMEM;
+    if (created && !(jt = a64_jit_alloc_thread(esp, &worker.cpu, NULL, NULL, 0, thread->guest_fs))) return -LINUX_ENOMEM;
     int error = linux_thread_prepare(thread);
     if (error) {
         if (created) a64_jit_free_thread(jt);
@@ -2550,7 +2615,7 @@ static int a64_jit_copy_thread(LinuxGuestThread *parent, LinuxGuestThread *child
     const void *parent_regs = (parent && parent->task) ? parent->task->regs : NULL;
     // If parent's TLS changed via `MSR TPIDR_EL0` without a syscall, honor `child->guest_fs`
     // (which clone_thread set to `request.tls` on CLONE_SETTLS, or `parent->guest_fs` otherwise).
-    A64JitThread *jt = a64_jit_alloc_thread(esp, pjt, parent_regs, stack, child->guest_fs);
+    A64JitThread *jt = a64_jit_alloc_thread(esp, &worker.cpu, pjt, parent_regs, stack, child->guest_fs);
     if (!jt) return -LINUX_ENOMEM;
     jt->thread = child;
     child->engine_state = jt;
@@ -2569,8 +2634,7 @@ static int a64_jit_fork(LinuxGuestThread *parent, LinuxGuestThread *child,
 static void a64_jit_close(LinuxEngineSpace *engine_space) {
     A64JitSpace *esp = (A64JitSpace *)(void *)engine_space;
     if (esp->space->memory.exec_backend == esp) exec_hooks_set(&esp->space->memory, NULL, NULL);
-    cross_aarch64_space_destroy(&esp->shared);
-    free(esp);
+    a64_exec_space_free(esp);
 }
 
 static _Noreturn void a64_jit_resume(LinuxGuestThread *thread) {
@@ -2701,6 +2765,144 @@ static const LinuxEngine linux_aarch64_ir_jit_engine = {
     .arch_prctl = a64_jit_arch_prctl,
     .thread_bases = a64_jit_thread_bases,
 };
+
+// ---- AArch64 code on the threads of an x86-64 process (--isa aarch64) ----------------------------
+//
+// refactor/60-native-bridge.md. The process is the shadow engine's: its threads, its signals, its
+// address space's ExecHooks. A thread that asks for it (VMIA_ISA_RUN, core/fs/isa_dev.h) runs AArch64
+// code on the executor above, inside the ioctl, and comes back to the shadow engine when the code
+// leaves (hvc, a forwarded svc, a fault) or a signal wants the thread.
+
+// What --isa aarch64 gives the instance, before its first process forks anything: the device
+// (Instance.isa), the CPU the AArch64 code is shown (the default AArch64 model, as an AArch64
+// instance's processes), and the executor's pool with what an earlier instance kept of it
+// (a64_jit_share_name named the file), which every worker forked from here on shares.
+static void isa_start(const RunSpec *spec) {
+    if (!spec->isa) return;
+    const char *error = guest_cpu_model_init(&worker.isa_cpu, GUEST_AARCH64, guest_cpu_default_baseline(GUEST_AARCH64),
+                                             NULL, NULL);
+    if (error) fail_setting("--isa", error);
+    GuestCpuAux aux;
+    guest_cpu_auxv(&worker.isa_cpu, &aux);
+    const GuestAbi *abi = cross_aarch64_guest_abi_4k();
+    worker.isa = (KernelIsa){.isas = VMIA_ISA_AARCH64, .machine = GUEST_X86_64, .hwcap = aux.hwcap, .hwcap2 = aux.hwcap2,
+                             .min_signal_stack = (uint32_t)aux.minsigstksz, .restart_kind = abi->restart_kind};
+    worker.instance.instance.isa = &worker.isa;
+    a64_exec_init();
+    a64_jit_share_take();
+}
+
+// The AArch64 half of `self`, an x86-64 process of an instance with the device: beside the engine,
+// which stays the backend of the address space (the stores into guest memory are its to see), it
+// hears of every change of the space (exec_hooks_also), from the process's first instruction on, so
+// that what it knows when a thread first runs AArch64 code is the whole of it. `forked`: the space is
+// a copy of another's (a guest process made in this host process), whose shared views this half did
+// not see mapped: any file may have one.
+static void isa_open(WorkerProcess *self, int forked) {
+    if (!worker.instance.instance.isa || self->process.machine != GUEST_X86_64 || self->isa) return;
+    A64JitSpace *esp = a64_exec_space_new(&self->space);
+    if (!esp) fail("no memory for the AArch64 executor's address space");
+    esp->shared.shared_unknown = forked;
+    self->isa = esp;
+    exec_hooks_also(&self->space.memory, &a64_jit_exec_hooks, esp);
+}
+
+static void isa_close(WorkerProcess *self) {
+    if (!self->isa) return;
+    exec_hooks_also(&self->space.memory, NULL, NULL);
+    a64_exec_space_free(self->isa);
+    self->isa = NULL;
+}
+
+static void isa_thread_free(WorkerThread *thread) {
+    a64_jit_free_thread(thread->isa);
+    thread->isa = NULL;
+}
+
+// execve: nothing of the old program counts, and the thread's executor (its translations, its
+// registers) goes with it; a new one comes with the new program's first VMIA_ISA_RUN.
+static void isa_exec(WorkerProcess *self, WorkerThread *thread) {
+    isa_thread_free(thread);
+    if (self->isa) cross_aarch64_space_exec(&((A64JitSpace *)self->isa)->shared);
+}
+
+// The ioctl of `thread` took a VMIA_ISA_RUN (handle_syscall), and returned 0 holding its locks: the
+// thread runs the AArch64 code from the state the request gave, and the ioctl ends when the code
+// leaves, with the state where it left. `call` is the ioctl, its registers the thread's own, which
+// wait as in any call that blocks: a signal's frame goes on them, at the ioctl's end, never on the
+// AArch64 state. Between slices the thread is at a safe point of its own: asked out (a kick), ending,
+// or with a signal to take, it leaves as for a signal.
+static void isa_run(LinuxGuestThread *thread, GuestSyscall *call) {
+    WorkerThread *self = worker_thread(thread);
+    KernelTask *task = &self->task;
+    WorkerProcess *proc = worker_process(task->process);
+    KernelIsaThread *isa = task->isa;
+    kernel_isa_begin(task);
+    kernel_lock_release(task);
+    A64JitThread *jt = self->isa;
+    if (!jt && proc->isa) {
+        jt = self->isa = a64_jit_alloc_thread(proc->isa, &worker.isa_cpu, NULL, NULL, 0, 0);
+        if (jt) jt->thread = thread;
+    }
+    KernelGuestFault fault = {0};
+    int faulted = 0;
+    if (jt) {
+        uint32_t reason = VMIA_ISA_EXIT_SIGNAL, info = 0;
+        uint64_t address = 0;
+        cross_aarch64_thread_isa_load(jt->core, &isa->run);
+        while (!atomic_load(&thread->interrupted) && !task->exiting && !task->seccomp_trap.ssi_signo &&
+               !atomic_load_explicit(&task->process->freezing, memory_order_acquire) && !kernel_signal_deliverable(task)) {
+            uint64_t budget = proc->live_threads > 1 ? 256u : 1024u;
+            IrExit ex;
+            uint64_t nr = 0;
+            uint64_t call_args[6] = {0};
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int rc = cross_aarch64_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
+            kernel_lock_release(task);
+            if (a64_jit.count_jit) cross_aarch64_thread_take_counts(jt->core, a64_jit.counts);
+            if (rc != 0) {
+                fprintf(stderr, "vmia: AArch64 IR JIT execution failed\n");
+                exit_thread(thread, EXIT_WORKER_FAILURE);
+            }
+            if (ex.kind == IR_EXIT_JUMP) continue;
+            if (ex.kind == IR_EXIT_SYSCALL) {
+                int64_t value = 0;
+                int how = kernel_isa_syscall(&thread_host, task, nr, call_args, &value);
+                if (how == KERNEL_ISA_FORWARDED) {
+                    reason = VMIA_ISA_EXIT_SYSCALL;
+                    address = nr;
+                    break;
+                }
+                cross_aarch64_thread_syscall_result(jt->core, value);
+                if (how == KERNEL_ISA_INTERRUPTED) break; // as for a signal: which, decides how it goes on
+                continue;
+            }
+            if (cross_aarch64_thread_hvc(jt->core, &ex, &info)) {
+                reason = VMIA_ISA_EXIT_HVC;
+                break;
+            }
+            reason = VMIA_ISA_EXIT_FAULT;
+            info = ((uint32_t)fault.signal & 0xffffu) | ((uint32_t)fault.code & 0xffffu) << 16;
+            address = fault.address;
+            faulted = 1;
+            break;
+        }
+        cross_aarch64_thread_isa_save(jt->core, &isa->run);
+        kernel_isa_exit(task, reason, info, address);
+    }
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int64_t result = kernel_isa_end(task, jt ? 0 : -LINUX_ENOMEM);
+    kernel_thread_syscall_end(&thread_host, task, call, (GuestSyscallResult){.value = result});
+    kernel_isa_settled(task);
+    // The instruction's signal, as Linux raises it: onto the thread's own registers, after the ioctl
+    // returned 0 into them; a handler that returns comes back to the ioctl's caller.
+    if (faulted && !result) safe_point(thread, call->regs, &fault);
+}
+#else
+static void isa_open(WorkerProcess *self, int forked) { (void)self, (void)forked; }
+static void isa_close(WorkerProcess *self) { (void)self; }
+static void isa_exec(WorkerProcess *self, WorkerThread *thread) { (void)self, (void)thread; }
+static void isa_thread_free(WorkerThread *thread) { (void)thread; }
 #endif
 
 // The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md),
@@ -3765,6 +3967,9 @@ const RunHost instance_host = {
     .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
     .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true, .gui_screen = true,
+#if !defined(__aarch64__)
+    .isa_aarch64 = true,
+#endif
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -4045,6 +4250,7 @@ int instance_run(const RunSpec *spec) {
         linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
 #if !defined(__aarch64__)
     if (!restore) a64_jit_share_name(spec, share.cache_directory);
+    isa_start(spec);
 #endif
     // Lock the worker (and its zygote + all future guest children) into the minimal seccomp-bpf
     // cage with zero direct path/socket syscalls, routing all mount-relative I/O via the broker.
@@ -4184,6 +4390,7 @@ int instance_run(const RunSpec *spec) {
     }
     set_process_info(self);
     worker.engine = start_engine(self, &config);
+    isa_open(self, 0);
     self->main_thread.guest.tid = (uint32_t)gettid();
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);

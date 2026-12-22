@@ -96,6 +96,10 @@ typedef struct {
     const char *insn_policy;
     // Execution engine: "auto" (default), "hv" (Apple Hypervisor.framework on macOS arm64), or "shadow".
     const char *engine;
+    // --isa: a second instruction set the instance's processes may run code of on their own threads,
+    // through /dev/vmia-isa (core/fs/isa_dev.h, refactor/60-native-bridge.md): "aarch64", or NULL for
+    // none, and then the device is not there.
+    const char *isa;
 
     const char *egress; // where the guest's network traffic goes, or NULL for direct
     const char *dns;    // the DNS rules, or NULL for the egress setting's default
@@ -171,6 +175,7 @@ typedef struct {
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
     bool gui, gui_host, gpu, audio, serial;
+    bool isa_aarch64; // --isa aarch64: the worker has a second executor for AArch64 code
     bool gui_screen; // --gui=screen=WxH: a framebuffer and its touchscreen (core/instance/screen.h)
 } RunHost;
 

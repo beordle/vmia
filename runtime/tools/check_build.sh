@@ -80,6 +80,9 @@
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
+#    AArch64 code on the threads of an x86-64 process through /dev/vmia-isa (vmia run --isa aarch64;
+#    tests/linux/isa_call.c, refactor/60-native-bridge.md), its functions' values against
+#    qemu-aarch64's when it is there.
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
 #    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
@@ -498,6 +501,7 @@ tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/fork_after_write.c      V
+tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K

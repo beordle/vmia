@@ -1,8 +1,11 @@
 # 60. 原生桥：x86-64 安卓镜像里只翻译应用的 arm64 库
 
-状态：只有设计，没有代码，没有跑过。VMIA 一侧的每句话都读自源码并注明文件；安卓一侧读自 AOSP
-`android-10.0.0_r47` 的源码并注明路径。读不到、没有试过的全部列在第 16 节。与最初设想不符的地方集中在
-第 14 节。
+状态：**第 0 步做完了**（2026-12-22，x86-64 Linux 宿主）：设备 `/dev/vmia-isa` 的三个请求、worker 里与引擎
+外壳分开的 AArch64 执行器、ARM 模式的 `svc` 进 AArch64 的表、`hvc`/转发/信号/故障四种退出，
+`tests/linux/isa_call.c`（检查 L）和 `tests/core/test_isa_dev.c`（检查 E）通过；做的时候与设计不同的地方
+记在第 14 节的"第 0 步"，量到的往返耗时在第 13 节第 2 条。第 1 步以后（桥库、门库、安卓镜像）只有
+设计，没有代码。VMIA 一侧的每句话都读自源码并注明文件；安卓一侧读自 AOSP `android-10.0.0_r47` 的源码并
+注明路径。读不到、没有试过的全部列在第 16 节。
 
 相关文档：安卓需要的内核语义见 [43-android-devices.md](43-android-devices.md)；同一进程里另一种 ABI 的先例是
 [57-ia32.md](57-ia32.md) 和 [58-aarch32.md](58-aarch32.md)；放进 rootfs、经设备与 VMIA 配合的 guest 组件的
@@ -189,8 +192,10 @@ core 对 Linux 语义的改动只有第 5.2、5.3 节列的两处（按调用的
 - 只有实例以 `--isa aarch64` 启动时才出现在 `/dev` 里（`RunSpec` 的新字段，`core/instance/run_spec.h`；
   设置从命令行来，不读环境）。没有时 `open` 得 `ENOENT`。
 - 操作只有 `ioctl`（`KernelFileOps.ioctl_guest`，`core/fd/fd_table.h`）。`read`、`write`、`mmap` 得 `EINVAL`。
-- 描述符没有每次打开的可变状态以外的东西：转发位图（4.3 节）记在打开的描述上，fork 的子进程与父进程
-  共用同一份。
+- 描述符没有每次打开的可变状态以外的东西：转发位图（4.3 节）记在打开的描述上。实现里宿主 fork 的
+  子进程拿到的是位图的**副本**（`KSCOPE_PROCESS`，`tests/core/test_scope.c` 里登记了理由），不是 Linux 那样
+  与父进程共用一份：桥在 fork 之前设置一次，之后不改，两者看不出差别；fork 之后再 `SETUP` 的只改自己的。
+- 线格式在 `core/fs/isa_abi.h`（只包含 `<stdint.h>`，guest 组件直接包含它），设备在 `core/fs/isa_dev.{h,c}`。
 
 ### 4.2 请求
 
@@ -236,8 +241,10 @@ struct vmia_isa_run {
 };
 ```
 
-`hwcap` 等取自 `cross_aarch64_auxv`（`worker/cross_aarch64_elf.h`）对实例的 CPU 模型给出的值：和 arm64 实例
-里的进程看到的一样。
+`hwcap` 等取自 `guest_cpu_auxv` 对默认的 AArch64 CPU 模型（`guest_cpu_default_baseline(GUEST_AARCH64)`，
+worker 的 `isa_start`）给出的值：和 arm64 实例里的进程默认看到的一样。实例的 `--cpu` 说的是 x86-64 的
+基线，管不到 ARM 一侧；ARM 一侧的基线现在没有开关。进程不是 x86-64 的（`--isa` 的实例里 `execve` 了一个
+arm64 程序）时 `isas` 为 0，`RUN` 得 `ENOTTY`。
 
 ### 4.3 `VMIA_ISA_RUN` 的语义
 
@@ -252,36 +259,43 @@ struct vmia_isa_run {
 | --- | --- | --- | --- | --- |
 | 1 `HVC` | 执行到 `hvc #imm16` | imm16 | 0 | 这条指令之后 |
 | 2 `SYSCALL` | `svc`，x8 在转发位图里 | 0 | x8 的值 | `svc` 之后 |
-| 3 `SIGNAL` | 有信号要进处理函数（5.3 节） | 0 | 0 | 被打断处（被打断的系统调用已按 Linux 的规则重启或得 `EINTR`） |
-| 4 `FAULT` | ARM 指令的同步故障或陷阱（缺页、未定义指令、`brk`、不对齐的 pc） | 信号号 | `si_addr` | 出故障的指令 |
+| 3 `SIGNAL` | 线程有事要回 x86 办：有信号可投递，或线程被踢、进程在冻结或结束（5.3 节）。**可能是虚的**（见下） | 0 | 0 | 被打断处（被打断的系统调用已按 Linux 的规则重启或得 `EINTR`） |
+| 4 `FAULT` | ARM 指令的同步故障或陷阱（缺页、未定义指令、`brk`、不对齐的 pc） | 低 16 位信号号，高 16 位 `si_code` | `si_addr` | 出故障的指令（`brk` 例外：翻译器把 pc 留在它之后，90-known-defects.md） |
 
 - `hvc` 在 EL0 是未定义指令，Linux 给 SIGILL。在本设备的 ARM 模式里它被定义成"交回调用者"：只改变了
   原本会崩溃的程序的行为。除此之外 ARM 代码看到的是 arm64 Linux 的用户态。返回 x86 不需要魔法地址：
   桥把 `x30` 指向自己映射的一页 ARM 代码里的一条 `hvc #0`。
 - `FAULT` 时内核同时按 Linux 的规则产生同步信号（带 `si_addr`、`si_code`），它和别的信号一样投递到 x86 的
   处理函数；处理函数返回后 `ioctl` 才返回。默认动作是终止的，进程照常终止。
-- 没有处理函数要进的信号（被忽略的、被屏蔽的）不让调用返回。停止（SIGSTOP、ptrace 的停止）让线程在原地
-  停住，继续后接着跑，也不返回。
+- `SIGNAL` 只表示"回到 x86 再来一次"。实现里循环在片与片之间看到 `interrupted`（被踢）、`exiting`、
+  `freezing`、挂着的 seccomp 陷阱或 `kernel_signal_deliverable` 就结束这次 `RUN`，由 `ioctl` 的出口照常
+  投递、停止、冻结；这时不知道信号最后有没有处理函数要进（被忽略的、默认动作是停止再继续的也会让调用
+  返回）。调用者的规则只有一条：见到 `SIGNAL` 就原样再 `RUN`。被屏蔽的信号不让调用返回。最初写的
+  "没有处理函数要进的信号不让调用返回"没有做：那要在 worker 里重复 core 的投递判断。
 
 错误（返回负值，结构不写回）：
 
 | 值 | 何时 |
 | --- | --- |
 | `EFAULT` | 结构读不了或写不了 |
-| `EINVAL` | `size` 不对；`flags`、`reserved` 非 0；`pstate` 有 NZCV 以外的位；`fpcr`/`fpsr` 有翻译器不认的位 |
+| `EINVAL` | `size` 不对；`flags`、`reserved` 非 0；`pstate` 有 NZCV 以外的位。`fpcr`/`fpsr` 不校验：`msr` 写得进的值这里都收（翻译器对 FPCR 的哪些位起作用见 90-known-defects.md 的标量浮点一条） |
 | `ENOMEM` | 线程的翻译器状态分配不出来 |
-| `EBUSY` | 调用来自 ARM 模式（ARM 代码自己 `svc` 调了这个 `ioctl`） |
-| `ENOTTY` | 未知请求 |
+| `EBUSY` | 调用来自 ARM 模式（ARM 代码自己 `svc` 调了这个 `ioctl`）；或线程正跑着 vfork 的子进程（子进程结束时线程的寄存器要还给父进程，5.10 节） |
+| `ENOTTY` | 未知请求；进程不是 x86-64 的 |
 
 `pc`、`sp` 不校验：指向不可执行或没有映射的地方就是一次 `FAULT`。
 
 ### 4.4 ARM 模式里的系统调用
 
 ARM 代码的 `svc #0` 直接进 core，按 AArch64 的表（`linux_aarch64_syscall`，`core/syscall.c`；
-x86-64 Linux worker 已经链接着这张表，`handle_syscall` 现在按 `process->machine` 选它）：`GuestSyscall.abi`
-为 `GUEST_AARCH64`，和 IA-32（`GUEST_I386`）、AArch32（`GUEST_ARM`）进各自的表是同一个机制
-（`core/guest.h` 的 `GuestSyscall.abi`）。结构的布局、标志的取值（`O_DIRECTORY` 等在两种架构上不同）都由这
-张表处理，桥不转换。
+x86-64 Linux worker 已经链接着这张表）。入口是 `kernel_isa_syscall`（`core/fs/isa_dev.c`）：它把
+`KernelTask.call_machine` 设成 `GUEST_AARCH64`（5.2 节），以**没有寄存器**的 `GuestSyscall`（`regs` 为 NULL）
+调这张表，结果由 worker 放进 ARM 的 `x0`。结构的布局、标志的取值（`O_DIRECTORY` 等在两种架构上不同）都由
+这张表处理，桥不转换。
+
+要从调用者的寄存器接着做的调用（`clone`、`clone3`、`execve`、`execveat`、`rt_sigreturn`）内核手里没有另一种
+指令集的寄存器可给：不在转发位图里时得 `ENOSYS`。别的调用都照常执行，包括 `exit`、`exit_group`（线程、进程
+就在 ARM 模式里结束）。
 
 转发位图里的调用不执行，以 `SYSCALL` 交回；桥处理后把结果放进 `x[0]` 再 `RUN`。桥在初始化时设置的集合
 和理由：
@@ -304,6 +318,8 @@ x86-64 Linux worker 已经链接着这张表，`handle_syscall` 现在按 `proce
 seccomp：ARM 模式的调用要让进程的过滤器看到**等价的 x86-64 调用号和 `AUDIT_ARCH_X86_64`**。过滤器是为
 x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用一条绕过去的路。需要一张 AArch64 调用号到 x86-64
 调用号的表（按名字对应）。安卓 10 只在 SELinux 强制时给应用装过滤器（`Zygote.cpp` 的 `SetUpSeccompFilter`）。
+第 0 步没有做这张表：过滤器看到的是 AArch64 的调用号和 `AUDIT_ARCH_AARCH64`（没有绕过，按架构拒绝的过滤器
+会拒绝全部 ARM 调用），没有测过。`ptrace` 的系统调用停止在 ARM 模式的调用上不发生（没有寄存器可给追踪者）。
 
 ### 4.5 状态机
 
@@ -319,9 +335,11 @@ x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用�
 - 进程里别的线程各自独立；进程的 `machine`、`abi` 始终是 x86-64 的。
 - 线程在 ARM 模式里结束（进程被杀、别的线程 `execve`、`exit_group`）：和停在系统调用里的线程一样结束，
   翻译器状态随线程释放。
-- fork：ARM 模式里不会发生（`clone` 被转发）；x86 模式里 fork 时没有 ARM 状态要复制，子进程的线程第一次
-  `RUN` 时再建翻译器状态。
-- `execve`：设备的描述符按 `O_CLOEXEC` 关闭与否照常；新程序没有 ARM 状态。
+- fork：ARM 模式里不会发生（`clone` 被转发，不转发时得 `ENOSYS`）；x86 模式里 fork 时没有 ARM 状态要
+  复制。实现里宿主 fork 的子进程连同调用线程的翻译器状态一起被复制（写时复制，接着用）；别的线程的在子进程
+  里释放（`forget_threads`）。
+- `execve`：设备的描述符按 `O_CLOEXEC` 关闭与否照常；新程序没有 ARM 状态（`isa_exec` 释放调用线程的
+  翻译器状态，地址空间的那份清空）。
 
 ## 5. 一个进程、一个线程里两种指令集：逐项
 
@@ -341,21 +359,52 @@ x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用�
   （`host/linux/engine.h`，`LinuxSyscallHandler`）。
 - 实例共享的翻译池在 `a64_jit_init` 里由实例的第一个进程建立，靠 fork 继承（`MAP_SHARED` 匿名映射）。
 
-要改的（都在 worker，不动 IR 和前端）：
+要改的（都在 worker，不动 IR 和前端）。第 0 步做成的样子写在每条后面的"实现"里：
 
 1. 把 `a64_jit_*` 分成两层：**执行器**（每线程的 `CrossAArch64Thread`、私有翻译区、共享池、
    `cross_aarch64_thread_run_slice` 的循环）和**引擎外壳**（宿主信号处理函数、`resume`、`start`、`clone`）。
    arm64 实例照旧用外壳；x86-64 进程里的 ARM 模式只用执行器。
+   实现：都还在 `worker/linux_x86_64.c` 里，没有分出新文件或 `sources.txt` 的新段（执行器要的东西
+   `linux-x86_64-worker` 已经全链接着）。执行器是 `a64_exec_init`（共享池和计数，原 `a64_jit_init` 的后一半）、
+   `a64_exec_space_new/free`（地址空间的那份，`A64JitSpace`）、`a64_jit_alloc_thread`（现在带 CPU 模型的参数：
+   x86-64 实例的 `worker.cpu` 是 x86 的）和 `cross_aarch64_thread_run_slice`；外壳是 `a64_jit_init` 剩下的宿主
+   信号处理函数、`a64_jit_open` 的 `exec_hooks_set` 和库的提示窗口、`start`/`clone`/`fork`/`resume`。ARM 模式
+   是 `isa_start`（实例）、`isa_open/close/exec`（进程）、`isa_thread_free`（线程）、`isa_run`（循环）。执行器
+   不靠宿主信号取 guest 的故障（内存访问经 `GuestMemory` 检查），所以不需要自己的宿主信号处理函数；shadow
+   引擎的照旧。`cross_aarch64_elf.{h,c}` 加了 `cross_aarch64_thread_isa_load/save`（线格式与线程状态互转）、
+   `cross_aarch64_thread_syscall_result`、`cross_aarch64_thread_hvc`。
 2. 执行后端的钩子做成转发：`invalidate`、`shared_view`、`code_sync` 同时告诉 shadow 引擎和执行器（后者只是
    `map_gen` 加一，`a64_jit_invalidate`）。只在进程第一次 `RUN` 之后才接上。
+   实现：转发放在 core，不在 worker：`GuestMemory` 多一个**第二听者**的位置（`exec_also`，
+   `exec_hooks_also`，`core/task/exec_hooks.h`），`exec_invalidate`、`exec_shared_view`、`exec_code_sync` 先告诉
+   后端、再告诉它。后端（shadow 引擎）仍是唯一的：往 guest 内存的写（`copy_out`）和宿主阻塞只归它，它在
+   `execve`、fork 时重新 `exec_hooks_set` 也不会把第二听者挤掉。两个登记不竞争。接上的时机不是"第一次 `RUN`
+   之后"，而是 `--isa` 实例里每个 x86-64 进程一开始（`isa_open`，那时只有一个线程；钩子的登记没有锁，多线程
+   之后不能改）：这样执行器第一次跑时对地址空间的了解是完整的（哪些映射是共享的、哪些范围失效过），代价是
+   `--isa` 实例里每次 `mmap`/`munmap`/`mprotect` 多一次 `cross_aarch64_space_invalidate`（没有量）。在同一个
+   宿主进程里 fork 出来的 guest 进程（`--debug window`）拿一份新的，并当作"共享映射未知"。
 3. 共享池在 `--isa aarch64` 的实例启动时就保留地址（现在是 3 GiB 元数据加 3 GiB 代码，`MAP_NORESERVE`），
    这样 zygote fork 出来的应用进程都继承它，同一个应用的各进程、下一次启动都用得上已有的翻译
    （30-persistent-translations.md）。
+   实现：`isa_start` 在实例的第一个进程里、zygote 和任何 fork 之前调 `a64_exec_init` 和
+   `a64_jit_share_take`。池和 arm64 实例的是同一个，键也一样（代码所在文件的身份和内容）；实例结束时保存的
+   文件也是同一种（`LINUX_BROKER_CACHE_AARCH64_GUESTS`，x86-64 guest 的翻译是另一个文件，两者并存）。
+   检查 L 的 `isa-call-cache-warm`：第二次运行从文件取到第一次的翻译（41 块取 41 块；匿名内存里现写的代码
+   每次重译，和 arm64 实例一样）。库的提示窗口（`lib_hint_low/high`）没有接：ARM 库落在 mm 给的任何地址，
+   位置无关的块仍按内容复用。
 4. ARM 模式的循环跑在哪里：设备的 `ioctl` 在 core 里只做校验并把结构读进线程的待办缓冲，返回一个内部
    结果；`handle_syscall` 在这次调用的锁放掉之后（`kernel_thread_syscall_end` 之后）看到待办，就在分派栈上
    跑执行器的循环，结束时写回结构、设 `rax`，再回到 shadow 引擎。不在持锁的系统调用里面跑 guest 代码。
    循环的样子就是 `a64_jit_resume` 去掉"不返回"：每片之间看 `interrupted`、`exiting`、`freezing`、
    `kernel_signal_deliverable`。
+   实现（`handle_syscall` → `isa_run`）与上面有两处不同。其一，**线格式的状态由 core 拿着**：`RUN` 的
+   `ioctl` 校验后把结构读进 `KernelTask.isa`（`KernelIsaThread`，每线程一份，第一次 `RUN` 时分配，随任务
+   释放）并标上"待办"；worker 看到待办（`kernel_isa_pending`），放掉这次 `ioctl` 的锁，`kernel_isa_begin`，
+   跑循环（每片拿 `KSYS_LOCK_MM_READ`），结束时把状态导回那份结构、`kernel_isa_exit`，再拿锁、
+   `kernel_isa_end` 写回调用者的内存，**然后才**用 `kernel_thread_syscall_end` 结束这次 `ioctl`（结果 0 或
+   `EFAULT`/`ENOMEM`）。也就是说 ARM 代码是在 `ioctl` 结束**之前**、不持锁地跑的，不是之后：这样信号的帧、
+   冻结、线程的结束都发生在 `ioctl` 的出口，和任何阻塞过的系统调用一样，不用给 core 加第二种出口。其二，
+   内核因此在一次 `RUN` **期间**有一份 ARM 状态（两次调用之间没有，4.3 节的话仍然成立）。
 
 被否决的做法：
 
@@ -378,6 +427,24 @@ x86-64 的，个别调用是 AArch64 的，寄存器类型也不同。
 `x0`，回退的是 ARM 的 pc。信号帧、快照、`ptrace` 的寄存器视图仍用 `process->abi`（见下）。
 `core/task/guest_thread.c` 的 `kernel_thread_syscall_end` 里 `task->process->abi->syscall_return` 是第一处。
 
+**第 0 步实际做的**比这窄，也不在同样的位置：
+
+- 逐处读了之后，经 `process->abi` 的那些处几乎都是"对寄存器做事"（写回结果、回退、压帧、`ptrace` 读写）。
+  ARM 模式的调用不给 core 寄存器（`GuestSyscall.regs` 为 NULL，表里本来就处处判它），这些处就都不碰：
+  结果由 worker 写进 ARM 的 `x0`（`cross_aarch64_thread_syscall_result`），调用用
+  `kernel_thread_syscall_end_bare` 结束（只放锁、处理线程和进程的结束，不投递、不写回，线程的出口工作位
+  留给 `ioctl` 的出口）。所以 `process->abi` 的 60 处一处也没改。
+- 真正跟着调用走的是**按机器取布局和取值**的几处，它们读的是 `process->machine` 或文件表的 `machine`：
+  `struct stat` 的布局（`core/fd/sys_file.c` 的 `put_stat`）、`openat2` 的标志取值、消息队列 `mq_open` 的
+  标志（`core/ipc/mqueue.c`）、System V IPC 的结构（`core/ipc/sysvipc.c`）。新加 `KernelTask.call_machine`
+  和 `kernel_call_machine(task, own)`（`core/task/task.h`）：为 0 时是进程自己的，现有行为不变；
+  `kernel_isa_syscall` 在调用期间设成 `GUEST_AARCH64`。分派器本来就按表把机器显式传给的那些
+  （`fcntl`、`epoll`、`uname`、`clone`）不用改。`isa_call.c` 的 `fstat` 一项验的就是这个。
+- 被打断的调用的重启：ARM 的规则（`GuestAbi.restart_kind`，AArch64 的）由 `kernel_isa_syscall` 取，见 5.3 节。
+- 仍按进程走、没有改的：`/proc/cpuinfo` 和 sysfs 的 CPU 信息（5.8 节要的是路径转发）、FUSE 的标志换算、
+  `ptrace` 的系统调用停止和寄存器视图、seccomp 看到的架构（4.4 节）、`clone` 的 TLS 参数位置（`clone` 不在
+  ARM 模式里执行）。
+
 ### 5.3 信号
 
 原则：**内核只向 x86 的处理函数投递，帧只压在 x86 的栈上**。ARM 的处理函数由桥在 x86 的处理函数里用
@@ -396,6 +463,15 @@ x86-64 的，个别调用是 AArch64 的，寄存器类型也不同。
   - 这要求 core 的投递分成两半：**被打断的上下文**（ARM 的 ABI 和寄存器：决定重启还是 `EINTR`）和**帧所在
     的上下文**（x86 的）。现在 `kernel_thread_safe_point`、`kernel_thread_syscall_end` 假定两者是同一个。
     这是 core 里第二处、也是最后一处语义上的改动。
+  - 第 0 步的实现没有把投递分成两半，只加了一个钩子。ARM 的调用被打断（表返回 `EINTR` 或
+    `ERESTARTNOINTR`，且按 AArch64 的规则这个调用可以重启）时，`kernel_isa_syscall` 记下重启的种类和原来的
+    `x0`，让这次 `RUN` 立刻以 `SIGNAL` 结束；`kernel_isa_exit` 把结构写成**重启的样子**（pc 退回 `svc`，
+    `x0` 是原来的第一个参数）。随后 `ioctl` 的出口照常投递；`enter_handler`（`core/task/sys_signal.c`）进
+    第一个处理函数时调 `kernel_isa_handler`：这个处理函数不让它重启（没有 `SA_RESTART`，或这类调用见到任何
+    处理函数都不重启）就把结构改成 **`EINTR` 的样子**（pc 回到 `svc` 之后，`x0 = -EINTR`），直接改调用者内存
+    里的那两个字。没有处理函数进（被忽略、停止后继续）就保持重启的样子。桥再 `RUN` 时两种情形都自然接上。
+    `isa_call.c` 的 `test_signal` 验了三种：自旋中被打断、阻塞的 `read` 得 `EINTR`、`SA_RESTART` 下重启后
+    读到处理函数写的字节；处理函数里再跑 ARM 代码（嵌套的 `RUN`）也在其中。
   - 桥的处理函数要给 ARM 处理函数一份 ARM 的 `ucontext`：被打断的 ARM 状态就在最内层那次 `RUN` 的结构
     里，桥在线程块里记着它的地址。ARM 处理函数改了 `ucontext` 的，写回结构。
 - **ARM 代码的同步故障**。`FAULT`：信号带着 `si_addr` 投递到 x86。ART 的故障处理函数先看
@@ -475,10 +551,11 @@ logcat。VMIA 的 GDB 服务（40-vdebug.md）不认 ARM 模式。
 一个地址空间、一种页大小（4 KiB；`cross_aarch64_guest_abi_4k`），上限是 x86-64 的 2^47。ARM 库由 ARM linker
 在 ARM 模式里 `mmap`，走同一个 mm。AArch64 代码对 47 位地址没有要求。arm64 实例里 `a64_jit_open` 给库的
 映射设了一个提示窗口（`lib_hint_low/high`），与共享翻译能否在不同地址复用有关；x86-64 进程里是否也要让
-ARM 模式的文件映射落进这个窗口，第 0 步核实。
+ARM 模式的文件映射落进这个窗口，第 0 步核实。核实的结果：不需要。`isa_call.c` 把 ARM 代码从文件映射到
+mm 给的地址，第二次运行照样从保存的文件取到翻译；窗口没有接。
 
 shadow 引擎对可执行的文件映射有自己的登记（`LinuxEngine.mapped_file`）。ARM 库映射成可执行时它也会被
-告知；它会不会因此做多余的工作，第 0 步核实。
+告知；它会不会因此做多余的工作，第 0 步核实。结果：没有看到错误（测试通过），多余的工作没有量。
 
 ### 5.10 fork、vfork、exec
 
@@ -500,7 +577,9 @@ shadow 引擎对可执行的文件映射有自己的登记（`LinuxEngine.mapped
 no snapshot: a process has the ISA bridge open, which a snapshot does not save yet
 ```
 
-`vmia snapshot` 退出 1，进程继续。以后可以做：内核不保存 ARM 状态，冻结时让 ARM 模式的线程以一个新的
+`vmia snapshot` 退出 1，进程继续（做了：`core/snapshot/snapshot.c` 的 `put_file`；检查 L 的
+`isa-call-held` 在线程正处于 ARM 模式时要快照，验这一行）。`vmia restore` 不接受 `--isa`：恢复出来的实例
+没有设备。以后可以做：内核不保存 ARM 状态，冻结时让 ARM 模式的线程以一个新的
 退出原因回到 x86（状态都在 guest 内存里），快照就只含 x86 状态；恢复后桥重新 `RUN`。设备的描述符要能按
 "提供的"重建。
 
@@ -706,7 +785,9 @@ NDK 给应用的系统库的清单读自 `system/core/rootdir/etc/public.librari
 | macOS arm64、Linux arm64、iOS | 不需要：直接跑 arm64 镜像，同架构 |
 | WebAssembly | 不适用：那里 guest 本来就全部经 IR 执行，没有"原生的一半" |
 
-core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；没有执行器的宿主上设备不出现。
+core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；没有执行器的宿主上设备不出现。`--isa` 由
+`run_spec_check` 按 `RunHost.isa_aarch64` 把关：只有 x86-64 Linux 的 worker 置它，别的宿主（macOS、Windows、
+WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过，没有在那些宿主上运行）。
 
 ## 12. 分步
 
@@ -727,8 +808,20 @@ core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；�
 1. **两个 bionic 同处一个进程的未知交互。** 线程收养（5.5 节）依赖 ARM 的 `pthread_create` 在 `clone`
    之外没有别的假设；信号、`atexit`、`fork` 各有一处这样的假设。第 1 步用 musl 的替身验证不了 bionic
    特有的行为，只有安卓镜像上的手工测试能发现。
-2. **穿越的开销。** 没有量过。小而频繁的 JNI 调用（每帧上千次的游戏引擎）可能比全部翻译还慢。第 0 步
-   就量；数字不好时第 3 步的快路径要提前。
+2. **穿越的开销。** 小而频繁的 JNI 调用（每帧上千次的游戏引擎）可能比全部翻译还慢。第 0 步量了
+   （`isa_call --bench 500000`：调一个空的 AArch64 函数，x30 指向 `hvc #0`，每次调用前清并填 832 字节的
+   结构；同一轮里交替量设备最便宜的请求 `VMIA_ISA_INFO` 和一次 `getppid`；Intel Xeon 2.1 GHz 的 4 核虚拟机，
+   musl 的 worker，机器上还有别的任务在跑）：
+
+   | 负载（1 分钟平均） | 一次往返 | `VMIA_ISA_INFO` | `getppid` |
+   | --- | --- | --- | --- |
+   | 约 5 | 370–550 ns | 170–240 ns | 140–180 ns |
+   | 约 15 | 900–1000 ns | 420–570 ns | 420–490 ns |
+
+   即一次往返约为同一个 worker 里一次普通系统调用的 2.2–3 倍：一次 `ioctl` 的进出，加 832 字节的两次拷贝、
+   线格式与翻译器状态的两次互转、每片的 mm 读锁、`hvc` 的陷出。每帧一千次是 0.4–1 ms。没有做任何快路径；
+   数字是否够用要第 1 步有了真实的 JNI 调用才知道，第 3 步的快路径（shadow 引擎直接认这个 `ioctl`、只拷贝
+   用到的寄存器）仍然留着。
 3. **门的覆盖面。** 真实应用会用到清单之外的函数、未公开的库、直接 `dlopen` 系统私有库。每缺一个就是
    一次加载失败。要有一份"应用 → 缺的符号"的记录方式（桥在解析失败时写 logcat）。
 4. **core 的两处改动**触及信号投递和系统调用返回，是每个 guest 都走的路。靠现有的检查 L、E 把住不退化。
@@ -757,6 +850,27 @@ core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；�
 9. **Android 10 要求桥的接口版本至少为 3**，`libnativeloader` 实际用到版本 5 的 `getExportedNamespace`。
 10. **AOSP 自己会在应用进程里绑定挂载 `/proc/cpuinfo`**，需要挂载命名空间里对 procfs 文件的绑定挂载。
 
+**第 0 步**做的时候与上文设计不同的地方（正文相应的小节里都已写明）：
+
+11. **ARM 代码在 `RUN` 的 `ioctl` 结束之前跑，不是之后**；线格式的状态在一次 `RUN` 期间由 core 拿着
+    （`KernelTask.isa`）。原因和做法见 5.1 节第 4 条。
+12. **"按调用的 ABI"没有动 `process->abi` 的任何一处。** ARM 模式的调用不带寄存器，需要跟着调用走的只有
+    按机器取布局和取值的四处（5.2 节）。
+13. **信号投递没有分成两半**：被打断的 ARM 调用先按"重启"写回，进处理函数时由一个钩子改成 `EINTR`
+    （5.3 节）。
+14. **`SIGNAL` 可能是虚的**：凡是线程该回 x86 的事都让 `RUN` 返回，调用者一律再 `RUN`（4.3 节）。
+15. **`FAULT` 的 `exit_info` 多带了 `si_code`**（高 16 位），桥不必从信号帧里另取。
+16. **`fpcr`/`fpsr` 不校验**：没有"翻译器不认的位"这回事，`msr` 收什么这里收什么。
+17. **`clone`、`execve`、`rt_sigreturn` 不转发时得 `ENOSYS`**，不是照做：内核没有 ARM 的寄存器可让新线程、
+    新程序起步。
+18. **执行后端的转发在 core**（`exec_hooks_also`，第二听者），从进程一开始就接上，不是第一次 `RUN` 之后
+    （5.1 节第 2 条）。
+19. **转发位图 fork 时是副本**，不与父进程共用（4.1 节）。
+20. **执行器没有分出文件**，也没有新的 `sources.txt` 段（5.1 节第 1 条）。
+21. **`RUN` 在 vfork 的子进程里得 `EBUSY`**（4.3 节）：子进程借用父线程，结束时寄存器要还回去；安卓的
+    `posix_spawn` 子进程在 `execve` 之前不跑 ARM 代码。
+22. **`hwcap` 来自默认的 AArch64 模型**，不随实例的 `--cpu`（那是 x86-64 的）（4.2 节）。
+
 ## 15. 要项目负责人定的
 
 已定（2026-12-22）：第 1 条，开关手动（`--isa aarch64`，默认关），不由内核识别安卓镜像，要省事就写进
@@ -779,7 +893,9 @@ core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；�
 
 ## 16. 没有验证的
 
-本文没有运行任何东西。除了下面两类读自源码的事实，其余都没有验证。
+第 0 步运行过的只有 `tests/linux/isa_call.c`、`tests/core/test_isa_dev.c` 和第 13 节第 2 条的计时，都在
+x86-64 Linux 上；下面"第 0 步之后"列出它们没有覆盖的。第 1 步以后的内容没有运行过任何东西：除了下面两类
+读自源码的事实，其余都没有验证。
 
 读自 VMIA 源码的（文件已在正文注明）：引擎的选择和接口、`a64_jit_*` 的结构、`GuestSyscall.abi`、
 `process->abi` 的使用处数、执行后端的钩子、`/dev/vmia` 的登记方式、guest 驱动的构建和布局规则、
@@ -791,13 +907,29 @@ core 的两处改动（5.2、5.3 节）和设备在每个宿主上都编译；�
 没有验证的，逐条：
 
 - 开机的 54 秒和 16 秒是转述的，本文没有复测；所有收益都是估计。
-- 一次穿越的耗时。
-- AArch64 前端把 `hvc` 译成带指令字的 `IR_TRAP_ILLEGAL`（读到的是未定义编码走这条路，没有确认 `hvc`
-  落在其中）。
-- IR JIT 的执行器能在一个 x86-64 进程的 `GuestMemory` 上工作（它只经 `GuestMemory` 访问内存，推断可以）；
-  它与 shadow 引擎同处一个进程时宿主信号、代码失效、写保护之间有没有冲突。
-- 5.9 节的两个问题：库的提示窗口；shadow 引擎对 ARM 可执行映射的登记。
-- core 的两处改动的实际范围：只数了使用处，没有逐处读。
+- （第 0 步已验证，不再是未知：`hvc` 确实译成带指令字的 `IR_TRAP_ILLEGAL`；执行器能在 x86-64 进程的
+  `GuestMemory` 上工作，与 shadow 引擎同处一个进程；库的提示窗口不需要；一次穿越的耗时见第 13 节。）
+
+第 0 步之后仍然没有验证的：
+
+- 穿越的耗时只在一台有别的负载的 4 核虚拟机上量过，没有和原生比，没有进 `tests/perf/results/`。
+- ARM 代码往 shadow 引擎写保护着的页（x86 代码所在的可写页）里写：推断由 shadow 引擎的宿主信号处理函数
+  照常处理（它不看出故障的宿主 pc 是谁的代码），没有专门的测试。
+- 线程在 ARM 模式里时被 `SIGSTOP`/`SIGCONT`、被 `ptrace` 附加、进程被冻结（`vmia snapshot` 的拒绝一项
+  经过了冻结和解冻，别的没有测）。
+- seccomp 过滤器下的 ARM 调用（4.4 节：没有对应表，没有测）；`ptrace` 追踪下的 ARM 调用。
+- ARM 模式里的 `exit`、`exit_group`，别的线程 `execve` 或 `exit_group` 时正在 ARM 模式的线程：代码路径
+  与停在系统调用里的线程相同，没有专门的测试。
+- `--debug window`（一个宿主进程里多个 guest 进程）下的设备：写了（`isa_open` 的 `forked`），没有跑。
+- 检查 K（LeakSanitizer、UBSan 的 worker）没有带着 `isa_call` 跑过。
+- `--isa` 实例里每次改地址空间多出的一次失效通知的开销（5.1 节第 2 条），以及它对不用设备的进程
+  （安卓的 system_server）的影响：没有量。
+- FPCR 的舍入模式、FPSR 的累积标志在标量浮点上不起作用，`brk` 之后 pc 的位置：是翻译器已知的缺陷
+  （90-known-defects.md），ARM 模式原样继承，`isa_call.c` 不测前者、按现状测后者。
+- AArch64 Linux、macOS、Windows、WebAssembly 宿主：`--isa` 的拒绝和设备的代码只编译过。
+
+第 1 步以后的：
+
 - ARM linker 在已有进程里启动：它是否还读别的进程级状态（`/proc/self/maps`、`AT_EXECFN`、
   `personality`）；`ld.config` 的重定向是否足够；它对 `/proc/self/exe` 指向的文件有没有别的要求。
   `linker_config.cpp` 没有读。

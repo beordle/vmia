@@ -132,6 +132,17 @@ int cross_aarch64_thread_aarch32(const CrossAArch64Thread *t);
 void cross_aarch64_thread_save_regs(CrossAArch64Thread *t, void *opaque_regs, int for_syscall);
 void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_regs, uint64_t tls);
 
+// AArch64 code on a thread of a process of another architecture (core/fs/isa_dev.h,
+// refactor/60-native-bridge.md): the thread's whole state from the device's structure and back, as an
+// EL0 AArch64 thread's (PSTATE is NZCV alone); the result of the svc the last slice left with; and
+// whether the trap the last slice left with (`ex`) is hvc #imm16, which there hands the thread back
+// to its caller: then *imm is imm16 and the thread goes on after the instruction.
+struct vmia_isa_run;
+void cross_aarch64_thread_isa_load(CrossAArch64Thread *t, const struct vmia_isa_run *run);
+void cross_aarch64_thread_isa_save(const CrossAArch64Thread *t, struct vmia_isa_run *run);
+void cross_aarch64_thread_syscall_result(CrossAArch64Thread *t, int64_t value);
+int cross_aarch64_thread_hvc(CrossAArch64Thread *t, const IrExit *ex, uint32_t *imm);
+
 // Runs up to `max_blocks` IR JIT blocks (caller holds `KSYS_LOCK_MM_READ`).
 // Returns 0 on normal slice exit (`*out_ex` populated; `*out_nr`/`out_args` filled on
 // `IR_EXIT_SYSCALL`; `*out_fault` filled on `IR_EXIT_FAULT`/`IR_EXIT_TRAP`), or -1 on fatal error.

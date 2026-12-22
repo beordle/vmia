@@ -5,6 +5,7 @@
 #include "arch/aarch32/lift.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/sys_file.h"
+#include "core/fs/isa_abi.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_process.h"
@@ -615,6 +616,39 @@ void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_re
     if (!t || !opaque_regs) return;
     aarch64_cpu_state_load(&t->st, (const GuestContext *)opaque_regs);
     *thread_tls(&t->st) = t->st.aarch32 ? (uint32_t)tls : tls;
+}
+
+void cross_aarch64_thread_isa_load(CrossAArch64Thread *t, const struct vmia_isa_run *run) {
+    memcpy(t->vbuf, run->v, sizeof(t->vbuf));
+    GuestContext regs = {.sp = run->sp, .pc = run->pc, .pstate = run->pstate & 0xf0000000u,
+                         .fpsr = run->fpsr, .fpcr = run->fpcr, .v = t->vbuf};
+    memcpy(regs.x, run->x, sizeof(regs.x));
+    aarch64_cpu_state_load(&t->st, &regs);
+    t->st.tpidr_el0 = run->tpidr_el0;
+}
+
+void cross_aarch64_thread_isa_save(const CrossAArch64Thread *t, struct vmia_isa_run *run) {
+    GuestContext regs = {.v = run->v};
+    aarch64_cpu_state_save(&t->st, &regs);
+    memcpy(run->x, regs.x, sizeof(run->x));
+    run->sp = regs.sp;
+    run->pc = regs.pc;
+    run->pstate = regs.pstate & 0xf0000000u;
+    run->fpcr = regs.fpcr;
+    run->fpsr = regs.fpsr;
+    run->tpidr_el0 = t->st.tpidr_el0;
+}
+
+void cross_aarch64_thread_syscall_result(CrossAArch64Thread *t, int64_t value) { t->st.x[0] = (uint64_t)value; }
+
+int cross_aarch64_thread_hvc(CrossAArch64Thread *t, const IrExit *ex, uint32_t *imm) {
+    enum { HVC = 0xd4000002u, HVC_MASK = 0xffe0001fu };
+    // The front end has no hvc: an undefined instruction's trap, with its word (aarch64_cpu_exit).
+    uint32_t insn = (uint32_t)t->st.exit_info[3];
+    if (ex->kind != IR_EXIT_TRAP || ex->trap != IR_TRAP_ILLEGAL || (insn & HVC_MASK) != HVC) return 0;
+    *imm = insn >> 5 & 0xffffu;
+    t->st.pc += 4;
+    return 1;
 }
 
 int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, IrExit *out_ex,

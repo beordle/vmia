@@ -16,6 +16,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `vmia run --isa aarch64` (x86-64 Linux hosts): an x86-64 guest process may run AArch64 code on its
+  own threads through the device `/dev/vmia-isa` (three requests: what runs, which AArch64 system
+  calls the caller answers, and run from a register state until `hvc`, a forwarded call, a signal or
+  a fault). AArch64 system calls made by that code take AArch64's numbers and structures; its
+  translations share the pool and the file an AArch64 instance's use. The first step of running only
+  an application's arm64 libraries translated in an x86-64 Android image; no bridge library yet
+  (`runtime/refactor/60-native-bridge.md`). A snapshot is refused while the device is open.
 - 32-bit ARM (AArch32) programs on the Linux x86-64 worker, next to AArch64 ones: ARM and Thumb code,
   ARM EABI system calls, signals and threads, VFP and NEON (armhf programs), and ARMv8's AArch32
   AES, SHA and CRC32 instructions, dynamically linked programs (Alpine armhf), execve between AArch64

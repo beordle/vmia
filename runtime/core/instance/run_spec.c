@@ -137,6 +137,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
+    if (spec->isa && !host->isa_aarch64)
+        return refuse(message, capacity, "--isa",
+                      "this host runs no AArch64 code inside an x86-64 guest's processes (an x86-64 Linux host does)");
     if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
         !host->relay_egress)
         return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
