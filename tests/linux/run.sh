@@ -3729,6 +3729,19 @@ expect_line irjit-aarch64-cache-warm stdout 'AARCH64_ON_X86_64_LINUX_OK'
 share_check irjit-aarch64-cache-warm "the second run took the first one's translations" \
     '[ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge 100 ] &&
      [ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge "$(a64_share irjit-aarch64-cache-cold published)" ]'
+# An AArch32 program's translations are in the same pool and file: a Thumb block cannot move (its
+# addresses are constants), so it is found by its address too, and its key holds the instruction
+# set and IT state. The forked children take the parent's, and the second run the first one's.
+a32_cache_home=$out/a32-cache-home
+rm -rf "$a32_cache_home"
+expect irjit-aarch32-cache-cold 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
+share_check irjit-aarch32-cache-cold "the children took the parent's translations" \
+    '[ "$(a64_share irjit-aarch32-cache-cold published)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch32-cache-cold hits)" -ge 50 ]'
+expect irjit-aarch32-cache-warm 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
+share_check irjit-aarch32-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge "$(a64_share irjit-aarch32-cache-cold published)" ]'
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

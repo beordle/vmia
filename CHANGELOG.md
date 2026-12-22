@@ -19,7 +19,8 @@ The first public development line. Everything below is new to users of this repo
 - 32-bit ARM (AArch32) programs on the Linux x86-64 worker, next to AArch64 ones: ARM and Thumb code,
   ARM EABI system calls, signals and threads, VFP and NEON (armhf programs), and ARMv8's AArch32
   AES, SHA and CRC32 instructions, dynamically linked programs (Alpine armhf), execve between AArch64
-  and AArch32, and the kuser helpers page; the arm64 ReDroid image boots with its 32-bit zygote
+  and AArch32, and the kuser helpers page; the arm64 ReDroid image boots with its 32-bit zygote,
+  and AArch32 translations are shared between processes and kept between runs as AArch64 ones are
   (`runtime/refactor/58-aarch32.md`).
 - An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
   window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,

@@ -301,9 +301,17 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
     int have_key0 = 0;
     if (jit->share && jit->share_key_fn && jit->share_key_fn(jit->share_key_ctx, pc, 0, &key0)) {
         have_key0 = 1;
-        // Code that runs wherever the file is mapped is found by the file and offset alone.
-        if (jit->share->movable) key0.pc = 0;
-        const IrJitSharedEntry *hit = ir_jit_share_lookup(jit->share, host, &key0, pc);
+        // Code that runs wherever the file is mapped is found by the file and offset alone; code
+        // that cannot move (a block the front end did not make relocatable, or that holds an
+        // address too far from its pc) by its pc as well. Either serves the processes that map the
+        // file alike, as every process forked from one does.
+        const IrJitSharedEntry *hit = NULL;
+        if (jit->share->movable) {
+            IrJitShareKey anywhere = key0;
+            anywhere.pc = 0;
+            hit = ir_jit_share_lookup(jit->share, host, &anywhere, pc);
+        }
+        if (!hit) hit = ir_jit_share_lookup(jit->share, host, &key0, pc);
         if (hit && adopt_shared_slot(jit, host, s, pc, start_gen, hit) == 0) {
             jit->stats.shared_hits++;
             return 0;
@@ -332,6 +340,7 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
     }
 
     if (have_key0 && !s->writable && s->orig_len > 0) {
+        if (jit->share->movable && ir_block_movable(&s->block)) key0.pc = 0;
         const IrJitSharedEntry *pub = ir_jit_share_publish(
             jit->share, &jit->share_stage, host, jit->share_key_fn, jit->share_key_ctx,
             &key0, &s->block, s->orig_code, s->orig_len);

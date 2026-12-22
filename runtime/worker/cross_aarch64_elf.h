@@ -39,6 +39,9 @@ const GuestAbi *cross_aarch64_guest_abi_4k(void);
 
 // Returns `&aarch64_ir_guest` without exposing `AArch64CpuState` / `abi/aarch64/context.h` to x86-64 workers.
 const IrGuest *cross_aarch64_ir_guest(void);
+// The guests whose blocks an AArch64 instance's translation pool holds (AArch64 and its AArch32
+// programs'), for ir_jit_share_load; returns how many.
+size_t cross_aarch64_ir_guests(const IrGuest *out[2]);
 
 // Configures `process` (`machine = GUEST_AARCH64`, `abi`, `signal_layout`) and writes AArch64
 // auxiliary vector CPU info (`AT_PLATFORM = "aarch64"`, `AT_HWCAP`, `AT_MINSIGSTKSZ`) to `out_aux`;

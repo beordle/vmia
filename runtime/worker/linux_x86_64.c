@@ -2308,7 +2308,9 @@ static void a64_jit_share_take(void) {
     if (fd < 0 && errno != ENOENT) return;
     a64_jit.cache_keeping = 1;
     if (fd >= 0) {
-        int rc = ir_jit_share_load(&a64_jit.share, cross_aarch64_ir_guest(),
+        const IrGuest *guests[2];
+        size_t nguests = cross_aarch64_ir_guests(guests);
+        int rc = ir_jit_share_load(&a64_jit.share, guests, nguests,
                                    &a64_jit.build_id, a64_jit_fd_read, &fd);
         (void)linux_broker_cache(rc == 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
         (void)close(fd);

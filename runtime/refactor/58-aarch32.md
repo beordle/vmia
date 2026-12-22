@@ -491,9 +491,29 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
 zygote 是 AArch32 的 `app_process32`（`VMIA_ANDROID_64ONLY=1` 仍可改回去）。在这台 4 核虚拟机上开机到
 `sys.boot_completed=1` 用了 141 秒（64 位专用时约 52 秒），20 秒后复读仍是 1；logcat 里没有 Fatal signal，
 `WebViewLoader-armeabi-v7a`（32 位应用进程）起来了，32 位的 mediaserver、cameraserver 等服务也在；
-`crash_dump32` 按 system_server 的看门狗（`WAITED_HALF`）抓了 32 位进程的栈。开机慢出来的部分没有分析：
-多了一套 32 位 zygote 的预加载，看门狗在 60 秒处只到一半，还没量。没做的：32 位 `dex2oat` 给应用做 AOT
-后冷启动快多少、`armeabi-v7a` 的第三方应用。
+`crash_dump32` 按 system_server 的看门狗（`WAITED_HALF`）抓了 32 位进程的栈。没做的：32 位 `dex2oat`
+给应用做 AOT 后冷启动快多少、`armeabi-v7a` 的第三方应用。
+
+### 5.5 已做：AArch32 的翻译进共享池
+
+5.4 那次开机慢在 32 位 zygote 的类预加载：7590 个类 124 秒，64 位 zygote 同样的类 5.6 秒，有一次
+system_server 等到看门狗杀了它。perf 看 32 位 zygote 的宿主进程，80% 在 `compile_slot`（提升、优化、
+生成各占一份），执行不到两成：它的翻译一个也没进共享池（`published=0`），每个线程的 4096 路缓存被
+挤掉的块回来就重新翻译。原因有两个，都不是 AArch32 独有的逻辑：
+
+- 共享池开着"可移动"（按文件和偏移找，`refactor/30-persistent-translations.md`）时，不可移动的块
+  （前端没说 `relocatable`，或持有离 pc 太远的地址）根本不发布。AArch32 前端的 PC 相关值是普通常数，
+  每一块都是这样。现在 `compile_slot` 先按文件和偏移找，再按文件、偏移和 pc 找；发布时块能移动才
+  去掉 pc。fork 出来的进程映射相同，按 pc 也命中。
+- 共享键的文件偏移是拿 pc 算的，而 AArch32 的 pc 是键（地址、T 位、IT 状态）：`cross_aarch64_share_key`
+  先取出地址再找映射，T 位和 IT 状态留在键的 pc 里。
+- 存盘的文件一个池一份，装入时原来只认一个 guest：现在认一组（`ir_jit_share_load` 的 `guests`），
+  AArch64 实例的池里两种块都能回来。
+
+改后同一台机器：32 位 zygote 预加载 7590 个类 11.8 秒，`Boot is finished (72348 ms)`。测试
+`irjit-aarch32-cache-cold/warm`（检查 L）：改前 `published=0`，改后子进程命中、第二次运行装入第一次的。
+没做：让 AArch32 的块可移动（PC 相关值做成 `IR_CONST_PC`，Thumb 的 `Align(PC,4)` 要按 4 KiB 的位移
+成立），那样不同地址映射同一个库的进程也能共用；预加载仍是 64 位的两倍，没再分。
 
 ## 6. 分步
 

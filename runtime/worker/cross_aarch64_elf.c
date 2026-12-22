@@ -54,6 +54,12 @@ const IrGuest *cross_aarch64_ir_guest(void) {
     return &aarch64_ir_guest;
 }
 
+size_t cross_aarch64_ir_guests(const IrGuest *out[2]) {
+    out[0] = &aarch64_ir_guest;
+    out[1] = &aarch32_ir_guest;
+    return 2;
+}
+
 static void set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap) snprintf(buf, cap, "%s", msg);
 }
@@ -326,11 +332,15 @@ static int cross_aarch64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShar
     if (!t || !t->memory || !t->map_gen || !out_key) return 0;
     const GuestMemory *mem = t->memory;
     size_t span = len ? len : 1u;
-    if (span > UINT64_MAX - pc) return 0;
+    // An AArch32 block's pc is its key, the address with the instruction set and IT state above it
+    // (arch/aarch32/lift.h): the file offset keeps them, so that the code of one address lifted in
+    // another state is another entry.
+    uint64_t addr = t->st.aarch32 ? aarch32_key_address(pc) : pc;
+    if (span > UINT64_MAX - addr) return 0;
     size_t idx = 0;
-    if (!mm_find_region(mem, pc, &idx)) return 0;
+    if (!mm_find_region(mem, addr, &idx)) return 0;
     const GuestRegion *r = guest_region_at(mem, idx);
-    if (pc < r->start.value || span > r->size - (pc - r->start.value)) return 0;
+    if (addr < r->start.value || span > r->size - (addr - r->start.value)) return 0;
     if ((r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_EXEC)
         return 0;
     if (!r->mapping.file) return 0;

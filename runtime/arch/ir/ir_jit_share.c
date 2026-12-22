@@ -590,11 +590,11 @@ int ir_jit_share_save(IrJitShare *share,
 }
 
 int ir_jit_share_load(IrJitShare *share,
-                      const IrGuest *expected_guest,
+                      const IrGuest *const *guests, size_t nguests,
                       const IrJitShareBuildId *expected_build,
                       IrJitShareReadFn read_fn, void *io_ctx) {
     if (!share || !share->meta_buf || !share->code_buf ||
-        !expected_guest || !expected_build || !read_fn) {
+        !guests || nguests == 0 || !expected_build || !read_fn) {
         return -1;
     }
     uint32_t arch = current_host_arch();
@@ -699,9 +699,10 @@ int ir_jit_share_load(IrJitShare *share,
             (size_t)e->code_bytes > code_used - (size_t)e->code_off) {
             goto fail_unlock;
         }
-        if ((uint64_t)(uintptr_t)e->block.guest + exe_delta != (uint64_t)(uintptr_t)expected_guest) {
-            goto fail_unlock;
-        }
+        const IrGuest *expected_guest = NULL;
+        for (size_t g = 0; g < nguests && !expected_guest; ++g)
+            if ((uint64_t)(uintptr_t)e->block.guest + exe_delta == (uint64_t)(uintptr_t)guests[g]) expected_guest = guests[g];
+        if (!expected_guest) goto fail_unlock;
 
         uint8_t *ebase = meta_buf + off;
         uint64_t *dst_insns = (uint64_t *)(void *)(ebase + entry_sz);

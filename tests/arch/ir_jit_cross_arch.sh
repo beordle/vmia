@@ -2817,21 +2817,21 @@ int main(int argc, char **argv) {
         IrJitShareBuildId bad_bid = bid;
         bad_bid.words[3] ^= 1u;
         stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bad_bid, ms_read, &stream) == 0) return 29;
+        if (ir_jit_share_load(&sh2, &pguest, 1, &bad_bid, ms_read, &stream) == 0) return 29;
 
         // 2) Truncated stream must fail cleanly:
         MemStream trunc_s = {.buf = stream.buf, .len = stream.len - 17u, .cap = stream.cap, .pos = 0};
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &trunc_s) == 0) return 30;
+        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &trunc_s) == 0) return 30;
 
         // 3) 1-bit tampered payload byte must fail FNV-1a verification cleanly:
         stream.buf[stream.len - 8u] ^= 0x40u;
         stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) == 0) return 31;
+        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &stream) == 0) return 31;
         stream.buf[stream.len - 8u] ^= 0x40u;
 
         // 4) Valid load into distinct ASLR addresses (mb2, cb2):
         stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) != 0) return 32;
+        if (ir_jit_share_load(&sh2, &pguest, 1, &bid, ms_read, &stream) != 0) return 32;
         if (ir_jit_share_loaded_count(&sh2) != pub1) return 33;
 
         // Execute warm run with delta=0, limit=0 so EVERY memory op exercises relocated META+EXE slow-path helpers!
