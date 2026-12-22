@@ -213,6 +213,7 @@ core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
+core/fs/isa_dev.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c

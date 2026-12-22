@@ -32,6 +32,7 @@
 #include "core/task/sys_process.h"
 #include "core/tty/pty.h"
 #include "core/gpu/virtgpu.h"
+#include "core/fs/isa_dev.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
@@ -1887,6 +1888,10 @@ static int is_socket(const GuestFdResource *file) {
 
 // One open file description: by its path, by its own record, or as a closed socket.
 static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd, const GuestFdResource *file) {
+    // What a thread runs through it (core/fs/isa_dev.h) has no record, and neither has the device
+    // (refactor/60-native-bridge.md, section 5.11).
+    if (kernel_isa_file(file))
+        return FAIL(save, -LINUX_ENOTSUP, "a process has the ISA bridge open, which a snapshot does not save yet");
     begin_section(out, SNAPSHOT_FILE);
     snapshot_put_u32(out, index);
     uint64_t record, key;

@@ -16,6 +16,7 @@
 #include "core/task/vfork.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
+#include "core/fs/isa_dev.h"
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
@@ -840,6 +841,9 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     }
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
+    // A call of another instruction set that the signal interrupted returns into this handler's
+    // return as the handler's flags say (core/fs/isa_dev.h): the frame is on the thread's own registers.
+    if (task->isa) kernel_isa_handler(task, action->flags);
     uint64_t blocked = task->signal_mask | action->mask;
     if (!(action->flags & LINUX_SA_NODEFER)) blocked |= signal_bit(signal);
     kernel_signal_swap_mask(task, blocked);

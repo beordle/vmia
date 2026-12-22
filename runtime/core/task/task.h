@@ -263,9 +263,12 @@ typedef struct KernelTask {
     struct GuestContext *regs;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // The machine whose layouts and encodings the system call the thread is in uses, when it is not
-    // its process's: a call of another instruction set (GUEST_AARCH64 in an x86-64
+    // its process's: a call of another instruction set (core/fs/isa_dev.h, GUEST_AARCH64 in an x86-64
     // process). 0 otherwise. Read through kernel_call_machine.
     uint16_t call_machine;
+    // What the thread keeps of running another instruction set (core/fs/isa_dev.h): NULL until its
+    // first VMIA_ISA_RUN, freed with the task.
+    struct KernelIsaThread *isa;
     // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
     // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
     uint8_t compat_call;
