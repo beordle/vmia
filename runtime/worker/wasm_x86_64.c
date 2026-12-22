@@ -428,6 +428,8 @@ typedef struct AotMapping {
     uint8_t lazy_chunks;
     uint32_t chunk_count;
     uint8_t *chunk_state; // [chunk_count]: 0=unverified, 1=verified OK, 2=mismatch
+    uint32_t mod_verified_cap;
+    uint8_t *mod_verified; // [mod_verified_cap]: 0=unchecked, 1=verified OK, 2=mismatch (O(1) fast path)
 } AotMapping;
 
 enum { MODULE_NONE = 0, MODULE_WANT, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
@@ -1398,7 +1400,9 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
             self->aot_maps[kept++] = *m;
         } else {
             free(m->chunk_state);
+            free(m->mod_verified);
             m->chunk_state = NULL;
+            m->mod_verified = NULL;
         }
     }
     memset(self->aot_chunk_miss, 0, sizeof self->aot_chunk_miss);
@@ -2301,32 +2305,24 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
 static int aot_ensure_jumps(WasmProcess *self, uint32_t want, int seq_held);
 
 // Returns 1 if every 64 KiB chunk touched by `module` in `region` is already verified in `m`
-// (zero faulting, safe during bulk jump-cache prefill).
+// (O(1), zero faulting, safe during bulk jump-cache prefill).
 static int aot_module_chunks_ready(const AotMapping *m, const AotImage *im, uint32_t region, uint32_t module) {
+    (void)im, (void)region;
     if (!m->lazy_chunks) return 1;
-    if (!m->chunk_state || !im->image.chunk_digests) return 0;
-    const ShadowShareEntry *entries = im->image.entries;
-    size_t n = im->image.header->entry_count;
-    size_t low = 0, high = n;
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        const ShadowShareEntry *e = &entries[mid];
-        if (e->fingerprint < im->fingerprint || (e->fingerprint == im->fingerprint && e->region < region))
-            low = mid + 1;
-        else
-            high = mid;
+    return m->mod_verified && module < m->mod_verified_cap && m->mod_verified[module] == 1;
+}
+
+static void aot_mapping_set_mod_verified(AotMapping *m, uint32_t module, uint8_t state) {
+    if (module >= m->mod_verified_cap) {
+        uint32_t cap = m->mod_verified_cap ? m->mod_verified_cap : 64u;
+        while (cap <= module) cap *= 2u;
+        uint8_t *grown = realloc(m->mod_verified, cap);
+        if (!grown) return;
+        memset(grown + m->mod_verified_cap, 0, cap - m->mod_verified_cap);
+        m->mod_verified = grown;
+        m->mod_verified_cap = cap;
     }
-    for (size_t i = low; i < n; ++i) {
-        const ShadowShareEntry *e = &entries[i];
-        if (e->fingerprint != im->fingerprint || e->region != region) break;
-        if (e->code != module) continue;
-        uint32_t c0 = e->offset / SHADOW_AOT_CHUNK_BYTES;
-        uint32_t c1 = (e->offset + e->guest_bytes - 1u) / SHADOW_AOT_CHUNK_BYTES;
-        for (uint32_t c = c0; c <= c1; ++c) {
-            if (c >= m->chunk_count || m->chunk_state[c] != 1) return 0;
-        }
-    }
-    return 1;
+    m->mod_verified[module] = state;
 }
 
 // Verifies every 64 KiB chunk touched by `module` in `region` of `im` against the trusted AOT
@@ -2336,6 +2332,8 @@ static int aot_verify_module_chunks(WasmProcess *self, AotMapping **mp, uint64_t
                                     const AotImage *im, uint32_t region, uint32_t module) {
     AotMapping *m = *mp;
     if (!m->lazy_chunks) return 1;
+    if (m->mod_verified && module < m->mod_verified_cap && m->mod_verified[module])
+        return m->mod_verified[module] == 1;
     if (!m->chunk_state || !im->image.chunk_digests) return 0;
     const ShadowShareEntry *entries = im->image.entries;
     size_t n = im->image.header->entry_count;
@@ -2389,9 +2387,13 @@ static int aot_verify_module_chunks(WasmProcess *self, AotMapping **mp, uint64_t
             *mp = m;
             if (!m || !m->chunk_state || c >= m->chunk_count) return 0;
             m->chunk_state[c] = match ? 1 : 2;
-            if (!match) return 0;
+            if (!match) {
+                aot_mapping_set_mod_verified(m, module, 2);
+                return 0;
+            }
         }
     }
+    aot_mapping_set_mod_verified(m, module, 1);
     return 1;
 }
 
@@ -2692,7 +2694,10 @@ static int aot_process_init(WasmProcess *self) {
 static void aot_process_destroy(WasmProcess *self) {
     if (aot.last_process == self) aot.last_process = NULL;
     self->space.watch = NULL;
-    for (size_t i = 0; i < self->aot_map_count; ++i) free(self->aot_maps[i].chunk_state);
+    for (size_t i = 0; i < self->aot_map_count; ++i) {
+        free(self->aot_maps[i].chunk_state);
+        free(self->aot_maps[i].mod_verified);
+    }
     free(self->aot_maps);
     free(self->jumps);
     free(self->retired_jumps);
@@ -2717,8 +2722,13 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
             else maps[i].lazy_chunks = 0;
             maps[i].chunk_state = dup;
         }
+        maps[i].mod_verified = NULL;
+        maps[i].mod_verified_cap = 0;
     }
-    for (size_t i = 0; i < self->aot_map_count; ++i) free(self->aot_maps[i].chunk_state);
+    for (size_t i = 0; i < self->aot_map_count; ++i) {
+        free(self->aot_maps[i].chunk_state);
+        free(self->aot_maps[i].mod_verified);
+    }
     free(self->aot_maps);
     self->aot_maps = maps;
     self->aot_map_count = self->aot_map_capacity = from->aot_map_count;
