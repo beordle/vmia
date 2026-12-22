@@ -48,6 +48,8 @@ typedef struct {
     CALayer *ca_wrapper;
     int rendered_frames;
     uint64_t last_cpu_hash;
+    uint64_t last_catalyst_hash;
+    CFTimeInterval last_catalyst_time;
 } VmiaWindowSlot;
 
 static VmiaWindowSlot g_slots[VMIA_MAX_WINDOWS];
@@ -116,6 +118,8 @@ static void vmia_release_slot(VmiaWindowSlot *slot) {
     slot->height = 0;
     slot->rendered_frames = 0;
     slot->last_cpu_hash = 0;
+    slot->last_catalyst_hash = 0;
+    slot->last_catalyst_time = 0.0;
 }
 
 static VmiaWindowSlot *vmia_find_or_alloc_slot(NSInteger win_num) {
@@ -178,6 +182,8 @@ static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph, 
     slot->scale = scale_int ? scale_int : 2u;
     slot->rendered_frames = 0;
     slot->last_cpu_hash = 0;
+    slot->last_catalyst_hash = 0;
+    slot->last_catalyst_time = 0.0;
     return YES;
 }
 
@@ -196,14 +202,20 @@ static CALayer *vmia_find_layer_host(CALayer *layer, Class hostCls, int depth) {
     return nil;
 }
 
+static uint64_t vmia_hash_sample(const uint8_t *buf, uint32_t bpr, uint32_t w, uint32_t h);
+
 // Composite Mac Catalyst UIWindowScene windows into a local CALayer placed at the
 // CALayerHost position inside UINSWindow, so CARenderer composites UIKit/SwiftUI
 // scene content underneath AppKit's Liquid Glass toolbar without remote WindowServer.
-static void vmia_update_catalyst_scene_overlay(CALayer *rootLayer, CGFloat lw, CGFloat lh,
+static void vmia_update_catalyst_scene_overlay(CALayer *rootLayer, VmiaWindowSlot *slot,
+                                               CGFloat lw, CGFloat lh,
                                                uint32_t pw, uint32_t ph) {
     Class uiAppCls = NSClassFromString(@"UIApplication");
     Class hostCls = NSClassFromString(@"CALayerHost");
-    if (!uiAppCls || !hostCls || !rootLayer || pw == 0 || ph == 0) return;
+    if (!uiAppCls || !hostCls || !rootLayer || !slot || pw == 0 || ph == 0) return;
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (slot->last_catalyst_time > 0.0 && (now - slot->last_catalyst_time) < 0.10) return;
 
     CALayer *host = vmia_find_layer_host(rootLayer, hostCls, 0);
     if (!host || !host.superlayer) return;
@@ -273,6 +285,15 @@ static void vmia_update_catalyst_scene_overlay(CALayer *rootLayer, CGFloat lw, C
         }
     }
     CGContextRestoreGState(cg);
+
+    slot->last_catalyst_time = now;
+    const uint8_t *px = (const uint8_t *)CGBitmapContextGetData(cg);
+    uint64_t h = px ? vmia_hash_sample(px, (uint32_t)bpr, pw, ph) : 0;
+    if (h != 0 && h == slot->last_catalyst_hash) {
+        CGContextRelease(cg);
+        return;
+    }
+    slot->last_catalyst_hash = h;
 
     CGImageRef img = CGBitmapContextCreateImage(cg);
     CGContextRelease(cg);
@@ -529,7 +550,7 @@ static void vmia_compositor_tick(void) {
                 if (rootView.layer) {
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
-                    vmia_update_catalyst_scene_overlay(rootView.layer, b.size.width, b.size.height, pw, ph);
+                    vmia_update_catalyst_scene_overlay(rootView.layer, slot, b.size.width, b.size.height, pw, ph);
                     [CATransaction commit];
                 }
                 if (!vmia_render_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
