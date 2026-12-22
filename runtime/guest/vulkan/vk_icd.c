@@ -2646,6 +2646,30 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                         cur += chunk;
                         rem -= chunk;
                     }
+                    mark_buf_gpu_dirty(q->dev, op->dst_id, op->dst_off, op->copy_size);
+                } else if (op->kind == 20) {
+                    uint32_t slot = op->gx & 0xFFFFu;
+                    uint32_t cnt = (op->gx >> 16) & 0xFFFFu;
+                    uint32_t flags = op->gy;
+                    uint32_t val_sz = (flags & 1u) ? 8u : 4u;
+                    uint32_t compact_str = (flags & 4u) ? (val_sz * 2u) : val_sz;
+                    uint32_t str = op->src_off ? (uint32_t)op->src_off : compact_str;
+                    for (uint32_t qi = 0; qi < cnt; ++qi) {
+                        uint32_t s = (slot + qi) & 1023u;
+                        uint64_t base_off = op->dst_off + (uint64_t)qi * (uint64_t)str;
+                        if (!g_query_written[s] && !(flags & 4u)) continue;
+                        uint64_t v = g_query_written[s] ? g_query_ts_val[s] : 0ull;
+                        uint64_t avail = g_query_written[s] ? 1ull : 0ull;
+                        uint32_t total_bytes = (flags & 4u) ? (val_sz * 2u) : val_sz;
+                        unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + total_bytes);
+                        if (!p) return VK_ERROR_DEVICE_LOST;
+                        vk_memcpy(p + 0, &op->dst_id, 4);
+                        vk_memcpy(p + 4, &total_bytes, 4);
+                        vk_memcpy(p + 8, &base_off, 8);
+                        vk_memcpy(p + 16, &v, val_sz);
+                        if (flags & 4u) vk_memcpy(p + 16 + val_sz, &avail, val_sz);
+                        mark_buf_gpu_dirty(q->dev, op->dst_id, base_off, total_bytes);
+                    }
                     for (VmiaBuffer *db = q->dev->buf_list; db; db = db->next) {
                         if (db->id != op->dst_id) continue;
                         VmiaMemory *dm = db->bound_mem;
@@ -5213,9 +5237,22 @@ static void vkCmdWriteTimestamp_impl(VmiaCmdBuf *cb, uint32_t stage, VkHandle64 
 static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize stride, uint32_t flags) {
     VmiaBuffer *dst = h64_to_ptr(dst_h);
     if (!cb || !dst || !cnt) return;
+    uint32_t slot = vk_query_slot(qp, first);
+    const VmiaQueryPool *qpool = (const VmiaQueryPool *)h64_to_ptr(qp);
+    int is_ts = (qpool && qpool->query_type == 2u) || g_query_is_ts[slot];
+    if (is_ts) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (!op) return;
+        op->kind = 20;
+        op->dst_id = dst->id;
+        op->dst_off = off;
+        op->src_off = stride;
+        op->gx = (slot & 0xFFFFu) | ((cnt & 0xFFFFu) << 16);
+        op->gy = flags;
+        return;
+    }
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op) return;
-    uint32_t slot = vk_query_slot(qp, first);
     op->kind = 12; // VK_OP_RESOLVE_IMAGE sentinel 0xFFFFFFFD: resolveQuerySet -> dst buffer
     op->src_id = 0xFFFFFFFDu;
     op->dst_id = dst->id;
