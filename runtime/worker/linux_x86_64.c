@@ -688,7 +688,8 @@ static int64_t blocking_until(KernelTask *task, long number, const uint64_t args
 }
 
 // futex: the host's own, under no lock of the process (core/syscall_table.c); the waits whose
-// timeout is an absolute time of CLOCK_MONOTONIC as blocking_until says.
+// timeout is an absolute time of CLOCK_MONOTONIC as blocking_until says. A wake or a requeue does
+// not sleep, so no signal ends it: with EINTR the guest would take a wake that was not made for done.
 static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     enum {
         WAIT = 0, REQUEUE = 3, CMP_REQUEUE = 4, WAKE_OP = 5, LOCK_PI = 6, WAIT_BITSET = 9, WAIT_REQUEUE_PI = 11,
@@ -703,6 +704,12 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     if (command == REQUEUE || command == CMP_REQUEUE || command == WAKE_OP || command == WAIT_REQUEUE_PI ||
         command == CMP_REQUEUE_PI)
         pointers |= 1u << 4;
+    if (command != WAIT && command != LOCK_PI && command != WAIT_BITSET && command != WAIT_REQUEUE_PI && command != LOCK_PI2) {
+        uint64_t host_args[6];
+        host_arguments(task->process->memory, args, pointers, host_args);
+        long result = syscall(SYS_futex, host_args[0], host_args[1], host_args[2], host_args[3], host_args[4], host_args[5]);
+        return result < 0 ? -errno : result;
+    }
     int absolute = command == WAIT_BITSET || command == WAIT_REQUEUE_PI || command == LOCK_PI2;
     if (!absolute || (args[1] & CLOCK_REALTIME_FLAG)) return blocking_pointers(task, SYS_futex, args, pointers);
     return blocking_until(task, SYS_futex, args, pointers, 3, KERNEL_CLOCK_MONOTONIC);

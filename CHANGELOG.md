@@ -372,6 +372,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A signal no longer makes `futex` wakes and requeues fail with `EINTR` on Linux x86-64: the wake was
+  not made, and its caller took it for done. An Android instance's zygote waited for good for one of
+  its own threads when a process of its ended just then, and no application started any more.
 - Closing a descriptor of `/dev/binder` sends the process's threads back from their reads, as Linux
   does. `am instrument` in an Android instance finished its work and then never exited.
 - The output of `vmia exec` ends when its process does. A process the instance's first process forked
