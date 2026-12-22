@@ -134,6 +134,8 @@ HIDDEN void arm_return(void);
 
 HIDDEN uint64_t arm_load(const volatile uint64_t *from) { return *from; }
 
+HIDDEN void arm_store(volatile uint32_t *to, uint32_t value) { *to = value; }
+
 // Spins until *stop is not 0, then reads one byte of `fd` when it is not negative: what read returned.
 HIDDEN long arm_spin(const volatile uint32_t *stop, int fd, char *byte) {
     while (!*stop) {}
@@ -160,6 +162,7 @@ __asm__(".section .head,\"a\"\n"
         "    .quad arm_tls - isa_head\n"
         "    .quad arm_load - isa_head\n"
         "    .quad arm_spin - isa_head\n"
+        "    .quad arm_store - isa_head\n"
         ".text\n");
 #else
 #include <stdio.h>

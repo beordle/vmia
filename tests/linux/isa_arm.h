@@ -20,6 +20,7 @@ enum {
     ARM_TLS,
     ARM_LOAD,
     ARM_SPIN,
+    ARM_STORE,
     ARM_COUNT,
 };
 

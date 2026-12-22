@@ -424,6 +424,25 @@ static void test_fault(void) {
           sigaction(SIGTRAP, &old[2], NULL) == 0);
 }
 
+// AArch64 code changes x86-64 code that has run, in a page both may write: the x86-64 engine watches
+// the writes to a writable page it translated from, whoever makes them, so the next call runs the new
+// code.
+static void test_write_code(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *x86 = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(x86 != MAP_FAILED);
+    static const unsigned char body[] = {0xb8, 0, 0, 0, 0, 0xc3}; // mov eax, imm32; ret
+    memcpy(x86 + 3, body, sizeof(body)); // the immediate is a word of its own, at 4
+    int (*returns)(void);
+    void *entry = x86 + 3;
+    memcpy(&returns, &entry, sizeof(returns));
+    for (uint32_t value = 1; value <= 20; ++value) {
+        arm_call(ARM_STORE, (uint64_t)(uintptr_t)(x86 + 4), value, 0, 0, 0, 0, 0, 0);
+        for (int i = 0; i < 200; ++i) CHECK(returns() == (int)value);
+    }
+    CHECK(munmap(x86, page) == 0);
+}
+
 // A signal that arrives while the thread runs AArch64 code is the x86-64 handler's: the run returns
 // (VMIA_ISA_EXIT_SIGNAL), the handler runs on the thread's x86-64 state, and the same structure
 // run again goes on where the code was.
@@ -646,6 +665,7 @@ int main(int argc, char **argv) {
     test_forward();
     test_nest();
     test_fault();
+    test_write_code();
     test_signal();
     test_code_change();
     test_threads();
