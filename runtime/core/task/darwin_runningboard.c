@@ -40,7 +40,7 @@ static _Atomic uint64_t g_rbs_assertion_seq = 1u;
 
 static void rbs_write_process_handle(DarwinXpcWriter *xw, const char *key,
                                      int32_t pid, uint32_t uid, const char *comm,
-                                     const char *bundle_id) {
+                                     const char *bundle_id, uint32_t platform) {
     char desc[96];
     snprintf(desc, sizeof(desc), "anon<%s>(%u)", (comm && comm[0]) ? comm : "process", uid);
 
@@ -56,12 +56,24 @@ static void rbs_write_process_handle(DarwinXpcWriter *xw, const char *key,
     darwin_xpc_end_container(xw, at_off, 1u);
 
     darwin_xpc_write_key(xw, "_identity");
-    size_t id_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 4u);
-    darwin_xpc_write_kv_str(xw, "bsx_class", "RBSOpaqueProcessIdentity");
-    darwin_xpc_write_kv_i64(xw, "_pid", (int64_t)pid);
-    darwin_xpc_write_kv_i64(xw, "_auid", (int64_t)uid);
-    darwin_xpc_write_kv_str(xw, "_description", desc);
-    darwin_xpc_end_container(xw, id_off, 4u);
+    if (bundle_id && bundle_id[0]) {
+        char job_label[160];
+        snprintf(job_label, sizeof(job_label), "application.%s.1", bundle_id);
+        size_t id_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 5u);
+        darwin_xpc_write_kv_str(xw, "bsx_class", "RBSMacAppProcessIdentity");
+        darwin_xpc_write_kv_i64(xw, "_platform", (int64_t)(platform ? platform : 1u));
+        darwin_xpc_write_kv_i64(xw, "_auid", (int64_t)uid);
+        darwin_xpc_write_kv_str(xw, "_applicationJobLabel", job_label);
+        darwin_xpc_write_kv_str(xw, "_embeddedApplicationIdentifier", bundle_id);
+        darwin_xpc_end_container(xw, id_off, 5u);
+    } else {
+        size_t id_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 4u);
+        darwin_xpc_write_kv_str(xw, "bsx_class", "RBSOpaqueProcessIdentity");
+        darwin_xpc_write_kv_i64(xw, "_pid", (int64_t)pid);
+        darwin_xpc_write_kv_i64(xw, "_auid", (int64_t)uid);
+        darwin_xpc_write_kv_str(xw, "_description", desc);
+        darwin_xpc_end_container(xw, id_off, 4u);
+    }
 
     darwin_xpc_write_key(xw, "_bundle");
     if (bundle_id && bundle_id[0]) {
@@ -78,16 +90,35 @@ static void rbs_write_process_handle(DarwinXpcWriter *xw, const char *key,
     darwin_xpc_end_container(xw, h_off, 6u);
 }
 
-static void rbs_lookup_bundle_id(KernelTask *task, int32_t target_pid, char *out, size_t cap) {
-    out[0] = '\0';
+static void rbs_lookup_process_info(KernelTask *task, int32_t target_pid,
+                                    char *bundle_out, size_t bundle_cap,
+                                    char *comm_out, size_t comm_cap,
+                                    uint32_t *platform_out, uint32_t *pidver_out) {
+    bundle_out[0] = '\0';
+    comm_out[0] = '\0';
+    if (platform_out) *platform_out = 1u;
+    if (pidver_out) *pidver_out = target_pid > 0 ? kernel_darwin_pid_version((uint32_t)target_pid) : 0u;
     if (!task || !task->process || target_pid <= 0) return;
+    KernelProcessTable *ptable = kernel_cred_table(task->process);
     KernelDarwinEntitlements ent = {0};
-    if (kernel_ptable_darwin_signature(kernel_cred_table(task->process), target_pid,
-                                       task->process->pid, 0, NULL, &ent,
+    if (kernel_ptable_darwin_signature(ptable, task->process->pid, target_pid,
+                                       0, NULL, &ent,
                                        KERNEL_DARWIN_SIGNING_METADATA) == 0 &&
         ent.identity[0]) {
-        snprintf(out, cap, "%s", ent.identity);
+        snprintf(bundle_out, bundle_cap, "%s", ent.identity);
     }
+    KernelPidRecord rec = {0};
+    if (ptable && kernel_ptable_get(ptable, target_pid, &rec) == 0) {
+        if (rec.comm[0]) snprintf(comm_out, comm_cap, "%s", rec.comm);
+        if (platform_out && rec.darwin_build_platform) *platform_out = rec.darwin_build_platform;
+        if (pidver_out) *pidver_out = kernel_darwin_process_version(&rec);
+    }
+    if (!comm_out[0] && task->comm[0]) snprintf(comm_out, comm_cap, "%s", task->comm);
+}
+
+static void rbs_lookup_bundle_id(KernelTask *task, int32_t target_pid, char *out, size_t cap) {
+    char comm_tmp[64];
+    rbs_lookup_process_info(task, target_pid, out, cap, comm_tmp, sizeof(comm_tmp), NULL, NULL);
 }
 
 static void rbs_write_audit_archive(DarwinXpcWriter *xw, const uint32_t audit[8]) {
@@ -95,6 +126,73 @@ static void rbs_write_audit_archive(DarwinXpcWriter *xw, const uint32_t audit[8]
     memcpy(archive, kRbsAuditTokenArchive, sizeof(archive));
     memcpy(archive + RBS_AUDIT_TOKEN_ARCHIVE_OFFSET, audit, 32u);
     darwin_xpc_write_kv_data(xw, "bsx_archive", archive, sizeof(archive));
+}
+
+static int rbs_buf_contains(const unsigned char *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= len; ++i) {
+        if (memcmp(buf + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rbs_extract_pid_from_data(const unsigned char *buf, size_t len, int32_t *out_pid) {
+    if (!buf || !out_pid) return 0;
+    if (len == 32u) {
+        uint32_t p = darwin_xpc_rd_u32(buf + 20u);
+        if (p > 0u && p < 0x100000u) {
+            *out_pid = (int32_t)p;
+            return 1;
+        }
+        return 0;
+    }
+    // NSKeyedArchiver bplist00 encoding of BSAuditToken: 32-byte NSData marker 0x4f 0x10 0x20.
+    if (len >= 48u && memcmp(buf, "bplist00", 8u) == 0 &&
+        (rbs_buf_contains(buf, len, "AuditToken") || rbs_buf_contains(buf, len, "auditToken"))) {
+        for (size_t i = 8u; i + 35u <= len; ++i) {
+            if (buf[i] == 0x4fu && buf[i + 1u] == 0x10u && buf[i + 2u] == 0x20u) {
+                uint32_t p = darwin_xpc_rd_u32(buf + i + 3u + 20u);
+                if (p > 0u && p < 0x100000u) {
+                    *out_pid = (int32_t)p;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int rbs_find_pid_in_dict(const unsigned char *data, size_t end, size_t *pos,
+                                int depth, int32_t *out_pid);
+
+static int rbs_find_pid_in_array(const unsigned char *data, size_t end, size_t *pos,
+                                 int depth, int32_t *out_pid) {
+    if (depth > 8 || *pos + 12u > end) return 0;
+    if (darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_ARRAY) return 0;
+    uint32_t byte_len = darwin_xpc_rd_u32(data + *pos + 4u);
+    uint32_t count = darwin_xpc_rd_u32(data + *pos + 8u);
+    if (byte_len < 4u || *pos + 8u + byte_len > end) return 0;
+    size_t arr_end = *pos + 8u + byte_len;
+    size_t cur = *pos + 12u;
+    int found = 0;
+    for (uint32_t i = 0; i < count && cur + 4u <= arr_end; ++i) {
+        uint32_t vtype = darwin_xpc_rd_u32(data + cur);
+        if (vtype == DARWIN_XPC_DICTIONARY) {
+            if (rbs_find_pid_in_dict(data, arr_end, &cur, depth + 1, out_pid)) found = 1;
+        } else if (vtype == DARWIN_XPC_ARRAY) {
+            if (rbs_find_pid_in_array(data, arr_end, &cur, depth + 1, out_pid)) found = 1;
+        } else if (vtype == DARWIN_XPC_DATA) {
+            const unsigned char *ptr = NULL;
+            size_t dlen = 0;
+            if (!darwin_xpc_read_data(data, arr_end, &cur, &ptr, &dlen)) break;
+            if (!found && rbs_extract_pid_from_data(ptr, dlen, out_pid)) found = 1;
+        } else {
+            if (!darwin_xpc_skip_value(data, arr_end, &cur, depth + 1)) break;
+        }
+    }
+    *pos = arr_end;
+    return found;
 }
 
 static int rbs_find_pid_in_dict(const unsigned char *data, size_t end, size_t *pos,
@@ -124,8 +222,15 @@ static int rbs_find_pid_in_dict(const unsigned char *data, size_t end, size_t *p
             } else {
                 break;
             }
+        } else if (vtype == DARWIN_XPC_DATA) {
+            const unsigned char *ptr = NULL;
+            size_t dlen = 0;
+            if (!darwin_xpc_read_data(data, dict_end, &cur, &ptr, &dlen)) break;
+            if (!found && rbs_extract_pid_from_data(ptr, dlen, out_pid)) found = 1;
         } else if (vtype == DARWIN_XPC_DICTIONARY) {
             if (rbs_find_pid_in_dict(data, dict_end, &cur, depth + 1, out_pid)) found = 1;
+        } else if (vtype == DARWIN_XPC_ARRAY) {
+            if (rbs_find_pid_in_array(data, dict_end, &cur, depth + 1, out_pid)) found = 1;
         } else {
             if (!darwin_xpc_skip_value(data, dict_end, &cur, depth + 1)) break;
         }
@@ -145,6 +250,7 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
     char selector[128] = {0};
     uint64_t arg0_u64 = 0;
     int32_t arg0_pid = 0;
+    int32_t archive_pid = 0;
     for (uint32_t i = 0; i < count; i++) {
         const char *key = darwin_xpc_read_key(data, end, &pos);
         if (!key) break;
@@ -159,11 +265,24 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         } else if (strcmp(key, "rbs_argument_0") == 0 && pos + 4 <= end &&
                    darwin_xpc_rd_u32(data + pos) == DARWIN_XPC_DICTIONARY) {
             (void)rbs_find_pid_in_dict(data, end, &pos, 0, &arg0_pid);
+        } else if (strcmp(key, "rbs_argument_0") == 0 && pos + 4 <= end &&
+                   darwin_xpc_rd_u32(data + pos) == DARWIN_XPC_DATA) {
+            const unsigned char *ptr = NULL;
+            size_t dlen = 0;
+            if (!darwin_xpc_read_data(data, end, &pos, &ptr, &dlen)) break;
+            (void)rbs_extract_pid_from_data(ptr, dlen, &arg0_pid);
+        } else if (strcmp(key, "bsx_archive") == 0 && pos + 4 <= end &&
+                   darwin_xpc_rd_u32(data + pos) == DARWIN_XPC_DATA) {
+            const unsigned char *ptr = NULL;
+            size_t dlen = 0;
+            if (!darwin_xpc_read_data(data, end, &pos, &ptr, &dlen)) break;
+            (void)rbs_extract_pid_from_data(ptr, dlen, &archive_pid);
         } else {
             if (!darwin_xpc_skip_value(data, end, &pos, 0))
                 break;
         }
     }
+    if (arg0_pid <= 0 && archive_pid > 0) arg0_pid = archive_pid;
 
     if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
         darwin->service_trace_enabled()) {
@@ -184,33 +303,55 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
     darwin_audit_token(task, audit);
     int32_t caller_pid = (int32_t)audit[5];
     uint32_t caller_uid = audit[1];
-    const char *comm = (task && task->comm[0]) ? task->comm : "process";
 
     DarwinXpcWriter xw = {.buf = (unsigned char *)out_buf, .cap = out_cap};
     darwin_xpc_write_header(&xw);
 
     if (strncmp(selector, "handshake", 9) == 0) {
-        char bundle_id[128];
-        rbs_lookup_bundle_id(task, caller_pid, bundle_id, sizeof(bundle_id));
+        char bundle_id[128], target_comm[64];
+        uint32_t platform = 1u, target_pidver = audit[7];
+        rbs_lookup_process_info(task, caller_pid, bundle_id, sizeof(bundle_id), target_comm, sizeof(target_comm), &platform, &target_pidver);
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
         rbs_write_audit_archive(&xw, audit);
         darwin_xpc_write_key(&xw, "return-value");
         size_t resp = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
         darwin_xpc_write_kv_str(&xw, "bsx_class", "RBSHandshakeResponse");
-        rbs_write_process_handle(&xw, "_handle", caller_pid, caller_uid, comm, bundle_id);
+        rbs_write_process_handle(&xw, "_handle", caller_pid, caller_uid, target_comm, bundle_id, platform);
         darwin_xpc_end_container(&xw, resp, 2u);
         darwin_xpc_end_container(&xw, root, 2u);
-    } else if (strncmp(selector, "handleFor", 9) == 0) {
+    } else if (strncmp(selector, "handleFor", 9) == 0 ||
+               strncmp(selector, "lookupHandleFor", 15) == 0) {
         int32_t target_pid = arg0_pid > 0 ? arg0_pid : caller_pid;
         if (arg0_u64 > 0 && (arg0_u64 & 0xffffffffu) > 0 && (arg0_u64 & 0xffffffffu) < 0x100000u)
             target_pid = (int32_t)(arg0_u64 & 0xffffffffu);
-        char bundle_id[128];
-        rbs_lookup_bundle_id(task, target_pid, bundle_id, sizeof(bundle_id));
+        char bundle_id[128], target_comm[64];
+        uint32_t platform = 1u, target_pidver = audit[7];
+        rbs_lookup_process_info(task, target_pid, bundle_id, sizeof(bundle_id), target_comm, sizeof(target_comm), &platform, &target_pidver);
         audit[5] = (uint32_t)target_pid;
+        audit[7] = target_pidver;
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
         rbs_write_audit_archive(&xw, audit);
-        rbs_write_process_handle(&xw, "return-value", target_pid, caller_uid, comm, bundle_id);
+        rbs_write_process_handle(&xw, "return-value", target_pid, caller_uid, target_comm, bundle_id, platform);
         darwin_xpc_end_container(&xw, root, 2u);
+    } else if (strncmp(selector, "executeLaunchRequest", 20) == 0) {
+        int32_t target_pid = arg0_pid > 0 ? arg0_pid : caller_pid;
+        char bundle_id[128], target_comm[64];
+        uint32_t platform = 1u, target_pidver = audit[7];
+        rbs_lookup_process_info(task, target_pid, bundle_id, sizeof(bundle_id), target_comm, sizeof(target_comm), &platform, &target_pidver);
+        audit[5] = (uint32_t)target_pid;
+        audit[7] = target_pidver;
+        uint64_t seq = atomic_fetch_add_explicit(&g_rbs_assertion_seq, 1u, memory_order_relaxed);
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+        rbs_write_audit_archive(&xw, audit);
+        rbs_write_process_handle(&xw, "return-value", target_pid, caller_uid, target_comm, bundle_id, platform);
+        darwin_xpc_write_key(&xw, "assertion-identifier");
+        size_t aid = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 4u);
+        darwin_xpc_write_kv_str(&xw, "bsx_class", "RBSAssertionIdentifier");
+        darwin_xpc_write_kv_i64(&xw, "serverPid", 1);
+        darwin_xpc_write_kv_i64(&xw, "clientPid", (int64_t)caller_pid);
+        darwin_xpc_write_kv_u64(&xw, "count", seq);
+        darwin_xpc_end_container(&xw, aid, 4u);
+        darwin_xpc_end_container(&xw, root, 3u);
     } else if (strncmp(selector, "acquireAssertion", 16) == 0) {
         uint64_t seq = atomic_fetch_add_explicit(&g_rbs_assertion_seq, 1u, memory_order_relaxed);
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
@@ -224,9 +365,11 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         darwin_xpc_end_container(&xw, root, 1u);
     } else if (strncmp(selector, "statesForPredicate", 18) == 0) {
         int32_t target_pid = arg0_pid > 0 ? arg0_pid : caller_pid;
-        char bundle_id[128];
-        rbs_lookup_bundle_id(task, target_pid, bundle_id, sizeof(bundle_id));
+        char bundle_id[128], target_comm[64];
+        uint32_t platform = 1u, target_pidver = audit[7];
+        rbs_lookup_process_info(task, target_pid, bundle_id, sizeof(bundle_id), target_comm, sizeof(target_comm), &platform, &target_pidver);
         audit[5] = (uint32_t)target_pid;
+        audit[7] = target_pidver;
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
         rbs_write_audit_archive(&xw, audit);
         darwin_xpc_write_key(&xw, "return-value");
@@ -234,14 +377,15 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         size_t st = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
         darwin_xpc_write_kv_str(&xw, "bsx_class", "RBSProcessState");
         darwin_xpc_write_key(&xw, "_codedState");
-        size_t cs = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 6u);
+        size_t cs = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 7u);
+        rbs_write_audit_archive(&xw, audit);
         darwin_xpc_write_kv_i64(&xw, "_debugState", 1);
         darwin_xpc_write_kv_i64(&xw, "_cpuRole", 1);
         darwin_xpc_write_kv_i64(&xw, "_terminationResistance", 20);
         darwin_xpc_write_kv_i64(&xw, "_taskState", 4); // RBSProcessTaskStateRunning
         darwin_xpc_write_kv_i64(&xw, "_appNapState", 501);
-        rbs_write_process_handle(&xw, "_process", target_pid, caller_uid, comm, bundle_id);
-        darwin_xpc_end_container(&xw, cs, 6u);
+        rbs_write_process_handle(&xw, "_process", target_pid, caller_uid, target_comm, bundle_id, platform);
+        darwin_xpc_end_container(&xw, cs, 7u);
         darwin_xpc_end_container(&xw, st, 2u);
         darwin_xpc_end_container(&xw, arr, 1u);
         darwin_xpc_end_container(&xw, root, 2u);

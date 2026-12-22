@@ -1946,6 +1946,20 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = darwin_map_shared_cache(task, darwin, call.args);
         break;
     case 336: result.value = darwin_proc_info(task, call.args); break;
+    case 545: { // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize)
+        enum { PIF_COMPARE_IDVERSION = 1u };
+        if (args[3] & PIF_COMPARE_IDVERSION) {
+            KernelProcessTable *ptable = kernel_cred_table(task->process);
+            if (!args[1] || args[1] > INT32_MAX ||
+                darwin_process_version(ptable, (int32_t)args[1]) != (uint32_t)args[4]) {
+                result.value = -LINUX_ESRCH;
+                break;
+            }
+        }
+        uint64_t mapped[6] = {args[0], args[1], args[2], args[5], args[6], args[7]};
+        result.value = darwin_proc_info(task, mapped);
+        break;
+    }
     case 338: case 339: case 340: case 469: case 470:
         result.value = darwin_stat(task, memory, call.args, number);
         break;

@@ -974,7 +974,7 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
     for (size_t i = 0; i < sizeof(state->xpc_launched) / sizeof(state->xpc_launched[0]); ++i) {
         if (state->xpc_launched[i].name[0] && strcmp(state->xpc_launched[i].name, name) == 0) {
             if (now_ns >= state->xpc_launched[i].launched_ns &&
-                now_ns - state->xpc_launched[i].launched_ns < UINT64_C(30000000000)) {
+                now_ns - state->xpc_launched[i].launched_ns < UINT64_C(120000000000)) {
                 already_launching = 1;
             }
             slot = i;
@@ -1092,7 +1092,13 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
                     .file_count = 3,
                     .files = actions,
                 };
+                int32_t parent_pid = task->process->pid;
                 int64_t spawn_rc = darwin->spawn(task, &req);
+                if (task->process->pid != parent_pid) {
+                    // Newly-exec'd child process: do not unmap parent's scratch page,
+                    // wait on parent's check-in loop, or release parent's launch lock.
+                    return 0;
+                }
                 if (spawn_rc != 0 && darwin->trace_stderr && darwin->service_trace_enabled &&
                     darwin->service_trace_enabled()) {
                     char sb[256];
@@ -1106,11 +1112,11 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
         }
     }
 
-    // Wait up to 30 seconds for the spawned service to check in (returns immediately once ready).
+    // Wait up to 90 seconds for the spawned service to check in (returns immediately once ready).
     uint32_t channel = 0;
     KernelThreadBlocker wait;
     kernel_blocker_init(&wait);
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    for (int attempt = 0; attempt < 9000; ++attempt) {
         channel = kernel_channel_lookup(channels, name);
         if (channel) break;
         int64_t t = kernel_clock_monotonic_ns();
@@ -1168,6 +1174,16 @@ static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHo
         }
     }
     if (!exec_path || !task->process->files) return 0;
+    // Never wait for or spawn a daemon from inside that same daemon executable
+    // (e.g. UIKitSystem probing com.apple.frontboard.systemappservices before check_in).
+    KernelProcessTable *ptable = kernel_cred_table(task->process);
+    char caller_exe[DARWIN_PATH_MAX] = {0};
+    if (ptable &&
+        kernel_ptable_darwin_pidpath(ptable, task->process->pid, task->process->pid,
+                                     caller_exe, sizeof(caller_exe)) == 0 &&
+        strcmp(caller_exe, exec_path) == 0) {
+        return 0;
+    }
     char stat_path[KERNEL_PATH_MAX];
     if (snprintf(stat_path, sizeof(stat_path), "%s", exec_path) >= (int)sizeof(stat_path))
         return 0;
@@ -1356,11 +1372,13 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
     if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
         channels && darwin && darwin->spawn) {
         uint32_t reply_name = reply->name;
+        int32_t caller_pid = task->process->pid;
         uint32_t launched_ch = 0;
         if (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP)
             launched_ch = darwin_xpc_bundle_try_launch(task, darwin, table, channels, pid, name);
-        if (!launched_ch)
+        if (!launched_ch && task->process->pid == caller_pid)
             launched_ch = darwin_rootfs_daemon_try_launch(task, darwin, channels, name);
+        if (task->process->pid != caller_pid) return 0;
         reply = darwin_port(state, reply_name);
         if (!reply || reply->kind != DARWIN_PORT_RECEIVE) return DARWIN_KERN_INVALID_RIGHT;
         if (launched_ch) {
