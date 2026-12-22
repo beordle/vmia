@@ -2114,8 +2114,16 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     // Reopening a core pipe or PTY by path cannot reconstruct its queue/termios, even when devfs/tmpfs names it.
     int of_tmpfs = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags);
     const KernelTmpFs *named = of_tmpfs ? kernel_snapshot_tmpfs_named(save->files, tmpfs) : NULL;
-    int supplied_tmpfs = named && kernel_tmpfs_supplied(named);
-    int by_object = (of_tmpfs && !supplied_tmpfs) || kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
+    // A descriptor of the GPU's drivers is refused: reopening it by its path on restore did not
+    // give the restored process its descriptor back (check H), so a snapshot does not hold one.
+    // dlopen keeps only the mapping, which the memory plan holds as private memory.
+    if (named && kernel_tmpfs_supplied(named)) {
+        snapshot_cancel(out);
+        return FAIL(save, -LINUX_ENOTSUP,
+                    "descriptor %d is a file of %s, which the runtime supplies with the GPU and a snapshot does not hold",
+                    fd, tmpfs);
+    }
+    int by_object = of_tmpfs || kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
     int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
                           : put_path_file(save, out, file);
     bool darwin_proc = save->process &&

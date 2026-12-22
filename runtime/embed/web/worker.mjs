@@ -513,7 +513,6 @@ onmessage = async ({data}) => {
       ioActivity: info => postMessage({type: 'io', ...info}),
     };
     const audio = data.audio ? ['--audio'] : [];
-    if (data.load) return await loadSnapshot(data, wasm, output, [...egressOf(data), ...sourceOf(data)]);
     const isDesktop = Array.isArray(data.gui) && data.gui.length > 0;
     let gpuBackend = '';
     let overlayScreen = null;
@@ -545,6 +544,9 @@ onmessage = async ({data}) => {
       }
     }
     const gpu = !data.gpu ? ['--no-gpu'] : (output.gl || data.gpu !== 'auto') ? ['--gpu'] : [];
+    // A loaded session has the GPU and audio a started one has (core/snapshot/snapshot.c reopens a
+    // driver file it held by its path, under the drivers' mount only --gpu makes).
+    if (data.load) return await loadSnapshot(data, wasm, output, [...gpu, ...audio, ...egressOf(data), ...sourceOf(data)]);
     let guiOverlayArgs = [];
     if (overlayScreen) {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
