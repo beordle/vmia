@@ -124,9 +124,101 @@ const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
 // round nor raise a flag when FZ is clear (no input is flushed): they need no FPSR.IXC.
 enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPSR_IXC = 0x10u };
 
+// The scalar floating point a back end may run itself (Arm ARM, "Floating-point data-processing
+// (1 source)", "(2 source)", "(3 source)", "Conversion between floating-point and integer"), single
+// and double precision: FMADD, FMSUB, FNMADD, FNMSUB; FMUL, FDIV, FADD, FSUB, FNMUL, FMAX, FMIN,
+// FMAXNM, FMINNM; FSQRT, FRINTN, FRINTP, FRINTM, FRINTZ, FRINTA, FRINTX, FRINTI; FCVT{N,P,M,Z,A}{S,U}
+// to a W or X register, UCVTF from an X register. (lift.c lowers some of these words to IR itself
+// and never calls the helper for them: FMUL, FDIV, FADD, FSUB, FSQRT, FCVTZS; they reach here from
+// AArch32's VFP, arch/aarch32/vfp.c. It lowers SCVTF and UCVTF from a W register too, which are
+// therefore not described.) Lane 0 of Vd is the result and the rest of Vd is zero (zero_rest).
+// What rounds under FPCR needs its defaults and FPSR.IXC already set, as the vector forms do, or
+// a result that is exact (exact_ok). What rounds as its own word says (FRINTN and the rest but FRINTX and FRINTI;
+// the conversions to an integer) does not read RMode, and raises nothing for a number but, the
+// conversions, an inexact: only FZ must be clear (a flushed operand is another value, and IDC).
+// FRINTX is FRINTI with the inexact raised: FPSR.IXC must be set already. A back end's own guard
+// sends NaNs, and results that raise another flag, to the helper.
+static int scalar_fp_call(uint32_t insn, IrSimdCall *out) {
+    enum { FPCR_ROUNDS = 0x00c00000u }; // RMode
+    unsigned ftype = (insn >> 22) & 3u, rm = (insn >> 16) & 31u, rn = (insn >> 5) & 31u, rd = insn & 31u;
+    if (ftype > 1u) return 0; // half precision: not in the model
+    IrSimdCall v = {.dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn), .src = AARCH64_SLOT_VREG(rm),
+                    .control = AARCH64_SLOT_FPCR, .mask = FPCR_DEFAULTS, .expected = 0,
+                    .scalar = 1, .zero_rest = 1, .lane64 = (uint8_t)ftype};
+    int rounds = 1;
+    if ((insn & 0xff000000u) == 0x1f000000u) { // 3 source: Vd = +-Va +- Vn * Vm, fused
+        static const uint8_t kinds[4] = {0, 2, 3, 1}; // FMADD, FMSUB, FNMADD, FNMSUB (o1:o0)
+        v.op = IR_SIMD_FMA;
+        v.fma_order = 2;
+        v.fma_kind = kinds[((insn >> 20) & 2u) | ((insn >> 15) & 1u)];
+        v.mask_reg = AARCH64_SLOT_VREG(rn);
+        v.lhs = AARCH64_SLOT_VREG((insn >> 10) & 31u);
+    } else if ((insn & 0xff200c00u) == 0x1e200800u) { // 2 source
+        unsigned opcode = (insn >> 12) & 0xfu;
+        static const IrSimdOp ops[9] = {IR_SIMD_MUL, IR_SIMD_DIV, IR_SIMD_ADD, IR_SIMD_SUB, IR_SIMD_MAX,
+                                        IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_MIN, IR_SIMD_MUL};
+        if (opcode > 8u) return 0;
+        v.op = ops[opcode];
+        v.negate = opcode == 8u; // FNMUL
+        if (opcode >= 4u && opcode <= 7u) { // of numbers FMAXNM and FMINNM are FMAX and FMIN
+            v.signed_zero = 1;
+            v.mask = FPCR_FZ;
+            rounds = 0;
+        }
+    } else if ((insn & 0xff207c00u) == 0x1e204000u) { // 1 source
+        unsigned opcode = (insn >> 15) & 0x3fu;
+        v.src = v.lhs;
+        v.lhs = v.dst;
+        if (opcode == 3u) {
+            v.op = IR_SIMD_SQRT;
+        } else if (opcode >= 8u && opcode <= 15u && opcode != 13u) {
+            static const uint8_t modes[8] = {IR_ROUND_NEAREST_EVEN, IR_ROUND_UP, IR_ROUND_DOWN, IR_ROUND_ZERO,
+                                             IR_ROUND_NEAREST_AWAY, 0, IR_ROUND_NEAREST_EVEN, IR_ROUND_NEAREST_EVEN};
+            v.op = IR_SIMD_ROUND;
+            v.round_mode = modes[opcode - 8u];
+            v.mask = opcode >= 14u ? FPCR_FZ | FPCR_ROUNDS : FPCR_FZ; // FRINTX, FRINTI: FPCR's mode
+            rounds = opcode == 14u;
+        } else {
+            return 0;
+        }
+    } else if ((insn & 0x7f20fc00u) == 0x1e200000u) { // conversion between floating point and integer
+        unsigned sf = insn >> 31, rmode = (insn >> 19) & 3u, opcode = (insn >> 16) & 7u;
+        if (rd == 31u || rn == 31u) return 0; // the zero register has no slot
+        v.int64 = (uint8_t)sf;
+        v.int_unsigned = (uint8_t)(opcode & 1u);
+        if (opcode <= 1u || (rmode == 0u && (opcode == 4u || opcode == 5u))) { // FCVT{N,P,M,Z}{S,U}, FCVTA{S,U}
+            static const uint8_t modes[4] = {IR_ROUND_NEAREST_EVEN, IR_ROUND_UP, IR_ROUND_DOWN, IR_ROUND_ZERO};
+            v.op = IR_SIMD_TO_INT;
+            v.round_mode = opcode >= 4u ? IR_ROUND_NEAREST_AWAY : modes[rmode];
+            v.truncate = v.round_mode == IR_ROUND_ZERO;
+            v.dst = AARCH64_SLOT_X(rd);
+            v.src = v.lhs;
+            v.lhs = v.dst;
+            v.mask = FPCR_FZ;
+        } else if (rmode == 0u && opcode == 3u && sf) { // UCVTF from an X register
+            v.op = IR_SIMD_FROM_INT;
+            v.src = AARCH64_SLOT_X(rn);
+            v.lhs = v.dst;
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    if (rounds) {
+        v.control2 = AARCH64_SLOT_FPSR;
+        v.mask2 = FPSR_IXC;
+        v.expected2 = FPSR_IXC;
+        v.exact_ok = 1; // an exact result raises nothing either
+    }
+    *out = v;
+    return 1;
+}
+
 int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
     (void)b;
     (void)c;
+    if (id == AARCH64_HELPER_FP_OP) return scalar_fp_call((uint32_t)a, out);
     if (id != AARCH64_HELPER_SIMD_OP) return 0;
     uint32_t insn = (uint32_t)a;
     unsigned q = (insn >> 30) & 1u, u = (insn >> 29) & 1u, hi = (insn >> 23) & 1u, sz = (insn >> 22) & 1u;

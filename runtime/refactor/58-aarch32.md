@@ -176,7 +176,9 @@ A32 的字（NEON 数据处理 `0xf2000000 | hw1 第 12 位 << 24 | (hw1 & 0xff)
 **不另写语义。** 3.1 节的映射下，一条 AArch32 指令就是一个或几个 AArch64 字：
 - VFP 的运算把操作数（S 是 D0–D15 的 32 位元素，S32 以上照 qemu 是 D16 的低字；D 是 V(n) 的一半）放进
   临时寄存器 V16–V20，让 `aarch64_helper_fp_op`（`advsimd.c` 的标量浮点，看 FPCR，FPCR 就存着 FPSCR 的
-  控制位）执行对应的 AArch64 字，再把结果放回去；搬动、VABS/VNEG/VSEL 这类只动位的是 IR。
+  控制位）执行对应的 AArch64 字，再把结果放回去；搬动、VABS/VNEG/VSEL 这类只动位的是 IR。这个调用
+  在 x86-64 宿主上由发射器在守卫下换成宿主的标量指令（`simd_call` 把字原样交给 AArch64 的描述，
+  56-host-emit.md 第 7 节"标量浮点"；比较、取反和半精度转换仍是调用）。
 - NEON 的运算是 AdvSIMD 的字，Q 操作数就地用 V(n)，D 操作数先放进临时寄存器；经 `AARCH32_HELPER_NEON`
   执行：它把 FPCR 换成"标准 FPSCR 值"（FZ、DN、就近舍入，保留 AHP 和 FZ16）跑 `aarch64_advsimd_exec`，
   再换回来，所以 NEON 不看 FPSCR 的控制位，累积标志照常记下。

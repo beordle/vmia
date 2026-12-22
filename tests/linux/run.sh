@@ -3701,7 +3701,8 @@ expect_line irjit-exec-a32-a64 stdout 'child status 0'
 # sets of inputs under the FPCR modes (cross_aarch64_simd.c): the cross path computes what
 # qemu-aarch64 -cpu cortex-a53 computes, a CPU with what the default AArch64 model advertises. Without
 # qemu, the digest of every word is compared with the one qemu 8.2 printed (a change to the program
-# changes it: print it again with qemu).
+# changes it: print it again with qemu). The program then runs the scalar words a back end may run
+# as host instructions over every combination of edge values ("scalar words": the same comparison).
 expect irjit-aarch64-simd 0 timeout 600 $run --root / "$out/cross_aarch64_simd"
 expect_line irjit-aarch64-simd stdout 'known answers: ok'
 qemu_a64=$(command -v qemu-aarch64-static || command -v qemu-aarch64 || :)
@@ -3714,6 +3715,7 @@ if [ -n "$qemu_a64" ]; then
 else
     selected irjit-aarch64-simd && printf 'irjit-aarch64-simd: no qemu-aarch64 on PATH: compared with the digest qemu printed, not word by word\n'
     expect_line irjit-aarch64-simd stdout 'all words 86ea86e988718c7a'
+    expect_line irjit-aarch64-simd stdout 'scalar words e285f6743cdf6b1b'
 fi
 # The AArch64 guests' translations are kept for later instances as the x86-64 guests' are, in a file
 # of their own (runtime/refactor/30-persistent-translations.md, section 4.4): the second run of the

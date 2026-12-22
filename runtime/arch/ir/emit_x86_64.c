@@ -1664,13 +1664,301 @@ static void x64_lane_ordered(X64Buf *b, int pd, unsigned x, unsigned y, unsigned
     x64_movmskp(b, pd, out_gpr, 3);
 }
 
+// The end of a guarded lowering: the call's value (0, what the helper returns for a word it executed)
+// after the host's instructions, and at the `slow` jumps the helper call itself, as IR_CALL makes it.
+static void emit_x64_simd_guarded_end(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
+                                      const X64Fixup *slow, unsigned nslow) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    X64Buf *b = &st->buf;
+    IrType ty = (IrType)op->ty;
+    if (ty != IR_VOID) x64_mov_ri32(b, X64_RAX, 0);
+    X64Fixup done = x64_jmp_placeholder(b);
+
+    size_t slow_pos = x64_pos(b);
+    for (unsigned i = 0; i < nslow; ++i) x64_patch_fixup(b, slow[i], slow_pos);
+    emit_x64_vpins_spill(st);
+    x64_mov_ri64(b, X64_RSI, block->ops[op->a].imm);
+    x64_mov_ri64(b, X64_RDX, block->ops[op->b].imm);
+    x64_mov_ri64(b, X64_RCX, block->ops[op->c].imm);
+    x64_mov_rr(b, 1, X64_RDI, RX_STATE);
+    emit_x64_ptr(st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
+    x64_call_reg(b, X64_RAX);
+    emit_x64_vpins_load(st);
+    if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
+    x64_patch_fixup(b, done, x64_pos(b));
+    if (ty != IR_VOID) emit_store_val_st(st, X64_RAX, op_idx);
+}
+
+// ---- Scalar floating point of a guest helper (IrSimdCall with scalar and zero_rest) -----------
+// AArch64's scalar forms (and AArch32's VFP, which runs as those words). The guard is the packed
+// one's, decided on the result where that is enough: under the control words the front end names
+// (nearest rounding, no flush, and FPSR.IXC already set for what may round, or else a result the
+// host did not round: x64_exact_begin), a host result that is a normal number above the least one
+// says that the guest's is the same and raises no new flag: an invalid operation or a NaN operand
+// gives a NaN, a division by zero or an overflow an infinity, and an underflow (tininess is
+// detected before rounding) a result no larger than the least normal number. A subnormal operand
+// raises nothing in the guest when it is not flushed, and the host computes with it as IEEE 754
+// says. A zero result is exact when it is a sum's, a square root's, a product's with a zero factor
+// or a quotient's of a zero; any other (a product that underflowed, a fused sum that cancelled)
+// goes to the helper, as every NaN, infinity and subnormal result does. XMM0..XMM4 and RAX, RCX,
+// RDX only.
+
+// xmm = the value rounded to an integral one (IR_ROUND_*); from xmm0, which is kept. Ties away from
+// zero, which ROUNDSx has not: t = trunc(x), then t + trunc(2 (x - t)): x - t is exact and below 1 in
+// magnitude, so its double is exact and truncates to +-1 from one half on. An infinity gives a NaN
+// (inf - inf), which the callers send to the helper. Uses XMM3.
+static void x64_round_scalar(X64Buf *b, int is64, unsigned xmm, unsigned mode) {
+    // IR_ROUND_* is ROUNDSx's mode. Without its bit 3, MXCSR.PE is raised for a value that was not
+    // integral (x64_exact_end reads it); the later steps of ties away are exact.
+    static const uint8_t imm[4] = {0u, 1u, 2u, 3u}; // nearest even, down, up, toward zero
+    x64_movdqa_rr(b, xmm, 0);
+    if (mode != IR_ROUND_NEAREST_AWAY) {
+        x64_rounds(b, is64, xmm, 0, imm[mode]);
+        return;
+    }
+    x64_rounds(b, is64, xmm, 0, 3u);
+    x64_movdqa_rr(b, 3, 0);
+    x64_fsub(b, is64, 3, xmm);
+    x64_fadd(b, is64, 3, 3);
+    x64_rounds(b, is64, 3, 3, 11u);
+    x64_fadd(b, is64, xmm, 3);
+}
+
+// Jumps (the fixup returned) when the binary64 (or binary32) in `gpr` is a normal number above the
+// least one: its bits without the sign, doubled, lie in (2 * least normal, 2 * infinity). Uses RCX, RDX.
+static X64Fixup x64_scalar_is_big(X64Buf *b, int is64, unsigned gpr) {
+    x64_mov_rr(b, is64, X64_RCX, gpr);
+    x64_shl_imm(b, is64, X64_RCX, 1);
+    if (is64) {
+        x64_mov_ri64(b, X64_RDX, UINT64_C(0x0020000000000002));
+        x64_sub_rr(b, 1, X64_RCX, X64_RDX);
+        x64_mov_ri64(b, X64_RDX, UINT64_C(0xffe0000000000000) - UINT64_C(0x0020000000000002));
+        x64_cmp_rr(b, 1, X64_RCX, X64_RDX);
+    } else {
+        x64_sub_ri(b, 0, X64_RCX, 0x01000002);
+        x64_cmp_ri(b, 0, X64_RCX, (int32_t)(0xff000000u - 0x01000002u));
+    }
+    return x64_jcc_placeholder(b, X64_B);
+}
+
+// ZF = the binary64 (binary32) in lane 0 of xmm, or in `gpr` when xmm is 16, is a zero. Uses RCX.
+static void x64_scalar_test_zero(X64Buf *b, int is64, unsigned xmm, unsigned gpr) {
+    if (xmm < 16u) x64_mov_from_xmm(b, is64, X64_RCX, xmm);
+    else x64_mov_rr(b, is64, X64_RCX, gpr);
+    x64_shl_imm(b, is64, X64_RCX, 1);
+}
+
+// xmm = the scalar in lane 0 of the vector slot at `off` (the other lanes are whatever a pinned
+// register holds, or zero): a load of the element alone, which a store of the element forwards to.
+static void emit_x64_scalar_load(const X64EmitState *st, X64Buf *b, int is64, unsigned xmm, uint32_t off) {
+    int vp = find_exact_vpin(st, off);
+    if (vp >= 0) x64_movdqa_rr(b, xmm, st->vpin_reg[vp]);
+    else x64_movs_load_disp(b, is64, xmm, RX_STATE, (int32_t)off);
+}
+
+// A lowering whose result may be inexact, when the guest's sticky inexact flag (the second guard
+// word) is not set yet and the front end allows it (exact_ok): MXCSR is loaded with its default
+// (exceptions masked, to nearest, no flag: what this code runs under anyway) before the operation,
+// and after it MXCSR.PE says whether the host rounded; if it did, the helper runs, and raises the
+// guest's flag. With the flag set, neither touches MXCSR. Uses RCX and one pushed word.
+static int x64_exact_word_holds(X64Buf *b, const IrSimdCall *sc, X64Fixup *holds) {
+    if (!sc->mask2 || !sc->exact_ok) return 0;
+    x64_load_disp(b, 2, X64_RCX, RX_STATE, (int32_t)sc->control2);
+    x64_and_ri(b, 0, X64_RCX, (int32_t)sc->mask2);
+    x64_cmp_ri(b, 0, X64_RCX, (int32_t)sc->expected2);
+    *holds = x64_jcc_placeholder(b, X64_E);
+    return 1;
+}
+static void x64_exact_begin(X64Buf *b, const IrSimdCall *sc) {
+    X64Fixup holds;
+    if (!x64_exact_word_holds(b, sc, &holds)) return;
+    x64_mov_ri32(b, X64_RCX, 0x1f80u);
+    x64_push(b, X64_RCX);
+    x64_mxcsr_disp(b, 0, X64_RSP, 0);
+    x64_pop(b, X64_RCX);
+    x64_patch_fixup(b, holds, x64_pos(b));
+}
+static void x64_exact_end(X64Buf *b, const IrSimdCall *sc, X64Fixup *slow, unsigned *nslow) {
+    X64Fixup holds;
+    if (!x64_exact_word_holds(b, sc, &holds)) return;
+    x64_push(b, X64_RCX);
+    x64_mxcsr_disp(b, 1, X64_RSP, 0);
+    x64_pop(b, X64_RCX);
+    x64_and_ri(b, 0, X64_RCX, 0x20);
+    slow[(*nslow)++] = x64_jcc_placeholder(b, X64_NE);
+    x64_patch_fixup(b, holds, x64_pos(b));
+}
+
+static int emit_x64_simd_scalar(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
+                                const IrSimdCall *sc) {
+    uint32_t feats = x64_host_features();
+    int d = sc->lane64 != 0;
+    int to_int = sc->op == IR_SIMD_TO_INT, from_int = sc->op == IR_SIMD_FROM_INT, fma = sc->op == IR_SIMD_FMA;
+    int two = sc->op == IR_SIMD_ADD || sc->op == IR_SIMD_SUB || sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV ||
+              sc->op == IR_SIMD_MIN || sc->op == IR_SIMD_MAX;
+    switch (sc->op) {
+    case IR_SIMD_ADD: case IR_SIMD_SUB: case IR_SIMD_MUL: case IR_SIMD_DIV: case IR_SIMD_SQRT: break;
+    case IR_SIMD_FROM_INT: if (!sc->int_unsigned || !sc->int64) return 0; break; // UCVTF from 64 bits alone
+    case IR_SIMD_MIN: case IR_SIMD_MAX: if (!sc->signed_zero) return 0; break;
+    case IR_SIMD_FMA: if (!(feats & X64_FEAT_FMA) || sc->fma_order != 2u || sc->fma_kind > 3u) return 0; break;
+    case IR_SIMD_ROUND: if (!(feats & X64_FEAT_SSE41) || sc->round_mode > IR_ROUND_NEAREST_AWAY) return 0; break;
+    case IR_SIMD_TO_INT:
+        if (sc->round_mode > IR_ROUND_NEAREST_AWAY || (sc->round_mode != IR_ROUND_ZERO && !(feats & X64_FEAT_SSE41)))
+            return 0;
+        break;
+    default: return 0;
+    }
+    if (sc->half || sc->src_lane || sc->rhs_zero || sc->fbits || (sc->negate && sc->op != IR_SIMD_MUL) ||
+        (sc->int_unsigned && !to_int && !from_int))
+        return 0;
+    // The integer of a conversion is a general register's slot; every other operand a vector's.
+    if ((to_int && has_any_vpin_overlap(st, sc->dst, 8u)) || (from_int && has_any_vpin_overlap(st, sc->src, 8u)) ||
+        (!to_int && has_partial_vpin_overlap(st, sc->dst, 16u)) ||
+        (!from_int && has_partial_vpin_overlap(st, sc->src, 16u)) ||
+        ((two || fma) && has_partial_vpin_overlap(st, sc->lhs, 16u)) ||
+        (fma && has_partial_vpin_overlap(st, sc->mask_reg, 16u)) ||
+        (sc->mask && has_any_vpin_overlap(st, sc->control, 4u)) ||
+        (sc->mask2 && has_any_vpin_overlap(st, sc->control2, 4u)))
+        return 0;
+    X64Buf *b = &st->buf;
+    X64Fixup slow[9];
+    unsigned nslow = 0;
+    if (sc->mask) x64_control_check(st, b, sc->control, sc->mask, sc->expected, slow, &nslow);
+    if (sc->mask2 && !sc->exact_ok) x64_control_check(st, b, sc->control2, sc->mask2, sc->expected2, slow, &nslow);
+    x64_exact_begin(b, sc);
+
+    if (to_int) {
+        // CVTTSx2SI gives the "integer indefinite" (the sign bit alone) for a NaN and for what its
+        // width does not hold. An unsigned result is converted as an int64: one that fits has no
+        // high bits (32-bit) or no sign (64-bit); [2^63, 2^64) is left to the helper. What lies in
+        // (-1, 0) after rounding to an integral value is a zero, here and in the guest.
+        unsigned from = 0;
+        emit_x64_scalar_load(st, b, d, 0, sc->src);
+        if (sc->round_mode != IR_ROUND_ZERO) {
+            x64_round_scalar(b, d, 2, sc->round_mode);
+            from = 2;
+        }
+        int wide = sc->int64 || sc->int_unsigned;
+        x64_cvttfp2si(b, wide, d, X64_RAX, from);
+        if (!sc->int_unsigned) {
+            if (wide) {
+                x64_mov_ri64(b, X64_RCX, UINT64_C(0x8000000000000000));
+                x64_cmp_rr(b, 1, X64_RAX, X64_RCX);
+            } else {
+                x64_cmp_ri(b, 0, X64_RAX, INT32_MIN);
+            }
+            slow[nslow++] = x64_jcc_placeholder(b, X64_E);
+        } else if (sc->int64) {
+            x64_test_rr(b, 1, X64_RAX, X64_RAX);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_S);
+        } else {
+            x64_mov_rr(b, 1, X64_RCX, X64_RAX);
+            x64_shr_imm(b, 1, X64_RCX, 32);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+        }
+        x64_exact_end(b, sc, slow, &nslow);
+        x64_store_disp(b, 3, RX_STATE, (int32_t)sc->dst, X64_RAX);
+        emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+        return 1;
+    }
+
+    if (from_int) {
+        // An unsigned 64-bit integer below 2^63 is an int64: CVTSI2Sx rounds it once, as the guest
+        // does. One with its top bit set is left to the helper.
+        x64_load_disp(b, 3, X64_RAX, RX_STATE, (int32_t)sc->src);
+        x64_test_rr(b, 1, X64_RAX, X64_RAX);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_S);
+        x64_sse_pbin(b, 0xefu, 2, 2); // pxor: the other lanes are zero
+        x64_cvtsi2fp(b, 1, d, 2, X64_RAX);
+    } else if (sc->op == IR_SIMD_ROUND) {
+        // Raises nothing for a number (FRINTX's inexact is the front end's second guard word); the
+        // zero it makes of a small number has the number's sign, also when ties go away from zero.
+        emit_x64_scalar_load(st, b, d, 0, sc->src);
+        x64_round_scalar(b, d, 2, sc->round_mode);
+        x64_ucomi(b, d, 2, 2);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_P); // a NaN (or an infinity, ties away)
+        if (sc->round_mode == IR_ROUND_NEAREST_AWAY) {
+            x64_sse_pbin(b, 0x76u, 4, 4); // pcmpeqd: all ones
+            x64_pshift_imm(b, d, 6, 4, d ? 63u : 31u);
+            x64_sse_pbin(b, 0xdbu, 4, 0); // pand: x's sign
+            x64_sse_pbin(b, 0xebu, 2, 4); // por
+        }
+    } else if (sc->op == IR_SIMD_MIN || sc->op == IR_SIMD_MAX) {
+        // As the packed form: MAXSx(a, b) and MAXSx(b, a) differ only for two zeros (each gives its
+        // second operand), so their AND is +0 unless both are -0 (MINSx: OR). NaNs go to the helper.
+        emit_x64_scalar_load(st, b, d, 0, sc->lhs);
+        emit_x64_scalar_load(st, b, d, 1, sc->src);
+        x64_ucomi(b, d, 0, 1);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_P);
+        x64_movdqa_rr(b, 2, 0);
+        x64_movdqa_rr(b, 3, 1);
+        x64_sse_bin(b, d, sc->op == IR_SIMD_MAX ? 0x5fu : 0x5du, 2, 1);
+        x64_sse_bin(b, d, sc->op == IR_SIMD_MAX ? 0x5fu : 0x5du, 3, 0);
+        x64_sse_pbin(b, sc->op == IR_SIMD_MAX ? 0xdbu : 0xebu, 2, 3);
+    } else {
+        // xmm2 = xmm0 op xmm1 (lhs and src), sqrt(xmm0) (src), or xmm0 * xmm1 + xmm2 (mask_reg, src
+        // and the addend lhs), rounded once.
+        emit_x64_scalar_load(st, b, d, 0, fma ? sc->mask_reg : sc->op == IR_SIMD_SQRT ? sc->src : sc->lhs);
+        if (sc->op != IR_SIMD_SQRT) emit_x64_scalar_load(st, b, d, 1, sc->src);
+        if (fma) emit_x64_scalar_load(st, b, d, 2, sc->lhs);
+        else if (sc->op != IR_SIMD_SQRT) x64_movdqa_rr(b, 2, 0);
+        switch (sc->op) {
+        case IR_SIMD_ADD: x64_fadd(b, d, 2, 1); break;
+        case IR_SIMD_SUB: x64_fsub(b, d, 2, 1); break;
+        case IR_SIMD_MUL: x64_fmul(b, d, 2, 1); break;
+        case IR_SIMD_DIV: x64_fdiv(b, d, 2, 1); break;
+        case IR_SIMD_SQRT: x64_fsqrt(b, d, 2, 0); break;
+        default: x64_vfma231s(b, d, sc->fma_kind, 2, 0, 1); break;
+        }
+        x64_mov_from_xmm(b, d, X64_RAX, 2);
+        X64Fixup big = x64_scalar_is_big(b, d, X64_RAX);
+        x64_scalar_test_zero(b, d, 16, X64_RAX);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+        if (sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV || fma) { // an exact zero only of a zero operand
+            x64_scalar_test_zero(b, d, 0, 0);
+            if (sc->op == IR_SIMD_DIV) {
+                slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+            } else {
+                X64Fixup first = x64_jcc_placeholder(b, X64_E);
+                x64_scalar_test_zero(b, d, 1, 0);
+                slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+                x64_patch_fixup(b, first, x64_pos(b));
+            }
+        }
+        x64_patch_fixup(b, big, x64_pos(b));
+        x64_exact_end(b, sc, slow, &nslow);
+        if (sc->negate) {
+            x64_mov_ri64(b, X64_RCX, d ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000));
+            x64_xor_rr(b, d, X64_RAX, X64_RCX);
+        }
+        x64_mov_to_xmm(b, d, 2, X64_RAX); // MOVD, MOVQ: the other lanes zero
+        emit_x64_simd_store_q(st, b, sc->dst, 2);
+        emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+        return 1;
+    }
+    x64_exact_end(b, sc, slow, &nslow);
+    // Lane 0 of xmm2, the rest of the destination zero.
+    if (from_int) {
+        emit_x64_simd_store_q(st, b, sc->dst, 2);
+    } else if (d) {
+        x64_movq_rr(b, 2, 2);
+        emit_x64_simd_store_q(st, b, sc->dst, 2);
+    } else {
+        x64_sse_pbin(b, 0xefu, 3, 3);
+        x64_sse_bin(b, 0, 0x10u, 3, 2); // movss xmm3, xmm2: lane 0 alone
+        emit_x64_simd_store_q(st, b, sc->dst, 3);
+    }
+    emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+    return 1;
+}
+
 static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
                                const IrSimdCall *sc) {
-    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
     int pd = sc->lane64 != 0;
     int conv = sc->op == IR_SIMD_FROM_INT || sc->op == IR_SIMD_TO_INT;
     int product = sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_FMA;
-    if (sc->scalar) return 0;
+    if (sc->scalar) return sc->zero_rest ? emit_x64_simd_scalar(st, block, op_idx, op, sc) : 0; // x86's ADDSS: not yet
+    if (sc->zero_rest || sc->negate) return 0;
     switch (sc->op) {
     case IR_SIMD_ADD: case IR_SIMD_SUB: case IR_SIMD_MUL: case IR_SIMD_DIV: case IR_SIMD_CMP: break;
     case IR_SIMD_MIN: case IR_SIMD_MAX: if (!sc->signed_zero) return 0; break; // x86's MINPS order: not yet
@@ -1691,7 +1979,6 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
         (sc->op == IR_SIMD_FMA && has_partial_vpin_overlap(st, sc->mask_reg, 16u)))
         return 0;
     X64Buf *b = &st->buf;
-    IrType ty = (IrType)op->ty;
     X64Fixup slow[4];
     unsigned nslow = 0;
     unsigned lanes = pd ? 3u : sc->half ? 3u : 15u;
@@ -1817,22 +2104,7 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
     slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
     if (sc->half) x64_movq_rr(b, 2, 2);
     emit_x64_simd_store_q(st, b, sc->dst, 2);
-    if (ty != IR_VOID) x64_mov_ri32(b, X64_RAX, 0);
-    X64Fixup done = x64_jmp_placeholder(b);
-
-    size_t slow_pos = x64_pos(b);
-    for (unsigned i = 0; i < nslow; ++i) x64_patch_fixup(b, slow[i], slow_pos);
-    emit_x64_vpins_spill(st);
-    x64_mov_ri64(b, X64_RSI, block->ops[op->a].imm);
-    x64_mov_ri64(b, X64_RDX, block->ops[op->b].imm);
-    x64_mov_ri64(b, X64_RCX, block->ops[op->c].imm);
-    x64_mov_rr(b, 1, X64_RDI, RX_STATE);
-    emit_x64_ptr(st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
-    x64_call_reg(b, X64_RAX);
-    emit_x64_vpins_load(st);
-    if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
-    x64_patch_fixup(b, done, x64_pos(b));
-    if (ty != IR_VOID) emit_store_val_st(st, X64_RAX, op_idx);
+    emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
     return 1;
 }
 

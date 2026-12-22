@@ -2,7 +2,7 @@
 // snippets, hand-picked and generated (every family of integer instruction, with random registers,
 // flags, GE and Q, conditions, IT blocks, memory over a data page, branches and interworking; VFP,
 // Advanced SIMD, their loads and stores, the crypto instructions and CRC32 over random D0-D31 and
-// FPSCR), run
+// FPSCR; VFP again on ordinary operands under the FPSCR a back end may compute with itself), run
 // once by a32_oracle.c under qemu-arm (-cpu max: ARMv8's AArch32) and three times here, lifted by
 // aarch32_lift_block: through the IR interpreter optimized and not, and through the x86-64 IR JIT
 // (arch/ir/emit_x86_64.c). Every run must give qemu's registers, NZCV, Q, GE and data page, or the
@@ -979,6 +979,53 @@ static void g_vfp(int thumb) {
     finish(&s);
 }
 
+// VFP arithmetic where a back end may run it as the host's own instructions (IrSimdCall, ir.h): FPSCR
+// rounds to nearest without FZ or DN and has IXC set already, and the operands are mostly of moderate
+// magnitude (random fractions, small integers and halves), with a value of f32_value's or
+// f64_value's now and then, so that most results are ordinary and some are not.
+static uint32_t f32_plain(void) {
+    if (!rn_(8)) return f32_value();
+    if (!rn_(4)) {
+        float f = (float)((int)rn_(2000) - 1000) / (float)(1u << rn_(8));
+        uint32_t v;
+        memcpy(&v, &f, 4);
+        return v;
+    }
+    return (uint32_t)coin() << 31 | (120u + rn_(16)) << 23 | (rnd() & 0x7fffffu);
+}
+static uint64_t f64_plain(void) {
+    if (!rn_(8)) return f64_value();
+    if (!rn_(4)) {
+        double f = (double)((int)rn_(2000) - 1000) / (double)(1u << rn_(8));
+        uint64_t v;
+        memcpy(&v, &f, 8);
+        return v;
+    }
+    return (uint64_t)coin() << 63 | (uint64_t)(1016u + rn_(16)) << 52 | ((uint64_t)(rnd() & 0xfffffu) << 32 | rnd());
+}
+static void g_vfp_plain(int thumb) {
+    Snip s;
+    begin(thumb ? "t32 vfp plain" : "a32 vfp plain", thumb, &s);
+    for (int i = 0; i < 32; ++i) cur->in.d[i] = coin() ? f64_plain() : f32_plain() | (uint64_t)f32_plain() << 32;
+    cur->in.fpscr = (rnd() & 0xf800008fu) | 0x10u;
+    unsigned n = 1 + rn_(3);
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t w;
+        do {
+            if (rn_(5)) { // data processing, as vfp_word's
+                w = 0xee000a00u | (rnd() & 0x00fff1efu);
+                if (rn_(3)) w |= 1u << 6;
+                if (!rn_(3)) w |= 0x00b00040u;
+            } else { // VSEL, VMAXNM, VMINNM, VRINT{A,N,P,M}, VCVT{A,N,P,M}
+                w = 0xfe000a00u | (rnd() & 0x00fff1efu);
+                if (coin()) w = (w & ~0x003c0000u) | (0x38u | rn_(8)) << 16 | 1u << 23 | 1u << 6;
+            }
+        } while (not_here(w));
+        emit_vfp(&s, w);
+    }
+    finish(&s);
+}
+
 static uint32_t neon_word(void) {
     uint32_t w;
     do {
@@ -1483,6 +1530,7 @@ int main(void) {
         g_it(), g_it(), g_tbranch();
         for (int t = 0; t < 2; ++t) {
             g_vfp(t), g_vfp(t), g_vfp(t);
+            g_vfp_plain(t), g_vfp_plain(t), g_vfp_plain(t);
             g_neon(t), g_neon(t), g_neon(t), g_neon(t);
             g_neon_ls(t), g_neon_ls(t);
             g_crc32(t);

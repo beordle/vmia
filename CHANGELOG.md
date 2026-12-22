@@ -241,6 +241,13 @@ The first public development line. Everything below is new to users of this repo
   comparisons, `SCVTF`, `FCVTZS` on 32-bit lanes) runs as host SSE when the result is exactly the
   guest's (default FPCR, inexact already flagged, ordinary operands and results) and through the
   exact interpreter otherwise: a loop of them runs about six times faster.
+- AArch64 and AArch32 guests on an x86-64 host: scalar floating point that called the instruction
+  interpreter each time runs as host instructions when the result is exactly the guest's, and
+  through the exact interpreter otherwise: fused multiply-add (`FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`,
+  on a host with FMA), `FRINT*`, `FMAX`/`FMIN`(`NM`), `FNMUL`, the conversions to an integer with a
+  rounding mode (`FCVTZU`, `FCVTMS`, `FCVTAS` ..), `UCVTF` from a 64-bit register, and all of VFP's
+  arithmetic in AArch32 programs. A loop of `d = d * a + b / i` runs about four times faster, and
+  one of floor, round, fmax and integer conversions about nine times.
 - AArch64 guests: the SHA-256 instructions (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`) run as
   the host's own SHA extensions on an x86-64 host that has them (and as the same instructions on an
   AArch64 host) instead of a call into the instruction interpreter each: a loop of them runs about

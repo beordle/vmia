@@ -804,6 +804,37 @@ static inline void x64_vfma231p(X64Buf *b, int pd, unsigned kind, unsigned d, un
     x64_vex128_0f38(b, pd, (uint8_t)(0xb8u + 2u * (kind & 3u)), d, a, s);
 }
 
+// The same of lane 0 alone (VFMADD231Sx and the rest; the other lanes of d are kept), is64: binary64.
+static inline void x64_vfma231s(X64Buf *b, int is64, unsigned kind, unsigned d, unsigned a, unsigned s) {
+    x64_vex128_0f38(b, is64, (uint8_t)(0xb9u + 2u * (kind & 3u)), d, a, s);
+}
+
+// MOVSS/MOVSD xmm, [base + disp]: lane 0 loaded, the other lanes zeroed.
+static inline void x64_movs_load_disp(X64Buf *b, int is64, unsigned xmm, unsigned base, int32_t disp) {
+    x64_u8(b, is64 ? 0xf2u : 0xf3u);
+    x64_rex(b, 0, xmm, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x10u);
+    x64_modrm_disp(b, xmm, base, disp);
+}
+
+// LDMXCSR (store 0) and STMXCSR (store 1) [base + disp].
+static inline void x64_mxcsr_disp(X64Buf *b, int store, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0xaeu);
+    x64_modrm_disp(b, store ? 3u : 2u, base, disp);
+}
+
+// ROUNDSS/ROUNDSD (SSE4.1): lane 0 of d = lane 0 of s rounded to an integral value, the other lanes
+// of d kept. imm8: 0 to nearest (ties to even), 1 down, 2 up, 3 toward zero; + 8 raises no inexact
+// in MXCSR.
+static inline void x64_rounds(X64Buf *b, int is64, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, is64 ? 0x0bu : 0x0au);
+    x64_modrm_reg(b, d, s);
+    x64_u8(b, imm8);
+}
+
 static inline void x64_crc32(X64Buf *b, unsigned size_log2, unsigned dst_gpr, unsigned src_gpr) {
     if (size_log2 == 1u) x64_u8(b, 0x66u);
     x64_u8(b, 0xf2u);

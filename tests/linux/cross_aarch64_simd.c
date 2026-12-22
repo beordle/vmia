@@ -17,7 +17,9 @@
 // are checked against values worked out by hand (UADDLV and SHLL, the words Android's
 // ipconfigstore and surfaceflinger died on; saturation's QC; FPSR's flags; AES's S-box; SHA-256
 // of "abc" and of 4 KiB, with the SHA256 instructions in a loop); the program exits 1 when one is
-// wrong.
+// wrong. After them the scalar words a back end may run as the host's own instructions are run
+// over every combination of edge values (scalar_sweep below), one line a word and control setting
+// and one hash of them all ("scalar words").
 #define _GNU_SOURCE
 #include <arm_neon.h>
 #include <setjmp.h>
@@ -386,6 +388,17 @@ static const struct Known known[] = {
      {0x0000000000018000ull, 0x0000400000030000ull}, 0x10, 0x10},
     {"ucvtf v0.4s, v1.4s", 0x6e21d820, 0, {0x80000001ffffffffull, 0x0000000301000001ull}, {0, 0}, {0, 0},
      {0x4f0000004f800000ull, 0x404000004b800000ull}, 0x10, 0x10},
+    // The scalar forms a back end may run itself: a fused product whose separate one would round
+    // to 1; ties away from zero keeping the sign of a zero; ties to even; zeros of both signs.
+    {"fmadd d0, d1, d2, d0 (fused)", 0x1f420020, 0, {0x3ff0000000000001ull, ~0ull}, {0x3fefffffffffffffull, ~0ull},
+     {0xbff0000000000000ull, ~0ull}, {0x3c9ffffffffffffeull, 0}, 0x10, 0x10},
+    {"frinta d0, d1 (-0.3)", 0x1e664020, 0, {0xbfd3333333333333ull, ~0ull}, {0, 0}, {~0ull, ~0ull},
+     {0x8000000000000000ull, 0}, 0, 0},
+    {"frinta s0, s1 (0.5 - ulp)", 0x1e264020, 0, {0xffffffff3effffffull, ~0ull}, {0, 0}, {~0ull, ~0ull}, {0, 0}, 0, 0},
+    {"frintn d0, d1 (2.5)", 0x1e644020, 0, {0x4004000000000000ull, ~0ull}, {0, 0}, {~0ull, ~0ull},
+     {0x4000000000000000ull, 0}, 0, 0},
+    {"fmin d0, d1, d2 (zeros)", 0x1e625820, 0, {0, ~0ull}, {0x8000000000000000ull, ~0ull}, {~0ull, ~0ull},
+     {0x8000000000000000ull, 0}, 0, 0},
 };
 
 static int check_known(void) {
@@ -509,6 +522,156 @@ static int check_sha256(void) {
     return bad;
 }
 
+// The scalar words a back end may run as the host's own instructions (IrSimdCall with scalar and
+// zero_rest: arch/aarch64/cpu_state.c's scalar_fp_call), with Rd 0, Rn 1, Rm 2, Ra 3, over every
+// combination of edge values (zeros, subnormals, the least normal number and its neighbours, ties,
+// the bounds of the integer types, the largest numbers, infinities, quiet and signalling NaNs,
+// operands whose product or square underflows, overflows or cancels) under FPCR's rounding modes,
+// FZ and DN and with FPSR's flags clear, set, and all set but IXC: v0, x0 and FPSR after each are
+// hashed, one line a word and control setting, so that a wrong result or flag shows as a line that
+// differs from qemu's. With FPSR.IXC set and FPCR 0 the ordinary operands take the host's path
+// and the rest the helper's; the other settings keep the helper honest about the guard.
+// "cross_aarch64_simd scalar" prints every case instead.
+static const uint64_t edge64[] = {
+    0x0000000000000000ull, 0x8000000000000000ull, 0x0000000000000001ull, 0x000fffffffffffffull,
+    0x0010000000000000ull, 0x0010000000000001ull, 0x3fe0000000000000ull, 0x3ff0000000000000ull,
+    0xbff0000000000000ull, 0x3ff8000000000000ull, 0x3ff0000000000001ull, 0x3fefffffffffffffull,
+    0x400921fb54442d18ull, 0xbfd3333333333333ull, 0x7fefffffffffffffull, 0x7ff0000000000000ull,
+    0xfff0000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull, 0x1e60000000000000ull,
+    0x5ff0000000000000ull, // the first 21: the operands of the three-source words
+    0x8010000000000000ull, 0x3fd0000000000000ull, 0xbfe0000000000000ull, 0x3fdfffffffffffffull,
+    0x3fe8000000000000ull, 0xbff8000000000000ull, 0x4004000000000000ull, 0xc004000000000000ull,
+    0x400c000000000000ull, 0x41dfffffffc00000ull, 0x41e0000000000000ull, 0x41e0000000100000ull,
+    0xc1e0000000000000ull, 0xc1e0000000200000ull, 0xc1e0000000100000ull, 0x41efffffffe00000ull,
+    0x41effffffff00000ull, 0x41f0000000000000ull, 0x4330000000000001ull, 0x4340000000000000ull,
+    0x43e0000000000000ull, 0x43dfffffffffffffull, 0xc3e0000000000000ull, 0xc3e0000000000001ull,
+    0x43f0000000000000ull, 0x43efffffffffffffull, 0xffefffffffffffffull, 0xfff8123456789abcull,
+    0x3fd3333333333333ull, 0x0018000000000000ull, 0x7fe0000000000000ull, 0x80000000000007e8ull,
+    0xbfefffffffffffffull, 0xbfe0000000000001ull, 0x3fe0000000000001ull, 0x4059000000000000ull};
+static const uint32_t edge32[] = {
+    0x00000000, 0x80000000, 0x00000001, 0x007fffff, 0x00800000, 0x00800001, 0x3f000000, 0x3f800000,
+    0xbf800000, 0x3fc00000, 0x3f800001, 0x3f7fffff, 0x40490fdb, 0xbe99999a, 0x7f7fffff, 0x7f800000,
+    0xff800000, 0x7fc00000, 0x7f800001, 0x1a000000, 0x62800000, // the first 21, as above
+    0x80800000, 0x3e800000, 0xbf000000, 0x3effffff, 0x3f400000, 0xbfc00000, 0x40200000, 0xc0200000,
+    0x40600000, 0x4effffff, 0x4f000000, 0xcf000000, 0xcf000001, 0x4f7fffff, 0x4f800000, 0x4b000001,
+    0x4b800000, 0x5f000000, 0x5effffff, 0xdf000000, 0xdf000001, 0x5f800000, 0x5f7fffff, 0xff7fffff,
+    0xffc12345, 0x3e99999a, 0x00c00000, 0x7f000000, 0x80000123, 0xbf7fffff, 0xbf000001, 0x3f000001,
+    0x42c80000};
+static const uint64_t edge_int[] = {0, 1, 0x1000001, 0xffffffffull, 0x100000000ull, 0x20000000000001ull,
+                                    0x7fffffffffffffffull, 0x8000000000000000ull, 0x8000000000000401ull,
+                                    0xffffffffffffffffull, 0xdeadbeefcafef00dull, 0x0123456789abcdefull,
+                                    0x7ffffffffffffdffull, 0x4000000000000001ull};
+#define COUNT(a) (sizeof(a) / sizeof *(a))
+enum { TRIPLE_EDGES = 21 };
+static const struct {
+    uint64_t fpcr, fpsr;
+} sweep_control[] = {{0, 0x10},       {0, 0},          {0, 0x0800008f},  {0, 0x9f},
+                     {1u << 22, 0x10}, {2u << 22, 0x10}, {3u << 22, 0x10}, {1u << 24, 0x10},
+                     {1u << 25, 0x10}, {(3u << 22) | (1u << 24) | (1u << 25), 0}};
+
+static void set_lane(State *st, unsigned reg, int dbl, size_t index) {
+    memset(st->v[reg], 0x5a, 16);
+    if (dbl) memcpy(st->v[reg], &edge64[index], 8);
+    else memcpy(st->v[reg], &edge32[index], 4);
+}
+
+static uint64_t sweep_one(uint32_t *slot, uint32_t word, const State *in, uint64_t h, int detail) {
+    State st = *in;
+    uint32_t *saved = slots;
+    slots = slot;
+    int ill = run_word(0, &st);
+    slots = saved;
+    if (detail) {
+        uint64_t out[2], v[3];
+        memcpy(out, st.v[0], 16);
+        for (unsigned i = 0; i < 3; ++i) memcpy(&v[i], in->v[i + 1], 8);
+        printf("scalar %08x fpcr %08llx fpsr %08llx v1 %016llx v2 %016llx v3 %016llx x1 %016llx: %sv0 %016llx%016llx "
+               "x0 %016llx fpsr %08llx\n",
+               word, (unsigned long long)in->fpcr, (unsigned long long)in->fpsr, (unsigned long long)v[0],
+               (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)in->x[1], ill ? "SIGILL " : "",
+               (unsigned long long)out[1], (unsigned long long)out[0], (unsigned long long)st.x[0],
+               (unsigned long long)st.fpsr);
+    }
+    h = hash(h, &ill, sizeof ill);
+    return hash(h, &st, sizeof st);
+}
+
+static int native_scalar_fp(uint32_t w);
+
+static void scalar_sweep(int detail) {
+    uint32_t words[160];
+    unsigned operands[160], count = 0; // 1..3 vector operands, 0: the integer in x1
+    uint64_t total = 0xcbf29ce484222325ull;
+    for (uint32_t dbl = 0; dbl < 2; ++dbl) {
+        uint32_t ftype = dbl << 22;
+        static const uint32_t rint[] = {8, 9, 10, 11, 12, 14, 15}; // FRINTN, P, M, Z, A, X, I
+        for (unsigned i = 0; i < COUNT(rint); ++i) words[count] = 0x1e204020u | ftype | rint[i] << 15, operands[count++] = 1;
+        for (uint32_t sf = 0; sf < 2; ++sf) {
+            for (uint32_t rmode = 0; rmode < 4; ++rmode) // FCVTN, P, M, Z ...
+                for (uint32_t u = 0; u < 2; ++u)         // ... S, U
+                    words[count] = 0x1e200020u | sf << 31 | ftype | rmode << 19 | u << 16, operands[count++] = 1;
+            words[count] = 0x1e240020u | sf << 31 | ftype, operands[count++] = 1; // FCVTAS
+            words[count] = 0x1e250020u | sf << 31 | ftype, operands[count++] = 1; // FCVTAU
+            words[count] = 0x1e220020u | sf << 31 | ftype, operands[count++] = 0; // SCVTF
+            words[count] = 0x1e230020u | sf << 31 | ftype, operands[count++] = 0; // UCVTF
+        }
+        for (uint32_t opcode = 4; opcode <= 8; ++opcode) // FMAX, FMIN, FMAXNM, FMINNM, FNMUL
+            words[count] = 0x1e220820u | ftype | opcode << 12, operands[count++] = 2;
+        for (uint32_t o = 0; o < 4; ++o) // FMADD, FMSUB, FNMADD, FNMSUB
+            words[count] = 0x1f020c20u | ftype | (o >> 1) << 21 | (o & 1u) << 15, operands[count++] = 3;
+    }
+    uint32_t *slot = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (slot == MAP_FAILED) return;
+    for (unsigned w = 0; w < count; ++w) {
+        slot[2 * w] = words[w];
+        slot[2 * w + 1] = 0xd65f03c0u;
+    }
+    __builtin___clear_cache((char *)slot, (char *)slot + 4096);
+    for (unsigned w = 0; w < count; ++w) {
+        // The words lift.c lowers itself round to nearest and keep no flag (native_scalar_fp): not here.
+        if (native_scalar_fp(words[w])) continue;
+        int dbl = (words[w] >> 22) & 1u;
+        size_t edges = dbl ? COUNT(edge64) : COUNT(edge32);
+        for (unsigned c = 0; c < COUNT(sweep_control); ++c) {
+            State st;
+            memset(&st, 0, sizeof st);
+            memset(st.v[0], 0xa5, 16);
+            st.x[0] = 0xa5a5a5a5a5a5a5a5ull;
+            st.fpcr = sweep_control[c].fpcr;
+            st.fpsr = sweep_control[c].fpsr;
+            uint64_t h = 0xcbf29ce484222325ull;
+            if (operands[w] == 0) {
+                for (size_t i = 0; i < COUNT(edge_int); ++i) {
+                    st.x[1] = edge_int[i];
+                    h = sweep_one(slot + 2 * w, words[w], &st, h, detail);
+                }
+            } else if (operands[w] == 1) {
+                for (size_t i = 0; i < edges; ++i) {
+                    set_lane(&st, 1, dbl, i);
+                    h = sweep_one(slot + 2 * w, words[w], &st, h, detail);
+                }
+            } else {
+                size_t n = operands[w] == 3 ? TRIPLE_EDGES : edges, third = operands[w] == 3 ? TRIPLE_EDGES : 1;
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = 0; j < n; ++j)
+                        for (size_t k = 0; k < third; ++k) {
+                            set_lane(&st, 1, dbl, i);
+                            set_lane(&st, 2, dbl, j);
+                            set_lane(&st, 3, dbl, k);
+                            h = sweep_one(slot + 2 * w, words[w], &st, h, detail);
+                        }
+            }
+            total = hash(total, &h, sizeof h);
+            if (!detail)
+                printf("scalar %08x fpcr %08llx fpsr %08llx: %016llx\n", words[w],
+                       (unsigned long long)sweep_control[c].fpcr, (unsigned long long)sweep_control[c].fpsr,
+                       (unsigned long long)h);
+        }
+    }
+    printf("scalar words %016llx\n", (unsigned long long)total);
+    munmap(slot, 4096);
+}
+
 int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -519,6 +682,11 @@ int main(int argc, char **argv) {
 
     int bad = check_known() | check_sha256();
     printf("known answers: %s\n", bad ? "WRONG" : "ok");
+    if (argc == 2 && !strcmp(argv[1], "scalar")) {
+        scalar_sweep(1);
+        return bad;
+    }
+    scalar_sweep(0);
 
     slot_count = word_count();
     size_t bytes = slot_count * 8;

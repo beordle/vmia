@@ -196,8 +196,11 @@ const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT] = {
 // (aarch64_simd_call), whose guard on FPCR is moot here: the standard FPSCR value rounds to nearest,
 // and its FZ and DN change nothing for the operands and results the lowering's own guard lets through
 // (no NaN, no subnormal), but for the maximum and minimum, which AArch64 lowers without excluding
-// subnormal operands (they need FZ clear): those stay calls.
+// subnormal operands (they need FZ clear): those stay calls. VFP's words (AARCH64_HELPER_FP_OP,
+// vfp.c) run under FPCR, which holds FPSCR's controls: their lowering is AArch64's as it is, guard
+// and all.
 static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
+    if (id == AARCH64_HELPER_FP_OP) return aarch64_simd_call(id, a, b, c, out);
     if (id != AARCH32_HELPER_NEON || !aarch64_simd_call(AARCH64_HELPER_SIMD_OP, a, b, c, out)) return 0;
     if (out->op == IR_SIMD_MIN || out->op == IR_SIMD_MAX) return 0;
     if (out->op != IR_SIMD_SHA256) out->mask = 0, out->expected = 0;

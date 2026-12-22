@@ -224,7 +224,11 @@ typedef enum {
     IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_CMP, IR_SIMD_FLAGS,
     IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
     IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32, IR_SIMD_SHA256,
+    IR_SIMD_ROUND, // src rounded to an integral value in the same format (round_mode), inexact never raised
 } IrSimdOp;
+
+// IR_SIMD_ROUND and a scalar IR_SIMD_TO_INT with zero_rest: where a value that is not integral goes.
+enum { IR_ROUND_NEAREST_EVEN, IR_ROUND_DOWN, IR_ROUND_UP, IR_ROUND_ZERO, IR_ROUND_NEAREST_AWAY };
 
 // IR_SIMD_SHA256: one step of SHA-256 on 32-bit lanes, lane 0 in the low bytes, as the Arm ARM
 // defines its instructions (no guard: the result is exact). d is the slot `dst` (read and written),
@@ -275,15 +279,29 @@ typedef struct IrSimdCall {
     // MIN, MAX: -0 is below +0, whichever operand is first (AArch64's FMIN, FMAX; IEEE 754-2019's
     // minimum and maximum of numbers). Without it equal operands give src (x86's MINPS, MAXPS).
     uint8_t signed_zero;
+    // With scalar: the destination's other lanes are zeroed (AArch64's scalar forms: Sd or Dd is
+    // lane 0 of Vd), not kept (x86's ADDSS). The operands are then lhs and src, the addend of an FMA
+    // of order 2 is lhs (dst = mask_reg * src + lhs: AArch64's FMADD has four registers), and the
+    // integer of a conversion is a 64-bit slot of a general register: TO_INT writes all of it (the
+    // result zero-extended from the width int64 says), FROM_INT reads that width of it.
+    uint8_t zero_rest;
+    // The result's sign is inverted (AArch64's FNMUL).
+    uint8_t negate;
+    // IR_SIMD_ROUND, and TO_INT with zero_rest: IR_ROUND_* (TO_INT's truncate is then not read).
+    uint8_t round_mode;
+    // The second guard word is the guest's sticky inexact flag, already set: a back end may also run
+    // the operation itself when it is clear, if it can tell that the result is exact.
+    uint8_t exact_ok;
 } IrSimdCall;
 
 // Whether a lowering uses a field above that a back end which predates it does not read
-// (lhs other than dst, rhs_zero, half, control2, src_lane, fbits, int_unsigned, signed_zero):
-// such a back end calls the helper instead. IR_SIMD_SHA256 always reads lhs: a back end that does
-// not know the op calls the helper.
+// (lhs other than dst, rhs_zero, half, control2, src_lane, fbits, int_unsigned, signed_zero,
+// zero_rest, negate, exact_ok): such a back end calls the helper instead. IR_SIMD_SHA256 always reads lhs
+// and IR_SIMD_ROUND is always of the zero_rest kind so far: a back end that does not know the op
+// calls the helper.
 static inline int ir_simd_call_extended(const IrSimdCall *c) {
     return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->src_lane || c->fbits || c->int_unsigned ||
-           c->signed_zero || c->op == IR_SIMD_SHA256;
+           c->signed_zero || c->zero_rest || c->negate || c->exact_ok || c->op == IR_SIMD_SHA256 || c->op == IR_SIMD_ROUND;
 }
 
 // The guest state's layout, as its front end defines it.

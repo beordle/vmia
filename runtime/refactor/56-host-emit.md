@@ -357,6 +357,94 @@ AArch64 宿主，跳过了）。没有 SHA 扩展的 x86-64 宿主上走的是�
 - 4 参数形式（`ir_x64_emit`，无快路径上下文）的访存仍算作调用。
 - 别名与延迟比较的分析（`x64_use_bits`、`x64_ra_use`）只在 x86-64 后端；AArch64 后端有自己的立即数折叠与三地址直出，两者尚未提到共享层。
 
+### 标量浮点：同一个 `IrSimdCall`，`scalar` 加 `zero_rest`
+
+AArch64 的标量浮点里 `lift.c` 第 5 节自己降成 IR 的只有 `FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`、单双精度间的
+`FCVT`、`SCVTF`、W 寄存器的 `UCVTF`、`FCVTZS`、`FCMP(E)`/`FCCMP(E)`（这些不看 FPCR、不置 FPSR，
+90-known-defects.md）和不算数的 `FMOV`/`FABS`/`FNEG`/`FCSEL`；其余的每条都调 `AARCH64_HELPER_FP_OP`
+（SoftFloat）：`FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`、`FMAX`/`FMIN`/`FMAXNM`/`FMINNM`/`FNMUL`、`FRINT*`、
+`FCVT{N,P,M,A}{S,U}`、`FCVTZU`、X 寄存器的 `UCVTF`、定点转换、半精度的 `FCVT`、`FJCVTZS`。AArch32 的 VFP
+（`arch/aarch32/vfp.c`）每条算术都是这个 helper 的一个 AArch64 字，加减乘除也是。编译器把 `a * b + c`
+合成 `FMADD`，所以普通的双精度循环几乎每次迭代都调 helper。
+
+现在这个 helper 的调用也由前端的 `simd_call` 描述（`arch/aarch64/cpu_state.c` 的 `scalar_fp_call`；
+AArch32 的 `simd_call` 把 VFP 的字原样交给它，守卫不变，因为 VFP 的字在 FPCR 下执行，FPCR 装着 FPSCR 的
+控制位），没有新的机制，`IrSimdCall` 加了：
+
+- `zero_rest`：和已有的 `scalar` 一起用，结果是通道 0，目的寄存器其余的通道清零（AArch64 的 Sd/Dd；
+  x86 的 `ADDSS` 是保留）。这时操作数是 `lhs` 和 `src`；`fma_order` 2 的加数是 `lhs`（`FMADD` 有四个
+  寄存器：`dst = mask_reg * src + lhs`；向量的 `FMLA` 本来就填 `lhs = dst`）；转换里的整数是通用寄存器的
+  64 位槽（`TO_INT` 整个写，按 `int64` 说的宽度零扩展；`FROM_INT` 读那个宽度）。
+- `negate`：结果取反（`FNMUL`）。
+- `IR_SIMD_ROUND` 和 `round_mode`（`IR_ROUND_*`：就近取偶、向下、向上、向零、就近远离零）：`FRINT*`，
+  标量 `TO_INT` 也用它（`FCVTMS` 等）。
+- `exact_ok`：第二个守卫字是客体的粘滞"不精确"标志；它没置的时候，后端如果能判断结果是精确的，也可以
+  自己算。
+- 这些都算进 `ir_simd_call_extended`：arm64 宿主的发射器和 wasm 后端遇到就照常调 helper（只编译过）。
+
+前端的守卫：按 FPCR 舍入的（融合乘加、加减乘除、开方、`FNMUL`、`UCVTF`）要 FPCR 的默认值和 FPSR.IXC
+已置（或 `exact_ok`）；`FMAX`/`FMIN`/`FMAXNM`/`FMINNM` 只要 FZ 为 0（没有 NaN 时四者相同，不舍入）；
+`FRINTN/P/M/Z/A` 和到整数的转换自己带舍入方式，不读 RMode，只要 FZ 为 0（被冲刷的操作数是另一个值，
+还置 IDC），转换另要 IXC；`FRINTI` 再要 RMode 为 0；`FRINTX` 是置"不精确"的 `FRINTI`，要 IXC。
+
+x86-64 宿主（`emit_x64_simd_scalar`）用标量指令，只动 XMM0..XMM4 和 RAX、RCX、RDX，操作数从钉住的
+向量寄存器或用 `MOVSS`/`MOVSD` 只取那个元素（前面按元素写的 store 能转发）。守卫看结果就够：
+
+- **算术**（`ADDSx`/`SUBSx`/`MULSx`/`DIVSx`/`SQRTSx`，`VFMADD231Sx` 一族：`FMADD` 是 kind 0，`FMSUB` 2，
+  `FNMADD` 3，`FNMSUB` 1；没有 FMA 的宿主调 helper，绝不拆成乘和加）：宿主的结果是大于最小规格化数的
+  规格化数时，客体的结果逐位相同且不置新标志——无效运算和 NaN 操作数的结果是 NaN，除零和上溢是无穷，
+  下溢（舍入前判微小）的结果不超过最小规格化数；FZ 为 0 时次正规操作数在客体里不置标志，宿主按
+  IEEE 754 照算。零结果只有和、开方、有零因子的积、被除数是零的商是精确的，其余的（下溢成零的积、
+  相消的融合和）以及 NaN、无穷、次正规结果都调 helper。比较在通用寄存器里做（位模式左移一位后一次
+  无符号比较）。
+- **`exact_ok`**：FPSR.IXC 没置时先 `LDMXCSR` 默认值（清宿主的标志；发射的代码本来就假定这个控制字），
+  算完 `STMXCSR` 看 PE：宿主没有舍入就用它的结果，舍入了就调 helper（它置 IXC，之后不再碰 MXCSR）。
+  只做精确运算的程序（值都是整数的双精度）因此不会每条都调 helper。临时的字压在栈上。
+- **`FRINT*`**：`ROUNDSx`（SSE4.1，没有就调 helper）。就近远离零 `ROUNDSx` 没有：`t = trunc(x)`，再加
+  `trunc(2 (x - t))`（`x - t` 精确且绝对值小于 1），最后把 x 的符号或回去（-0 和 (-0.5, 0) 得 -0）；
+  无穷在这条路上得 NaN，和 NaN 一样调 helper。
+- **最值**：和向量的一样，两个次序的 `MAXSx` 相与（`MINSx` 相或），有 NaN 调 helper。
+- **到整数**：先按方式 `ROUNDSx`（向零不用），再 `CVTTSx2SI`；有符号的结果是"整数不定值"（只有符号位）
+  时调 helper（NaN、超范围，以及恰好是最小整数的）；无符号的按 int64 转，32 位的要高 32 位是 0，64 位的
+  要非负，`[2^63, 2^64)` 调 helper；`(-1, 0)` 舍入后是 0 的在客体里也是 0。
+- **X 寄存器的 `UCVTF`**：最高位是 0 时就是 int64，`CVTSI2Sx` 舍入一次；否则调 helper。
+
+检验：`irjit-aarch64-simd` 加了标量扫描（`scalar_sweep`）：上面每个字（Rd 0、Rn 1、Rm 2、Ra 3）在边界值的
+全部组合上（零、次正规、最小规格化数及其邻居、舍入的中点、各整数类型的界、最大数、无穷、quiet 和
+signalling NaN、积会下溢/上溢/相消的操作数；一个和两个操作数各 57 个值，三个操作数 21 个值的立方），
+十种 FPCR/FPSR 设置（默认且 IXC 已置、标志全清、除 IXC 外全置、全置、三种非默认舍入、FZ、DN、三者一起），
+每个字每种设置一行摘要，对 `qemu-aarch64` 逐行比较，共 700 行，全部相同；没有 qemu 时比存的总摘要
+（`scalar words`）。另加五个已知答案。原来的整个编码空间也仍然相同。变异检验 21 处（FMA 的种类表、
+舍入方式表、最值的与/或、`FNMUL` 的取反、无符号 32 位的范围检查、远离零的加倍和符号、单双精度的
+最小规格化数界、零因子检查、`UCVTF` 的符号检查、`FRINTX` 的 IXC、单双精度的清零、有符号的不定值检查、
+转换的 FZ、FMA 的 IXC 和 FPCR、两处 NaN 检查、PE 检查），每一处都让测试失败；只有"不先清 MXCSR"不让
+结果变（那样只是总走 helper）。AArch32 这边 `test_a32_diff` 原来的 VFP 用例 FPSCR 是随机的，几乎不走快
+路径（把标量加法故意改成减法它照样通过），所以加了 `g_vfp_plain`（就近舍入、无 FZ/DN、IXC 已置，操作数
+多是中等大小）：21217 个用例对 `qemu-arm` 0 处不同，把加法、开方、除法分别改坏各有 415、28、49 处不同。
+"非零除以无穷得零也收下"这一处变异两个测试都没有发现（那个零是精确的，只有次正规数除以大数下溢成零时
+才不同，随机用例没有碰到；乘法的同一个检查由标量扫描盖到）。
+
+微基准（这台 4 核虚拟机，x86-64 宿主有 FMA3/AVX2，`vmia run --root /`，交错三轮，"之前"是整数指令选择
+之后的同一棵树）：`d = d * 1.0000001 + 0.5 / (i + 1)` 五千万次（`UCVTF`、`FDIV`、`FMADD`）：之前 4.39、
+5.43、5.94 s，之后 1.03、0.97、0.94 s，原生 0.07 s；混合循环两千万次（`FMADD`/`FMSUB`、`FRINTM/A/X/Z`、
+`FMAXNM`/`FMINNM`、`FCVTZU`/`FCVTMS`/`FCVTAS`、X 的 `UCVTF`，单双精度）：之前 17.35、15.30、15.43 s，之后
+1.70、1.87、1.78 s，原生 0.27 s；同两个程序编成 armhf：5.51/5.95 s 到 1.03/1.03 s，36.51/35.79 s 到
+11.69/14.95 s。单条的循环五千万次：`FMADD` 2.91 到 0.20 s，`FCVTZU` 4.41 到 0.28 s，`FCVTMS` 4.59 到 0.34 s，
+结果全是整数（IXC 从不置）的 X `UCVTF` 加 `FMADD` 4.18 到 0.97 s，`FMAXNM` 2.68 到 0.84 s，`FRINTM` 3.36 到
+2.17 s，`FRINTA` 2.87 到 2.09 s（这台机器上同时有别的任务，各轮之间有两三成的起伏）。后三个剩下的时间不在这些指令上：循环里的 `FMUL`/`FADD` 仍是 `lift.c` 的 IR，x86-64 发射器对
+"往钉住的向量寄存器写 8 字节"（`put_vreg_scalar` 的两次 `IR_PUT`）的做法是把八个钉住的寄存器全部写回
+状态再读回来，每条标量结果两次；`d += (double)i` 这样只有 `SCVTF` 和 `FADD` 的循环每次迭代约 42 ns。试过
+把 `FADD`/`FSUB`/`FMUL`/`FDIV` 也改成调这个 helper（于是走上面的标量路径，并且变得精确）：第一个微基准
+0.95 到 0.57 s，混合循环 1.64 到 0.97 s，`FRINTM` 的循环 1.63 到 0.45 s（这三组是整数指令选择合入之前量的）；没有提交，因为别的后端不认这些
+描述，会变成每条都调 helper，而且该修的是 `IR_PUT`。
+
+没做的：`lift.c` 自己降成 IR 的那几条（见本节开头）没有动，仍不精确，也仍有上面说的写回开销；标量的
+`FCMP`/`FCCMP` 没有接（AArch32 的 `VCMP` 仍调 helper）；定点的标量转换、半精度、`FJCVTZS`、`[2^63, 2^64)`
+的无符号转换、恰好是最小整数的有符号转换、相消成零的融合和、次正规结果仍调 helper；x86 前端的标量形式
+（保留高位的 `ADDSS`）在 x86-64 发射器里仍不做；arm64 宿主的发射器和 wasm 后端不认新字段（只编译过）；
+没有 SSE4.1 或没有 FMA 的宿主走的是 helper，这里没法关掉 CPUID 位单独跑。存的翻译版本
+（`IR_JIT_SHARE_DISK_VERSION`）升到 13，旧文件不再使用。
+
 ## 8. 验证与后续方向
 
 - **已验证**：
