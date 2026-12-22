@@ -425,7 +425,7 @@ void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
         };
         out->compat32.hwcap = ARM_HWCAP;
         out->compat32.hwcap2 = ARM_HWCAP2_CRC32;
-        out->compat32.platform = "v7l";
+        out->compat32.platform = "v8l";
     } else {
         // Linux's x86 AT_HWCAP is CPUID 1 EDX. Its AT_HWCAP2 (ring-3 MWAIT, FSGSBASE) stays 0: the
         // engines keep the guest's FS base themselves.

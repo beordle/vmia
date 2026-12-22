@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/personality.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -276,7 +277,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[1], "-small-files")) small_files = 1;
         else return 2;
     }
-    CHECK(uname(&name) == 0 && !strncmp(name.machine, "arm", 3));
+    // An AArch64 kernel's machine, and the 32-bit one only in the 32-bit personality; qemu-arm's is its own.
+    CHECK(uname(&name) == 0 && (no_fault_address || !strcmp(name.machine, "aarch64")));
+    CHECK(personality(PER_LINUX32) != -1 && uname(&name) == 0 && !strncmp(name.machine, "armv", 4));
+    CHECK(personality(PER_LINUX) != -1);
     threads();
     signals();
     restart();

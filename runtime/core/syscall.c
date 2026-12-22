@@ -1572,7 +1572,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 310: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
     case 311: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
-    case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "x86_64")};
+    case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]},
+                                                                  task->process->machine == GUEST_AARCH64 ? "aarch64" : "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = file_call(task, KFILE_FLOCK, args)};
     case 74: case 75: return (GuestSyscallResult){.value = file_call(task, KFILE_FSYNC, args)};

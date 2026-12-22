@@ -111,6 +111,10 @@ typedef struct {
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // The CPU the guest is shown, the worker's, and how a thread the engine cannot run on ends: for
+    // the cross engine (worker/linux_cross_engine.h).
+    const GuestCpuModel *model;
+    void (*failed)(LinuxGuestThread *thread);
     // The instance's shared translations (core/instance/code_share.h), their index, and the process
     // table whose lock words guard them: with the shared banks (linux_shadow_share_reserve), the
     // engine shares translations with the instance's other processes. NULL: it does not.
@@ -169,6 +173,9 @@ typedef struct {
     // Continues `thread` (attached on this host thread) from the state start, clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
+    // As resume, from `regs`: `thread` ran in another engine until its execve started a program of
+    // this one's (start with these `regs`), and that call has ended.
+    void (*enter)(LinuxGuestThread *thread, GuestContext *regs);
     // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the
     // registers of the record GuestAbi.context_encode made, and its guest_fs. Returns 0 or a
     // negative Linux errno (-LINUX_ENOTSUP: the record has vector state this host does not keep).

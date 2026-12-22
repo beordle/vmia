@@ -310,14 +310,15 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.isa = config->isa;
     if (!engine.initialized) {
         pthread_atfork(before_fork, after_fork_parent, after_fork_child);
-        struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-        sigemptyset(&action.sa_mask);
-        sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
-        const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
-        for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
-            if (sigaction(faults[i], &action, NULL)) return "cannot install fault signal handler";
-        }
         engine.initialized = 1;
+    }
+    // Each time: the cross engine's were there while an ARM program ran.
+    struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
+    const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
+        if (sigaction(faults[i], &action, NULL)) return "cannot install fault signal handler";
     }
     return NULL;
 }
@@ -508,6 +509,12 @@ static void shadow_resume(LinuxGuestThread *thread) {
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
+static void shadow_enter(LinuxGuestThread *thread, GuestContext *regs) {
+    ShadowThread *st = shadow_of(thread);
+    st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
+    shadow_resume(thread);
+}
+
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *st = shadow_of(thread);
     int err = aarch64_shadow_thread_restore(&st->arch, record, size, thread->guest_fs, &st->start_pc);
@@ -577,6 +584,7 @@ const LinuxEngine linux_shadow_engine = {
     .fork = shadow_fork,
     .close = shadow_close,
     .resume = shadow_resume,
+    .enter = shadow_enter,
     .restore = shadow_restore,
     .detach = shadow_detach,
     .forget = shadow_forget,

@@ -5,6 +5,7 @@
 
 #include "cpu_state.h"
 
+#include <assert.h>
 #include <math.h>
 #include <string.h>
 
@@ -12,13 +13,18 @@ typedef struct { uint64_t d[2]; } Quad; // a double register uses the first half
 
 static inline unsigned field(uint32_t insn, unsigned at, unsigned bits) { return insn >> at & ((1u << bits) - 1); }
 
+// Element `i` of `bits` bits: 8, 16, 32 or 64, and within the two doubles.
 static uint64_t get(const Quad *q, unsigned i, unsigned bits) {
+    assert(bits >= 8 && bits <= 64);
     unsigned per = 64 / bits;
+    assert(i / per < 2);
     uint64_t v = q->d[i / per] >> (i % per * bits);
     return bits == 64 ? v : v & ((UINT64_C(1) << bits) - 1);
 }
 static void set(Quad *q, unsigned i, unsigned bits, uint64_t v) {
+    assert(bits >= 8 && bits <= 64);
     unsigned per = 64 / bits, at = i % per * bits;
+    assert(i / per < 2);
     uint64_t mask = bits == 64 ? ~UINT64_C(0) : (UINT64_C(1) << bits) - 1;
     q->d[i / per] = (q->d[i / per] & ~(mask << at)) | (v & mask) << at;
 }
@@ -314,6 +320,7 @@ static int three_same(ArmCpuState *s, uint32_t insn, unsigned op, int u, unsigne
     for (unsigned i = 0; i < count; ++i) {
         uint64_t a = get(&x, i, bits), b = get(&y, i, bits), v;
         if (op == 10 || code == 0xb1) {
+            assert(count >= 2); // no 64-bit elements (`any`)
             const Quad *from = i < count / 2 ? &x : &y;
             unsigned at = i % (count / 2) * 2;
             a = get(from, at, bits), b = get(from, at + 1, bits);
@@ -435,6 +442,7 @@ static int with_scalar(ArmCpuState *s, unsigned op, int u, unsigned size, unsign
 static void permute(ArmCpuState *s, unsigned op, unsigned size, unsigned d, unsigned m, int q) {
     Quad a = read_reg(s, d, q), b = read_reg(s, m, q), x = {{0, 0}}, y = {{0, 0}};
     unsigned bits = 8u << size, count = (q ? 128u : 64u) / bits;
+    assert(count >= 2); // no 64-bit elements (two_misc)
     for (unsigned i = 0; i < count; ++i) {
         switch (op) {
         case 0: x = b, y = a; break; // VSWP
@@ -472,6 +480,7 @@ static int two_misc(ArmCpuState *s, uint32_t insn, unsigned d, unsigned m, int q
         Quad r = {{0, 0}}, x;
         if (op == 6 || op == 14) { // VSHLL by the size, VCVT from half precision
             if (q || (d & 1) || size == 3 || (op == 14 && size != 1)) return -1;
+            assert(bits <= 32);
             x = read_reg(s, m, 0);
             for (unsigned i = 0; i < 64 / bits; ++i) {
                 uint64_t e = get(&x, i, bits);

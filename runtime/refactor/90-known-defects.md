@@ -325,6 +325,10 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | 影子引擎的 x87 指针在厂商不同的宿主上，和 FCS、FDS 的选择子 | AMD 的 guest 的指针由引擎保管：进入时映像里的加上翻译代码记的账，出口写进映像，不从 CPU 读回（AMD 的 CPU 在 ES 为 0 时留不到内核下一次保存寄存器；37-ir.md 第 11.6 节，"CPU 本身也留不住指针"）。剩下的：(1) Intel 的 guest 在 AMD 宿主上（从 Intel 搬来），每次离开翻译代码都丢 FIP（AMD 的 `XSAVE` 在 ES 为 0 时不存）；(2) AMD 的 guest 在 Intel 宿主上，ES 置位时 FDP 是 Intel 的（只在异常时更新）；(3) FCS 是按规则推出的（FIP 非 0 时 guest 的 CS），FDS 取翻译代码记下的操作数的段，`FLDENV`/`FRSTOR`/`XRSTOR` 之后和快照恢复后按 guest 的 DS，它们装进的别的选择子不对；(6) 32 位代码里 EVEX.W1 的 VPEXTRD/VPINSRD 等在 AMD 上是否 #UD 没测；(4) 引擎处理后接着跑的宿主信号（写监视等）丢掉的指针，由翻译代码在每条 x87 指令之后记的账补回（`x87_note`、`x86_resume_x87_pointers`，x87 循环约慢 1.4 倍），窗口模式下以 RSP 为基址的操作数记下的 FDP 是宿主地址，Windows 上只编译过 | (1) 按需要对 Intel 的 guest 也在出口处保住 FIP；(3) 要的话在陷入的 `FNSTENV`/`FNSAVE` 处解码最后一条带内存操作数的指令 |
 | IR 层（解释器、IR→wasm）的 SSE 浮点异常不屏蔽时 | MXCSR 的屏蔽位清零后，CPU 在那个异常发生时给 #XM（Linux 是 SIGFPE），IR 层照屏蔽时的结果算、只置标志（37-ir.md 第 5 节）；`RCPPS`、`RSQRTPS` 一族给精确值的舍入，不是 CPU 的 12 位近似（结果不同，但都在近似的误差内） | 有程序依赖 SSE 的 SIGFPE 时，在 `sse.c` 的精确路径里按屏蔽位报一个陷入（`IR_TRAP_FLOAT` 已有，x87 的 #MF 用它） |
 
+- x86-64 Linux 宿主上，AArch64 与 ARM 程序的翻译不在两次运行之间保留：缓存文件由第一个进程命名一次
+  （`linux_broker_cache`），影子引擎在读到程序的架构之前就命了名（`linux_shadow_share_reserve`），跨架构引擎再
+  打开得到 `EPERM`。应当先读程序头再决定由哪个引擎取缓存。AArch64 宿主没有这个冲突，ARM 程序的翻译会保留。
+
 ## 文件系统和动态链接待办（根文件系统之后）
 
 | 待办 | 现状 | 处理 |

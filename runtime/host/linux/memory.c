@@ -31,6 +31,7 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
 void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32) {
     if (compat32 == space->compat32) return;
     if (compat32 && !space->compat32) {
+        space->wide.page_size = space->memory.page_size;
         space->wide.high = space->high;
         space->wide.arena_low = space->arena_low;
         space->wide.arena_end = space->arena_end;
@@ -39,6 +40,7 @@ void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32) 
         space->arena_low = space->low;
         space->lib_hint_low = space->lib_hint_high = 0;
     } else if (!compat32) {
+        space->memory.page_size = space->wide.page_size;
         space->high = space->wide.high;
         space->arena_low = space->wide.arena_low;
         space->arena_end = space->wide.arena_end;
@@ -46,6 +48,7 @@ void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32) 
         space->lib_hint_high = space->wide.lib_hint_high;
     }
     if (compat32) {
+        space->memory.page_size = LINUX_COMPAT32_PAGE; // an AArch64 process's are 16 KiB
         space->high = compat32 == GUEST_ARM ? GUEST_ARM_TASK_SIZE : LINUX_IA32_TASK_SIZE;
         space->arena_end = space->high - LINUX_COMPAT32_STACK_GAP;
     }

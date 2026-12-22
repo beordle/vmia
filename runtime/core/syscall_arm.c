@@ -87,15 +87,6 @@ static GuestSyscallResult epoll_wait(Compat32 *c) {
     return r;
 }
 
-// uname: the machine a 32-bit program sees, that of the CPU model (an ARMv7).
-static GuestSyscallResult uname(Compat32 *c) {
-    enum { FIELD = 65, MACHINE = 4 * FIELD };
-    static const char machine[FIELD] = "armv7l";
-    GuestSyscallResult r = compat32_x86(c, 63, c->a[0], 0, 0, 0, 0, 0);
-    if (failed(r)) return r;
-    return compat32_out(c, c->a[0] + MACHINE, machine, sizeof(machine)) ? value(-LINUX_EFAULT) : r;
-}
-
 // send and recv: sendto and recvfrom without an address.
 static GuestSyscallResult send_message(Compat32 *c) {
     return compat32_x86(c, kernel_compat32_x86_number(GUEST_ARM, c->call->number), sx(c->a[0]), c->a[1], c->a[2], c->a[3], 0, 0);
@@ -208,7 +199,7 @@ static const Compat32Entry arm_calls[COMPAT32_NUMBERS] = {
     COMPAT32_CONV(119, sigreturn, 15)
     COMPAT32_CONV(120, clone, 56)
     COMPAT32_SAME(121, setdomainname, 171, 0)
-    COMPAT32_OWN(122, uname, 63, uname)
+    COMPAT32_SAME(122, uname, 63, 0)
     COMPAT32_SAME(125, mprotect, 10, 0)
     COMPAT32_CONV(126, sigprocmask, 14)
     COMPAT32_SAME(132, getpgid, 121, S(0))

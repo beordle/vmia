@@ -145,7 +145,7 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
-worker/linux_x86_64.c a64_jit host  the AArch64 IR JIT engine's settings and shared translation cache
+worker/linux_cross_engine.c engine host  the cross engine's settings and shared translation cache
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time

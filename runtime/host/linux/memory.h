@@ -30,7 +30,7 @@ typedef struct {
     // A 32-bit program's space (linux_memory_set_compat32), GUEST_I386 or GUEST_ARM: the window and
     // arena are its 4 GiB, and `wide` keeps what they were for a 64-bit program (GUEST_ANY).
     GuestMachine compat32;
-    struct { uint64_t high, arena_low, arena_end, lib_hint_low, lib_hint_high; } wide;
+    struct { uint64_t high, arena_low, arena_end, lib_hint_low, lib_hint_high, page_size; } wide;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
     // A space in a guest window (arch/window.h; core/mm/guest_window.h; linux_memory_init_window,
@@ -68,8 +68,9 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
 // RLIMIT_STACK and the guard gap, at least 128 MiB (LINUX_COMPAT32_STACK_GAP). A 32-bit program
 // counts on it: bionic's ziparchive checks that a name in a mapped archive lies below
 // start + 0xffffff, which wraps for a mapping just under 4 GiB. Or back to the 64-bit program's
-// window and arena it had (GUEST_ANY).
-enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_COMPAT32_STACK_GAP = 128u << 20 };
+// window and arena it had (GUEST_ANY). For an empty space: a 32-bit program's pages are 4 KiB
+// (LINUX_COMPAT32_PAGE), whatever the 64-bit program's are.
+enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_COMPAT32_PAGE = 4096, LINUX_COMPAT32_STACK_GAP = 128u << 20 };
 void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32);
 
 // An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to

@@ -239,7 +239,7 @@ static int context_decode(GuestContext *regs, const unsigned char *in, size_t si
 // audit_arch is AUDIT_ARCH_AARCH64.
 #define GUEST_ABI_AARCH64(PAGE) { \
     .machine = GUEST_AARCH64, \
-    .page_size = PAGE, \
+    .page_size = (PAGE), \
     .task_size = UINT64_C(1) << 48, \
     .arena_start = UINT64_C(0x8000000000), \
     .arena_end = UINT64_C(0x8200000000), \

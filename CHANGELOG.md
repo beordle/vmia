@@ -17,7 +17,7 @@ The first public development line. Everything below is new to users of this repo
 ### Added
 
 - 32-bit ARM programs (EABI: armhf, armel; A32 and Thumb-2 code with VFPv4 and NEON) run on Linux
-  x86-64 and in WebAssembly (`vmia.wasm`, the browser page's), beside AArch64 ones, and each can exec
+  x86-64, on Linux AArch64 with 4 KiB pages and in WebAssembly (`vmia.wasm`, the browser page's), beside AArch64 ones, and each can exec
   the other: Alpine's armv7 root file system works as the root. Not yet on the other hosts, and no
   snapshots of them
   (`runtime/refactor/58-arm32.md`).
