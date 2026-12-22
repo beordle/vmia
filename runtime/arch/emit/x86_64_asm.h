@@ -233,6 +233,13 @@ static inline void x64_jmp_reg(X64Buf *b, unsigned reg) {
     x64_modrm_reg(b, 4, reg);
 }
 
+// jmp [base + disp]
+static inline void x64_jmp_mem(X64Buf *b, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0xffu);
+    x64_modrm_disp(b, 4, base, disp);
+}
+
 // ---- Moves, Loads, Stores, Extensions -------------------------------------------------------
 
 static inline void x64_mov_rr(X64Buf *b, int is64, unsigned dst, unsigned src) {
@@ -455,6 +462,14 @@ static inline void x64_alu_rm(X64Buf *b, uint8_t op, int is64, unsigned reg, uns
     x64_rex(b, is64, reg, 0, base, 0);
     x64_u8(b, op);
     x64_modrm_disp(b, reg, base, disp);
+}
+
+// op [base + disp], imm8 (sign-extended): subop 0 add, 5 sub, 7 cmp.
+static inline void x64_alu_mi8(X64Buf *b, unsigned subop, int is64, unsigned base, int32_t disp, int8_t imm) {
+    x64_rex(b, is64, 0, 0, base, 0);
+    x64_u8(b, 0x83u);
+    x64_modrm_disp(b, subop, base, disp);
+    x64_u8(b, (uint8_t)imm);
 }
 
 static inline void x64_test_ri(X64Buf *b, int is64, unsigned r, int32_t imm) {

@@ -79,6 +79,14 @@ void cross_aarch64_thread_free(CrossAArch64Thread *t);
 
 void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share);
 
+// Counting how the thread's blocks leave (ir_jit_count_exits).
+void cross_aarch64_thread_count_exits(CrossAArch64Thread *t, int on);
+// The thread's IR JIT counters since they were last taken, added to `into`: IrJitStats' exits, then
+// its exit_misses, then CROSS_AARCH64_JIT_COUNTS more: exit_ras_hits, jit_compiled, shared_hits,
+// jit_executed, smc_invalidations, arena_flushes, chain_flushes, links_made.
+enum { CROSS_AARCH64_JIT_COUNTS = 8, CROSS_AARCH64_EXIT_COUNTS = 2 * IR_JIT_EXIT_KINDS + CROSS_AARCH64_JIT_COUNTS };
+void cross_aarch64_thread_take_counts(CrossAArch64Thread *t, _Atomic uint64_t into[CROSS_AARCH64_EXIT_COUNTS]);
+
 // Starts the program at `entry`: an AArch32 one (refactor/58-aarch32.md) when `aarch32`, whose
 // entry's bit 0 says Thumb.
 void cross_aarch64_thread_start(CrossAArch64Thread *t, uint64_t entry, uint64_t sp,

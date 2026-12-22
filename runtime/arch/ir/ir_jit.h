@@ -36,6 +36,23 @@ typedef struct IrJitExecOps {
     void (*end_write)(void *ptr, size_t used, void *ctx);
 } IrJitExecOps;
 
+// How a block left for the next one (IrJitStats.exits).
+// Slots of one set of the block cache: a block is in one of the IR_JIT_WAYS slots its address
+// selects, and takes the least recently looked up of them when it is in none.
+enum { IR_JIT_WAYS = 4 };
+
+typedef enum {
+    IR_JIT_EXIT_SELF = 0,     // to its own start (a loop of one block)
+    IR_JIT_EXIT_JUMP,         // a direct jump, the block's last instruction
+    IR_JIT_EXIT_COND,         // either way of a conditional branch, or an exit before the block's end
+    IR_JIT_EXIT_CALL,         // a direct call
+    IR_JIT_EXIT_CALL_IND,     // an indirect call
+    IR_JIT_EXIT_RETURN,       // a return
+    IR_JIT_EXIT_IND,          // any other indirect jump
+    IR_JIT_EXIT_OTHER,        // a system call, trap or fault
+    IR_JIT_EXIT_KINDS,
+} IrJitExitKind;
+
 typedef struct IrJitStats {
     uint64_t jit_compiled;      // blocks successfully compiled to native machine code
     uint64_t jit_executed;      // native JIT block executions
@@ -45,6 +62,14 @@ typedef struct IrJitStats {
     uint64_t smc_invalidations; // cached blocks re-lifted due to modified guest bytes
     uint64_t shared_hits;       // blocks adopted from IrJitShare without lifting/emitting
     uint64_t shared_compiled;   // blocks newly compiled and published into IrJitShare
+    uint64_t chain_flushes;     // times the chain table, return stack and link slots were all emptied
+    uint64_t links_made;        // link slots filled
+    // How blocks left, counted only while ir_jit_count_exits is on (IrJitExitKind); of each kind,
+    // how many found the next block neither in the chain table nor (a return) on top of the return
+    // stack; and the returns that the return stack's top answered.
+    uint64_t exits[IR_JIT_EXIT_KINDS];
+    uint64_t exit_misses[IR_JIT_EXIT_KINDS];
+    uint64_t exit_ras_hits;
 } IrJitStats;
 
 typedef struct IrJitSlot IrJitSlot;
@@ -57,7 +82,8 @@ typedef struct IrJit {
     size_t code_used;
 
     IrJitSlot *slots;
-    uint32_t slot_mask; // (1u << bits) - 1, 2-way set associative over slot pairs
+    uint32_t slot_mask; // sets minus 1: IR_JIT_WAYS slots each, the least recently looked up one replaced
+    uint32_t use_clock; // counts lookups (IrJitSlot.used)
     uint32_t slot_count;
 
     uint64_t *values;
@@ -72,12 +98,27 @@ typedef struct IrJit {
     uint64_t fast_owner;
     const void *fast_mem_ctx;
     int fast_enabled;
+    // The link slots given to this JIT's own blocks (IrBlock.link_base); the pool gives its own.
+    uint32_t link_next;
+    // Whether the emitter's code links blocks through slots: learnt from the first exit that asks
+    // for one (IrJitFastCtx.link_req). An emitter that does not never asks.
+    int link_exits;
+    // Counting how blocks leave (ir_jit_count_exits): every block then returns to ir_jit_run.
+    int count_exits;
+    uint32_t count_ras_top;
+    uint64_t count_ras[IR_JIT_RAS_SIZE];
 
     IrJitShare *share;
     IrJitShareStage share_stage; // where this JIT's blocks are made before they are published
     IrJitShareKeyFn share_key_fn;
     void *share_key_ctx;
 } IrJit;
+
+// Gives a context its link slots (IrJitFastCtx.links), empty, and takes them back. ir_jit_init and
+// ir_jit_destroy do it for an IrJit's own context; whoever runs a block's code with a context of
+// its own and a budget does it for that one. 0, or -1 without memory.
+int ir_jit_links_alloc(IrJitFastCtx *fast);
+void ir_jit_links_free(IrJitFastCtx *fast);
 
 // Initializes a cross-arch IR JIT instance over a caller-owned executable buffer `code_buf`
 // of `code_cap` bytes, with `1 << slot_bits` cache slots (bits clamped to [4, 16]; 0 => 10).
@@ -96,6 +137,10 @@ void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host);
 // Attaches an optional cross-thread / cross-process shared native code cache for
 // read-only file-backed guest mappings (main ELF, ld.so, and .so shared libraries).
 void ir_jit_attach_share(IrJit *jit, IrJitShare *share, IrJitShareKeyFn key_fn, void *key_ctx);
+
+// Counts how blocks leave in IrJitStats.exits, for measuring: while on, no block chains to the next
+// (each returns to ir_jit_run, which counts it and says what the chain table would have answered).
+void ir_jit_count_exits(IrJit *jit, int on);
 
 void ir_jit_destroy(IrJit *jit);
 

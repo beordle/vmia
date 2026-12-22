@@ -228,6 +228,14 @@ The first public development line. Everything below is new to users of this repo
   feeds its branch or conditional move directly; values stay in registers across guest memory
   accesses. An integer loop runs about 2.4 times faster than before; translations kept from earlier
   versions are made again (`runtime/refactor/56-host-emit.md`).
+- AArch64 and AArch32 guests on an x86-64 host: a translated block goes on into the next one through
+  a slot of the thread's own data that holds where that block's code is, instead of a hashed table
+  that two hot blocks could keep taking from each other; a call pushes its return block from such a
+  slot, and an indirect jump remembers its last target. The cache of blocks has four slots a set
+  instead of two. A busybox shell loop runs about 1.7 times faster than before, call-heavy integer
+  and libc code about 10%; translations kept from earlier versions are made again.
+  `--debug ir-jit-exits` prints how a process's blocks left, by kind
+  (`runtime/refactor/56-host-emit.md`, "块出口：链接槽").
 - AArch64 guests on an x86-64 host: code in memory that can be written (ART's JIT code cache,
   other JITs) is no longer compared with its translation on every dispatch, only after the guest
   names changed code with `IC IVAU`, as the architecture requires; hot JIT code dispatches several

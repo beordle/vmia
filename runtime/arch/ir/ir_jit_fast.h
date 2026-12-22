@@ -5,6 +5,8 @@
 //   1. 256-entry 4 KiB page inline software TLB (CoW-safe & map_gen-guarded)
 //   2. 1024-entry RX-only direct block-chaining jump table (skips outer prologue/epilogue)
 //   3. Bounded multi-block execution budget (1 for single-step lockstep, N for ir_jit_run)
+//   4. Per-exit link slots (IrJitLink): where a block's exit last went, found by an index that is
+//      the exit's own rather than by hashing the target at run time
 //
 // Both emit_aarch64.c and emit_x86_64.c pad their outer 5-argument JIT prologue to
 // IR_JIT_BODY_OFFSET (128 bytes), so every compiled block's inner chaining entry is at
@@ -28,6 +30,9 @@ enum {
     IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
+    IR_JIT_LINK_BITS = 16,
+    IR_JIT_LINK_SIZE = 1u << IR_JIT_LINK_BITS,     // 65536 slots, of which a page costs memory once used
+    IR_JIT_LINK_NOTES = 1u << 15,                  // links made before all are dropped at once
 };
 
 // Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
@@ -64,6 +69,50 @@ typedef struct IrJitRasEntry {
 } IrJitRasEntry;
 
 _Static_assert(sizeof(IrJitRasEntry) == 16, "IrJitRasEntry must be 16 bytes (index << 4)");
+
+// A link slot: where one exit of a block last went. Emitted code never changes after it is made
+// (it is shared between processes and kept on disk, ir_jit_share.h), so a block is linked to the
+// next through data of the thread running it: the exit compares the address it is going to with the
+// slot's and jumps through the slot. The slot is found by the exit, not by the target: its index is
+// a constant in the code (ir_jit_link_at), the same for every thread and process that runs the
+// code. Whoever has a block made gives it a run of slots of its own (IrBlock.link_base); a run that
+// passes the table's end starts again at its beginning, and two exits that so share a slot only
+// take turns in it, since the target is compared. ir_jit.c fills a slot when an exit reported that
+// it missed (IrJitFastCtx.link_req) and empties it whenever the chain table loses the same block
+// (ir_jit_chain_flush, ir_jit_links_drop).
+typedef struct IrJitLink {
+    uint64_t key;      // the target's guest PC + 1; 0 = empty, so memory never written holds none
+    uintptr_t body;    // (uintptr_t)fn + IR_JIT_BODY_OFFSET of the target's code
+} IrJitLink;
+
+_Static_assert(sizeof(IrJitLink) == 16, "IrJitLink must be 16 bytes (index << 4)");
+
+// One link made (IrJitFastCtx.link_notes): the slot it filled, and the next note of a link to the
+// same block (index + 1, 0 ends the list), so that a block's links are found when it goes.
+typedef struct IrJitLinkNote {
+    uint32_t at;
+    uint32_t next;
+} IrJitLinkNote;
+
+// A block's slots, from IrBlock.link_base on.
+enum {
+    IR_JIT_LINK_TAKEN = 0, // the terminator: a direct jump or call, a branch taken, an indirect jump's last target
+    IR_JIT_LINK_OTHER = 1, // the terminator: a branch not taken; the block at a call's return address
+    IR_JIT_LINK_SIDE = 2,  // then one for each exit before the block's end (IR_EXIT_IF without a trap), in order
+};
+
+static inline uint32_t ir_jit_link_at(const IrBlock *b, uint32_t which) {
+    return (b->link_base + which) & (IR_JIT_LINK_SIZE - 1u);
+}
+
+// How many slots the block's code uses.
+static inline uint32_t ir_jit_block_links(const IrBlock *b) {
+    uint32_t n = IR_JIT_LINK_SIDE;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        if (b->ops[i].op == IR_EXIT_IF && b->ops[i].aux == IR_TRAP_NONE) ++n;
+    }
+    return n;
+}
 
 // Relocation records for host pointers embedded inside emitted native machine code, enabling
 // ASLR-safe persistence and restoration of `IrJitShare` code caches across OS processes.
@@ -103,6 +152,16 @@ typedef struct IrJitFastCtx {
     IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +128: 256-entry 4 KiB page software TLB (<= 504 for A64 LDP!)
     IrJitChainEntry chain[IR_JIT_CHAIN_SIZE];
     IrJitRasEntry ras[IR_JIT_RAS_SIZE];
+    // Link slots (IrJitLink), IR_JIT_LINK_SIZE of them, zeroed; NULL where there are none, and then
+    // no code that uses them may run with a budget (an exit looks at its slot only once it has
+    // taken one from the budget). The owner of the context allocates them (ir_jit_links_alloc).
+    IrJitLink *links;
+    // What an exit that found its slot empty or holding another target left for whoever runs the
+    // next block: the slot's index + 1. Zeroed before a block is entered from outside.
+    uint32_t link_req;
+    uint32_t link_notes_len;
+    IrJitLinkNote *link_notes; // IR_JIT_LINK_NOTES of them: every link made since the last flush
+    uint64_t link_epoch;       // counts the flushes: a list of notes kept from before one is void
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
@@ -443,6 +502,20 @@ static inline void ir_jit_mark_dead_ops(const IrBlock *block, const IrJitMemEnv 
     }
 }
 
+// Empties every link slot: those the notes name, which are all that were filled.
+static inline void ir_jit_links_flush(IrJitFastCtx *fast) {
+    if (fast->links && fast->link_notes) {
+        for (uint32_t i = 0; i < fast->link_notes_len; ++i) {
+            fast->links[fast->link_notes[i].at] = (IrJitLink){0, 0};
+        }
+    }
+    fast->link_notes_len = 0;
+    fast->link_req = 0;
+    fast->link_epoch++;
+}
+
+// Forgets every block the thread could reach without asking: the chain table, the return stack and
+// the link slots. Whatever makes a translation stale for the thread calls this (ir_jit.c).
 static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     for (uint32_t i = 0; i < IR_JIT_CHAIN_SIZE; ++i) {
         fast->chain[i].pc = ~UINT64_C(0);
@@ -452,6 +525,28 @@ static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     for (uint32_t i = 0; i < IR_JIT_RAS_SIZE; ++i) {
         fast->ras[i].pc = ~UINT64_C(0);
         fast->ras[i].body = 0;
+    }
+    ir_jit_links_flush(fast);
+}
+
+// Fills slot `at` with the block at `pc` whose code's body is `body`, and notes it at the head of
+// the list `*head` (the target's: index + 1 of its newest note). Returns 0 when there is no room
+// to note it: the caller flushes and may link again.
+static inline int ir_jit_link_set(IrJitFastCtx *fast, uint32_t at, uint64_t pc, uintptr_t body, uint32_t *head) {
+    if (!fast->links || !fast->link_notes || at >= IR_JIT_LINK_SIZE) return 1;
+    if (fast->link_notes_len >= IR_JIT_LINK_NOTES) return 0;
+    fast->link_notes[fast->link_notes_len] = (IrJitLinkNote){.at = at, .next = *head};
+    *head = ++fast->link_notes_len;
+    fast->links[at] = (IrJitLink){.key = pc + 1u, .body = body};
+    return 1;
+}
+
+// Empties the slots of the list `head` that still lead to the block at `pc`.
+static inline void ir_jit_links_drop(IrJitFastCtx *fast, uint32_t head, uint64_t pc) {
+    if (!fast->links || !fast->link_notes) return;
+    for (uint32_t n = head; n && n <= fast->link_notes_len; n = fast->link_notes[n - 1u].next) {
+        IrJitLink *l = &fast->links[fast->link_notes[n - 1u].at];
+        if (l->key == pc + 1u) *l = (IrJitLink){0, 0};
     }
 }
 

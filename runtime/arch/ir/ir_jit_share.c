@@ -40,6 +40,7 @@ typedef struct IrJitShareHeader {
     // and waits a while for those to end (ir_jit_share_save): a save writes what does not change.
     _Atomic uint32_t filling;
     _Atomic uint32_t saving;
+    _Atomic uint32_t link_next; // the link slots given out (ir_jit_share_take_links)
     uint32_t set_mask; // sets - 1; the sets follow the header
 } IrJitShareHeader;
 
@@ -666,6 +667,7 @@ int ir_jit_share_load(IrJitShare *share,
     size_t meta_end = hdr_bytes + meta_payload;
     size_t off = hdr_bytes;
     uint64_t loaded_blocks = 0;
+    uint32_t link_next = 0;
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)meta_buf;
 
     while (off < meta_end) {
@@ -764,6 +766,9 @@ int ir_jit_share_load(IrJitShare *share,
         e->block.insn_cap = e->block.ninsns;
         e->block.op_cap = e->block.nops;
         e->block.term.ic_target = 0;
+        // New blocks take link slots after the loaded ones' (ir_jit_share_take_links).
+        uint32_t links_end = e->block.link_base + ir_jit_block_links(&e->block);
+        if (links_end > link_next) link_next = links_end;
 
         bucket_insert(hdr, key_set_index(hdr, &e->key), (uint32_t)off);
         loaded_blocks++;
@@ -780,6 +785,7 @@ int ir_jit_share_load(IrJitShare *share,
     atomic_store_explicit(&hdr->code_used, code_used, memory_order_relaxed);
     atomic_store_explicit(&hdr->published, loaded_blocks, memory_order_relaxed);
     atomic_store_explicit(&hdr->loaded_published, loaded_blocks, memory_order_relaxed);
+    atomic_store_explicit(&hdr->link_next, link_next, memory_order_relaxed);
     atomic_store_explicit(&hdr->reloc_all, 1u, memory_order_release);
     return 0;
 
@@ -792,6 +798,13 @@ fail_reset:
     share->emit_reloc = saved_emit;
     share->movable = saved_movable;
     return -1;
+}
+
+uint32_t ir_jit_share_take_links(IrJitShare *share, uint32_t count) {
+    if (!share || !share->meta_buf) return 0;
+    IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)share->meta_buf;
+    if (hdr->magic != IR_JIT_SHARE_MAGIC) return 0;
+    return atomic_fetch_add_explicit(&hdr->link_next, count, memory_order_relaxed);
 }
 
 uint64_t ir_jit_share_loaded_count(const IrJitShare *share) {

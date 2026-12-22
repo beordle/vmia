@@ -278,7 +278,7 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
         .ctx = NULL,
     };
     aarch64_cpu_state_init(&t->st, &t->env);
-    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 12) != 0) {
+    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 13) != 0) {
         free(t);
         return NULL;
     }
@@ -390,6 +390,26 @@ void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share)
     if (!t || !t->jit_inited) return;
     if (share) ir_jit_attach_share(&t->jit, share, cross_aarch64_share_key, t);
     else ir_jit_attach_share(&t->jit, NULL, NULL, NULL);
+}
+
+void cross_aarch64_thread_count_exits(CrossAArch64Thread *t, int on) {
+    if (t && t->jit_inited) ir_jit_count_exits(&t->jit, on);
+}
+
+void cross_aarch64_thread_take_counts(CrossAArch64Thread *t, _Atomic uint64_t into[CROSS_AARCH64_EXIT_COUNTS]) {
+    if (!t || !t->jit_inited) return;
+    IrJitStats *st = &t->jit.stats;
+    uint64_t *more[CROSS_AARCH64_JIT_COUNTS] = {
+        &st->exit_ras_hits, &st->jit_compiled, &st->shared_hits, &st->jit_executed,
+        &st->smc_invalidations, &st->arena_flushes, &st->chain_flushes, &st->links_made,
+    };
+    for (unsigned i = 0; i < CROSS_AARCH64_EXIT_COUNTS; ++i) {
+        uint64_t *n = i < IR_JIT_EXIT_KINDS ? &st->exits[i]
+                      : i < 2 * IR_JIT_EXIT_KINDS ? &st->exit_misses[i - IR_JIT_EXIT_KINDS]
+                                                  : more[i - 2 * IR_JIT_EXIT_KINDS];
+        if (*n) atomic_fetch_add_explicit(&into[i], *n, memory_order_relaxed);
+        *n = 0;
+    }
 }
 
 void cross_aarch64_thread_free(CrossAArch64Thread *t) {
@@ -534,7 +554,7 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
     memset(vbuf, 0, sizeof(vbuf));
 
     IrJit jit;
-    if (ir_jit_init(&jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 12) != 0) {
+    if (ir_jit_init(&jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 13) != 0) {
         set_err(err_buf, err_cap, "cross-aarch64: cannot initialize IR JIT");
         return 125;
     }

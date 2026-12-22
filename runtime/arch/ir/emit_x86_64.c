@@ -2261,11 +2261,27 @@ static void emit_call_op_helper(X64EmitState *e, const IrBlock *block, uint32_t 
     emit_x64_vpins_load(e);
 }
 
-// Inline jump exit + 16-entry Return Address Stack (RAS) + 1024-entry direct block-chaining dispatch
-// (uses ONLY RAX, RCX, RDX so superblock IR_EXIT_IF side exits preserve SSA pool registers).
+// Leaves the block for the guest address `target_pc` (const_target) or the one in `target_reg`:
+// writes the PC and, where the exit may chain (with_fast), goes on in the next block's code without
+// returning, when the thread has a budget left and knows the block; else fills the IrExit and falls
+// through to the caller's jump to the epilogue. Emitted code is never changed once made, so the
+// next block is found through the thread's data (ir_jit_fast.h):
+//   - a direct exit, through its link slot `link` (IR_JIT_LINK_*): compare the target, jump;
+//   - a call first pushes the block at its return address, as its slot IR_JIT_LINK_OTHER has it,
+//     on the return stack (an empty slot pushes an entry no return matches);
+//   - a return, through the top of the return stack if that is where it goes, else the chain table;
+//   - any other indirect jump, through its slot (the target it went to last), else the chain table.
+// A direct exit whose slot holds another target, and an indirect one whose slot is empty, leave
+// the slot's index in link_req and return: ir_jit_run fills it with the block it runs next.
+// The budget is taken first (one subtraction in memory, undone when the exit then returns after
+// all), so an exit without one touches nothing else: no slot, no stack (ir_jit_run pushes the return
+// of a call that left so).
+// A side exit (IR_EXIT_IF) runs with the block's values in their registers: only RAX, RCX and RDX
+// are used unless the exit is the terminator's (a call or an indirect jump always is), which may
+// use RSI as well.
 static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int with_fast,
                                    int const_target, uint64_t target_pc, unsigned target_reg,
-                                   uint8_t hint, uint64_t ret_pc, uint32_t insn) {
+                                   uint8_t hint, uint64_t ret_pc, uint32_t insn, uint32_t link) {
     X64Buf *b = &st->buf;
     unsigned pc_reg = target_reg;
     if (const_target) {
@@ -2275,112 +2291,84 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
         x64_mov_rr(b, 1, X64_RAX, pc_reg);
         pc_reg = X64_RAX;
     }
-    int push_ret = with_fast && hint == IR_HINT_CALL && ret_pc != 0;
-    // Movable code reads where the block runs from the PC, which the next store overwrites.
-    if (push_ret && st->movable) emit_x64_guest_addr(st, X64_RDX, ret_pc);
     x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, pc_reg);
 
     if (with_fast) {
-        if (push_ret && st->movable) {
-            // RDX = the return address. RAX = its chained body or 0, pushed with it on the RAS;
-            // then RAX is the target again (the PC just stored).
-            emit_x64_chain_entry(b, X64_RCX, X64_RDX);
-            x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)offsetof(IrJitFastCtx, chain));
-            x64_cmp_rr(b, 1, X64_RAX, X64_RDX);
-            X64Fixup f_ret_miss = x64_jcc_placeholder(b, X64_NE);
-            x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)offsetof(IrJitFastCtx, chain) + 8);
-            X64Fixup f_ret_got = x64_jmp_placeholder(b);
-            x64_patch_fixup(b, f_ret_miss, x64_pos(b));
-            x64_mov_ri32(b, X64_RAX, 0);
-            x64_patch_fixup(b, f_ret_got, x64_pos(b));
+        const int32_t budget_off = (int32_t)offsetof(IrJitFastCtx, budget);
+        const int32_t top_off = (int32_t)offsetof(IrJitFastCtx, ras_top);
+        const int32_t ras_off = (int32_t)offsetof(IrJitFastCtx, ras);
+        const int32_t chain_off = (int32_t)offsetof(IrJitFastCtx, chain);
+        const uint32_t at = ir_jit_link_at(block, link);
+        const int32_t slot = (int32_t)(at * (uint32_t)sizeof(IrJitLink));
+        X64Fixup f_ask = {0}, f_miss = {0};
+        int ask = 0, miss = 0;
 
-            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
-            x64_add_ri(b, 0, X64_RCX, 1);
-            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
-            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
-            x64_shl_imm(b, 1, X64_RCX, 4);
-            x64_add_rr(b, 1, X64_RCX, RX_FAST);
-            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras) + 8, X64_RAX);
-            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras), X64_RDX);
-            x64_load_disp(b, 3, X64_RAX, RX_STATE, (int32_t)block->guest->pc_offset);
-        } else if (push_ret) {
-            uint32_t ret_idx = ir_jit_chain_index(ret_pc);
-            int32_t ret_off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(ret_idx * 16u);
-            x64_load_disp(b, 3, X64_RDX, RX_FAST, ret_off);
-            x64_mov_ri64(b, X64_RCX, ret_pc);
-            x64_cmp_rr(b, 1, X64_RDX, X64_RCX);
-            X64Fixup f_match_ret = x64_jcc_placeholder(b, X64_E);
-            x64_mov_ri32(b, X64_RDX, 0);
-            X64Fixup f_got_ret = x64_jmp_placeholder(b);
-            x64_patch_fixup(b, f_match_ret, x64_pos(b));
-            x64_load_disp(b, 3, X64_RDX, RX_FAST, ret_off + 8);
-            x64_patch_fixup(b, f_got_ret, x64_pos(b));
+        x64_alu_mi8(b, 5, 1, RX_FAST, budget_off, 1); // budget -= 1; it was 0: carry
+        X64Fixup f_no_budget = x64_jcc_placeholder(b, X64_B);
 
-            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
-            x64_add_ri(b, 0, X64_RCX, 1);
-            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
-            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
-            x64_shl_imm(b, 1, X64_RCX, 4);
-            x64_add_rr(b, 1, X64_RCX, RX_FAST);
-            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras) + 8, X64_RDX);
-            x64_mov_ri64(b, X64_RDX, ret_pc);
-            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras), X64_RDX);
+        if (hint == IR_HINT_CALL && ret_pc != 0) {
+            // ras[++top] = {the return slot's key - 1 (the PC; of an empty slot ~0), its body}
+            const int32_t ret_slot = (int32_t)(ir_jit_link_at(block, IR_JIT_LINK_OTHER) * (uint32_t)sizeof(IrJitLink));
+            x64_load_disp(b, 3, X64_RDX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, links));
+            x64_load_disp(b, 2, X64_RSI, RX_FAST, top_off);
+            x64_load_disp(b, 3, X64_RCX, X64_RDX, ret_slot);
+            x64_add_ri(b, 0, X64_RSI, 1);
+            x64_and_ri(b, 0, X64_RSI, IR_JIT_RAS_SIZE - 1);
+            x64_sub_ri(b, 1, X64_RCX, 1);
+            x64_store_disp(b, 2, RX_FAST, top_off, X64_RSI);
+            x64_shl_imm(b, 1, X64_RSI, 4);
+            x64_add_rr(b, 1, X64_RSI, RX_FAST);
+            x64_store_disp(b, 3, X64_RSI, ras_off, X64_RCX);
+            x64_load_disp(b, 3, X64_RCX, X64_RDX, ret_slot + 8);
+            x64_store_disp(b, 3, X64_RSI, ras_off + 8, X64_RCX);
         }
 
-        x64_load_disp(b, 3, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
-        x64_test_rr(b, 1, X64_RCX, X64_RCX);
-        X64Fixup f_no_budget = x64_jcc_placeholder(b, X64_E);
         if (!const_target && hint == IR_HINT_RETURN) {
-            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
-            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
-            x64_mov_rr(b, 0, X64_RDX, X64_RCX);
-            x64_shl_imm(b, 1, X64_RDX, 4);
-            x64_add_rr(b, 1, X64_RDX, RX_FAST);
-            x64_load_disp(b, 3, X64_RCX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, ras));
-            x64_cmp_rr(b, 1, X64_RCX, pc_reg);
-            X64Fixup f_ras_pc_miss = x64_jcc_placeholder(b, X64_NE);
-            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
+            // The return stack's top, when it is where this goes: popped, and its body entered. An
+            // entry with a PC a return can have was pushed from a filled slot, so it has a body.
+            x64_load_disp(b, 2, X64_RCX, RX_FAST, top_off);
+            x64_mov_rr(b, 0, X64_RSI, X64_RCX);
+            x64_shl_imm(b, 1, X64_RSI, 4);
+            x64_add_rr(b, 1, X64_RSI, RX_FAST);
+            x64_alu_rm(b, 0x3bu, 1, pc_reg, X64_RSI, ras_off);
+            X64Fixup f_ras_miss = x64_jcc_placeholder(b, X64_NE);
             x64_sub_ri(b, 0, X64_RCX, 1);
             x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
-            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
-            x64_load_disp(b, 3, X64_RDX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, ras) + 8);
-            x64_test_rr(b, 1, X64_RDX, X64_RDX);
-            X64Fixup f_ras_no_body = x64_jcc_placeholder(b, X64_E);
-            x64_load_disp(b, 3, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
-            x64_sub_ri(b, 1, X64_RCX, 1);
-            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
-            x64_jmp_reg(b, X64_RDX);
-            size_t ras_fallback = x64_pos(b);
-            x64_patch_fixup(b, f_ras_pc_miss, ras_fallback);
-            x64_patch_fixup(b, f_ras_no_body, ras_fallback);
-        }
-        if (const_target && !st->movable) {
-            uint32_t idx = ir_jit_chain_index(target_pc);
-            int32_t off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(idx * 16u);
-            x64_load_disp(b, 3, X64_RDX, RX_FAST, off);
-            x64_cmp_rr(b, 1, X64_RDX, pc_reg);
-            X64Fixup f_miss = x64_jcc_placeholder(b, X64_NE);
-            x64_sub_ri(b, 1, X64_RCX, 1);
-            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
-            x64_load_disp(b, 3, X64_RDX, RX_FAST, off + 8);
-            x64_jmp_reg(b, X64_RDX);
-            size_t miss_pos = x64_pos(b);
-            x64_patch_fixup(b, f_no_budget, miss_pos);
-            x64_patch_fixup(b, f_miss, miss_pos);
+            x64_store_disp(b, 2, RX_FAST, top_off, X64_RCX);
+            x64_jmp_mem(b, X64_RSI, ras_off + 8);
+            x64_patch_fixup(b, f_ras_miss, x64_pos(b));
         } else {
-            emit_x64_chain_entry(b, X64_RDX, pc_reg);
-            x64_load_disp(b, 3, X64_RCX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, chain));
-            x64_cmp_rr(b, 1, X64_RCX, pc_reg);
-            X64Fixup f_miss = x64_jcc_placeholder(b, X64_NE);
-            x64_load_disp(b, 3, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
-            x64_sub_ri(b, 1, X64_RCX, 1);
-            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
-            x64_load_disp(b, 3, X64_RDX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, chain) + 8);
-            x64_jmp_reg(b, X64_RDX);
-            size_t miss_pos = x64_pos(b);
-            x64_patch_fixup(b, f_no_budget, miss_pos);
-            x64_patch_fixup(b, f_miss, miss_pos);
+            x64_load_disp(b, 3, X64_RDX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, links));
+            x64_lea(b, 1, X64_RCX, pc_reg, 1);
+            x64_alu_rm(b, 0x3bu, 1, X64_RCX, X64_RDX, slot);
+            X64Fixup f_other = x64_jcc_placeholder(b, X64_NE);
+            x64_jmp_mem(b, X64_RDX, slot + 8);
+            if (const_target) {
+                f_ask = f_other;
+                ask = 1;
+            } else {
+                // Another target than last time goes by the chain table; only an empty slot asks.
+                x64_patch_fixup(b, f_other, x64_pos(b));
+                x64_alu_mi8(b, 7, 1, X64_RDX, slot, 0);
+                f_ask = x64_jcc_placeholder(b, X64_E);
+                ask = 1;
+            }
         }
+        if (!const_target) {
+            emit_x64_chain_entry(b, X64_RDX, pc_reg);
+            x64_alu_rm(b, 0x3bu, 1, pc_reg, X64_RDX, chain_off);
+            f_miss = x64_jcc_placeholder(b, X64_NE);
+            miss = 1;
+            x64_jmp_mem(b, X64_RDX, chain_off + 8);
+        }
+        if (ask) {
+            x64_patch_fixup(b, f_ask, x64_pos(b));
+            x64_mov_mi(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, link_req), at + 1u);
+        }
+        // Not chained after all: the budget is as it was (without one it went from 0 to ~0).
+        if (miss) x64_patch_fixup(b, f_miss, x64_pos(b));
+        x64_patch_fixup(b, f_no_budget, x64_pos(b));
+        x64_alu_mi8(b, 0, 1, RX_FAST, budget_off, 1);
     }
 
     uint64_t hdr = (uint64_t)IR_EXIT_JUMP | ((uint64_t)hint << 16);
@@ -2815,6 +2803,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         loop_top = x64_pos(b);
     }
 
+    uint32_t side_link = IR_JIT_LINK_SIDE; // the next side exit's link slot
     for (uint32_t i = 0; i < block->nops; ++i) {
         const IrOp *op = &block->ops[i];
         if ((op->flags & IR_OP_COLD) || st.ra.dead[i]) continue;
@@ -3927,7 +3916,8 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             X64Fixup f_skip = x64_jcc_placeholder(b, (X64Cond)((unsigned)cc ^ 1u));
             if (op->aux == IR_TRAP_NONE) {
                 emit_x64_sync_loop_budget(&st);
-                emit_x64_jump_or_chain(&st, block, with_fast, 1, op->imm, X64_RAX, IR_HINT_NONE, 0, op->insn);
+                emit_x64_jump_or_chain(&st, block, with_fast, 1, op->imm, X64_RAX, IR_HINT_NONE, 0, op->insn,
+                                       side_link++);
                 push_exit(&st, x64_jmp_placeholder(b));
             } else {
                 emit_x64_vpins_spill(&st);
@@ -4007,7 +3997,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         } else {
             emit_x64_sync_loop_budget(&st);
             emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc, X64_RAX, t->hint,
-                                   t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn);
+                                   t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn, IR_JIT_LINK_TAKEN);
         }
         break;
     case IR_TERM_BRANCH: {
@@ -4017,7 +4007,8 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             emit_x64_self_loop_latch(&st, block, loop_top, IR_HINT_NONE, t->insn);
         } else {
             emit_x64_sync_loop_budget(&st);
-            emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc, X64_RAX, IR_HINT_NONE, 0, t->insn);
+            emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc, X64_RAX, IR_HINT_NONE, 0, t->insn,
+                                   IR_JIT_LINK_TAKEN);
         }
         push_exit(&st, x64_jmp_placeholder(b));
         x64_patch_fixup(b, f_false, x64_pos(b));
@@ -4025,14 +4016,15 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             emit_x64_self_loop_latch(&st, block, loop_top, IR_HINT_NONE, t->insn);
         } else {
             emit_x64_sync_loop_budget(&st);
-            emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc_false, X64_RAX, IR_HINT_NONE, 0, t->insn);
+            emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc_false, X64_RAX, IR_HINT_NONE, 0, t->insn,
+                                   IR_JIT_LINK_OTHER);
         }
         break;
     }
     case IR_TERM_JUMP_IND:
         emit_load_val(b, X64_RAX, t->target);
         emit_x64_jump_or_chain(&st, block, can_chain, 0, 0, X64_RAX, t->hint,
-                               t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn);
+                               t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn, IR_JIT_LINK_TAKEN);
         break;
     case IR_TERM_SYSCALL:
         emit_x64_guest_addr(&st, X64_RAX, t->pc);

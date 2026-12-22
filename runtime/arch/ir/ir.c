@@ -60,6 +60,7 @@ void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->native_fn = IR_NATIVE_NONE;
     b->spin_hint = 0;
     b->relocatable = 0;
+    b->link_base = 0;
     b->oom = 0;
     memset(&b->term, 0, sizeof b->term);
 }

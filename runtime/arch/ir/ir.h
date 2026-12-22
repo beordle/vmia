@@ -397,6 +397,9 @@ typedef struct IrBlock {
     // The front end sets it (the AArch64 one does); ir_optimize keeps it true. A tier that runs a
     // block only at pc may ignore it (refactor/37-ir.md, section 2).
     uint8_t relocatable;
+    // The first of the link slots the block's code uses on a host whose code links blocks through
+    // data (arch/ir/ir_jit_fast.h, IrJitLink); whoever has the code made sets it.
+    uint32_t link_base;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 

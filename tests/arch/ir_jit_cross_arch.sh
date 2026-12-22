@@ -1506,7 +1506,7 @@ static int test_smc_and_fault(void) {
                 rex.kind != IR_EXIT_SYSCALL || cst.gpr[X86_RAX] != 0x7770u) { rc = -30; break; }
 #endif
         }
-        // 1) Mid-call 2-way IrJitSlot eviction (`slot_unlink_chain` WITHOUT gen bump or arena flush!)
+        // 1) Mid-call IrJitSlot eviction (`slot_unlink_chain` WITHOUT gen bump or arena flush!)
         //    must scrub `ret_pc` from `fast->ras` before `s->block` is recycled:
         if (rc == 0) {
             IrExit rex = {0}; uint64_t ran = 0;
@@ -1523,7 +1523,7 @@ static int test_smc_and_fault(void) {
             if (rc == 0 && (jit.fast.ras[top_slot].pc != ret_pc || jit.fast.ras[top_slot].body == 0)) {
                 rc = -32;
             }
-            // Evict `ret_pc` from the 64-slot (32-set x 2-way) cache by stepping 160 distinct blocks (zero arena flushes):
+            // Evict `ret_pc` from the 64-slot (16 sets of IR_JIT_WAYS) cache by stepping 160 distinct blocks (zero arena flushes):
             uint64_t flushes_before = jit.stats.arena_flushes;
             for (uint32_t e = 0; rc == 0 && e < 160u && jit.fast.ras[top_slot].body != 0; ++e) {
                 uint64_t epc = 0x8000u + (uint64_t)e * 16u;
@@ -1571,6 +1571,144 @@ static int test_smc_and_fault(void) {
 #endif
         }
     }
+#if defined(IRJIT_GUEST_AARCH64)
+    // Blocks linked through link slots (refactor/56-host-emit.md, section 7, "块出口"; the x86-64 emitter
+    // makes them, and where no emitter does the same answers are still the right ones): a link
+    // must not outlive what it leads to, the budget must bound a loop of links exactly, and a step
+    // must stop at each block.
+    if (rc == 0) {
+        IrCacheHost lk_host = host;
+        lk_host.writable = NULL; // code that cannot change without the generation: blocks may chain
+        const uint64_t a_pc = 0x7800u, b_pc = 0x7900u, p_pc = 0x7a00u, q_pc = 0x7b00u;
+        const uint64_t r_pc = 0x7c00u, t1_pc = 0x7d00u, t2_pc = 0x7e00u;
+        // Conditional branches on x3, which is 0: a block does not end at an unconditional one.
+        const uint32_t code_a[3] = {0xb4000803u, 0xd28eeee0u, 0xd4000001u}; // cbz x3,B; movz x0,#0x7777; svc #0
+        const uint32_t code_v1[2] = {0xd2822220u, 0xd4000001u}; // movz x0,#0x1111; svc #0
+        const uint32_t code_v2[2] = {0xd2844440u, 0xd4000001u}; // movz x0,#0x2222; svc #0
+        const uint32_t code_v3[2] = {0xd2866660u, 0xd4000001u}; // movz x0,#0x3333; svc #0
+        const uint32_t code_p[2] = {0x91000421u, 0xb40007e3u};  // add x1,x1,#1; cbz x3,Q
+        const uint32_t code_q[1] = {0xb4fff803u};               // cbz x3,P
+        const uint32_t code_r[1] = {0xd61f0040u};               // br x2
+        memcpy(img.mem + a_pc, code_a, sizeof(code_a));
+        memcpy(img.mem + b_pc, code_v1, sizeof(code_v1));
+        memcpy(img.mem + p_pc, code_p, sizeof(code_p));
+        memcpy(img.mem + q_pc, code_q, sizeof(code_q));
+        memcpy(img.mem + r_pc, code_r, sizeof(code_r));
+        memcpy(img.mem + t1_pc, code_v1, sizeof(code_v1));
+        memcpy(img.mem + t2_pc, code_v2, sizeof(code_v2));
+        atomic_fetch_add(&gen, 1u);
+        ir_jit_flush(&jit);
+        AArch64CpuState lst;
+        IrExit lex = {0};
+        uint64_t lran = 0;
+#define LK_RUN(start, max) \
+    (aarch64_cpu_state_init(&lst, NULL), lst.sp = 0xe000u, lst.pc = (start), lst.x[2] = lk_x2, \
+     ir_jit_run(&jit, &lk_host, &lst, &mem, (max), &lran, &lex))
+        uint64_t lk_x2 = 0;
+        // Steps other blocks until the slot of the block at `target` is taken (its entry of the
+        // chain table goes then), without a change of generation or a flush of the arena.
+        uint32_t lk_fill = 0;
+#define LK_EVICT(target) \
+    do { \
+        uint32_t cidx_ = ir_jit_chain_index(target); \
+        uint64_t flushes_ = jit.stats.arena_flushes; \
+        if (jit.fast.chain[cidx_].pc != (target)) rc = -44; \
+        for (uint32_t e_ = 0; rc == 0 && e_ < 400u && jit.fast.chain[cidx_].pc == (target); ++e_, ++lk_fill) { \
+            uint64_t epc_ = 0x9000u + (uint64_t)(lk_fill % 800u) * 16u; \
+            IrExit eex_ = {0}; \
+            AArch64CpuState est_; \
+            memcpy(img.mem + epc_, code_v1, sizeof(code_v1)); \
+            aarch64_cpu_state_init(&est_, NULL); \
+            est_.pc = epc_; \
+            if (ir_jit_step(&jit, &lk_host, &est_, &mem, &eex_) != 0) rc = -33; \
+        } \
+        if (rc == 0 && (jit.fast.chain[cidx_].pc == (target) || jit.stats.arena_flushes != flushes_)) rc = -45; \
+    } while (0)
+        // a) A's jump to B links; the third run goes through both blocks in one entry.
+        uint64_t links0 = jit.stats.links_made;
+        for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+            if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u) rc = -40;
+        }
+        if (rc == 0 && lran != 2) rc = -41;
+        if (rc == 0 && jit.link_exits && jit.stats.links_made == links0) rc = -42;
+        // B changes and the generation says so (mprotect, munmap, exec): A must reach the new B.
+        if (rc == 0) {
+            memcpy(img.mem + b_pc, code_v2, sizeof(code_v2));
+            atomic_fetch_add(&gen, 1u);
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x2222u) rc = -43;
+            }
+        }
+        // b) B's slot is taken for other blocks with no change of generation: the link A holds to
+        //    its code must go with it, or A would run what the slot held (B is rewritten here only
+        //    so that the two can be told apart).
+        if (rc == 0) {
+            LK_EVICT(b_pc);
+            if (rc == 0) {
+                memcpy(img.mem + b_pc, code_v3, sizeof(code_v3));
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x3333u) rc = -46;
+            }
+        }
+        // c) Every block of the JIT is dropped: nothing linked before is used after.
+        if (rc == 0) {
+            ir_jit_flush(&jit);
+            memcpy(img.mem + b_pc, code_v1, sizeof(code_v1));
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u) rc = -47;
+            }
+        }
+        // d) A loop of two linked blocks: the budget stops it after exactly as many blocks as
+        //    asked, with the state of that point, and a step runs one block.
+        if (rc == 0) {
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(p_pc, 64) != 0 || lran != 64 || lex.kind != IR_EXIT_JUMP || lst.x[1] != 32u ||
+                    lst.pc != p_pc) rc = -48;
+            }
+            if (rc == 0 && (LK_RUN(p_pc, 101) != 0 || lran != 101 || lex.kind != IR_EXIT_JUMP ||
+                            lst.x[1] != 51u || lst.pc != q_pc)) rc = -49;
+            if (rc == 0 && (ir_jit_run(&jit, &lk_host, &lst, &mem, 1, &lran, &lex) != 0 || lran != 1 ||
+                            lst.x[1] != 51u || lst.pc != p_pc)) rc = -50;
+            if (rc == 0 && (ir_jit_step(&jit, &lk_host, &lst, &mem, &lex) != 0 || lex.kind != IR_EXIT_JUMP ||
+                            lst.x[1] != 52u || lst.pc != q_pc)) rc = -51;
+            if (rc == 0 && (ir_jit_step(&jit, &lk_host, &lst, &mem, &lex) != 0 || lst.x[1] != 52u ||
+                            lst.pc != p_pc)) rc = -52;
+            if (rc == 0 && (ir_jit_run(&jit, &lk_host, &lst, &mem, 4, &lran, &lex) != 0 || lran != 4 ||
+                            lst.x[1] != 54u || lst.pc != p_pc)) rc = -53;
+        }
+        // e) One indirect jump, its target alternating: the site remembers one target and must
+        //    not take it for the other; then a remembered target changes.
+        if (rc == 0) {
+            for (int pass = 0; pass < 8 && rc == 0; ++pass) {
+                int second = (pass >> 1) & 1; // T1 T1 T2 T2 T1 T1 T2 T2
+                lk_x2 = second ? t2_pc : t1_pc;
+                if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL ||
+                    lst.x[0] != (second ? 0x2222u : 0x1111u)) rc = -54;
+            }
+            if (rc == 0) {
+                memcpy(img.mem + t2_pc, code_v3, sizeof(code_v3));
+                atomic_fetch_add(&gen, 1u);
+                lk_x2 = t2_pc;
+                if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x3333u) rc = -55;
+                lk_x2 = t1_pc;
+                if (rc == 0 && (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u)) rc = -56;
+            }
+            // The remembered target's slot taken with no change of generation, as in b).
+            if (rc == 0) {
+                lk_x2 = t1_pc;
+                for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                    if (LK_RUN(r_pc, 16) != 0 || lst.x[0] != 0x1111u) rc = -57;
+                }
+                if (rc == 0) LK_EVICT(t1_pc);
+                if (rc == 0) {
+                    memcpy(img.mem + t1_pc, code_v2, sizeof(code_v2));
+                    if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x2222u) rc = -59;
+                }
+            }
+        }
+#undef LK_EVICT
+#undef LK_RUN
+    }
+#endif
     ir_jit_destroy(&jit);
     // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
     if (rc == 0) {
@@ -2171,6 +2309,7 @@ static int test_envelope_and_superpages(void) {
     IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
     uint64_t *vals = (uint64_t *)calloc(256u, sizeof(uint64_t));
     if (!jmem || !rmem || !code || !fctx || !vals) return -1;
+    if (ir_jit_links_alloc(fctx) != 0) return -1; // the blocks run with a budget: their exits read their link slots
     for (size_t k = 0; k < mem_sz; ++k) {
         jmem[k] = (uint8_t)(k * 131u + 17u);
         rmem[k] = jmem[k];
@@ -2409,6 +2548,7 @@ static int test_envelope_and_superpages(void) {
 
     ir_interp_destroy(&inp);
     free(vals);
+    ir_jit_links_free(fctx);
     free(fctx);
     munmap(code, 65536u);
     free(rmem);

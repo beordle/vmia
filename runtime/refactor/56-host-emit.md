@@ -54,12 +54,12 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 ## 7. 路径 B 已实现内容（跨架构原生 IR JIT：`ir_jit` + 三大基本功 + B2/B4 双向接入）
 
 - `runtime/arch/ir/ir_jit.{h,c}`、`runtime/arch/ir/ir_jit_fast.h` 与 `runtime/arch/ir/ir_jit_share.{h,c}`：
-  - 统一跨架构块级 JIT 缓存（2-way set-associative，自动 Arena 满冲刷、`map_gen` + 代码字节比对 SMC 自修改代码失效、未映射/NX 页 `IR_TRAP_FETCH` 单次执行不驻留缓存或直连链、未支持块透明回退 `ir_interp`）。
+  - 统一跨架构块级 JIT 缓存（组相联，每组 `IR_JIT_WAYS` = 4 个槽、替换最久未查到的，自动 Arena 满冲刷、`map_gen` + 代码字节比对 SMC 自修改代码失效、未映射/NX 页 `IR_TRAP_FETCH` 单次执行不驻留缓存或直连链、未支持块透明回退 `ir_interp`）。
   - **跨进程 / 跨线程只读映像机器码共享池（`IrJitShare`）、确定性 `.so` 首选基址分配与 `$VMIA_HOME` 跨实例 ASLR 安全磁盘持久化**：基于 `(dev, ino, file_size, mtime_ns, ctime_ns, file_offset, guest_pc, flavor)` 联合指纹（每线程 4 项 `map_gen` 绑定 `stat` 记忆表免重复系统调用）与 `16K × 4-way` 无锁读 / 有界自旋写只增池，将自包含 `IrBlock` 元数据（`insn_pc[]`/`ops[]`）、原始客体字节快照（拦截 `DT_TEXTREL` 与同 tick 文件改写）、重定位表（`IrJitReloc`：AArch64 4 字定长 `MOVZ+3×MOVK` `META`/`EXE` 与 x86-64 10 字节定长 `movabs reg, imm64` `META`/`EXE`）与原生机器码统一收敛至扁平 `meta_buf` + `code_buf`（macOS B4 进程内全局 `MAP_JIT` 共享池；Linux B2 `fork` 前预映射 `MAP_SHARED` 跨 OS 子进程共享池；`--debug shadow-share=off` 可关闭对比，`--debug shadow-stats` 输出命中统计），同时将每线程私有可执行 Arena 从 `16 MiB` 降至 `2 MiB`。在 `core/mm/mm.c`（`MmSpace.lib_hint_low/high`：macOS B4 `[8 GiB, 448 GiB)`，Linux B2 `[24 TiB, 56 TiB)`）为无提示地址的私有只读/可执行 `ET_DYN` 共享库映射（兼容 `PROT_EXEC` 与 `-z separate-code` / glibc 的 `PROT_READ`、`PROT_NONE` 偏移 0 预留段）按 `(dev, ino)` 哈希分配 `2 MiB` 对齐确定性首选基址，哈希冲突或被预占时经 `mm_allocate` 自动无损回退至自顶向下分配。进一步通过 `ir_jit_share_save` / `ir_jit_share_load`（`"vmiaIJC1"` 头部、40 字节 worker 可执行文件指纹、64 位 FNV-1a 有效载荷校验、`expected_guest->helpers` 零信任白名单指针重定位与单次批量 icache 冲刷）经沙箱外受信通道（macOS supervisor 预打开 `WORKER_CACHE_READ_FD`/`WORKER_CACHE_WRITE_FD` + 原子 `rename` 到 `$VMIA_HOME/cache/ir-jit/*.ijc`；Linux `linux_broker_cache` `OPEN`/`TAKEN`/`WRITE`/`KEEP` 落盘到 `$VMIA_HOME/cache/translations/*`）持久化跨 `vmia run` 实例复用，支持 `--debug no-translation-cache` 与 `--debug translation-cache-limit=BYTES`。
   - **三大对称 JIT 基本功 + 算力与信息论下沉**（在 `emit_aarch64.c` 的 `ir_a64_emit_jit` 与 `emit_x86_64.c` 的 `ir_x64_emit_jit` 中双端对称落地）：
     1. **块内线性扫描 SSA 标量与 `IR_V128` 向量寄存器分配 + 状态直通消除**：`IR_CONST` 零内存开销按需重物化、活跃区间无 C 调用的标量值优先分配 caller-saved 寄存器池、跨 C 调用的标量值分配 callee-saved 寄存器池；`IR_V128` 向量值在无 C 调用的活跃区间内线性扫描分配宿主 128 位向量寄存器池（AArch64 `v16..v31` 16 个 Q 寄存器，x86-64 `xmm4..xmm15` 12 个 XMM 寄存器，并在 `IR_OP_COLD`、标量 C helper 与向量 TLB 缺页慢路径上精确按需落栈/回填），配合 `opt.c` 放开 `IR_PUT(V128) → IR_GET(V128)` 块内状态转发（`REG_SLOTS = 48`）与 `x86_64/lift_sse.c` 延迟 VEX 暂存槽写入，使连续 128/256 位 SIMD 指令全程驻留宿主向量寄存器而不落 `values[]` 或 `X86CpuState`；`IR_V128` `IR_GET`/`IR_PUT` 与 `IR_TERM_*`/`IR_EXIT_IF` 全内联发射。
     2. **256 项 4 KiB 页内联软件 TLB**（`IrJitFastCtx.tlb`，覆盖标量 `1/2/4/8B`、向量 `16B` `IR_V128` 含 `IR_MEM_ALIGNED` 对齐校验，以及 `ir_jit_direct_ptr` 驱动的宿主硬件级 `IR_ATOMIC_RMW`/`IR_CMPXCHG` 与跨页非对齐自旋串行化）：读写分离 tag/delta 直接寻址；跨页、权限检查与 CoW 分裂（含 `IR_STORE_STATE` 多字节写触发的 CoW 分裂）统一走慢路径并在 `paged` / `*cow_split` 或 `map_gen` 变更时自动冲刷，与 `core/mm` 完全同步。
-    3. **1024 项 `RX & !W` 直接块链接（Direct Block Chaining）、紧凑自循环原生回边（Native Self-Loop Latch）与 16 项内联返回地址栈（RAS）**（`IrJitFastCtx.chain` / `IrJitFastCtx.ras`）：双后端统一将外层序言填充至固定偏移 `IR_JIT_BODY_OFFSET = 128` 字节；仅对只读可执行（`!writable`）且受 `map_gen` 保护的代码块发布内层入口 `fn + 128`，命中时在预算窗口内直接 `BR`/`JMP` 到下一块内层主体，完全跳过外层栈帧序言/尾声与 C 调度循环。对自循环热块（`IR_TERM_JUMP` 或 `IR_TERM_BRANCH` 的任一分支跳回 `block->pc` 且非 `IR_HINT_CALL`），在内层入口预检一次 `chain[idx(block->pc)].pc == block->pc` 并将 `fast->budget` 装入专用被调保存预算寄存器（AArch64 `x24`，x86-64 `RBP`；未入链或可写 SMC 块置 `-2`），热回边浓缩为 **2 条纯寄存器指令 + PC 相对直接条件跳转**（AArch64 `subs x24, x24, #1; b.ge loop_top`，x86-64 `sub rbp, 1; jge loop_top`——零内存读写、零 `chain[]` 重查、零间接跳转），并在非自循环侧出边（直接衔接下一块直连链）与异常/尾声出口精确同步剩余 `fast->budget`。超块前端在原生 IR JIT 模式下启用 `stop_at_call`（`X86LiftOptions`/`AArch64LiftOptions`），在 `CALL`/`BL`/`BLR` 处保留 `IR_HINT_CALL` 与编译期常量返回地址 `pc_false`，发射期零运行时哈希直接读取 `chain[idx(ret_pc)]` 并压入 16 项环形 `ras`；`RET`（`IR_HINT_RETURN`）弹出栈顶校验 `pc` 与非零 `body` 后直接跳转，免除运行时哈希计算并穿越被调函数内部的 `chain` 哈希冲突，同时在 `slot_unlink_chain`（槽位 2-way 逐出 / SMC）与 `ir_jit_chain_flush`（Arena 冲刷 / `map_gen` 变更）时同步清理，杜绝悬垂指针。
+    3. **1024 项 `RX & !W` 直接块链接（Direct Block Chaining；x86-64 宿主上直接出口、调用与间接跳转站点改走链接槽，见下文「块出口：链接槽」）、紧凑自循环原生回边（Native Self-Loop Latch）与 16 项内联返回地址栈（RAS）**（`IrJitFastCtx.chain` / `IrJitFastCtx.ras`）：双后端统一将外层序言填充至固定偏移 `IR_JIT_BODY_OFFSET = 128` 字节；仅对只读可执行（`!writable`）且受 `map_gen` 保护的代码块发布内层入口 `fn + 128`，命中时在预算窗口内直接 `BR`/`JMP` 到下一块内层主体，完全跳过外层栈帧序言/尾声与 C 调度循环。对自循环热块（`IR_TERM_JUMP` 或 `IR_TERM_BRANCH` 的任一分支跳回 `block->pc` 且非 `IR_HINT_CALL`），在内层入口预检一次 `chain[idx(block->pc)].pc == block->pc` 并将 `fast->budget` 装入专用被调保存预算寄存器（AArch64 `x24`，x86-64 `RBP`；未入链或可写 SMC 块置 `-2`），热回边浓缩为 **2 条纯寄存器指令 + PC 相对直接条件跳转**（AArch64 `subs x24, x24, #1; b.ge loop_top`，x86-64 `sub rbp, 1; jge loop_top`——零内存读写、零 `chain[]` 重查、零间接跳转），并在非自循环侧出边（直接衔接下一块直连链）与异常/尾声出口精确同步剩余 `fast->budget`。超块前端在原生 IR JIT 模式下启用 `stop_at_call`（`X86LiftOptions`/`AArch64LiftOptions`），在 `CALL`/`BL`/`BLR` 处保留 `IR_HINT_CALL` 与编译期常量返回地址 `pc_false`，发射期零运行时哈希直接读取 `chain[idx(ret_pc)]` 并压入 16 项环形 `ras`；`RET`（`IR_HINT_RETURN`）弹出栈顶校验 `pc` 与非零 `body` 后直接跳转，免除运行时哈希计算并穿越被调函数内部的 `chain` 哈希冲突，同时在 `slot_unlink_chain`（槽位 2-way 逐出 / SMC）与 `ir_jit_chain_flush`（Arena 冲刷 / `map_gen` 变更）时同步清理，杜绝悬垂指针。
     4. **`IR_OP_COLD` 零信息熵热路径消除与冷异常精确恢复**（`ir_jit_recover_cold`）：超块内被后继指令覆盖的中间标志位（`CF/PF/AF/ZF/SF/OF`、`NZCV`）与寄存器计算在正常直通路径上零指令发射、不阻塞寄存器分配；仅在块中途触发访存缺页故障或陷阱早退时于慢路径按需精确重算恢复。
     5. **全量标量浮点 `IR_F*`、打包整数 / 媒体 SIMD / 256 位 AVX2 `IR_V128` 向量与剩余整数算子三端直发**：`IR_FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/`FEQ`/`FLT`/`FLE`/`FTOSI`/`SITOF`/`FCVT`（含无分支规范化正静默 NaN 与 `FTOSI` 溢出饱和）、`IR_V128` 位运算/`ZEXT`/`TRUNC`/`SELECT`/`EQ`/`NE`/`VBSHL`/`VBSHR`/`VSPLAT`/`VSHUF32`/`VMOVMSK8`/`VADD`/`VSUB`/`VMUL`（16/32 位）/`VEXTMUL`（扩宽乘）/`VCMPEQ`（8..64 位）/`VCMPGT`（有符号比较）/`VMINU`/`VMAXU`/`VMINS`/`VMAXS`（8..32 位有符号与无符号极值）/`VADDS`/`VSUBS`/`VADDUS`/`VSUBUS`（8/16 位有符号与无符号饱和加减）/`VSWIZZLE`（`PSHUFB`/`VPSHUFB`/NEON `TBL` 越界清零语义）/`VUNPCK*`/`VSHLI`/`VSHRI`/`VSARI`/`VSHLV`/`VSHRV`/`VSARV`（32/64 位逐通道可变移位 `(V)PSLLVD/Q`、`(V)PSRLVD/Q`、`VPSRAVD`，含 `count >= bits` 边界掩码）/`VPACKSS`/`VPACKUS`（`(V)PACKSSWB/DW`、`(V)PACKUSWB/DW` 有符号与无符号饱和窄化）/`VPMADDWD`（`(V)PMADDWD` 邻接乘加，含 `-32768 × -32768 × 2` 32 位回绕）/`VPSADBW`（`(V)PSADBW` 绝对差累加），前端 `PMOVZX*`/`PMOVSX*`、`PABS*`、`PAVG*`、`PMULUDQ`/`PMULDQ`、`(V)PMULHW/HUW`、`(V)PMADDUBSW`、`PBLENDD`/`BLENDPS`、立即数与寄存器版 `(V)PERMILPS/PD` 及 256 位跨通道 `VPERMQ`/`VPERMPD`/`VPERMD`/`VPERMPS`（同步覆盖 AArch64、x86-64 SSE2/SSE4.1/AVX2 运行时 `cpuid` 自适应后端与 WebAssembly SIMD 128 后端）以及 `PARITY8`/`POPCNT`/x86-64 `CLZ`/`CTZ`/`UDIV`..`SREM` 全部下沉为宿主原生机器码。
     6. **`MXCSR.PE` 粘滞位信息论先验、FMA3 融合乘加与硬件密码学 / `CRC32C` `IrSimdCall` 原生寄存器直连**：前端 `x86_64/lift_sse.c` 以 `(MXCSR & 0xffe0) == 0x1fa0` 替代逐指令的 Knuth `TwoSum`、`short_product` 与反向转换检查（首次不精确运算走一次 `x86_sse_exact_helper` 置上粘滞 `PE` 后全程单指令直通，MXCSR 100% 逐位精确）；`emit_aarch64.c` 与 `emit_x86_64.c` 进一步消费 `IrGuest.simd_call`（同时覆盖 `XMM0..15` 与 `YMMH0..15` 256 位高半幅，对命中 `vpinned_offsets` 的槽位直接读写常驻宿主向量寄存器 `v8..v15` / `xmm8..xmm15`，零 `X86CpuState` 内存往返）将打包 `(V)ADDPD/SUBPD/MULPD/DIVPD/SQRTPD`、`(V)ADDPS/SUBPS/MULPS/DIVPS/SQRTPS`、`(V)MINPS/PD` 与 `(V)MAXPS/PD`（严格保持 `±0.0` 第二操作数语义）、`(V)CMPPS/PD`（谓词 `0..7`）、`(V)CVTDQ2PS/PD`、`(V)PBLENDVB`/`(V)BLENDVPS/PD`（`CMLT #0` + `BSL` 无分支融合）、16B `SHUF*`/`BLEND*`/`SWIZZLE`、全系 **FMA3**（`VFMADD132/213/231PS/PD/SS/SD`、`VFMSUB*`、`VFNMADD*`、`VFNMSUB*`、`VFMADDSUB*`、`VFMSUBADD*`，含三正规输入乘积抵消下溢 `res == 0 && m1 != 0 && m2 != 0` 回退 SoftFloat 置 `MXCSR.UE` 守卫）以及硬件校验/密码学指令（**`CRC32`** 8/16/32/64 位 → ARMv8 `CRC32C{B,H,W,X}` / SSE4.2 `CRC32`、**`AESENC/AESENCLAST/AESDEC/AESDECLAST/AESIMC`** → ARMv8 `AESE`+`AESMC` / `AESD`+`AESIMC` / AES-NI、**`PCLMULQDQ`** → ARMv8 `PMULL`/`PMULL2` / `PCLMULQDQ`）直接下沉为宿主硬件指令（`IR_JIT_SHARE_DISK_VERSION = 4`）。
@@ -356,6 +356,68 @@ AArch64 宿主，跳过了）。没有 SHA 扩展的 x86-64 宿主上走的是�
 - `i8`/`i16` 的移位与循环移位、除法、`CLZ`/`CTZ`/`POPCNT`/`BSWAP`、原子操作与全部浮点/向量分支仍是 `RAX`/`RCX`/`RDX` 上的旧形式。
 - 4 参数形式（`ir_x64_emit`，无快路径上下文）的访存仍算作调用。
 - 别名与延迟比较的分析（`x64_use_bits`、`x64_ra_use`）只在 x86-64 后端；AArch64 后端有自己的立即数折叠与三地址直出，两者尚未提到共享层。
+
+### 块出口：链接槽（`emit_x86_64.c`、`ir_jit.c`、`ir_jit_fast.h`，`IR_JIT_SHARE_DISK_VERSION = 14`）
+
+此前每个可链接的出口都走 1024 项的链接表（`IrJitFastCtx.chain`，按目标 PC 散列）：直接跳转约 10 条宿主指令加预算的读、判、减、写；调用再加一次返回栈压栈，而压进去的返回块地址也是从同一张表查的；返回先比栈顶，再查表。表按 PC 散列，冲突的两个热块互相顶替，每次都回到 C 调度循环。
+
+**先数再改**（`--debug ir-jit-exits`，在已有的调试开关表里；计数时不链接，每个块都回调度器，由 `ir_jit.c` 的 `count_exit` 按出口种类归类，并模拟链接表与返回栈是否会命中；进程结束时打印 `[ir-jit-exits]` 一行，括号里是链接表不会命中的次数）：
+
+| 负载（AArch64 客体） | 自循环 | 直接跳转 | 条件分支 | 直接调用 | 间接调用 | 返回 | 其他间接跳转 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 基准整轮（整数、访存、浮点、libc） | 1.11 亿 | 44 | 3.62 亿（600 万未命中） | 2.70 亿（200 万） | 200 万 | 2.72 亿（返回栈全中） | 800 万 |
+| busybox `sh` 计数循环 30 万次 | 0.83 亿 | 0.13 亿（120 万） | 4.11 亿（4916 万） | 1.00 亿（1440 万） | 120 万（90 万） | 1.01 亿（返回栈全中） | 0.25 亿（330 万） |
+| `head -c 20000000 /dev/zero` | — | — | 0.40 亿 | 0.40 亿 | — | 0.40 亿 | 0.40 亿（PLT 式间接跳转） |
+
+结论：条件分支、调用、返回三者占绝大多数，返回栈几乎全中；shell 循环里约一成出口因散列冲突落回调度器。所以四种出口一起改成不经散列的形式，而不是只改其中一种。
+
+**链接槽**。发射后的代码不改写（它位置无关、跨进程共享、落盘），所以块与块的连接放在数据里：每个线程一张链接槽表（`IrJitFastCtx.links`，65536 个 `IrJitLink {key, body}`，`key` 是目标 PC 加 1，0 为空），每个出口在表里有一个固定下标，是发射时写进代码的常数：`(block->link_base + 序号) & 0xFFFF`。序号 0 是终结指令的目标（跳转、条件成立的一支、间接跳转的站点缓存），1 是条件不成立的一支或调用的返回地址块，2 起是块内的旁路出口（`IR_EXIT_IF`）。`link_base` 在发射前分配：共享块取自共享区头里的原子计数器（`ir_jit_share_take_links`，所以同一份共享代码在每个进程、每个线程里用同一组下标，槽的内容各线程自己的）；私有块取自 `IrJit.link_next`，从表的后半段起，随 arena 冲刷归零。两个块的下标回绕后相同也只是互相顶替：槽里带着目标 PC，出口先比再跳。
+
+出口的代码（x86-64）：
+
+- 都先 `sub qword [fast+budget], 1; jb`：预算为 0 的出口不碰槽也不碰返回栈，直接填 `IrExit` 返回（先把减掉的加回去）。预算的语义与界限不变：每次进入 `ir_jit_run` 的一个块最多再链接 `max_blocks - ran - 1` 个（上限 4095），`ir_jit_step` 为 0，所以单步、异步信号和调度器的介入点与之前相同。没有把预算检查挪到回边上：见「没有做的」。
+- 直接出口：`mov rdx, [fast+links]; lea rcx, [rax+1]; cmp rcx, [rdx+槽]; jne 询问; jmp [rdx+槽+8]`。
+- 调用：把自己的 1 号槽（返回地址块）压入返回栈（槽空时压一个任何返回都对不上的项），再按直接或间接出口走。返回地址块在调用块第一次被调度器进入时就翻译并填槽（`link_call_return`），之后每次调用的压栈就是两次读两次写，不再查散列表。预算为 0 离开的调用由 `ir_jit_run` 代为压栈（`push_call_return`）。
+- 返回：比返回栈顶的 PC，相同则弹出并 `jmp [栈顶+8]`；否则走链接表（旧路径）。
+- 其他间接跳转：自己的 0 号槽当站点缓存（上次去的目标）；对不上走链接表；槽空则询问。
+- 询问：把槽下标加 1 写进 `fast->link_req`，退回调度器。调度器照常找到下一个块，若它可以链接（`slot_chainable`：只读代码且受代际保护，或客体自报改写范围）就把它填进那个槽（`link_to_slot`）。`IrJit.link_exits` 在第一次见到非零 `link_req` 时置位，所以不发 `link_req` 的发射器（AArch64 宿主）下调度器的行为与之前完全相同。
+
+**失效**。链接槽与链接表、返回栈同生共死：`ir_jit_chain_flush` 现在也清空所有链接（`ir_jit_links_flush`），它的每个调用点因此都覆盖到：初始化、`ir_jit_enable_fast`、`ir_jit_flush`、arena 冲刷的两处、`sync_fast_ctx`（映射代际、属主或内存上下文变了：`mprotect`、`munmap`、`exec`；以及客体自报代码改写的计数变了）、`take_code_sync`。单个槽被别的块占用或重编译时（`slot_unlink_chain`）只撤掉指向它的链接：每填一个链接记一条日志（`IrJitLinkNote`，每线程 32768 条），同一目标的日志串成链挂在 `IrJitSlot.link_head` 上，撤销按链走；日志满了就全清重来；全清只把日志里记过的槽清零，并换一个纪元（`link_epoch`），旧纪元的链头作废。
+
+**块缓存**。改完出口后 shell 循环仍有每次迭代约 24 次回到调度器重新收养共享块：2 路组相联、4096 个槽的块缓存里，热块多于 2 个的组在循环里互相顶替，每顶替一次就撤一次链接。改为每组 `IR_JIT_WAYS` = 4 路、替换最久未查到的（`IrJitSlot.used` 对 `IrJit.use_clock`），AArch64 客体每线程 8192 个槽；`ir_jit_flush` 跳过从未用过的槽。该循环里重新收养降到 0。
+
+每线程的内存：链接槽表 1 MiB、日志 256 KiB、块缓存 3.4 MiB（之前 1.7 MiB），都是按需触碰的匿名内存；共享块的下标连续分配，所以一个程序触碰的链接槽页数与它翻译过的块数成正比。
+
+位置无关性不变：没有代码修补，没有新增重定位项；代码里新增的只是槽下标常数。
+
+测量（4 核 x86-64 虚拟机，同一台机器上另有任务在跑，负载 2 到 5；改前改后交替运行，秒，括号外是最小值、括号内是中位数；`--debug no-translation-cache`）：
+
+| | 本机原生（同一源码的 x86-64 构建） | 之前 | 之后 |
+| --- | --- | --- | --- |
+| 基准：整数循环（12 轮，单独运行） | 0.40 | 1.32（1.60） | 1.19（1.46） |
+| 基准：libc（`snprintf`+`strlen`，7 轮） | 0.19 | 3.23（3.58） | 2.91（3.22） |
+| 基准：访存（7 轮） | 0.27 | 0.37（0.44） | 0.33（0.50） |
+| 基准：浮点（7 轮） | 0.08 | 0.80（0.89） | 0.78（1.03） |
+| busybox `sh` 计数循环 30 万次（7 轮） | 未运行 | 10.46（12.99） | 6.11（7.25） |
+| busybox `head -c 20000000 /dev/zero \| gzip \| sha256sum`（7 轮，三个进程的 CPU 时间） | 未运行 | 1.64（1.72） | 1.38（1.67） |
+| busybox `ls -lR /etc /lib` 20 次（10 轮） | 未运行 | 0.47（0.54） | 0.46（0.53） |
+
+噪声大：同一构建的单次结果相差可到 ±30%，访存与浮点两行的差别在噪声之内（这两段几乎没有块出口）。只有链接槽、块缓存还是 2 路 4096 槽时的一组交替运行（3 到 4 轮最小值）：整数 1.39 → 1.26，libc 3.07 → 2.62，shell 循环 10.35 → 8.72；shell 循环其余的提升来自块缓存。四种出口是一起改的，没有逐项分别测量。
+
+验证：
+
+- `tests/arch/ir_jit_cross_arch.sh`（检查 X）：直接出口链接后目标随代际变化而改写、目标的槽被别的块占用（不变代际）、`ir_jit_flush`；两个互相链接的块组成的循环在预算 64、101、1、4 下恰好运行那么多块且状态是该处的状态，其间 `ir_jit_step` 一步一块；一个间接跳转站点在两个目标间交替，再改写、再占用被记住的目标；预算为 1 的调用之后返回栈顶仍是返回地址块。这些用例只在 AArch64 客体（x86-64 宿主）一侧。
+- `tests/linux/cross_aarch64_link.c`（检查 L 的 `irjit-aarch64-link` 与 `irjit-aarch64-link-warm`，后者用前一次落盘的翻译）：运行时生成的 A 页直接跳到 B 页，循环调用到每个出口都链接上之后，B 被原地改写（`mprotect` 写 `mprotect`）、被同地址的新映射替换、在可写可执行状态下改写（靠客体的缓存刷新）、条件分支两支都链接后各自改写、一个调用点在两个目标间交替后改写、`munmap` 后必须在 B 处 `SIGSEGV`；以及链接代码空转时定时器信号 20 次逐一送达。期望输出与 `qemu-aarch64` 的输出相同（有 qemu 时现场比对）。
+- 用例确实咬人（各破坏一次后恢复）：`ir_jit_chain_flush` 不清链接槽时，单元测试以 -43 失败，客体测试的「rewritten」「replaced」「rewritten in place」「both ways」各行都是旧代码的值；`slot_unlink_chain` 不撤链接时单元测试以 -46 失败；出口不扣预算时单元测试崩溃。`munmap` 那一行在第一种破坏下仍然通过（A 在此之前被重译过），所以它没有被证明能单独抓住这类错误。
+
+没有做的、没有运行的：
+
+- 预算仍在每个出口上扣一次（内存里的一次读改写），没有只放在回边与调用返回上：那样需要证明任何无回边的链接路径长度有界，而间接跳转的站点缓存能连成任意长的环。
+- 多块区域与跨块的寄存器驻留。整数循环里每块约 6 个周期的下限来自经过内存的依赖链：状态里的 PC、预算、返回栈顶，以及每块出口写回、入口读出的客体寄存器。
+- AArch64 宿主的发射器（`emit_aarch64.c`）没有改，仍走链接表；`engine/aot/ir_wasm.c` 没有改。链接槽的数据结构、分配与失效都在共享层（`ir_jit_fast.h`、`ir_jit.c`、`ir_jit_share.c`），另一个发射器接入时只需发 `link_req` 与读槽。
+- AArch32 客体的出口计数没有单独测（它走同一个发射器与调度器，检查 L 的 `irjit-aarch32-*` 覆盖其正确性）。
+- libc 一段里出口之外更大的两块没有动（不在出口路径上）：AArch64 `STP` 先以两次 8 字节写入状态暂存区、再以一次 16 字节读取回来，触发存储转发失败；以及 `simd_across` 等 C helper。
+- 未运行：macOS、Windows、WebAssembly 各宿主的构建与测试只经检查 B 的交叉编译，没有运行；AArch64 Linux 宿主上的 `ir_jit_cross_arch.sh` 反向一侧没有运行。
 
 ### 标量浮点：同一个 `IrSimdCall`，`scalar` 加 `zero_rest`
 

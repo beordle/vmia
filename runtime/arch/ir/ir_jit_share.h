@@ -33,7 +33,7 @@ typedef int (*IrJitShareReadFn)(void *io_ctx, void *dst, size_t len);
 typedef int (*IrJitShareWriteFn)(void *io_ctx, const void *src, size_t len);
 
 #define IR_JIT_SHARE_DISK_MAGIC UINT64_C(0x31434a4961696d76) // "vmiaIJC1"
-#define IR_JIT_SHARE_DISK_VERSION 13u // 13: scalar floating point as host instructions (refactor/56-host-emit.md section 7)
+#define IR_JIT_SHARE_DISK_VERSION 14u // 14: blocks linked through link slots (refactor/56-host-emit.md, section 7, "块出口")
 
 // Exact identity of the worker binary that produced a persistent cache file (e.g. dev, ino,
 // size, mtime_ns, ctime_ns). Any rebuild or binary change automatically invalidates stale caches.
@@ -156,6 +156,11 @@ int ir_jit_share_load(IrJitShare *share,
                       const IrGuest *const *guests, size_t nguests,
                       const IrJitShareBuildId *expected_build,
                       IrJitShareReadFn read_fn, void *io_ctx);
+
+// Takes `count` link slots for a block about to be published (IrBlock.link_base, ir_jit_fast.h):
+// the first of them. The pool's blocks so use different slots of each thread's table, as far as
+// the table goes.
+uint32_t ir_jit_share_take_links(IrJitShare *share, uint32_t count);
 
 // Number of blocks pre-loaded from disk by `ir_jit_share_load` (0 on a cold cache).
 uint64_t ir_jit_share_loaded_count(const IrJitShare *share);

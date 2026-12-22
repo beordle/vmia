@@ -1008,6 +1008,7 @@ static int64_t start_thread(WorkerThread *child) {
 
 #if !defined(__aarch64__)
 static void a64_jit_on_root_exit(void);
+static void a64_jit_dump_counts(void);
 #endif
 
 // The instance ends with its first process (host/linux/broker.h), as it exits or as `vmia stop`
@@ -1025,6 +1026,9 @@ static void keep_translations(void) {
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     if (self->process.pid == 1) keep_translations();
+#if !defined(__aarch64__)
+    a64_jit_dump_counts();
+#endif
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.mounts.vfs);
@@ -2161,6 +2165,9 @@ static struct {
     int cache_keeping;
     int cache_saved;
     int stats_dumped;
+    int count_exits; // --debug ir-jit-exits
+    int count_jit;   // that, or --debug shadow-stats: the threads' counters are gathered
+    _Atomic uint64_t counts[CROSS_AARCH64_EXIT_COUNTS]; // what this process's threads counted
 } a64_jit;
 
 static inline A64JitThread *a64_jit_of(LinuxGuestThread *thread) {
@@ -2354,6 +2361,39 @@ static void a64_jit_on_root_exit(void) {
     }
 }
 
+// What this process's threads counted, of every thread that gave its counts up: the IR JIT's own
+// counters (--debug shadow-stats or ir-jit-exits) and, with --debug ir-jit-exits, how its blocks
+// left; in brackets, how many of each kind the chain table (and for a return the return stack)
+// would not have answered.
+static void a64_jit_dump_counts(void) {
+    if (!a64_jit.count_jit) return;
+    static const char *const names[IR_JIT_EXIT_KINDS] = {
+        "self", "jump", "cond", "call", "call_ind", "return", "ind", "other",
+    };
+    static const char *const more[CROSS_AARCH64_JIT_COUNTS] = {
+        "ras_hits", "compiled", "shared_hits", "executed", "smc", "arena_flushes", "chain_flushes", "links",
+    };
+    char line[768];
+    int at = 0;
+    uint64_t total = 0;
+    for (unsigned i = 1; i < CROSS_AARCH64_JIT_COUNTS; ++i) {
+        uint64_t n = atomic_load_explicit(&a64_jit.counts[2 * IR_JIT_EXIT_KINDS + i], memory_order_relaxed);
+        total += n;
+        at += snprintf(line + at, sizeof(line) - (size_t)at, " %s=%llu", more[i], (unsigned long long)n);
+    }
+    if (total) fprintf(stderr, "[ir-jit] pid=%d%s\n", (int)getpid(), line);
+    if (!a64_jit.count_exits) return;
+    at = 0;
+    for (unsigned i = 0; i < IR_JIT_EXIT_KINDS; ++i) {
+        uint64_t n = atomic_load_explicit(&a64_jit.counts[i], memory_order_relaxed);
+        uint64_t miss = atomic_load_explicit(&a64_jit.counts[IR_JIT_EXIT_KINDS + i], memory_order_relaxed);
+        at += snprintf(line + at, sizeof(line) - (size_t)at, " %s=%llu(%llu)", names[i], (unsigned long long)n,
+                       (unsigned long long)miss);
+    }
+    uint64_t ras = atomic_load_explicit(&a64_jit.counts[2 * IR_JIT_EXIT_KINDS], memory_order_relaxed);
+    fprintf(stderr, "[ir-jit-exits] pid=%d%s ras_hits=%llu\n", (int)getpid(), line, (unsigned long long)ras);
+}
+
 static void a64_jit_dump_stats_atexit(void) {
     a64_jit_on_root_exit();
 }
@@ -2400,6 +2440,8 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
             if (cbuf != MAP_FAILED) munmap(cbuf, A64_SHARED_CODE_BYTES);
         }
     }
+    a64_jit.count_exits = debug_option("ir-jit-exits") != NULL;
+    a64_jit.count_jit = a64_jit.count_exits || debug_option("shadow-stats") != NULL;
     if (debug_option("shadow-stats") != NULL) (void)atexit(a64_jit_dump_stats_atexit);
     return NULL;
 }
@@ -2453,6 +2495,7 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
         return NULL;
     }
     if (a64_jit.share_enabled) cross_aarch64_thread_attach_share(jt->core, &a64_jit.share);
+    if (a64_jit.count_exits) cross_aarch64_thread_count_exits(jt->core, 1);
     return jt;
 }
 
@@ -2536,6 +2579,7 @@ static _Noreturn void a64_jit_resume(LinuxGuestThread *thread) {
         kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         int rc = cross_aarch64_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
         kernel_lock_release(task);
+        if (a64_jit.count_jit) cross_aarch64_thread_take_counts(jt->core, a64_jit.counts);
 
         if (rc != 0) {
             fprintf(stderr, "vmia: AArch64 IR JIT execution failed\n");
@@ -3668,6 +3712,9 @@ static WorkerProcess *new_process(void) {
 const DebugOptionInfo linux_worker_debug_options[] = {
 #if defined(__aarch64__)
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
+#endif
+#if defined(__x86_64__)
+    {"ir-jit-exits", NULL, "ARM guests: count how translated blocks leave (no block chains to the next meanwhile) and print it when a process ends"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {"attach-kick", NULL, "for tests: kick each guest thread once it is attached to the engine, before it has its registers"},

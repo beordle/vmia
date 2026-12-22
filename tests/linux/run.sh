@@ -316,6 +316,8 @@ done
 "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a32"
 # Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
+# Linked blocks whose targets change or go away, and signals while linked code spins.
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_aarch64_link.c" -o "$out/cross_aarch64_link"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -3724,6 +3726,41 @@ a64_cache_home=$out/a64-cache-home
 rm -rf "$a64_cache_home"
 a64_cached="$vmia run $run_options --debug shadow-stats --root /"
 a64_share() { sed -n "s/^\[ir-jit-share\] .* $2=\([0-9]*\).*/\1/p" "$out/$1.err" | tail -n 1; }
+# Blocks linked to one another (runtime/refactor/56-host-emit.md, section 7, "块出口") come apart when the
+# code they lead to is rewritten, replaced or unmapped, and signals get in while they spin
+# (cross_aarch64_link.c): the lines are the ones qemu-aarch64 prints, when it is there. Run a second
+# time on the first run's translations, whose link slots are numbered by the cache.
+a64_link_want='linked 1000
+rewritten 2000
+replaced 3000
+rewritten in place 38700
+both ways 39000 100000
+both ways rewritten 7000 200000
+alternating 207000
+alternating rewritten 307000
+before unmap 7000
+unmapped faulted at the target
+other way 300000
+signals came
+LINK_OK'
+printf '%s\n' "$a64_link_want" >"$out/cross_aarch64_link.want"
+if [ -n "$qemu_a64" ] && selected irjit-aarch64-link; then
+    if ! "$qemu_a64" "$out/cross_aarch64_link" >"$out/cross_aarch64_link.qemu" ||
+            ! cmp -s "$out/cross_aarch64_link.qemu" "$out/cross_aarch64_link.want"; then
+        printf 'irjit-aarch64-link: %s does not print the expected lines\n' "$qemu_a64"
+        failed="$failed irjit-aarch64-link-oracle"
+    fi
+elif selected irjit-aarch64-link; then
+    printf 'irjit-aarch64-link: no qemu-aarch64 on PATH: compared with the lines qemu printed, not with a run\n'
+fi
+a64_link_home=$out/a64-link-home
+rm -rf "$a64_link_home"
+for name in irjit-aarch64-link irjit-aarch64-link-warm; do
+    expect $name 0 timeout 300 env VMIA_HOME="$a64_link_home" $a64_cached "$out/cross_aarch64_link"
+    expect_same $name "$out/cross_aarch64_link.want"
+done
+share_check irjit-aarch64-link-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch64-link-warm loaded)" -ge 100 ]'
 expect irjit-aarch64-cache-cold 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-cache-cold stdout 'AARCH64_ON_X86_64_LINUX_OK'
 expect irjit-aarch64-cache-warm 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
