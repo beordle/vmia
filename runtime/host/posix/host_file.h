@@ -124,6 +124,9 @@ void host_file_set_reopen_broker(int (*fn)(int fd, int host_flags));
 void host_file_set_owner_broker(HostOwnerBroker broker);
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode));
+// fchmod of a descriptor that may be O_PATH, as a directory of a root is: Linux refuses that one
+// (EBADF) and takes its /proc/self/fd name, which musl's fchmod does by itself and glibc's does not.
+int host_file_fchmod(int fd, unsigned mode);
 // A resolved path component. The broker never follows a final symlink. Returns -1 with errno on failure.
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow);
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));

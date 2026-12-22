@@ -1918,7 +1918,14 @@ rm -rf "$layers"
 mkdir -p "$layers/upper"
 limited overlay-lower "$out/smoke" overlay-lower "$layers/lower"
 cp "$out/smoke" "$layers/lower/bin/smoke"
-expect "shadow-overlay" 0 $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
+# A command over an empty upper directory: what an attempt that failed left there would fail the next.
+over_empty() { # upper command...
+    rm -rf "${1:?}"
+    mkdir "$1"
+    shift
+    "$@"
+}
+expect "shadow-overlay" 0 over_empty "$layers/upper" $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
 expect_line "shadow-overlay" stdout PASSED
 expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
     test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2 &&
@@ -1963,7 +1970,7 @@ rm -rf "$immutable/rootfs"
 rm -rf "$immutable/overlay-lower"
 limited overlay-lower-immutable-overlay "$out/smoke" overlay-lower "$immutable/overlay-lower"
 cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
-expect "shadow-immutable-overlay" 0 $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
+expect "shadow-immutable-overlay" 0 over_empty "$immutable/upper" $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
 expect_line "shadow-immutable-overlay" stdout PASSED
 if selected "shadow-immutable-changed"; then
     rm -rf "$immutable/upper"

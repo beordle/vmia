@@ -1953,7 +1953,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_FCHMOD:
         if (count < 2) err = -LINUX_EBADF;
         else if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (fchmod(fds[1], (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) err = -errno;
+        else if (host_file_fchmod(fds[1], (unsigned)req.arg2 & HOST_FILE_PERMISSIONS)) err = -errno;
         break;
     default:
         err = -LINUX_ENOSYS;
