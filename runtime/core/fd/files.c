@@ -1735,6 +1735,7 @@ static void hold_inherited(KernelFsContext *context) {
 }
 
 void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child) {
+    assert(files); // the forking task's own; only `also` may be absent
     if (also == files) also = NULL;
     KernelFiles *sets[2] = {files, also};
     if (in_child) {

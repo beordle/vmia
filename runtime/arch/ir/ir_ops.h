@@ -237,9 +237,11 @@ static inline uint64_t ir_op_les(IrType t, uint64_t a, uint64_t b) {
 }
 // Signed overflow of a + b and of a - b: the operands' signs allow it and the result's is the other.
 static inline uint64_t ir_op_addv(IrType t, uint64_t a, uint64_t b) {
+    assert(t == IR_I32 || t == IR_I64); // the operand types the op is defined for
     return ((a ^ (a + b)) & (b ^ (a + b))) >> (ir_bits(t) - 1) & 1;
 }
 static inline uint64_t ir_op_subv(IrType t, uint64_t a, uint64_t b) {
+    assert(t == IR_I32 || t == IR_I64);
     return ((a ^ b) & (a ^ (a - b))) >> (ir_bits(t) - 1) & 1;
 }
 

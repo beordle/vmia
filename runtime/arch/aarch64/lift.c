@@ -5,6 +5,7 @@
 #include "lift.h"
 #include "cpu_state.h"
 
+#include <assert.h>
 #include <string.h>
 
 static inline int64_t sext(uint64_t v, unsigned bits) {
@@ -463,6 +464,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         if (opcode != 0 && opcode != 4) {
             unsigned part = opcode >> 2, kind = opcode & 3u; // kind 1 UZP, 2 TRN, 3 ZIP
             unsigned esize = 1u << size, elements = (q ? 16u : 8u) / esize;
+            assert(esize == 1 || esize == 2 || esize == 4 || esize == 8); // so the loop below fills all 16
             int8_t from[16];
             uint8_t at[16];
             for (unsigned e = 0; e < 16u / esize; ++e) {
