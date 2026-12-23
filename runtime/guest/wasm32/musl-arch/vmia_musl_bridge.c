@@ -38,13 +38,13 @@ uintptr_t __vmia_get_tp(void) {
 
 /* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
  * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
-void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+__attribute__((__weak__)) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-void *memmove(void *dst, const void *src, size_t n) {
+__attribute__((__weak__)) void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     if (d < s) {
@@ -54,16 +54,16 @@ void *memmove(void *dst, const void *src, size_t n) {
     }
     return dst;
 }
-size_t strlen(const char *s) {
+__attribute__((__weak__)) size_t strlen(const char *s) {
     size_t n = 0;
     while (s[n]) ++n;
     return n;
 }
-int strcmp(const char *a, const char *b) {
+__attribute__((__weak__)) int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return (unsigned char)*a - (unsigned char)*b;
 }
-int strncmp(const char *a, const char *b, size_t n) {
+__attribute__((__weak__)) int strncmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (a[i] != b[i] || !a[i]) return (unsigned char)a[i] - (unsigned char)b[i];
     }
