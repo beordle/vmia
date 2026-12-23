@@ -31,23 +31,11 @@ typedef struct {
     uint64_t sampled;
     uint64_t pipe_device, pipe_inode; // physical queue identity for a registered pipe writer
     uint32_t generation;
-    _Atomic uint32_t watchers;
+    uint32_t watchers;
     uint32_t mask;
     uint32_t synthetic;
     uint32_t read_generation, write_generation;
 } KernelHostReady;
-
-static inline void kernel_host_ready_reset(KernelHostReady *ready, uint32_t generation) {
-    ready->sampled = 0;
-    ready->pipe_device = 0;
-    ready->pipe_inode = 0;
-    ready->generation = generation;
-    atomic_store_explicit(&ready->watchers, 0, memory_order_relaxed);
-    ready->mask = 0;
-    ready->synthetic = 0;
-    ready->read_generation = 0;
-    ready->write_generation = 0;
-}
 
 typedef struct KernelHostReadyLocal {
     struct Instance *instance;

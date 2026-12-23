@@ -1,0 +1,4 @@
+/Users/skipzhang/.gemini/antigravity/worktrees/vmia/vmia-fork-20261212-0329-e7b85884/runtime/host/linux/host_sync.c:8:10: fatal error: 'linux/futex.h' file not found
+    8 | #include <linux/futex.h>
+      |          ^~~~~~~~~~~~~~~
+1 error generated.

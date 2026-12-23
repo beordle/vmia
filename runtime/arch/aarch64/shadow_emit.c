@@ -445,11 +445,7 @@ static void plan_add(RegPlan *p, unsigned shift, unsigned reg, unsigned access) 
     p->fields[p->count++] = (RegField){shift, reg, access};
 }
 
-#ifdef __APPLE__
 static _Atomic int g_host_has_pauth = 1;
-#else
-static _Atomic int g_host_has_pauth = 0;
-#endif
 
 void aarch64_shadow_set_host_pauth(int supported) {
     atomic_store_explicit(&g_host_has_pauth, supported ? 1 : 0, memory_order_relaxed);

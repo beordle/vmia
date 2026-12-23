@@ -740,7 +740,7 @@ uint32_t darwin_virtual_display_linux_key_to_macos(uint32_t k) {
 }
 
 static int is_vdisp_win(uint32_t win_id) {
-    return win_id >= DARWIN_VDISP_WIN_BASE;
+    return win_id >= DARWIN_VDISP_WIN_BASE && win_id < 0x70000000u;
 }
 
 static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms) {

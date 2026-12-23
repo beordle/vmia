@@ -1,0 +1,4 @@
+/Users/skipzhang/.gemini/antigravity/worktrees/vmia/vmia-fork-20261212-0329-e7b85884/runtime/host/linux/snapshot_lazy.c:7:10: fatal error: 'linux/userfaultfd.h' file not found
+    7 | #include <linux/userfaultfd.h>
+      |          ^~~~~~~~~~~~~~~~~~~~~
+1 error generated.
