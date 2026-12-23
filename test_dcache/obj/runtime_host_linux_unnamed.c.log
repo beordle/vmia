@@ -1,4 +1,0 @@
-/Users/skipzhang/.gemini/antigravity/worktrees/vmia/vmia-fork-20261212-0329-e7b85884/runtime/host/linux/unnamed.c:18:44: error: use of undeclared identifier 'O_TMPFILE'
-   18 |     int fd = openat((int)dir, ".", flags | O_TMPFILE, (mode_t)(mode & HOST_FILE_PERMISSIONS));
-      |                                            ^
-1 error generated.
