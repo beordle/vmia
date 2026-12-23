@@ -483,9 +483,6 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
         ++evicted;
     }
     if (evicted) {
-#ifdef __wasm_atomics__
-        if (live->mt_quiesce_begin) live->mt_quiesce_begin();
-#endif
         for (WasmAotJumps *t = live->tables; t; t = t->owner_next) {
             int changed = 0;
             for (uint32_t i = 0; t->entries && i <= t->mask; ++i) {
@@ -508,9 +505,6 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
             // compiled again once it is hot again.
             if (changed) ++t->alloc_gen;
         }
-#ifdef __wasm_atomics__
-        if (live->mt_quiesce_end) live->mt_quiesce_end();
-#endif
     }
     // The cache of modules to install in other processes forgets them too.
     uint32_t kept_mods = 0;
@@ -558,11 +552,12 @@ void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack) {
             break;
         }
     }
-    if (!need_any) {
-        live_unlock(gc);
-        return;
-    }
+    live_unlock(gc);
+    if (!need_any) return;
+    // Lock order: mt_quiesce -> live_lock (helpers take mt_live_active -> mm_read, and
+    // munmap/mprotect take mm_write -> live_lock, so quiescing before live_lock prevents cycles).
     if (gc->live.mt_quiesce_begin) gc->live.mt_quiesce_begin();
+    live_lock(gc);
     for (WasmAotJumps *t = gc->live.tables; t; t = t->owner_next) {
         if (!t->entries || !t->count) continue;
         if (t->mt_entries && t->mt_synced_gen == min_ack &&
@@ -591,16 +586,26 @@ void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack) {
         t->mt_synced_count = t->count;
         t->mt_synced_alloc = t->alloc_gen;
     }
-    if (gc->live.mt_quiesce_end) gc->live.mt_quiesce_end();
     live_unlock(gc);
+    if (gc->live.mt_quiesce_end) gc->live.mt_quiesce_end();
 }
 #endif
 
 void wasm_aot_live_reserve(WasmAotGlobalCache *gc, uint64_t bytes) {
     bytes += WASM_AOT_LIVE_MODULE;
     live_lock(gc);
+    int need = gc->live.budget && gc->live.bytes + bytes > gc->live.budget;
+    live_unlock(gc);
+    if (!need) return;
+#ifdef __wasm_atomics__
+    if (gc->live.mt_quiesce_begin) gc->live.mt_quiesce_begin();
+#endif
+    live_lock(gc);
     if (gc->live.budget && gc->live.bytes + bytes > gc->live.budget) live_reclaim(gc, bytes);
     live_unlock(gc);
+#ifdef __wasm_atomics__
+    if (gc->live.mt_quiesce_end) gc->live.mt_quiesce_end();
+#endif
 }
 
 void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes) {
