@@ -1500,14 +1500,16 @@ const binRt6CppPath = path.join(rootDir, 'bin', 'test_rt6_cpp');
 const binCtorThrowPath = path.join(rootDir, 'bin', 'test_ctor_throw');
 const binSoCtorLibcPath = path.join(rootDir, 'bin', 'test_so_ctor_libc');
 const binRt7Path = path.join(rootDir, 'bin', 'test_rt7');
-// Runs 57-60 (libc_whole_*): a static program links and runs what Zig's bundled musl no longer has the source of (the
+// Runs 57-61 (libc_whole_*): a program links and runs what Zig's bundled musl no longer has the source of (the
 // strcasecmp and abs families, bzero), and setjmp/longjmp, whose exception tag no shared library supplies
-// here: C and C++, with and without -pthread.
+// here: C and C++, with and without -pthread. The main thread also finds its own stack, static or
+// position-independent (_pie).
 fs.writeFileSync(path.join(srcDir, 'libc_whole.c'), `
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <locale.h>
 #include <math.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1526,7 +1528,13 @@ int main(int argc, char **argv) {
     int exact = fabsl(sinl(x) * sinl(x) + cosl(x) * cosl(x) - 1) < 1e-30L && fabsl(tanl(x) - sinl(x) / cosl(x)) < 1e-30L;
     int jumped = setjmp(env);
     if (!jumped) longjmp(env, 7);
-    printf("LIBC_WHOLE:%d,%d,%d,%d,%d\\n", same, positive, zeroed[0] == 0 && zeroed[2] == 0, exact, jumped);
+    pthread_attr_t attr;
+    void *low = 0;
+    size_t size = 0;
+    char here;
+    int bounded = !pthread_getattr_np(pthread_self(), &attr) && !pthread_attr_getstack(&attr, &low, &size) &&
+        &here > (char *)low && &here < (char *)low + size && size >= 65536 && size <= 1 << 20;
+    printf("LIBC_WHOLE:%d,%d,%d,%d,%d,%d\\n", same, positive, zeroed[0] == 0 && zeroed[2] == 0, exact, jumped, bounded);
     return 0;
 }
 `);
@@ -1536,6 +1544,7 @@ const libcWhole = [
   ['libc_whole_cxx', vmiaCxx, 'libc_whole.cpp', []],
   ['libc_whole_c_mt', vmiaCc, 'libc_whole.c', ['-pthread']],
   ['libc_whole_cxx_mt', vmiaCxx, 'libc_whole.cpp', ['-pthread']],
+  ['libc_whole_c_pie', vmiaCc, 'libc_whole.c', ['-rdynamic']],
 ];
 for (const [name, compiler, source, flags] of libcWhole) {
   execFileSync(compiler, ['-O2', ...flags, path.join(srcDir, source), '-o', path.join(rootDir, 'bin', name)],
@@ -1912,6 +1921,6 @@ await runCheck('dlopen_ctor_execve', '/bin/test_rt7', ['ctor_execve'], 0, 'CTOR_
 // Run 56: post-execve LD_LIBRARY_PATH in envp works for bare-name dlopen()
 await runCheck('execve_ld_library_path', '/bin/test_rt7', ['execve_ldpath'], 0, 'EXEC_LDPATH_OK:111');
 
-for (const [name] of libcWhole) await runCheck(name, `/bin/${name}`, [], 0, 'LIBC_WHOLE:1,1,1,1,7');
+for (const [name] of libcWhole) await runCheck(name, `/bin/${name}`, [], 0, 'LIBC_WHOLE:1,1,1,1,7,1');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (60 cases locked) ok');
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (61 cases locked) ok');

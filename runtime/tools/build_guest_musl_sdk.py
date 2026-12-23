@@ -255,7 +255,7 @@ def main():
             "ldso/dlopen.c", "ldso/dlsym.c", "ldso/dlclose.c", "ldso/dlerror.c",
             "ldso/dladdr.c", "ldso/dlinfo.c", "ldso/dl_iterate_phdr.c", "ldso/tlsdesc.c",
             "ldso/__dlsym.c",
-            "thread/__set_thread_area.c", "thread/clone.c",
+            "thread/__set_thread_area.c", "thread/clone.c", "thread/pthread_getattr_np.c",
             "signal/restore.c", "signal/siglongjmp.c", "signal/sigsetjmp_tail.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
             "unistd/lseek.c",
@@ -278,6 +278,7 @@ def main():
                 if fn.endswith(".c") and f"{sub}/{fn}" not in skip_rel:
                     c_files.append(os.path.join(subdir, fn))
         c_files.append(os.path.join(musl_arch_dir, "vmia_musl_bridge.c"))
+        c_files.append(os.path.join(musl_arch_dir, "pthread_getattr_np.c"))
 
         lib_mt_dir = os.path.join(lib_dir, "mt")
         os.makedirs(lib_mt_dir, exist_ok=True)
