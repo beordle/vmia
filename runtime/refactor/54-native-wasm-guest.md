@@ -51,7 +51,7 @@
 
 `tools/build_guest_wasm_sdk.sh` 把上游 wasi-libc 的 musl 对象挑一部分放进 `libvmia_musl_pure.a`：碰到 WASI 的（任何名含 `__wasi_` 或 `__imported_wasi_` 的符号，定义或引用）和与 `libvmia_libc.a` 重复定义全局符号的，都不要。挑选由 `tools/wasm_objects.py` 直接读每个对象的 `linking` 自定义段符号表（未定义且无显式名的符号取 import 段的字段名），不调用宿主的 nm：zig 不带 llvm-nm，GNU nm 读 WebAssembly 对象什么也不列，那样筛不掉任何对象（一度让 CI 的自托管 runner 上检查 V 失败）。与 llvm-nm 18 的结果逐个比对过：zig 0.15.2 的 734 个对象，留 576 个，完全一致。
 
-`tools/build_guest_musl_sdk.py`（完整的 C/C++ SDK）不挑：它编译上游 musl 1.2.5 发行包的全部源码，SHA-256 写死在脚本里，下载一次后留在 `$XDG_CACHE_HOME/vmia`，或用 `MUSL_SRC` 指定。不用 zig 自带的那份，因为 zig 每个版本都把一部分 musl 源码搬进自己的 `lib/c`：0.15.2 没有 `strcasecmp`、`abs`、`bzero`，0.17.1 连 `unistd/` 也没有，编出来的 `libc.a` 就缺这些函数。静态链接时 `__cpp_exception` 和 `__c_longjmp` 两个异常标签来自 `eh_tags_static.o`。zig 0.17.1 的 compiler-rt 与 musl 都有 `__sinl`、`__cosl` 而参数不同，wasm-ld 会警告；取用的是 musl 的那份，`libc_whole` 用例查 `sinl`、`cosl`、`tanl` 的结果。
+`tools/build_guest_musl_sdk.py`（完整的 C/C++ SDK）不挑：它编译上游 musl 1.2.5 发行包的全部源码，发行包原样放在 `third_party/musl/`，脚本核对 SHA-256，构建不联网。不用 zig 自带的那份，因为 zig 每个版本都把一部分 musl 源码搬进自己的 `lib/c`：0.15.2 没有 `strcasecmp`、`abs`、`bzero`，0.17.1 连 `unistd/` 也没有，编出来的 `libc.a` 就缺这些函数。静态链接时 `__cpp_exception` 和 `__c_longjmp` 两个异常标签来自 `eh_tags_static.o`。zig 0.17.1 的 compiler-rt 与 musl 都有 `__sinl`、`__cosl` 而参数不同，wasm-ld 会警告；取用的是 musl 的那份，`libc_whole` 用例查 `sinl`、`cosl`、`tanl` 的结果。
 
 ### 2.6 协作式调度：在系统调用处让出
 

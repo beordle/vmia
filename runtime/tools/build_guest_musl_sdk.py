@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Build the standardized wasm32-vmia-musl zero-WASI C/C++17+EH Guest SDK.
 
-Uses the upstream musl 1.2.5 release (fetched once and pinned by SHA-256, or $MUSL_SRC) and the LLVM libc++,
-libc++abi and libunwind bundled with Zig (0.15.2 and 0.17.1 are tested), with VMIA's thin
-runtime/guest/wasm32/musl-arch/ port layer. Zero WASI headers or imports.
+Uses the upstream musl release in runtime/third_party/musl and the LLVM libc++, libc++abi and libunwind bundled
+with Zig (0.15.2 and 0.17.1 are tested), with VMIA's thin runtime/guest/wasm32/musl-arch/ port layer. Zero WASI headers or imports.
 
 Output layout (standard cross-compilation toolchain):
   <out>/
@@ -34,7 +33,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.request
 
 
 CXX_CONFIG_DEFS = [
@@ -117,57 +115,29 @@ def symlink_force(target, link_path):
     os.symlink(target, link_path)
 
 
-def ensure_upstream_musl_src():
-    """The complete musl 1.2.5 source: $MUSL_SRC, or the release tarball (pinned, kept in the cache).
+MUSL_VERSION = "1.2.5"
+MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
 
-    Zig's bundled musl/src is not one: each release moves more of it into Zig's own lib/c (0.15 has no
+
+def unpack_musl(directory):
+    """The musl source: the release archive in runtime/third_party/musl, unpacked into directory.
+
+    Zig's bundled musl/src is not complete: each release moves more of it into Zig's own lib/c (0.15 has no
     strcasecmp.c or abs.c, 0.17 no unistd/), and a libc.a built from it lacks those functions.
     """
-    override = os.environ.get("MUSL_SRC")
-    if override:
-        if not os.path.isfile(os.path.join(override, "src", "unistd", "pipe.c")):
-            sys.exit(f"error: MUSL_SRC={override} does not look like a complete musl source tree")
-        return os.path.abspath(override)
-    cache_root = os.path.join(
-        os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
-        "vmia",
-    )
-    musl_dir = os.path.join(cache_root, "musl-1.2.5")
-    ver_h = os.path.join(musl_dir, "src", "internal", "version.h")
-    if os.path.isfile(os.path.join(musl_dir, "src", "unistd", "pipe.c")):
-        if not os.path.isfile(ver_h):
-            with open(ver_h, "w", encoding="utf-8") as vf:
-                vf.write('#define VERSION "1.2.5"\n')
-        return musl_dir
-    os.makedirs(cache_root, exist_ok=True)
-    tgz = os.path.join(cache_root, "musl-1.2.5.tar.gz")
-    want_sha = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
-    url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
-    if not os.path.isfile(tgz):
-        print(f"[0/4] Fetching upstream {url}...", flush=True)
-        tmp_tgz = tgz + ".tmp"
-        urllib.request.urlretrieve(url, tmp_tgz)
-        os.replace(tmp_tgz, tgz)
-    h = hashlib.sha256()
-    with open(tgz, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    if h.hexdigest() != want_sha:
-        os.remove(tgz)
-        sys.exit(f"error: musl-1.2.5.tar.gz sha256 mismatch: got {h.hexdigest()}, want {want_sha}")
-    tmp_extract = tempfile.mkdtemp(prefix="musl-extract-", dir=cache_root)
-    try:
-        with tarfile.open(tgz, "r:gz") as tf:
-            tf.extractall(tmp_extract)
-        extracted = os.path.join(tmp_extract, "musl-1.2.5")
-        if os.path.exists(musl_dir):
-            shutil.rmtree(musl_dir)
-        os.replace(extracted, musl_dir)
-    finally:
-        shutil.rmtree(tmp_extract, ignore_errors=True)
-    with open(ver_h, "w", encoding="utf-8") as vf:
-        vf.write('#define VERSION "1.2.5"\n')
-    return musl_dir
+    archive_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "third_party", "musl",
+                                f"musl-{MUSL_VERSION}.tar.gz")
+    with open(archive_path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    if digest != MUSL_SHA256:
+        sys.exit(f"error: {archive_path}: SHA-256 is {digest}, not {MUSL_SHA256}")
+    with tarfile.open(archive_path, "r:gz") as tf:
+        tf.extractall(directory)
+    source = os.path.join(directory, f"musl-{MUSL_VERSION}")
+    # musl's own Makefile generates this one.
+    with open(os.path.join(source, "src", "internal", "version.h"), "w", encoding="utf-8") as f:
+        f.write(f'#define VERSION "{MUSL_VERSION}"\n')
+    return source
 
 
 def main():
@@ -183,7 +153,8 @@ def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     musl_arch_dir = os.path.join(repo_root, "runtime", "guest", "wasm32", "musl-arch")
     zig_lib = find_zig_lib(zig_bin)
-    musl_dir = ensure_upstream_musl_src()
+    work = tempfile.mkdtemp(prefix="vmia-musl-sdk.")
+    musl_dir = unpack_musl(work)
     libcxx_dir = os.path.join(zig_lib, "libcxx")
     libcxxabi_dir = os.path.join(zig_lib, "libcxxabi")
     libunwind_dir = os.path.join(zig_lib, "libunwind")
@@ -277,7 +248,6 @@ def main():
         with open(asm_types, "w", encoding="utf-8") as f:
             f.write("#include <asm-generic/types.h>\n")
 
-    work = tempfile.mkdtemp(prefix="vmia-musl-sdk.")
     try:
         # 2. Compile upstream musl libc.a
         src_root = os.path.join(musl_dir, "src")

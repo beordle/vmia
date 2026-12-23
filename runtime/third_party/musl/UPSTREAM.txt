@@ -1,0 +1,13 @@
+# musl, the C library of the wasm32 SDK (tools/build_guest_musl_sdk.py; refactor/54-native-wasm-guest.md, section
+# 2.5: why not the musl that Zig bundles). The release archive, unchanged: the script checks its SHA-256, unpacks it
+# into a temporary directory and compiles it there. It is not part of vmia itself.
+#
+# To update: replace the archive and COPYRIGHT (copied from the archive), and the version and sha256 below and in
+# the script.
+component  musl
+license    MIT COPYRIGHT
+repository https://git.musl-libc.org/git/musl
+version    1.2.5
+archive    https://musl.libc.org/releases/musl-1.2.5.tar.gz
+sha256     a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+imported   2026-12-23
