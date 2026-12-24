@@ -153,5 +153,6 @@ static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t 
 extern const GuestAbi guest_abi_x86_64;
 extern const GuestAbi guest_abi_ia32; // abi/x86_64/ia32.c, refactor/57-ia32.md
 extern const GuestAbi guest_abi_aarch64;
+extern const GuestAbi guest_abi_arm32; // abi/aarch64/aarch32.c, refactor/58-aarch32.md
 
 #endif

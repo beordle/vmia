@@ -140,6 +140,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->boot_darwin && !host->boot_darwin) return unavailable(message, capacity, "boot-darwin");
     if (spec->vp_key_fd && !spec->boot_darwin)
         return refuse(message, capacity, "--vp-key-fd", "requires --boot or boot-darwin");
+    if (spec->isa && !host->isa_aarch64)
+        return refuse(message, capacity, "--isa",
+                      "this host runs no AArch64 code inside an x86-64 guest's processes (an x86-64 Linux host does)");
     if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
         !host->relay_egress)
         return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");

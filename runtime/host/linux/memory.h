@@ -27,9 +27,10 @@ typedef struct {
     // Optional architecture-portable arena [arena_low, arena_end) inside [low, high) (0: use MM_ARENA).
     uint64_t arena_low, arena_end;
     uint64_t lib_hint_low, lib_hint_high;
-    // An IA-32 program's space (linux_memory_set_ia32): the window and arena are its 4 GiB, and
-    // `wide` keeps what they were for a 64-bit program.
-    int ia32;
+    // A 32-bit program's space (linux_memory_set_narrow): its TASK_SIZE, which ends the window and
+    // the arena, and `wide` keeps what they were for a 64-bit program. 0: a 64-bit program's.
+    // `stack_top` is its STACK_TOP, where its stack ends (at most `narrow`).
+    uint64_t narrow, stack_top;
     struct { uint64_t high, arena_low, arena_end, lib_hint_low, lib_hint_high; } wide;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
@@ -61,15 +62,19 @@ int linux_memory_zero_tail(void *host, uint64_t size, int protection, int fd, ui
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
 
-// An empty space (a new one, or after linux_memory_reset) for an IA-32 program (`ia32`), whose
-// window ends at IA-32's TASK_SIZE (LINUX_IA32_TASK_SIZE) as Linux gives a compat task, and whose
+// An empty space (a new one, or after linux_memory_reset) for a 32-bit program, whose window ends
+// at `task_size`, the TASK_SIZE Linux gives such a compat task (IA-32's LINUX_IA32_TASK_SIZE,
+// AArch32's LINUX_ARM32_TASK_SIZE; refactor/57-ia32.md, 58-aarch32.md), and whose
 // arena, where mmap places from the top down, ends a stack gap below it at Linux's mmap_base:
 // RLIMIT_STACK and the guard gap, at least 128 MiB (LINUX_IA32_STACK_GAP). An IA-32 program
 // counts on it: bionic's ziparchive checks that a name in a mapped archive lies below
-// start + 0xffffff, which wraps for a mapping just under 4 GiB. Or back to the 64-bit program's
-// window and arena it had.
+// start + 0xffffff, which wraps for a mapping just under 4 GiB. `task_size` 0: back to the 64-bit
+// program's window and arena it had. Its stack ends at `stack_top`, Linux's STACK_TOP (0: at
+// `task_size`): an AArch32 program's at the vectors page (AARCH32_VECTORS_BASE, the kuser
+// helpers' page) arm64 Linux maps at the top of its 4 GiB.
 enum { LINUX_IA32_TASK_SIZE = 0xffffe000, LINUX_IA32_STACK_GAP = 128u << 20 };
-void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32);
+#define LINUX_ARM32_TASK_SIZE UINT64_C(0x100000000) // arm64's TASK_SIZE_32 with 4 KiB pages
+void linux_memory_set_narrow(LinuxAddressSpace *space, uint64_t task_size, uint64_t stack_top);
 
 // An empty space in a guest window of `size` bytes (arch/window.h), which this reserves, aligned to
 // GUEST_WINDOW_ALIGN: the guest's alone, from `low` up, everything the guest leaves to the kernel

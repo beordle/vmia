@@ -446,7 +446,7 @@ static int helper_ready(uint32_t id) {
 
 static const IrInterpCode *block_at(WasmA64Process *self, IrCache *cache, uint64_t pc) {
     const IrCacheHost host = {self, &aarch64_ir_guest, fetch_code, NULL, lift_a64, &self->generation,
-                              writable_code, self->serial};
+                              writable_code, self->serial, NULL}; // ir_cache compares writable code every time
     return ir_cache_block(cache, &host, pc);
 }
 

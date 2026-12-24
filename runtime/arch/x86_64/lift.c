@@ -80,16 +80,8 @@ void lift_forget(Lift *l, uint32_t slot) {
 
 static IrValue C(Lift *l, IrType ty, uint64_t v) { return ir_const(l->b, ty, v); }
 static IrValue C64(Lift *l, uint64_t v) { return ir_const(l->b, IR_I64, v); }
-static IrValue PC64(Lift *l, uint64_t v) {
-    IrValue r = ir_const(l->b, IR_I64, v);
-    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
-    return r;
-}
-static IrValue PC32(Lift *l, uint32_t v) {
-    IrValue r = ir_const(l->b, IR_I32, v);
-    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
-    return r;
-}
+static IrValue PC64(Lift *l, uint64_t v) { return ir_const_pc(l->b, IR_I64, v); }
+static IrValue PC32(Lift *l, uint32_t v) { return ir_const_pc(l->b, IR_I32, v); }
 static IrValue C32(Lift *l, uint64_t v) { return ir_const(l->b, IR_I32, v); }
 static IrType T(Lift *l, IrValue v) { return ir_value_type(l->b, v); }
 static IrValue bin(Lift *l, IrOpcode op, IrValue x, IrValue y) { return ir_bin(l->b, op, x, y); }

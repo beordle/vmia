@@ -110,6 +110,8 @@ static struct {
 static _Atomic uint32_t local_lock_stripes; // the next thread's stripe
 static _Atomic uint32_t local_exiting;
 static _Thread_local uint32_t thread_locks_held;
+// How many of them are members' words (process_table.h): the others the broker may wait for.
+static _Thread_local uint32_t thread_member_locks_held;
 static _Thread_local _Atomic uint32_t *thread_stripe;
 
 static _Atomic uint32_t *own_stripe(void) {
@@ -196,6 +198,29 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) {
     leave_shared_lock();
 }
 
+void kernel_ptable_wait_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    kernel_ptable_lock_word(table, word);
+    ++thread_member_locks_held;
+}
+
+void kernel_ptable_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    assert(!table || !table->broker); // its holder may be waiting for this process's answer
+    kernel_ptable_wait_member_word(table, word);
+}
+
+int kernel_ptable_try_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    if (!kernel_ptable_try_lock_word(table, word)) return 0;
+    ++thread_member_locks_held;
+    return 1;
+}
+
+void kernel_ptable_unlock_member_word(_Atomic uint32_t *word) {
+    if (thread_member_locks_held) --thread_member_locks_held;
+    kernel_ptable_unlock_word(word);
+}
+
+int kernel_ptable_may_ask_broker(void) { return thread_locks_held == thread_member_locks_held; }
+
 void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
@@ -208,6 +233,7 @@ int kernel_ptable_exit_begun(void) { return atomic_load_explicit(&local_exiting,
 
 void kernel_ptable_after_fork(void) {
     thread_locks_held = 0;
+    thread_member_locks_held = 0;
     for (unsigned stripe = 0; stripe < LOCK_STRIPES; ++stripe)
         atomic_store_explicit(&local_locks_held[stripe].count, 0, memory_order_relaxed);
     atomic_store_explicit(&local_exiting, 0, memory_order_relaxed);
@@ -2055,19 +2081,25 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
     return result;
 }
 
+// A thread that has not ended: not a zombie, nor a first thread its group outlives.
+static int live_thread(const KernelPidRecord *record) {
+    return record->state != KERNEL_PID_FREE && record->state != KERNEL_PID_ZOMBIE &&
+           !(record->kind == KERNEL_PID_PROCESS && record->leader_exited);
+}
+
 // Linux keeps the nice value per thread (task_struct): PRIO_PROCESS names one thread by its tid
 // (0: the caller), PRIO_PGRP every thread of the processes in a group, PRIO_USER every thread whose
-// real uid is the one named (kernel/sys.c). A process record is its first thread.
+// real uid is the one named (kernel/sys.c). A process record is its first thread, and a thread that
+// ended is still one of them until it is reaped: a zombie, or a first thread its group outlives.
 enum { RLIMIT_NICE_ = 13 };
 
 static const KernelPidRecord *priority_group(KernelPidTable *records, const KernelPidRecord *task) {
-    return task->kind == KERNEL_PID_THREAD ? live_process(records, task->tgid) : task;
+    return task->kind == KERNEL_PID_THREAD ? find_process(records, task->tgid) : task;
 }
 
 static int priority_matches(KernelPidTable *records, const KernelPidRecord *p, int which, int32_t who) {
-    if (p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) return 0;
+    if (p->state == KERNEL_PID_FREE) return 0;
     if (p->kind != KERNEL_PID_PROCESS && p->kind != KERNEL_PID_THREAD) return 0;
-    if (p->kind == KERNEL_PID_PROCESS && p->leader_exited) return 0; // its first thread is gone
     switch (which) {
     case 0: return p->id == who; // PRIO_PROCESS
     case 1: { // PRIO_PGRP
@@ -2224,10 +2256,11 @@ int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t tid, uint32
 
 // The I/O priority a thread has in effect: what it set, or for the class NONE the best-effort class
 // at the level of its nice value (Linux's __get_task_ioprio; the instance runs no real-time class
-// on I/O). A value is the class in bits 13-15 and the level in bits 0-2.
+// on I/O). A value is the class in bits 13-15 and the level in bits 0-2. A thread that ended has
+// none of its own, and setting one leaves none: Linux lets go of its io_context (exit_io_context).
 static int ioprio_effective(const KernelPidRecord *p) {
     enum { CLASS_SHIFT = 13, CLASS_BE = 2 };
-    if (p->sched.ioprio >> CLASS_SHIFT) return p->sched.ioprio;
+    if (live_thread(p) && p->sched.ioprio >> CLASS_SHIFT) return p->sched.ioprio;
     return CLASS_BE << CLASS_SHIFT | (p->sched.nice + 20) / 5;
 }
 
@@ -2242,10 +2275,10 @@ int kernel_ptable_ioprio(KernelProcessTable *table, int32_t caller_tid, const Ke
         if (!priority_matches(table->records, p, which, who)) continue;
         KernelPidSched want = {.ioprio = (uint16_t)set};
         // One thread's as it was set (get_task_raw_ioprio); the best in effect of a group's or a user's.
-        int value = which == 0 ? p->sched.ioprio : ioprio_effective(p);
+        int value = which ? ioprio_effective(p) : live_thread(p) ? p->sched.ioprio : 0;
         if (set < 0) best = found ? (value < best ? value : best) : value;
         else result = sched_permitted(table->records, caller, p, &want, KERNEL_SCHED_SET_IOPRIO);
-        if (set >= 0 && !result) p->sched.ioprio = (uint16_t)set;
+        if (set >= 0 && !result && live_thread(p)) p->sched.ioprio = (uint16_t)set;
         found = 1;
     }
     unlock(table);
@@ -4703,11 +4736,6 @@ int kernel_ptable_rebooted(KernelProcessTable *table) {
 }
 
 // ---- Control groups ----------------------------------------------------------------------------
-
-static int live_thread(const KernelPidRecord *record) {
-    return record->state != KERNEL_PID_FREE && record->state != KERNEL_PID_ZOMBIE &&
-           !(record->kind == KERNEL_PID_PROCESS && record->leader_exited);
-}
 
 // Whether a thread is in its cgroups: not once it or its process is on its way to its end, as
 // Linux's do_exit takes a task out of its css_set (cgroup_exit) before it is a zombie: a process

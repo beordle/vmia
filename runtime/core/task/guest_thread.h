@@ -50,6 +50,13 @@ _Noreturn void kernel_thread_die(const KernelThreadHost *host, struct KernelTask
 void kernel_thread_syscall_end(const KernelThreadHost *host, struct KernelTask *task, const GuestSyscall *call,
                                GuestSyscallResult result);
 
+// The end of a system call of `task` that was made with no registers of its process's ABI: one of
+// another instruction set (core/fs/isa_dev.h), whose result and restart are its caller's to place.
+// The dispatcher's locks are let go of; the thread or process ends when the call (or another
+// thread's execve, or a signal's default action) ended it. Nothing is delivered: the thread's own
+// registers are where its signals go, at the end of the call they wait in.
+void kernel_thread_syscall_end_bare(const KernelThreadHost *host, struct KernelTask *task, GuestSyscallResult result);
+
 // A safe point of `task`, with its guest registers in `regs`: its pending signals delivered, or
 // the signal of `fault` (NULL: none); its end, when another thread's execve or a signal's
 // default action ended it; where it stays while its process is frozen (kernel_signal_park).

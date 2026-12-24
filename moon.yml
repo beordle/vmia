@@ -1239,8 +1239,9 @@ tasks:
       mkdir -p "$VMIA_MOON_OUT/unit"
       cc -O2 -Wall -Wextra -Werror -Iruntime -Iruntime/host/posix \
         tests/arch/aarch64/test_ir_diff.c \
-        runtime/arch/aarch64/lift.c runtime/arch/aarch64/cpu_state.c \
+        runtime/arch/aarch64/lift.c runtime/arch/aarch64/cpu_state.c runtime/arch/aarch64/advsimd.c \
         runtime/arch/ir/ir.c runtime/arch/ir/ir_check.c runtime/arch/ir/opt.c runtime/arch/ir/ir_interp.c \
+        runtime/third_party/softfloat3/*.c \
         -lm -o "$VMIA_MOON_OUT/unit/test_ir_diff"
       IR_DIFF_COUNT="${IR_DIFF_COUNT:-500}" "$VMIA_MOON_OUT/unit/test_ir_diff"
     inputs:

@@ -173,7 +173,7 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 // no memory for one.
 static const IrInterpCode *block_at(InterpThread *it, uint64_t pc) {
     const IrCacheHost host = {it, &x86_ir_guest, fetch, same_code, lift, &it->space->generation, writable,
-                              (uint64_t)(uintptr_t)it}; // its own cache: one asker
+                              (uint64_t)(uintptr_t)it, NULL}; // its own cache: one asker; x86 code is coherent
     return ir_cache_block(&it->cache, &host, pc);
 }
 

@@ -75,7 +75,7 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
     }
 }
 
-void kernel_siginfo_to_ia32(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event) {
+void kernel_siginfo_to_compat(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event) {
     memset(out, 0, sizeof(*out));
     out->signo = in->signo;
     out->error = in->error;
@@ -115,7 +115,7 @@ void kernel_siginfo_to_ia32(const LinuxSigInfo *in, LinuxSigInfo32 *out, int chi
     }
 }
 
-void kernel_siginfo_from_ia32(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event) {
+void kernel_siginfo_from_compat(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event) {
     memset(out, 0, sizeof(*out));
     out->signo = in->signo;
     out->error = in->error;

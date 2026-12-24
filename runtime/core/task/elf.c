@@ -20,6 +20,9 @@ _Static_assert(sizeof(Elf32Header) == 52, "ELF32 header layout");
 _Static_assert(sizeof(Elf32ProgramHeader) == 32, "ELF32 program header layout");
 
 enum { ELFCLASS32 = 1, ELFCLASS64 = 2 };
+// An ARM file's EABI version (e_flags): arm64 runs an AArch32 file that has one, of any version
+// (compat_elf_check_arch); OABI files (0) it refuses.
+#define EF_ARM_EABI_MASK 0xff000000u
 
 // The class of the file at `bytes` (ELFCLASS32 or ELFCLASS64) and its header in the ELF64 form the
 // planner reads, or 0 for no little-endian ELF header. EI_VERSION is not read, as Linux does not.
@@ -145,8 +148,8 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     *image = (ElfImage){0};
     ElfHeader header;
     int class = read_header(bytes, size, &header);
-    // An IA-32 file is ELFCLASS32, every other machine's ELFCLASS64.
-    int expected = machine == GUEST_I386 ? ELFCLASS32 : ELFCLASS64;
+    // An IA-32 or ARM file is ELFCLASS32, every other machine's ELFCLASS64.
+    int expected = machine == GUEST_I386 || machine == GUEST_ARM ? ELFCLASS32 : ELFCLASS64;
     size_t segment_size = class == ELFCLASS32 ? sizeof(Elf32ProgramHeader) : sizeof(ElfProgramHeader);
     // What Linux's load_elf_binary checks of the header: the magic, the class and byte order this
     // ABI has, the type and the machine. e_version, EI_VERSION and e_ehsize are not read by Linux,
@@ -155,9 +158,11 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     // translator would have to decode it.
     if (class != expected || header.machine != machine ||
         (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
-        (machine == GUEST_AARCH64 && (header.entry & 3)))
+        (machine == GUEST_AARCH64 && (header.entry & 3)) ||
+        (machine == GUEST_ARM && !(header.flags & EF_ARM_EABI_MASK)))
         return machine == GUEST_AARCH64 ? "expected a little-endian AArch64 PIE"
                : machine == GUEST_I386  ? "expected a little-endian IA-32 executable"
+               : machine == GUEST_ARM   ? "expected a little-endian ARM EABI executable"
                                         : "expected a little-endian x86-64 PIE";
     if (header.phentsize != segment_size || !header.phnum ||
         header.phnum == UINT16_MAX || header.phoff > size ||
@@ -183,7 +188,7 @@ int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) 
     int class = read_header(bytes, size, &header);
     if (!class) return -1;
     if (class == ELFCLASS64 ? header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64
-                            : header.machine != GUEST_I386)
+                            : header.machine != GUEST_I386 && header.machine != GUEST_ARM)
         return -1;
     *machine = (GuestMachine)header.machine;
     return 0;

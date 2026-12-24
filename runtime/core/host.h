@@ -63,6 +63,13 @@ typedef struct HostThread {
     // clock_nanosleep: core/task/clock.h) use it; without it, they wait on a blocker, as precise as
     // the host's condition variables.
     int (*sleep_until)(struct KernelTask *task, int64_t deadline_ns);
+    // Optional. The calling thread, which runs `task`, woke from a wait of the kernel's and the
+    // kernel looks again at what an interrupt (above) can be for, as Linux's recalc_sigpending
+    // takes TIF_SIGPENDING off when no signal is left for the thread: an interrupt that came
+    // before this call is answered, and the next host call the thread makes may sleep. One that
+    // comes after it ends that call as any does. A host whose interrupt is not remembered past
+    // the wait it ends needs none.
+    void (*interrupt_seen)(struct KernelTask *task);
 } HostThread;
 
 typedef enum {
@@ -198,6 +205,13 @@ typedef struct HostTask {
     // IA-32's set_thread_area (`set`) and get_thread_area on the calling thread's TLS entries, the
     // descriptor copied in by core/ (core/syscall_ia32.c). Returns what the call returns. Optional.
     int64_t (*tls_area)(struct KernelTask *task, int set, LinuxUserDesc *desc);
+    // AArch32's set_tls (ARM's private call 0x0f0005, core/syscall_arm32.c): `value` becomes the
+    // calling thread's TPIDRRO_EL0, AArch32's TPIDRURO (mrc p15, 0, Rt, c13, c0, 3), where the
+    // AArch32 front end reads it (AArch64CpuState). A thread an AArch32 clone makes with
+    // CLONE_SETTLS gets its tls argument there too, not in TPIDR_EL0 (arm64's copy_thread for a
+    // compat task): the worker's clone does that. Returns 0. Optional: without it set_tls is ENOSYS
+    // (refactor/58-aarch32.md section 4).
+    int64_t (*arm_set_tls)(struct KernelTask *task, uint64_t value);
     // The calling process's local descriptor table (modify_ldt; core/syscall.c checks the call and
     // copies guest memory): read up to `size` bytes of its descriptors into `bytes` and return how
     // many it has (`desc` NULL), or write `desc`, in the old mode (`old_mode`) or the new. Optional:

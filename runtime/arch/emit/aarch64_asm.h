@@ -1059,6 +1059,18 @@ static inline void a64_vaesimc(A64Buf *b, unsigned vd, unsigned vn) {
     a64_emit(b, 0x4e287800u | ((vn & 31u) << 5) | (vd & 31u));
 }
 
+// SHA256H Qd, Qn, Vm.4S; SHA256H2 Qd, Qn, Vm.4S; SHA256SU1 Vd.4S, Vn.4S, Vm.4S (FEAT_SHA256).
+static inline void a64_vsha256_3(A64Buf *b, unsigned opcode, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x5e000000u | ((vm & 31u) << 16) | ((opcode & 7u) << 12) | ((vn & 31u) << 5) | (vd & 31u));
+}
+static inline void a64_vsha256h(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) { a64_vsha256_3(b, 4u, vd, vn, vm); }
+static inline void a64_vsha256h2(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) { a64_vsha256_3(b, 5u, vd, vn, vm); }
+static inline void a64_vsha256su1(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) { a64_vsha256_3(b, 6u, vd, vn, vm); }
+// SHA256SU0 Vd.4S, Vn.4S.
+static inline void a64_vsha256su0(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x5e282800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
 static inline void a64_vpmull(A64Buf *b, int high, unsigned vd, unsigned vn, unsigned vm) {
     a64_emit(b, 0x0ee0e000u | ((uint32_t)(high != 0) << 30) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
 }

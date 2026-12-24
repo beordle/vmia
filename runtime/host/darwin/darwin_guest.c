@@ -2156,7 +2156,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         return rerr;
     }
     // A new view of a shared object can write code the engine translated from another view.
-    if (is_shared) exec_invalidate(current()->memory, (uintptr_t)address, size);
+    if (is_shared) exec_shared_view(current()->memory, (uintptr_t)address, size);
     else if (!is_anon && mapping.fd >= 0 && (args[2] & (4 | 2)) == 4)
         darwin_guest_notify_mapped_file(current()->memory, (uintptr_t)address, size, mapping.offset, mapping.fd);
     return (intptr_t)address;

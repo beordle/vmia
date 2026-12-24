@@ -2426,6 +2426,12 @@ static int orphan_parent(void *argument) {
     return 1; // ends at once: the grandchild is an orphan
 }
 
+static void *sleeping_thread(void *unused) {
+    (void)unused;
+    sleep_ms(30000);
+    return NULL;
+}
+
 static void check_processes(void) {
     // prlimit of another process (a child: same credentials).
     pid_t pid = fork();
@@ -2439,6 +2445,34 @@ static void check_processes(void) {
     errno = 0;
     int ok = setpriority(PRIO_PROCESS, pid, 5) == 0 && getpriority(PRIO_PROCESS, pid) == 5;
     report("priority-other", ok, "setpriority of a child, read back");
+    kill(pid, SIGKILL);
+    // One that ended has a nice value until it is reaped, and no I/O priority though setting one succeeds.
+    siginfo_t ended;
+    ok = waitid(P_PID, (id_t)pid, &ended, WEXITED | WNOWAIT) == 0 && setpriority(PRIO_PROCESS, pid, 7) == 0 &&
+         getpriority(PRIO_PROCESS, pid) == 7 && syscall(SYS_ioprio_set, 1, pid, 2 << 13 | 3) == 0 &&
+         syscall(SYS_ioprio_get, 1, pid) == 0;
+    report("priority-zombie", ok, "setpriority and ioprio_set of a zombie, read back");
+    reap(pid);
+    report("priority-reaped", setpriority(PRIO_PROCESS, pid, 7) == -1 && errno == ESRCH, "setpriority of a reaped child");
+    // A first thread that ended is still its group's while another thread runs.
+    pid = fork();
+    if (pid == 0) {
+        pthread_t other;
+        if (pthread_create(&other, NULL, sleeping_thread, NULL)) _exit(1);
+        syscall(SYS_exit, 0);
+    }
+    char state = 0;
+    for (int i = 0; i < 500 && state != 'Z'; ++i) {
+        char path[64], line[256] = {0};
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+        FILE *file = fopen(path, "r");
+        if (file && fgets(line, sizeof(line), file) && strrchr(line, ')')) state = strrchr(line, ')')[2];
+        if (file) fclose(file);
+        if (state != 'Z') sleep_ms(10);
+    }
+    report("priority-ended-leader",
+           state == 'Z' && setpriority(PRIO_PROCESS, pid, 7) == 0 && getpriority(PRIO_PROCESS, pid) == 7,
+           "setpriority of a first thread that ended before its group");
     kill(pid, SIGKILL);
     reap(pid);
 

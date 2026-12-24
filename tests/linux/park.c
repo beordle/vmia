@@ -1,6 +1,7 @@
 // System calls that wait and are woken (runtime/refactor/34-wasm.md, section 7: park and redo):
 // blocking reads and writes of pipes (a reader woken by a writer thread, a signal with and without
-// SA_RESTART, a large write that a reader drains slowly, the same write cut short by a signal),
+// SA_RESTART, one the thread blocks that costs the wait no CPU time, a large write that a reader
+// drains slowly, the same write cut short by a signal),
 // an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
 // do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker. Also flock and fcntl F_SETLKW that wait for another holder,
@@ -287,6 +288,44 @@ static void woken_read(void) {
     ssize_t got = read(p[0], buffer, sizeof(buffer));
     pthread_join(thread, NULL);
     printf("woken read: %zd\n", got);
+    close(p[0]);
+    close(p[1]);
+}
+
+// A signal the waiting thread blocks, which it is still the one to be told of: a child's SIGCHLD
+// with the default action (kernel_signal_post_child gives it to a thread that blocks it) comes while
+// the only thread that could take it waits in a read. Linux takes the thread's TIF_SIGPENDING off
+// again (recalc_sigpending) and the read sleeps on: the wait costs no CPU time, however long it is.
+static long thread_cpu_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void blocked_signal_read(void) {
+    sigset_t chld, old;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &old);
+    int p[2];
+    open_pipe(p);
+    pid_t child = fork();
+    if (child == 0) {
+        pause_ms(50);
+        _exit(0);
+    }
+    Later l = {.fd = p[1], .delay = 600, .length = 5};
+    pthread_t thread = start(&l);
+    long cpu = thread_cpu_ms();
+    char buffer[16];
+    ssize_t got = read(p[0], buffer, sizeof(buffer));
+    cpu = thread_cpu_ms() - cpu;
+    pthread_join(thread, NULL);
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("read past a blocked SIGCHLD: %zd, %s\n", got, cpu < 150 ? "asleep" : "busy");
+    if (cpu >= 150) fprintf(stderr, "blocked SIGCHLD read used %ld ms of CPU\n", cpu);
+    sigprocmask(SIG_SETMASK, &old, NULL);
     close(p[0]);
     close(p[1]);
 }
@@ -1381,6 +1420,7 @@ int main(void) {
     woken_read();
     signalled_read(0);
     signalled_read(1);
+    blocked_signal_read();
     large_write();
     cut_write();
     vectors();

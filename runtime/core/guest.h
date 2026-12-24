@@ -110,6 +110,10 @@ typedef struct GuestMemory {
     // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
     const struct ExecHooks *exec;
     void *exec_backend;
+    // A second executor that runs code of another instruction set from the same memory
+    // (exec_hooks_also): told of the same changes, after the first. NULL without one.
+    const struct ExecHooks *exec_also;
+    void *exec_also_backend;
     // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;
@@ -229,7 +233,8 @@ typedef struct {
     uint64_t number;
     uint64_t args[6];
     // GUEST_I386 for an IA-32 system call (int $0x80), whose number and arguments are IA-32's
-    // (refactor/57-ia32.md); 0 for one of the process's own ABI.
+    // (refactor/57-ia32.md); GUEST_ARM for an AArch32 one (svc #0, r7 and r0..r5;
+    // refactor/58-aarch32.md); 0 for one of the process's own ABI.
     GuestMachine abi;
     // The guest's registers, where the engine hands them over for the call (abi/guest_abi.h):
     // what the call returns, restarts and signal delivery change there. NULL otherwise.
@@ -427,5 +432,9 @@ GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSys
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
 // IA-32's int $0x80 in an x86-64 process that runs IA-32 code (GuestSyscall.abi GUEST_I386).
 GuestSyscallResult linux_ia32_syscall(struct KernelTask *task, const GuestSyscall *call);
+// AArch32's svc #0 in an AArch64 process that runs AArch32 code (GuestSyscall.abi GUEST_ARM): its number
+// r7 as the guest left it (ARM's EABI table, or a private call from 0x0f0000), its arguments r0..r5
+// zero-extended (core/syscall_arm32.c).
+GuestSyscallResult linux_arm32_syscall(struct KernelTask *task, const GuestSyscall *call);
 
 #endif

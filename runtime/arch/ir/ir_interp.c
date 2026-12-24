@@ -332,6 +332,8 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
     case IR_LTS: r = ir_op_lts(sty, a, bb); break;
     case IR_LEU: r = ir_op_leu(sty, a, bb); break;
     case IR_LES: r = ir_op_les(sty, a, bb); break;
+    case IR_ADDV: r = ir_op_addv(sty, a, bb); break;
+    case IR_SUBV: r = ir_op_subv(sty, a, bb); break;
     case IR_SELECT: return a ? vb : vc;
     case IR_ZEXT:
         if (sty == IR_V128) return to_v128(IR_I64, 0); // never: ZEXT from v128 is not well formed (ir_check)

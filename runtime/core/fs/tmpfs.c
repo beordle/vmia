@@ -180,16 +180,27 @@ static void reap_descriptions(KernelTmpFs *fs);
 static void reap_mapped_nodes(KernelTmpFs *fs);
 static int node_mapped(const KernelTmpFs *fs, const Node *node);
 
-static void lock(KernelTmpFs *fs) {
-    if (fs->table) kernel_ptable_lock_word(fs->table, &fs->store->lock);
-    else kernel_mutex_lock(&fs->lock);
+static void drain_deferred(KernelTmpFs *fs);
+
+// What whoever takes the lock does first: what other processes left for it.
+static void locked(KernelTmpFs *fs) {
     sweep(fs);
     reap_descriptions(fs);
     reap_mapped_nodes(fs);
+    drain_deferred(fs);
+}
+
+// The store's lock is a member's word (core/instance/process_table.h): a file's bytes are an object
+// the broker holds, made, fetched and let go of under it, so its holder asks the broker, and the
+// broker's process never waits for it (lock_to_release).
+static void lock(KernelTmpFs *fs) {
+    if (fs->table) kernel_ptable_lock_member_word(fs->table, &fs->store->lock);
+    else kernel_mutex_lock(&fs->lock);
+    locked(fs);
 }
 
 static void unlock(KernelTmpFs *fs) {
-    if (fs->table) kernel_ptable_unlock_word(&fs->store->lock);
+    if (fs->table) kernel_ptable_unlock_member_word(&fs->store->lock);
     else kernel_mutex_unlock(&fs->lock);
 }
 
@@ -462,6 +473,18 @@ static int hold(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, int
     return 0;
 }
 
+// A file that may have holes (node->holes) has none once its object holds every page below its
+// size, and run_at then answers without asking the host. A file made at its full size and then
+// written (an installer's fallocate or ftruncate, then the bytes) would otherwise ask the host's
+// lseek on every read for good. Looked at when node->charged, the bytes held, reaches the size, with
+// one walk of the host's extents. Under the lock.
+static void settle_holes(KernelTmpFs *fs, uint32_t index) {
+    Node *node = node_at(fs, index);
+    uint64_t span = page_up(node->size), missing;
+    if (!node->holes || !node->object || node->charged < span) return;
+    if (!count_held(fs, index, 0, span, 0, &missing) && !missing) node->holes = 0;
+}
+
 // Makes node `index`'s object hold [from, to) and returns a view of it there, for a write. Under
 // the lock.
 static int hold_view(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, unsigned char **view) {
@@ -545,7 +568,7 @@ static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
             node->reach = size;
         }
     }
-    node->size = size;
+    __atomic_store_n(&node->size, size, __ATOMIC_RELAXED); // read without the lock: file_size
     if (!size) node->holes = 0;
     return 0;
 }
@@ -1182,6 +1205,20 @@ static int entry_path(const KernelTmpFs *fs, uint32_t entry, const char *suffix,
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+// Without the store's lock, as Linux reads i_size (i_size_read): the nodes lie in the store's own
+// array and an open file's node stays, and its size is stored whole (__atomic_store_n wherever it
+// changes). A guest's code in a shared mapping of a memfd (ART's code cache) is checked on every
+// run of a block (core/mm, guest_file_end), and under the lock that was a twentieth of an Android
+// boot, the instance's processes waiting for one another.
+static int64_t file_size(void *object) {
+    TmpFile *file = object;
+    if (is_darwin_shm(file->fs)) return -LINUX_ENOTSUP;
+    const Node *node = node_at(file->fs, file->node);
+    if (__atomic_load_n(&node->ashmem, __ATOMIC_RELAXED) || !is_type(node, MODE_REGULAR)) return -LINUX_ENOTSUP;
+    uint64_t size = __atomic_load_n(&node->size, __ATOMIC_RELAXED);
+    return size > INT64_MAX ? -LINUX_ENOTSUP : (int64_t)size;
+}
+
 // ---- Attributes -------------------------------------------------------------------------------
 
 static void fill_stat(KernelTmpFs *fs, uint32_t index, KernelStat *out) {
@@ -1380,7 +1417,8 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if (error) return error;
     memcpy(view + offset, buffer, length);
     publish(fs, file->node, (uint64_t)offset, length);
-    if (end > node->size) node->size = end;
+    if (end > node->size) __atomic_store_n(&node->size, end, __ATOMIC_RELAXED);
+    settle_holes(fs, file->node);
     changed(node);
     return (int64_t)length;
 }
@@ -1758,7 +1796,7 @@ int kernel_tmpfs_touch(Instance *instance, const GuestMemory *memory, uint64_t a
     if (node && node->object && is_type(node, MODE_REGULAR) && offset < page_up(node->size) &&
         offset + PAGE <= node->capacity) {
         result = hold(fs, index, offset, offset + PAGE, 1);
-        if (!result) result = 1;
+        if (!result) settle_holes(fs, index), result = 1;
     }
     unlock(&view);
     return result;
@@ -2153,14 +2191,17 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
     }
     case ASHMEM_SET_SIZE:
         if (node->object || argument > INT64_MAX) result = -LINUX_EINVAL;
-        else node->size = argument, node->holes = argument != 0; // nothing is held until it is mapped
+        else { // nothing is held until it is mapped
+            __atomic_store_n(&node->size, (uint64_t)argument, __ATOMIC_RELAXED);
+            node->holes = argument != 0;
+        }
         break;
     case ASHMEM_GET_SIZE:
         result = (int64_t)node->size;
         break;
     case ASHMEM_SET_PROT:
         if (argument & ~(uint64_t)(node->ashmem & 7)) result = -LINUX_EINVAL;
-        else node->ashmem = (uint8_t)(8 | argument);
+        else __atomic_store_n(&node->ashmem, (uint8_t)(8 | argument), __ATOMIC_RELAXED);
         break;
     case ASHMEM_GET_PROT:
         result = node->ashmem & 7;
@@ -2221,6 +2262,7 @@ static const KernelFileOps file_ops = {
     .reopen = file_reopen,
     .set_flags = file_set_flags,
     .stat = file_stat,
+    .size = file_size,
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .fsync = file_fsync,
@@ -3118,14 +3160,73 @@ static int tmp_record_matches(Instance *instance, const KernelMountRecord *recor
            !strcmp(instance->tmpfs->mounts[record->key].name, (const char *)record->options);
 }
 
+// Takes the lock to let go of a mount or of a bind mount's directory, which lets go of the
+// objects of the files that go with it: 1, or 0 when the caller is to leave the work in the store
+// for the lock's next holder (drain_deferred), and to call again with `again` if the store has no
+// room for it.
+// Mounts go under the mount space's lock (core/fs/mount_space.c), a word the broker waits for as
+// it takes in the end of a process, so:
+//   - a process of the instance does not take this lock there at all: letting go of an object
+//     asks the broker (refactor/13-broker.md, section 3.1), and so does what the lock's holder
+//     does first for the others (locked);
+//   - the broker, whose own requests are calls, does it now if the lock is free, and does not wait
+//     for it: its holder may be waiting for the broker's answer.
+// `again`: the store had no room. Then the lock is waited for and the work done all the same,
+// which is the wait, or the request, that must not be (refactor/90-known-defects.md).
+static int lock_to_release(KernelTmpFs *fs, int again) {
+    if (!fs->table) {
+        lock(fs);
+        return 1;
+    }
+    if (!fs->table->broker && kernel_ptable_may_ask_broker()) {
+        lock(fs);
+        return 1;
+    }
+    if (fs->table->broker && kernel_ptable_try_lock_member_word(fs->table, &fs->store->lock)) {
+        locked(fs);
+        return 1;
+    }
+    if (!again) return 0;
+    kernel_ptable_wait_member_word(fs->table, &fs->store->lock);
+    locked(fs);
+    return 1;
+}
+
+// Leaves the retiring of the record's mount to the lock's next holder (drain_deferred): 1, or 0
+// when every slot is taken. The record is copied, not looked at: the mounts are the lock's.
+static int defer_unmount(KernelTmpStore *store, const KernelMountRecord *record) {
+    for (uint32_t i = 0; i < KERNEL_TMPFS_UNMOUNTS; ++i) {
+        uint32_t empty = 0;
+        if (!atomic_compare_exchange_strong_explicit(&store->unmounts[i].state, &empty, 1, memory_order_acquire,
+                                                     memory_order_relaxed))
+            continue;
+        store->unmounts[i].key = record->key;
+        memset(store->unmounts[i].name, 0, sizeof(store->unmounts[i].name));
+        strncpy(store->unmounts[i].name, (const char *)record->options, sizeof(store->unmounts[i].name) - 1);
+        atomic_store_explicit(&store->unmounts[i].state, 2, memory_order_release);
+        atomic_store_explicit(&store->deferred_pending, 1, memory_order_release);
+        return 1;
+    }
+    return 0;
+}
+
+// Under the lock: the mount is out of the namespace, and goes once nothing has it open.
+static void retire_mount(KernelTmpFs *fs, uint32_t key, const char *name) {
+    if (key >= KERNEL_TMPFS_MOUNTS || !*name || strcmp(fs->store->mounts[key].name, name)) return;
+    fs->store->mounts[key].retired = 1;
+    reap_mounts(fs);
+}
+
+// A mount goes with its record, under the mount space's lock (core/fs/mount_space.c): see
+// lock_to_release.
 static void tmp_type_unmount(Instance *instance, const KernelMountRecord *record, int force) {
     (void)force;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
-    lock(&view);
-    if (tmp_record_matches(instance, record)) {
-        view.store->mounts[record->key].retired = 1;
-        reap_mounts(&view);
+    if (!lock_to_release(&view, 0)) {
+        if (defer_unmount(view.store, record)) return;
+        lock_to_release(&view, 1);
     }
+    retire_mount(&view, record->key, (const char *)record->options);
     unlock(&view);
 }
 
@@ -3194,9 +3295,53 @@ int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle,
     return inode ? 0 : -LINUX_ESTALE;
 }
 
+// What kernel_tmpfs_bind_reference and tmp_type_unmount left in the store for the lock's next
+// holder. Under the lock.
+static void drain_deferred(KernelTmpFs *fs) {
+    if (!atomic_exchange_explicit(&fs->store->deferred_pending, 0, memory_order_acquire)) return;
+    int any = 0;
+    for (uint32_t i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) {
+        uint32_t node = atomic_exchange_explicit(&fs->store->deferred[i], 0, memory_order_acquire);
+        if (!node) continue;
+        node_unref(fs, node);
+        any = 1;
+    }
+    if (any) reap_mounts(fs);
+    for (uint32_t i = 0; i < KERNEL_TMPFS_UNMOUNTS; ++i) {
+        if (atomic_load_explicit(&fs->store->unmounts[i].state, memory_order_acquire) != 2) continue;
+        retire_mount(fs, fs->store->unmounts[i].key, fs->store->unmounts[i].name);
+        atomic_store_explicit(&fs->store->unmounts[i].state, 0, memory_order_release);
+    }
+}
+
+// Leaves the release of `node`'s hold to the lock's next holder: 1, or 0 when every slot is taken.
+// The hold keeps the node what it is until then.
+static int defer_unref(KernelTmpStore *store, uint32_t node) {
+    for (uint32_t i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) {
+        uint32_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&store->deferred[i], &empty, node, memory_order_release,
+                                                    memory_order_relaxed)) {
+            atomic_store_explicit(&store->deferred_pending, 1, memory_order_release);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A bind mount's hold on its root directory: taken as a process's mount namespace takes the mount,
+// let go of as the last one that has it goes, under the mount space's lock, by a process of the
+// instance or by the broker as a process's namespace goes with it (lock_to_release); and by a
+// process as it drops its own view of a mount that is gone, with no lock held.
 void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
     KernelTmpFs *fs = object;
-    lock(fs);
+    if (retain) {
+        lock(fs);
+    } else if (!lock_to_release(fs, 0)) {
+        uint32_t node = (uint32_t)root.handle;
+        // The hold being let go of keeps the node, and its generation, until it is drained.
+        if (node && node <= KERNEL_TMPFS_NODES && defer_unref(fs->store, node)) return;
+        lock_to_release(fs, 1);
+    }
     uint32_t node = directory(fs, root);
     if (node) {
         if (retain) ++node_at(fs, node)->refcount;

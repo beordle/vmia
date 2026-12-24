@@ -1163,7 +1163,7 @@ EOF
     ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         $x64_flags -Iruntime -Iruntime/host/posix \
         "$out/musl_harness.c" \
-        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
+        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64 softfloat3) \
         -lm -o "$out/musl_harness"
     # shellcheck disable=SC2086
     $x64_run "$out/musl_harness" "$out/root/musl_a64.elf"

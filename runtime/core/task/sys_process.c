@@ -6,6 +6,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
 #include "core/linux_errno.h"
+#include "core/syscall_compat.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
@@ -640,9 +641,9 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
-// struct robust_list_head: three pointer-wide words (IA-32's compat_robust_list_head 12 bytes).
+// struct robust_list_head: three pointer-wide words (a 32-bit ABI's compat_robust_list_head 12 bytes).
 static size_t robust_width(const KernelProcess *process) {
-    return process->abi && process->abi->machine == GUEST_I386 ? 4 : 8;
+    return process->abi && kernel_compat_machine(process->abi->machine) ? 4 : 8;
 }
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {

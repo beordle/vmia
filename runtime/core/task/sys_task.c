@@ -10,6 +10,7 @@
 #include "core/task/sys_process.h"
 #include "core/instance/process_table.h"
 #include "core/host.h"
+#include "core/fs/isa_dev.h"
 #include "core/fs/mount_space.h"
 
 #include <stddef.h>
@@ -258,6 +259,7 @@ void kernel_task_release(KernelTask *task) {
     kernel_seccomp_clear(task);
     kernel_park_release(task);
     kernel_call_memory_release(task);
+    kernel_isa_release(task);
     linux_syscall_stats_release(task);
 }
 

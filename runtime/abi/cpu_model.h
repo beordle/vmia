@@ -295,7 +295,8 @@ static inline GuestCpuVendor guest_cpu_vendor(const GuestCpuModel *model) {
 // which bytes are fetched to the model). Where the vendors' models differ, the model's signature
 // (GuestCpuModel.signature, the guest's CPUID leaf 1) decides, so a guest keeps its CPU's rule on
 // another host. Measured with tests/linux/insn_fetch.c (refactor/37-ir.md, section 3.2): Intel's
-// Ice Lake server (family 6, model 0x6a: a Xeon Platinum 8370C) fetches it; Intel's Emerald Rapids
+// Ice Lake server (family 6, model 0x6a: a Xeon Platinum 8370C) and Cascade Lake (model 0x55, stepping
+// 7; Skylake server and Cooper Lake share the model, and were not measured) fetch it; Emerald Rapids
 // (0xcf) and Granite Rapids (0xad), AMD's Zen 3, Zen 4, Zen 4c and Zen 5 do not. A model not
 // measured is taken not to (signature 0, an older snapshot's, too): its native run says otherwise.
 static inline int guest_cpu_x86_fetches_16th_byte(const GuestCpuModel *model) {
@@ -303,7 +304,7 @@ static inline int guest_cpu_x86_fetches_16th_byte(const GuestCpuModel *model) {
     uint32_t eax = model->signature, family = eax >> 8 & 0xf, number = eax >> 4 & 0xf;
     if (family == 0xf) family += eax >> 20 & 0xff;
     if (family == 6 || family >= 0xf) number |= (eax >> 16 & 0xf) << 4;
-    return family == 6 && number == 0x6a;
+    return family == 6 && (number == 0x55 || number == 0x6a);
 }
 
 // The baseline a worker uses unless told otherwise: a named one, so that every guest can be

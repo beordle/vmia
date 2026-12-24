@@ -93,6 +93,7 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has (WebAssembly: `x86-64-v2`, and nothing above `x86-64-v3-crypto`); `host` cannot be snapshotted for another machine |
 | `--engine auto\|hv\|shadow` | execution engine: `auto` (host default), `hv` (Apple `Hypervisor.framework` M:N engine on macOS arm64), or `shadow` |
+| `--isa aarch64` | x86-64 processes may run AArch64 code on their own threads through `/dev/vmia-isa` (x86-64 Linux hosts; `runtime/refactor/60-native-bridge.md`); without it the device is not there |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct; on WebAssembly `wss://RELAY/`, a Wisp relay (`runtime/refactor/40-wisp.md`) |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
 | `--serial HOST GUEST` | a host serial port (Linux `/dev/tty*`, macOS `/dev/cu.*`, Windows `COMn`) as the guest's `/dev/ttyUSBn` or `/dev/ttyACMn` |
