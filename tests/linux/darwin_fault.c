@@ -148,6 +148,15 @@ CASE(second_ldr, "ldr x2, [x1]", "ldr x6, [x1, #8]", "");
 CASE(second_str, "str x2, [x1]", "str x6, [x1, #8]", "str q2, [x1, #16]");
 CASE(second_q, "str q2, [x1, #-8]", "str q3, [x1, #8]", "");
 CASE(second_stp_q, "str x2, [x1]", "stp q2, q3, [x1, #16]", "");
+// An address made by adding, which the access may take as its displacement; and one from a register
+// that the access before it has looked at (with a tag, when the fault is of a tagged address).
+CASE(up_ldr, "", "ldr x2, [x1, #1032]", "");
+CASE(down_ldr, "", "ldur x2, [x1, #-248]", "");
+CASE(far_ldr, "ldr x2, [x1]", "ldr x6, [x1, #2048]", "");
+CASE(up_str, "", "str x2, [x1, #1032]", "");
+CASE(down_str, "", "stur x2, [x1, #-248]", "");
+CASE(up_str_q, "", "str q2, [x1, #1040]", "");
+CASE(far_str, "ldr x2, [x1]", "str x6, [x1, #2048]", "");
 CASE(ld1, "", "ld1 {v2.16b, v3.16b}, [x1]", "");
 CASE(add, "", ".arch_extension lse\n ldadd x2, x6, [x1]", "");
 CASE(cas, "", ".arch_extension lse\n cas x2, x6, [x1]", "");
@@ -263,10 +272,11 @@ static uint64_t copied;
 typedef struct {
     const char *name;
     const char *code, *fault, *end;
-    int64_t at;          // x1, from the second page's start
+    int64_t at;          // the memory looked at (x1, but for `reach`), from the second page's start
     int64_t bad;         // the first byte the instruction may not reach, from there; the address told
     void (*does)(Registers *r, uint64_t *memory); // the faulting instruction and what `before`, `after` add
     void (*did_before)(Registers *r, uint64_t *memory);
+    int64_t reach; // from x1 to the memory looked at: x1 is this much before `at`
 } Case;
 
 // The memory at x1 as words, which may lie across the page's start.
@@ -304,17 +314,18 @@ static void run_case(const Case *c, Fault fault, int private_code) {
         fill((Registers *)&want, 5);
         for (int i = 0; i < 8; ++i) memory[i] = want.x[i];
         copy((void *)(at - 16), memory, 64);
-        in.x[1] = at;
+        const uint64_t base = at - (uint64_t)c->reach;
+        in.x[1] = base;
         in.x[30] = address(probe_done);
-        if (now == FAULT_WILD) in.x[1] = at | 0x5ull << 44;
-        if (now == FAULT_TAGGED) in.x[1] = at | 0xa5ull << 56;
+        if (now == FAULT_WILD) in.x[1] = base | 0x5ull << 44;
+        if (now == FAULT_TAGGED) in.x[1] = base | 0xa5ull << 56;
         want = in;
         step_before(&want);
         if (c->did_before) c->did_before(&want, memory + 2);
 
         seen.count = 0;
         seen.page = second;
-        seen.base = at;
+        seen.base = base;
         seen.mend = now == FAULT_UNMAPPED ? MEND_MAPPING : now == FAULT_WILD ? MEND_BASE : MEND_PROTECTION;
         if (now == FAULT_READ_ONLY || now == FAULT_TAGGED) protect(second, PAGE, now == FAULT_TAGGED ? 0 : READ);
         if (now == FAULT_NO_ACCESS) protect(second, PAGE, 0);
@@ -338,14 +349,14 @@ static void run_case(const Case *c, Fault fault, int private_code) {
             if (seen.count != 1 || seen.at.pc != (uint64_t)(code + (c->fault - c->code)))
                 say("faults"), say_number((uint64_t)seen.count), say(" the last at"), say_number(seen.at.pc - (uint64_t)code), say("\n");
             ok &= same("at the fault", &at_fault, &want);
-            uint64_t told = in.x[1] + (uint64_t)(c->bad - c->at), whole = in.x[1];
+            uint64_t whole = in.x[1] + (uint64_t)c->reach, told = whole + (uint64_t)(c->bad - c->at);
             // The address of the first byte that is not there, or of the access (a byte of it is not).
             if (seen.at.far != told && seen.at.far != whole && (seen.at.far & ~(0xffull << 56)) != (told & ~(0xffull << 56)) &&
                 seen.at.far - whole >= 32) {
                 say("address"), say_number(seen.at.far), say(", not"), say_number(told), say("\n");
                 ok = 0;
             }
-            if (now == FAULT_WILD) want.x[1] = at;
+            if (now == FAULT_WILD) want.x[1] = base;
         } else if (seen.count) {
             ok = 0;
             say("a fault with the memory there\n");
@@ -385,12 +396,16 @@ static void d_second_str(Registers *r, uint64_t *m) { m[1] = r->x[6], m[2] = r->
 static void d_second_q(Registers *r, uint64_t *m) { m[1] = r->v[3][0], m[2] = r->v[3][1]; }
 static void b_second_q(Registers *r, uint64_t *m) { m[-1] = r->v[2][0], m[0] = r->v[2][1]; }
 static void d_second_stp_q(Registers *r, uint64_t *m) { d_stp_q(r, m + 2); }
+static void d_far_ldr(Registers *r, uint64_t *m) { r->x[6] = m[0]; }
+static void d_far_str(Registers *r, uint64_t *m) { m[0] = r->x[6]; }
+static void b_far(Registers *r, uint64_t *m) { (void)m, r->x[2] = 0; } // of a page nobody wrote to there
 static void d_add(Registers *r, uint64_t *m) { r->x[6] = m[0], m[0] += r->x[2]; }
 static void d_cas(Registers *r, uint64_t *m) { r->x[2] = m[0]; }
 static void d_stxr(Registers *r, uint64_t *m) { r->x[2] = m[0] + 1, m[0] += 1, r->x[6] = 0; }
 
-#define ROW(name, at, bad, does, before) {#name, case_##name, fault_##name, end_##name, at, bad, does, before}
-enum { LOADS = 1, STORES = 2 };
+#define ROW(name, at, bad, does, before) {#name, case_##name, fault_##name, end_##name, at, bad, does, before, 0}
+#define FAR(name, at, bad, does, before, reach) \
+    {#name, case_##name, fault_##name, end_##name, at, bad, does, before, reach}
 
 static void fault_test(void) {
     const Case cases[] = {
@@ -401,6 +416,8 @@ static void fault_test(void) {
         ROW(ldp_q, 64, 64, d_ldp_q, 0),       ROW(ld1, 64, 64, d_ldp_q, 0),
         ROW(pre, 64, 72, d_pre, 0),           ROW(second_ldr, -8, 0, d_second_ldr, d_ldr),
         ROW(ldxr, 64, 64, d_ldr, 0),
+        FAR(up_ldr, 64, 64, d_ldr, 0, 1032),  FAR(up_ldr, -4, 0, d_ldr, 0, 1032),
+        FAR(down_ldr, 64, 64, d_ldr, 0, -248), FAR(far_ldr, 64, 64, d_far_ldr, b_far, 2048),
         ROW(str, 64, 64, d_str, 0),           ROW(str, -4, 0, d_str, 0),
         ROW(str_zero, 64, 64, d_str_zero, 0), ROW(strh, 64, 64, d_strh, 0),
         ROW(stp, 64, 64, d_stp, 0),           ROW(stp, -8, 0, d_stp, 0),
@@ -410,10 +427,13 @@ static void fault_test(void) {
         ROW(second_str, -8, 0, d_second_str, d_str),
         ROW(second_q, -8, 0, d_second_q, b_second_q),
         ROW(second_stp_q, -32, 0, d_second_stp_q, d_str),
+        FAR(up_str, 64, 64, d_str, 0, 1032),  FAR(up_str, -4, 0, d_str, 0, 1032),
+        FAR(down_str, 64, 64, d_str, 0, -248), FAR(up_str_q, 64, 64, d_str_q, 0, 1040),
+        FAR(far_str, 64, 64, d_far_str, b_far, 2048),
         ROW(add, 64, 64, d_add, 0),           ROW(cas, 64, 64, d_cas, 0),
         ROW(stxr, 64, 64, d_stxr, 0),
     };
-    enum { COUNT = sizeof(cases) / sizeof(cases[0]), FIRST_STORE = 13, NO_FAULT = COUNT - 1 };
+    enum { COUNT = sizeof(cases) / sizeof(cases[0]), FIRST_STORE = 17, NO_FAULT = COUNT - 1 };
     const uint64_t moved = slide();
     for (int private_code = 0; private_code < 2; ++private_code) {
         for (int i = 0; i < COUNT; ++i) {

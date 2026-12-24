@@ -5,6 +5,7 @@
 #include "ir_jit_fast.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -3019,6 +3020,12 @@ static void emit_x64_direct_op(X64EmitState *st, X64MemStub s) {
     push_mem_stub(st, s);
 }
 
+// Faults of the accesses `s` has marked come here.
+static void x64_direct_marks_here(X64Buf *b, const X64MemStub *s) {
+    assert(s->nmarks <= sizeof(s->marks) / sizeof(s->marks[0])); // emit_x64_direct_mark
+    for (unsigned k = 0; k < s->nmarks; ++k) x64_patch_fixup(b, s->marks[k], x64_pos(b));
+}
+
 // The stub of `s` up to its C call, which finds the guest's address in RAX.
 static void emit_x64_direct_stub(X64EmitState *st, const X64MemStub *s) {
     X64Buf *b = &st->buf;
@@ -3039,14 +3046,14 @@ static void emit_x64_direct_stub(X64EmitState *st, const X64MemStub *s) {
             x64_jmp_to(b, s->resume_pos);
             // Fast-path fault: reconstruct guest address in RAX for the C slow path.
             x64_patch_fixup(b, f_fault, x64_pos(b));
-            for (unsigned k = 0; k < s->nmarks; ++k) x64_patch_fixup(b, s->marks[k], x64_pos(b));
+            x64_direct_marks_here(b, s);
             emit_load_val_st(st, X64_RAX, s->direct_base);
             if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
             // Retry fault / out-of-range already has full guest address in RAX.
             x64_patch_fixup(b, f_out, x64_pos(b));
-            for (unsigned k = 0; k < again.nmarks; ++k) x64_patch_fixup(b, again.marks[k], x64_pos(b));
+            x64_direct_marks_here(b, &again);
         } else {
-            for (unsigned k = 0; k < s->nmarks; ++k) x64_patch_fixup(b, s->marks[k], x64_pos(b));
+            x64_direct_marks_here(b, s);
             emit_load_val_st(st, X64_RAX, s->direct_base);
             if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
         }
@@ -3066,8 +3073,8 @@ static void emit_x64_direct_stub(X64EmitState *st, const X64MemStub *s) {
         x64_patch_fixup(b, f_out, x64_pos(b));
         x64_patch_fixup(b, f_fault, x64_pos(b));
     }
-    for (unsigned k = 0; k < s->nmarks; ++k) x64_patch_fixup(b, s->marks[k], x64_pos(b));
-    for (unsigned k = 0; k < again.nmarks; ++k) x64_patch_fixup(b, again.marks[k], x64_pos(b));
+    x64_direct_marks_here(b, s);
+    x64_direct_marks_here(b, &again);
     if (s->env.role == IR_JIT_ENV_FOLLOWER) x64_load_disp(b, 3, X64_RAX, X64_RSP, 0);
     if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
 }
