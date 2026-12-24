@@ -98,16 +98,21 @@ static int file_number(GuestFdTable *table, int fd, uint64_t *number) {
     KernelStat status = {0};
     int error = kernel_file_stat(file, &status);
     guest_file_release(file);
-    *number = status.ino;
+    *number = (status.file_flags & KERNEL_FILE_BACKING_ID) ? status.backing_ino : status.ino;
     return error;
 }
 
-// Remembers that `fd` was opened by the path at guest address `address`, when that is absolute.
+// Remembers the absolute path of `fd`, for fsgetpath (which maps inode number back to path).
 static void remember_opened(KernelTask *task, int fd, uint64_t address) {
     char path[KERNEL_PATH_MAX];
     uint64_t number;
-    if (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/' ||
-        file_number(kernel_process_fds(task->process), fd, &number) || !number) return;
+    KernelFiles *files = task->process->files;
+    const GuestFdResource *file = files && files->table ? guest_fd_get(files->table, fd) : NULL;
+    int have_path = file && !kernel_files_describe_file(files, file, path, sizeof(path)) && path[0] == '/';
+    if (!have_path &&
+        (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/'))
+        return;
+    if (file_number(kernel_process_fds(task->process), fd, &number) || !number) return;
     struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
     char *copy = paths ? strdup(path) : NULL;
     if (!copy) return;

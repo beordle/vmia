@@ -1031,6 +1031,9 @@ static void linux_activate_program(KernelProcess *process, KernelTask *task, con
                                          first ? &worker.instance.wake : NULL, first);
     linux_apply_darwin_exec(process, info);
     if (!program->darwin_macho) return;
+    // A Linux process that execs a Darwin binary had its wake relay sleeping with timeout=-1
+    // (linux_darwin_service saw !darwin.active); ring our doorbell so Mach polling starts.
+    kernel_wake_ring_self(&worker.instance.wake);
     if (debug_option("darwin-virtual-frame"))
         kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
     if (debug_option("darwin-virtual-events"))
