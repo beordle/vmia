@@ -357,5 +357,6 @@ bank 的预留、两个视图（可写的、只读可执行的）、每个进程
 - **AArch64 的布局**：第 15 节的：没有单元格，头是引擎启动时写的跳板桩。bank 最多 `SHADOW_SHARED_MAX_BANKS`（16）个，x86-64 仍是 8 个。
 - **写共享代码**经可写的视图（`linux_shadow_share_writable`）；写完在**执行**的那个地址上做指令缓存维护，不是在写的地址上。
 - **位置**：先 `MM_ARENA_END` 起；39 位地址空间的内核上那里不存在（`ENOMEM`），才由内核选地方。别的失败不退到别处，否则可能落进 guest 的地址。
+- **每个宿主进程只启动一次**（`linux_shadow_share_start`）：AArch64 的进程 exec 一个 ARM 程序会换到 IR JIT，再 exec 回 AArch64 时引擎又 `init` 一次，而关掉的空间被重新打开，不再写头。那时若重新映射头，跳板就成了全零，第一次离开共享代码就是 SIGILL（检查 L 的 `arm32-exec`）。x86-64 的 worker 不换回 shadow 引擎，走不到这里，同一处判断也管它。
 - **存盘**（30-persistent-translations.md）：broker 每个实例收两个文件：shadow 引擎的（`LINUX_BROKER_CACHE_SHADOW`，本机架构的客体，不论 x86-64 还是 AArch64）和 IR JIT 的（`LINUX_BROKER_CACHE_CROSS`，别的架构的客体）。文件名的哈希里有 worker 这次构建的身份，x86-64 和 AArch64 的 worker 是两个文件，不会相互读到；同一份文件里的单元各带自己的指纹。
 - **Darwin 客体**（48-personality.md 第 8 节）与 Linux 客体在同一个引擎里，系统调用号在 x16 而不是 x8，指针认证总由软件做；两者的指纹不同，不互相采用。
