@@ -141,9 +141,9 @@ static uint64_t amx_writemask7(unsigned mode, unsigned val, unsigned lanes, int 
 
 static int amx_ldst_xy(uint8_t regs[8][64], uint64_t operand, int is_store,
                        AArch64AmxMemRead read_mem, AArch64AmxMemWrite write_mem, void *mem_ctx) {
-    uint64_t addr = operand & UINT64_C(0x00ffffffffffffff);
+    uint64_t addr = operand & AARCH64_AMX_ADDRESS;
     unsigned reg = (unsigned)amx_bits(operand, 56, 3);
-    unsigned multiple = (unsigned)amx_bits(operand, 62, 1);
+    unsigned multiple = (unsigned)amx_bits(operand, AARCH64_AMX_PAIR_BIT, 1);
     unsigned count = multiple ? 2u : 1u;
     for (unsigned i = 0; i < count; ++i) {
         unsigned r = (reg + i) & 7u;
@@ -156,9 +156,9 @@ static int amx_ldst_xy(uint8_t regs[8][64], uint64_t operand, int is_store,
 
 static int amx_ldst_z(AArch64AmxState *amx, uint64_t operand, int is_store,
                       AArch64AmxMemRead read_mem, AArch64AmxMemWrite write_mem, void *mem_ctx) {
-    uint64_t addr = operand & UINT64_C(0x00ffffffffffffff);
+    uint64_t addr = operand & AARCH64_AMX_ADDRESS;
     unsigned row = (unsigned)amx_bits(operand, 56, 6);
-    unsigned multiple = (unsigned)amx_bits(operand, 62, 1);
+    unsigned multiple = (unsigned)amx_bits(operand, AARCH64_AMX_PAIR_BIT, 1);
     unsigned count = multiple ? 2u : 1u;
     for (unsigned i = 0; i < count; ++i) {
         unsigned r = (row + i) & 63u;
@@ -171,7 +171,7 @@ static int amx_ldst_z(AArch64AmxState *amx, uint64_t operand, int is_store,
 
 static int amx_ldst_zi(AArch64AmxState *amx, uint64_t operand, int is_store,
                        AArch64AmxMemRead read_mem, AArch64AmxMemWrite write_mem, void *mem_ctx) {
-    uint64_t addr = operand & UINT64_C(0x00ffffffffffffff);
+    uint64_t addr = operand & AARCH64_AMX_ADDRESS;
     unsigned row = (unsigned)amx_bits(operand, 56, 6);
     unsigned right = row & 1u;
     unsigned base_row = row & ~1u;
@@ -368,7 +368,7 @@ static void amx_fma16(AArch64AmxState *amx, uint64_t operand, int sub) {
     unsigned skip_z = (unsigned)amx_bits(operand, 27, 1);
     unsigned skip_y = (unsigned)amx_bits(operand, 28, 1);
     unsigned skip_x = (unsigned)amx_bits(operand, 29, 1);
-    unsigned f32_z = (unsigned)amx_bits(operand, 62, 1);
+    unsigned f32_z = (unsigned)amx_bits(operand, AARCH64_AMX_PAIR_BIT, 1);
     unsigned vec_mode = (unsigned)amx_bits(operand, 63, 1);
     int x_zero = 0, y_zero = 0;
     uint64_t x_mask = amx_writemask7((unsigned)amx_bits(operand, 46, 2), (unsigned)amx_bits(operand, 41, 5), 32, &x_zero);
@@ -418,6 +418,16 @@ static void amx_fma16(AArch64AmxState *amx, uint64_t operand, int sub) {
                 memcpy(&amx->z[r][j * 2u], &out, 2);
             }
         }
+    }
+}
+
+int aarch64_amx_memory(uint32_t insn, int *pair) {
+    unsigned op = (insn >> 5) & 0x1fu;
+    *pair = op <= AMX_OP_STZ;
+    switch (op) {
+    case AMX_OP_LDX: case AMX_OP_LDY: case AMX_OP_LDZ: case AMX_OP_LDZI: return 1;
+    case AMX_OP_STX: case AMX_OP_STY: case AMX_OP_STZ: case AMX_OP_STZI: return 2;
+    default: return 0;
     }
 }
 

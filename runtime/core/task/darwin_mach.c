@@ -3113,7 +3113,7 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         recv_blocker->wake_ctx = NULL;
         kernel_blocker_reset(recv_blocker);
         int64_t sleep_at = wake_at;
-        if (darwin_windowserver_has_event_port()) {
+        if (darwin_windowserver_has_event_port(state)) {
             int64_t vws_poll = kernel_clock_monotonic_ns() + 8000000LL;
             if (sleep_at < 0 || sleep_at > vws_poll) sleep_at = vws_poll;
         }
@@ -3841,9 +3841,8 @@ static int darwin_host_processor_info_rpc(KernelTask *task, const DarwinHost *da
     uint32_t data_bytes = total_words * (uint32_t)sizeof(int32_t);
     int32_t data[64 * 5];
     memset(data, 0, data_bytes);
-    static _Atomic uint32_t cpu_sample_seq = 0;
     uint32_t seq = (request.flavor == 2)
-                       ? (atomic_fetch_add_explicit(&cpu_sample_seq, 1u, memory_order_relaxed) + 1u)
+                       ? (atomic_fetch_add_explicit(&task->process->darwin.cpu_sample_sequence, 1u, memory_order_relaxed) + 1u)
                        : 0u;
     for (uint32_t i = 0; i < ncpus; ++i) {
         int32_t *p = &data[i * words_per_cpu];

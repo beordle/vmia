@@ -7,21 +7,21 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target linux-aarch64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target linux-x86_64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-arm-guests cross-arm-elf linux-cross-engine softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-aarch64 arch-aarch64 arch-aarch64-threaded ir ir-aarch64 softfloat3 ir-emit-aarch64 cross-arm-guests cross-arm-elf linux-cross-engine shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-aarch64 softfloat3 ir-emit-x86_64 cross-arm-guests cross-arm-elf windows-cross-engine shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 ir ir-aarch64 softfloat3 ir-emit-aarch64 cross-arm-guests cross-arm-elf windows-cross-engine arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs
 # on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
 # the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
 # its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
-target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
-target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf ir-aarch64 cross-arm-guests cross-arm-elf darwin-cross-engine softfloat3 x86_64-decode shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
+target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 abi-aarch64 ir ir-aarch64 softfloat3 ir-emit-x86_64 cross-arm-guests cross-arm-elf darwin-cross-engine program-machine arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-vulkan-air gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
+target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 ir ir-aarch64 softfloat3 ir-emit-aarch64 cross-arm-guests cross-arm-elf darwin-cross-engine arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-vulkan-air gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -44,11 +44,11 @@ target test-darwin-task-name: test-darwin-task-name
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
-target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 wasm-aarch64 cli cli-embed display-kernel display-wasm
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 cross-arm-guests softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 softfloat3 wasm-aarch64 cli cli-embed display-kernel display-wasm
 target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/linux: AArch64 user-mode execution for an external kernel.
-target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 wasm-test-support
+target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 softfloat3 wasm-test-support
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64 program-machine
@@ -56,7 +56,12 @@ target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
-target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
+target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 softfloat3 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
+# tests/arch/aarch32/test_*.c: the AArch32 front end (in ir-aarch64), run by the IR interpreter and
+# the x86-64 IR JIT against qemu-arm (test_a32_diff.c; run.sh builds its ARM oracle with zig).
+target arch-aarch32-tests: ir ir-aarch64 softfloat3 ir-emit-x86_64 abi test-support
+# tests/arch/arm: the same front end built for ARM, its interpreter against the CPU.
+target arch-arm-tests: ir ir-aarch64 softfloat3 abi test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -78,7 +83,9 @@ core/mm/guest_paged_bands.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
+core/syscall_compat.c
 core/syscall_ia32.c
+core/syscall_aarch32.c
 core/syscall_fast.c
 core/trace.c
 core/instance/record.c
@@ -132,6 +139,7 @@ core/task/inprocess.c
 core/task/guest_thread.c
 core/task/exec_record.c
 core/task/program.c
+core/task/program_place.c
 core/fs/filemount.c
 core/fs/namecodec.c
 core/util/sha256.c
@@ -210,6 +218,7 @@ core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
+core/fs/isa_dev.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c
@@ -468,7 +477,9 @@ abi/x86_64/ptrace.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/aarch64/aarch32.c
 abi/aarch64/ptrace.c
+abi/aarch64/registers.c
 
 [abi-darwin]
 abi/darwin/bootstrap.c
@@ -533,9 +544,15 @@ arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
 arch/ir/ir_jit_share.c
+arch/ir/ir_jit_share_file.c
 arch/ir/ir_print.c
 arch/ir/opt.c
 arch/ir/wasm.c
+
+# The file the IR JIT's shared translations are kept in, as bytes (arch/ir/ir_jit_share_file.h):
+# also in [ir]; alone here for what reads such a file without a translator (tests/fuzz).
+[ir-share-file]
+arch/ir/ir_jit_share_file.c
 
 [ir-emit-aarch64]
 arch/ir/emit_aarch64.c
@@ -567,11 +584,20 @@ arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
 
-# The AArch64 front end of the IR: guest state, lifter, and FP/AdvSIMD helpers.
+# The AArch64 front end of the IR: guest state, lifter, and what FP and AdvSIMD compute (with
+# SoftFloat: every target of it has the section softfloat3).
 [ir-aarch64]
+arch/aarch64/advsimd.c
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
 arch/aarch64/amx.c
+# AArch32 (A32, T32) code of compat programs over the same state (refactor/58-aarch32.md).
+arch/aarch32/lift.c
+arch/aarch32/decode_a32.c
+arch/aarch32/decode_t32.c
+arch/aarch32/guest.c
+arch/aarch32/vfp.c
+arch/aarch32/neon.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
@@ -1278,7 +1304,7 @@ host/win32/shadow_aarch64.c
 [wasm-x86_64]
 worker/wasm_aot_rt.c
 worker/wasm_fast_path.c
-worker/wasm_dual_a64.c
+worker/wasm_cross.c
 worker/wasm_x86_64.c
 
 [wasm-aarch64]
@@ -1363,6 +1389,11 @@ arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
 arch/x86_64/compat.c
 
+# The AArch64 instruction sets the lifter's words need (arch-aarch64 lists it for the translator):
+# tests/arch/aarch64/lift_coverage.sh, which builds the front end without the shadow engine.
+[aarch64-decode]
+arch/aarch64/insn_isa.c
+
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
@@ -1376,8 +1407,23 @@ host/linux/signals.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
 
-[cross-aarch64-elf]
+# AArch64 and AArch32 programs through the IR (worker/cross_guest.h).
+[cross-arm-guests]
 worker/cross_aarch64_elf.c
+
+# The IR JIT's threads of those.
+[cross-arm-elf]
+worker/cross_elf.c
+
+[linux-cross-engine]
+worker/linux_cross_engine.c
+
+# The ARM architectures' programs on a Darwin host (worker/darwin_cross_engine.h).
+[darwin-cross-engine]
+worker/darwin_cross_engine.c
+
+[windows-cross-engine]
+worker/windows_cross_engine.c
 
 [cross-x86_64-elf]
 worker/cross_x86_64_elf.c
@@ -1470,3 +1516,38 @@ host/darwin/gpu_proxy.c
 
 [test-darwin-guarded-db]
 ../tests/elf-runtime/fixtures/darwin_guarded_db.c
+
+# The native bridge's guest components (refactor/60-native-bridge.md), built by
+# tools/build_guest_bridge.sh: the x86-64 library; the AArch64 program beside it, with its start on
+# bionic; and the shells of the C libraries' names that each half links against, one library a section.
+target guest-bridge: guest-bridge
+target guest-bridge-arm: guest-bridge-arm guest-bridge-arm-start
+target guest-bridge-arm-static: guest-bridge-arm
+
+[guest-bridge]
+guest/bridge/bridge.c
+guest/bridge/load.c
+guest/bridge/arm.c
+guest/bridge/entry.c
+guest/bridge/jni.c
+
+[guest-bridge-arm]
+guest/bridge/arm_host.c
+
+[guest-bridge-arm-start]
+guest/bridge/arm_start_bionic.c
+
+[guest-bridge-libc-x86_64]
+guest/bridge/gen/libc_x86_64.c
+
+[guest-bridge-libdl-x86_64]
+guest/bridge/gen/libdl_x86_64.c
+
+[guest-bridge-libc-aarch64]
+guest/bridge/gen/libc_aarch64.c
+
+[guest-bridge-libdl-aarch64]
+guest/bridge/gen/libdl_aarch64.c
+
+[guest-bridge-libdl_android-aarch64]
+guest/bridge/gen/libdl_android_aarch64.c

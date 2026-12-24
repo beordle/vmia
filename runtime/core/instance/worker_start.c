@@ -77,6 +77,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "user", start->user);
     pair(&out, "trace", start->trace);
     pair(&out, "cpu", start->cpu);
+    pair(&out, "platform", start->platform);
     pair(&out, "insn-policy", start->insn_policy);
     pair(&out, "engine", start->engine);
     pair(&out, "egress", start->egress);
@@ -159,6 +160,7 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "user")) error = once(&start->user, value);
         else if (!strcmp(key, "trace")) error = once(&start->trace, value);
         else if (!strcmp(key, "cpu")) error = once(&start->cpu, value);
+        else if (!strcmp(key, "platform")) error = once(&start->platform, value);
         else if (!strcmp(key, "insn-policy")) error = once(&start->insn_policy, value);
         else if (!strcmp(key, "engine")) error = once(&start->engine, value);
         else if (!strcmp(key, "egress")) error = once(&start->egress, value);

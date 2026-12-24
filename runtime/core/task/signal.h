@@ -60,8 +60,8 @@ _Static_assert(sizeof(LinuxSigInfo) == 128, "Linux siginfo_t");
 void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out);
 // Decodes siginfo_t. A trusted sender can identify child payloads on signals other than SIGCHLD.
 void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out, int child_event);
-// IA-32's siginfo_t (Linux's compat_siginfo_t): the union at byte 12, its pointers, longs and
-// clock_t 32 bits wide (refactor/57-ia32.md).
+// A 32-bit program's siginfo_t (Linux's compat_siginfo_t, the same for IA-32 and AArch32): the union
+// at byte 12, its pointers, longs and clock_t 32 bits wide (refactor/57-ia32.md, 58-aarch32.md).
 typedef struct {
     int32_t signo, error, code;
     union {
@@ -76,9 +76,9 @@ typedef struct {
     };
 } LinuxSigInfo32;
 _Static_assert(sizeof(LinuxSigInfo32) == 128, "Linux compat_siginfo_t");
-// The same siginfo_t in IA-32's layout, and back (the member by the signal and code, as above).
-void kernel_siginfo_to_ia32(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event);
-void kernel_siginfo_from_ia32(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event);
+// The same siginfo_t in compat_siginfo_t's layout, and back (the member by the signal and code, as above).
+void kernel_siginfo_to_compat(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event);
+void kernel_siginfo_from_compat(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event);
 // The code to use for an I/O event when the chosen signal has its own positive codes.
 int32_t kernel_siginfo_poll_code(int signal, int32_t poll_code);
 

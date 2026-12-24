@@ -35,6 +35,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -669,19 +670,6 @@ static int cross_x64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey
     return 1;
 }
 
-static int cross_x64_fd_read(void *ctx, void *dst, size_t len) {
-    int fd = *(const int *)ctx;
-    uint8_t *p = (uint8_t *)dst;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = read(fd, p + done, len - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        done += (size_t)n;
-    }
-    return 0;
-}
-
 static int cross_x64_fd_write(void *ctx, const void *src, size_t len) {
     int fd = *(const int *)ctx;
     const uint8_t *p = (const uint8_t *)src;
@@ -716,15 +704,15 @@ static void cross_x64_save_cache(void) {
     if (wfd < 0) return;
     int saved_ok = 0;
     if (g_x64.share_enabled && g_x64.have_build_id && !debug_option("no-translation-cache")) {
-        uint64_t pub = 0, loaded = ir_jit_share_loaded_count(&g_x64.share);
-        size_t mused = 0, cused = 0;
-        ir_jit_share_stats(&g_x64.share, &pub, NULL, &mused, &cused);
+        uint64_t pub = 0;
+        ir_jit_share_stats(&g_x64.share, &pub, NULL, NULL, NULL);
+        // Within the directory's largest budget, or the fixed one: over it the save leaves out the
+        // least used blocks (arch/ir/ir_jit_share.h); the directory's owner holds it to its own.
         const char *lim_opt = debug_option("translation-cache-limit");
         uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST;
-        int grown = (loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u);
-        if (grown && (uint64_t)mused + (uint64_t)cused <= limit) {
+        if (pub >= 8u || (pub > 0 && ir_jit_share_file_blocks(&g_x64.share) == 0)) {
             if (ftruncate(wfd, 0) == 0 && lseek(wfd, 0, SEEK_SET) == 0 &&
-                ir_jit_share_save(&g_x64.share, &g_x64.build_id, cross_x64_fd_write, &wfd) == 0) {
+                ir_jit_share_save(&g_x64.share, &g_x64.build_id, limit, cross_x64_fd_write, &wfd, NULL) == 0) {
                 saved_ok = 1;
             }
         }
@@ -1451,7 +1439,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
             };
             if (ir_jit_share_init(&g_x64.share, (uint8_t *)mbuf, CROSS_X64_SHARED_META_BYTES,
                                   (uint8_t *)cbuf, CROSS_X64_SHARED_CODE_BYTES, &sops) == 0) {
-                ir_jit_share_set_reloc_emitter(&g_x64.share, ir_a64_emit_jit_reloc);
+                ir_jit_share_set_reloc_emitter(&g_x64.share, ir_a64_emit_jit_reloc, 0);
                 g_x64.share_meta_buf = mbuf;
                 g_x64.share_meta_cap = CROSS_X64_SHARED_META_BYTES;
                 g_x64.share_code_buf = cbuf;
@@ -1468,7 +1456,25 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
         int rfd = g_x64.cache_read_fd;
         g_x64.cache_read_fd = -1;
         if (g_x64.share_enabled && g_x64.have_build_id && !debug_option("no-translation-cache")) {
-            (void)ir_jit_share_load(&g_x64.share, &x86_ir_guest, &g_x64.build_id, cross_x64_fd_read, &rfd);
+            // Read whole, and kept for as long as the pool is used: a block is copied from it when
+            // it is first wanted (arch/ir/ir_jit_share.h, ir_jit_share_attach). Not mapped: this
+            // worker's file is written again in place when the process ends (cross_x64_save_cache),
+            // while the save still reads the blocks it keeps from here.
+            const IrGuest *const guests[] = {&x86_ir_guest};
+            struct stat status;
+            uint8_t *image = NULL;
+            size_t bytes = 0;
+            if (!fstat(rfd, &status) && status.st_size > 0 && (uint64_t)status.st_size <= CACHE_BUDGET_MOST)
+                image = malloc((size_t)status.st_size);
+            while (image && bytes < (size_t)status.st_size) {
+                ssize_t n = pread(rfd, image + bytes, (size_t)status.st_size - bytes, (off_t)bytes);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                bytes += (size_t)n;
+            }
+            if (image && (bytes != (size_t)status.st_size ||
+                          ir_jit_share_attach(&g_x64.share, guests, 1, &g_x64.build_id, image, bytes) != 0))
+                free(image);
         }
         (void)close(rfd);
     }

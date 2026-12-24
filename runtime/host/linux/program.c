@@ -1,12 +1,11 @@
 #include "program.h"
-#include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
-#include "core/fd/sys_file.h"
+#include "core/linux_errno.h"
+#include "core/task/program_place.h"
 #include "core/task/vdso.h"
 #include "abi/darwin/macho.h"
-
-#include <string.h>
 #include <sys/mman.h>
+
 #include <sys/random.h>
 
 void linux_program_release(LinuxPreparedProgram *prepared) {
@@ -14,48 +13,16 @@ void linux_program_release(LinuxPreparedProgram *prepared) {
     *prepared = (LinuxPreparedProgram){0};
 }
 
-// An ELF image where core/mm/mm.h's layout puts it, from the instance's copy where there is one
-// (core/task/image.h). Returns the load bias, or a negative Linux errno.
-static int64_t load_elf(LinuxAddressSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *image,
-                        uint64_t preferred) {
-    MmSpace view = linux_memory_view(space);
-    return kernel_image_load(&view, instance, file, image, preferred, 0);
-}
-
-// The first address after an image loaded with `bias`: where its heap starts.
-static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image, uint64_t bias) {
-    GuestRegion last = image->regions[image->region_count - 1];
-    uint64_t mask = space->memory.page_size - 1;
-    return (last.start.value + last.size + bias + mask) & ~mask;
-}
-
-// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`).
-static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine) {
-    size_t page = space->memory.page_size;
-    int64_t address = linux_memory_reserve(space, 0, page, 0);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-    if (prog_machine == GUEST_I386) {
-        if (guest_vdso_build_ia32(vdso, page)) return -LINUX_ENOMEM;
-    } else if (prog_machine == GUEST_AARCH64) {
-        if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
-    } else {
-        if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-    }
-    int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
-    if (error) return error;
+// The clock of a vDSO whose code reads the host's own counter.
+static void attach_clock(LinuxAddressSpace *space, const KernelProgramPlaced *placed) {
 #if defined(__aarch64__)
-    if (prog_machine == GUEST_AARCH64) {
-        MmSpace view = linux_memory_view(space);
-        guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
-    }
+    const GuestMachine native = GUEST_AARCH64;
 #else
-    if (prog_machine == GUEST_X86_64) {
-        MmSpace view = linux_memory_view(space);
-        guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
-    }
+    const GuestMachine native = GUEST_X86_64;
 #endif
-    return address;
+    if (placed->machine != native) return;
+    MmSpace view = linux_memory_view(space);
+    guest_vdso_clock_attach(&view, space->lock, placed->vdso, VDSO_VERSION);
 }
 
 static void install_darwin_commpage(LinuxAddressSpace *space) {
@@ -76,69 +43,44 @@ static void install_darwin_commpage(LinuxAddressSpace *space) {
     }
 }
 
+// A Mach-O program: its commpages in place of a vDSO, and Darwin's initial stack.
+static int install_darwin(LinuxAddressSpace *space, Instance *instance, KernelProgram *program, LinuxProgram *out) {
+    const KernelExec *exec = &program->exec;
+    MmSpace view = linux_memory_view(space);
+    KernelProgramPlaced placed;
+    int error = kernel_program_place_images(&view, instance, program, &placed);
+    if (error) return error;
+    install_darwin_commpage(space);
+    uint64_t random[4];
+    if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
+    uint64_t header = program->image.phdr.value ? program->image.phdr.value : program->image.regions[0].start.value;
+    const uint64_t boot_salt[2] = {0, 0};
+    if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, placed.stack.value), header,
+                           program->image.interpreter != NULL, exec->path, exec->argc, exec->argv, exec->envc,
+                           exec->envp, space->memory.page_size, random, &program->darwin_executable, boot_salt,
+                           &placed.sp))
+        return -LINUX_E2BIG;
+    kernel_program_loaded(program);
+    space->brk_start = space->brk = placed.brk;
+    *out = (LinuxProgram){.entry = placed.entry.value, .sp = placed.sp.value, .darwin_macho = 1, .machine = placed.machine};
+    return 0;
+}
+
 int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
                           const GuestCpuAux *cpu, LinuxProgram *out) {
-    KernelProgram *program = &prepared->program;
-    KernelExec *exec = &program->exec;
-    // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
-    // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
-    // growing above it, the interpreter and the vDSO top-down below the stack. An IA-32 program's
-    // is all in its 4 GiB (refactor/57-ia32.md).
-    int ia32 = program->image.machine == GUEST_I386;
-    linux_memory_set_ia32(space, ia32);
-    int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = linux_memory_view(space);
-    int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
-    if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value, .ia32 = ia32};
-    space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
-
-    // A dynamically linked program starts in its interpreter, which loads the rest.
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interpreter_bias = load_elf(space, instance, &interpreter, &program->interpreter, 0);
-        if (interpreter_bias < 0) return (int)interpreter_bias;
-        out->entry = program->interpreter.entry.value;
-        uint64_t mask = space->memory.page_size - 1;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
-    }
-
-    if (program->darwin_macho) {
-        out->darwin_macho = 1;
-        out->vdso = 0;
-        install_darwin_commpage(space);
-        uint64_t darwin_random[4];
-        if (getrandom(darwin_random, sizeof(darwin_random), 0) != sizeof(darwin_random))
-            return -LINUX_EIO;
-        uint64_t phdr = program->image.phdr.value
-                            ? program->image.phdr.value
-                            : program->image.regions[0].start.value;
-        uint64_t boot_salt[2] = {0, 0};
-        GuestAddress sp;
-        if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
-                               phdr, program->image.interpreter != NULL, exec->path,
-                               exec->argc, exec->argv, exec->envc, exec->envp,
-                               space->memory.page_size, darwin_random, &program->darwin_executable, boot_salt, &sp))
-            return -LINUX_E2BIG;
-        out->sp = sp.value;
-        kernel_program_loaded(program);
-        return 0;
-    }
-    int64_t vdso = install_vdso(space, program->image.machine);
-    if (vdso < 0) return (int)vdso;
-    out->vdso = (uint64_t)vdso;
+    // A 32-bit program is all in its 4 GiB (refactor/57-ia32.md, 58-aarch32.md).
+    GuestMachine machine = prepared->program.image.machine;
+    linux_memory_set_compat32(space, guest_machine_is_32bit(machine) ? machine : GUEST_ANY);
+    if (prepared->program.darwin_macho) return install_darwin(space, instance, &prepared->program, out);
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
-    GuestAddress sp;
-    if (guest_initial_stack(&program->image, &space->memory, guest_memory_data(&space->memory, (uint64_t)stack),
-                            interpreter_base, (GuestAddress){(uint64_t)vdso},
-                            cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
-                            &sp))
-        return -LINUX_E2BIG;
-    out->sp = sp.value;
-    kernel_program_loaded(program);
+    MmSpace view = linux_memory_view(space);
+    KernelProgramPlaced placed;
+    int error = kernel_program_place(&view, instance, &prepared->program, cpu, random, &placed);
+    if (error) return error;
+    attach_clock(space, &placed);
+    space->brk_start = space->brk = placed.brk;
+    *out = (LinuxProgram){.entry = placed.entry.value, .sp = placed.sp.value, .vdso = placed.vdso.value,
+                          .machine = machine};
     return 0;
 }

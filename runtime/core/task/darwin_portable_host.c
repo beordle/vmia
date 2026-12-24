@@ -383,6 +383,17 @@ static uint64_t dsc_fnv1a(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
+// The numbers of a key, each as its little-endian bytes.
+static uint64_t dsc_fnv1a_u64(uint64_t h, const uint64_t *values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            h ^= values[i] >> shift & 0xffu;
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    return h;
+}
+
 static uint64_t darwin_prot_to_linux(uint32_t p) {
     return ((p & 1u) ? PORTABLE_PROT_READ : 0u) |
            ((p & 2u) ? PORTABLE_PROT_WRITE : 0u) |
@@ -673,7 +684,7 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
     int template_hit = 0;
     if (!err && slid_count > 0) {
         uint64_t meta[4] = {(uint64_t)chosen, first, span, (uint64_t)mapping_count};
-        cache_key = dsc_fnv1a(cache_key, meta, sizeof(meta));
+        cache_key = dsc_fnv1a_u64(cache_key, meta, sizeof(meta) / sizeof(*meta));
         unsigned char dsc_hdr[64] = {0};
         if (guest_copy_in(memory, (uint64_t)chosen, dsc_hdr, sizeof(dsc_hdr)) == 0)
             cache_key = dsc_fnv1a(cache_key, dsc_hdr, sizeof(dsc_hdr));
@@ -687,7 +698,7 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
                 segs[i].mapping.slide_address,
                 ((uint64_t)segs[i].mapping.max_prot << 32) | segs[i].mapping.init_prot,
             };
-            cache_key = dsc_fnv1a(cache_key, mvals, sizeof(mvals));
+            cache_key = dsc_fnv1a_u64(cache_key, mvals, sizeof(mvals) / sizeof(*mvals));
         }
         snprintf(template_path, sizeof(template_path), "/tmp/.vmia-dsc-%016llx.slide",
                  (unsigned long long)cache_key);

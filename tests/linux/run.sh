@@ -70,6 +70,7 @@ limited() { # name command...: the command's status; a failure named NAME when i
 }
 rm -f "$out/hung.list"
 . "$here/shard.sh"
+. "$runtime/tools/sources.sh"
 linux_shard_init || exit 2
 
 part=${LINUX_TEST_PART:-}
@@ -283,6 +284,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/binder_interrupt.c" -o "$out/android-binder-interrupt"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_fd_reap.c" -o "$out/android-binder-fd-reap"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_thread_files.c" -o "$out/android-clone-thread-files"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/stack_teardown.c" -o "$out/android-stack-teardown"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/thread_priority.c" -o "$out/android-thread-priority"
@@ -319,6 +321,68 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
 "$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
+# AArch32 programs in ARM and in Thumb (refactor/58-aarch32.md): generic ARMv7-A with soft float
+# (no VFP or NEON in the program or musl), and armhf for an ARMv8 core (VFP, NEON, crypto, CRC32;
+# the program's float and NEON section).
+for isa in arm thumb; do
+    "$zig" cc -target arm-linux-musleabi -mcpu=generic+v7a -O2 -static -pthread -m$isa "$here/cross_aarch32.c" \
+        -o "$out/cross_aarch32_$isa"
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -pthread -m$isa "$here/cross_aarch32.c" \
+        -o "$out/cross_aarch32_hf_$isa" -lm
+done
+# One program for AArch64 and for armhf that execs the other (cross_exec_a32.c).
+"$zig" cc -target aarch64-linux-musl -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a64"
+"$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a32"
+# Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
+# A Darwin program that needs no file of macOS (darwin_bare.c), in a Mach-O file (macho.py).
+"$zig" cc -target aarch64-linux-musl -O1 -ffreestanding -fno-stack-protector -fno-sanitize=all -fno-pie -nostdlib \
+    -static -Wall -Wextra -Werror -Wl,--image-base=0x100010000 -Wl,-z,max-page-size=16384 "$here/darwin_bare.c" \
+    -o "$out/darwin_bare.elf"
+python3 "$here/macho.py" "$out/darwin_bare.elf" "$out/darwin_bare"
+chmod +x "$out/darwin_bare"
+# Linked blocks whose targets change or go away, and signals while linked code spins.
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_aarch64_link.c" -o "$out/cross_aarch64_link"
+# The condition flags at every place a guest can see them (cross_flags.c), for AArch64, ARM and Thumb.
+"$zig" cc -target aarch64-linux-musl -O2 -static "$here/cross_flags.c" -o "$out/cross_flags_aarch64"
+for isa in arm thumb; do
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -m$isa "$here/cross_flags.c" -o "$out/cross_flags_$isa"
+done
+# A breakpoint instruction as the SIGTRAP handler sees it (cross_brk.c), for AArch64, ARM and Thumb.
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_brk.c" -o "$out/cross_brk_aarch64"
+for isa in arm thumb; do
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -Wall -Wextra -Werror -m$isa "$here/cross_brk.c" \
+        -o "$out/cross_brk_$isa"
+done
+# AArch64 functions an x86-64 program runs through /dev/vmia-isa (isa_call.c): a position-independent
+# blob with its table first (isa_arm.ld), which the program embeds, and the same functions as an
+# AArch64 program for qemu-aarch64 (isa_arm.c, ISA_ORACLE).
+"$zig" cc -target aarch64-linux-musl -O2 -nostdlib -static -ffreestanding -fno-builtin -fPIE -fno-stack-protector \
+    -Wall -Wextra -Werror -Wl,-T,"$here/isa_arm.ld" -Wl,--build-id=none -Wl,-e,0 "$here/isa_arm.c" -o "$out/isa_arm.elf"
+"$zig" objcopy -O binary "$out/isa_arm.elf" "$out/isa_arm.bin"
+"$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror -DISA_ORACLE "$here/isa_arm.c" -o "$out/isa_arm_oracle"
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread -Wall -Wextra -Werror -I"$here/../../runtime/core/fs" \
+    -DISA_BLOB="\"$out/isa_arm.bin\"" "$here/isa_call.c" -o "$out/isa_call"
+# The native bridge without Android (isa_bridge.c): the bridge library itself, loaded by a program that
+# plays Android's runtime; its AArch64 half is linked with musl and the test's native methods into one
+# static position-independent program. libraries/ is what a class loader's path may name.
+ZIG=$zig sh "$runtime/tools/build_guest_bridge.sh" "$out/bridge" >"$out/build_guest_bridge.log" 2>&1 || {
+    cat "$out/build_guest_bridge.log"
+    exit 1
+}
+mkdir -p "$out/bridge/libraries"
+# shellcheck disable=SC2046 # one path per word; paths contain no spaces
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -Wall -Wextra -Werror -I "$runtime/guest/bridge" \
+    "$here/isa_bridge_arm.c" $(runtime_target_sources "$runtime" guest-bridge-arm-static) -o "$out/bridge/arm64/vmia_bridge_arm"
+cp "$out/bridge/arm64/vmia_bridge_arm" "$out/bridge/libraries/libarm.so"
+"$zig" cc -target x86_64-linux-musl -dynamic -O1 -Wall -Wextra -Werror -I "$runtime/guest/bridge" \
+    "$here/isa_bridge.c" -o "$out/bridge/isa_bridge"
+# 32-bit ARM programs in an AArch64 process (runtime/refactor/58-aarch32.md), as A32 and as Thumb-2 code.
+for arch in arm thumb; do
+    "$zig" cc -target $arch-linux-musleabihf -mcpu=cortex_a15 -O1 -static -Wall -Wextra -Werror -pthread \
+        "$here/arm32.c" -o "$out/arm32_$arch"
+done
+"$zig" cc -target aarch64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/arm32.c" -o "$out/arm32_from64"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -326,7 +390,6 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
 # processes, against core/ and the Linux host layer (sources.txt, linux-host-tests); and the guest
 # machine macOS's launcher reads before it starts an instance (host/posix/program_machine.h).
-. "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
@@ -621,6 +684,10 @@ expect shadow-android-devices 0 timeout 30 $run --root / "$out/android-devices"
 expect shadow-ia32-android-devices 0 timeout 30 $run --root / "$out/ia32_android_devices"
 expect shadow-android-binder-interrupt 0 timeout 30 $run --root / "$out/android-binder-interrupt"
 expect shadow-android-binder-isolation 0 timeout 30 $run --root / "$out/android-binder-isolation"
+# Descriptors carried over Binder while the broker takes in the ends of orphans: no transaction
+# asks the broker with the Binder lock held, which the broker waits for as it reaps (the instance
+# stopped for good; runtime/refactor/43-android-devices.md, "在途文件与 broker").
+expect shadow-android-binder-fd-reap 0 timeout 60 $run --root / "$out/android-binder-fd-reap"
 expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/android-clone-thread-files"
 # A thread that unmaps its own stack and exits (bionic's pthread_exit): the way back from the
 # munmap writes nothing below the guest's stack pointer, or does without when it cannot.
@@ -1986,7 +2053,14 @@ rm -rf "$layers"
 mkdir -p "$layers/upper"
 limited overlay-lower "$out/smoke" overlay-lower "$layers/lower"
 cp "$out/smoke" "$layers/lower/bin/smoke"
-expect "shadow-overlay" 0 $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
+# A command over an empty upper directory: what an attempt that failed left there would fail the next.
+over_empty() { # upper command...
+    rm -rf "${1:?}"
+    mkdir "$1"
+    shift
+    "$@"
+}
+expect "shadow-overlay" 0 over_empty "$layers/upper" $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
 expect_line "shadow-overlay" stdout PASSED
 expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
     test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2 &&
@@ -2031,7 +2105,7 @@ rm -rf "$immutable/rootfs"
 rm -rf "$immutable/overlay-lower"
 limited overlay-lower-immutable-overlay "$out/smoke" overlay-lower "$immutable/overlay-lower"
 cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
-expect "shadow-immutable-overlay" 0 $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
+expect "shadow-immutable-overlay" 0 over_empty "$immutable/upper" $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
 expect_line "shadow-immutable-overlay" stdout PASSED
 if selected "shadow-immutable-changed"; then
     rm -rf "$immutable/upper"
@@ -3711,6 +3785,30 @@ expect_line exec-named stderr 'vmia: no running instance is named nobody-has-thi
 expect_line exec-named stdout 'unknown 125'
 expect_line exec-named stderr 'vmia: the instance ended before the process did'
 expect_line exec-named stdout 'outlived 125'
+# The caller's streams reach the process of `vmia exec` and no other: the first process forks
+# children that live on while it carries the commands out, and each command's output, a pipe, still
+# ends with the command.
+exec_fork() {
+    $run --name exec-fork --root / "$out/smoke" fork-steadily &
+    forking=$!
+    tries=0
+    until "$vmia" ps | grep -q '^exec-fork '; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || return 1
+        sleep 0.05
+    done
+    ended=0
+    for i in $(seq 1 40); do
+        said=$(timeout 20 sh -c '"$1" exec exec-fork /bin/echo "$2" | cat' - "$vmia" "$i") || break
+        [ "$said" = "$i" ] || break
+        ended=$((ended + 1))
+    done
+    echo "ended $ended"
+    "$vmia" stop exec-fork
+    wait "$forking" || :
+}
+expect exec-fork 0 exec_fork
+expect_line exec-fork stdout 'ended 40'
 # vmia run -d (refactor/31-cli.md, section 5.2): the command prints the instance's name and returns
 # 0 once the first process is about to run; the instance answers ps, exec and stop; what the guest
 # writes is in $VMIA_HOME/logs/NAME.log; a program that is not there is the command's own failure,
@@ -3763,6 +3861,289 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# What the translator keeps without reading it again, and each kernel event that ends that
+# (refactor/56-host-emit.md, section 7, IrJitSpace): the number printed is the event that did not reach it.
+expect irjit-aarch64-code-events 0 $run --root / "$out/cross_aarch64" code-events
+expect_line irjit-aarch64-code-events stdout 'code_events: 0'
+expect irjit-aarch64-memory-events 0 $run --root / "$out/cross_aarch64" memory-events
+expect_line irjit-aarch64-memory-events stdout 'memory_events: 0'
+# An AArch32 program on the same path, in compat mode (cross_aarch32.c): what it prints is what
+# qemu-arm prints for the same file; without qemu-arm, its last line alone.
+qemu_a32=$(command -v qemu-arm-static || command -v qemu-arm || :)
+for isa in arm thumb hf_arm hf_thumb; do
+    name=irjit-aarch32-$(printf %s "$isa" | tr _ -)
+    expect $name 0 $run --root / "$out/cross_aarch32_$isa"
+    expect_line $name stdout 'AARCH32_ON_X86_64_LINUX_OK'
+    case $isa in hf_*) expect_line $name stdout 'FLOAT_NEON_OK' ;; esac
+    if [ -n "$qemu_a32" ]; then
+        selected $name && "$qemu_a32" "$out/cross_aarch32_$isa" >"$out/cross_aarch32_$isa.want"
+        expect_same $name "$out/cross_aarch32_$isa.want"
+    else
+        selected $name && printf '%s: no qemu-arm on PATH: its output not compared\n' "$name"
+    fi
+done
+# A Darwin program (refactor/06-hosts.md, section 6.3.1): core's Darwin calls on an x86-64 host, and
+# what its CPU has that a Linux AArch64 guest's has not. The program that starts it is not run: an
+# x86-64 process has no Mach-O files.
+expect irjit-darwin-bare 0 $run --root / "$out/darwin_bare"
+expect_line irjit-darwin-bare stdout 'ok fork, execve and wait4'
+expect_line irjit-darwin-bare stdout 'ok bsdthread_create'
+expect irjit-darwin-from-x86-64 126 $run --root / /bin/sh -c 'exec "$1"' sh "$out/darwin_bare"
+# BRK and BKPT leave the pc at the instruction, which is si_addr, as Linux does; what qemu-user prints
+# for the same programs, where it is there.
+for isa in aarch64 arm thumb; do
+    name=irjit-brk-$isa
+    expect $name 0 $run --root / "$out/cross_brk_$isa"
+    expect_line $name stdout 'trap 3: pc +0, si_addr +0, code 1, returned 42'
+    qemu=$qemu_a32
+    [ $isa = aarch64 ] && qemu=$(command -v qemu-aarch64-static || command -v qemu-aarch64 || :)
+    if [ -n "$qemu" ] && selected $name; then
+        "$qemu" "$out/cross_brk_$isa" >"$out/cross_brk_$isa.want"
+        expect_same $name "$out/cross_brk_$isa.want"
+    fi
+done
+# An execve from AArch64 to AArch32 and back in one process: the new program's ABI and auxiliary
+# vector from its first call (cross_exec_a32.c).
+expect irjit-exec-a64-a32 0 $run --root / "$out/cross_exec_a64" "$out/cross_exec_a32"
+expect_line irjit-exec-a64-a32 stdout 'leaf aarch32 v8l pointer bytes 4'
+expect_line irjit-exec-a64-a32 stdout 'child status 0'
+expect irjit-exec-a32-a64 0 $run --root / "$out/cross_exec_a32" "$out/cross_exec_a64"
+expect_line irjit-exec-a32-a64 stdout 'leaf aarch64 aarch64 pointer bytes 8'
+expect_line irjit-exec-a32-a64 stdout 'child status 0'
+# Each word of the SIMD and FP data-processing space and of the structure loads and stores, on ten
+# sets of inputs under the FPCR modes (cross_aarch64_simd.c): the cross path computes what
+# qemu-aarch64 -cpu cortex-a53 computes, a CPU with what the default AArch64 model advertises. Without
+# qemu, the digest of every word is compared with the one qemu 8.2 printed (a change to the program
+# changes it: print it again with qemu). The program then runs the scalar words a back end may run
+# as host instructions over every combination of edge values ("scalar words": the same comparison).
+expect irjit-aarch64-simd 0 timeout 600 $run --root / "$out/cross_aarch64_simd"
+expect_line irjit-aarch64-simd stdout 'known answers: ok'
+qemu_a64=$(command -v qemu-aarch64-static || command -v qemu-aarch64 || :)
+if [ -n "$qemu_a64" ]; then
+    if selected irjit-aarch64-simd; then
+        "$qemu_a64" -cpu cortex-a53 "$out/cross_aarch64_simd" >"$out/cross_aarch64_simd.want" ||
+            printf 'irjit-aarch64-simd: %s failed (status %s)\n' "$qemu_a64" "$?"
+    fi
+    expect_same irjit-aarch64-simd "$out/cross_aarch64_simd.want"
+else
+    selected irjit-aarch64-simd && printf 'irjit-aarch64-simd: no qemu-aarch64 on PATH: compared with the digest qemu printed, not word by word\n'
+    expect_line irjit-aarch64-simd stdout 'all words 86ea86e988718c7a'
+    expect_line irjit-aarch64-simd stdout 'scalar words e285f6743cdf6b1b'
+fi
+# The condition flags (cross_flags.c): after each flag-setting form over operands at the edges of
+# carry and overflow, NZCV as MRS reads it and every condition by select (in IT blocks on Thumb) and
+# by branch, in the block that set the flags and in blocks that only read them; in the signal frame
+# of a fault and of a signal between a compare and its use, where the handler changes them; in the
+# frames of a timer's signal in a loop. What the program prints is what qemu prints for the same
+# file, which is also what cross_flags.ARCH.txt holds (ARM and Thumb print the same): without
+# qemu the comparison is with that file alone, and with it the file is checked against qemu too.
+flags_case() { # name program stored qemu...
+    flags_name=$1 flags_program=$2 flags_stored=$3
+    shift 3
+    expect $flags_name 0 timeout 600 $run --root / "$flags_program"
+    expect_line $flags_name stdout 'FLAGS_OK'
+    expect_same $flags_name "$flags_stored"
+    selected $flags_name || return 0
+    if [ -n "${1:-}" ]; then
+        if "$@" "$flags_program" >"$flags_program.want" && cmp -s "$flags_program.want" "$flags_stored"; then
+            passed=$((passed + 1))
+        else
+            printf '%s: %s does not print what %s holds\n' "$flags_name" "$1" "$flags_stored"
+            diff "$flags_stored" "$flags_program.want" | head -n 20 | sed 's/^/    /'
+            failed="$failed $flags_name-oracle"
+        fi
+    else
+        printf '%s: no qemu on PATH: compared with what qemu printed (%s), not with qemu\n' "$flags_name" "${flags_stored##*/}"
+    fi
+}
+flags_case irjit-aarch64-flags "$out/cross_flags_aarch64" "$here/cross_flags.aarch64.txt" ${qemu_a64:+"$qemu_a64" -cpu cortex-a53}
+for isa in arm thumb; do
+    flags_case irjit-aarch32-flags-$isa "$out/cross_flags_$isa" "$here/cross_flags.aarch32.txt" $qemu_a32
+done
+# The AArch64 guests' translations are kept for later instances as the x86-64 guests' are, in a file
+# of their own (runtime/refactor/30-persistent-translations.md, section 4.4): the second run of the
+# program takes the first one's and translates next to nothing.
+a64_cache_home=$out/a64-cache-home
+rm -rf "$a64_cache_home"
+a64_cached="$vmia run $run_options --debug shadow-stats --root /"
+a64_share() { sed -n "s/^\[ir-jit-share\] .* $2=\([0-9]*\).*/\1/p" "$out/$1.err" | tail -n 1; }
+# The blocks the threads of an address space took from what another found there (IrJitSpace.found:
+# no pool lookup), most of any process.
+a64_space_hits() { sed -n 's/^\[ir-jit\] .* space_hits=\([0-9]*\).*/\1/p' "$out/$1.err" | sort -n | tail -n 1; }
+# Blocks linked to one another (runtime/refactor/56-host-emit.md, section 7, "块出口") come apart when the
+# code they lead to is rewritten, replaced or unmapped, and signals get in while they spin
+# (cross_aarch64_link.c): the lines are the ones qemu-aarch64 prints, when it is there. Run a second
+# time on the first run's translations, whose link slots are numbered by the cache.
+a64_link_want='linked 1000
+rewritten 2000
+replaced 3000
+rewritten in place 38700
+both ways 39000 100000
+both ways rewritten 7000 200000
+alternating 207000
+alternating rewritten 307000
+before unmap 7000
+unmapped faulted at the target
+other way 300000
+signals came
+LINK_OK'
+printf '%s\n' "$a64_link_want" >"$out/cross_aarch64_link.want"
+if [ -n "$qemu_a64" ] && selected irjit-aarch64-link; then
+    if ! "$qemu_a64" "$out/cross_aarch64_link" >"$out/cross_aarch64_link.qemu" ||
+            ! cmp -s "$out/cross_aarch64_link.qemu" "$out/cross_aarch64_link.want"; then
+        printf 'irjit-aarch64-link: %s does not print the expected lines\n' "$qemu_a64"
+        failed="$failed irjit-aarch64-link-oracle"
+    fi
+elif selected irjit-aarch64-link; then
+    printf 'irjit-aarch64-link: no qemu-aarch64 on PATH: compared with the lines qemu printed, not with a run\n'
+fi
+a64_link_home=$out/a64-link-home
+rm -rf "$a64_link_home"
+for name in irjit-aarch64-link irjit-aarch64-link-warm; do
+    expect $name 0 timeout 300 env VMIA_HOME="$a64_link_home" $a64_cached "$out/cross_aarch64_link"
+    expect_same $name "$out/cross_aarch64_link.want"
+done
+share_check irjit-aarch64-link-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch64-link-warm loaded)" -ge 100 ]'
+expect irjit-aarch64-cache-cold 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-cache-cold stdout 'AARCH64_ON_X86_64_LINUX_OK'
+expect irjit-aarch64-cache-warm 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-cache-warm stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# The second run takes from the file the blocks it runs, as it comes to them (loaded), and translates
+# next to none (published): the file has every block the first run made (file).
+share_check irjit-aarch64-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch64-cache-warm file)" -ge "$(( $(a64_share irjit-aarch64-cache-cold published) * 9 / 10 ))" ] &&
+     [ "$(( $(a64_share irjit-aarch64-cache-warm published) * 10 ))" -le "$(a64_share irjit-aarch64-cache-cold published)" ]'
+# A budget less than the program's translations take (--debug translation-cache-limit, about half of
+# them): the file is kept within it, with the blocks that were found most often, and the next run
+# takes those and translates the rest; the run after that starts from a file again. Before, a file
+# over the budget was not kept at all, and neither was the one it replaced.
+a64_budget_home=$out/a64-budget-home
+rm -rf "$a64_budget_home"
+a64_budget=700000
+for name in irjit-aarch64-cache-budget irjit-aarch64-cache-budget-warm irjit-aarch64-cache-budget-again; do
+    expect $name 0 env VMIA_HOME="$a64_budget_home" $a64_cached --debug translation-cache-limit=$a64_budget \
+        "$out/cross_aarch64" "$out"
+    expect_line $name stdout 'AARCH64_ON_X86_64_LINUX_OK'
+    share_check $name "the file is kept within the budget, without the least used blocks" \
+        '[ "$(a64_share '$name' kept)" = 1 ] && [ "$(a64_share '$name' over_limit)" -ge 50 ] &&
+         [ "$(a64_share '$name' bytes)" -le '$a64_budget' ] && [ "$(a64_share '$name' bytes)" -ge '$((a64_budget / 2))' ] &&
+         [ "$(cat "'"$a64_budget_home"'"/cache/translations/* | wc -c)" = "$(a64_share '$name' bytes)" ]'
+done
+share_check irjit-aarch64-cache-budget-warm "the second run took the part that was kept" \
+    '[ "$(a64_share irjit-aarch64-cache-budget-warm loaded)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch64-cache-budget-warm published)" -ge 50 ] &&
+     [ "$(a64_share irjit-aarch64-cache-budget-warm published)" -lt "$(a64_share irjit-aarch64-cache-budget published)" ]'
+share_check irjit-aarch64-cache-budget-again "the third run took a file too" \
+    '[ "$(a64_share irjit-aarch64-cache-budget-again loaded)" -ge 100 ]'
+# An AArch32 program's translations are in the same pool and file, found by file and offset as
+# AArch64's, with the instruction set and IT state in the offset. The threads and the forked children take the parent's (from the pool, or from
+# what the address space already found of it), and the second run the first one's.
+a32_cache_home=$out/a32-cache-home
+rm -rf "$a32_cache_home"
+expect irjit-aarch32-cache-cold 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
+share_check irjit-aarch32-cache-cold "the children took the parent's translations" \
+    '[ "$(a64_share irjit-aarch32-cache-cold published)" -ge 100 ] &&
+     [ "$(( $(a64_share irjit-aarch32-cache-cold hits) + $(a64_space_hits irjit-aarch32-cache-cold) ))" -ge 50 ]'
+expect irjit-aarch32-cache-warm 0 env VMIA_HOME="$a32_cache_home" $a64_cached "$out/cross_aarch32_thumb"
+share_check irjit-aarch32-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch32-cache-warm loaded)" -ge 100 ] &&
+     [ "$(( $(a64_share irjit-aarch32-cache-warm published) * 10 ))" -le "$(a64_share irjit-aarch32-cache-cold published)" ]'
+# They run wherever the file is mapped: twelve addresses cost no more translations than two, but for
+# a few of the C library's (a block a kernel event made it translate again).
+for n in 2 12; do
+    name=irjit-aarch32-moved-$n
+    rm -rf "$out/a32-moved-home"
+    expect $name 0 env VMIA_HOME="$out/a32-moved-home" $a64_cached "$out/cross_aarch32_thumb" moved $n
+    expect_line $name stdout 'moved code 0'
+done
+share_check irjit-aarch32-moved-12 "code mapped at more addresses is not translated again" \
+    '[ "$(a64_share irjit-aarch32-moved-2 published)" -ge 50 ] &&
+     [ "$(a64_share irjit-aarch32-moved-12 published)" -le "$(( $(a64_share irjit-aarch32-moved-2 published) + 8 ))" ]'
+# AArch64 code on the threads of an x86-64 process (vmia run --isa aarch64, /dev/vmia-isa;
+# runtime/refactor/60-native-bridge.md, isa_call.c): calls with integer and floating-point
+# arguments, AArch64 system calls with AArch64's structures, hvc exits and nested calls, faults,
+# signals in AArch64 code, two threads in it at once, fork and execve with the device open. No
+# native run has the device: the program checks stated values, and what its functions that only
+# compute return is what isa_values.txt holds, which is what qemu-aarch64 prints for the same
+# functions (checked here when qemu is there). Without --isa the device is not there, and the
+# program says so.
+expect isa-call 0 timeout 300 $run --isa aarch64 --root / "$out/isa_call"
+expect_line isa-call stdout 'isa_call: ok'
+if selected isa-call; then
+    grep -v '^isa_call: ' "$out/isa-call.out" >"$out/isa-call.values" || :
+    if cmp -s "$out/isa-call.values" "$here/isa_values.txt"; then
+        passed=$((passed + 1))
+    else
+        printf 'isa-call: the functions did not return what %s holds\n' "isa_values.txt"
+        diff "$here/isa_values.txt" "$out/isa-call.values" | head -n 20 | sed 's/^/    /'
+        failed="$failed isa-call-values"
+    fi
+    if [ -n "$qemu_a64" ]; then
+        if "$qemu_a64" -cpu cortex-a53 "$out/isa_arm_oracle" >"$out/isa_arm_oracle.out" &&
+                cmp -s "$out/isa_arm_oracle.out" "$here/isa_values.txt"; then
+            passed=$((passed + 1))
+        else
+            printf 'isa-call: %s does not print what isa_values.txt holds\n' "$qemu_a64"
+            diff "$here/isa_values.txt" "$out/isa_arm_oracle.out" | head -n 20 | sed 's/^/    /'
+            failed="$failed isa-call-oracle"
+        fi
+    else
+        printf 'isa-call: no qemu-aarch64 on PATH: compared with what qemu printed (isa_values.txt), not with qemu\n'
+    fi
+fi
+expect isa-call-absent 0 $run --root / "$out/isa_call"
+expect_line isa-call-absent stdout 'isa_call: no /dev/vmia-isa'
+# The native bridge over that device (runtime/guest/bridge/, isa_bridge.c): a second C library is started
+# in the process, native methods are called with every type of argument and call every function of
+# JNIEnv, 40 calls deep, in a signal handler, after a fault, and on a thread that has no AArch64 side,
+# where they throw. The process ends from either side with both sides' exit handlers run.
+bridge_run="$run --isa aarch64 --root ${VMIA_TEST_ROOTFS:-} -v $built/bridge:/bridge:ro /bridge/isa_bridge /bridge"
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    expect isa-bridge 0 timeout 300 $bridge_run
+    expect_line isa-bridge stdout 'arm: a second C library, on the main thread: 1'
+    expect_line isa-bridge stdout 'arm: exit handler, tls 42isa_bridge: ok'
+    expect_line isa-bridge stdout 'isa_bridge: exit handler'
+    expect_line isa-bridge stderr 'vmia-bridge: AArch64 code asks for a new thread or process: not supported yet'
+    expect isa-bridge-arm-exit 3 timeout 300 $bridge_run arm-exit
+    expect_line isa-bridge-arm-exit stdout 'arm: exit handler, tls 42isa_bridge: exit handler'
+    expect isa-bridge-fails 0 timeout 300 $bridge_run fails
+    expect_line isa-bridge-fails stdout 'isa_bridge: the bridge did not start'
+    expect isa-bridge-absent 0 $run --root "$VMIA_TEST_ROOTFS" -v "$built/bridge:/bridge:ro" /bridge/isa_bridge /bridge
+    expect_line isa-bridge-absent stdout 'isa_bridge: the bridge says it cannot run here'
+else
+    printf 'isa-bridge: skipped (it needs a root with musl: set VMIA_TEST_ROOTFS)\n'
+fi
+# The AArch64 code's translations are in the pool an AArch64 instance's are in, and kept in its file:
+# the second run takes what the first made of the code it maps from the same file.
+isa_cache_home=$out/isa-cache-home
+rm -rf "$isa_cache_home"
+for name in isa-call-cache-cold isa-call-cache-warm; do
+    expect $name 0 timeout 300 env VMIA_HOME="$isa_cache_home" $a64_cached --isa aarch64 "$out/isa_call" --code "$out/isa_arm.bin"
+    expect_line $name stdout 'isa_call: ok'
+done
+share_check isa-call-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share isa-call-cache-cold published)" -ge 30 ] && [ "$(a64_share isa-call-cache-warm loaded)" -ge 30 ] &&
+     [ "$(a64_share isa-call-cache-warm published)" -lt "$(a64_share isa-call-cache-cold published)" ]'
+# A snapshot does not save a thread's AArch64 state or the device: with the device open it is
+# refused, and the guest goes on.
+snapshot_run isa-call-held 'isa_call: holding' --isa aarch64 --cpu x86-64-v2 --root / "$out/isa_call" --hold
+expect_line isa-call-held-snapshot stderr 'vmia: no snapshot: a process has the ISA bridge open, which a snapshot does not save yet'
+# ARM programs, each at the end execing an AArch64 one; the first started by an AArch64 one. The same
+# programs run under qemu-arm, where there is one.
+expect arm32-a32 0 timeout 60 $run --root / "$out/arm32_from64" "$out/arm32_arm" "$out/cross_aarch64" "$out"
+expect arm32-t32 0 timeout 60 $run --root / "$out/arm32_thumb" "$out/cross_aarch64" "$out"
+for test_name in arm32-a32 arm32-t32; do
+    expect_line $test_name stdout PASSED
+    expect_line $test_name stdout 'AARCH64_ON_X86_64_LINUX_OK'
+done
+if [ -n "$qemu_a32" ]; then
+    expect arm32-a32-qemu 0 timeout 60 "$qemu_a32" "$out/arm32_arm" -qemu
+    expect arm32-t32-qemu 0 timeout 60 "$qemu_a32" "$out/arm32_thumb" -qemu
+else
+    echo "arm32: not compared with qemu-arm, which is not here"
+fi
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

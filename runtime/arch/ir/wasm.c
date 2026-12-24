@@ -1190,7 +1190,7 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
                 IrValue bv = IR_NONE;
                 int64_t c = 0;
                 int has_c = 0;
-                if (b->ops[o->b].op == IR_CONST && !(f->pic && (b->ops[o->b].flags & IR_OP_PC_REL))) {
+                if (b->ops[o->b].op == IR_CONST && !(f->pic && ir_is_const_pc(&b->ops[o->b]))) {
                     bv = o->a;
                     c = (w == 4) ? (int64_t)(int32_t)b->ops[o->b].imm : (int64_t)b->ops[o->b].imm;
                     if (o->op == IR_SUB) {
@@ -1198,7 +1198,7 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
                     } else {
                         has_c = 1;
                     }
-                } else if (o->op == IR_ADD && b->ops[o->a].op == IR_CONST && !(f->pic && (b->ops[o->a].flags & IR_OP_PC_REL))) {
+                } else if (o->op == IR_ADD && b->ops[o->a].op == IR_CONST && !(f->pic && ir_is_const_pc(&b->ops[o->a]))) {
                     bv = o->b;
                     c = (w == 4) ? (int64_t)(int32_t)b->ops[o->a].imm : (int64_t)b->ops[o->a].imm;
                     has_c = 1;
@@ -1690,6 +1690,22 @@ static void compare(Fn *f, const IrOp *o) {
     op(f, codes[o->op - IR_EQ]);
 }
 
+// ADDV, SUBV: the sign of (a ^ r) & (b ^ r) for r = a + b, of (a ^ b) & (a ^ r) for r = a - b.
+static void overflow(Fn *f, const IrOp *o) {
+    int w = wide((IrType)o->sty);
+    unsigned char x = w ? OP_I64_XOR : OP_I32_XOR;
+    value(f, o->a);
+    if (o->op == IR_ADDV) value(f, o->a), value(f, o->b), op(f, w ? OP_I64_ADD : OP_I32_ADD);
+    else value(f, o->b);
+    op(f, x);
+    value(f, o->op == IR_ADDV ? o->b : o->a);
+    value(f, o->a), value(f, o->b), op(f, o->op == IR_ADDV ? (w ? OP_I64_ADD : OP_I32_ADD) : (w ? OP_I64_SUB : OP_I32_SUB));
+    op(f, x);
+    op(f, w ? OP_I64_AND : OP_I32_AND);
+    if (w) i64c(f, 63), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64);
+    else i32c(f, 31), op(f, OP_I32_SHR_U);
+}
+
 // ---- Vectors ------------------------------------------------------------------------------------------
 
 static void v128_zero(Fn *f) {
@@ -2137,6 +2153,7 @@ static int simd_call(Fn *f, const IrOp *o, uint16_t id) {
         b->ops[o->a].op != IR_CONST || b->ops[o->b].op != IR_CONST || b->ops[o->c].op != IR_CONST ||
         !b->guest->simd_call(id, b->ops[o->a].imm, b->ops[o->b].imm, b->ops[o->c].imm, &v))
         return SIMD_NONE;
+    if (ir_simd_call_extended(&v)) return SIMD_NONE; // the AArch64 front end's forms: not here yet
     switch (v.op) {
     case IR_SIMD_DOT: simd_dot(f, &v); return SIMD_GUARDED;
     case IR_SIMD_SQRT: simd_sqrt(f, &v); return SIMD_GUARDED;
@@ -2147,6 +2164,7 @@ static int simd_call(Fn *f, const IrOp *o, uint16_t id) {
     case IR_SIMD_AES:
     case IR_SIMD_CLMUL:
     case IR_SIMD_CRC32:
+    case IR_SIMD_SHA256:
         return SIMD_NONE;
     default: break;
     }
@@ -2222,7 +2240,7 @@ static int emit_operation(Fn *f, uint32_t i) {
             v128_zero(f);
             i64c(f, o->imm);
             op_simd(f, V_I64X2_REPLACE_LANE), put(f->b, 0);
-        } else if (f->pic && (o->flags & IR_OP_PC_REL)) {
+        } else if (f->pic && ir_is_const_pc(o)) {
             emit_pc(f, o->imm);
             if (!w) op(f, OP_I32_WRAP_I64);
         } else if (w) {
@@ -2432,6 +2450,10 @@ static int emit_operation(Fn *f, uint32_t i) {
         divide2(f, o);
         break;
     case IR_EQ: case IR_NE: case IR_LTU: case IR_LTS: case IR_LEU: case IR_LES: compare(f, o); break;
+    case IR_ADDV: case IR_SUBV:
+        if (sty != IR_I32 && sty != IR_I64) return -1;
+        overflow(f, o);
+        break;
     case IR_SELECT:
         value_as(f, o->b, ty), value_as(f, o->c, ty);
         value_as(f, o->a, IR_I32);

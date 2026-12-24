@@ -59,6 +59,16 @@ GuestAddress guest_vdso_ia32_entry(GuestAddress base);
 // The restorers of IA-32's signal frames, in the page at `base`.
 GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base);
 GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base);
+// AArch32's vectors page, at GUEST_AARCH32_VECTORS_BASE, with arm64 Linux's kuser helpers at their
+// fixed addresses (arch/arm64/kernel/kuser32.S, CONFIG_KUSER_HELPERS): __kuser_cmpxchg64 at
+// 0xffff0f60, __kuser_memory_barrier at 0xffff0fa0, __kuser_cmpxchg at 0xffff0fc0, __kuser_get_tls
+// at 0xffff0fe0 and their count, __kuser_helper_version, at 0xffff0ffc. Below them is what arm64
+// Linux keeps in a page of its own (the sigpage), where a handler without SA_RESTORER returns
+// (arch/arm64/kernel/sigreturn32.S): sigreturn in ARM at word 0 and Thumb at word 2, rt_sigreturn
+// in ARM at word 3 and Thumb at word 5. A compat process has no vDSO (AT_SYSINFO_EHDR).
+#define GUEST_AARCH32_VECTORS_BASE UINT64_C(0xffff0000)
+enum { GUEST_AARCH32_SIGRETURN_OFFSET = 0x500 };
+int guest_aarch32_vectors_build(void *page, size_t page_size);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 

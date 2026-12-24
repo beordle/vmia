@@ -9,6 +9,7 @@
 // Workers embed a KernelTask in their own thread object, which finds its way back from it, and
 // keep one KernelProcess per guest process; a fork child has the copies the host's fork made.
 
+#include "abi/guest_abi.h"
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
 #include "core/instance/record.h"
@@ -22,18 +23,27 @@
 #include "core/task/signal.h"
 #include "core/task/clock.h"
 
-struct GuestAbi;
 struct Instance;
 struct KernelStopWait;
 struct KernelThreadBlocker;
 struct KernelSignalDispositions;
 
+// KernelProcess.compat: the 32-bit ABIs a worker runs beside its own.
+enum { KERNEL_COMPAT_I386 = 1u << 0, KERNEL_COMPAT_AARCH32 = 1u << 1 };
+
+// The bit of KernelProcess.compat that `machine` needs, or 0 for a machine that is not a 32-bit one.
+static inline unsigned kernel_compat_bit(GuestMachine machine) {
+    return machine == GUEST_I386 ? KERNEL_COMPAT_I386 : machine == GUEST_AARCH32 ? KERNEL_COMPAT_AARCH32 : 0;
+}
+
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
-    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
-    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
-    uint8_t ia32;
+    // The 32-bit ABIs the worker runs beside its own (KERNEL_COMPAT_*): IA-32 programs on its x86-64
+    // CPU, as Linux's IA32_EMULATION (refactor/57-ia32.md), AArch32 ones in an AArch64 process, as
+    // arm64's CONFIG_COMPAT (refactor/58-aarch32.md). A file of such a machine is prepared as that
+    // machine (kernel_program_machine).
+    uint8_t compat;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -41,6 +51,10 @@ typedef struct KernelProcess {
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
+    // While it runs a Darwin program, `abi` is darwin_abi: the architecture's Linux one, kept in
+    // linux_abi, with Darwin's signal frame (kernel_darwin_activate_process).
+    GuestAbi darwin_abi;
+    const GuestAbi *linux_abi;
     const Host *host;
     // Its files: the descriptor table (files->table), the mount table, working directory and umask
     // over it (core/fd/files.h), and its sockets over them (core/net/socket.h). A vfork child has
@@ -262,6 +276,13 @@ typedef struct KernelTask {
     // --debug syscall-stats: what the thread's calls were since its last line (core/trace.c), or NULL.
     struct KernelSyscallStats *syscall_stats;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    // The machine whose layouts and encodings the system call the thread is in uses, when it is not
+    // its process's: a call of another instruction set (core/fs/isa_dev.h, GUEST_AARCH64 in an x86-64
+    // process). 0 otherwise. Read through kernel_call_machine.
+    uint16_t call_machine;
+    // What the thread keeps of running another instruction set (core/fs/isa_dev.h): NULL until its
+    // first VMIA_ISA_RUN, freed with the task.
+    struct KernelIsaThread *isa;
     // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
     // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
     uint8_t compat_call;
@@ -373,6 +394,13 @@ int kernel_signal_fatal_pending(const KernelTask *task);
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
 extern _Thread_local KernelTask *kernel_current;
 
+// The machine in whose layouts the system call `task` is in reads and writes guest memory (struct
+// stat, the open flags' bits, the IPC structures): `own`, its process's or its files', unless the
+// call is one of another instruction set (KernelTask.call_machine).
+static inline GuestMachine kernel_call_machine(const KernelTask *task, GuestMachine own) {
+    return task && task->call_machine ? (GuestMachine)task->call_machine : own;
+}
+
 // Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
 // taken: a worker asks at a system call's return, where it can end the slice.
 // Linux's in_compat_syscall(): the thread is in an IA-32 system call (KernelTask.compat_call).
@@ -383,8 +411,13 @@ static inline int kernel_compat_call(const KernelTask *task) { return task && ta
 static inline void kernel_process_inherit_kind(KernelProcess *child, const KernelProcess *parent) {
     child->machine = parent->machine;
     child->abi = parent->abi;
+    if (parent->abi == &parent->darwin_abi) {
+        child->darwin_abi = parent->darwin_abi;
+        child->linux_abi = parent->linux_abi;
+        child->abi = &child->darwin_abi;
+    }
     child->dual_isa = parent->dual_isa;
-    child->ia32 = parent->ia32;
+    child->compat = parent->compat;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
     child->signal_layout = parent->signal_layout;

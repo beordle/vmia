@@ -49,6 +49,16 @@ static void trim(void) {
     CHECK_EQ(big[0].remove, 0);
     CHECK_EQ(big[1].remove, 1);
 
+    // Another build's file, which no instance of this build can take, goes an hour after an
+    // instance of its own last took it; this build's of the same age stays.
+    CacheBudgetFile other[] = {{.bytes = 10, .taken = now - 2 * 3600, .foreign = 1},
+                               {.bytes = 10, .taken = now - 1800, .foreign = 1},
+                               {.bytes = 10, .taken = now - 2 * 3600}};
+    CHECK_EQ(cache_budget_trim(other, 3, 3, 100, now), 20);
+    CHECK_EQ(other[0].remove, 1);
+    CHECK_EQ(other[1].remove, 0);
+    CHECK_EQ(other[2].remove, 0);
+
     // No file kept: the least recently taken go until it fits.
     CacheBudgetFile none[] = {{.bytes = 60, .taken = now - 1}, {.bytes = 60, .taken = now - 2}};
     CHECK_EQ(cache_budget_trim(none, 2, 2, 100, now), 60);
@@ -87,7 +97,15 @@ static void directory(void) {
     make_file(dir, "0000000000000004", MIB, now - 500); // the one just written
     make_file(dir, "0000000000000005.tmp.42", MIB, now - 2 * 86400);
     mkdirat(dir, "a-directory", 0700);                   // not a file: never touched
-    CHECK_EQ(posix_cache_directory_trim(dir, "0000000000000004", 5 * MIB / 2), 0);
+    // What a file written in the place of 4 may take: the budget, which does not count 4.
+    CHECK_EQ(posix_cache_directory_budget(dir, 5 * MIB / 2, "0000000000000004"), 5 * MIB / 2);
+    {
+        uint64_t with = posix_cache_directory_budget(dir, 0, NULL);
+        uint64_t without = posix_cache_directory_budget(dir, 0, "0000000000000004");
+        CHECK(without <= with && with - without <= MIB / CACHE_BUDGET_SHARE + 1);
+        CHECK(without >= CACHE_BUDGET_LEAST && with <= CACHE_BUDGET_MOST);
+    }
+    CHECK_EQ(posix_cache_directory_trim(dir, "0000000000000004", 5 * MIB / 2, NULL), 0);
     CHECK(!there(dir, "0000000000000001"));
     CHECK(!there(dir, "0000000000000002"));
     CHECK(there(dir, "0000000000000003"));
@@ -95,8 +113,18 @@ static void directory(void) {
     CHECK(!there(dir, "0000000000000005.tmp.42"));
     CHECK(there(dir, "a-directory"));
     // The one just written alone over the budget goes, and says so.
-    CHECK_EQ(posix_cache_directory_trim(dir, "0000000000000004", MIB / 2), -1);
+    CHECK_EQ(posix_cache_directory_trim(dir, "0000000000000004", MIB / 2, NULL), -1);
     CHECK(!there(dir, "0000000000000004"));
+    // Files named for another build go once no instance took them for an hour; this build's stay.
+    make_file(dir, "aaaaaaaaaaaaaaaa-0000000000000006", MIB, now - 2 * 3600);
+    make_file(dir, "bbbbbbbbbbbbbbbb-0000000000000007", MIB, now - 2 * 3600);
+    make_file(dir, "bbbbbbbbbbbbbbbb-0000000000000008", MIB, now - 600);
+    CHECK_EQ(posix_cache_directory_trim(dir, NULL, 16 * MIB, "aaaaaaaaaaaaaaaa-"), 0);
+    CHECK(there(dir, "aaaaaaaaaaaaaaaa-0000000000000006"));
+    CHECK(!there(dir, "bbbbbbbbbbbbbbbb-0000000000000007"));
+    CHECK(there(dir, "bbbbbbbbbbbbbbbb-0000000000000008"));
+    unlinkat(dir, "aaaaaaaaaaaaaaaa-0000000000000006", 0);
+    unlinkat(dir, "bbbbbbbbbbbbbbbb-0000000000000008", 0);
     unlinkat(dir, "0000000000000003", 0);
     unlinkat(dir, "a-directory", AT_REMOVEDIR);
     close(dir);

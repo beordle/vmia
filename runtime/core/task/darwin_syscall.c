@@ -17,6 +17,7 @@
 #include "core/task/darwin_lsd.h"
 #include "core/task/darwin_pasteboard.h"
 #include "core/task/darwin_trustd.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_xpc_launch.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
@@ -2470,6 +2471,7 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
     state->pasteboard = NULL;
     darwin_trustd_destroy(state->trustd);
     state->trustd = NULL;
+    darwin_windowserver_release(&state->windowserver);
 }
 
 // A dedicated worker is about to _exit. Finish cross-process notifications and release

@@ -1450,7 +1450,7 @@ static void *vk_context_create(void) {
                             }
                         }
                     }
-                    fclose(pf);
+                    (void)fclose(pf);
                 }
             }
         }
@@ -1787,7 +1787,7 @@ static void vk_pipeline_cache_save(VkGpuCtx *c) {
             FILE *f = fopen(tmp, "wb");
             if (f) {
                 int ok = fwrite(buf, 1, sz, f) == sz;
-                fclose(f);
+                if (fclose(f) != 0) ok = 0; // a full disk may say so only here
                 if (ok) (void)rename(tmp, path);
                 else (void)remove(tmp);
             }
@@ -1979,7 +1979,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
             }
         }
     }
-    fclose(f);
+    (void)fclose(f);
     return rc;
 }
 
@@ -2004,7 +2004,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
              fwrite(spv->words, sizeof(uint32_t), spv->word_count, f) == spv->word_count;
-    fclose(f);
+    if (fclose(f) != 0) ok = 0; // a full disk may say so only here
     if (ok) (void)rename(tmp, path);
     else (void)remove(tmp);
 }
@@ -2777,7 +2777,6 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 for (uint32_t i = 0; i < na; ++i) loc_mask |= (1u << vattrs[i].location);
                 if (!(loc_mask & (1u << 3)) && na < 16) {
                     if (!(used_mask & 1u) && nb < 16) {
-                        used_mask |= 1u;
                         vbinds[nb++] = (VkVertexInputBindingDescription){.binding = 0, .stride = 0, .inputRate = 0};
                     }
                     vattrs[na++] = (VkVertexInputAttributeDescription){.location = 3, .binding = 0, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .offset = 64};

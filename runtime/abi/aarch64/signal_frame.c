@@ -236,34 +236,38 @@ static int context_decode(GuestContext *regs, const unsigned char *in, size_t si
     return 0;
 }
 
-const GuestAbi guest_abi_aarch64 = {
-    .machine = GUEST_AARCH64,
-    .page_size = PAGE_SIZE,
-    .task_size = UINT64_C(1) << 48,
-    .arena_start = UINT64_C(0x8000000000),
-    .arena_end = UINT64_C(0x8200000000),
-    .min_signal_stack = LINUX_MINSIGSTKSZ,
-    .program_counter = program_counter,
-    .stack_pointer = stack_pointer,
-    .set_stack_pointer = set_stack_pointer,
-    .syscall_value = syscall_value,
-    .syscall_return = syscall_return,
-    .syscall_arguments = syscall_arguments,
-    .syscall_restart = syscall_restart,
-    .restart_kind = restart_kind,
-    .context_save = context_save,
-    .context_load = context_load,
-    .signal_frame_push = frame_push,
-    .signal_frame_pop = frame_pop,
-    .context_encode = context_encode,
-    .context_decode = context_decode,
-    .ptrace_regs_bytes = LINUX_AARCH64_REGS_BYTES,
-    .ptrace_fpregs_bytes = LINUX_AARCH64_FPREGS_BYTES,
-    .ptrace_regs_get = guest_aarch64_ptrace_regs_get,
-    .ptrace_regs_set = guest_aarch64_ptrace_regs_set,
-    .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get,
-    .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set,
-    .syscall_entry_view = syscall_entry_view,
-    .syscall_rerun = syscall_rerun,
-    .audit_arch = 0xc00000b7, // AUDIT_ARCH_AARCH64
-};
+// audit_arch is AUDIT_ARCH_AARCH64.
+#define GUEST_ABI_AARCH64(PAGE) { \
+    .machine = GUEST_AARCH64, \
+    .page_size = (PAGE), \
+    .task_size = UINT64_C(1) << 48, \
+    .arena_start = UINT64_C(0x8000000000), \
+    .arena_end = UINT64_C(0x8200000000), \
+    .min_signal_stack = LINUX_MINSIGSTKSZ, \
+    .program_counter = program_counter, \
+    .stack_pointer = stack_pointer, \
+    .set_stack_pointer = set_stack_pointer, \
+    .syscall_value = syscall_value, \
+    .syscall_return = syscall_return, \
+    .syscall_arguments = syscall_arguments, \
+    .syscall_restart = syscall_restart, \
+    .restart_kind = restart_kind, \
+    .context_save = context_save, \
+    .context_load = context_load, \
+    .signal_frame_push = frame_push, \
+    .signal_frame_pop = frame_pop, \
+    .context_encode = context_encode, \
+    .context_decode = context_decode, \
+    .ptrace_regs_bytes = LINUX_AARCH64_REGS_BYTES, \
+    .ptrace_fpregs_bytes = LINUX_AARCH64_FPREGS_BYTES, \
+    .ptrace_regs_get = guest_aarch64_ptrace_regs_get, \
+    .ptrace_regs_set = guest_aarch64_ptrace_regs_set, \
+    .ptrace_fpregs_get = guest_aarch64_ptrace_fpregs_get, \
+    .ptrace_fpregs_set = guest_aarch64_ptrace_fpregs_set, \
+    .syscall_entry_view = syscall_entry_view, \
+    .syscall_rerun = syscall_rerun, \
+    .audit_arch = 0xc00000b7, \
+}
+
+const GuestAbi guest_abi_aarch64 = GUEST_ABI_AARCH64(PAGE_SIZE);
+const GuestAbi guest_abi_aarch64_4k = GUEST_ABI_AARCH64(4096);

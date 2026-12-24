@@ -61,14 +61,30 @@ void posix_control_clients_accept(PosixControlClients *clients, int listener);
 // newline); else -1 (the line is not whole yet, or the client went away or sent no command line).
 int posix_control_clients_read(PosixControlClients *clients, size_t slot, char *line);
 
+// The descriptors of a command this process carries out: its client's connection and, of exec, the
+// streams that came with it. They are the command's alone. A process forked from this one
+// meanwhile, on another thread, has no part in it, and would keep them open for as long as it
+// lives: the reader of an exec's output would never see its end. So a fork's child closes the
+// descriptors of every command that is held (close on exec is no help: a worker's fork runs on).
+typedef struct PosixControlCommand {
+    int client;     // -1: none
+    int streams[3]; // -1: none
+    struct PosixControlCommand *next, **link; // among those held; link is NULL for one that is not
+} PosixControlCommand;
+// Starts holding `command`, with no descriptors yet; it stays where it is until it is let go of.
+void posix_control_hold(PosixControlCommand *command);
+// Closes what `command` holds, and holds it no more.
+void posix_control_let_go(PosixControlCommand *command);
+
 // The broker answers at the name, and only the instance's first process can stop the guest for a
 // snapshot: the broker hands it the client's connection and the command line it read
 // (core/instance/control.h, kernel_control_serve_command) over a socket pair of theirs.
 // posix_control_hand returns 0 or a negative Linux errno, at once: -LINUX_EAGAIN while the other
-// end has not taken what was handed before. posix_control_take waits for the next one; `line` has
-// CONTROL_LINE_BYTES; returns 0, or a negative Linux errno when the broker is gone.
+// end has not taken what was handed before. posix_control_take waits for the next one, which
+// `command` holds from then on; `line` has CONTROL_LINE_BYTES; returns 0, or a negative Linux errno
+// when the broker is gone.
 int posix_control_hand(int pair, int client, const char *line);
-int posix_control_take(int pair, int *client, char *line);
+int posix_control_take(int pair, PosixControlCommand *command, char *line);
 
 // One running instance of a state directory.
 typedef struct {
@@ -93,9 +109,9 @@ int posix_control_request(const char *state_dir, const char *name, const char *c
 // SCM_RIGHTS on the frame's first bytes.
 //
 // In the instance: takes the request off client `fd`, once its command line is read: the bytes
-// into *data (malloc'd; the caller frees them) and *size, the streams into `streams`. 0, or a
-// negative Linux errno with nothing to release.
-int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]);
+// into *data (malloc'd; the caller frees them) and *size, the streams into `command`, which is held.
+// 0, or a negative Linux errno with no data to free.
+int posix_control_take_request(int fd, void **data, size_t *size, PosixControlCommand *command);
 // In a client: sends exec and `request` (ControlExec's bytes) with `streams` to the instance `name`
 // of `state_dir`, and waits for the process to end (kernel_control_exec_wait): CONTROL_OK with its
 // wait status in *status, else CONTROL_REJECTED or CONTROL_BROKEN with why in `message`.

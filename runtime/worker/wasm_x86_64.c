@@ -77,6 +77,7 @@
 #include "core/task/program.h"
 #include "core/task/process_set.h"
 #include "core/task/sys_cred.h"
+#include "core/syscall_compat.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
@@ -108,7 +109,7 @@
 #include "host/nommu/mem_ops.h"
 #include "host/nommu/memory_object.h"
 #include "worker/nommu_x86_64.h"
-#include "worker/wasm_dual_a64.h"
+#include "worker/wasm_cross.h"
 #include "worker/wasm_aot_rt.h"
 #include "worker/wasm_fast_path.h"
 #include "host/nommu/host_system.h"
@@ -177,7 +178,7 @@ typedef struct WasmThread {
     WasmProcess *process;
     X86CpuState s;
     _Alignas(64) unsigned char xsave[X86_CPU_XSAVE_BYTES];
-    WasmDualA64 *a64;
+    WasmCross *cross; // an AArch64 or ARM program's CPU
     IrInterp interp;
     // The system call the last slice parked in (its registers in `regs`), made again next.
     int parked;
@@ -278,7 +279,9 @@ struct WasmProcess {
     uint32_t native_wasm_clock_left;
 };
 
-static inline int is_aarch64(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
+// Whether it runs an AArch64 or ARM program (WasmThread.cross), and which.
+static inline int is_cross(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
+static inline const CrossGuest *process_cross(const WasmProcess *p) { return cross_guest(p->process.abi->machine); }
 
 static struct {
     const RunSpec *spec;
@@ -841,9 +844,9 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen)
         return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
-    if (is_aarch64(t->process)) {
-        if (!t->a64) return 0;
-        return wasm_dual_a64_fast_syscall(t->a64, &t->task, &t->process->files, next_pc, &tls_lazy_pending,
+    if (is_cross(t->process)) {
+        if (!t->cross) return 0;
+        return wasm_cross_fast_syscall(t->cross, &t->task, &t->process->files, next_pc, &tls_lazy_pending,
                                           &t->host.kicked);
     }
     if (t->s.compat) return 0;
@@ -1018,8 +1021,8 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
     if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
-    if (aot_running && is_aarch64(aot_running)) {
-        const IrGuest *g = wasm_dual_a64_ir_guest();
+    if (aot_running && is_cross(aot_running)) {
+        const IrGuest *g = process_cross(aot_running)->ir;
         const IrHelper *helper = id < g->helper_count ? g->helpers[id] : NULL;
         return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
     }
@@ -2903,7 +2906,7 @@ _Static_assert(sizeof(JitReceipt) == 40 && offsetof(JitReceipt, ranges) == 40 &&
                sizeof(JitRange) == 16 && offsetof(JitRange, entry) == 12, "JIT receipt layout");
 
 static int jit_eligible(WasmProcess *p) {
-    return p && !is_aarch64(p) && !tls_worker_id && !worker.lazy_head_cap &&
+    return p && !is_cross(p) && !tls_worker_id && !worker.lazy_head_cap &&
            !tls_lazy_pending && !aot.off && !aot.profiling &&
            !aot.live_profile && !aot.image_count;
 }
@@ -3255,7 +3258,8 @@ static int musl_call(WasmProcess *self, X86CpuState *s, uint64_t pc) {
 
 static void no_op(void *backend) { (void)backend; }
 
-static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
+static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = invalidate, .host_block = no_op,
+                                     .host_unblock = no_op};
 
 static int lift_held(void *ctx, IrBlock *b, uint64_t pc);
 static int lift(void *ctx, IrBlock *b, uint64_t pc) {
@@ -3305,15 +3309,16 @@ static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
-static int lift_a64_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc);
+static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_a64_held(ctx, b, pc);
+    int rc = lift_cross_held(ctx, b, pc);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_a64_held(void *ctx, IrBlock *b, uint64_t pc) {
-    if (wasm_dual_a64_lift(ctx, fetch, b, pc) || tls_lazy_pending) return -1;
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc) {
+    const CrossLift from = {.ctx = ctx, .fetch = fetch};
+    if (process_cross(ctx)->lift(b, pc, &from) || tls_lazy_pending) return -1;
     return 0;
 }
 
@@ -3341,11 +3346,12 @@ static int helper_ready(uint32_t id) {
 // The block at `pc` in `c` (thread_cache), kept while its code is unchanged (arch/ir/ir_cache.h).
 // NULL without memory.
 static const IrInterpCode *block_at(WasmProcess *self, IrCache *c, uint64_t pc, int compat) {
-    int a64 = is_aarch64(self);
+    int a64 = is_cross(self);
     const IrCacheHost host = {
-        self, a64 ? wasm_dual_a64_ir_guest() : &x86_ir_guest, fetch, NULL,
-        a64 ? lift_a64 : (compat ? lift_compat : lift), &self->generation, writable,
+        self, a64 ? process_cross(self)->ir : &x86_ir_guest, fetch, NULL,
+        a64 ? lift_cross : (compat ? lift_compat : lift), &self->generation, writable,
         self->serial | (a64 ? (UINT64_C(1) << 62) : (compat ? (UINT64_C(1) << 63) : 0)),
+        NULL, // ir_cache compares writable code every time
     };
     uint64_t before = c->lifts;
     const IrInterpCode *code = ir_cache_block(c, &host, pc);
@@ -3439,8 +3445,8 @@ static void wasm_host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t
 // ---- Registers ------------------------------------------------------------------------------------
 
 static void save_regs(WasmThread *t) {
-    if (is_aarch64(t->process)) {
-        if (t->a64) wasm_dual_a64_save_regs(t->a64);
+    if (is_cross(t->process)) {
+        if (t->cross) wasm_cross_save_regs(t->cross);
         return;
     }
     nommu_x86_save_regs(&t->s, t->xsave, sizeof t->xsave, &t->regs);
@@ -3455,8 +3461,8 @@ static void save_regs(WasmThread *t) {
     }
 }
 static void load_regs(WasmThread *t) {
-    if (is_aarch64(t->process)) {
-        if (t->a64) wasm_dual_a64_load_regs(t->a64);
+    if (is_cross(t->process)) {
+        if (t->cross) wasm_cross_load_regs(t->cross);
         return;
     }
     nommu_x86_load_regs(&t->s, &t->regs);
@@ -3529,8 +3535,8 @@ static void let_go(void) {
         ready = t->next_gone;
         WasmProcess *self = t->process;
         ir_interp_destroy(&t->interp);
-        wasm_dual_a64_free(t->a64);
-        t->a64 = NULL;
+        wasm_cross_free(t->cross);
+        t->cross = NULL;
         kernel_task_release(&t->task);
         kernel_mutex_lock(&worker.gone_lock);
         if (self->pending_gone) --self->pending_gone;
@@ -3547,7 +3553,7 @@ static void let_go(void) {
 // ---- System calls ---------------------------------------------------------------------------------
 
 static void call_from_regs(WasmThread *t) {
-    if (is_aarch64(t->process)) wasm_dual_a64_call_from_regs(t->a64, &t->call);
+    if (is_cross(t->process)) wasm_cross_call_from_regs(t->cross, &t->call);
     else nommu_x86_call_from_regs(&t->s, &t->regs, &t->call);
 }
 
@@ -3568,7 +3574,7 @@ static int park_on_async_io(WasmThread *t) {
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
-    GuestSyscallResult result = is_aarch64(t->process) ? linux_aarch64_syscall(task, &t->call)
+    GuestSyscallResult result = is_cross(t->process) ? wasm_cross_syscall(task, &t->call)
                                                        : linux_x86_64_syscall(task, &t->call);
     if (tls_lazy_pending && !result.exited) {
         kernel_lock_release(task);
@@ -3606,8 +3612,8 @@ static int system_call(WasmThread *t) {
 // slice ends, or -1 when it goes on.
 static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
     KernelTask *task = &t->task;
-    int a64 = is_aarch64(t->process);
-    GuestContext *regs = (a64 && t->a64) ? wasm_dual_a64_regs(t->a64) : &t->regs;
+    int a64 = is_cross(t->process);
+    GuestContext *regs = (a64 && t->cross) ? wasm_cross_regs(t->cross) : &t->regs;
     save_regs(t);
     if (!t->held) {
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -3692,20 +3698,21 @@ static const WasmAotLiftOps x86_live_lift_ops = {
     .align_mask = 0u,
 };
 
-static WasmAotLiftOps a64_live_lift_ops(void) {
+static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
     return (WasmAotLiftOps){
-        .guest = wasm_dual_a64_ir_guest(),
+        .guest = guest->ir,
         .process = live_process,
-        .lift = lift_a64,
+        .lift = lift_cross,
         .writable = writable,
-        .align_mask = 3u,
+        .align_mask = (1u << guest->align_shift) - 1u,
+        .pc_tags = guest->pc_tags,
     };
 }
 
 static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int fault_out[2], uint64_t *fault_addr_out) {
     WasmProcess *self = t->process;
-    int a64 = is_aarch64(self);
-    prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
+    int a64 = is_cross(self);
+    prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s,
                     self->live_jumps.entries, self->live_jumps.mask);
     t->aot_ctx.pc_delta = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
@@ -3716,7 +3723,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
 #ifdef __wasm_atomics__
     SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != atomic_load_explicit(&self->generation, memory_order_acquire))
-        prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
+        prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s,
                         self->live_jumps.entries, self->live_jumps.mask);
     t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
@@ -3731,7 +3738,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     *ran = used > 0 ? used : 1;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
     IrExit exit;
-    uint64_t cur_pc = a64 ? wasm_dual_a64_pc(t->a64) : t->s.rip;
+    uint64_t cur_pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
     ir_wasm_exit(&t->aot_ctx, cur_pc, &exit);
     if (exit.kind == IR_EXIT_FAULT) {
         t->aot_ctx_valid = 0;
@@ -3742,7 +3749,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
         uint32_t cstride = self->live_aot.cross_stride ? self->live_aot.cross_stride : WASM_AOT_CROSS_TRIGGER;
         if (++self->live_aot.cross_exits >= cstride &&
             self->live_jumps.count <= WASM_AOT_SUPER_MAX_BLOCKS) {
-            WasmAotLiftOps ops = a64 ? a64_live_lift_ops() : x86_live_lift_ops;
+            WasmAotLiftOps ops = a64 ? cross_live_lift_ops(process_cross(self)) : x86_live_lift_ops;
 #ifdef __wasm_atomics__
             atomic_store_explicit(&worker.mt_jit_mutating, 1, memory_order_release);
             while (atomic_load_explicit(&worker.mt_live_active, memory_order_acquire) > 0) {}
@@ -3753,7 +3760,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
 #endif
         }
     }
-    if (a64) return wasm_dual_a64_exit(t->a64, &exit, fault_out, fault_addr_out);
+    if (a64) return wasm_cross_exit(t->cross, &exit, fault_out, fault_addr_out);
     return exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);
 }
 
@@ -3765,7 +3772,9 @@ WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 // Worker 0 owns the browser/Node JS WispNetwork (host/wasm/host_net.c). Helper workers
 // stub net_* imports to 0, so any syscall that may open or touch a relayed Wisp socket
 // must execute on Worker 0.
-static int syscall_may_use_wisp(uint64_t nr, int a64) {
+static int syscall_may_use_wisp(uint64_t nr, GuestMachine machine) {
+    if (machine == GUEST_AARCH32) nr = kernel_compat_native_number(machine, nr); // an AArch64 one
+    int a64 = machine == GUEST_AARCH64 || machine == GUEST_AARCH32;
     if (a64) {
         if (nr == 203) return 1; // connect
         if (!wasm_net_has_relayed()) return 0;
@@ -3879,7 +3888,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         t->lazy_retry = 0;
         end = system_call(t);
     } else if (t->parked) {
-        if (tls_worker_id != 0 && syscall_may_use_wisp(t->call.number, is_aarch64(self))) {
+        if (tls_worker_id != 0 && syscall_may_use_wisp(t->call.number, self->process.abi->machine)) {
             kernel_sched_pin(&t->sched, 0);
             atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
             end = KERNEL_SLICE_YIELD;
@@ -3900,10 +3909,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         // for it to leave, and it waits here for such a fork to end, before it reads the generation
         // its translations are checked against (fork_quiesce).
         wasm_guest_enter(&self->quiesce);
-        int a64 = is_aarch64(self);
+        int a64 = is_cross(self);
         int compat = a64 ? 0 : (t->s.compat != 0);
         if (compat) t->s.rip = (uint32_t)t->s.rip;
-        uint64_t cur_pc = a64 ? wasm_dual_a64_pc(t->a64) : t->s.rip;
+        uint64_t cur_pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
         int a64_fault[2] = {0, 0};
         uint64_t a64_fault_addr = 0;
         uint64_t aot_delta = 0;
@@ -3970,7 +3979,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
 #endif
             if (live_fn && tls_lazy_pending) {
                 wasm_guest_leave(&self->quiesce);
-                if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_DUAL_A64_SYSCALL)) {
+                if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_CROSS_SYSCALL)) {
                     save_regs(t);
                     call_from_regs(t);
                     t->lazy_retry = 1;
@@ -3981,7 +3990,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         if (kind == AOT_INTERPRET) {
             compat = a64 ? 0 : (t->s.compat != 0);
             if (compat) t->s.rip = (uint32_t)t->s.rip;
-            uint64_t pc = a64 ? wasm_dual_a64_pc(t->a64) : t->s.rip;
+            uint64_t pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
             IrCache *cache = thread_cache();
             const IrInterpCode *code = block_at(self, cache, pc, compat);
             if (!code) {
@@ -4070,15 +4079,15 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = cur_gen;
             }
-            kind = ir_interp_exec_chain(&t->interp, code, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
+            kind = ir_interp_exec_chain(&t->interp, code, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s,
                                         &memory, &exit, chain_fuel, &ran, live_eligible ? path : NULL);
             space_mm_unlock(&t->task, interp_mm);
             if (live_eligible && !kind) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->live_jumps.alloc_gen << 24) ^ ((uint64_t)a64 << 62);
                 wasm_aot_record_path(&worker.live_hits, hit_serial, path, ran, &exit);
-                int action = wasm_aot_visit(&self->live_aot, &worker.live_hits, hit_serial, pc, a64 ? 2u : 0u, ran);
+                int action = wasm_aot_visit(&self->live_aot, &worker.live_hits, hit_serial, pc, a64 ? process_cross(self)->align_shift : 0u, ran);
                 if (action != WASM_JIT_WAIT) {
-                    WasmAotLiftOps ops = a64 ? a64_live_lift_ops() : x86_live_lift_ops;
+                    WasmAotLiftOps ops = a64 ? cross_live_lift_ops(process_cross(self)) : x86_live_lift_ops;
 #ifdef __wasm_atomics__
                     atomic_store_explicit(&worker.mt_jit_mutating, 1, memory_order_release);
                     while (atomic_load_explicit(&worker.mt_live_active, memory_order_acquire) > 0) {}
@@ -4117,12 +4126,12 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             atomic_fetch_add_explicit(&aot.misses, (uint64_t)(ran > 0 ? ran : 1), memory_order_relaxed);
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0) {
-                kind = a64 ? wasm_dual_a64_exit(t->a64, &exit, a64_fault, &a64_fault_addr)
+                kind = a64 ? wasm_cross_exit(t->cross, &exit, a64_fault, &a64_fault_addr)
                            : (exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit));
             }
             if (tls_lazy_pending) {
                 wasm_guest_leave(&self->quiesce);
-                if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_DUAL_A64_SYSCALL)) {
+                if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_CROSS_SYSCALL)) {
                     save_regs(t);
                     call_from_regs(t);
                     t->lazy_retry = 1;
@@ -4132,14 +4141,16 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         }
         wasm_guest_leave(&self->quiesce);
         if (a64) {
-            if (kind == WASM_DUAL_A64_SYSCALL) {
+            if (kind == WASM_CROSS_SYSCALL) {
                 save_regs(t);
                 call_from_regs(t);
                 uint64_t nr = t->call.number;
+                int compat = self->process.abi->machine == GUEST_AARCH32;
                 end = system_call(t);
+                if (compat) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
                 if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
                     invalidate(self, 0, 0);
-            } else if (kind == WASM_DUAL_A64_TRAP) {
+            } else if (kind == WASM_CROSS_TRAP) {
                 end = safe_point(t, a64_fault, a64_fault_addr);
             } else if (kind < 0) {
                 fprintf(stderr, "vmia: no memory for the interpreter\n");
@@ -4179,7 +4190,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 uint64_t nr = t->call.number;
                 if (tls_worker_id != 0 &&
                     ((worker.instance.instance.gpu && (nr == 16 || nr == 3 || nr == 60 || nr == 231)) ||
-                     nr == 59 || nr == 322 || syscall_may_use_wisp(nr, 0))) {
+                     nr == 59 || nr == 322 || syscall_may_use_wisp(nr, GUEST_X86_64))) {
                     // Worker 0 owns WebGPU/WebGL2 handles, native_wasm_load, and JS WispNetwork;
                     // migrate this thread to Worker 0 and re-execute the syscall there.
                     t->s.rip -= 2;
@@ -4317,7 +4328,9 @@ static int wasm_prepare_program(void *context, KernelFiles *files, KernelProgram
         program->machine = GUEST_AARCH64;
         return 0;
     }
-    return kernel_program_prepare(files, GUEST_ANY, program);
+    const KernelTask *task = kernel_current;
+    return kernel_program_prepare(files, kernel_program_machine(task ? task->process : &worker.first->process, &program->exec),
+                                  program);
 }
 
 static int native_wasm_ensure_mapped(WasmProcess *self, uint64_t need_bytes) {
@@ -4428,7 +4441,7 @@ static int native_wasm_ptrace_fpregs_set(GuestContext *regs, const void *in) { (
 
 static const GuestAbi *native_wasm_abi_get(void) {
     if (!native_wasm_abi_ready) {
-        native_wasm_abi_storage = *wasm_dual_a64_abi();
+        native_wasm_abi_storage = *cross_guest_aarch64.abi;
         native_wasm_abi_storage.program_counter = native_wasm_zero_u64;
         native_wasm_abi_storage.stack_pointer = native_wasm_zero_u64;
         native_wasm_abi_storage.set_stack_pointer = native_wasm_noop_sp;
@@ -4751,7 +4764,7 @@ static int install_program(WasmProcess *self, WasmThread *t) {
         self->process.machine = GUEST_AARCH64;
         self->process.abi = native_wasm_abi_get();
         self->kernel_files.machine = GUEST_AARCH64;
-        (void)kernel_signal_set_cpu(&self->process, wasm_dual_a64_cpu_model());
+        (void)kernel_signal_set_cpu(&self->process, wasm_cross_cpu_model());
         uint32_t mem_bytes = native_wasm_load_import((uint32_t)(uintptr_t)self, self->program.exec.contents.data,
                                                      (uint32_t)self->program.exec.contents.size);
         if (!mem_bytes) {
@@ -4769,18 +4782,19 @@ static int install_program(WasmProcess *self, WasmThread *t) {
     }
     self->native_wasm = 0;
     self->native_wasm_mem_bytes = 0;
-    if (self->program.machine == GUEST_AARCH64) {
-        if (!t->a64 && !(t->a64 = wasm_dual_a64_new())) return -LINUX_ENOMEM;
+    self->live_jumps.pc_tags = 0;
+    if (self->program.machine == GUEST_AARCH64 || self->program.machine == GUEST_AARCH32) {
+        if (!t->cross && !(t->cross = wasm_cross_new())) return -LINUX_ENOMEM;
         self->process.machine = GUEST_AARCH64;
-        self->process.abi = wasm_dual_a64_abi();
-        self->kernel_files.machine = GUEST_AARCH64;
-        (void)kernel_signal_set_cpu(&self->process, wasm_dual_a64_cpu_model());
-        return wasm_dual_a64_install_program(t->a64, &self->space, &worker.instance.instance, &self->program,
+        const CrossGuest *guest = cross_guest(self->program.machine);
+        kernel_process_program_installed(&self->process, guest->abi, (GuestAddress){0}); // no vDSO here
+        self->live_jumps.pc_tags = guest->pc_tags;
+        (void)kernel_signal_set_cpu(&self->process, wasm_cross_cpu_model());
+        return wasm_cross_install_program(t->cross, &self->space, &worker.instance.instance, &self->program,
                                              MM_STACK_BYTES);
     }
     self->process.machine = GUEST_X86_64;
     self->process.abi = &guest_abi_x86_64;
-    self->kernel_files.machine = GUEST_X86_64;
     (void)kernel_signal_set_cpu(&self->process, &worker.cpu);
     return nommu_x86_install_program(&self->space, &worker.instance.instance, &self->program, MM_STACK_BYTES,
                                      &worker.cpu_aux, &worker.env, &t->s);
@@ -4831,11 +4845,10 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         wasm_aot_global_preload(&worker.live_gcache, &self->live_jumps, self, &x86_live_lift_ops);
     show_program(self);
     t->s.fs_base = t->s.gs_base = 0;
-    if (t->a64) wasm_dual_a64_clear_tls(t->a64);
     t->aot_ctx_valid = 0;
     if (!self->native_wasm) {
         save_regs(t);
-        if (!is_aarch64(self)) *task->regs = t->regs; // the call's registers: the dispatcher returns 0 into the new program
+        if (!is_cross(self)) *task->regs = t->regs; // the call's registers: the dispatcher returns 0 into the new program
     }
     return 0;
 }
@@ -4868,6 +4881,7 @@ static WasmProcess *make_process(void) {
     // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = GUEST_X86_64;
     self->process.dual_isa = 1;
+    self->process.compat = KERNEL_COMPAT_AARCH32; // (refactor/58-aarch32.md)
     self->process.abi = &guest_abi_x86_64;
     self->process.host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task);
     self->process.memory = &self->space.memory;
@@ -4912,7 +4926,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         WasmProcess *parent = thread_of(creator)->process;
         child->process.machine = parent->process.machine;
         child->process.abi = parent->process.abi;
-        child->kernel_files.machine = parent->process.machine;
+        child->kernel_files.machine = parent->kernel_files.machine;
         if (parent->native_wasm) {
             child->native_wasm = 1;
             child->native_wasm_mem_bytes = parent->native_wasm_mem_bytes;
@@ -4925,6 +4939,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
 #endif
         }
         if (parent->space.full_64bit) wasm_space_enable_64bit(&child->space);
+        nommu_space_set_compat32(&child->space, parent->space.compat32);
         if (!aot.off && !aot.profiling) {
             wasm_aot_jumps_clone(&child->live_jumps, &parent->live_jumps);
             child->live_aot = parent->live_aot;
@@ -4972,10 +4987,11 @@ static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *
         first->clear_child_tid = 0;
         return 0;
     }
-    if (is_aarch64(from->process)) {
-        if (!first->a64 && !(first->a64 = wasm_dual_a64_new())) return -LINUX_ENOMEM;
-        wasm_dual_a64_fork_state(first->a64, from->a64, request->stack,
-                                 (request->flags & KERNEL_CLONE_SETTLS) != 0, request->tls);
+    if (is_cross(from->process)) {
+        if (!first->cross && !(first->cross = wasm_cross_new())) return -LINUX_ENOMEM;
+        int error = wasm_cross_fork_state(first->cross, from->cross, request->stack,
+                                          (request->flags & KERNEL_CLONE_SETTLS) != 0, request->tls);
+        if (error) return error;
     } else {
         first->s = from->s;
         first->s.gpr[X86_RAX] = 0;
@@ -5049,16 +5065,16 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
         return files_error;
     }
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
-    if (is_aarch64(self)) {
-        child->a64 = wasm_dual_a64_new();
-        if (!child->a64) {
+    if (is_cross(self)) {
+        child->cross = wasm_cross_new();
+        if (!child->cross || wasm_cross_fork_state(child->cross, parent->cross, request.stack,
+                                                   (request.flags & KERNEL_CLONE_SETTLS) != 0, request.tls)) {
+            wasm_cross_free(child->cross);
             kernel_task_release(&child->task);
             ir_interp_destroy(&child->interp);
             free(child);
             return -LINUX_ENOMEM;
         }
-        wasm_dual_a64_fork_state(child->a64, parent->a64, request.stack,
-                                 (request.flags & KERNEL_CLONE_SETTLS) != 0, request.tls);
     } else {
         child->s = parent->s;
         child->s.gpr[X86_RAX] = 0;
@@ -5079,7 +5095,10 @@ static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address
 
 static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     WasmThread *t = thread_of(task);
-    if (set) t->s.fs_base = bases[0], t->s.gs_base = bases[1];
+    if (is_cross(t->process) && t->cross) {
+        if (set) wasm_cross_set_tls(t->cross, bases[0]);
+        else bases[0] = wasm_cross_get_tls(t->cross), bases[1] = 0;
+    } else if (set) t->s.fs_base = bases[0], t->s.gs_base = bases[1];
     else bases[0] = t->s.fs_base, bases[1] = t->s.gs_base;
 }
 
@@ -6535,7 +6554,7 @@ int instance_start(const RunSpec *spec) {
     if (aot_start()) return 2; // a command line not understood
     worker.env = (X86CpuEnv){.cpu = &worker.cpu, .host_cpuid = wasm_host_cpuid, .tsc = read_tsc};
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
-    wasm_dual_a64_env_init(read_tsc);
+    wasm_cross_init(read_tsc);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
 
     // The instance: its state is this module's alone (zeroed is empty), and every process is here.
@@ -6867,7 +6886,7 @@ static void mt_jit_drain_requests(void) {
                 if (cand->serial == ser && kp->tasks) { p = cand; break; }
             }
         }
-        if (!p || is_aarch64(p)) continue;
+        if (!p || is_cross(p)) continue;
         // First try attaching static AOT mappings for lazy-restored processes that ran on helper workers.
         if (aot.image_count) {
             void *held = wasm_memory_hold(&p->process);

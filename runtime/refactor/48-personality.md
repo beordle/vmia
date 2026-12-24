@@ -133,8 +133,9 @@
 - 安装映像时（`fixed_native.c:686-703`）对每个进程都调 `kernel_darwin_reset`、
   `kernel_darwin_kevent_proc_reset`、`kernel_darwin_workqueue_proc_reset`，ELF 也不例外；
   `darwin_guest.c:1020` 对每个 macOS 进程调 `kernel_darwin_abi_init`。
-- Linux 宿主上的 worker 把 Mach-O 交给 `kernel_program_prepare`，得到 `-LINUX_ENOEXEC`
-  （`program.h:46-49` 的约定），没有说明是 Mach-O。
+- Linux 宿主上的 worker 里，machine 是 AArch64 的进程（AArch64 宿主上的全部，x86-64 宿主上经 `linux_cross_engine` 的）
+  也走 `kernel_program_prepare_darwin`；x86-64 进程的 Mach-O 交给 `kernel_program_prepare`，得到 `-LINUX_ENOEXEC`
+  （`program.h` 的约定），没有说明是 Mach-O（[06-hosts.md](06-hosts.md) 6.3.1）。
 
 ### 2.5 进程表
 

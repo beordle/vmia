@@ -16,6 +16,35 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
+  AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
+  hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of
+  macOS come from an installation of yours; none are distributed. Compiled shaders are kept in
+  `$VMIA_HOME/cache/vk` (`runtime/refactor/06-hosts.md`, section 6.3.1).
+- `vmia run --isa aarch64` (x86-64 Linux hosts): an x86-64 guest process may run AArch64 code on its
+  own threads through the device `/dev/vmia-isa` (three requests: what runs, which AArch64 system
+  calls the caller answers, and run from a register state until `hvc`, a forwarded call, a signal or
+  a fault). AArch64 system calls made by that code take AArch64's numbers and structures; its
+  translations share the pool and the file an AArch64 instance's use. The first step of running only
+  an application's arm64 libraries translated in an x86-64 Android image
+  (`runtime/refactor/60-native-bridge.md`). A snapshot is refused while the device is open.
+- A native bridge for x86-64 Android 10 images: `runtime/tools/build_android_bridge.sh` makes a directory
+  to lay over the image (`vmia run --isa aarch64 --root IMAGE:ro --upper DIR`), with which an app whose
+  libraries are arm64 only installs and runs, its libraries alone translated. The AArch64 linker and C
+  library come from an arm64 image of yours; none are distributed. The first step: native methods run on
+  the app's main thread only (on others they throw), and arm64 code can make no threads, install no
+  signal handlers and use no graphics yet (`runtime/refactor/60-native-bridge.md`).
+- 32-bit ARM (AArch32) programs, armhf, armel and Android's armeabi-v7a, next to AArch64 ones, and each
+  can exec the other: ARM and Thumb code, VFP and NEON, ARMv8's AArch32 AES, SHA and CRC32
+  instructions, ARM EABI system calls, signals and threads, the kuser helpers page, static and
+  dynamically linked programs (Alpine armhf and armv7). They run on Linux x86-64, on Linux AArch64
+  with 4 KiB pages, on Windows x64 (run under wine only) and in WebAssembly (`vmia.wasm`, the browser
+  page's); Windows ARM64, macOS (Apple Silicon and Intel) and iOS have the code for it, compiled but
+  not yet run there. The arm64 ReDroid image boots with its 32-bit zygote on Linux x86-64, and on
+  Linux translations are shared between processes and kept between runs, wherever a library is mapped
+  the next time. No snapshots of them (`runtime/refactor/58-aarch32.md`).
+- AArch64 programs run on Windows x64 too (run under wine only): static ones and Alpine's aarch64 root
+  file system. macOS's x86-64 `vmia` takes them as well (compiled, not yet run).
 - An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
   window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
   and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,
@@ -228,10 +257,107 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- AArch64 and AArch32 guests on an x86-64 host spend less time managing translations. The guest's
+  kernel tells the translator which range of memory each mmap, mprotect, munmap or madvise changes:
+  translated code outside it is kept without being read and compared again, and the threads of a
+  process take the blocks another of them already found. A pair of registers stored to the stack
+  (every function's prologue) no longer waits on the host's store buffer. An arm64 Android image
+  boots in 43-50 s where it took 59-66 s (4 cores, no kept translations); translations kept from
+  earlier versions are made again (`runtime/refactor/56-host-emit.md`).
+- AArch64 and AArch32 guests on an x86-64 host: integer code is translated to shorter host code.
+  Operations work on the registers their values are in, with constants as immediates; a comparison
+  feeds its branch or conditional move directly; values stay in registers across guest memory
+  accesses. An integer loop runs about 2.4 times faster than before; translations kept from earlier
+  versions are made again (`runtime/refactor/56-host-emit.md`).
+- AArch64 and AArch32 guests on an x86-64 host: a translated block goes on into the next one through
+  a slot of the thread's own data that holds where that block's code is, instead of a hashed table
+  that two hot blocks could keep taking from each other; a call pushes its return block from such a
+  slot, and an indirect jump remembers its last target. The cache of blocks has four slots a set
+  instead of two. A busybox shell loop runs about 1.7 times faster than before, call-heavy integer
+  and libc code about 10%; translations kept from earlier versions are made again.
+  `--debug ir-jit-exits` prints how a process's blocks left, by kind
+  (`runtime/refactor/56-host-emit.md`, "块出口：链接槽").
+- AArch64 guests on an x86-64 host: code in memory that can be written (ART's JIT code cache,
+  other JITs) is no longer compared with its translation on every dispatch, only after the guest
+  names changed code with `IC IVAU`, as the architecture requires; hot JIT code dispatches several
+  times faster.
+- AArch64 guests on an x86-64 host: the AdvSIMD permutations (`ZIP1`/`ZIP2`, `UZP1`/`UZP2`,
+  `TRN1`/`TRN2`, `TBL`/`TBX` with up to four table registers, `XTN`, `SHRN`, `RSHRN`, `USHLL`, `SSHLL`,
+  `REV16`/`REV32`/`REV64`) are translated to host vector code instead of a call into the instruction
+  interpreter each time: a loop of them runs about six times faster, and Android's software rendering
+  calls the interpreter about a quarter less.
+- AArch64 guests on an x86-64 host: vector floating point (`FADD`, `FSUB`, `FMUL`, `FDIV`, the `FCM*`
+  comparisons, `SCVTF`, `FCVTZS` on 32-bit lanes) runs as host SSE when the result is exactly the
+  guest's (default FPCR, inexact already flagged, ordinary operands and results) and through the
+  exact interpreter otherwise: a loop of them runs about six times faster.
+- AArch64 and AArch32 guests on an x86-64 host: scalar floating point that called the instruction
+  interpreter each time runs as host instructions when the result is exactly the guest's, and
+  through the exact interpreter otherwise: fused multiply-add (`FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`,
+  on a host with FMA), `FRINT*`, `FMAX`/`FMIN`(`NM`), `FNMUL`, the conversions to an integer with a
+  rounding mode (`FCVTZU`, `FCVTMS`, `FCVTAS` ..), `UCVTF` from a 64-bit register, and all of VFP's
+  arithmetic in AArch32 programs. A loop of `d = d * a + b / i` runs about four times faster, and
+  one of floor, round, fmax and integer conversions about nine times.
+- AArch64 and AArch32 guests on an x86-64 host: a flag-setting instruction (`CMP`, `ADDS`, `SUBS`,
+  `ANDS` ..) is one host instruction whose flags are written to N, Z, C and V directly, and a
+  condition that follows it, in ARM, Thumb (IT blocks) or AArch64 code, is one host compare and
+  branch or conditional move. Loops of compares, selects and carries run 10% to 40% faster;
+  translations kept from earlier versions are made again.
+- AArch64 guests on an x86-64 host: a scalar floating-point result (`FADD`, `FSUB`, `FMUL`, `FDIV`,
+  `SCVTF`, `FMOV` ..) is written to its register with one host instruction, where the eight host
+  registers that hold guest vector registers were stored and reloaded twice: loops of double
+  arithmetic run three to nine times faster.
+- AArch64 guests: the SHA-256 instructions (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`) run as
+  the host's own SHA extensions on an x86-64 host that has them (and as the same instructions on an
+  AArch64 host) instead of a call into the instruction interpreter each: a loop of them runs about
+  eight times faster; this is what Android's `system_server` spends installing an APK.
+- AArch64 guests on an x86-64 host: fused multiply-add (`FMLA`, `FMLS`, also by element), `FMUL` by
+  element, `FMAX`/`FMIN`(`NM`), `UCVTF`, `FCVTZU` and the fixed-point conversions run as host vector
+  code under the same exactness guard; the widening adds, subtracts and absolute differences, the
+  narrowing high halves (`ADDHN` ..), the accumulating, rounding and inserting shifts (`USRA`, `URSHR`,
+  `SLI`, `SRI` ..), the saturating narrowings of 8- and 16-bit elements (`SQXTN`, `UQSHRN` .., with
+  FPSR.QC) and the comparisons with zero are translated instead of interpreted. Loops of them run
+  twenty to forty times faster.
+
 - The translations kept between runs are held to one budget for the whole cache directory, a tenth
   of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used
   programs' files go first, and a whole Android system's (about 400 MB) is now kept.
   `--debug translation-cache-limit=BYTES` fixes the budget.
+
+- The translations ARM guests keep between runs (AArch64 and AArch32 on the Linux x86-64 worker)
+  are now a file an instance maps and takes blocks from as it comes to them, instead of one it reads
+  whole and rebuilds: opening it takes well under a millisecond whatever its size, and a block that
+  is never run is never read. A block's record is packed (0.6 KB instead of 1.6 KB; the code is as
+  before), and the instance's pool no longer loses blocks it holds, which made it translate them
+  again. A save keeps within the cache directory's budget by leaving out the blocks that were used
+  least, instead of dropping the whole file (and the one before it) when it was over; blocks no
+  later run used go after one to three saves; files of other builds of vmia go an hour after their
+  last use; and `vmia stop` waits for the file while it is being written (up to 60 s) instead of
+  ending the instance after 10 s with nothing kept. For an arm64 ReDroid 10: the file after a cold
+  boot is 1.9 GB instead of 3.1–3.7 GB, a boot with it translates 0.27–0.31 million blocks anew
+  instead of 0.54–0.83 million (nearly all of them 32-bit ARM code, whose translations still depend
+  on where a library is mapped), and the file is there for every boot instead of every other one,
+  steady at 2.3–2.4 GB, or at the budget when that is less. In three sets of boots run in turn on a
+  4-core x86-64 VM that other work kept busy (load 2.5 to 16), boots with the file took 56–57,
+  42–70 and 50–57 s, and the boots without it next to them 62, 62–100 and 55–69 s: single runs
+  differ by more than the two kinds do, so the gain (14% in the last set) is a direction, not a
+  measure. Translations kept by earlier versions are made again
+  (`runtime/refactor/30-persistent-translations.md`, section 14).
+
+- AArch64 guests on the Linux x86-64 worker keep their translated code across the address space's
+  changes that hold no code: unmapping, protecting or discarding memory that is not executable (a
+  Java heap's, all the time) no longer makes every block read its code again, and reading the code
+  of a mapped file asks the file only for its size, not a full `stat` (tmpfs counted a sparse file's
+  pages for it under its lock). An arm64 ReDroid 10 boots cold in 57–58 s instead of 69–94 s (interleaved runs, 4-core x86-64 VM).
+  Publishing a translation to the instance's shared pool takes no lock (the code is generated in
+  the publisher's own memory and copied in at a place taken with a compare-and-swap; only saving
+  the pool locks it), and a tmpfs file's size is read without the file system's lock, as Linux's
+  `i_size_read` does: on 4 cores the instance's processes no longer wait for one another there.
+  A library's translations no longer depend on where a process maps it: code that computes an
+  address from the PC (ADR, ADRP, literals, return addresses) is translated to compute it where it
+  runs, and the shared pool keeps it by file and offset, so each library is translated once for the
+  whole instance and the kept translations serve the next boot, wherever the libraries land. An
+  arm64 ReDroid 10's kept translations shrink from 3.7 to 2.3 GB, and a boot with them takes 53–63 s
+  instead of 81–91 s (a cold boot is unchanged, 48–54 s; interleaved runs, 4-core x86-64 VM).
 
 - An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
   woke a hundred times a second, which on an idle Android was most of its CPU.
@@ -266,6 +392,59 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `tee` and `splice` between two pipes, `splice` from a pipe and to one take the pipes' own locks: beside a
+  reader or a writer in another process they could skip or repeat bytes. A read or a write of a pipe no
+  longer takes the lock all pipes of the instance share to ask for the pipe's capacity, and a pipe keeps
+  a page for its next message: four processes with pipes of their own at once take about 1.5 times as
+  long as one alone, where it was 2.2 (4 vCPUs).
+- A signal no longer makes `futex` wakes and requeues fail with `EINTR` on Linux x86-64: the wake was
+  not made, and its caller took it for done. An Android instance's zygote waited for good for one of
+  its own threads when a process of its ended just then, and no application started any more.
+- Closing a descriptor of `/dev/binder` sends the process's threads back from their reads, as Linux
+  does. `am instrument` in an Android instance finished its work and then never exited.
+- The output of `vmia exec` ends when its process does. A process the instance's first process forked
+  at that moment (Android's init starting its services) inherited the command's standard streams on
+  Linux, and a caller that read them through a pipe waited for as long as that process lived.
+- An instance no longer stops for good when one of its processes ends while another passes a
+  file descriptor over Binder: the transaction held the Binder lock while it asked the instance's
+  broker for the file, and the broker, taking in the dead process, waited for that lock. `vmia stop`
+  of a running Android (ReDroid) instance hung on it. A transaction's files are now taken,
+  installed and let go of outside the lock. The same wait could happen, and no longer does, where
+  a tmpfs mount goes (`umount`, or the last process of a mount namespace ending) while another
+  process ends (`runtime/refactor/13-broker.md`, section 3.1).
+- AArch64 and AArch32 guests on an x86-64 host: a condition tested after a vector register was set
+  to zero since the comparison, as in `cmp; movi v0.2d, #0; csel`, took the wrong side. ReDroid
+  10's `keystore` crashed on it (a null pointer read in `authToken2HidlVec`).
+- AArch64 and AArch32 guests on an x86-64 host: a store to a page that mprotect had just made
+  read-only, or an access to one just unmapped, went to the host's page instead of raising SIGSEGV
+  (and could end the worker); and code in a private mapping of a file, changed through a shared
+  mapping of the same file made after it first ran, kept running as it was.
+- A thread waiting in a system call no longer spins at full CPU after a signal it blocks was sent to
+  its process (a child's SIGCHLD, for one): the wait answers the interrupt and passes the signal on
+  to a thread that takes it, as Linux's `recalc_sigpending` does. Android's installd hung so during
+  `pm install`.
+- An instance no longer hangs when a process with a mount namespace ends while another process is in
+  a tmpfs operation that calls the broker: the broker leaves the release of the namespace's tmpfs
+  binds to the next process that takes the store's lock instead of waiting for it.
+- AArch64 programs on the Linux x86-64 worker keep their translations for the next run of the same
+  program, as x86-64 programs do: before, they were never saved or loaded. Their shared translation
+  pool also grows to a whole Android boot (it filled early and each process translated again).
+- A forked process that made a mount namespace of its own and forked again no longer frees a
+  directory bound in its parent's namespace: the child gave back holds its parent had taken, and the
+  directory's name came to stand for the next file made (Android's zygote then failed with
+  `fs_prepare_dir failed on /mnt/user/0`).
+- A process that changed its uid reads its own `/proc/self/fd/N` again, as Linux lets it
+  (`proc_fd_permission`); Android's linker failed to name each library it loaded in zygote and
+  surfaceflinger. A FUSE file system without `default_permissions` no longer checks search
+  permission on a lookup, as Linux does not.
+- AArch64 programs on an x86-64 Linux host (the cross path) run every floating-point, Advanced
+  SIMD, AES, SHA-1, SHA-256, PMULL and CRC32 instruction the guest's CPU model advertises: before,
+  some 350 kinds of them (`UADDLV`, `SHLL`, the narrowing and saturating shifts, `FCVTN`, `FRECPE`,
+  ...) ended the program with `SIGILL`, Android 10's `ipconfigstore` and `surfaceflinger` among
+  them. They compute what the Arm architecture says, FPCR's rounding modes, flush-to-zero, default
+  NaN and FPSR's flags included, except the scalar arithmetic the host does itself (round to
+  nearest, no FPSR flags; `runtime/refactor/90-known-defects.md`); unallocated encodings raise
+  `SIGILL` as on the CPU.
 - The wasm32 musl SDK (`runtime/tools/build_guest_musl_sdk.py`) builds its `libc.a` from the whole
   upstream musl 1.2.5 release, not from the part of musl that Zig bundles: static programs that use
   `strcasecmp`, `strncasecmp`, `bzero`, `abs`, or `setjmp` and `longjmp`, link again. The SDK also builds
