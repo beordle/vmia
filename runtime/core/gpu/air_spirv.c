@@ -1120,6 +1120,8 @@ typedef struct {
     uint32_t *ipdom;
     uint8_t *reachable;
     uint8_t *visited;
+    uint32_t *case_next; // of a switch's case block: the case its construct falls into, UINT32_MAX for none
+    uint32_t *case_prev; // and the one that falls into it
     uint32_t num_bbs;
     int ok;
 } SpvDagPlan;
@@ -1131,6 +1133,8 @@ static void spv_dag_plan_destroy(SpvDagPlan *p) {
     free(p->ipdom);
     free(p->reachable);
     free(p->visited);
+    free(p->case_next);
+    free(p->case_prev);
     memset(p, 0, sizeof(*p));
 }
 
@@ -1217,6 +1221,43 @@ static uint32_t spv_cfg_collect_succs(const AirInst *term, uint32_t num_bbs,
     return n;
 }
 
+// The construct of the case block `from` ends by branching to the case `to` of the same switch. SPIR-V
+// lets a case be fallen into once: a second time there is no plan.
+static int spv_cfg_fall_through(SpvDagPlan *p, uint32_t from, uint32_t to) {
+    if (p->case_prev[to] != UINT32_MAX || p->case_next[from] != UINT32_MAX) {
+        p->ok = 0;
+        return -1;
+    }
+    p->case_next[from] = to;
+    p->case_prev[to] = from;
+    return 0;
+}
+
+// The switch's literals and labels. SPIR-V wants a case that falls into another right before it in this
+// list (the default, which has no place of its own in it, aside), so the cases go chain by chain.
+static void spv_cfg_push_switch_targets(SpvBuf *body, const SpvDagPlan *p, const AirInst *ins,
+                                        const SpvCfgStep *step, const uint32_t *bb_labels) {
+    uint32_t n = p->num_bbs;
+    for (uint32_t k = 0; k <= ins->switch_count; ++k) { // the default's chain last
+        uint32_t bb = k < ins->switch_count ? ins->switch_bbs[k] : ins->ops[1];
+        if (bb >= n) bb = n;
+        int at_merge = bb == step->stop_bb;
+        if (!at_merge && p->case_prev[bb] != UINT32_MAX) continue; // comes with the chain it is in
+        int again = 0;
+        for (uint32_t j = 0; j < k && !again; ++j) again = (ins->switch_bbs[j] < n ? ins->switch_bbs[j] : n) == bb;
+        if (again) continue;
+        for (;;) {
+            for (uint32_t j = 0; j < ins->switch_count; ++j) {
+                if ((ins->switch_bbs[j] < n ? ins->switch_bbs[j] : n) != bb) continue;
+                spv_push(body, ins->switch_vals[j]);
+                spv_push(body, at_merge ? step->stop_merge_lbl : bb_labels[bb]);
+            }
+            if (at_merge || p->case_next[bb] == UINT32_MAX) break;
+            bb = p->case_next[bb];
+        }
+    }
+}
+
 static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
                                 const size_t *bb_head, const size_t *inst_next,
                                 const uint32_t *bb_labels, uint32_t *next_id,
@@ -1225,7 +1266,7 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
                                 uint32_t depth) {
     if (!p->ok) return;
     if (depth > 256u) { p->ok = 0; return; }
-    uint32_t N = p->num_bbs;
+    uint32_t N = p->num_bbs, first = b; // with sw_case_set: the case whose construct this is
     size_t step_limit = (size_t)N * 4u + 64u;
     while (b != stop_bb) {
         if (b >= N || !p->reachable[b] || b > stop_bb || p->count > step_limit) {
@@ -1254,6 +1295,7 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
             if (s <= b || s > stop_bb) { p->ok = 0; return; }
             // Native SPIR-V OpSwitch case fallthrough: branch directly to sibling case label and stop!
             if (sw_case_set && s < N && sw_case_set[s]) {
+                if (spv_cfg_fall_through(p, first, s) != 0) return;
                 spv_dag_plan_push(p, (SpvCfgStep){
                     .kind = SPV_STEP_EMIT_BB, .bb = b, .self_lbl = b_lbl, .merge_lbl = 0,
                     .br_t_lbl = bb_labels[s], .br_f_lbl = bb_labels[s],
@@ -1342,6 +1384,7 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
             return;
         }
         if (sw_case_set && m < N && sw_case_set[m]) {
+            if (spv_cfg_fall_through(p, first, m) != 0) return;
             spv_dag_plan_push(p, (SpvCfgStep){.kind = SPV_STEP_BRANCH, .label_id = bb_labels[m]});
             return;
         }
@@ -1362,11 +1405,13 @@ static int spv_cfg_build_dag_plan(SpvDagPlan *p, const AirBcModule *mod,
     p->ipdom = malloc((num_bbs + 1u) * sizeof(uint32_t));
     p->reachable = calloc(num_bbs, 1u);
     p->visited = calloc(num_bbs, 1u);
-    if (!p->idom || !p->ipdom || !p->reachable || !p->visited) {
+    p->case_next = malloc(num_bbs * sizeof(uint32_t));
+    p->case_prev = malloc(num_bbs * sizeof(uint32_t));
+    if (!p->idom || !p->ipdom || !p->reachable || !p->visited || !p->case_next || !p->case_prev) {
         spv_dag_plan_destroy(p);
         return 0;
     }
-    for (uint32_t b = 0; b < num_bbs; ++b) p->idom[b] = UINT32_MAX;
+    for (uint32_t b = 0; b < num_bbs; ++b) p->idom[b] = p->case_next[b] = p->case_prev[b] = UINT32_MAX;
     p->reachable[0] = 1;
     p->idom[0] = 0;
     for (uint32_t b = 0; b < num_bbs; ++b) {
@@ -3303,24 +3348,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     const SpvVal *sv = READ_V(ins->ops[0], tv0);
                     uint32_t sel = spv_as_u32(&ctx, sv, id_c_u32_zero);
                     if (use_struct_dag) {
-                        uint32_t def_bb = ins->ops[1] < num_bbs_used ? ins->ops[1] : num_bbs_used;
-                        uint32_t def_lbl = (def_bb == cur_step->stop_bb) ? cur_step->stop_merge_lbl : bb_labels[def_bb];
-                        if (cur_step->merge_lbl == 0) {
+                        if (cur_step->merge_lbl == 0) { // every case goes to one block, perhaps to a copy of it
                             spv_op(&body, SPV_OP_BRANCH, 2);
-                            spv_push(&body, def_lbl);
+                            spv_push(&body, cur_step->br_t_lbl);
                         } else {
+                            uint32_t def_bb = ins->ops[1] < num_bbs_used ? ins->ops[1] : num_bbs_used;
+                            uint32_t def_lbl = (def_bb == cur_step->stop_bb) ? cur_step->stop_merge_lbl : bb_labels[def_bb];
                             spv_op(&body, SPV_OP_SELECTION_MERGE, 3);
                             spv_push(&body, cur_step->merge_lbl);
                             spv_push(&body, 0u);
                             spv_op(&body, SPV_OP_SWITCH, (uint16_t)(3u + ins->switch_count * 2u));
                             spv_push(&body, sel);
                             spv_push(&body, def_lbl);
-                            for (uint32_t k = 0; k < ins->switch_count; ++k) {
-                                uint32_t tbb = ins->switch_bbs[k] < num_bbs_used ? ins->switch_bbs[k] : num_bbs_used;
-                                uint32_t tlbl = (tbb == cur_step->stop_bb) ? cur_step->stop_merge_lbl : bb_labels[tbb];
-                                spv_push(&body, ins->switch_vals[k]);
-                                spv_push(&body, tlbl);
-                            }
+                            spv_cfg_push_switch_targets(&body, &dag_plan, ins, cur_step, bb_labels);
                         }
                         bb_terminated = 1;
                     } else {
