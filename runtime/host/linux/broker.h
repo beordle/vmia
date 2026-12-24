@@ -126,12 +126,12 @@ typedef enum {
     LINUX_BROKER_CACHE_DROP,
     LINUX_BROKER_CACHE_ROOM,
 } LinuxBrokerCache;
-// The instance keeps a file of each: the shadow engine's translations (on an x86-64 host its x86-64
-// guests') and the IR JIT's (worker/linux_cross_engine.c: AArch64 guests' there, AArch32 ones'), each
-// named once by the engine that makes them.
+// The instance keeps a file of each, named once by the engine that makes it: the shadow engine's
+// translations (host/linux/shadow_share.c: the guests of the host's own instruction set) and the IR
+// JIT's (worker/linux_cross_engine.c: AArch64 guests' on an x86-64 host, AArch32 ones' on both).
 typedef enum {
-    LINUX_BROKER_CACHE_X86_64_GUESTS,
-    LINUX_BROKER_CACHE_AARCH64_GUESTS,
+    LINUX_BROKER_CACHE_SHADOW,
+    LINUX_BROKER_CACHE_CROSS,
     LINUX_BROKER_CACHE_FILES,
 } LinuxBrokerCacheFile;
 int linux_broker_cache(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name);

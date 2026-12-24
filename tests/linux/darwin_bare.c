@@ -1,5 +1,5 @@
 // A Darwin arm64 program that needs no file of macOS: it links nothing, makes Darwin's system calls
-// itself, and tests/linux/macho.py puts it in a Mach-O file with its entry in LC_UNIXTHREAD. What it
+// itself, and tests/linux/macho_static.py puts it in a Mach-O file with its entry in LC_UNIXTHREAD. What it
 // checks is what a Darwin program finds on the Linux worker beside core's calls (which
 // tests/core/test_darwin_*.c check): registers and carry flag at a call, fork's second result, the
 // top byte of a data address ignored, signed pointers, a thread's start, signal frames, a fault's

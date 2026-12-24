@@ -504,7 +504,7 @@ typedef struct {
     unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
     uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
     uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
-    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport slots (0 = empty)
+    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport/semaphore slots (0 = empty)
     uint16_t service_port_head; // 1-based head of active DARWIN_PORT_SERVICE slots (0 = empty)
     uint16_t iokit_port_head;   // 1-based head of active DARWIN_PORT_IOKIT slots (0 = empty)
     uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)
@@ -605,6 +605,7 @@ typedef struct {
     // Numbers of the assertions and of the processors' load samples this process has been given.
     _Atomic uint64_t assertion_sequence;
     _Atomic uint32_t cpu_sample_sequence;
+    struct DarwinOpenedPaths *opened_paths; // fsgetpath without the host's (darwin_fs.c)
     uint8_t active; // 1 when running a Darwin Mach-O guest image
     char home[256];
     char xpc_service_name[256];
@@ -658,6 +659,11 @@ uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_worker_exit(struct KernelProcess *process, const DarwinHost *darwin);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
+// The one thread of a fork's child: a new thread, with none of the forking thread's Darwin state.
+void kernel_darwin_thread_forked(DarwinAbiThread *thread);
+// What the host's relay, which is no guest thread, calls core as for `process`: with the credentials
+// of one of its threads. For the time the process's ABI lock is held.
+void kernel_darwin_relay_task(struct KernelTask *holder, struct KernelProcess *process);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
 void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
 void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);

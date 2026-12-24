@@ -1404,6 +1404,7 @@ host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
+host/linux/shadow_share.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
 
@@ -1436,6 +1437,7 @@ host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
+host/linux/shadow_share.c
 host/linux/shadow_aarch64.c
 
 # The Linux worker's leak check at a process's end, and what a fork child tells it

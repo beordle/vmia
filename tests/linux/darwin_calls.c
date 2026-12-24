@@ -1,0 +1,135 @@
+// A Darwin arm64 program without libSystem or dyld, for a host that is not macOS: tests/linux/
+// macho_static.py makes a Mach-O file of it. It makes XNU's calls itself (number in x16, SVC #0x80,
+// carry set for an error) and says what does not answer as macOS does (tests/linux/aarch64.sh).
+// With an argument, it is the program it execs.
+
+typedef unsigned long u64;
+typedef unsigned int u32;
+
+typedef struct {
+    long value, second;
+    int failed;
+} Result;
+
+static Result call6(long number, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    register u64 x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d;
+    register u64 x4 __asm__("x4") = e, x5 __asm__("x5") = f;
+    register long x16 __asm__("x16") = number;
+    u64 failed;
+    __asm__ volatile("svc #0x80\n cset %0, cs" : "=r"(failed), "+r"(x0), "+r"(x1), "+r"(x16)
+                     : "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "x17", "cc", "memory");
+    return (Result){(long)x0, (long)x1, (int)failed};
+}
+#define CALL(number, a, b, c, d) call6(number, (u64)(a), (u64)(b), (u64)(c), (u64)(d), 0, 0)
+
+enum { EXIT = 1, FORK = 2, WRITE = 4, OPEN = 5, CLOSE = 6, WAIT4 = 7, UNLINK = 10, EXECVE = 59, FSTAT64 = 339,
+       BSDTHREAD_CREATE = 360, BSDTHREAD_REGISTER = 366, FSGETPATH = 427 };
+enum { DARWIN_ENOENT = 2, DARWIN_O_CREAT_TRUNC_RDWR = 0x602 };
+
+static u64 length(const char *text) {
+    u64 size = 0;
+    while (text[size]) ++size;
+    return size;
+}
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) ++a, ++b;
+    return *a == *b;
+}
+
+static void say(const char *text) { CALL(WRITE, 1, text, length(text), 0); }
+
+static int failures;
+static void check(int good, const char *what) {
+    if (good) return;
+    ++failures;
+    say("wrong: ");
+    say(what);
+    say("\n");
+}
+
+// Pointer authentication, which a guest of a host other than Apple's gets without the CPU's keys.
+static int authentication(void) {
+    u64 pointer = (u64)&failures, signed_pointer = pointer, plain;
+    __asm__ volatile("pacda %0, %1\n autda %0, %1" : "+r"(signed_pointer) : "r"(1234ul));
+    __asm__ volatile("mov x30, %1\n paciasp\n autiasp\n mov %0, x30" : "=r"(plain) : "r"(pointer) : "x30");
+    int called = 0;
+    __asm__ volatile("adr x9, 1f\n paciza x9\n blraaz x9\n b 2f\n 1: mov %w0, #1\n ret\n 2:" : "+r"(called) : : "x9", "x30");
+    return signed_pointer == pointer && plain == pointer && called;
+}
+
+static volatile int thread_ran;
+static volatile u64 thread_argument;
+void thread_main(u64 pthread, u32 port, u64 function, u64 argument) {
+    (void)pthread, (void)port, (void)function;
+    thread_argument = argument;
+    __atomic_store_n(&thread_ran, 1, __ATOMIC_RELEASE);
+    for (;;) __asm__ volatile("yield");
+}
+void no_worker(void) { for (;;) __asm__ volatile("yield"); }
+
+static struct {
+    u64 version;
+    u64 fields[16];
+} registration;
+static _Alignas(16384) unsigned char thread_memory[4 * 16384];
+static _Alignas(16) unsigned char status_buffer[256];
+
+static void threads(void) {
+    enum { PTHREAD_BYTES = 8192, CUSTOM = 0x01000000 };
+    registration.version = sizeof(registration);
+    Result made = call6(BSDTHREAD_REGISTER, (u64)thread_main, (u64)no_worker, PTHREAD_BYTES, (u64)&registration,
+                        sizeof(registration), 0);
+    check(!made.failed, "bsdthread_register");
+    u64 pthread = (u64)thread_memory + 3 * 16384;
+    made = call6(BSDTHREAD_CREATE, 0, 42, pthread, pthread, CUSTOM, 0);
+    check(!made.failed && (u64)made.value == pthread, "bsdthread_create");
+    if (made.failed) return;
+    while (!__atomic_load_n(&thread_ran, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    check(thread_argument == 42, "the new thread's argument");
+}
+
+void run(long argc, char **argv) {
+    if (argc > 1) {
+        say("exec: ");
+        say(argv[1]);
+        say("\n");
+        CALL(EXIT, 9, 0, 0, 0);
+    }
+    const char *commpage = (const char *)0xfffffc000ul;
+    check(commpage[0] == 'c' && commpage[9] == '6' && ((const char *)0xfffff4000ul)[0] == 'c', "the commpages");
+    check(authentication(), "pointer authentication");
+
+    Result missing = CALL(OPEN, "/no such file", 0, 0, 0);
+    check(missing.failed && missing.value == DARWIN_ENOENT, "open of what is not there");
+
+    static const char path[] = "/tmp/darwin-calls";
+    Result file = CALL(OPEN, path, DARWIN_O_CREAT_TRUNC_RDWR, 0600, 0);
+    check(!file.failed, "open");
+    check(!CALL(FSTAT64, file.value, status_buffer, 0, 0).failed, "fstat64");
+    u64 number = *(u64 *)(status_buffer + 8);
+    char found[1024];
+    u32 fsid[2] = {0, 0};
+    Result size = CALL(FSGETPATH, found, sizeof(found), fsid, number);
+    check(!size.failed && size.value == sizeof(path) && same(found, path), "fsgetpath");
+    CALL(CLOSE, file.value, 0, 0, 0);
+    CALL(UNLINK, path, 0, 0, 0);
+
+    for (int i = 0; i < 3; ++i) {
+        Result child = CALL(FORK, 0, 0, 0, 0);
+        check(!child.failed, "fork");
+        if (child.second) {
+            char *const arguments[] = {argv[0], "a new program", 0};
+            if (i) CALL(EXECVE, argv[0], arguments, 0, 0);
+            CALL(EXIT, 7, 0, 0, 0);
+        }
+        int status = 0;
+        Result ended = CALL(WAIT4, child.value, &status, 0, 0);
+        check(!ended.failed && ended.value == child.value && status == (i ? 9 : 7) << 8, "wait4");
+    }
+    threads();
+    say(failures ? "darwin-calls: failed\n" : "darwin-calls: ok\n");
+    CALL(EXIT, failures ? 1 : 0, 0, 0, 0);
+}
+
+__asm__(".globl _start\n_start:\n ldr x0, [sp]\n add x1, sp, #8\n b run\n");

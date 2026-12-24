@@ -25,22 +25,20 @@ static void attach_clock(LinuxAddressSpace *space, const KernelProgramPlaced *pl
     guest_vdso_clock_attach(&view, space->lock, placed->vdso, VDSO_VERSION);
 }
 
-static void install_darwin_commpage(LinuxAddressSpace *space) {
-    // XNU ARM64 user-readable commpages at 0x0000000fffff4000 (RO) and 0x0000000fffffc000 (16 KiB each).
-    // Populated purely from portable constants — no macOS host required.
+// XNU's user-readable commpages, of 16 KiB each, from portable constants alone: no macOS host needed.
+static int install_darwin_commpage(LinuxAddressSpace *space, const MmSpace *view) {
     enum { COMMPAGE_SIZE = 16384 };
-    static const uint64_t bases[2] = {
-        UINT64_C(0x0000000fffff4000),
-        UINT64_C(0x0000000fffffc000),
-    };
-    for (size_t i = 0; i < 2; ++i) {
-        void *mapped = mmap((void *)(uintptr_t)bases[i], COMMPAGE_SIZE, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (mapped == MAP_FAILED) continue;
-        kernel_darwin_commpage_fill((uint8_t *)mapped, COMMPAGE_SIZE, space->memory.page_size);
-        mprotect(mapped, COMMPAGE_SIZE, PROT_READ);
-        (void)mm_record_map(&space->memory, bases[i], COMMPAGE_SIZE, GUEST_READ);
+    static const uint64_t bases[] = {UINT64_C(0xfffff4000), UINT64_C(0xfffff8000), UINT64_C(0xfffffc000)};
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); ++i) {
+        const uint64_t map[6] = {bases[i], COMMPAGE_SIZE, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, UINT64_MAX, 0};
+        int64_t mapped = mm_map(view, map, NULL);
+        if (mapped < 0) return (int)mapped;
+        kernel_darwin_commpage_fill(guest_memory_data(&space->memory, bases[i]), COMMPAGE_SIZE, space->memory.page_size);
+        int error = mm_protect(view, bases[i], COMMPAGE_SIZE, PROT_READ);
+        if (error) return error;
     }
+    return 0;
 }
 
 // A Mach-O program: its commpages in place of a vDSO, and Darwin's initial stack.
@@ -48,9 +46,10 @@ static int install_darwin(LinuxAddressSpace *space, Instance *instance, KernelPr
     const KernelExec *exec = &program->exec;
     MmSpace view = linux_memory_view(space);
     KernelProgramPlaced placed;
-    int error = kernel_program_place_images(&view, instance, program, &placed);
+    // First: in a guest window of 64 GiB the stack would otherwise be placed over the pages.
+    int error = install_darwin_commpage(space, &view);
     if (error) return error;
-    install_darwin_commpage(space);
+    if ((error = kernel_program_place_images(&view, instance, program, &placed))) return error;
     uint64_t random[4];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     uint64_t header = program->image.phdr.value ? program->image.phdr.value : program->image.regions[0].start.value;

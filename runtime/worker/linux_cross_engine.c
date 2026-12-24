@@ -209,7 +209,7 @@ static void share_take(void) {
     char file[sizeof(engine.cache_file)];
     memcpy(file, engine.cache_file, sizeof(file));
     engine.cache_file[0] = 0;
-    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, LINUX_BROKER_CACHE_AARCH64_GUESTS, file);
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, LINUX_BROKER_CACHE_CROSS, file);
     if (fd < 0 && errno != ENOENT) return;
     engine.cache_keeping = 1;
     if (fd >= 0) {
@@ -235,7 +235,7 @@ static void share_take(void) {
             munmap(image, (size_t)status.st_size);
         }
         (void)linux_broker_cache(rc == 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED,
-                                 LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
+                                 LINUX_BROKER_CACHE_CROSS, NULL);
         (void)close(fd);
     }
 }
@@ -255,14 +255,14 @@ void linux_cross_engine_keep(void) {
         ir_jit_share_stats(&engine.share, &pub, NULL, NULL, NULL);
         if (pub >= 8u || (pub > 0 && ir_jit_share_file_blocks(&engine.share) == 0)) {
             uint64_t started = jit_now_us();
-            uint64_t limit = linux_broker_cache_room(LINUX_BROKER_CACHE_AARCH64_GUESTS);
-            SaveFile file = {.fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL)};
+            uint64_t limit = linux_broker_cache_room(LINUX_BROKER_CACHE_CROSS);
+            SaveFile file = {.fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_CROSS, NULL)};
             int ok = (file.fd >= 0 && limit != 0 &&
                       ir_jit_share_save(&engine.share, &engine.build_id, limit, jit_fd_write, &file, &saved) == 0);
             if (file.fd >= 0) (void)close(file.fd);
             write_us = file.write_us;
             kept = linux_broker_cache(ok ? LINUX_BROKER_CACHE_KEEP : LINUX_BROKER_CACHE_DISCARD,
-                                      LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL) == 0 && ok;
+                                      LINUX_BROKER_CACHE_CROSS, NULL) == 0 && ok;
             save_us = jit_now_us() - started;
         }
     }

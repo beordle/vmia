@@ -214,10 +214,10 @@ typedef struct {
     // modify_ldt of `thread`'s address space (x86_shadow_modify_ldt): read up to `size` bytes of
     // the table into `bytes` (`desc` NULL), or write `desc`. Optional.
     int64_t (*modify_ldt)(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size);
+#endif
     // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
     void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
-                        const X86FileIdentity *file);
-#endif
+                        const ShadowFileIdentity *file);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;

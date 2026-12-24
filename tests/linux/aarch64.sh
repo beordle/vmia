@@ -118,6 +118,17 @@ expect threads 0 $run --root / "$out/threads_test"
 same threads
 has threads 'THREADS_AND_MM_OK sum=400000 threads=4'
 
+# A Darwin program (darwin_calls.c; refactor/48-personality.md, section 8), which no Linux host runs
+# natively: it checks itself. In the plain address space, then in a window, where the commpages and
+# the stack are both at the top.
+"$zig" cc -target aarch64-freestanding-none -mcpu=generic+pauth -O1 -ffreestanding -fno-stack-protector -nostdlib \
+    -static -Wall -Wextra -Werror -Wl,--image-base=0x100004000 -Wl,-z,max-page-size=16384 -Wl,-e,_start \
+    "$here/darwin_calls.c" -o "$out/darwin_calls.elf"
+python3 "$here/macho_static.py" "$out/darwin_calls.elf" "$out/darwin_calls"
+chmod +x "$out/darwin_calls"
+expect darwin-calls 0 $run --root / "$out/darwin_calls"
+expect darwin-calls-window 0 $run --debug window=chunked --debug window-fork=host --root / "$out/darwin_calls"
+
 # 32-bit ARM programs (arm32.c; refactor/58-aarch32.md), A32 and Thumb-2: they run in the cross engine,
 # an AArch64 program in the shadow engine, and each execs the other. Natively too, where the host's
 # CPU and kernel run 32-bit programs; many AArch64 servers' CPUs do not.

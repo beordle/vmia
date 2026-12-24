@@ -116,7 +116,8 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 
 core 的 Darwin personality（[48-personality.md](48-personality.md)）在 Linux worker 上由同一份代码运行，不按宿主架构分开：
 `host/linux/program.c` 的 `install_darwin`（commpage、Darwin 初始栈）和 `worker/linux_x86_64.c` 的 `linux_darwin_host`、
-`activate_program`、`darwin_arena`。Mach-O 只给 machine 是 AArch64 的进程（`prepare_program`）；x86-64 进程 `execve` 一个
+`linux_activate_program`、`darwin_arena`；commpage、线程、Mach 中继和它的暂停见 48-personality.md 第 8 节。`/dev/console` 只在进程
+成为 Darwin 进程后才有。Mach-O 只给 machine 是 AArch64 的进程（`prepare_program`）；x86-64 进程 `execve` 一个
 Mach-O 得到 `ENOEXEC`。两种宿主只差执行它的引擎：
 
 - AArch64 宿主：shadow 引擎。
@@ -141,6 +142,7 @@ Mach-O 得到 `ENOEXEC`。两种宿主只差执行它的引擎：
 
 **验证。** `tests/linux/darwin_bare.c`（检查 L 的 `irjit-darwin-bare`，x86-64 宿主）是一个不需要任何 macOS 文件的 Mach-O：
 系统调用与进位标志、fork 与 execve、信号帧、带标记地址、签名指针、`bsdthread_create`、AMX、半精度、点积和 `EOR3`。
+同一检查的 `irjit-darwin-calls` 在这里跑 AArch64 宿主也跑的 `darwin_calls.c`。
 半精度、DotProd 和 SHA3 另用 `tests/linux/cross_aarch64_simd.c` 的全部指令字核对过一次（让 Linux 程序也按 `darwin` 翻译的临时
 构建，对照 `qemu-aarch64 -cpu neoverse-n1` 和 `-cpu max`，8.2 版）：两边都执行的指令字中只差标量半精度定点 `FCVTZS` 的
 16 条，那里 qemu 把负结果符号扩展到了 32 位，架构要求高位为 0。`max` 有而这里没有的（RDM、FCMA、FHM、BF16、I8MM 等）得到

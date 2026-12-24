@@ -21,6 +21,10 @@ The first public development line. Everything below is new to users of this repo
   hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of
   macOS come from an installation of yours; none are distributed. Compiled shaders are kept in
   `$VMIA_HOME/cache/vk` (`runtime/refactor/06-hosts.md`, section 6.3.1).
+- The AArch64 Linux `vmia` shares translated code between an instance's processes and keeps it between
+  runs, as the x86-64 one does (`runtime/refactor/27-shared-translations.md`, section 17).
+- The AArch64 Linux `vmia` starts Mach-O programs' threads and child processes and maps their commpage
+  (`runtime/refactor/48-personality.md`, section 8). Only small static programs have been run there.
 - `vmia run --isa aarch64` (x86-64 Linux hosts): an x86-64 guest process may run AArch64 code on its
   own threads through the device `/dev/vmia-isa` (three requests: what runs, which AArch64 system
   calls the caller answers, and run from a register state until `hvc`, a forwarded call, a signal or

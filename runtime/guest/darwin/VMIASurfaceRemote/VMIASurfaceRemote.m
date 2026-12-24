@@ -10,6 +10,7 @@
 #import <IOKit/IOCFSerialize.h>
 #import <IOKit/IOCFUnserialize.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <mach/mach.h>
 #import <pthread.h>
 #import <stdint.h>
@@ -284,24 +285,31 @@ static VMIASurfaceRecord *create_surface_locked(NSDictionary *props) {
     if (alloc_size < computed_size) alloc_size = computed_size;
     if (alloc_size < 4096) alloc_size = 4096;
 
-    size_t page_sz = (size_t)getpagesize();
-    if (page_sz < 4096) page_sz = 16384;
+    int raw_pg = getpagesize();
+    size_t page_sz = (raw_pg >= 4096 && raw_pg <= 65536 && (raw_pg & (raw_pg - 1)) == 0)
+                         ? (size_t)raw_pg
+                         : 16384;
     size_t map_sz = align_up_size((size_t)alloc_size, page_sz);
 
     void *mem = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) {
-        fprintf(stderr, "VMIASurfaceRemote: mmap(%zu) failed\n", map_sz);
+        fprintf(stderr, "VMIASurfaceRemote: mmap(%zu) failed errno=%d raw_pg=%d alloc=%u w=%u h=%u\n",
+                map_sz, errno, raw_pg, alloc_size, width, height);
         return nil;
     }
 
     xpc_object_t shmem = xpc_shmem_create(mem, map_sz);
     if (!shmem) {
-        fprintf(stderr, "VMIASurfaceRemote: xpc_shmem_create(%zu) failed\n", map_sz);
+        fprintf(stderr, "VMIASurfaceRemote: xpc_shmem_create(%zu) failed raw_pg=%d\n", map_sz, raw_pg);
         munmap(mem, map_sz);
         return nil;
     }
 
     uint32_t sid = g_next_id++;
+    if (sid <= 10) {
+        fprintf(stderr, "VMIASurfaceRemote: created sid=%u %ux%u bpr=%u map=%zu raw_pg=%d\n",
+                sid, width, height, bpr, map_sz, raw_pg);
+    }
     rec->backing = mem;
     rec->backing_size = map_sz;
     rec.shmem = shmem;
