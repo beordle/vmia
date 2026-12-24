@@ -266,6 +266,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `tee` and `splice` between two pipes, `splice` from a pipe and to one take the pipes' own locks: beside a
+  reader or a writer in another process they could skip or repeat bytes. A read or a write of a pipe no
+  longer takes the lock all pipes of the instance share to ask for the pipe's capacity, and a pipe keeps
+  a page for its next message: four processes with pipes of their own at once take about 1.5 times as
+  long as one alone, where it was 2.2 (4 vCPUs).
 - The wasm32 musl SDK (`runtime/tools/build_guest_musl_sdk.py`) builds its `libc.a` from the whole
   upstream musl 1.2.5 release, not from the part of musl that Zig bundles: static programs that use
   `strcasecmp`, `strncasecmp`, `bzero`, `abs`, or `setjmp` and `longjmp`, link again. The SDK also builds
