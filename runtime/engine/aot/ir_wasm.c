@@ -572,7 +572,10 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 block->term.ic_target = region->key.start + cur_ic_target;
             if (!region_numbers[cur_region]) {
                 region_numbers[cur_region] = shadow_aot_writer_region(&writer, &region->key);
-                if (!region_numbers[cur_region]) {
+                if (!region_numbers[cur_region] ||
+                    (region->bytes && shadow_aot_writer_region_chunks(&writer, region_numbers[cur_region],
+                                                                      region->bytes,
+                                                                      (size_t)(region->key.end - region->key.start)))) {
                     failed = 1;
                     *why = "out of memory";
                     break;
@@ -669,7 +672,9 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     // so the runtime validates their mapping & SHA-256 before executing the image.
     for (size_t r = 0; !failed && r < region_count; ++r) {
         if (ro_used[r] && !region_numbers[r]) {
-            if (!shadow_aot_writer_region(&writer, &regions[r].key)) {
+            uint32_t rn = shadow_aot_writer_region(&writer, &regions[r].key);
+            if (!rn || (regions[r].bytes && shadow_aot_writer_region_chunks(&writer, rn, regions[r].bytes,
+                                                                            (size_t)(regions[r].key.end - regions[r].key.start)))) {
                 failed = 1;
                 *why = "out of memory";
             }

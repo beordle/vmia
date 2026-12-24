@@ -913,6 +913,7 @@ guest/ctl/vmia.c
 # Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md), built by tools/build_guest_wasm_sdk.sh.
 [guest-wasm32]
 guest/wasm32/libc.c
+guest/wasm32/musl-arch/pthread_getattr_np.c
 guest/wasm32/musl-arch/vmia_musl_bridge.c
 
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
