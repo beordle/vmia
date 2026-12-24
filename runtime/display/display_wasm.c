@@ -2,6 +2,7 @@
 // frame from the module's memory, where the client's buffer is (a memory object's bytes,
 // host/wasm/memory_object.h), during the import, as HostDisplayHal.win_present_argb allows.
 #include "display_wasm.h"
+#include "darwin_virtual_display.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -180,7 +181,13 @@ HostDisplayHal wasm_display_hal(void) {
 
 void wasm_display_attach(const HostDisplayCallbacks *callbacks) {
     display.attached = callbacks != NULL;
-    if (callbacks) display.callbacks = *callbacks;
+    if (callbacks) {
+        HostDisplayHal hal = wasm_display_hal();
+        darwin_virtual_display_attach(&hal);
+        darwin_virtual_display_wrap_callbacks(callbacks, &display.callbacks);
+    } else {
+        darwin_virtual_display_detach();
+    }
 }
 
 #define CALL(name, ...) \

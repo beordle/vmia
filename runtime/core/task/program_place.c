@@ -36,14 +36,14 @@ static int64_t place_vdso(const MmSpace *view, GuestMachine machine) {
     return error ? error : address;
 }
 
-int kernel_program_place(const MmSpace *view, struct Instance *instance, KernelProgram *program, const GuestCpuAux *cpu,
-                         const unsigned char random[16], KernelProgramPlaced *out) {
-    const KernelExec *exec = &program->exec;
+int kernel_program_place_images(const MmSpace *view, struct Instance *instance, KernelProgram *program,
+                                KernelProgramPlaced *out) {
     ElfImage *image = &program->image;
     const uint64_t mask = view->memory->page_size - 1;
     *out = (KernelProgramPlaced){.machine = image->machine};
     int64_t stack = place_stack(view, image->machine);
     if (stack < 0) return (int)stack;
+    out->stack.value = (uint64_t)stack;
 
     // A position-independent program goes where the layout puts one, with the heap growing above it.
     KernelImageFile file = kernel_program_image(program);
@@ -55,19 +55,26 @@ int kernel_program_place(const MmSpace *view, struct Instance *instance, KernelP
     out->entry = image->entry;
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
-    GuestAddress interpreter_base = {0};
     if (image->interpreter) {
         KernelImageFile interpreter = kernel_program_interpreter_image(program);
         bias = kernel_image_load(view, instance, &interpreter, &program->interpreter, 0, 0);
         if (bias < 0) return (int)bias;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)bias;
+        out->interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)bias;
         out->entry = program->interpreter.entry;
     }
+    return 0;
+}
 
+int kernel_program_place(const MmSpace *view, struct Instance *instance, KernelProgram *program, const GuestCpuAux *cpu,
+                         const unsigned char random[16], KernelProgramPlaced *out) {
+    const KernelExec *exec = &program->exec;
+    const ElfImage *image = &program->image;
+    int placed = kernel_program_place_images(view, instance, program, out);
+    if (placed) return placed;
     int64_t vdso = place_vdso(view, image->machine);
     if (vdso < 0) return (int)vdso;
     out->vdso.value = (uint64_t)vdso;
-    if (guest_initial_stack(image, view->memory, guest_memory_data(view->memory, (uint64_t)stack), interpreter_base,
+    if (guest_initial_stack(image, view->memory, guest_memory_data(view->memory, out->stack.value), out->interpreter_base,
                             out->vdso, cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &out->sp))
         return -LINUX_E2BIG;

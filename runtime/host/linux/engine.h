@@ -129,7 +129,10 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp, vdso;
-    GuestMachine machine; // the file's: an IA-32 program starts in compatibility mode (refactor/57-ia32.md)
+    int darwin_macho;
+    // The program's machine: an IA-32 one starts in compatibility mode (refactor/57-ia32.md), an
+    // AArch32 one in AArch32 (58-aarch32.md); GUEST_X86_64 or GUEST_AARCH64 otherwise.
+    GuestMachine machine;
 } LinuxProgram;
 
 // The engine of one guest address space (LinuxEngine.open): what it made of the code in that
@@ -218,6 +221,9 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+#if defined(__aarch64__)
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls);
+#endif
 #if !defined(__aarch64__)
 // The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
 // x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that

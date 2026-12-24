@@ -97,6 +97,12 @@ typedef struct {
     void (*on_configure)(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing);
     void (*on_close)(void *ctx, uint32_t win_id);
     void (*on_clipboard_changed)(void *ctx);
+    // Optional virtual trackpad gestures & phased precise scrolling (macOS/touchpad hosts).
+    void (*on_scroll_phase)(void *ctx, uint32_t win_id, double dx, double dy,
+                            uint32_t phase, uint32_t momentum_phase, uint32_t time_ms);
+    void (*on_gesture_magnify)(void *ctx, uint32_t win_id, double magnification, uint32_t phase, uint32_t time_ms);
+    void (*on_gesture_rotate)(void *ctx, uint32_t win_id, double rotation, uint32_t phase, uint32_t time_ms);
+    void (*on_gesture_smart_magnify)(void *ctx, uint32_t win_id, uint32_t time_ms);
     // Optional: deliver a host file drop (text/uri-list, CRLF-separated) via wl_data_device DnD.
     void (*on_drop_files)(void *ctx, uint32_t win_id, double x, double y, const char *uri_list);
     // Optional: notify all clients of a host display DPI/scale or screen-size change.

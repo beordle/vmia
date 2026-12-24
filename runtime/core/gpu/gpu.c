@@ -13,6 +13,12 @@ void kernel_gpu_context_init(KernelGpuContext *ctx, const KernelGpuBackend *back
     if (backend && backend->context_create) ctx->backend_ctx = backend->context_create();
 }
 
+void kernel_gpu_flush(KernelGpuContext *ctx) {
+    if (!ctx || !ctx->backend || !ctx->backend->wait_fence || !ctx->backend_ctx) return;
+    uint64_t fence = __atomic_load_n(&ctx->last_submitted_fence, __ATOMIC_ACQUIRE);
+    if (fence) (void)ctx->backend->wait_fence(ctx->backend_ctx, fence);
+}
+
 void kernel_gpu_context_destroy(KernelGpuContext *ctx) {
     if (!ctx) return;
     if (ctx->backend && ctx->backend->wait_fence && ctx->backend_ctx && ctx->next_fence > 1)
@@ -125,14 +131,20 @@ static uint32_t alloc_handle(KernelGpuContext *ctx, uint32_t kind, uint64_t size
         ctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
         if (!ctx->objects) return 0;
         ctx->capacity = VMIA_GPU_MAX_HANDLES;
+        ctx->next_handle = 1;
     }
-    for (uint32_t i = 1; i < ctx->capacity; ++i) {
+    uint32_t start = ctx->next_handle;
+    if (start == 0 || start >= ctx->capacity) start = 1;
+    for (uint32_t n = 0; n < ctx->capacity - 1; ++n) {
+        uint32_t i = start + n;
+        if (i >= ctx->capacity) i -= (ctx->capacity - 1);
         if (ctx->objects[i].kind == VMIA_GPU_OBJ_NONE) {
             ctx->objects[i] = (KernelGpuObject){
                 .kind = kind,
                 .size = size,
                 .backend_obj = backend_obj,
             };
+            ctx->next_handle = (i + 1 < ctx->capacity) ? (i + 1) : 1;
             return i;
         }
     }
@@ -450,6 +462,7 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
         if (ctx->backend && ctx->backend->submit && ctx->backend_ctx) {
             int err = ctx->backend->submit(ctx->backend_ctx, ctx, cmd_bytes, cmd_len, &fence);
             if (err) return err;
+            __atomic_store_n(&ctx->last_submitted_fence, fence, __ATOMIC_RELEASE);
         } else {
             ctx->completed_fence = fence;
         }

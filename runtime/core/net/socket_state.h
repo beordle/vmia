@@ -183,6 +183,8 @@ int64_t kernel_udp_read(struct Instance *instance, KernelObjectId id, KernelSock
                         void *bytes, size_t capacity, int peek, KernelTimespec *arrival);
 int kernel_udp_pending(struct Instance *instance, KernelObjectId id);
 void kernel_udp_reap(struct Instance *instance);
+// Reap a single dead socket state slot in O(1) when its open description closes.
+void kernel_socket_state_reap_one(struct Instance *instance, KernelObjectId id);
 
 // A published port's listener has two sources (refactor/38-loopback.md, section 6): its host socket,
 // which the readiness relay watches, and its endpoint of the instance's transport. A connection of

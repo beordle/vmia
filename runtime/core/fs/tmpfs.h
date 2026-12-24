@@ -68,6 +68,7 @@ enum {
     // share them.
     KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
     KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
+    KERNEL_TMPFS_HASH_BUCKETS = (KERNEL_TMPFS_ENTRIES >= 4096 ? 4096 : 64),
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
@@ -90,6 +91,8 @@ typedef struct {
     uint32_t mount;          // its mount (index + 1)
     uint32_t generation;     // moves when the record is freed: a directory handle of the old node is stale
     uint32_t first, last;    // a directory's entries, in the order of their cookies
+    uint32_t entry_count;    // number of linked entries in this directory
+    uint32_t dir_version;    // bumped on entry_append/entry_remove to validate getdents64 cursors
     uint32_t entry;          // a directory's entry, or a memfd's detached label
     uint32_t subdirectories;
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
@@ -121,6 +124,9 @@ typedef struct {
     uint32_t node;     // what it names while linked; 0 after
     uint32_t dir;      // the directory it is in, or was last in, which it holds
     uint32_t next;     // the next entry of the directory
+    uint32_t prev;     // the previous entry of the directory (O(1) entry_remove)
+    uint32_t hash_next; // next entry in store->entry_hash bucket
+    uint32_t name_hash; // cached FNV-1a hash of (dir, name)
     uint32_t refcount; // held while linked, by open files, by the directory it names
     uint32_t linked;
     uint32_t next_free;
@@ -145,6 +151,9 @@ typedef struct {
 
 typedef struct {
     int64_t offset;
+    int64_t dir_cursor_offset; // offset when dir_cursor was saved
+    uint32_t dir_cursor;       // cached entry index for getdents64 (UINT32_MAX = EOF, 0 = none)
+    uint32_t dir_version;      // node->dir_version when dir_cursor was saved
     unsigned flags;
 } KernelTmpFileState;
 
@@ -192,6 +201,7 @@ typedef struct KernelTmpStore {
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
+    uint32_t entry_hash[KERNEL_TMPFS_HASH_BUCKETS];
     KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
     KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
     KernelAshmemRange ashmem_ranges[KERNEL_ASHMEM_RANGES];

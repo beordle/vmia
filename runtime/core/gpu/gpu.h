@@ -861,7 +861,9 @@ struct KernelGpuContext {
     void *backend_ctx;
     KernelGpuObject *objects;
     uint32_t capacity;
+    uint32_t next_handle;
     uint64_t next_fence;
+    uint64_t last_submitted_fence;
     uint64_t completed_fence;
     KernelGpuTraceRing *trace;
 };
@@ -879,6 +881,7 @@ typedef struct {
 
 void kernel_gpu_context_init(KernelGpuContext *ctx, const KernelGpuBackend *backend);
 void kernel_gpu_context_destroy(KernelGpuContext *ctx);
+void kernel_gpu_flush(KernelGpuContext *ctx);
 void *kernel_gpu_lookup(const KernelGpuContext *ctx, uint32_t handle, uint32_t expected_kind);
 const char *kernel_gpu_op_name(uint32_t op);
 size_t kernel_gpu_trace_format(const KernelGpuContext *ctx, uint64_t now_ns, char *buf, size_t cap,
@@ -889,5 +892,8 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
                         const void *in_struct, size_t in_struct_size,
                         uint64_t *out_scalars, uint32_t *out_scalar_count,
                         void *out_struct, size_t *out_struct_size);
+
+// Portable software KernelGpuBackend (core/gpu/gpu_soft.c): pure standard C, zero host OS deps.
+extern const KernelGpuBackend kernel_gpu_soft_backend;
 
 #endif

@@ -1,4 +1,5 @@
 #include "core/task/darwin_surface.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/linux_errno.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -15,6 +16,7 @@ typedef struct DarwinSurface {
     uint32_t connection, read_locks, write_locks;
     DarwinSurfaceLayout layout;
     uint32_t users, pending_unmaps;
+    uint32_t last_presented_seed;
     uint32_t host_id;
     void *host_ref;
     int (*copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height, uint32_t dst_stride);
@@ -54,6 +56,11 @@ KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t 
     return surface && surface->users ? surface->object : (KernelObjectId){0};
 }
 
+uint32_t kernel_darwin_surface_window_id(const DarwinAbiState *state, uint32_t connection, uint32_t id) {
+    const DarwinSurface *surface = find_surface(state, connection, id);
+    return surface ? surface->layout.window_id : 0;
+}
+
 // A send right may outlive the creator's mapping. Read the original layout from
 // the backing's private metadata page, never from the guest's control page.
 int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, KernelObjectId object,
@@ -63,11 +70,28 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     if (!darwin->service_surface) return DARWIN_KERN_INVALID_ARGUMENT;
     // Fast path: when the surface is still mapped in this process, read directly from its guest
     // span without fetch_handle + host_memory_map + host_memory_unmap (avoids per-frame TLB shootdowns).
-    for (const DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
+    // Pin s->users and drop abi_lock across service_surface() so the 16 MiB host IOSurface copy
+    // and IOKit RPC do not stall other threads waiting on abi_lock.
+    for (DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
         if (s->users && kernel_object_same(object, s->object)) {
             if (!s->host_id && s->layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
                 const void *span = guest_memory_span(task->process->memory, s->mapping + page, s->layout.size);
-                if (span) return darwin->service_surface(&s->layout, span, endpoint);
+                if (span) {
+                    DarwinSurfaceLayout layout = s->layout;
+                    uint32_t conn = s->connection, sid = surface_id(s);
+                    ++s->users;
+                    kernel_darwin_wait_unlock(task, darwin);
+                    kernel_gpu_flush(&task->process->darwin.gpu);
+                    int result = darwin->service_surface(&layout, span, endpoint);
+                    kernel_darwin_wait_lock(task, darwin);
+                    DarwinSurface *cur = find_surface(&task->process->darwin, conn, sid);
+                    if (cur && cur->users) {
+                        --cur->users;
+                        if (!cur->users && cur->pending_unmaps)
+                            (void)kernel_darwin_surface_drop(task, conn, sid);
+                    }
+                    return result;
+                }
             }
             break;
         }
@@ -84,8 +108,12 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     DarwinSurfaceMeta meta = *(const DarwinSurfaceMeta *)view;
     int result = DARWIN_KERN_NOT_SUPPORTED;
     if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page &&
-        meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES)
+        meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        kernel_darwin_wait_unlock(task, darwin);
+        kernel_gpu_flush(&task->process->darwin.gpu);
         result = darwin->service_surface(&meta.layout, view + 2 * page, endpoint);
+        kernel_darwin_wait_lock(task, darwin);
+    }
     host_memory_unmap(view, key.key[1]);
     return result;
 }
@@ -252,6 +280,17 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         kernel_objects_unlisted(memory, backing.object);
         kernel_instance_reap_darwin_backings(instance);
+    } else if (layout->window_id) {
+        if (layout->scale >= 1 && layout->scale <= 3 &&
+            layout->width >= layout->scale && layout->height >= layout->scale) {
+            kernel_darwin_windowserver_set_window_logical_size(
+                layout->window_id, layout->width / layout->scale, layout->height / layout->scale);
+        }
+        kernel_darwin_windowserver_set_window_origin(layout->window_id, layout->screen_x, layout->screen_y);
+        if (layout->popup_parent_wid) {
+            kernel_darwin_windowserver_set_popup(layout->window_id, layout->popup_parent_wid,
+                                                 layout->popup_x, layout->popup_y);
+        }
     }
     return status;
 }
@@ -447,14 +486,21 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
 static uint32_t reclaim(KernelTask *task, const DarwinSurface *surface) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t end = surface->mapping + surface->length;
-    for (size_t i = 0; i < memory->region_count;) {
-        const GuestRegion *region = guest_region_at(memory, i++);
-        uint64_t start = region->start.value;
-        if (start < surface->mapping || start >= end || region->offset != memory->page_size + start - surface->mapping ||
-            !kernel_object_same(region->object, surface->object)) continue;
-        uint64_t size = region->size < end - start ? region->size : end - start;
-        if (unmap_surface_range(task, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
-        i = 0; // The MM may have compacted or reallocated the region list.
+    uint64_t cursor = surface->mapping;
+    GuestRegion region;
+    while (cursor < end && mm_region_at_or_after(memory, cursor, &region)) {
+        uint64_t start = region.start.value;
+        if (start >= end) break;
+        if (start >= surface->mapping && region.offset == memory->page_size + start - surface->mapping &&
+            kernel_object_same(region.object, surface->object)) {
+            uint64_t size = region.size < end - start ? region.size : end - start;
+            if (unmap_surface_range(task, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
+            cursor = start + size;
+        } else {
+            uint64_t next = start + region.size;
+            if (next <= cursor) break;
+            cursor = next;
+        }
     }
     return 0;
 }
@@ -470,10 +516,24 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint3
         uint32_t status = reclaim(task, surface);
         if (status) return status;
         *entry = surface->next;
+        uint32_t dropped_wid = surface->layout.window_id;
         if (surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
         kernel_object_receipt_drop(task->process->memory->objects, surface->object);
         free(surface);
         kernel_instance_reap_darwin_backings(task->process->instance);
+        if (dropped_wid) {
+            int still_referenced = 0;
+            for (const DarwinSurface *other = task->process->darwin.surfaces; other; other = other->next) {
+                if (other->layout.window_id == dropped_wid) {
+                    still_referenced = 1;
+                    break;
+                }
+            }
+            if (!still_referenced) {
+                darwin_windowserver_unregister_window(dropped_wid);
+                kernel_darwin_windowserver_notify_destroy(dropped_wid);
+            }
+        }
         if (id) return 0;
     }
     return id ? DARWIN_IO_RETURN_NOT_FOUND : 0;
@@ -532,8 +592,66 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
     uint32_t seed = locking && !read_only ? atomic_fetch_add(shared_seed, 1) + 1 : atomic_load(shared_seed);
     if (guest_copy_out(memory, args[4], &seed, sizeof(seed))) return DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (locking) ++*locks;
-    else --*locks;
+    else {
+        --*locks;
+        if (!read_only && *locks == 0 &&
+            surface->layout.bytes_per_element == 4 &&
+            surface->layout.pixel_format == UINT32_C(0x42475241)) {
+            kernel_darwin_windowserver_present_window(
+                memory, surface->layout.window_id, id, surface->layout.width, surface->layout.height,
+                surface->layout.bytes_per_row, surface->layout.pixel_format,
+                surface->mapping + memory->page_size, surface->layout.size);
+        }
+    }
     return 0;
+}
+
+int kernel_darwin_surface_present_object_for_window(KernelTask *task, KernelObjectId object, uint32_t window_id) {
+    kernel_gpu_flush(&task->process->darwin.gpu);
+    const DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
+        if (!kernel_object_same(object, s->object)) continue;
+        uint32_t eff_wid = s->layout.window_id ? s->layout.window_id : window_id;
+        kernel_darwin_windowserver_present_window(
+            memory, eff_wid, surface_id(s), s->layout.width, s->layout.height,
+            s->layout.bytes_per_row, s->layout.pixel_format,
+            s->mapping + memory->page_size, s->layout.size);
+        return 0;
+    }
+    return -1;
+}
+
+int kernel_darwin_surface_present_object(KernelTask *task, KernelObjectId object) {
+    return kernel_darwin_surface_present_object_for_window(task, object, 0);
+}
+
+int kernel_darwin_surface_present_dirty(KernelTask *task, uint32_t window_id) {
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    if (!state->surfaces) return 0;
+    kernel_gpu_flush(&state->gpu);
+    int presented = 0;
+    for (DarwinSurface *s = state->surfaces; s; s = s->next) {
+        // Compositor-owned surfaces carry an explicit VMIAWindowID and present directly
+        // on IOSurfaceUnlock; skip them here so CARenderServer commits for other windows
+        // never cross-contaminate or duplicate frames.
+        if (s->layout.window_id) continue;
+        if (!s->users || s->layout.width < 64 || s->layout.height < 64) continue;
+        if (s->layout.pixel_format != 0x42475241u && s->layout.pixel_format != 0x42475258u &&
+            s->layout.pixel_format != 0x52474241u) continue;
+        uint32_t seed = 0;
+        (void)guest_copy_in(memory, s->mapping + SEED_OFFSET, &seed, sizeof(seed));
+        if (seed != s->last_presented_seed || s->last_presented_seed == 0) {
+            s->last_presented_seed = seed ? seed : 1u;
+            kernel_darwin_windowserver_present_window(
+                memory, window_id, surface_id(s), s->layout.width, s->layout.height,
+                s->layout.bytes_per_row, s->layout.pixel_format,
+                s->mapping + memory->page_size, s->layout.size);
+            ++presented;
+        }
+    }
+    return presented;
 }
 
 void kernel_darwin_surface_forget(DarwinAbiState *state, int release) {

@@ -842,6 +842,106 @@ static void test_debug_options(void) {
     CHECK_EQ(n, UINT64_MAX);
 }
 
+static void test_boot_darwin(void) {
+    // Unified CLI: `boot-darwin`, `run --boot`, and `run --root DIR /sbin/launchd` all produce
+    // the exact same VMIA_RUN + RunSpec.boot_darwin specification.
+    Line line = parse("boot-darwin", "/tmp/macroot", "--upper", "/tmp/up", "--control", "/tmp/ctl.sock",
+                      "--unsandboxed", "--record", "/tmp/boot.rec", "--record-full", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(line.command.spec.boot_darwin);
+    CHECK_EQ(line.command.spec.root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(line.command.spec.root.host, "/tmp/macroot");
+    CHECK_STR(line.command.spec.upper, "/tmp/up");
+    CHECK_STR(line.command.spec.control_socket, "/tmp/ctl.sock");
+    CHECK(line.command.spec.unsafe);
+    CHECK_STR(line.command.spec.record, "/tmp/boot.rec");
+    CHECK_EQ(line.command.spec.record_full, 1);
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    if (line.command.spec.argv.count == 1) CHECK_STR(line.command.spec.argv.items[0], "/sbin/launchd");
+    done(&line);
+
+    line = parse("boot-darwin", "/tmp/macroot", "--restore", "/tmp/snap.vmia", "--lazy", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(line.command.spec.boot_darwin && line.command.spec.restore_lazy);
+    CHECK_STR(line.command.spec.restore, "/tmp/snap.vmia");
+    CHECK_EQ(line.command.spec.argv.count, 0);
+    done(&line);
+
+    line = parse("run", "--boot", "--root", "/tmp/macroot", "--upper", "/tmp/up", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.boot_darwin);
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    if (line.command.spec.argv.count == 1) CHECK_STR(line.command.spec.argv.items[0], "/sbin/launchd");
+    done(&line);
+
+    line = parse("run", "--root", "/tmp/macroot", "/sbin/launchd", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.boot_darwin);
+    done(&line);
+
+    // Host without boot_darwin rejects cleanly via run_spec_check.
+    static const char *const no_sb[] = {"none", NULL};
+    const RunHost linux_host = {.platform = "linux/arm64", .sandboxes = no_sb};
+    char msg[256];
+    line = parse("boot-darwin", "/tmp/macroot", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(run_spec_check(&line.command.spec, &linux_host, msg, sizeof(msg)), -1);
+    CHECK(strstr(msg, "boot-darwin") != NULL);
+    done(&line);
+
+    // Unified snapshot / snapshot-darwin, exec / exec-darwin, stop / stop-darwin, inspect, trace-darwin.
+    line = parse("snapshot-darwin", "/tmp/ctl.sock", "/tmp/out.vmia", "--stop", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
+    CHECK(line.command.exit_after);
+    CHECK_STR(line.command.output, "/tmp/out.vmia");
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    done(&line);
+
+    line = parse("snapshot", "--stop", "/tmp/ctl.sock", "/tmp/out.vmia", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
+    CHECK(line.command.exit_after);
+    done(&line);
+
+    line = parse("exec-darwin", "/tmp/ctl.sock", "--user", "501:20", "/bin/echo", "hi", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_EXEC);
+    CHECK_STR(line.command.spec.user, "501:20");
+    CHECK(line.command.spec.interactive && line.command.spec.allow_setuid);
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    CHECK_EQ(line.command.spec.argv.count, 2);
+    if (line.command.spec.argv.count == 2) CHECK_STR(line.command.spec.argv.items[0], "/bin/echo");
+    done(&line);
+
+    line = parse("stop-darwin", "/tmp/ctl.sock", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_STOP);
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    done(&line);
+
+    line = parse("inspect-darwin", "--crashes", "--dir", "/tmp/diag", "WindowServer", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_INSPECT);
+    CHECK_EQ(line.command.rest.count, 4);
+    done(&line);
+
+    line = parse("inspect", "--crashes", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_INSPECT);
+    done(&line);
+
+    line = parse("trace-darwin", "--help", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_TRACE_DARWIN);
+    done(&line);
+}
+
 int main(void) {
     test_shell();
     test_default_environment();
@@ -856,5 +956,6 @@ int main(void) {
     test_instances();
     test_compile_and_others();
     test_debug_options();
+    test_boot_darwin();
     return check_result();
 }

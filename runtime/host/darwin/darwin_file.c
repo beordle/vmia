@@ -37,6 +37,7 @@ typedef struct {
     int write_end;
     unsigned path_flags;  // the open flags of an O_PATH file, which Darwin lacks; 0 for others
     unsigned serial;      // guest serial port, 0 for other files
+    uint8_t seal_state;   // 0 = unchecked, 1 = not a memfd (no fstat/fgetxattr needed), 2 = memfd
 } DarwinFile;
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
@@ -236,11 +237,28 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned fla
     return host_file_ops.read(inner(object), buffer, length, flags);
 }
 
+// Cached per-DarwinFile wrapper around may_write: regular files that are not memfds never
+// acquire user.vmia.seals later, so avoid fstat() + fgetxattr() on every write/pwrite.
+static int may_write_file(DarwinFile *file, int64_t offset, size_t length) {
+    uint8_t state = __atomic_load_n(&file->seal_state, __ATOMIC_RELAXED);
+    if (state == 1) return 0;
+    int fd = host_fd(file);
+    if (state == 0) {
+        const SealEntry *entry = memfd_of(fd);
+        if (!entry) {
+            __atomic_store_n(&file->seal_state, 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        __atomic_store_n(&file->seal_state, 2, __ATOMIC_RELAXED);
+    }
+    return may_write(fd, offset, length);
+}
+
 static int64_t file_write(void *object, const void *buffer, size_t length, unsigned flags) {
     DarwinFile *file = object;
     if (file->path_flags) return -LINUX_EBADF;
     if (file->kind == GUEST_FILE_NATIVE) {
-        int error = may_write(host_fd(file), -1, length);
+        int error = may_write_file(file, -1, length);
         if (error) return error;
     }
     int64_t result = host_file_ops.write(file->file.metadata, buffer, length, flags);
@@ -254,14 +272,40 @@ static int64_t file_pread(void *object, void *buffer, size_t length, int64_t off
     return host_file_ops.pread(inner(object), buffer, length, offset);
 }
 
+static int file_read_held(void *object, void *buffer, size_t length, int64_t offset, int64_t *result) {
+    if (path_only(object)) {
+        *result = -LINUX_EBADF;
+        return 1;
+    }
+    return host_file_ops.read_held(inner(object), buffer, length, offset, result);
+}
+
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
     DarwinFile *file = object;
     if (file->path_flags) return -LINUX_EBADF;
     if (file->kind == GUEST_FILE_NATIVE) {
-        int error = may_write(host_fd(file), offset, length);
+        int error = may_write_file(file, offset, length);
         if (error) return error;
     }
     return host_file_ops.pwrite(file->file.metadata, buffer, length, offset);
+}
+
+static int file_write_held(void *object, const void *buffer, size_t length, int64_t offset, int64_t *result) {
+    DarwinFile *file = object;
+    if (file->path_flags) {
+        *result = -LINUX_EBADF;
+        return 1;
+    }
+    if (file->kind == GUEST_FILE_NATIVE) {
+        int error = may_write_file(file, offset, length);
+        if (error) {
+            *result = error;
+            return 1;
+        }
+    }
+    int ok = host_file_ops.write_held(file->file.metadata, buffer, length, offset, result);
+    if (ok && *result == -LINUX_EPIPE && host.broken_pipe) host.broken_pipe();
+    return ok;
 }
 
 // A directory's entries, which the launcher lists (proxy_fs.h): offsets are positions in the
@@ -490,7 +534,9 @@ const KernelFileOps darwin_file_ops = {
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
+    .read_held = file_read_held,
     .pwrite = file_pwrite,
+    .write_held = file_write_held,
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
@@ -621,6 +667,13 @@ const KernelSnapshotFileKind *darwin_snapshot_files(size_t *count) {
 }
 
 int darwin_native_file(int fd, GuestFdResource *out) { return wrap(fd, NULL, GUEST_FILE_NATIVE, out); }
+
+int darwin_proxy_regular_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out) {
+    int error = wrap(fd, owner, GUEST_FILE_NATIVE, out);
+    if (!error && (kflags & KOPEN_PATH))
+        ((DarwinFile *)out->metadata)->path_flags = (unsigned)(kflags & ~KOPEN_CLOEXEC);
+    return error;
+}
 
 int darwin_proxy_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out) {
     struct stat status;

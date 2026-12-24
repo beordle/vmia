@@ -153,4 +153,12 @@ extern const DebugOptionInfo *const instance_debug_options[];
 // "tcp://127.0.0.1:19421") until the target finishes or disconnects. Returns 0 or negative errno.
 int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity);
 
+// Direct control-socket operations (when a command targets an explicit socket path containing '/',
+// such as a booted Darwin instance's --control socket), plus `vmia inspect` and `vmia trace-darwin`.
+int instance_control_request(const char *socket_path, const char *command, const char *file,
+                             char *message, size_t capacity);
+int instance_control_exec(const char *socket_path, const RunSpec *spec);
+int instance_inspect(const RunStrings *args);
+int instance_trace_darwin(const RunStrings *args);
+
 #endif

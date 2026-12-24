@@ -64,36 +64,74 @@ static void fill(const KernelDnsMap *map, const KernelDnsMapSlot *slot, KernelDn
                                                  : (KernelNetAddress){{0}};
 }
 
-static KernelDnsMapSlot *by_name(KernelDnsMap *map, const char *name) {
-    for (size_t i = 0; i < KERNEL_DNS_MAP_SLOTS; ++i)
-        if (map->slots[i].index && !strcmp(map->slots[i].name, name)) return &map->slots[i];
-    return NULL;
+_Static_assert((KERNEL_DNS_MAP_BUCKETS & (KERNEL_DNS_MAP_BUCKETS - 1)) == 0,
+               "KERNEL_DNS_MAP_BUCKETS must be a power of two");
+_Static_assert(KERNEL_DNS_MAP_SLOTS < 65535, "1-based uint16_t slot indices");
+
+static uint32_t hash_name(const char *name) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        h = (h ^ *p) * 16777619u;
+    return h & (KERNEL_DNS_MAP_BUCKETS - 1u);
 }
 
-static KernelDnsMapSlot *by_index(KernelDnsMap *map, uint32_t index) {
-    for (size_t i = 0; index && i < KERNEL_DNS_MAP_SLOTS; ++i)
-        if (map->slots[i].index == index) return &map->slots[i];
-    return NULL;
+static uint32_t hash_index(uint32_t index) {
+    return (index * 2654435761u) & (KERNEL_DNS_MAP_BUCKETS - 1u);
 }
 
-static void touch(KernelDnsMap *map, KernelDnsMapSlot *slot) {
-    slot->used = ++map->clock;
-    if (!map->clock) { // the clock went round: start the ages over, keeping their order roughly
-        for (size_t i = 0; i < KERNEL_DNS_MAP_SLOTS; ++i) map->slots[i].used >>= 16;
-        map->clock = 1u << 16;
-        slot->used = map->clock;
+static uint16_t by_name(const KernelDnsMap *map, const char *name) {
+    for (uint16_t id = map->name_buckets[hash_name(name)]; id; id = map->slots[id - 1u].name_next)
+        if (!strcmp(map->slots[id - 1u].name, name)) return id;
+    return 0;
+}
+
+static uint16_t by_index(const KernelDnsMap *map, uint32_t index) {
+    if (!index) return 0;
+    for (uint16_t id = map->idx_buckets[hash_index(index)]; id; id = map->slots[id - 1u].idx_next)
+        if (map->slots[id - 1u].index == index) return id;
+    return 0;
+}
+
+static void name_link(KernelDnsMap *map, uint16_t id) {
+    uint32_t b = hash_name(map->slots[id - 1u].name);
+    map->slots[id - 1u].name_next = map->name_buckets[b];
+    map->name_buckets[b] = id;
+}
+
+static void name_unlink(KernelDnsMap *map, uint16_t id) {
+    uint32_t b = hash_name(map->slots[id - 1u].name);
+    uint16_t *link = &map->name_buckets[b];
+    while (*link) {
+        if (*link == id) {
+            *link = map->slots[id - 1u].name_next;
+            map->slots[id - 1u].name_next = 0;
+            return;
+        }
+        link = &map->slots[*link - 1u].name_next;
     }
 }
 
-// A slot for a new name: a free one, else the one used longest ago, which gives its index up.
-static KernelDnsMapSlot *take_slot(KernelDnsMap *map, size_t held) {
-    KernelDnsMapSlot *oldest = NULL;
-    for (size_t i = 0; i < KERNEL_DNS_MAP_SLOTS; ++i) {
-        KernelDnsMapSlot *slot = &map->slots[i];
-        if (!slot->index && held < capacity(map)) return slot;
-        if (slot->index && (!oldest || slot->used < oldest->used)) oldest = slot;
+static void idx_link(KernelDnsMap *map, uint16_t id) {
+    uint32_t b = hash_index(map->slots[id - 1u].index);
+    map->slots[id - 1u].idx_next = map->idx_buckets[b];
+    map->idx_buckets[b] = id;
+}
+
+static void lru_touch(KernelDnsMap *map, uint16_t id) {
+    if (map->lru_tail == id) return;
+    KernelDnsMapSlot *slot = &map->slots[id - 1u];
+    uint16_t prev = slot->lru_prev, next = slot->lru_next;
+    if (prev || next || map->lru_head == id) {
+        if (prev) map->slots[prev - 1u].lru_next = next;
+        else map->lru_head = next;
+        if (next) map->slots[next - 1u].lru_prev = prev;
+        else map->lru_tail = prev;
     }
-    return oldest;
+    slot->lru_prev = map->lru_tail;
+    slot->lru_next = 0;
+    if (map->lru_tail) map->slots[map->lru_tail - 1u].lru_next = id;
+    else map->lru_head = id;
+    map->lru_tail = id;
 }
 
 static int64_t allocate(KernelDnsMap *map, KernelDnsMapping *mapping) {
@@ -102,25 +140,34 @@ static int64_t allocate(KernelDnsMap *map, KernelDnsMapping *mapping) {
     size_t length = strnlen(mapping->name, KERNEL_DNS_TEXT_MAX);
     for (size_t i = 0; i < length; ++i) name[i] = (char)tolower((unsigned char)mapping->name[i]);
     name[length] = 0;
-    KernelDnsMapSlot *slot = by_name(map, name);
-    if (!slot) {
-        size_t held = 0;
-        for (size_t i = 0; i < KERNEL_DNS_MAP_SLOTS; ++i) held += map->slots[i].index != 0;
-        if (!(slot = take_slot(map, held))) return -LINUX_ENOSPC; // a pool with no address to give
-        if (!slot->index) {
+    uint16_t id = by_name(map, name);
+    if (!id) {
+        uint32_t limit = capacity(map);
+        if (!limit) return -LINUX_ENOSPC;
+        if (map->held < limit && map->held < KERNEL_DNS_MAP_SLOTS) {
+            id = (uint16_t)(++map->held);
+            KernelDnsMapSlot *slot = &map->slots[id - 1u];
             // The next index no name holds: there is one, as fewer names are held than the pools have.
-            uint32_t limit = capacity(map), index = map->next;
+            uint32_t index = map->next;
             for (;; ++index) {
                 if (index < 1 || index > limit) index = 1;
                 if (!by_index(map, index)) break;
             }
             slot->index = index;
             map->next = index + 1;
+            idx_link(map, id);
+            memcpy(slot->name, name, length + 1);
+            name_link(map, id);
+        } else {
+            id = map->lru_head;
+            if (!id) return -LINUX_ENOSPC;
+            name_unlink(map, id);
+            memcpy(map->slots[id - 1u].name, name, length + 1);
+            name_link(map, id);
         }
-        memcpy(slot->name, name, length + 1);
     }
-    touch(map, slot);
-    fill(map, slot, mapping);
+    lru_touch(map, id);
+    fill(map, &map->slots[id - 1u], mapping);
     return 0;
 }
 
@@ -144,14 +191,14 @@ int64_t kernel_dns_map_apply(KernelDnsMap *map, KernelDnsMapOperation operation,
         int found = 0;
         for (int i = 0; i < 2 && !found; ++i) found = !kernel_dns_pool_index(&map->pools[i], &mapping->address, &index);
         if (!found) return -LINUX_EADDRNOTAVAIL;
-        KernelDnsMapSlot *slot = by_index(map, index);
-        if (!slot) return -LINUX_ENOENT;
-        touch(map, slot);
-        fill(map, slot, mapping);
+        uint16_t id = by_index(map, index);
+        if (!id) return -LINUX_ENOENT;
+        lru_touch(map, id);
+        fill(map, &map->slots[id - 1u], mapping);
         return 0;
     }
     case KERNEL_DNS_MAP_NEXT:
-        for (uint32_t i = mapping->cursor; i < KERNEL_DNS_MAP_SLOTS; ++i) {
+        for (uint32_t i = mapping->cursor; i < map->held; ++i) {
             if (!map->slots[i].index) continue;
             fill(map, &map->slots[i], mapping);
             mapping->cursor = i + 1;
@@ -163,15 +210,15 @@ int64_t kernel_dns_map_apply(KernelDnsMap *map, KernelDnsMapOperation operation,
             strnlen(mapping->name, sizeof(mapping->name)) > KERNEL_DNS_TEXT_MAX)
             return -LINUX_EINVAL;
         if (by_index(map, mapping->index) || by_name(map, mapping->name)) return -LINUX_EEXIST;
-        for (size_t i = 0; i < KERNEL_DNS_MAP_SLOTS; ++i) {
-            KernelDnsMapSlot *slot = &map->slots[i];
-            if (slot->index) continue;
-            slot->index = mapping->index;
-            memcpy(slot->name, mapping->name, sizeof(slot->name));
-            touch(map, slot);
-            return 0;
-        }
-        return -LINUX_ENOSPC;
+        if (map->held >= KERNEL_DNS_MAP_SLOTS) return -LINUX_ENOSPC;
+        uint16_t id = (uint16_t)(++map->held);
+        KernelDnsMapSlot *slot = &map->slots[id - 1u];
+        slot->index = mapping->index;
+        memcpy(slot->name, mapping->name, sizeof(slot->name));
+        idx_link(map, id);
+        name_link(map, id);
+        lru_touch(map, id);
+        return 0;
     }
     }
     return -LINUX_EINVAL;

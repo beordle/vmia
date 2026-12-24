@@ -25,6 +25,7 @@
 // process that holds the description opens the directory again from it (overlay_adopt_description).
 
 #include "overlayfs.h"
+#include "core/util/spare_pool.h"
 #include "kernfs.h"
 #include "listing.h"
 #include "../abi_wire.h"
@@ -417,6 +418,7 @@ enum {
     WANT_BELOW = 2, // Found.below, for a call that removes the name
     IDENTITY = 8,   // revalidation compares identity, type and change time only
     LEAF = 16,      // no child needed on the bottom layer of a metadata walk
+    FAST_DIR = 32,  // intermediate dir in probe_tree: only directory vs non-dir/link/whiteout needed
     ENTRY = 4,      // resolve: the call works on the name in its directory, even for ""
 };
 
@@ -434,10 +436,12 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         KernelStat status;
         KernelFsNode child = {0};
         const KernelFsLayer *at = layer_of(fs, layer);
-        int need_node = (flags & WANT_NODES) && (more || !(flags & LEAF));
+        int need_node = (flags & WANT_NODES) && (!(flags & LEAF) || (more && !at->ops->stat));
         int error = (flags & IDENTITY) && at->ops->lookup_identity
                         ? at->ops->lookup_identity(at->fs, dir->layers[layer], name, &status, NULL)
-                        : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL);
+                        : ((flags & FAST_DIR) && need_node && at->ops->lookup_dir
+                               ? at->ops->lookup_dir(at->fs, dir->layers[layer], name, &status, &child)
+                               : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL));
         if (error) {
             if (layer > 0 && need_node && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
                 out->layer == 0 && merging)
@@ -560,8 +564,9 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
     Found held = {0};
     const char *start = path;
     int search_all = (flags & KERNEL_TREE_SEARCH_ALL) != 0;
-    // A lower-only shortcut would skip the device of an intermediate directory.
-    int can_descend = !volume && search_all && below.ops->descend && below.ops->node_release;
+    // A single-layer shortcut would skip the device of an intermediate directory.
+    int can_descend_lower = !volume && search_all && below.ops->descend && below.ops->node_release;
+    int can_descend_upper = !volume && search_all && above.ops->descend && above.ops->node_release;
     uint64_t previous = 0;
     int result = KERNEL_FS_WALK;
     while (*path) {
@@ -572,7 +577,9 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         memcpy(name, path, len);
         name[len] = 0;
         Found next;
-        if (step(&fs, &parent, name, WANT_NODES | (path[len] || open_dir ? 0 : LEAF), &next)) break;
+        unsigned leaf_flag = (!path[len] && (!open_dir || (flags & KERNEL_TREE_OPEN_FILE))) ? LEAF : 0;
+        unsigned dir_flag = (path[len] && search_all && !volume) ? FAST_DIR : 0;
+        if (step(&fs, &parent, name, WANT_NODES | leaf_flag | dir_flag, &next)) break;
         if (next.layer >= 0 && is_type(&next.status, MODE_LINK)) {
             if (!path[len] && (flags & KERNEL_TREE_NOFOLLOW)) {
                 if (!open_dir) {
@@ -632,9 +639,12 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         // Otherwise the worker needs to check search permission per directory.
         if (!is_directory(&held.status) || (!search_all && (held.status.mode & 0111) != 0111)) break;
         path += len + 1;
-        if (can_descend && held.merge == bit(1) && (held.owned & bit(1))) {
-            can_descend = 0;
+        if (can_descend_lower && held.merge == bit(1) && (held.owned & bit(1))) {
+            can_descend_lower = 0;
             path = descend_lower(below, &held.child[1], path);
+        } else if (can_descend_upper && held.merge == bit(0) && (held.owned & bit(0))) {
+            can_descend_upper = 0;
+            path = descend_lower(above, &held.child[0], path);
         }
         parent.merge = held.merge;
         memcpy(parent.layers, held.child, sizeof(parent.layers));
@@ -1979,10 +1989,12 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     return hide_below(fs, source, moved);
 }
 
+KERNEL_SPARE_POOL(where_pair, Where, 4, 2 * sizeof(Where))
+
 static int overlay_rename(void *instance, KernelFsNode from, const char *from_path, KernelFsNode to,
                           const char *to_path, unsigned flags) {
     KernelOverlayFs *fs = instance;
-    Where *at = malloc(2 * sizeof(*at));
+    Where *at = where_pair_take();
     if (!at) return -LINUX_ENOMEM;
     Found moved, replaced = {.layer = -1};
     unsigned how = ENTRY | WANT_NODES | WANT_BELOW;
@@ -1995,7 +2007,7 @@ static int overlay_rename(void *instance, KernelFsNode from, const char *from_pa
         }
         done(fs, &at[0], &moved);
     }
-    free(at);
+    where_pair_give(at);
     return error;
 }
 
@@ -2004,7 +2016,7 @@ static int overlay_link(void *instance, KernelFsNode from, const char *from_path
     (void)follow; // core/ followed a link it was to follow
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
-    Where *at = malloc(2 * sizeof(*at));
+    Where *at = where_pair_take();
     if (!at) return -LINUX_ENOMEM;
     Found linked, existing;
     int covered;
@@ -2022,7 +2034,7 @@ static int overlay_link(void *instance, KernelFsNode from, const char *from_path
         }
         done(fs, &at[0], &linked);
     }
-    free(at);
+    where_pair_give(at);
     return error;
 }
 

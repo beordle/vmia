@@ -23,6 +23,8 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
 // the result in *result, or 0: the caller stages the read (it also finds what is not writable).
 int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
                     int64_t offset, int64_t *result);
+int guest_write_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
+                     int64_t offset, int64_t *result);
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                            size_t count, GuestStreamTransfer transfer, const void *context);
 

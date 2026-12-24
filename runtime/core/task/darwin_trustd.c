@@ -127,6 +127,7 @@ static void trustd_ensure_system_roots(DarwinTrustdState *state, KernelTask *tas
     static const char *const kPaths[] = {
         "/etc/ssl/cert.pem",
         "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
     };
     for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
         size_t len = 0;

@@ -92,6 +92,26 @@ static void notify_async(struct Instance *instance, uint32_t index, int master, 
 
 // ---- Reaping -----------------------------------------------------------------------------------
 
+// Under the lock: reap a single dead PTY end slot in O(1).
+static uint64_t reap_end_locked(struct Instance *instance, KernelPtyArea *area, uint32_t slot, uint64_t *hangups) {
+    KernelPtyEnd *end = &area->ends[slot - 1u];
+    if (!end->pty || kernel_object_live(instance->objects, end->id)) return 0;
+    uint32_t number = end->pty - 1u;
+    KernelPty *pty = &area->ptys[number];
+    if (end->async.async && pty->asyncs) --pty->asyncs;
+    if (end->master) {
+        pty->master_closed = 1;
+        kernel_tty_flush(&pty->line, 1, 1);
+        *hangups |= UINT64_C(1) << number;
+    } else if (pty->replicas) {
+        --pty->replicas;
+    }
+    *end = (KernelPtyEnd){0};
+    KERNEL_SLOT_POOL_FREE(area, end_pool, slot);
+    if (pty->master_closed && !pty->replicas) pty->used = 0; // its number is free
+    return UINT64_C(1) << number;
+}
+
 // Under the lock: the ends whose description is gone let go of their terminals. Returns the
 // terminals that changed (a bit each) and, in *hangups, those whose master went.
 static uint64_t reap_locked(struct Instance *instance, uint64_t *hangups) {
@@ -99,32 +119,20 @@ static uint64_t reap_locked(struct Instance *instance, uint64_t *hangups) {
     uint64_t touched = 0;
     *hangups = 0;
     KERNEL_SLOT_POOL_FOR_EACH(area, end_pool, slot) {
-        KernelPtyEnd *end = &area->ends[slot - 1u];
-        if (!end->pty || kernel_object_live(instance->objects, end->id)) continue;
-        uint32_t number = end->pty - 1u;
-        KernelPty *pty = &area->ptys[number];
-        if (end->async.async && pty->asyncs) --pty->asyncs;
-        if (end->master) {
-            pty->master_closed = 1;
-            kernel_tty_flush(&pty->line, 1, 1);
-            *hangups |= UINT64_C(1) << number;
-        } else if (pty->replicas) {
-            --pty->replicas;
-        }
-        *end = (KernelPtyEnd){0};
-        KERNEL_SLOT_POOL_FREE(area, end_pool, slot);
-        touched |= UINT64_C(1) << number;
-        if (pty->master_closed && !pty->replicas) pty->used = 0; // its number is free
+        touched |= reap_end_locked(instance, area, slot, hangups);
     }
     return touched;
 }
 
 static void after_reap(struct Instance *instance, uint64_t touched, uint64_t hangups) {
-    for (uint32_t number = 0; number < KERNEL_PTYS; ++number) {
-        if (hangups & (UINT64_C(1) << number))
-            kernel_ptable_hangup_session(instance->processes, kernel_pty_id(number));
+    uint64_t pending = touched | hangups;
+    while (pending) {
+        uint32_t number = (uint32_t)__builtin_ctzll(pending);
+        uint64_t bit = UINT64_C(1) << number;
+        pending &= pending - 1u;
+        if (hangups & bit) kernel_ptable_hangup_session(instance->processes, kernel_pty_id(number));
         // No signal-driven I/O for a close or a hangup, as Linux's pty_close and tty_vhangup send none.
-        if (touched & (UINT64_C(1) << number))
+        if (touched & bit)
             changed(instance, number, GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR);
     }
 }
@@ -468,9 +476,19 @@ static void pty_close(void *object) {
     struct Instance *instance = file->instance;
     kernel_wake_unwatch(instance->wake, &file->watch);
     if (file->host_pinned) kernel_object_inflight_drop(instance->objects, file->id);
-    guest_description_put(file->wrapper ? instance->description_files : NULL, instance->objects, file->id,
-                          file->wrapper);
-    kernel_pty_reap(instance);
+    uint32_t slot = file->end_slot;
+    KernelObjectId id = file->id;
+    guest_description_put(file->wrapper ? instance->description_files : NULL, instance->objects, id, file->wrapper);
+    if (instance->ptys && slot && slot <= KERNEL_PTY_ENDS && !kernel_object_live(instance->objects, id)) {
+        uint64_t hangups = 0;
+        lock(instance);
+        KernelPtyArea *area = area_of(instance);
+        uint64_t touched = kernel_object_same(area->ends[slot - 1u].id, id)
+                               ? reap_end_locked(instance, area, slot, &hangups)
+                               : 0;
+        unlock(instance);
+        if (touched || hangups) after_reap(instance, touched, hangups);
+    }
     free(file);
 }
 

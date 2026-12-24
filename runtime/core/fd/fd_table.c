@@ -28,6 +28,7 @@ struct GuestFileDescription {
     // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
     uint8_t guard_flags;
     uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
+    uint8_t observer_flags; // atomic: GUEST_FILE_OBSERVER_*
     uint8_t privileges_removed; // atomic: guest_file_privileges_removed
     uint64_t guard;
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
@@ -187,6 +188,15 @@ void guest_file_position_lock(GuestFileDescription *file) {
 }
 
 void guest_file_position_unlock(GuestFileDescription *file) { kernel_mutex_unlock(&file->position); }
+
+void guest_file_mark_observer(GuestFileDescription *file, unsigned bits) {
+    if (file && bits)
+        __atomic_fetch_or(&file->observer_flags, (uint8_t)(bits & 3u), __ATOMIC_RELEASE);
+}
+
+unsigned guest_file_observer_flags(const GuestFileDescription *file) {
+    return file ? (unsigned)(__atomic_load_n(&file->observer_flags, __ATOMIC_ACQUIRE) & 3u) : 0u;
+}
 
 unsigned guest_file_atomic_position(GuestFileDescription *file) {
     unsigned known = __atomic_load_n(&file->atomic_position, __ATOMIC_RELAXED);

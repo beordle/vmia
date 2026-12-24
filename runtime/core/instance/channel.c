@@ -72,19 +72,30 @@ static inline void bump_channel_pid_seq(KernelChannelArea *area, const KernelCha
     }
 }
 
+static inline void set_receive_in(KernelChannelArea *area, KernelChannel *channel, uint32_t carrier) {
+    uint32_t prev = channel->receive_in;
+    if (!prev && carrier) ++area->in_transit_count;
+    else if (prev && !carrier && area->in_transit_count) --area->in_transit_count;
+    channel->receive_in = carrier;
+}
+
 static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, uint32_t next_state) {
     uint32_t prev = slot->state;
     if (prev == next_state) return;
-    if (prev == KERNEL_SLOT_FREE)
+    size_t sidx = (size_t)(slot - channels->area->slots);
+    if (prev == KERNEL_SLOT_FREE) {
         atomic_fetch_add_explicit(&channels->area->used_slots, 1, memory_order_relaxed);
-    else if (next_state == KERNEL_SLOT_FREE) {
+        if (sidx < KERNEL_CHANNEL_SLOTS)
+            channels->area->used_bitmap[sidx >> 6] |= UINT64_C(1) << (sidx & 63);
+    } else if (next_state == KERNEL_SLOT_FREE) {
         atomic_fetch_sub_explicit(&channels->area->used_slots, 1, memory_order_relaxed);
+        if (sidx < KERNEL_CHANNEL_SLOTS)
+            channels->area->used_bitmap[sidx >> 6] &= ~(UINT64_C(1) << (sidx & 63));
         // Reuse the just-touched payload pages for the next send. A rotating
         // hint alone faults in the entire pool even at queue depth one.
-        channels->area->free_hint = (uint32_t)(slot - channels->area->slots);
+        channels->area->free_hint = (uint32_t)sidx;
     }
     if (prev == KERNEL_SLOT_QUEUED || next_state == KERNEL_SLOT_QUEUED) {
-        size_t sidx = (size_t)(slot - channels->area->slots);
         if (sidx < KERNEL_CHANNEL_SLOTS) {
             uint64_t bit = UINT64_C(1) << (sidx & 63);
             if (next_state == KERNEL_SLOT_QUEUED) channels->area->queued_bitmap[sidx >> 6] |= bit;
@@ -208,15 +219,26 @@ static int32_t self_pid(const KernelChannels *channels) { return channels->table
 static int64_t open_channel(KernelChannels *channels, int32_t pid, int64_t host, unsigned first, unsigned limit) {
     kernel_channel_lock(channels);
     KernelChannelArea *area = channels->area;
-    for (unsigned index = first; index < limit; ++index) {
+    unsigned index = limit;
+    for (unsigned word = first >> 6; word < (limit + 63u) >> 6; ++word) {
+        uint64_t free_bits = ~area->channel_used_bitmap[word];
+        if (word == (first >> 6) && (first & 63u)) free_bits &= ~((UINT64_C(1) << (first & 63u)) - 1u);
+        if (!free_bits) continue;
+        unsigned candidate = (word << 6) + (unsigned)__builtin_ctzll(free_bits);
+        if (candidate < limit) {
+            index = candidate;
+            break;
+        }
+    }
+    if (index < limit) {
         KernelChannel *channel = &area->channels[index];
-        if (channel->state != KERNEL_CHANNEL_FREE) continue;
         uint32_t generation = (channel->generation + 1) & (UINT32_MAX >> HANDLE_INDEX_BITS);
         if (!generation) generation = 1;
         memset(channel, 0, sizeof(*channel));
         if (index < KERNEL_CHANNEL_USER_SLOTS) memset(area->users[index], 0, sizeof(area->users[index]));
         channel->generation = generation;
         channel->holders[0] = (KernelChannelHolder){.pid = pid, .count = 1, .host = host};
+        area->channel_used_bitmap[index >> 6] |= UINT64_C(1) << (index & 63u);
         atomic_store_explicit(&channel->state, KERNEL_CHANNEL_OPEN, memory_order_release);
         kernel_channel_unlock(channels);
         return (int64_t)((generation << HANDLE_INDEX_BITS) | (index + 1));
@@ -335,7 +357,7 @@ static int receive_slot_objects(KernelChannels *channels, KernelChannelSlot *slo
     return 0;
 }
 
-static void free_if_unused(KernelChannel *channel);
+static void free_if_unused(KernelChannelArea *area, KernelChannel *channel);
 
 static int channel_in_carrier(KernelChannels *channels, uint32_t carrier, uint32_t handle) {
     while (carrier) {
@@ -362,36 +384,56 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
-    for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
-        KernelChannelSlot *slot = &area->slots[index];
-        if (slot->channel != handle) continue;
-        switch (slot->state) {
-        case KERNEL_SLOT_QUEUED:
-        case KERNEL_SLOT_TAKEN:
-            drop_slot_objects(channels, slot);
-            if (slot->one_way || slot->abandoned) {
-                if (slot->reply_channel) {
-                    add_send_once_notify(wakeups, slot->reply_channel);
-                    slot->reply_channel = 0;
+    if (atomic_load_explicit(&area->used_slots, memory_order_relaxed)) {
+        const size_t slot_words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
+        for (size_t w = 0; w < slot_words; ++w) {
+            uint64_t bits = area->used_bitmap[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1u;
+                unsigned index = (unsigned)(w * 64u + bit);
+                if (index >= KERNEL_CHANNEL_SLOTS) break;
+                KernelChannelSlot *slot = &area->slots[index];
+                if (slot->channel != handle) continue;
+                switch (slot->state) {
+                case KERNEL_SLOT_QUEUED:
+                case KERNEL_SLOT_TAKEN:
+                    drop_slot_objects(channels, slot);
+                    if (slot->one_way || slot->abandoned) {
+                        if (slot->reply_channel) {
+                            add_send_once_notify(wakeups, slot->reply_channel);
+                            slot->reply_channel = 0;
+                        }
+                        set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+                    } else {
+                        set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
+                        slot->error = -LINUX_ENOTCONN;
+                        slot->length = 0;
+                        wake(wakeups, slot->sender, slot->sender_host, &slot->event);
+                    }
+                    break;
+                default: break; // FILLING, TAKING and REPLYING finish and look again
                 }
-                set_slot_state(channels, slot, KERNEL_SLOT_FREE);
-            } else {
-                set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
-                slot->error = -LINUX_ENOTCONN;
-                slot->length = 0;
-                wake(wakeups, slot->sender, slot->sender_host, &slot->event);
             }
-            break;
-        default: break; // FILLING, TAKING and REPLYING finish and look again
         }
     }
-    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
-        KernelChannel *moved = &area->channels[index];
-        if (moved->receive_in != handle) continue;
-        moved->receive_in = 0;
-        moved->receive_owner = 0;
-        abort_locked(channels, moved, handle_of(channels, moved), -LINUX_ENODEV, wakeups);
-        free_if_unused(moved);
+    if (area->in_transit_count) {
+        const size_t ch_words = (KERNEL_CHANNELS + 63u) / 64u;
+        for (size_t w = 0; w < ch_words && area->in_transit_count; ++w) {
+            uint64_t bits = area->channel_used_bitmap[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1u;
+                unsigned index = (unsigned)(w * 64u + bit);
+                if (index >= KERNEL_CHANNELS) break;
+                KernelChannel *moved = &area->channels[index];
+                if (moved->receive_in != handle) continue;
+                set_receive_in(area, moved, 0);
+                moved->receive_owner = 0;
+                abort_locked(channels, moved, handle_of(channels, moved), -LINUX_ENODEV, wakeups);
+                free_if_unused(area, moved);
+            }
+        }
     }
     channel->pending_backups = 0;
     wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
@@ -399,8 +441,12 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
 }
 
 // Frees a channel nothing holds or references any more, under the lock.
-static void free_if_unused(KernelChannel *channel) {
-    if (!holders_of(channel) && !channel->references && !channel->receive_in) channel->state = KERNEL_CHANNEL_FREE;
+static void free_if_unused(KernelChannelArea *area, KernelChannel *channel) {
+    if (!holders_of(channel) && !channel->references && !channel->receive_in) {
+        size_t idx = (size_t)(channel - area->channels);
+        if (idx < KERNEL_CHANNELS) area->channel_used_bitmap[idx >> 6] &= ~(UINT64_C(1) << (idx & 63u));
+        channel->state = KERNEL_CHANNEL_FREE;
+    }
 }
 
 // After a hold went: a channel left without receivers is aborted, then freed when unreferenced.
@@ -411,7 +457,7 @@ static void after_release(KernelChannels *channels, KernelChannel *channel, uint
         !channel_in_carrier(channels, channel->backup, handle)) {
         uint32_t destination = channel->backup;
         // The notification itself owns the receive end until its recipient takes it.
-        channel->receive_in = destination;
+        set_receive_in(channels->area, channel, destination);
         channel->receive_owner = 0;
         channel->backup = 0;
         channel->backup_sequence = ++channels->area->sequence;
@@ -422,7 +468,7 @@ static void after_release(KernelChannels *channels, KernelChannel *channel, uint
         return;
     }
     if (channel->state == KERNEL_CHANNEL_OPEN) abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
-    free_if_unused(channel);
+    free_if_unused(channels->area, channel);
 }
 
 void kernel_channel_release(KernelChannels *channels, uint32_t handle, int32_t pid) {
@@ -454,7 +500,7 @@ void kernel_channel_unreference(KernelChannels *channels, uint32_t handle) {
     KernelChannel *channel = channel_of(channels, handle);
     if (channel && channel->references) {
         --channel->references;
-        free_if_unused(channel);
+        free_if_unused(channels->area, channel);
     }
     kernel_channel_unlock(channels);
 }
@@ -574,11 +620,21 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
         else if (channel->state == KERNEL_CHANNEL_ABORTED) *error = -LINUX_ENOTCONN;
         else {
             unsigned start = area->free_hint % KERNEL_CHANNEL_SLOTS;
-            for (unsigned n = 0; n < KERNEL_CHANNEL_SLOTS && !found; ++n) {
-                unsigned index = (start + n) % KERNEL_CHANNEL_SLOTS;
-                if (area->slots[index].state == KERNEL_SLOT_FREE) {
+            const unsigned words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
+            unsigned start_word = start >> 6, start_bit = start & 63u;
+            for (unsigned pass = 0; pass <= words && !found; ++pass) {
+                unsigned w = (start_word + pass) % words;
+                uint64_t free_bits = ~area->used_bitmap[w];
+                if (pass == 0 && start_bit) free_bits &= ~((UINT64_C(1) << start_bit) - 1u);
+                else if (pass == words) {
+                    if (!start_bit) break;
+                    free_bits &= (UINT64_C(1) << start_bit) - 1u;
+                }
+                if (!free_bits) continue;
+                unsigned index = (w << 6) + (unsigned)__builtin_ctzll(free_bits);
+                if (index < KERNEL_CHANNEL_SLOTS) {
                     found = &area->slots[index];
-                    area->free_hint = (index + 1) % KERNEL_CHANNEL_SLOTS;
+                    area->free_hint = (index + 1u) % KERNEL_CHANNEL_SLOTS;
                 }
             }
             if (!found) *error = nonblock ? -LINUX_EAGAIN : 0;
@@ -813,13 +869,21 @@ static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot
 }
 
 static void move_queue_after_prefix(KernelChannelArea *area, uint32_t handle, uint64_t previous_sequence) {
+    const size_t words = sizeof(area->queued_bitmap) / sizeof(area->queued_bitmap[0]);
     for (;;) {
         KernelChannelSlot *oldest = NULL;
-        for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
-            KernelChannelSlot *slot = &area->slots[i];
-            if (slot->state == KERNEL_SLOT_QUEUED && slot->channel == handle &&
-                slot->sequence <= previous_sequence && (!oldest || slot->sequence < oldest->sequence))
-                oldest = slot;
+        for (size_t w = 0; w < words; ++w) {
+            uint64_t bits = area->queued_bitmap[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                unsigned i = (unsigned)((w << 6) | bit);
+                if (i >= KERNEL_CHANNEL_SLOTS) break;
+                KernelChannelSlot *slot = &area->slots[i];
+                if (slot->state == KERNEL_SLOT_QUEUED && slot->channel == handle &&
+                    slot->sequence <= previous_sequence && (!oldest || slot->sequence < oldest->sequence))
+                    oldest = slot;
+            }
         }
         if (!oldest) break;
         oldest->sequence = ++area->sequence;
@@ -853,8 +917,17 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
     KernelChannelArea *area = channels->area;
     KernelChannelSlot *slots[KERNEL_CHANNEL_SLOTS];
     size_t used = 0;
-    for (unsigned i = 0; !error && used < needed && i < KERNEL_CHANNEL_SLOTS; ++i)
-        if (area->slots[i].state == KERNEL_SLOT_FREE) slots[used++] = &area->slots[i];
+    const size_t slot_words = sizeof(area->used_bitmap) / sizeof(area->used_bitmap[0]);
+    for (size_t w = 0; !error && used < needed && w < slot_words; ++w) {
+        uint64_t free_bits = ~area->used_bitmap[w];
+        while (free_bits && used < needed) {
+            unsigned bit = (unsigned)__builtin_ctzll(free_bits);
+            free_bits &= free_bits - 1;
+            unsigned i = (unsigned)((w << 6) | bit);
+            if (i >= KERNEL_CHANNEL_SLOTS) break;
+            slots[used++] = &area->slots[i];
+        }
+    }
     if (error || used != needed) {
         kernel_channel_unlock(channels);
         return error ? error : -LINUX_EAGAIN;
@@ -885,7 +958,7 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
             }
         }
         channel->holders[0] = (KernelChannelHolder){0};
-        channel->receive_in = carrier;
+        set_receive_in(area, channel, carrier);
         channel->receive_owner = 0;
     }
     queue_move_message(channels, slots[used], carrier, message);
@@ -925,7 +998,7 @@ int kernel_channel_claim_moves(KernelChannels *channels, uint32_t carrier, const
     if (!error) {
         for (size_t i = 0; i < count; ++i) {
             KernelChannel *channel = channel_of(channels, handles[i]);
-            channel->receive_in = 0;
+            set_receive_in(channels->area, channel, 0);
             channel->receive_owner = 0;
             channel->holders[0] = (KernelChannelHolder){.pid = pid, .count = 1, .host = host};
         }
@@ -942,10 +1015,10 @@ void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uin
     int32_t pid = self_pid(channels);
     if (channel && channel->receive_in == carrier &&
         (channel->receive_owner == pid || exclusive_receiver(channel_of(channels, carrier), pid))) {
-        channel->receive_in = 0;
+        set_receive_in(channels->area, channel, 0);
         channel->receive_owner = 0;
         abort_locked(channels, channel, handle, -LINUX_ENODEV, &wakeups);
-        free_if_unused(channel);
+        free_if_unused(channels->area, channel);
     }
     unlock_and_wake(channels, &wakeups);
 }
@@ -970,12 +1043,21 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
             // Backup messages take no ordinary slots and share the carrier's arrival order.
             KernelChannel *pending = NULL;
             uint64_t sequence = slot ? slot->sequence : UINT64_MAX;
-            for (unsigned i = 0; i < KERNEL_CHANNELS; ++i) {
-                KernelChannel *candidate = &channels->area->channels[i];
-                if (candidate->receive_in == handle && candidate->backup_sequence &&
-                    candidate->backup_sequence < sequence) {
-                    pending = candidate;
-                    sequence = pending->backup_sequence;
+            const size_t ch_words = sizeof(channels->area->channel_used_bitmap) /
+                                    sizeof(channels->area->channel_used_bitmap[0]);
+            for (size_t w = 0; w < ch_words; ++w) {
+                uint64_t bits = channels->area->channel_used_bitmap[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    unsigned i = (unsigned)((w << 6) | bit);
+                    if (i >= KERNEL_CHANNELS) break;
+                    KernelChannel *candidate = &channels->area->channels[i];
+                    if (candidate->receive_in == handle && candidate->backup_sequence &&
+                        candidate->backup_sequence < sequence) {
+                        pending = candidate;
+                        sequence = pending->backup_sequence;
+                    }
                 }
             }
             if (pending) {
@@ -1095,10 +1177,20 @@ int kernel_channel_reply(KernelChannels *channels, uint32_t handle, uint64_t id,
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EINVAL;
     kernel_channel_lock(channels);
     KernelChannelSlot *slot = NULL;
-    for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS && !slot; ++index) {
-        KernelChannelSlot *candidate = &channels->area->slots[index];
-        if (candidate->state == KERNEL_SLOT_TAKEN && candidate->channel == handle && candidate->id == id)
-            slot = candidate;
+    const size_t slot_words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
+    for (size_t w = 0; w < slot_words && !slot; ++w) {
+        uint64_t bits = channels->area->used_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            unsigned index = (unsigned)(w * 64u + bit);
+            if (index >= KERNEL_CHANNEL_SLOTS) break;
+            KernelChannelSlot *candidate = &channels->area->slots[index];
+            if (candidate->state == KERNEL_SLOT_TAKEN && candidate->channel == handle && candidate->id == id) {
+                slot = candidate;
+                break;
+            }
+        }
     }
     if (!slot) {
         kernel_channel_unlock(channels);
@@ -1388,12 +1480,16 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
     area->sequence = snapshot_get_u64(in);
     uint32_t active_ch = snapshot_get_u32(in);
     if (active_ch > KERNEL_CHANNELS) return -LINUX_EINVAL;
+    memset(area->channel_used_bitmap, 0, sizeof(area->channel_used_bitmap));
+    area->in_transit_count = 0;
     for (uint32_t n = 0; n < active_ch; ++n) {
         uint32_t idx = snapshot_get_u32(in);
         if (idx >= KERNEL_CHANNELS || in->error) return -LINUX_EINVAL;
         KernelChannel *ch = &area->channels[idx];
         memset(ch, 0, sizeof(*ch));
-        atomic_store_explicit(&ch->state, snapshot_get_u32(in), memory_order_relaxed);
+        uint32_t ch_state = snapshot_get_u32(in);
+        atomic_store_explicit(&ch->state, ch_state, memory_order_relaxed);
+        if (ch_state != KERNEL_CHANNEL_FREE) area->channel_used_bitmap[idx >> 6] |= UINT64_C(1) << (idx & 63u);
         ch->generation = snapshot_get_u32(in);
         atomic_store_explicit(&ch->queued_count, snapshot_get_u32(in), memory_order_relaxed);
         atomic_store_explicit(&ch->send_count, snapshot_get_u32(in), memory_order_relaxed);
@@ -1401,6 +1497,7 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
         ch->references = snapshot_get_u32(in);
         ch->shut_error = (int32_t)snapshot_get_u32(in);
         ch->receive_in = snapshot_get_u32(in);
+        if (ch->receive_in) ++area->in_transit_count;
         ch->backup = snapshot_get_u32(in);
         ch->backup_length = snapshot_get_u32(in);
         ch->pending_backups = snapshot_get_u32(in);
@@ -1421,6 +1518,7 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
     if (active_slots > KERNEL_CHANNEL_SLOTS) return -LINUX_EINVAL;
     atomic_store_explicit(&area->used_slots, active_slots, memory_order_relaxed);
     memset(area->queued_bitmap, 0, sizeof(area->queued_bitmap));
+    memset(area->used_bitmap, 0, sizeof(area->used_bitmap));
     area->free_hint = 0;
     for (uint32_t n = 0; n < active_slots; ++n) {
         uint32_t idx = snapshot_get_u32(in);
@@ -1428,6 +1526,7 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
         KernelChannelSlot *s = &area->slots[idx];
         memset(s, 0, sizeof(*s));
         s->state = snapshot_get_u32(in);
+        if (s->state != KERNEL_SLOT_FREE) area->used_bitmap[idx >> 6] |= UINT64_C(1) << (idx & 63u);
         if (s->state == KERNEL_SLOT_QUEUED) area->queued_bitmap[idx >> 6] |= UINT64_C(1) << (idx & 63);
         s->channel = snapshot_get_u32(in);
         s->id = snapshot_get_u64(in);
@@ -1486,40 +1585,56 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
     kernel_channel_lock(channels);
     KernelChannelArea *area = channels->area;
     int freed = 0;
-    for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
-        KernelChannelSlot *slot = &area->slots[index];
-        if (slot->state == KERNEL_SLOT_FREE || slot->one_way || slot->sender != pid) continue;
-        if (slot->state == KERNEL_SLOT_QUEUED || slot->state == KERNEL_SLOT_REPLIED) {
-            set_slot_state(channels, slot, KERNEL_SLOT_FREE);
-            freed = 1;
-        } else {
-            slot->abandoned = 1;
+    const unsigned slot_words = (unsigned)(sizeof(area->used_bitmap) / sizeof(area->used_bitmap[0]));
+    for (unsigned w = 0; w < slot_words; ++w) {
+        uint64_t bits = area->used_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            unsigned index = w * 64u + bit;
+            if (index >= KERNEL_CHANNEL_SLOTS) break;
+            KernelChannelSlot *slot = &area->slots[index];
+            if (slot->state == KERNEL_SLOT_FREE || slot->one_way || slot->sender != pid) continue;
+            if (slot->state == KERNEL_SLOT_QUEUED || slot->state == KERNEL_SLOT_REPLIED) {
+                set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+                freed = 1;
+            } else {
+                slot->abandoned = 1;
+            }
+            slot->sender = 0;
         }
-        slot->sender = 0;
     }
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && area->slot_waiters[i].host == host) area->slot_waiters[i].count = 0;
     if (freed) wake_slot_waiters(wakeups, area);
-    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
-        KernelChannel *channel = &area->channels[index];
-        if (channel->state == KERNEL_CHANNEL_FREE) continue;
-        uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
-        if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
-            channel->send_once_holder = 0;
-            add_send_once_notify(wakeups, handle);
-        }
-        if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
-            channel->receive_in = 0;
-            channel->receive_owner = 0;
-            abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
-            free_if_unused(channel);
-            continue;
-        }
-        for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
-            KernelChannelHolder *holder = &channel->holders[i];
-            if (holder->count && holder->pid == pid) {
-                holder->count = 0;
-                after_release(channels, channel, handle, wakeups);
+    const unsigned ch_words = (unsigned)(sizeof(area->channel_used_bitmap) / sizeof(area->channel_used_bitmap[0]));
+    for (unsigned w = 0; w < ch_words; ++w) {
+        uint64_t bits = area->channel_used_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            unsigned index = w * 64u + bit;
+            if (index >= KERNEL_CHANNELS) break;
+            KernelChannel *channel = &area->channels[index];
+            if (channel->state == KERNEL_CHANNEL_FREE) continue;
+            uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
+            if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
+                channel->send_once_holder = 0;
+                add_send_once_notify(wakeups, handle);
+            }
+            if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
+                set_receive_in(area, channel, 0);
+                channel->receive_owner = 0;
+                abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
+                free_if_unused(area, channel);
+                continue;
+            }
+            for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
+                KernelChannelHolder *holder = &channel->holders[i];
+                if (holder->count && holder->pid == pid) {
+                    holder->count = 0;
+                    after_release(channels, channel, handle, wakeups);
+                }
             }
         }
     }

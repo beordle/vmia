@@ -55,8 +55,24 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
     return result;
 }
 
+int guest_write_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
+                     int64_t offset, int64_t *result) {
+    if (!length || !resource.ops || !resource.ops->write_held) return 0;
+    size_t readable = guest_memory_prefix(memory, address, length, GUEST_READ);
+    if (!readable || guest_memory_piece(memory, address.value, readable) != readable) return 0;
+    if (guest_memory_ready(memory, address.value, readable) < 0) return 0;
+    if (!resource.ops->write_held(resource.metadata, guest_memory_data(memory, address.value), readable, offset,
+                                  result))
+        return 0;
+    return *result != -LINUX_EFAULT;
+}
+
 int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors, size_t count,
                             GuestStreamTransfer transfer, const void *context) {
+    int64_t held;
+    if (count == 1 && vectors[0].length &&
+        guest_write_held(memory, resource, vectors[0].base, (size_t)vectors[0].length, -1, &held))
+        return held;
     // Gathered into one buffer of the exact size, so that a message written with writev arrives
     // whole, as one write.
     size_t limit = guest_stream_limit(resource), total = 0;

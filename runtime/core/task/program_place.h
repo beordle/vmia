@@ -11,6 +11,8 @@
 typedef struct {
     GuestAddress sp, entry;
     GuestAddress vdso;       // 0: none (ARM)
+    GuestAddress stack;      // where the main thread's stack starts, MM_STACK_BYTES long
+    GuestAddress interpreter_base; // 0: none
     uint64_t base, brk;      // the program's own image, [base, brk): the heap grows from brk
     GuestMachine machine;
 } KernelProgramPlaced;
@@ -23,5 +25,10 @@ typedef struct {
 // in no state to run.
 int kernel_program_place(const MmSpace *view, struct Instance *instance, KernelProgram *program,
                          const GuestCpuAux *cpu, const unsigned char random[16], KernelProgramPlaced *out);
+
+// The first part of it, for a program whose initial stack is not Linux's (a Mach-O one): the stack's
+// memory, the program and its interpreter, with `sp` and `vdso` left 0 and the files' contents kept.
+int kernel_program_place_images(const MmSpace *view, struct Instance *instance, KernelProgram *program,
+                                KernelProgramPlaced *out);
 
 #endif

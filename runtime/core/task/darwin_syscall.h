@@ -44,7 +44,8 @@ enum {
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
     DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
     DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD, DARWIN_PORT_XPC_STUB, DARWIN_PORT_PASTEBOARD, DARWIN_PORT_FSEVENTS,
-    DARWIN_PORT_TRUSTD,
+    DARWIN_PORT_TRUSTD, DARWIN_PORT_RUNNINGBOARD, DARWIN_PORT_SECINITD, DARWIN_PORT_CONTAINERMANAGERD,
+    DARWIN_PORT_DIRHELPER, DARWIN_PORT_WINDOWSERVER, DARWIN_PORT_CARENDERSERVER,
 };
 
 typedef struct {
@@ -93,6 +94,7 @@ typedef struct {
     uint8_t has_thread_ids;
     KernelCredentials thread_cred;
     uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
+    struct KernelThreadBlocker *wait_blocker; // reusable per-thread blocker for mach_msg/kevent
     uint32_t suspend_count;
     void *suspend_blocker; // KernelThreadBlocker * when self-suspended via thread_suspend
 } DarwinAbiThread;
@@ -104,6 +106,7 @@ typedef struct {
     uint64_t dq_addr;
     unsigned spawning;
     uint32_t event_count;
+    uint16_t hash_next; // 1-based next slot in workloop_head (or workloop_free_head when id == 0)
 } DarwinWorkloop;
 
 typedef struct {
@@ -138,6 +141,9 @@ typedef struct {
     uint32_t pending[DARWIN_WORKQ_POOLS][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
+    uint16_t workloop_head[DARWIN_WORKQ_WORKLOOPS_MAX]; // 1-based hash head into workloops[]
+    uint16_t workloop_free_head;                        // 1-based free list of workloops[]
+    uint16_t workloop_high;                             // high-water mark in workloops[]
     DarwinWorkqueueEvent events[DARWIN_WORKQ_EVENTS_MAX];
     size_t event_high_water;
     uint64_t pending_bits[DARWIN_WORKQ_BITSET_WORDS];
@@ -319,6 +325,11 @@ typedef struct {
     uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
     uint32_t dnssd_reply_port; // client receive port for built-in com.apple.dnssd.service XPC events
     uint8_t cfprefsd_daemon;   // 1 for com.apple.cfprefsd.daemon, 0 for com.apple.cfprefsd.agent
+    uint16_t name_next;        // 1-based next slot in port_name_head (or free_port_head when name == 0)
+    uint16_t channel_next;     // 1-based next slot in channel_head (when channel != 0)
+    uint16_t set_next;         // 1-based next slot in port_set_head (when members != NULL)
+    uint16_t kind_next;        // 1-based next slot in object/service/iokit/task port list
+    uint16_t active_channel_pos; // 1-based index in state->active_channel_ports (0 = not tracked)
 } DarwinPort;
 
 typedef struct {
@@ -447,8 +458,17 @@ typedef struct {
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
     unsigned char *poll_mach_buf;
+    unsigned char *xpc_out_buf;
+    // Cached 4096-byte guest scratch pages for socket sockaddr/msghdr translation (avoids per-call mmap/munmap).
+    uint64_t scratch_pages[4];
+    uint32_t scratch_count;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
-    uint32_t free_port_hint; // Last released send-once slot, validated before reuse.
+    uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
+    uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
+    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport slots (0 = empty)
+    uint16_t service_port_head; // 1-based head of active DARWIN_PORT_SERVICE slots (0 = empty)
+    uint16_t iokit_port_head;   // 1-based head of active DARWIN_PORT_IOKIT slots (0 = empty)
+    uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
     uint32_t notify_watch_count;
@@ -456,6 +476,9 @@ typedef struct {
     struct DarwinKeventWait *kevent_waiters;
     uint32_t *active_channel_ports;
     size_t active_channel_count, active_channel_cap;
+    uint64_t ready_ports[DARWIN_PORT_WORDS];  // bit set iff port[slot].messages != NULL
+    uint64_t armed_timers[DARWIN_PORT_WORDS]; // bit set iff port[slot].timer == DARWIN_TIMER_ARMED
+    uint32_t ready_port_count, armed_timer_count;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
@@ -502,6 +525,10 @@ typedef struct {
             unsigned process_watch;
         };
         uint8_t triggered;
+        uint16_t ident_next;   // 1-based next slot in kevent_ident_head bucket (0 = end)
+        uint16_t ident_bucket; // 1-based bucket index when linked (0 = unlinked)
+        uint16_t virt_next;    // 1-based next slot in kevent_virtual_head list (0 = end)
+        uint16_t virt_prev;    // 1-based prev slot in kevent_virtual_head list (0 = head)
         uint32_t fd_generation;
     } kevents[1024];
     struct {
@@ -512,8 +539,16 @@ typedef struct {
     uint32_t kevent_epoll_waiters;
     uint32_t kevent_proc_count;
     uint16_t kevent_high;
+    uint16_t kevent_free_hint;
+    uint16_t kevent_virtual_count;
+    uint16_t kevent_virtual_head; // 1-based head of active virtual-filter slots (0 = empty)
+    uint16_t kevent_fd_count;     // active non-virtual (FD) filter slots
+    uint16_t kevent_ident_head[256]; // 1-based head slot per ident hash bucket (0 = empty)
     uint32_t port_slots;
-    uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
+    struct DarwinMachPacket *pkt_pool;
+    uint32_t pkt_pool_count;
+    uint16_t port_name_head[2048]; // 1-based head slot per port name hash bucket (0 = empty)
+    uint16_t channel_head[256];    // 1-based head slot per channel hash bucket (0 = empty)
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
@@ -527,6 +562,7 @@ typedef struct {
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
+    uint8_t active; // 1 when running a Darwin Mach-O guest image
     char home[256];
     char xpc_service_name[256];
     char env_user[64];
@@ -549,6 +585,27 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
+// Unified Darwin ARM64 syscall return encoding (carry flag, darwin_abi_errno, ulock ULF_NO_ERRNO,
+// Mach trap KERN_NOT_SUPPORTED, ERESTARTNOINTR rewind, and workqueue continuation upcall).
+// Shared by every worker so macOS and portable hosts never diverge on ABI writeback.
+void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult result,
+                                        uint64_t second_result, const DarwinThreadStart *continuation,
+                                        uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
+                                        uint64_t *pc);
+// Portable XNU ARM64 signal frame push & sigreturn(184) shared by every worker.
+#include "abi/guest_abi.h"
+int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,
+                               const KernelSignalDelivery *d);
+int kernel_darwin_sigreturn(struct KernelTask *task, GuestContext *regs, uint64_t ucontext_addr);
+// Unified Darwin process activation (reset state, active flag, env_meta, and PID 1 -> client PID
+// transition when starting a standalone Mach-O so dyld does not enter launchd/initproc mode).
+#include "core/event/wake.h"
+struct KernelProcessTable;
+int kernel_darwin_activate_process(struct KernelProcess *process, struct KernelTask *main_task,
+                                   const DarwinHost *darwin, int is_macho,
+                                   char *const *envp, size_t envc,
+                                   struct KernelProcessTable *ptable, KernelWake *wake,
+                                   int start_client);
 int darwin_abi_errno(int error);
 int32_t kernel_darwin_wait_status(int32_t status);
 uint64_t kernel_darwin_signal_mask(uint64_t value, int encode);
