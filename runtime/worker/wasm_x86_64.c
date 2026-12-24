@@ -5748,16 +5748,6 @@ static int wasm_gles_dev_save(void *ctx, SnapshotWriter *out) {
 static int wasm_gles_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     (void)files; (void)shared_objects;
-    if (format_version == 1) {
-        uint32_t len = snapshot_get_u32(in);
-        if (in->error || len > (128u << 20)) return -LINUX_EINVAL;
-        uint8_t *buf = len ? malloc(len) : NULL;
-        if (len && !buf) return -LINUX_ENOMEM;
-        if (len) snapshot_get_bytes(in, buf, len);
-        int err = in->error ? in->error : host_gles_snapshot_restore((HostGles *)ctx, buf, len);
-        free(buf);
-        return err;
-    }
     if (format_version != 2) return -LINUX_ENOTSUP;
     uint32_t raw_len = snapshot_get_u32(in);
     uint32_t stored_len = snapshot_get_u32(in);
