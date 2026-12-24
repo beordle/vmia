@@ -90,20 +90,27 @@ static int file_number(const GuestFileDescription *file, uint64_t *number) {
     return error;
 }
 
+// The number of the file at `fd`, and its absolute path ("" when it has none) in `path`
+// (KERNEL_PATH_MAX bytes). -1: no file there, or none with a number.
+static int describe_opened(KernelTask *task, int fd, uint64_t *number, char *path) {
+    // Held: another thread may close the descriptor meanwhile.
+    GuestFileDescription *file = guest_fd_acquire(kernel_process_fds(task->process), fd);
+    if (!file) return -1;
+    if (kernel_files_describe_file(task->process->files, guest_file_resource(file), path, KERNEL_PATH_MAX) ||
+        path[0] != '/')
+        path[0] = '\0';
+    int error = file_number(file, number);
+    guest_file_release(file);
+    return error || !*number ? -1 : 0;
+}
+
 // Remembers the absolute path of `fd`, for fsgetpath (which maps an inode number back to a path): the
 // file's own, or the one at guest address `address` when the file has none.
 static void remember_opened(KernelTask *task, int fd, uint64_t address) {
     char path[KERNEL_PATH_MAX];
     uint64_t number;
-    // Held: another thread may close the descriptor meanwhile.
-    GuestFileDescription *file = guest_fd_acquire(kernel_process_fds(task->process), fd);
-    if (!file) return;
-    int known = !kernel_files_describe_file(task->process->files, guest_file_resource(file), path, sizeof(path)) &&
-                path[0] == '/';
-    int error = file_number(file, &number);
-    guest_file_release(file);
-    if (error || !number) return;
-    if (!known && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
+    if (describe_opened(task, fd, &number, path)) return;
+    if (!path[0] && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
     struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
     if (paths) kernel_ino_path_table_put(&paths->table, number, path);
 }
@@ -126,18 +133,13 @@ int64_t darwin_fsgetpath(KernelTask *task, const DarwinHost *darwin, const uint6
             if (got > 0) size = got;
             else if (got < 0) size = -LINUX_ERANGE;
         }
-        if (size == -LINUX_ENOENT && task->process->files && task->process->files->table) {
-            KernelFiles *files = task->process->files;
-            for (int fd = 0; fd < 256; ++fd) {
-                const GuestFdResource *file = guest_fd_get(files->table, fd);
-                uint64_t number = 0;
-                if (!file || file_number(files->table, fd, &number) || number != args[3]) continue;
-                if (!kernel_files_describe_file(files, file, path, sizeof(path)) && path[0] == '/') {
-                    size_t length = strlen(path) + 1;
-                    size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
-                    break;
-                }
-            }
+        // Not opened by a path here, but open: inherited, or received.
+        const GuestFdTable *table = kernel_process_fds(task->process);
+        for (int fd = guest_fd_next(table, 0); size == -LINUX_ENOENT && fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+            uint64_t number;
+            if (describe_opened(task, fd, &number, path) || number != args[3] || !path[0]) continue;
+            size_t length = strlen(path) + 1;
+            size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
         }
     }
     if (size > 0 && guest_copy_out(memory, args[0], path, (size_t)size)) return -LINUX_EFAULT;

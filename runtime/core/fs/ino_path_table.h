@@ -69,63 +69,53 @@ static inline int kernel_ino_path_table_grow(KernelInoPathTable *table, size_t n
     return 0;
 }
 
+// The slot of `number`, or the empty one that ends its probing. The table is never full.
+static inline size_t kernel_ino_path_table_slot(const KernelInoPathTable *table, uint64_t number) {
+    const size_t mask = table->capacity - 1;
+    size_t slot = kernel_ino_path_hash(number) & mask;
+    while (table->entries[slot].path && table->entries[slot].number != number) slot = (slot + 1) & mask;
+    return slot;
+}
+
+// Empties `hole`, and moves back the entries after it whose probing passed it.
+static inline void kernel_ino_path_table_remove(KernelInoPathTable *table, size_t hole) {
+    const size_t mask = table->capacity - 1;
+    free(table->entries[hole].path);
+    for (size_t at = (hole + 1) & mask; table->entries[at].path; at = (at + 1) & mask) {
+        const size_t home = kernel_ino_path_hash(table->entries[at].number) & mask;
+        if (((at - home) & mask) < ((at - hole) & mask)) continue; // its probing starts after the hole
+        table->entries[hole] = table->entries[at];
+        hole = at;
+    }
+    table->entries[hole] = (KernelInoPathEntry){0};
+    --table->count;
+}
+
 static inline void kernel_ino_path_table_put(KernelInoPathTable *table, uint64_t number, const char *path) {
     if (!table || !number || !path || path[0] != '/') return;
-    kernel_mutex_lock(&table->lock);
-    if (!table->capacity) {
-        if (kernel_ino_path_table_grow(table, KERNEL_INO_PATH_INIT_CAP)) {
-            kernel_mutex_unlock(&table->lock);
-            return;
-        }
-    }
-    size_t mask = table->capacity - 1;
-    size_t slot = kernel_ino_path_hash(number) & mask;
-    for (size_t probe = 0; probe < table->capacity; ++probe) {
-        size_t idx = (slot + probe) & mask;
-        if (!table->entries[idx].path) break;
-        if (table->entries[idx].number == number) {
-            if (!strcmp(table->entries[idx].path, path)) {
-                kernel_mutex_unlock(&table->lock);
-                return;
-            }
-            char *copy = strdup(path);
-            if (copy) {
-                free(table->entries[idx].path);
-                table->entries[idx].path = copy;
-            }
-            kernel_mutex_unlock(&table->lock);
-            return;
-        }
-    }
-    if ((table->count + 1) * 10 > table->capacity * 7) {
-        if (table->capacity < KERNEL_INO_PATH_MAX_CAP) {
-            (void)kernel_ino_path_table_grow(table, table->capacity * 2);
-            mask = table->capacity - 1;
-        } else {
-            // Bounded cap reached: overwrite one existing slot in place.
-            size_t victim = table->evict_cursor++ & mask;
-            char *copy = strdup(path);
-            if (copy) {
-                if (!table->entries[victim].path) ++table->count;
-                free(table->entries[victim].path);
-                table->entries[victim].number = number;
-                table->entries[victim].path = copy;
-            }
-            kernel_mutex_unlock(&table->lock);
-            return;
-        }
-    }
     char *copy = strdup(path);
-    if (!copy) {
-        kernel_mutex_unlock(&table->lock);
-        return;
+    if (!copy) return;
+    kernel_mutex_lock(&table->lock);
+    if (table->capacity || !kernel_ino_path_table_grow(table, KERNEL_INO_PATH_INIT_CAP)) {
+        size_t slot = kernel_ino_path_table_slot(table, number);
+        if (!table->entries[slot].path && (table->count + 1) * 10 > table->capacity * 7) {
+            // Room by growing; at the largest size, or without memory, by forgetting another.
+            if (table->capacity >= KERNEL_INO_PATH_MAX_CAP ||
+                kernel_ino_path_table_grow(table, table->capacity * 2)) {
+                size_t victim = table->evict_cursor & (table->capacity - 1);
+                while (!table->entries[victim].path) victim = (victim + 1) & (table->capacity - 1);
+                kernel_ino_path_table_remove(table, victim);
+                table->evict_cursor = victim + 1;
+            }
+            slot = kernel_ino_path_table_slot(table, number);
+        }
+        char *old = table->entries[slot].path;
+        if (!old) ++table->count;
+        table->entries[slot] = (KernelInoPathEntry){.number = number, .path = copy};
+        copy = old;
     }
-    slot = kernel_ino_path_hash(number) & mask;
-    while (table->entries[slot].path) slot = (slot + 1) & mask;
-    table->entries[slot].number = number;
-    table->entries[slot].path = copy;
-    ++table->count;
     kernel_mutex_unlock(&table->lock);
+    free(copy);
 }
 
 // Copies the recorded NUL-terminated path for `number` into `out` (`cap` bytes).
@@ -135,22 +125,11 @@ static inline int64_t kernel_ino_path_table_get(KernelInoPathTable *table, uint6
     if (!table || !number || !out || !cap) return 0;
     int64_t result = 0;
     kernel_mutex_lock(&table->lock);
-    if (table->capacity) {
-        const size_t mask = table->capacity - 1;
-        const size_t slot = kernel_ino_path_hash(number) & mask;
-        for (size_t probe = 0; probe < table->capacity; ++probe) {
-            const size_t idx = (slot + probe) & mask;
-            if (!table->entries[idx].path) break;
-            if (table->entries[idx].number != number) continue;
-            const size_t length = strlen(table->entries[idx].path) + 1;
-            if (length > cap) {
-                result = -1;
-            } else {
-                memcpy(out, table->entries[idx].path, length);
-                result = (int64_t)length;
-            }
-            break;
-        }
+    const char *path = table->capacity ? table->entries[kernel_ino_path_table_slot(table, number)].path : NULL;
+    if (path) {
+        const size_t length = strlen(path) + 1;
+        result = length > cap ? -1 : (int64_t)length;
+        if (result > 0) memcpy(out, path, length);
     }
     kernel_mutex_unlock(&table->lock);
     return result;
