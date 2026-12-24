@@ -5131,7 +5131,10 @@ DarwinPort *darwin_thread_right(DarwinAbiState *state, uint32_t name) {
         uint32_t allocated = kernel_darwin_thread_port(state);
         if (!allocated) return NULL;
         port = darwin_port(state, allocated);
+        if (!port) return NULL;
+        darwin_port_unlink_name(state, port);
         port->name = name;
+        darwin_port_link_name(state, port);
     }
     return port && port->kind == DARWIN_PORT_THREAD ? port : NULL;
 }
@@ -5203,8 +5206,11 @@ static int darwin_task_threads(KernelTask *task, uint64_t address, uint32_t loca
     if (error) {
         darwin_mach_unmap(task, (uint64_t)mapped, size);
     } else {
-        for (uint32_t i = 0; i < count; ++i)
-            if (names[i] != UINT32_MAX) ++darwin_port(state, names[i])->send_refs;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (names[i] == UINT32_MAX) continue;
+            DarwinPort *port = darwin_port(state, names[i]);
+            if (port) ++port->send_refs;
+        }
     }
     free(names);
     return error ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
