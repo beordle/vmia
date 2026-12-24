@@ -652,6 +652,14 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 
 不能只让一个线程走（`scheduler-locking on` 时其余线程也继续）、没有 non-stop 模式、不能跟随 fork 的子进程：见 `40-vdebug.md` 第 4 节。~~GDB 不接受 x86-64 的 target 描述、客机退出时不发 `W` 包、x86-64 的停止回答总说线程 1、`fork` 的子进程继承会话、不是 all-stop、线程列表只有停下的那个、单步状态属于会话、`--debug window` 的进程内 fork 共用会话~~：已修复，检查 L 用 gdb 测。
 
+## Intel Mac 上的 AArch64 程序（`worker/darwin_cross_engine.c`，2026-12-24）
+
+- 单个进程能运行（`busybox cat`、`uname -m`），shell 的子进程段错误：`busybox sh -c 'ls / | wc -l'` 打印
+  `Segmentation fault`，`macos-15-intel` 和 `macos-26-intel` 上每次都是。fork 在本宿主进程内完成
+  （`core/task/inprocess.h`），同一份 core 与 IR JIT 在 Linux x86-64 上没有这个问题，所以要在 Darwin 的这一侧找：
+  子进程的地址空间（`darwin_space_init_like`）、它的宿主线程、线程自己的代码。原因未知，没有 Mac 可以调试；
+  `tests/release/macos_cross.sh` 的这一步失败时打印分步的 `--trace`，由 CI 收集。
+
 ## Metal 着色器转 SPIR-V（`core/gpu/air_spirv.c`）
 
 - 计算着色器不写缓冲区：入口参数的绑定（`mod->bindings`，连同哪个缓冲区可写）只在顶点和片段阶段登记，所以只要计算着色器列出了绑定，`AIR_OP_STORE` 就找不到可写的缓冲区，整条丢掉，各个缓冲区参数也都当作同一个。未修：这里没有能对照的 Metal 画面。`tests/core/test_air_spirv.c` 的随机控制流因此不列绑定。
