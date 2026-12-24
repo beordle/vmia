@@ -1848,6 +1848,20 @@ static int darwin_remap_entry_backing(void *context) {
                                        mapping->size, &maximum);
 }
 
+// Copies `size` guest bytes to `view`, a sparse backing that reads as zeros: a block of zeros is not
+// written, so that the backing takes no page for it.
+static int darwin_copy_in_sparse(const GuestMemory *memory, uint64_t address, void *view, uint64_t size) {
+    static const unsigned char zeros[4096];
+    unsigned char block[sizeof(zeros)];
+    for (uint64_t at = 0; at < size;) {
+        size_t chunk = size - at < sizeof(block) ? (size_t)(size - at) : sizeof(block);
+        if (guest_copy_in(memory, address + at, block, chunk)) return -1;
+        if (memcmp(block, zeros, chunk)) memcpy((unsigned char *)view + at, block, chunk);
+        at += chunk;
+    }
+    return 0;
+}
+
 static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                                     uint64_t request_address, uint64_t response_address, uint32_t local,
                                     uint32_t sent, uint32_t capacity, DarwinSharedEntryMapping *mapping) {
@@ -1934,7 +1948,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                 return darwin_vm_status(memory, response_address, header, DARWIN_KERN_NO_SPACE);
             void *view = host_memory_map(handle, aligned_size);
             int err = view ? host_memory_grow(handle, view, 0, aligned_size) : -LINUX_ENOMEM;
-            if (!err && guest_copy_in(memory, base_address, view, aligned_size)) err = -LINUX_EFAULT;
+            if (!err && darwin_copy_in_sparse(memory, base_address, view, aligned_size)) err = -LINUX_EFAULT;
             if (view) host_memory_unmap(view, aligned_size);
             KernelObjectKey source_obj;
             if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
@@ -2284,7 +2298,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
         if (host_memory_create(size, &handle)) return DARWIN_KERN_NO_SPACE;
         void *view = host_memory_map(handle, size);
         int err = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
-        if (!err && guest_copy_in(memory, source, view, size)) err = -LINUX_EFAULT;
+        if (!err && darwin_copy_in_sparse(memory, source, view, size)) err = -LINUX_EFAULT;
         if (view) host_memory_unmap(view, size);
         KernelObjectKey source_obj;
         KernelObjectId entry_object = {0};

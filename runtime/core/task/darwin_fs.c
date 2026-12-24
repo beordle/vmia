@@ -58,7 +58,98 @@ static int64_t darwin_open_fsevents(KernelTask *task, uint64_t open_flags) {
     return fds[0];
 }
 
-int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
+// The absolute paths this program last opened files by, for fsgetpath, which names a file by its
+// number alone: a host other than macOS has no way back from a number to a path. A ring: an old one
+// is forgotten.
+enum { OPENED_PATHS = 1024 };
+
+struct DarwinOpenedPaths {
+    KernelMutex lock;
+    size_t next;
+    struct {
+        uint64_t number;
+        char *path; // NULL: free
+    } entries[OPENED_PATHS];
+};
+
+static struct DarwinOpenedPaths *opened_paths(DarwinAbiState *state) {
+    struct DarwinOpenedPaths *paths = __atomic_load_n(&state->opened_paths, __ATOMIC_ACQUIRE);
+    if (paths) return paths;
+    struct DarwinOpenedPaths *made = calloc(1, sizeof(*made));
+    if (!made) return NULL;
+    kernel_mutex_init(&made->lock);
+    if (__atomic_compare_exchange_n(&state->opened_paths, &paths, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return made;
+    kernel_mutex_destroy(&made->lock);
+    free(made);
+    return paths;
+}
+
+void darwin_opened_paths_destroy(struct DarwinOpenedPaths *paths) {
+    if (!paths) return;
+    for (size_t i = 0; i < OPENED_PATHS; ++i) free(paths->entries[i].path);
+    kernel_mutex_destroy(&paths->lock);
+    free(paths);
+}
+
+static int file_number(GuestFdTable *table, int fd, uint64_t *number) {
+    GuestFileDescription *file = guest_fd_acquire(table, fd);
+    if (!file) return -LINUX_EBADF;
+    KernelStat status = {0};
+    int error = kernel_file_stat(file, &status);
+    guest_file_release(file);
+    *number = status.ino;
+    return error;
+}
+
+// Remembers that `fd` was opened by the path at guest address `address`, when that is absolute.
+static void remember_opened(KernelTask *task, int fd, uint64_t address) {
+    char path[KERNEL_PATH_MAX];
+    uint64_t number;
+    if (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/' ||
+        file_number(kernel_process_fds(task->process), fd, &number) || !number) return;
+    struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
+    char *copy = paths ? strdup(path) : NULL;
+    if (!copy) return;
+    kernel_mutex_lock(&paths->lock);
+    size_t at = paths->next;
+    for (size_t i = 0; i < OPENED_PATHS; ++i)
+        if (paths->entries[i].path && paths->entries[i].number == number) at = i;
+    if (at == paths->next) paths->next = (at + 1) % OPENED_PATHS;
+    free(paths->entries[at].path);
+    paths->entries[at].number = number;
+    paths->entries[at].path = copy;
+    kernel_mutex_unlock(&paths->lock);
+}
+
+// fsgetpath(buf, bufsize, fsid, objid): the bytes of the path, its NUL with them.
+int64_t darwin_fsgetpath(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
+    const GuestMemory *memory = task->process->memory;
+    int32_t fsid[2];
+    char path[KERNEL_PATH_MAX];
+    if (!args[0] || !args[1] || !args[2]) return -LINUX_EINVAL;
+    if (guest_copy_in(memory, args[2], fsid, sizeof(fsid))) return -LINUX_EFAULT;
+    size_t capacity = args[1] > sizeof(path) ? sizeof(path) : (size_t)args[1];
+    int64_t size = -LINUX_ENOENT;
+    if (darwin->fsgetpath) {
+        size = darwin->fsgetpath(fsid[0], fsid[1], args[3], path, capacity);
+    } else {
+        struct DarwinOpenedPaths *paths = __atomic_load_n(&task->process->darwin.opened_paths, __ATOMIC_ACQUIRE);
+        if (paths) kernel_mutex_lock(&paths->lock);
+        for (size_t i = 0; paths && i < OPENED_PATHS; ++i) {
+            if (!paths->entries[i].path || paths->entries[i].number != args[3]) continue;
+            size_t length = strlen(paths->entries[i].path) + 1;
+            size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
+            if (size > 0) memcpy(path, paths->entries[i].path, length);
+            break;
+        }
+        if (paths) kernel_mutex_unlock(&paths->lock);
+    }
+    if (size > 0 && guest_copy_out(memory, args[0], path, (size_t)size)) return -LINUX_EFAULT;
+    return size;
+}
+
+static int64_t open_file(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
     if (!guard && call->args[1]) {
         const GuestMemory *memory = task->process->memory;
         const unsigned char *span = guest_memory_span(memory, call->args[1], sizeof("/dev/fsevents"));
@@ -111,6 +202,13 @@ int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsign
             return lerr;
         }
     }
+    return fd;
+}
+
+int64_t darwin_open(KernelTask *task, const DarwinHost *darwin, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
+    uint64_t path = call->args[1];
+    int64_t fd = open_file(task, call, guard, guard_flags);
+    if (fd >= 0 && !darwin->fsgetpath) remember_opened(task, (int)fd, path);
     return fd;
 }
 
@@ -648,11 +746,11 @@ int64_t darwin_chmod_extended(KernelTask *task, const GuestMemory *memory,
     return 0;
 }
 
-int64_t darwin_open_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
+int64_t darwin_open_extended(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[6]) {
     int err = darwin_validate_xsecurity(memory, args[5]);
     if (err) return err;
     GuestSyscall call = {.args = {(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[4]}};
-    int64_t fd = darwin_open(task, &call, 0, 0);
+    int64_t fd = darwin_open(task, darwin, &call, 0, 0);
     if (fd >= 0 && ((uint32_t)args[2] != UINT32_MAX || (uint32_t)args[3] != UINT32_MAX)) {
         GuestSyscall ch = {.number = 55, .args = {(uint64_t)fd, (uint32_t)args[2], (uint32_t)args[3]}};
         int64_t r = kernel_darwin_linux_syscall(task, &ch).value;

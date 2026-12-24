@@ -2,6 +2,7 @@
 // AArch64 Linux host through engine/shadow/aarch64.h.
 
 #include "engine.h"
+#include "shadow_share.h"
 #include "snapshot_lazy.h"
 #include "syscall_filter.h"
 
@@ -13,6 +14,7 @@
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 
@@ -33,6 +35,12 @@ struct LinuxEngineSpace {
     AArch64ShadowSpace *shadow;
     LinuxAddressSpace *address_space;
     AArch64ShadowHost host;
+    // The program's own view of the CPU (follow_program): a Darwin guest's calls and the
+    // instructions it may run are not a Linux guest's.
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    int darwin_syscalls;
+    int forked; // since the last exec: the engine left the shared banks (aarch64_shadow_forked)
     int closed;
     struct LinuxEngineSpace *next;
 };
@@ -142,12 +150,15 @@ static void release_code(void *address, size_t size) {
 }
 
 static void write_code(void *destination, const void *source, size_t size) {
-    memcpy(destination, source, size);
+    // Shared code is written through its writable view; what runs, and is synchronized, is here.
+    unsigned char *shared = linux_shadow_share_writable(destination);
+    memcpy(shared ? shared : destination, source, size);
     __builtin___clear_cache((char *)destination, (char *)destination + size);
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
-    __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
+    uint32_t *shared = (uint32_t *)(void *)linux_shadow_share_writable(site);
+    __atomic_store_n(shared ? shared : site, instruction, __ATOMIC_RELEASE);
     __builtin___clear_cache((char *)site, (char *)site + sizeof(uint32_t));
 }
 
@@ -247,6 +258,17 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 
 // ---- Syscall entry from translated AArch64 code -------------------------------------------------
 
+// --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
+static void print_stats(ShadowThread *st, uint64_t number) {
+    enum { DARWIN_EXIT = 1, LINUX_EXIT_GROUP = 94 };
+    if (number != (st->space->darwin_syscalls ? DARWIN_EXIT : LINUX_EXIT_GROUP) || !debug_option("shadow-stats")) return;
+    char text[1024];
+    lock_engine();
+    size_t size = aarch64_shadow_format_stats(st->space->shadow, text, sizeof(text));
+    unlock_engine();
+    if (size) fprintf(stderr, "vmia-aarch64-shadow pid %ld: %s\n", (long)getpid(), text);
+}
+
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
     lock_engine();
@@ -261,10 +283,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     // safe point so pending signals / freeze requests are delivered promptly.
     atomic_store(&st->owner->interrupted, 0);
     GuestSyscall call = {
-        .number = regs.x[8],
+        .number = st->space->darwin_syscalls ? regs.x[16] : regs.x[8],
         .args = {regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5]},
         .regs = &regs,
     };
+    print_stats(st, call.number);
     engine.handler(st->owner, &call);
     if (atomic_exchange(&st->owner->interrupted, 0)) engine.safe_point(st->owner, &regs, NULL);
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
@@ -296,11 +319,51 @@ static void after_fork_child(void) {
     engine.gdb_first_stop = 0;
     held_mm = NULL;
     for (LinuxEngineSpace *s = engine.spaces; s; s = s->next) {
-        if (!s->closed && s->shadow) aarch64_shadow_forked(s->shadow, 1);
+        if (s->closed || !s->shadow) continue;
+        aarch64_shadow_forked(s->shadow, 1);
+        s->forked = 1;
     }
 }
 
+// ---- Shared banks (host/linux/shadow_share.h) ---------------------------------------------------
+
+// The headers of the shared banks at `base`: this process's own memory, which a fork copies.
+static int shared_headers(unsigned char *base, size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (mmap(base + i * (size_t)SHADOW_SHARED_BANK_BYTES, SHADOW_SHARED_HEADER_BYTES,
+                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return -1;
+    return 0;
+}
+
+// Its code has no cells: a call site is patched in place, for every process (aarch64_shadow_enter_locked).
+const LinuxShadowShareLayout linux_shadow_share_layout = {
+    .name = "vmia-aarch64-shadow",
+    .banks = SHADOW_SHARED_MAX_BANKS,
+    .code_end = SHADOW_SHARED_BANK_BYTES,
+    .map_headers = shared_headers,
+};
+
+static void shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
+                               const ShadowFileIdentity *file) {
+    lock_engine_state();
+    aarch64_shadow_mapped_file(space->shadow, start, size, offset, file);
+    unlock_engine_state();
+}
+
 // ---- LinuxEngine implementation -----------------------------------------------------------------
+
+// The program `space` runs from now on, before any of it is translated: a Darwin one makes its calls
+// with SVC #0x80 and the number in x16, and runs on the host's CPU (its executables ask for no
+// baseline that vmia could name).
+static void follow_program(LinuxEngineSpace *space, int darwin) {
+    space->cpu = engine.cpu;
+    space->isa = engine.isa;
+    space->darwin_syscalls = darwin ? 1 : 0;
+    if (!darwin) return;
+    space->isa.enforced = 0;
+    space->cpu.baseline = GUEST_CPU_HOST;
+}
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.handler = config->handler;
@@ -320,7 +383,16 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
         if (sigaction(faults[i], &action, NULL)) return "cannot install fault signal handler";
     }
+    linux_shadow_share_start(config);
     return NULL;
+}
+
+// What the translator reads of `space`'s program, a Linux one until follow_program says otherwise.
+static void host_follows_space(LinuxEngineSpace *space) {
+    follow_program(space, 0);
+    space->host.cpu = &space->cpu;
+    space->host.isa = &space->isa;
+    space->host.darwin_syscalls = &space->darwin_syscalls;
 }
 
 static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out) {
@@ -335,14 +407,14 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     }
     unlock_engine_state();
 
+    const ShadowSharedBanks *banks = found ? found->host.shared : linux_shadow_share_take(space);
     AArch64ShadowHost host = {
         .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
         .window = space->memory.window,
         .fixed_bias = &engine.fixed_bias,
         .redirect_low_window = &engine.redirect_low_window,
-        .cpu = &engine.cpu,
-        .isa = &engine.isa,
+        .shared = banks,
         .watch = 1,
         .restore_on_invalidate = 1,
         .allocate_code = allocate_code,
@@ -363,6 +435,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     if (found) {
         found->address_space = space;
         found->host = host;
+        host_follows_space(found);
         lock_engine_state();
         aarch64_shadow_rebind(found->shadow, &found->host);
         unlock_engine_state();
@@ -375,8 +448,10 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     if (!own) return "out of memory";
     own->address_space = space;
     own->host = host;
+    host_follows_space(own);
     own->shadow = aarch64_shadow_init(&own->host);
     if (!own->shadow) {
+        linux_shadow_share_release(banks); // a view stays, unused
         free(own);
         return "cannot initialize AArch64 shadow engine";
     }
@@ -439,11 +514,15 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 static void shadow_exec(LinuxEngineSpace *space) {
     lock_engine_state();
     aarch64_shadow_reset(space->shadow);
+    // A host fork's child shares again from its next program on.
+    if (space->forked) aarch64_shadow_share_reattach(space->shadow);
+    space->forked = 0;
     unlock_engine_state();
 }
 
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
+    follow_program(st->space, program->darwin_macho);
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
     st->start_pc = aarch64_shadow_load_context(&st->arch, &initial);
@@ -469,6 +548,7 @@ static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
     ShadowThread *pst = shadow_of(parent);
     ShadowThread *cst = alloc_shadow_thread(child, space);
     if (!cst) return -LINUX_ENOMEM;
+    follow_program(space, pst->space->darwin_syscalls);
     lock_engine_state();
     aarch64_shadow_fork_space(space->shadow, pst->space->shadow);
     unlock_engine_state();
@@ -517,6 +597,7 @@ static void shadow_enter(LinuxGuestThread *thread, GuestContext *regs) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *st = shadow_of(thread);
+    follow_program(st->space, thread->task->process->darwin.active);
     int err = aarch64_shadow_thread_restore(&st->arch, record, size, thread->guest_fs, &st->start_pc);
     return err ? -LINUX_EINVAL : 0;
 }
@@ -592,18 +673,17 @@ const LinuxEngine linux_shadow_engine = {
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .mapped_file = shadow_mapped_file,
 };
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
+    {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
+    {"no-translation-cache", NULL, "take and keep no translations between instances"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {NULL, NULL, NULL},
 };
-
-void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings,
-                                struct KernelCodeShareArea *area) {
-    (void)program, (void)settings, (void)area;
-}
-
-void linux_shadow_share_keep(void) {}
 
 void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
     ShadowThread *st = shadow_of(thread);

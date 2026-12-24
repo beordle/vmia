@@ -119,6 +119,7 @@
 #include "core/task/darwin_portable_host.h"
 #include "core/task/darwin_syscall.h"
 #include "core/task/darwin_windowserver.h"
+#include "core/task/darwin_workqueue.h"
 #include "host/vulkan/gpu_vk.h"
 #endif
 #if defined(__aarch64__)
@@ -501,9 +502,6 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
-#if defined(__aarch64__)
-    (void)self, (void)host, (void)address, (void)args;
-#else
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
     if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
@@ -511,13 +509,11 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
     if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
-                            .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
-                            .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
-    uint64_t mask = LINUX_GUEST_ABI.page_size - 1;
-    if (worker.engine->mapped_file)
-        worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
-#endif
+    ShadowFileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
+                               .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
+                               .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    uint64_t mask = self->space.memory.page_size - 1;
+    worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
 
 static void free_snapshot_mappings(WorkerProcess *self) {
@@ -697,10 +693,14 @@ static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target,
 
 static int64_t start_thread(WorkerThread *child);
 
-static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart *start,
-                                     const DarwinAbiThread *darwin_thread) {
-    if (!parent || !start) return -LINUX_EINVAL;
-    WorkerThread *parent_wt = (WorkerThread *)((char *)parent - offsetof(WorkerThread, task));
+// `parent` is a guest thread, or what the relay calls core as (linux_darwin_relay): the new thread's
+// engine state is then made after one of the process's threads.
+static int linux_darwin_thread_start_locked(KernelTask *parent, const DarwinThreadStart *start,
+                                            const DarwinAbiThread *darwin_thread) {
+    KernelTask *from = parent->process->tasks;
+    while (from && from != parent) from = from->next_task;
+    if (!from) from = parent->process->tasks;
+    if (!from) return -LINUX_ESRCH;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = start->tls;
@@ -727,7 +727,7 @@ static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart
     }
     kernel_task_set_tid(&child->task, tid);
     child->guest.task = &child->task;
-    int error = worker.engine->clone(&parent_wt->guest, &child->guest, start->sp);
+    int error = worker.engine->clone(&task_thread(from)->guest, &child->guest, start->sp);
     if (error) {
         kernel_ptable_remove_thread(processes(), tid);
         kernel_task_release(&child->task);
@@ -743,6 +743,16 @@ static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart
         return (int)started;
     }
     return 0;
+}
+
+static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart *start,
+                                     const DarwinAbiThread *darwin_thread) {
+    if (!parent || !start) return -LINUX_EINVAL;
+    // The threads' list and count are the SIGNAL class's, as for clone_thread.
+    unsigned held = kernel_lock_widen(parent, KSYS_LOCK_SIGNAL);
+    int error = linux_darwin_thread_start_locked(parent, start, darwin_thread);
+    kernel_lock_narrow(parent, held);
+    return error;
 }
 
 static int linux_darwin_thread_rendezvous(KernelTask *caller) {
@@ -927,6 +937,10 @@ typedef struct {
     uint32_t der_size;
     void *xml_ent;
     uint32_t xml_size;
+    uint8_t uuid[16];
+    int storage_folders;
+    int signer_verified;
+    uint8_t signer[SHA256_DIGEST_BYTES];
 } LinuxDarwinExecInfo;
 
 static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *prog) {
@@ -944,6 +958,10 @@ static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *
     info->identity_verified = prog->darwin_identity_verified || prog->darwin_platform_exec;
     info->build_platform = sig->build_platform;
     info->release_policy = prog->exec.darwin_release_policy;
+    info->storage_folders = prog->darwin_storage_folders;
+    info->signer_verified = prog->darwin_signer_verified;
+    memcpy(info->signer, prog->darwin_signer, sizeof(info->signer));
+    memcpy(info->uuid, sig->uuid, sizeof(info->uuid));
     info->has_cdhash = sig->has_cdhash;
     if (sig->has_cdhash) memcpy(info->cdhash, sig->cdhash, sizeof(info->cdhash));
     snprintf(info->identity, sizeof(info->identity), "%s", sig->identity);
@@ -973,9 +991,20 @@ static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *
     }
 }
 
+static void linux_drop_darwin_exec(LinuxDarwinExecInfo *info) {
+    free(info->der_ent);
+    free(info->xml_ent);
+    memset(info, 0, sizeof(*info));
+}
+
 static void linux_apply_darwin_exec(KernelProcess *process, LinuxDarwinExecInfo *info) {
     if (!info) return;
     if (info->active) {
+        DarwinAbiState *state = &process->darwin;
+        memcpy(state->executable_uuid, info->uuid, sizeof(state->executable_uuid));
+        memcpy(state->executable_signer, info->signer, sizeof(state->executable_signer));
+        state->executable_signer_verified = info->signer_verified;
+        state->storage_folders = info->storage_folders;
         kernel_ptable_finish_darwin_exec(
             kernel_cred_table(process), process->pid, info->release_policy,
             info->der_ent, info->der_size, info->xml_ent, info->xml_size,
@@ -987,9 +1016,79 @@ static void linux_apply_darwin_exec(KernelProcess *process, LinuxDarwinExecInfo 
             kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_VERIFIED);
         kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
     }
-    free(info->der_ent);
-    free(info->xml_ent);
-    memset(info, 0, sizeof(*info));
+    linux_drop_darwin_exec(info);
+}
+
+// The program now in `process` as a Darwin one, or no longer one: `first` when it is the instance's.
+static void linux_activate_program(KernelProcess *process, KernelTask *task, const LinuxProgram *program,
+                                   const KernelExec *exec, LinuxDarwinExecInfo *info, int first) {
+    if (process->darwin.active) {
+        kernel_darwin_kevent_proc_reset(process);
+        kernel_darwin_workqueue_proc_reset(process);
+    }
+    (void)kernel_darwin_activate_process(process, task, linux_darwin_host(), program->darwin_macho, exec->envp,
+                                         exec->envc, first ? processes() : NULL,
+                                         first ? &worker.instance.wake : NULL, first);
+    linux_apply_darwin_exec(process, info);
+    if (!program->darwin_macho) return;
+    if (debug_option("darwin-virtual-frame"))
+        kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
+    if (debug_option("darwin-virtual-events"))
+        kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+}
+
+// The relay's part in a Darwin process: what moves without a call of the guest's, as the Darwin
+// hosts' relay does it (host/darwin/fixed_native.c). It runs while the gate is open; exec, a
+// snapshot and the like close it first (linux_darwin_quiesce) and wait for a pass that runs.
+static struct {
+    _Atomic int closed, running;
+} darwin_relay;
+
+static __attribute__((noinline)) void linux_darwin_relay(KernelProcess *process) {
+    if (!process->darwin.abi_lock_ready ||
+        atomic_load_explicit(&process->freezing, memory_order_acquire)) return;
+    atomic_fetch_add(&darwin_relay.running, 1);
+    if (!atomic_load(&darwin_relay.closed) && kernel_darwin_needs_mach_poll(process)) {
+        kernel_darwin_abi_lock(process);
+        if (process->tasks) {
+            KernelTask holder;
+            kernel_darwin_relay_task(&holder, process);
+            kernel_current = &holder;
+            kernel_darwin_poll_mach(&holder, linux_darwin_host());
+            kernel_darwin_kevent_proc_ready(process);
+            kernel_darwin_workqueue_proc_ready(&holder, linux_darwin_host());
+            kernel_current = NULL;
+        }
+        kernel_darwin_abi_unlock(process);
+    }
+    atomic_fetch_sub(&darwin_relay.running, 1);
+}
+
+// Closes the gate (`closed`), when the relay's pass is over, or opens it. A pass may wait for the
+// kernel locks `task` holds, which are let go of meanwhile.
+static void linux_darwin_quiesce(KernelTask *task, int closed) {
+    atomic_store(&darwin_relay.closed, closed);
+    if (!closed || !atomic_load(&darwin_relay.running)) return;
+    unsigned held = task ? task->locks_held : 0;
+    if (held) kernel_lock_release(task);
+    while (atomic_load(&darwin_relay.running)) sched_yield();
+    if (held) kernel_lock_acquire(task, held);
+}
+
+static void linux_darwin_receive(void *context) {
+    KernelProcess *process = context;
+    kernel_signal_relay(process);
+    if (process->darwin.active) linux_darwin_relay(process);
+}
+
+// Host descriptors' readiness, and a Darwin process's events that no doorbell announces: looked at
+// each millisecond while there are any.
+static int linux_darwin_service(void *context) {
+    KernelProcess *process = context;
+    int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
+    if (!process->darwin.active) return next_ms;
+    const int own_ms = kernel_darwin_needs_mach_poll(process) ? 1 : 250;
+    return next_ms >= 0 && next_ms < own_ms ? next_ms : own_ms;
 }
 #endif
 
@@ -1189,7 +1288,15 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
 static void receive_signals(KernelProcess *process) {
     // Several guest processes: the relay hands each its own (core/task/process_set.h).
     if (worker.multi) kernel_wake_set_receiver(&worker.instance.wake, kernel_process_set_relay, &worker.inprocess_storage.set);
+#if defined(__aarch64__)
+    else {
+        kernel_wake_set_service(&worker.instance.wake, &worker.instance.instance.events->host_requests,
+                                linux_darwin_service, process);
+        kernel_wake_set_receiver(&worker.instance.wake, linux_darwin_receive, process);
+    }
+#else
     else kernel_wake_set_receiver(&worker.instance.wake, kernel_signal_relay, process);
+#endif
 }
 
 // The instance: its process table and loopback network, in memory that the broker and every
@@ -1650,7 +1757,12 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     linux_signals_forked(&self->signals);
     kernel_process_forked(task, pid, getpid(), gettid());
 #if defined(__aarch64__)
-    if (self->process.darwin.active) kernel_darwin_fork(&self->process.darwin);
+    atomic_store(&darwin_relay.closed, 0);
+    atomic_store(&darwin_relay.running, 0); // the relay is the parent's
+    if (self->process.darwin.active) {
+        kernel_darwin_fork(&self->process.darwin);
+        kernel_darwin_thread_forked(&task->darwin);
+    }
 #endif
     // Every description the parent prepared for the child is told it is the child's, with the
     // child's pid: the forking thread's and, if it has its own, the process's, which then go.
@@ -1819,17 +1931,13 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
     if (!error) {
         program_installed(self, &first->start_program);
 #if defined(__aarch64__)
-        (void)kernel_darwin_activate_process(
-            &self->process, &first->task, linux_darwin_host(), first->start_program.darwin_macho,
-            self->current_program.program.exec.envp, self->current_program.program.exec.envc,
-            NULL, NULL, 0);
-        linux_apply_darwin_exec(&self->process, &dinfo);
+        linux_activate_program(&self->process, &first->task, &first->start_program,
+                               &self->current_program.program.exec, &dinfo, 0);
 #endif
         first->start = &first->start_program;
     } else {
 #if defined(__aarch64__)
-        free(dinfo.der_ent);
-        free(dinfo.xml_ent);
+        linux_drop_darwin_exec(&dinfo);
 #endif
     }
     return error;
@@ -1987,6 +2095,9 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         self->space.memory.lazy = NULL;
         linux_snapshot_lazy_stop(&self->lazy_host);
     }
+#if defined(__aarch64__)
+    linux_darwin_quiesce(task, 1);
+#endif
     worker.engine->exec(self->engine);
     isa_exec(self, task_thread(task));
     linux_memory_reset(&self->space);
@@ -2004,18 +2115,14 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
                                       &start);
     if (error) {
 #if defined(__aarch64__)
-        free(dinfo.der_ent);
-        free(dinfo.xml_ent);
+        linux_drop_darwin_exec(&dinfo);
 #endif
         return error;
     }
     program_installed(self, &start);
 #if defined(__aarch64__)
-    (void)kernel_darwin_activate_process(
-        &self->process, task, linux_darwin_host(), start.darwin_macho,
-        self->current_program.program.exec.envp, self->current_program.program.exec.envc,
-        NULL, NULL, 0);
-    linux_apply_darwin_exec(&self->process, &dinfo);
+    linux_activate_program(&self->process, task, &start, &self->current_program.program.exec, &dinfo, 0);
+    linux_darwin_quiesce(task, 0);
 #endif
     const LinuxEngine *next = engine_of(self, start.machine);
     set_process_info(self);
@@ -2338,6 +2445,14 @@ static int open_serial(const void *context, unsigned port, uint64_t kflags, Gues
 // /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
 // number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
 // its name; any other terminal only when it is the host's own controlling terminal.
+#if defined(__aarch64__)
+// /dev/console (KernelDevFs.write_console), which a Darwin guest's daemons log to: vmia's stderr.
+static int64_t write_console(const void *buffer, size_t length) {
+    ssize_t written = write(STDERR_FILENO, buffer, length);
+    return written < 0 ? -errno : (int64_t)written;
+}
+#endif
+
 static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) {
     enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
     unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
@@ -2534,6 +2649,9 @@ static void mount_file_systems(WorkerProcess *self) {
     free(dirs);
     if (failed) fail(failed);
     worker.mounts.vfs.dev.open_terminal = open_terminal;
+#if defined(__aarch64__)
+    worker.mounts.vfs.dev.write_console = write_console;
+#endif
     give_serial_ports();
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
@@ -2980,6 +3098,18 @@ static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, u
     return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
 
+#if defined(__aarch64__)
+static void linux_peer_before_freeze(void *opaque, KernelProcess *process) {
+    (void)opaque, (void)process;
+    linux_darwin_quiesce(NULL, 1);
+}
+
+static void linux_peer_after_resume(void *opaque, KernelProcess *process) {
+    (void)opaque, (void)process;
+    linux_darwin_quiesce(NULL, 0);
+}
+#endif
+
 static void linux_peer_after_freeze(void *opaque, KernelProcess *process) {
     (void)opaque;
     kernel_signal_receive_children(processes(), process, NULL);
@@ -3008,6 +3138,10 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
 static void *linux_peer_checkpoint_main(void *arg) {
     WorkerProcess *self = arg;
     const PosixSnapshotPeerOps ops = {
+#if defined(__aarch64__)
+        .before_freeze = linux_peer_before_freeze,
+        .after_resume = linux_peer_after_resume,
+#endif
         .after_freeze = linux_peer_after_freeze,
         .prepare = linux_peer_prepare,
     };
@@ -3065,6 +3199,9 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
     posix_snapshot_debug_hold(inst, self->process.pid);
+#if defined(__aarch64__)
+    linux_darwin_quiesce(NULL, 1);
+#endif
     kernel_snapshot_freeze(control_task);
     kernel_signal_receive_children(processes(), &self->process, NULL);
 
@@ -3122,6 +3259,9 @@ static void resume_snapshot(void *host, int end) {
     }
     if (multi) posix_snapshot_leader_abort(inst, coord->member_count);
     kernel_snapshot_resume(&self->control_task);
+#if defined(__aarch64__)
+    linux_darwin_quiesce(NULL, 0);
+#endif
 }
 
 // ControlHost.keep: `stop` ends the instance as SIGKILL ends pid 1, which keeps the translations
@@ -3688,20 +3828,14 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
         program_installed(self, program);
 #if defined(__aarch64__)
         if (self->process.machine == GUEST_AARCH64) {
-            kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), program->darwin_macho);
-            self->process.darwin.active = program->darwin_macho ? 1u : 0u;
-            if (program->darwin_macho)
-                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
-            linux_apply_darwin_exec(&self->process, &dinfo);
+            linux_activate_program(&self->process, task, program, &prepared->program.exec, &dinfo, 0);
         } else {
-            free(dinfo.der_ent);
-            free(dinfo.xml_ent);
+            linux_drop_darwin_exec(&dinfo);
         }
 #endif
     } else {
 #if defined(__aarch64__)
-        free(dinfo.der_ent);
-        free(dinfo.xml_ent);
+        linux_drop_darwin_exec(&dinfo);
 #endif
     }
     kernel_current = NULL;
@@ -3759,24 +3893,14 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
             program_installed(self, program);
 #if defined(__aarch64__)
             if (self->process.machine == GUEST_AARCH64) {
-                (void)kernel_darwin_activate_process(
-                    &self->process, task, linux_darwin_host(), program->darwin_macho,
-                    prepared->program.exec.envp, prepared->program.exec.envc,
-                    NULL, NULL, 0);
-                linux_apply_darwin_exec(&self->process, &dinfo);
-                if (program->darwin_macho && debug_option("darwin-virtual-frame"))
-                    kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
-                if (program->darwin_macho && debug_option("darwin-virtual-events"))
-                    kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+                linux_activate_program(&self->process, task, program, &prepared->program.exec, &dinfo, 0);
             } else {
-                free(dinfo.der_ent);
-                free(dinfo.xml_ent);
+                linux_drop_darwin_exec(&dinfo);
             }
 #endif
         } else {
 #if defined(__aarch64__)
-            free(dinfo.der_ent);
-            free(dinfo.xml_ent);
+            linux_drop_darwin_exec(&dinfo);
 #endif
         }
     }
@@ -4078,7 +4202,18 @@ int instance_run(const RunSpec *spec) {
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
-    if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+    const char *window_error = window_setting_from_debug(&worker.window);
+    if (window_error) fail(window_error);
+    if (worker.window.kind == WINDOW_SETTING_NONE && lowest_mapping() < MM_ARENA_END) {
+#if defined(__aarch64__)
+        // An address space of 39 bits, which ends below the arena (some AArch64 kernels'): the
+        // guest's addresses are then not the host's, but those of a window.
+        worker.window = (WindowSetting){.kind = WINDOW_SETTING_CHUNKED, .shift = WINDOW_SETTING_DEFAULT_SHIFT,
+                                        .bytes = UINT64_C(16) << 30, .fork_host = 1};
+#else
+        fail("the worker must be a position-independent executable loaded above the guest arena");
+#endif
+    }
 #if defined(__aarch64__)
     worker.arm_abi = guest_abi_aarch64;
     if (debug_option("aarch64-4k")) worker.arm_abi.page_size = 4096;
@@ -4090,8 +4225,6 @@ int instance_run(const RunSpec *spec) {
     // every guest process's memory in a guest window of its own (arch/window.h), as a host process
     // that holds several guest processes keeps each; --debug window-fork=host keeps the host's fork
     // for comparison, else a fork makes a guest process in this host process.
-    const char *window_error = window_setting_from_debug(&worker.window);
-    if (window_error) fail(window_error);
     worker.multi = worker.window.kind != WINDOW_SETTING_NONE && !restore && !worker.window.fork_host;
     if (worker.window.kind != WINDOW_SETTING_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");
@@ -4367,8 +4500,7 @@ int instance_run(const RunSpec *spec) {
         if ((error = linux_program_install(&self->space, &worker.instance.instance, prepared,
                                            &worker.cpu_aux, &program))) {
 #if defined(__aarch64__)
-            free(dinfo.der_ent);
-            free(dinfo.xml_ent);
+            linux_drop_darwin_exec(&dinfo);
 #endif
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
@@ -4380,15 +4512,8 @@ int instance_run(const RunSpec *spec) {
                 processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
                 (void)kernel_ptable_darwin_start_init(processes(), self->process.pid);
             }
-            (void)kernel_darwin_activate_process(
-                &self->process, &self->main_thread.task, linux_darwin_host(), program.darwin_macho,
-                prepared->program.exec.envp, prepared->program.exec.envc,
-                processes(), &worker.instance.wake, 1);
-            linux_apply_darwin_exec(&self->process, &dinfo);
-            if (program.darwin_macho && debug_option("darwin-virtual-frame"))
-                kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
-            if (program.darwin_macho && debug_option("darwin-virtual-events"))
-                kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+            linux_activate_program(&self->process, &self->main_thread.task, &program, &prepared->program.exec,
+                                   &dinfo, 1);
         }
 #endif
         posix_detach_ready();

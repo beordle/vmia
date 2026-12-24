@@ -2104,23 +2104,6 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     return result;
 }
 
-// A synthetic KernelTask used by host relay/dispatch callbacks (Mach polling, memory pressure,
-// Mach ingest) when no guest thread is currently on the stack. Inherit the process's credentials
-// from an existing guest thread so workqueue workers spawned from relay callbacks run with the
-// process's real UID/GID rather than falling back to kernel_cred_initial() (root).
-static void init_holder_task(KernelTask *holder, KernelProcess *proc) {
-    *holder = (KernelTask){.process = proc};
-    holder->work = &holder->own_work;
-    for (KernelTask *t = proc->tasks; t; t = t->next_task) {
-        if (t->has_cred) {
-            holder->cred = t->cred;
-            holder->has_cred = 1;
-            holder->secure_exec = t->secure_exec;
-            break;
-        }
-    }
-}
-
 static _Atomic int restore_in_progress;
 static _Atomic int relay_quiesce;
 static _Atomic int relay_in_flight;
@@ -2149,8 +2132,7 @@ static void relay_memory_pressure(void *context) {
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.memory_pressure_source == source) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             kernel_darwin_memory_pressure(&holder, darwin_guest_mach_host(), notes);
             kernel_current = NULL;
@@ -2190,8 +2172,7 @@ void fixed_native_poll_mach_locked(void) {
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.active && engine.darwin_image) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, darwin_guest_mach_host());
             kernel_darwin_kevent_proc_ready(proc);
@@ -2215,8 +2196,7 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.darwin_image) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             accepted = kernel_darwin_ingest_mach(&holder, darwin_guest_mach_host(),
                                                 name, receiver, message, capacity);
@@ -2361,27 +2341,7 @@ void fixed_native_fork_child(int host_writes) {
     sigaltstack(&alt, NULL);
     if (engine.darwin_image) {
         kernel_darwin_fork(&darwin_guest_process()->darwin);
-        // XNU fork_create_child creates a fresh initial thread in the child: no inherited
-        // workqueue/workloop binding, old thread port (so thread_self_trap yields DARWIN_THREAD_SELF),
-        // special reply port, voucher, or per-thread credentials.
-        DarwinAbiThread *dt = &state->thread.task.darwin;
-        dt->stack_bottom = 0;
-        dt->pthread = 0;
-        dt->workloop = 0;
-        dt->self_port = 0;
-        dt->special_reply_port = 0;
-        dt->priority = 0;
-        dt->voucher = 0;
-        dt->restart_pending = 0;
-        dt->event_manager = 0;
-        dt->abi_lock_held = 0;
-        dt->has_thread_ids = 0;
-        memset(&dt->thread_cred, 0, sizeof(dt->thread_cred));
-        dt->cancel_state = 0;
-        dt->suspend_count = 0;
-        dt->suspend_blocker = NULL;
-        dt->receipt_pos = 0;
-        dt->kevent_fault_pos = 0;
+        kernel_darwin_thread_forked(&state->thread.task.darwin);
     }
     darwin_snapshot_gate_forked();
     darwin_guest_after_fork_ready();

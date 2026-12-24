@@ -5838,6 +5838,14 @@ int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]) {
             int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
             return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
         }
+        if (!(flags & ~allowed_flags)) {
+            // VM_FLAGS_FIXED (0): the address, truncated to a page, and only where nothing is mapped.
+            call = (GuestSyscall){.number = 222,
+                                  .args = {address & ~alignment_mask, length, protection,
+                                           2 | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED_NOREPLACE, UINT64_MAX, 0}};
+            int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
+            return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
+        }
         if ((flags & ~allowed_flags) != DARWIN_VM_FLAGS_ANYWHERE)
             return DARWIN_KERN_NOT_SUPPORTED;
         const uint64_t padding = alignment_mask - mask;

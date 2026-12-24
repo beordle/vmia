@@ -260,6 +260,7 @@ static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t gu
         return end - guest < size ? end - guest : size;
     }
     if (!window->delta || !size) return size;
+    if (guest >> GUEST_WINDOW_ADDRESS_BITS) return 0;
     uint64_t chunk = UINT64_C(1) << window->shift, end = (guest | (chunk - 1)) + 1;
     uint64_t per_page = (UINT64_C(1) << window->page_shift) / 8; // entries a page of the table holds
     int64_t delta = guest_window_entry(window, window->delta, guest >> window->shift);

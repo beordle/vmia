@@ -1,5 +1,6 @@
 #include "core/task/program.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
@@ -98,7 +99,8 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     uint16_t version = 3;
     uint16_t cache_line = 64;
     uint8_t page_shift = (uint8_t)(page_size == 16384 ? 14 : 12);
-    uint64_t mem_size = UINT64_C(4) * 1024 * 1024 * 1024;
+    uint64_t mem_size = (uint64_t)KERNEL_RAM_KB * 1024;
+    const uint8_t cpus = (uint8_t)kernel_online_cpus(); // 64 at most
     uint32_t cpufamily = 0x1b588bb3u; // CPUFAMILY_ARM_FIRESTORM_ICESTORM
     memcpy(page + 0x010, &caps64, sizeof(caps64));         // _COMM_PAGE_CPU_CAPABILITIES64
     memcpy(page + 0x01e, &version, sizeof(version));       // _COMM_PAGE_VERSION
@@ -106,9 +108,9 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     page[0x024] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_32
     page[0x025] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_64
     memcpy(page + 0x026, &cache_line, sizeof(cache_line)); // _COMM_PAGE_CACHE_LINESIZE
-    page[0x034] = 4;                                       // _COMM_PAGE_ACTIVE_CPUS
-    page[0x035] = 4;                                       // _COMM_PAGE_PHYSICAL_CPUS
-    page[0x036] = 4;                                       // _COMM_PAGE_LOGICAL_CPUS
+    page[0x034] = cpus;                                    // _COMM_PAGE_ACTIVE_CPUS
+    page[0x035] = cpus;                                    // _COMM_PAGE_PHYSICAL_CPUS
+    page[0x036] = cpus;                                    // _COMM_PAGE_LOGICAL_CPUS
     page[0x037] = page_shift;                              // _COMM_PAGE_KERNEL_PAGE_SHIFT
     memcpy(page + 0x038, &mem_size, sizeof(mem_size));     // _COMM_PAGE_MEMORY_SIZE
     memcpy(page + 0x080, &cpufamily, sizeof(cpufamily));   // _COMM_PAGE_CPUFAMILY

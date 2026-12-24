@@ -562,6 +562,7 @@ typedef struct {
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
+    struct DarwinOpenedPaths *opened_paths; // fsgetpath without the host's (darwin_fs.c)
     uint8_t active; // 1 when running a Darwin Mach-O guest image
     char home[256];
     char xpc_service_name[256];
@@ -615,6 +616,11 @@ uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_worker_exit(struct KernelProcess *process, const DarwinHost *darwin);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
+// The one thread of a fork's child: a new thread, with none of the forking thread's Darwin state.
+void kernel_darwin_thread_forked(DarwinAbiThread *thread);
+// What the host's relay, which is no guest thread, calls core as for `process`: with the credentials
+// of one of its threads. For the time the process's ABI lock is held.
+void kernel_darwin_relay_task(struct KernelTask *holder, struct KernelProcess *process);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
 void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
 void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);

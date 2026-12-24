@@ -1327,14 +1327,14 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         kernel_lock_release(task);
         break;
     case 277: // open_extended
-        result.value = darwin_open_extended(task, memory, args);
+        result.value = darwin_open_extended(task, darwin, memory, args);
         break;
     case 5: case 398:                          // open, open_nocancel
         call.args[3] = call.args[2];
         call.args[2] = call.args[1];
         call.args[1] = call.args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     case 441: // guarded_open_np
@@ -1354,7 +1354,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[0];
         call.args[2] = args[3];
         call.args[3] = number == 484 ? args[6] : args[4];
-        result.value = darwin_open(task, &call, guard, (unsigned)args[2]);
+        result.value = darwin_open(task, darwin, &call, guard, (unsigned)args[2]);
         break;
     }
     case 442: { // guarded_close_np
@@ -1445,7 +1445,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 463: case 464:                        // openat, openat_nocancel
         if ((int)call.args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     case 2: // fork
@@ -1971,7 +1971,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[0];
         call.args[2] = args[1];
         call.args[3] = args[4];
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     }
@@ -1983,7 +1983,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[1];
         call.args[2] = args[2];
         call.args[3] = args[5];
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     }
@@ -2184,26 +2184,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 358: result.value = darwin_set_audit_info(task, args[0], args[1]); break;
     case 331: result.value = 0; break; // __disable_threadsignal
     case 334: case 423: result.value = darwin_semwait_signal(darwin, state, args); break;
-    case 427: { // fsgetpath(buf, bufsize, fsid, objid)
-        if (!darwin->fsgetpath) {
-            result.value = -LINUX_ENOSYS;
-        } else if (!args[0] || !args[1] || !args[2]) {
-            result.value = -LINUX_EINVAL;
-        } else {
-            int32_t fsid[2] = {0, 0};
-            if (guest_copy_in(memory, args[2], fsid, sizeof(fsid))) {
-                result.value = -LINUX_EFAULT;
-            } else {
-                size_t cap = args[1] > 4096 ? 4096 : (size_t)args[1];
-                char path_buf[4096];
-                int64_t n = darwin->fsgetpath(fsid[0], fsid[1], args[3], path_buf, cap);
-                if (n < 0) result.value = n;
-                else if (guest_copy_out(memory, args[0], path_buf, (size_t)n)) result.value = -LINUX_EFAULT;
-                else result.value = n;
-            }
-        }
-        break;
-    }
+    case 427: result.value = darwin_fsgetpath(task, darwin, args); break;
     case 428: // audit_session_self
         result.value = DARWIN_MACH_PORT_NULL;
         if (state->audit_refs < UINT16_MAX) {
@@ -2588,6 +2569,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->cfprefsd = NULL;
     state->pasteboard = NULL;
     state->trustd = NULL;
+    state->opened_paths = NULL;
     darwin_restore_registered(state, state->channels, handles, reused_page0);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
@@ -2605,6 +2587,40 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->gpu_lock_ready = 1;
     kernel_mutex_init(&state->psynch_lock);
     state->psynch_lock_ready = 1;
+}
+
+void kernel_darwin_thread_forked(DarwinAbiThread *thread) {
+    // XNU's fork_create_child: no inherited workqueue or workloop binding, thread port (so that
+    // thread_self_trap yields DARWIN_THREAD_SELF), special reply port, voucher or credentials.
+    thread->stack_bottom = 0;
+    thread->pthread = 0;
+    thread->workloop = 0;
+    thread->self_port = 0;
+    thread->special_reply_port = 0;
+    thread->priority = 0;
+    thread->voucher = 0;
+    thread->restart_pending = 0;
+    thread->event_manager = 0;
+    thread->abi_lock_held = 0;
+    thread->has_thread_ids = 0;
+    memset(&thread->thread_cred, 0, sizeof(thread->thread_cred));
+    thread->cancel_state = 0;
+    thread->suspend_count = 0;
+    thread->suspend_blocker = NULL;
+    thread->receipt_pos = 0;
+    thread->kevent_fault_pos = 0;
+}
+
+void kernel_darwin_relay_task(KernelTask *holder, KernelProcess *process) {
+    *holder = (KernelTask){.process = process, .darwin.abi_lock_held = 1};
+    holder->work = &holder->own_work;
+    for (KernelTask *t = process->tasks; t; t = t->next_task) {
+        if (!t->has_cred) continue;
+        holder->cred = t->cred;
+        holder->has_cred = 1;
+        holder->secure_exec = t->secure_exec;
+        break;
+    }
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
@@ -2668,6 +2684,8 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
     state->pasteboard = NULL;
     darwin_trustd_destroy(state->trustd);
     state->trustd = NULL;
+    darwin_opened_paths_destroy(state->opened_paths);
+    state->opened_paths = NULL;
 }
 
 // A dedicated worker is about to _exit. Finish cross-process notifications and release
