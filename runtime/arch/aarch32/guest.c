@@ -181,6 +181,16 @@ static const IrHelper helper_neon_def = {"aarch32_neon", helper_neon, IR_HELPER_
 static const IrHelper helper_vcvt_def = {"aarch32_vcvt", helper_vcvt, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
                                          AARCH32_HELPER_VCVT, 1};
 
+static uint64_t helper_counter(void *state, uint64_t which, uint64_t b, uint64_t c) {
+    (void)b, (void)c;
+    const AArch64CpuEnv *env = ((const AArch64CpuState *)state)->env;
+    if (which) return env && env->cntfrq ? env->cntfrq : UINT64_C(1000000000);
+    return env && env->cntvct ? env->cntvct(env->ctx) : 0;
+}
+
+static const IrHelper helper_counter_def = {"aarch32_counter", helper_counter, IR_HELPER_READS_STATE,
+                                            AARCH32_HELPER_COUNTER, 1};
+
 _Static_assert(AARCH64_HELPER_FP_OP == 1 && AARCH64_HELPER_SIMD_OP == 2 && AARCH64_HELPER_CRC32 == 3,
                "AArch32's table keeps AArch64's helpers under their numbers");
 const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT] = {
@@ -190,6 +200,7 @@ const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT] = {
     [AARCH64_HELPER_CRC32] = &aarch64_helper_crc32,
     [AARCH32_HELPER_NEON] = &helper_neon_def,
     [AARCH32_HELPER_VCVT] = &helper_vcvt_def,
+    [AARCH32_HELPER_COUNTER] = &helper_counter_def,
 };
 
 // A call of the Advanced SIMD helper a back end may make itself: AArch64's lowering of the word
@@ -245,20 +256,4 @@ int aarch32_cpu_exit(AArch64CpuState *s, const IrExit *e) {
         s->exit_info[2] = aarch32_key_address(s->pc);
     }
     return kind;
-}
-
-uint64_t aarch32_hwcap(void) {
-    // HALF, THUMB, FAST_MULT, EDSP, TLS, IDIVA, IDIVT, LPAE: arm64's COMPAT_ELF_HWCAP_DEFAULT; VFP,
-    // VFPv3, VFPv4, NEON, VFPD32: what arm64 adds for a core with floating point and Advanced SIMD
-    // (vfp.c, neon.c).
-    enum { HALF = 1u << 1, THUMB = 1u << 2, FAST_MULT = 1u << 4, VFP = 1u << 6, EDSP = 1u << 7, NEON = 1u << 12,
-           VFPv3 = 1u << 13, TLS = 1u << 15, VFPv4 = 1u << 16, IDIVA = 1u << 17, IDIVT = 1u << 18,
-           VFPD32 = 1u << 19, LPAE = 1u << 20 };
-    return HALF | THUMB | FAST_MULT | VFP | EDSP | NEON | VFPv3 | TLS | VFPv4 | IDIVA | IDIVT | VFPD32 | LPAE;
-}
-
-uint64_t aarch32_hwcap2(void) {
-    // The Cryptographic Extension (AES, VMULL.P64, SHA1, SHA256) and CRC32 (neon.c, lift.c).
-    enum { AES = 1u << 0, PMULL = 1u << 1, SHA1 = 1u << 2, SHA2 = 1u << 3, CRC32 = 1u << 4 };
-    return AES | PMULL | SHA1 | SHA2 | CRC32;
 }

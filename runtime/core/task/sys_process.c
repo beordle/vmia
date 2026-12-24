@@ -3,6 +3,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
 #include "core/task/timer.h"
+#include "core/task/vdso.h"
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
 #include "core/linux_errno.h"
@@ -641,9 +642,24 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
+void kernel_process_program_installed(KernelProcess *process, const GuestAbi *abi, GuestAddress vdso) {
+    GuestAddress sigreturn = {0}, legacy = {0};
+    if (abi->machine == GUEST_AARCH32) {
+        sigreturn.value = GUEST_AARCH32_VECTORS_BASE + GUEST_AARCH32_SIGRETURN_OFFSET;
+    } else if (vdso.value && abi->machine == GUEST_I386) {
+        sigreturn = guest_vdso_ia32_rt_sigreturn(vdso);
+        legacy = guest_vdso_ia32_sigreturn(vdso);
+    } else if (vdso.value && abi->machine == GUEST_AARCH64) {
+        sigreturn = guest_vdso_arm64_sigreturn(vdso);
+    }
+    process->abi = abi;
+    process->vdso_sigreturn = sigreturn.value;
+    process->vdso_sigreturn_legacy = legacy.value;
+}
+
 // struct robust_list_head: three pointer-wide words (a 32-bit ABI's compat_robust_list_head 12 bytes).
 static size_t robust_width(const KernelProcess *process) {
-    return process->abi && kernel_compat_machine(process->abi->machine) ? 4 : 8;
+    return process->abi && guest_machine_is_32bit(process->abi->machine) ? 4 : 8;
 }
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {

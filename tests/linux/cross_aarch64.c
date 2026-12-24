@@ -245,6 +245,7 @@ static void *code_writer(void *arg) {
     }
     return NULL;
 }
+static int private_copies; // -private-copies: the host's private views of a file are copies of it
 static int code_views(void) {
     int fd = memfd_create("code", 0);
     if (fd < 0 || ftruncate(fd, 4096) != 0) return 1;
@@ -282,12 +283,12 @@ static int code_views(void) {
     if (p == MAP_FAILED) return 3;
     int (*private_fn)(void) = (int (*)(void))(void *)p;
     set_code(w, 7, p);
-    if (private_fn() != 7) return 20;
+    if (!private_copies && private_fn() != 7) return 20;
     uint32_t *w2 = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (w2 == MAP_FAILED) return 4;
     set_code(w2, 8, p);
     heap_churn();
-    if (private_fn() != 8) return 21;
+    if (!private_copies && private_fn() != 8) return 21;
     // Code in a page of its own, made writable, rewritten and executable again.
     uint32_t *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (own == MAP_FAILED) return 5;
@@ -644,6 +645,9 @@ static int flags_kept(void) {
 }
 
 int main(int argc, char **argv) {
+    // A private mapping that no copy-on-write view fits is a copy of the file on Windows, which later
+    // writes to the file do not change (host/win32/memory.c, map_private_copy).
+    if (argc > 1 && !strcmp(argv[1], "-private-copies")) private_copies = 1, --argc, ++argv;
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
     if (argc == 2 && strcmp(argv[1], "code-events") == 0) {
         int events = code_events();
@@ -687,6 +691,20 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; ++i) pthread_join(th[i], NULL);
     if (atomic_load(&g_atomic_sum) != 2000ULL * (1 + 2 + 3 + 4)) return 5;
     if (g_tls_magic != 0x1122334455667788ULL) return 6;
+
+    // The shifts by an immediate of one D register, which clear its upper half:
+    uint64x2_t shifted[3];
+    const uint64x2_t wide = {0x8123456789abcdefULL, ~0ULL};
+    __asm__("shl %d0, %d3, #52\n ushr %d1, %d3, #4\n sshr %d2, %d3, #60"
+            : "=&w"(shifted[0]), "=&w"(shifted[1]), "=&w"(shifted[2]) : "w"(wide));
+    if (shifted[0][0] != 0xdefULL << 52 || shifted[1][0] != 0x08123456789abcdeULL ||
+        shifted[2][0] != 0xfffffffffffffff8ULL || shifted[0][1] | shifted[1][1] | shifted[2][1]) return 40;
+    // The conversions of a scalar that stays in an FP register:
+    double truncated = -3.75, converted;
+    __asm__("fcvtzs %d0, %d0\n scvtf %d1, %d0" : "+w"(truncated), "=w"(converted));
+    int64_t whole;
+    memcpy(&whole, &truncated, sizeof(whole));
+    if (whole != -3 || converted != -3.0) return 41;
 
     // 2. sigaltstack + SIGSEGV mprotect recovery preserving NEON registers:
     static uint8_t alt_buf[65536];

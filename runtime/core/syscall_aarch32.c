@@ -17,7 +17,7 @@
 // socketcall or ipc multiplexer in the EABI: each socket and IPC call has its number. Nothing here
 // knows a host.
 
-#include "syscall_arm32.h"
+#include "syscall_aarch32.h"
 
 #include "guest.h"
 #include "linux_errno.h"
@@ -263,11 +263,13 @@ static GuestSyscallResult arm_cacheflush(CompatCall *c) {
 
 // set_tls(value): the thread's TPIDRRO_EL0, AArch32's TPIDRURO, which it reads with
 // mrc p15, 0, Rt, c13, c0, 3 (arm64's compat_arm_syscall). The worker keeps it
-// (HostTask.arm_set_tls); without it, ENOSYS.
+// (HostTask.thread_bases); without it, ENOSYS.
 static GuestSyscallResult arm_set_tls(CompatCall *c) {
     const Host *host = c->task->process->host;
-    if (!host || !host->task || !host->task->arm_set_tls) return value(-LINUX_ENOSYS);
-    return value(host->task->arm_set_tls(c->task, (uint32_t)c->a[0]));
+    if (!host || !host->task || !host->task->thread_bases) return value(-LINUX_ENOSYS);
+    uint64_t bases[2] = {(uint32_t)c->a[0], 0};
+    host->task->thread_bases(c->task, 1, bases);
+    return value(0);
 }
 
 // ARM's private calls (arch/arm/include/uapi/asm/unistd.h, __ARM_NR_BASE 0x0f0000). arm64 answers
@@ -616,34 +618,34 @@ static const CompatEntry *arm_private(uint64_t number, const char **name) {
     SAME(441, epoll_pwait2, 441, S(0))                                                                  \
     SAME(452, fchmodat2, 452, S(0))
 
-enum { ARM32_NUMBERS = 453 };
+enum { AARCH32_NUMBERS = 453 };
 
 #define ARM32_SAME(nr, name, a64, mask) [nr] = {(uint16_t)((a64) + 1), (uint8_t)(mask), NULL},
 #define ARM32_CONV(nr, name, a64, convert) [nr] = {(uint16_t)((a64) + 1), 0, convert},
-static const CompatEntry arm32_table[ARM32_NUMBERS] = {ARM32_CALLS(ARM32_SAME, ARM32_CONV)};
+static const CompatEntry arm32_table[AARCH32_NUMBERS] = {ARM32_CALLS(ARM32_SAME, ARM32_CONV)};
 #undef ARM32_SAME
 #undef ARM32_CONV
 
 #define ARM32_NAME_SAME(nr, name, a64, mask) [nr] = #name,
 #define ARM32_NAME_CONV(nr, name, a64, convert) [nr] = #name,
-static const char *const arm32_names[ARM32_NUMBERS] = {ARM32_CALLS(ARM32_NAME_SAME, ARM32_NAME_CONV)};
+static const char *const arm32_names[AARCH32_NUMBERS] = {ARM32_CALLS(ARM32_NAME_SAME, ARM32_NAME_CONV)};
 #undef ARM32_NAME_SAME
 #undef ARM32_NAME_CONV
 
-const CompatAbi kernel_compat_arm32 = {
-    .machine = GUEST_ARM,
+const CompatAbi kernel_compat_aarch32 = {
+    .machine = GUEST_AARCH32,
     .native = GUEST_AARCH64,
     .dispatch = kernel_aarch64_dispatch,
     .numbers = compat_native_aarch64,
     .table = arm32_table,
     .names = arm32_names,
-    .count = ARM32_NUMBERS,
+    .count = AARCH32_NUMBERS,
     .beyond = arm_private,
     .stat64_encode = stat64_encode,
     .flock64_packed = 0,
     .pair_aligned = 1,
 };
 
-GuestSyscallResult kernel_arm32_dispatch(KernelTask *task, const GuestSyscall *call) {
-    return kernel_compat_dispatch(&kernel_compat_arm32, task, call);
+GuestSyscallResult kernel_aarch32_dispatch(KernelTask *task, const GuestSyscall *call) {
+    return kernel_compat_dispatch(&kernel_compat_aarch32, task, call);
 }

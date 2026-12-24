@@ -30,7 +30,6 @@ typedef struct WindowsAllocation WindowsAllocation;
 // (core/task/exec_hooks.h): guest pages are host data, writable or read-only, never host-executable.
 // The hooks may be NULL.
 typedef struct {
-    GuestMachine machine;
     // What the guest is shown of its CPU (abi/cpu_model.h), in its auxiliary vector. NULL: its
     // architecture's default baseline.
     const GuestCpuModel *cpu;
@@ -65,6 +64,7 @@ typedef struct {
 
 typedef struct {
     GuestMemory memory;
+    GuestMachine machine; // its program's (windows_image_set_abi)
     WindowsMappedElf *mapped; // the program first, then its interpreter
     size_t mapped_count, mapped_capacity;
     WindowsAllocation *allocations; // what windows_mmap reserved
@@ -77,16 +77,16 @@ typedef struct {
 // call can move the array. Returns 0 or a negative Linux errno.
 int windows_image_reserve(WindowsImage *image, size_t count);
 
-// Gives `image` the page size of `abi`'s guests (GuestAbi.page_size), before anything is mapped.
+// `image` is to hold a program of `abi`: its machine and page size, before anything is mapped.
 // NULL, or why this host cannot run them: its pages do not divide the guest's.
-const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi);
+const char *windows_image_set_abi(WindowsImage *image, const GuestAbi *abi);
 
 // The host protection of guest pages with permissions `permissions` (GUEST_*): data, writable or
 // read-only, never host-executable (WindowsLoader).
 DWORD windows_image_data_protection(unsigned permissions);
 
 // Maps prepared `program` (its ELF file, its interpreter and a vDSO) into `image`, whose
-// memory.page_size and memory.stack are set and which holds nothing else yet, and writes its
+// ABI (windows_image_set_abi) and memory.stack are set and which holds nothing else yet, and writes its
 // initial stack into `stack` (memory.stack.size bytes, which the caller puts in place). The
 // program starts at *entry with *sp. 0 or a negative Linux errno; on failure `image` holds what
 // was mapped, for windows_image_release.

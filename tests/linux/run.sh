@@ -371,6 +371,12 @@ mkdir -p "$out/bridge/libraries"
 cp "$out/bridge/arm64/vmia_bridge_arm" "$out/bridge/libraries/libarm.so"
 "$zig" cc -target x86_64-linux-musl -dynamic -O1 -Wall -Wextra -Werror -I "$runtime/guest/bridge" \
     "$here/isa_bridge.c" -o "$out/bridge/isa_bridge"
+# 32-bit ARM programs in an AArch64 process (runtime/refactor/58-aarch32.md), as A32 and as Thumb-2 code.
+for arch in arm thumb; do
+    "$zig" cc -target $arch-linux-musleabihf -mcpu=cortex_a15 -O1 -static -Wall -Wextra -Werror -pthread \
+        "$here/arm32.c" -o "$out/arm32_$arch"
+done
+"$zig" cc -target aarch64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/arm32.c" -o "$out/arm32_from64"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -4111,6 +4117,20 @@ share_check isa-call-cache-warm "the second run took the first one's translation
 # refused, and the guest goes on.
 snapshot_run isa-call-held 'isa_call: holding' --isa aarch64 --cpu x86-64-v2 --root / "$out/isa_call" --hold
 expect_line isa-call-held-snapshot stderr 'vmia: no snapshot: a process has the ISA bridge open, which a snapshot does not save yet'
+# ARM programs, each at the end execing an AArch64 one; the first started by an AArch64 one. The same
+# programs run under qemu-arm, where there is one.
+expect arm32-a32 0 timeout 60 $run --root / "$out/arm32_from64" "$out/arm32_arm" "$out/cross_aarch64" "$out"
+expect arm32-t32 0 timeout 60 $run --root / "$out/arm32_thumb" "$out/cross_aarch64" "$out"
+for test_name in arm32-a32 arm32-t32; do
+    expect_line $test_name stdout PASSED
+    expect_line $test_name stdout 'AARCH64_ON_X86_64_LINUX_OK'
+done
+if [ -n "$qemu_a32" ]; then
+    expect arm32-a32-qemu 0 timeout 60 "$qemu_a32" "$out/arm32_arm" -qemu
+    expect arm32-t32-qemu 0 timeout 60 "$qemu_a32" "$out/arm32_thumb" -qemu
+else
+    echo "arm32: not compared with qemu-arm, which is not here"
+fi
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

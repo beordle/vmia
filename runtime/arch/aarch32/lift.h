@@ -41,6 +41,7 @@ enum {
     // arithmetic is AArch64's scalar floating point, as FPSCR's controls are FPCR's.
     AARCH32_HELPER_NEON = 4, // an AArch64 word (a) under Advanced SIMD's "standard FPSCR value"
     AARCH32_HELPER_VCVT,     // a = a value, b = AARCH32_VCVT_*: VFP's conversions to and from integers
+    AARCH32_HELPER_COUNTER,  // the generic timer: a = 0 CNTVCT, 1 CNTFRQ
     AARCH32_HELPER_COUNT,
 };
 // AARCH32_HELPER_VCVT's b: the direction, the float's size, the integer's (16 or 32 bits) and
@@ -61,12 +62,6 @@ struct IrExit;
 // What the exit `e` of an AArch32 block means for the thread, as aarch64_cpu_exit (the signal, its
 // code and address in exit_info), with AArch32's alignment faults and instruction addresses.
 int aarch32_cpu_exit(struct AArch64CpuState *s, const struct IrExit *e);
-
-// AT_HWCAP and AT_HWCAP2 of an AArch32 program (arm64's compat hwcaps): what this front end executes.
-// AT_PLATFORM is AARCH32_PLATFORM, arm64's COMPAT_ELF_PLATFORM.
-#define AARCH32_PLATFORM "v8l"
-uint64_t aarch32_hwcap(void);
-uint64_t aarch32_hwcap2(void);
 
 // Lifts the block at key `pc`. Bytes come from `src` by address (no T bit). Options as AArch64's:
 // max_insns (0: AARCH64_LIFT_MAX_INSNS) and no_optimize; superblock and stop_at_call are ignored.

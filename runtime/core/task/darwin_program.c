@@ -69,10 +69,10 @@ static void darwin_ensure_default_ca_env(KernelFiles *files, KernelExec *exec) {
     exec->envc += 1;
 }
 
-int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
+int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     const KernelFileBytes *bytes = &program->exec.contents;
     if (!darwin_macho_candidate(bytes->data, bytes->size))
-        return kernel_program_prepare(files, GUEST_AARCH64, program);
+        return kernel_program_prepare(files, machine, program);
 
     int error = darwin_macho_plan(bytes->data, bytes->size, DARWIN_MH_EXECUTE, &program->image,
                                  &program->darwin_executable);
@@ -82,6 +82,7 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
         if (!error) error = darwin_macho_plan(loader->data, loader->size, DARWIN_MH_DYLINKER, &program->interpreter, NULL);
     }
     if (!error) {
+        program->machine = program->image.machine = GUEST_AARCH64;
         program->darwin_macho = 1;
         darwin_ensure_default_ca_env(files, &program->exec);
     }

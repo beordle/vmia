@@ -133,6 +133,7 @@ typedef struct WasmAotJumps {
     uint32_t mask;
     uint32_t count;
     uint32_t alloc_gen;
+    uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
     uint64_t max_pc;
     // The live code whose table slots it holds (wasm_aot_jumps_attach), and the other jump tables
@@ -183,7 +184,8 @@ typedef struct WasmAotLiftOps {
     int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
-    uint32_t align_mask; // 3 for AArch64, 0 for x86-64
+    uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
+    uint64_t pc_tags;    // as WasmAotJumps.pc_tags
 } WasmAotLiftOps;
 
 typedef struct WasmAotCachedMod {

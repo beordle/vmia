@@ -41,11 +41,15 @@ typedef struct NommuSpace {
     void *watch_context;
     GuestPagedBands bands; // above low_bytes (core/mm/guest_paged_bands.h)
     int full_64bit;
+    GuestMachine compat32; // the 32-bit ABI of the program it holds, or GUEST_ANY (nommu_space_set_compat32)
     const NommuSpaceConfig *config;
 } NommuSpace;
 
 int nommu_space_init(NommuSpace *space, const NommuSpaceConfig *config, size_t page_size);
 void nommu_space_enable_64bit(NommuSpace *space);
+// An empty space for a program of the 32-bit ABI `compat32`, whose window ends at the ABI's TASK_SIZE
+// with the stack on top and what the kernel places below it; GUEST_ANY: a 64-bit program's again.
+void nommu_space_set_compat32(NommuSpace *space, GuestMachine compat32);
 // Translation-only windows borrow 4 KiB frames from another page-table owner.
 // They have no VMIA regions, backing files, or brk. Never discard a managed mm this way.
 int nommu_space_cache_page(NommuSpace *space, uint64_t va, unsigned access, uintptr_t bytes);

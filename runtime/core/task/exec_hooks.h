@@ -28,7 +28,7 @@ typedef struct ExecHooks {
     // shows), wherever it was placed. Optional: NULL calls invalidate with the new view's range.
     void (*shared_view)(void *backend, uint64_t start, size_t size);
     // The guest says that it wrote code in [start, start + size) and will run it: ARM's cacheflush
-    // (core/syscall_arm32.c), as AArch64's dc cvau / ic ivau would. A backend that keeps translations
+    // (core/syscall_aarch32.c), as AArch64's dc cvau / ic ivau would. A backend that keeps translations
     // of writable code until told (arch/ir/ir_cache.h, IrCodeSync: ir_code_sync_note) drops them.
     // Optional: NULL calls invalidate with the range.
     void (*code_sync)(void *backend, uint64_t start, size_t size);

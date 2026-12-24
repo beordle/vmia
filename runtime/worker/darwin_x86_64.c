@@ -42,6 +42,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_exec.h"
+#include "darwin_cross_engine.h"
 #include "wasm32_guest.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
@@ -937,13 +938,25 @@ int darwin_worker_main(const WorkerStart *start) {
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
-    // A restored process is shown the CPU its snapshot recorded (restore_snapshot).
-    const char *failure = x86_shadow_configure(start->insn_policy, restoring ? NULL : start->cpu, &worker.policy,
-                                               &worker.model);
-    if (failure) return report(failure);
-    worker.memory.page_size = guest_abi_x86_64.page_size;
-    if ((size_t)getpagesize() != worker.memory.page_size) return report("Darwin x86_64 must provide 4 KiB pages");
-    if (darwin_x86_memory_init(&worker.space, &worker.memory)) return report("cannot reserve the guest address space");
+    // A program of an ARM architecture runs in an engine and a space of its own (darwin_cross_engine.h).
+    static DarwinGuestSpace cross_space;
+    const bool cross = !restoring && start->platform && !strcmp(start->platform, "linux/arm64");
+    const char *failure;
+    if (cross) {
+        if (start->insn_policy) return report("an instruction policy is for x86-64 programs");
+        failure = darwin_cross_choose_cpu(start->cpu);
+        if (!failure && darwin_space_init_subpages(&cross_space)) failure = "cannot reserve the guest address space";
+        if (failure) return report(failure);
+        snapshots = 0;
+    } else {
+        // A restored process is shown the CPU its snapshot recorded (restore_snapshot).
+        failure = x86_shadow_configure(start->insn_policy, restoring ? NULL : start->cpu, &worker.policy, &worker.model);
+        if (failure) return report(failure);
+        worker.memory.page_size = guest_abi_x86_64.page_size;
+        if ((size_t)getpagesize() != worker.memory.page_size) return report("Darwin x86_64 must provide 4 KiB pages");
+        if (darwin_x86_memory_init(&worker.space, &worker.memory))
+            return report("cannot reserve the guest address space");
+    }
 
     // The process's first thread, before any other runs.
     main_thread.thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
@@ -957,7 +970,8 @@ int darwin_worker_main(const WorkerStart *start) {
         if (pread(WORKER_RESTORE_FD, whead, sizeof(whead), 0) == 8 && wasm32_is_snapshot_magic(whead, 8))
             restoring_wasm = 1;
     }
-    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring && !restoring_wasm))
+    if (cross ? darwin_guest_init(&cross_space.memory, &cross_space, WORKER_BROKER_FD, &darwin_cross_guest_engine, 0)
+              : darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring && !restoring_wasm))
         return report("cannot initialize the guest process");
     darwin_guest_set_wasm32_runner(wasm32_guest_run);
     static const DarwinWasm32SnapshotHooks wasm32_snap_hooks = {
@@ -1023,6 +1037,16 @@ int darwin_worker_main(const WorkerStart *start) {
             }
         }
         return restore_main(start, snapshots);
+    }
+    if (cross) {
+        if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
+        GuestAddress sp, pc;
+        failure = darwin_cross_first_program(&cross_space, start->argv.count, (char *const *)start->argv.items,
+                                             start->env.count, (char *const *)start->env.items, &sp, &pc);
+        if (failure) return report(failure);
+        worker_start_ready(start);
+        linux_trace_set_mask(linux_trace_parse(start->trace));
+        return darwin_cross_run(sp, pc) ? report("no memory to run the program") : 0;
     }
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
     darwin_guest_show_cpu(&worker.model);

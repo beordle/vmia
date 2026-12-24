@@ -134,6 +134,7 @@ int a32_clrex(A32Lift *L);
 // DMB (nothing to do), DSB/ISB (the code-sync protocol of IrGuest.code_sync_offset).
 int a32_barrier(A32Lift *L, int sync);
 // MRC/MCR p15: the thread ID registers and the CP15 barriers; the rest is UNDEFINED.
+int a32_mrrc(A32Lift *L, unsigned opc1, unsigned crm, unsigned rt, unsigned rt2); // MRRC p15
 int a32_cp15(A32Lift *L, int read, unsigned rt, unsigned opc1, unsigned crn, unsigned crm, unsigned opc2);
 // What an access with base register rn uses: R[rn], or Align(PC, 4) for 15; its IR_MEM_* flags.
 IrValue a32_base(A32Lift *L, unsigned rn);

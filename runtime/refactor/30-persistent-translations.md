@@ -117,11 +117,11 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 - 载入之后 `TAKEN`（broker 摸一下 mtime）或 `REFUSED`（不是这个构建能用的，broker 删掉）。
 - pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去，再让目录合乎预算，4.5 节：这个文件单独就超过预算时也删掉它，答 `EFBIG`，跟踪里是 `too large, dropped`）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过 `--debug translation-cache-limit` 时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
 - 一个宿主进程跑整个实例时（`--debug window=...`，没有 broker 进程）同一段代码在 worker 自己里做；这时如果有 Landlock，状态目录照样打不开，缓存不取不存（没有改）。
-- **每种客体架构一个文件**（`LinuxBrokerCacheFile`）：x86-64 worker 上 x86-64 客体的翻译归 shadow 引擎（`LINUX_BROKER_CACHE_X86_64_GUESTS`），AArch64 客体的归 IR JIT（`LINUX_BROKER_CACHE_AARCH64_GUESTS`，`worker/linux_x86_64.c` 的 `a64_jit_*`）。broker 对每一种各收一次名字，两种不许同名（`EEXIST`）；`WRITE`、`KEEP` 等步骤带着是哪一个。原来 broker 只收一个名字，而 shadow 引擎在知道程序是哪种架构之前就报了名，IR JIT 的 `OPEN` 总是 `EPERM`；IR JIT 取不取又是按默认引擎（`chosen_engine()`，从来不是它）判断的。两处都让 AArch64 客体的翻译从来不存不取。现在第一个进程在运行客体之前给 IR JIT 的文件起名（`a64_jit_share_name`，哈希里有 IR JIT 的标签、构建身份、根、CPU 和程序），第一个启动 IR JIT 的进程在它建好共享池之后载入（`a64_jit_share_take`，在 `start_engine` 里，只一次），pid 1 结束时（退出或 `vmia stop`）存。
+- **每种客体架构一个文件**（`LinuxBrokerCacheFile`）：x86-64 worker 上 x86-64 客体的翻译归 shadow 引擎（`LINUX_BROKER_CACHE_X86_64_GUESTS`），AArch64 客体的归 IR JIT（`LINUX_BROKER_CACHE_AARCH64_GUESTS`，`worker/linux_x86_64.c` 的 `linux_cross_engine_*`）。broker 对每一种各收一次名字，两种不许同名（`EEXIST`）；`WRITE`、`KEEP` 等步骤带着是哪一个。原来 broker 只收一个名字，而 shadow 引擎在知道程序是哪种架构之前就报了名，IR JIT 的 `OPEN` 总是 `EPERM`；IR JIT 取不取又是按默认引擎（`chosen_engine()`，从来不是它）判断的。两处都让 AArch64 客体的翻译从来不存不取。现在第一个进程在运行客体之前给 IR JIT 的文件起名（`linux_cross_engine_name`，哈希里有 IR JIT 的标签、构建身份、根、CPU 和程序），第一个启动 IR JIT 的进程在它建好共享池之后载入（`linux_cross_engine_name`，在 `start_engine` 里，只一次），pid 1 结束时（退出或 `vmia stop`）存。
 - **IR JIT 的共享池**（`arch/ir/ir_jit_share.c`）：元数据和代码两块各保留 3 GiB 地址（块内偏移是 32 位，不能超过 4 GiB）（`MAP_NORESERVE`，写进翻译才占内存），目录的组数随元数据块的大小定（每 8 KiB 一组、每组 4 路，取 2 的幂），不再是固定的 65,536 项：ARM64 ReDroid 10 一次开机发布约 29 万个块、元数据和代码各约 550 MB，原来的 32 MiB 和 65,536 项在开机早期就满了，之后各进程退回私有翻译、各自重复翻译。文件格式因此到第 7 版（头里记的是头和目录合起来的字节数，载入的池必须同样大）。
 - **共享池的写锁**（今天只有存盘拿，见下条）：原来发布和存盘都要拿池头里的写锁，池在实例的所有进程间共享。持锁的进程可能在发布途中被杀（安卓的 Watchdog 对 system_server 发 SIGKILL），原来的自旋锁就永远停在 1，之后每个进程每翻译一个块都要空转 13 万次再放弃发布（ARM64 ReDroid 上 audioserver 因此 100% CPU 十几分钟）。现在宿主经 `IrJitShareExecOps.lock`/`unlock` 给锁：Linux worker 用实例进程表的锁字（`kernel_ptable_lock_word`），它记下持有者，持有者的宿主进程不在了就接管；被杀的写者写了一半的元数据和代码在 `meta_used`/`code_used` 之外，或还没挂进目录，接管者照常覆盖。不给锁的宿主（`cross_x86_64_elf.c`，单进程）还是原来的自旋。
 - **发布不拿锁**：发布原来在写锁里把块的记录排进池、再生成代码；生成代码是发布的大头，实例里各进程的发布就在这把锁上排队（4 核上 ARM64 ReDroid 冷启动，发布占全机采样 11.5%，其中 7% 是等锁的 `sched_yield`）。先改成锁外生成、锁里复制，等锁还剩 6%：锁里的活虽少，持锁线程被抢占、池里新页第一次被碰到时的缺页都在锁里。现在发布完全不拿锁：块的记录和代码先在发布者自己的暂存区（`IrJitShareStage`，每个 `IrJit` 一块，代码 64 KiB 起、按需长到 1 MiB）里排好、生成；再用比较交换在两个池里各取一段（`meta_used`、`code_used`），复制过去，按 `IR_JIT_RELOC_META_*` 把代码里指向块的指针移到新位置（池存盘后装进别处的池靠的是同一件事：代码除重定位之外与位置无关），最后用比较交换挂进目录的组。记录在 `code_bytes` 写上（释放序，在其余字段之后）才算完整。写锁只剩存盘用：存盘先置 `saving`、再等 `filling` 归零（约 1 秒为限），发布先加 `filling`、再看 `saving`（都是顺序一致），所以存盘时没有新的发布，写下的字节不会变；被杀在半途的发布者，若记录已有长度就成了空洞，装入时跳过，若连长度都没有，存盘只存到它之前。两个进程同时发布同一块，两份都进池，后挂的在组里遮住先挂的。旧的在锁里生成的路径去掉了（两个 worker 都有重定位发射器）。暂存区原来每次 `malloc` 256 KiB，musl 对这么大的块每次 `mmap`/`munmap`，开机反而慢了 15 秒。测量见下。
-- AArch64 客体的键里有客体地址（`IrJitShareKey.pc`），和 x86-64 的一样：库的地址每次不同就对不上。在 x86-64 宿主上 IR JIT 把库放在固定的窗口里（`a64_jit_open` 的 `lib_hint_*`），同一个程序两次运行的地址相同，所以能用上；check L 的 `irjit-aarch64-cache-cold`/`-warm`：第二次运行载入第一次存的全部块。
+- AArch64 客体的键里有客体地址（`IrJitShareKey.pc`），和 x86-64 的一样：库的地址每次不同就对不上。在 x86-64 宿主上 IR JIT 把库放在固定的窗口里（`jit_open` 的 `lib_hint_*`），同一个程序两次运行的地址相同，所以能用上；check L 的 `irjit-aarch64-cache-cold`/`-warm`：第二次运行载入第一次存的全部块。
 - 没做的：根进程是 x86-64、只有子进程是 AArch64 时，IR JIT 的池建在子进程里，pid 1 没有它，不存；AArch64 宿主（Apple Silicon 以外的 Linux AArch64）上的 x86-64 客体（`worker/cross_x86_64_elf.c`）另有一套，没有改。
 
 ### 4.5 目录的预算
@@ -340,14 +340,14 @@ AArch64、AArch32 客体在 x86-64 Linux 上的翻译（IR JIT 的共享池，4.
 
 ### 14.4 取：映射，用到哪块取哪块
 
-`ir_jit_share_attach`：worker 把 broker 给的 fd 只读、私有地映射进来（`a64_jit_share_take`），核对头和尾（格式、构建、大小、各部分都在文件之内），别的不读。之后池里查不到某个键、链上也没有这个键的项时，`ir_jit_share_lookup` 到文件的索引里找；找到就把那一块取进池（`take_blob`）：核对长度和校验和，解包，把指针和立即数按这个进程的地址还原，核对每个操作指的指令在块里、辅助函数是这个客体的，像一次发布那样在池里占一段、挂上链，`from_file` 记下它是文件里的第几项。然后照常比对代码字节。哪一步不对，这一块就当没有，照常翻译；别的块不受影响（检查 X 逐个改一个字节）。
+`ir_jit_share_attach`：worker 把 broker 给的 fd 只读、私有地映射进来（`linux_cross_engine_name`），核对头和尾（格式、构建、大小、各部分都在文件之内），别的不读。之后池里查不到某个键、链上也没有这个键的项时，`ir_jit_share_lookup` 到文件的索引里找；找到就把那一块取进池（`take_blob`）：核对长度和校验和，解包，把指针和立即数按这个进程的地址还原，核对每个操作指的指令在块里、辅助函数是这个客体的，像一次发布那样在池里占一段、挂上链，`from_file` 记下它是文件里的第几项。然后照常比对代码字节。哪一步不对，这一块就当没有，照常翻译；别的块不受影响（检查 X 逐个改一个字节）。
 
 - 实例只为它用到的块付出：一次开机用到文件里 58–63 万块（文件有 89–117 万）。文件的页是宿主的页缓存，不算进实例的内存；用不到的块连页都不读。表和索引每次查不到都要读，映射后 `MADV_WILLNEED`。
 - 池建在 fork 之前，映射也是，子进程都有；谁先用到谁取，取进池里的项大家都看得见。两个进程同时取同一块就各占一份（和同时发布一样），后挂的遮住先挂的。
 - `ir_jit_share_take_all` 把文件里的块全取进来，只给测试用。
 - **信任**：文件在只有用户自己能写的目录里（0700，broker 建），用改名换上去，从不就地改，所以映射着的内容不会变。它里面的宿主代码取进来就运行：能写这个文件的人本来就能以这个用户的身份运行代码，校验和防的是损坏，不是攻击。只读它的那一层照样把每个偏移和长度都对着文件大小查过（`fuzz_ir_share`，54-fuzzing.md）。
 
-`a64_jit_share_take` 的耗时（打开之后到映射、核对完）：43–78 µs，页缓存是冷的那几次 0.4 ms 和 4 ms。原来是把 3 GB 读进池里、逐项重定位。
+`linux_cross_engine_name` 的耗时（打开之后到映射、核对完）：43–78 µs，页缓存是冷的那几次 0.4 ms 和 4 ms。原来是把 3 GB 读进池里、逐项重定位。
 
 ### 14.5 存：预算之内，留用得着的
 

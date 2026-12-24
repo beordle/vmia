@@ -194,7 +194,8 @@ static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *
     ir_jit_exit_fault(b, op, state, values, fault, addr, write, exit);
 }
 
-static void ir_x64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
+static void IR_JIT_ABI ir_x64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit,
+                                               uint64_t *values) {
     ir_jit_exit_trap(b, op_idx, state, exit, values);
 }
 
@@ -205,8 +206,8 @@ static inline int x64_miss_is_stack(const IrJitFastCtx *fast, const IrBlock *b, 
 }
 
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in RDI..R9).
-static uint64_t ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
-                                     IrJitFastCtx *fast, uint64_t addr, uint32_t op_and_size) {
+static uint64_t IR_JIT_ABI ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                                IrJitFastCtx *fast, uint64_t addr, uint32_t op_and_size) {
     uint32_t op_idx = op_and_size & 0xffffffu;
     uint32_t size = op_and_size >> 24;
     int fault = 0;
@@ -216,8 +217,8 @@ static uint64_t ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemo
     return val;
 }
 
-static int ir_x64_tlb_store_miss(const IrBlock *b, void *state, const IrMemory *mem,
-                                 IrJitFastCtx *fast, uint64_t addr, uint64_t val) {
+static int IR_JIT_ABI ir_x64_tlb_store_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                            IrJitFastCtx *fast, uint64_t addr, uint64_t val) {
     uint32_t info = fast->cur_op_info;
     uint32_t op_idx = info & 0xffffffu;
     uint32_t size = info >> 24;
@@ -229,8 +230,8 @@ static int ir_x64_tlb_store_miss(const IrBlock *b, void *state, const IrMemory *
     return 0;
 }
 
-static int ir_x64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
-                                     IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+static int IR_JIT_ABI ir_x64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                                IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     int fault = 0;
     IrV128 v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
@@ -243,8 +244,8 @@ static int ir_x64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemo
     return 0;
 }
 
-static int ir_x64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMemory *mem,
-                                      IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+static int IR_JIT_ABI ir_x64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                                 IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     IrV128 v = {fast->values[2u * op->b], fast->values[2u * op->b + 1u]};
     int fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux, x64_miss_is_stack(fast, b, op_idx, addr));
@@ -255,8 +256,8 @@ static int ir_x64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMem
     return 0;
 }
 
-static int ir_x64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMemory *mem,
-                                       IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+static int IR_JIT_ABI ir_x64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                                  IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     uint32_t off = ir_state_span_offset(op->imm);
     uint32_t bytes = ir_state_span_bytes(op->imm);
@@ -269,7 +270,7 @@ static int ir_x64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMe
     return 0;
 }
 
-static void ir_x64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
+static void IR_JIT_ABI ir_x64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
     ir_jit_exit_term(b, state, exit, aux_val);
 }
 
@@ -1945,6 +1946,25 @@ static void x64_lane_ordered(X64Buf *b, int pd, unsigned x, unsigned y, unsigned
     x64_movmskp(b, pd, out_gpr, 3);
 }
 
+// Calls the front end's helper `h` with its arguments where System V has them. It is plain C of the
+// host's convention (ir.h, IrHelper), which on Windows takes them elsewhere, and wants 32 bytes of
+// stack for them.
+static void emit_call_helper(X64EmitState *e, const IrHelper *h) {
+    X64Buf *b = &e->buf;
+    emit_x64_ptr(e, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
+#if defined(_WIN32)
+    x64_mov_rr(b, 1, X64_R9, X64_RCX);
+    x64_mov_rr(b, 1, X64_R8, X64_RDX);
+    x64_mov_rr(b, 1, X64_RDX, X64_RSI);
+    x64_mov_rr(b, 1, X64_RCX, X64_RDI);
+    x64_sub_ri(b, 1, X64_RSP, 32);
+    x64_call_reg(b, X64_RAX);
+    x64_add_ri(b, 1, X64_RSP, 32);
+#else
+    x64_call_reg(b, X64_RAX);
+#endif
+}
+
 // The end of a guarded lowering: the call's value (0, what the helper returns for a word it executed)
 // after the host's instructions, and at the `slow` jumps the helper call itself, as IR_CALL makes it.
 static void emit_x64_simd_guarded_end(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
@@ -1962,8 +1982,7 @@ static void emit_x64_simd_guarded_end(X64EmitState *st, const IrBlock *block, ui
     x64_mov_ri64(b, X64_RDX, block->ops[op->b].imm);
     x64_mov_ri64(b, X64_RCX, block->ops[op->c].imm);
     x64_mov_rr(b, 1, X64_RDI, RX_STATE);
-    emit_x64_ptr(st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
-    x64_call_reg(b, X64_RAX);
+    emit_call_helper(st, h);
     emit_x64_vpins_load(st);
     if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
     x64_patch_fixup(b, done, x64_pos(b));
@@ -2509,13 +2528,13 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
     return emit_x64_simd_float(st, block, op_idx, op, &sc);
 }
 
-static int ir_x64_helper_op_nofast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
-                                   IrExit *exit, uint64_t *values) {
+static int IR_JIT_ABI ir_x64_helper_op_nofast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
+                                              IrExit *exit, uint64_t *values) {
     return ir_x64_helper_op(b, op_idx, state, mem, exit, values, NULL);
 }
 
-static int ir_x64_helper_op_fast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
-                                 IrJitFastCtx *fast) {
+static int IR_JIT_ABI ir_x64_helper_op_fast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
+                                            IrJitFastCtx *fast) {
     return ir_x64_helper_op(b, op_idx, state, mem, fast->exit, fast->values, fast);
 }
 
@@ -4198,8 +4217,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             emit_x64_vpins_spill(&st);
             x64_mov_rr(b, 1, X64_RSI, X64_RAX);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
-            emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
-            x64_call_reg(b, X64_RAX);
+            emit_call_helper(&st, h);
             emit_x64_vpins_load(&st);
             if (ty != IR_VOID) {
                 emit_mask_int(b, ty, X64_RAX);
@@ -4219,8 +4237,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             x64_mov_rr(b, 1, X64_RSI, X64_RAX);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
             x64_mov_ri32(b, X64_RCX, 0);
-            emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
-            x64_call_reg(b, X64_RAX);
+            emit_call_helper(&st, h);
             emit_x64_vpins_load(&st);
             if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
             X64Fixup f_done = x64_jmp_placeholder(b);
