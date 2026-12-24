@@ -462,11 +462,12 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     // Authentication and writeback use the guest address. Only the memory access uses host translation.
     emit_vreg_prologue(c, &wrap);
     emit(c, mov_reg64(26, rn));
-#if defined(__APPLE__)
-    emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
-#else
-    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
+#if !defined(__APPLE__)
+    if (c->darwin_syscalls)
+        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
+    else
 #endif
+        emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
     unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
     int64_t offset = sign_ext(immediate, 10) * 8;
     if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
@@ -840,7 +841,11 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
     if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
     else emit(c, mov_reg64(26, target));
 
-#if defined(__APPLE__)
+#if !defined(__APPLE__)
+    if (c->darwin_syscalls) {
+        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
+    } else
+#endif
     if (zero) {
         emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
     } else {
@@ -853,12 +858,6 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
         emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
         if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
     }
-#else
-    (void)zero;
-    (void)modifier;
-    (void)key;
-    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
-#endif
     emit(c, str_x28(26, FN_BRANCH_TARGET));
     int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
     add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
@@ -1625,26 +1624,28 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             return;
         }
         if ((insn & 0xffff8000u) == 0xdac10000u) {
-#if defined(__APPLE__)
+#if !defined(__APPLE__)
+            if (c->darwin_syscalls) {
+                unsigned op2 = (insn >> 10) & 0x1fu;
+                int is_pac = (op2 <= 3u) || (op2 >= 8u && op2 <= 11u);
+                if (!is_pac && raw_rd != 31) {
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, ldr_x28(26, (unsigned)slot * 8));
+                        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                    } else {
+                        emit(c, 0xd340bc00u | (raw_rd << 5) | raw_rd); // ubfx Xd, Xd, #0, #48
+                    }
+                }
+                return;
+            }
+#endif
             // PAC, AUT and XPAC modify their destination's existing pointer.
             RegPlan plan = {0};
             plan_add(&plan, 0, raw_rd, RU_RW);
             plan_add(&plan, 5, raw_rn, RU_READ);
             emit_wrapped_plain(c, insn, &plan);
-#else
-            unsigned op2 = (insn >> 10) & 0x1fu;
-            int is_pac = (op2 <= 3u) || (op2 >= 8u && op2 <= 11u);
-            if (!is_pac && raw_rd != 31) {
-                int slot = vreg_slot(raw_rd);
-                if (slot >= 0) {
-                    emit(c, ldr_x28(26, (unsigned)slot * 8));
-                    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                } else {
-                    emit(c, 0xd340bc00u | (raw_rd << 5) | raw_rd); // ubfx Xd, Xd, #0, #48
-                }
-            }
-#endif
             return;
         }
         if (c->darwin_syscalls && (insn & 0xffe0001fu) == 0xd4000001u) {

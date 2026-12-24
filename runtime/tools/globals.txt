@@ -95,7 +95,7 @@ host/linux/shadow_x86_64.c linux_hybrid_native_live host  whether guest code of 
 host/linux/shadow_x86_64.c message host  why the engine of a guest process did not start, the message the caller reports
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
-host/linux/shadow_x86_64.c shared host  the shared translation banks, which one engine of the host process holds
+host/linux/shadow_share.c shared host  the shared translation banks, which one engine of the host process holds
 host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/signals.c host_system host  the host's tables (Host) the worker's processes share: one host process, one set of host primitives
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
