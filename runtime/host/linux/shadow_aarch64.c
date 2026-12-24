@@ -485,6 +485,7 @@ static ShadowThread *alloc_shadow_thread(LinuxGuestThread *thread, LinuxEngineSp
     st->owner = thread;
     st->space = space;
     st->arch.fixed_bias = engine.fixed_bias;
+    st->arch.window = space && space->address_space ? space->address_space->memory.window : NULL;
     st->arch.tls = thread->guest_fs;
     thread->engine_state = st;
     return st;
@@ -503,6 +504,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     st->dispatch_top = dispatch_top;
     st->arch.dispatch_sp = dispatch_top;
     st->arch.fixed_bias = engine.fixed_bias;
+    st->arch.window = space && space->address_space ? space->address_space->memory.window : NULL;
     st->arch.tls = thread->guest_fs;
 
     lock_engine_state();
