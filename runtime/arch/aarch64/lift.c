@@ -281,7 +281,26 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         uint64_t abc = (insn >> 16) & 7u;
         uint64_t defgh = (insn >> 5) & 0x1fu;
         uint64_t imm8 = (abc << 5) | defgh;
-        if (cmode == 15 && op == 0) return 0; // FMOV imm -> helper
+        if (cmode == 15) { // FMOV (vector, immediate): op=0 -> f32, op=1 (q=1) -> f64
+            if (op && !q) return 0;
+            uint64_t sgn = (imm8 >> 7) & 1u;
+            uint64_t b6 = (imm8 >> 6) & 1u;
+            uint64_t exp_lo = (imm8 >> 4) & 3u;
+            uint64_t frac = imm8 & 0xfu;
+            uint64_t pat;
+            if (!op) {
+                uint32_t v32 = (uint32_t)((sgn << 31) | ((b6 ^ 1u) << 30) | (b6 ? (0x1fu << 25) : 0u) |
+                                          (exp_lo << 23) | (frac << 19));
+                pat = (uint64_t)v32 | ((uint64_t)v32 << 32);
+            } else {
+                pat = (sgn << 63) | ((b6 ^ 1u) << 62) | (b6 ? (UINT64_C(0xff) << 54) : 0u) |
+                      (exp_lo << 52) | (frac << 48);
+            }
+            IrValue c = ir_const(b, IR_I64, pat);
+            ir_put(b, AARCH64_SLOT_VREG(rd), c);
+            ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, q ? c : ir_const(b, IR_I64, 0));
+            return 1;
+        }
         if ((cmode & 0x9u) == 0x1u || (cmode & 0xdu) == 0x9u) {
             // ORR / BIC immediate
             uint64_t pat;
@@ -657,6 +676,93 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
+    // 11. INS Vd.Ts[dst_idx], Vn.Ts[src_idx] (element-to-element)
+    if ((insn & 0xffe08400u) == 0x6e000400u) {
+        unsigned imm5 = (insn >> 16) & 0x1fu;
+        unsigned imm4 = (insn >> 11) & 0xfu;
+        if (imm5 && (imm5 & 0xfu) != 0) {
+            unsigned tz = (unsigned)__builtin_ctz(imm5);
+            unsigned dst_idx = imm5 >> (tz + 1u);
+            unsigned src_idx = imm4 >> tz;
+            unsigned esize = 1u << tz;
+            if (tz <= 3u && (dst_idx + 1u) * esize <= 16u && (src_idx + 1u) * esize <= 16u) {
+                IrType ty = tz == 0 ? IR_I8 : tz == 1 ? IR_I16 : tz == 2 ? IR_I32 : IR_I64;
+                IrValue v = ir_get(b, ty, AARCH64_SLOT_VREG(rn) + src_idx * esize);
+                ir_put(b, AARCH64_SLOT_VREG(rd) + dst_idx * esize, v);
+                return 1;
+            }
+        }
+    }
+
+    // 12. AdvSIMD scalar DUP (element): MOV Bd/Hd/Sd/Dd, Vn.Ts[idx]
+    if ((insn & 0xffe0fc00u) == 0x5e000400u) {
+        unsigned imm5 = (insn >> 16) & 0x1fu;
+        if (imm5 && (imm5 & 0xfu) != 0) {
+            unsigned tz = (unsigned)__builtin_ctz(imm5);
+            unsigned idx = imm5 >> (tz + 1u);
+            unsigned esize = 1u << tz;
+            if (tz <= 3u && (idx + 1u) * esize <= 16u) {
+                IrType ty = tz == 0 ? IR_I8 : tz == 1 ? IR_I16 : tz == 2 ? IR_I32 : IR_I64;
+                IrValue v = ir_get(b, ty, AARCH64_SLOT_VREG(rn) + idx * esize);
+                ir_put(b, AARCH64_SLOT_VREG(rd), tz < 3u ? ir_conv(b, IR_ZEXT, IR_I64, v) : v);
+                ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+                return 1;
+            }
+        }
+    }
+
+    // 13. Vector FP FADD/FSUB (u=0,op=26), FMUL (u=1,op=27,sz1=0), FDIV (u=1,op=31,sz1=0)
+    if ((insn & 0x9f200400u) == 0x0e200400u) {
+        unsigned u = (insn >> 29) & 1u;
+        unsigned opcode = (insn >> 11) & 0x1fu;
+        unsigned sz1 = (size >> 1) & 1u;
+        unsigned dbl = size & 1u;
+        IrOpcode iop = IR_NOP;
+        if (u == 0 && opcode == 26) iop = sz1 ? IR_FSUB : IR_FADD;
+        else if (u == 1 && !sz1 && opcode == 27) iop = IR_FMUL;
+        else if (u == 1 && !sz1 && opcode == 31) iop = IR_FDIV;
+        if (iop != IR_NOP && (!dbl || q)) {
+            unsigned esize = dbl ? 8u : 4u;
+            unsigned lanes = (q ? 16u : 8u) / esize;
+            IrType ty = dbl ? IR_I64 : IR_I32;
+            IrValue res[4];
+            for (unsigned i = 0; i < lanes; ++i) {
+                IrValue a = ir_get(b, ty, AARCH64_SLOT_VREG(rn) + i * esize);
+                IrValue bv = ir_get(b, ty, AARCH64_SLOT_VREG(rm) + i * esize);
+                res[i] = ir_bin(b, iop, a, bv);
+            }
+            for (unsigned i = 0; i < lanes; ++i)
+                ir_put(b, AARCH64_SLOT_VREG(rd) + i * esize, res[i]);
+            if (!q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+            return 1;
+        }
+    }
+
+    // 14. Vector FP FABS (u=0,op=15), FNEG (u=1,op=15), FSQRT (u=1,op=31)
+    if ((insn & 0x9f3e0c00u) == 0x0e200800u && (size & 2u)) {
+        unsigned u = (insn >> 29) & 1u;
+        unsigned opcode = (insn >> 12) & 0x1fu;
+        unsigned dbl = size & 1u;
+        if ((opcode == 15 || (opcode == 31 && u == 1)) && (!dbl || q)) {
+            unsigned esize = dbl ? 8u : 4u;
+            unsigned lanes = (q ? 16u : 8u) / esize;
+            IrType ty = dbl ? IR_I64 : IR_I32;
+            uint64_t mask = dbl ? UINT64_C(0x7fffffffffffffff) : 0x7fffffffu;
+            uint64_t sbit = dbl ? UINT64_C(0x8000000000000000) : 0x80000000u;
+            IrValue res[4];
+            for (unsigned i = 0; i < lanes; ++i) {
+                IrValue a = ir_get(b, ty, AARCH64_SLOT_VREG(rn) + i * esize);
+                if (opcode == 31) res[i] = ir_un(b, IR_FSQRT, a);
+                else if (u) res[i] = ir_bin(b, IR_XOR, a, ir_const(b, ty, sbit));
+                else res[i] = ir_bin(b, IR_AND, a, ir_const(b, ty, mask));
+            }
+            for (unsigned i = 0; i < lanes; ++i)
+                ir_put(b, AARCH64_SLOT_VREG(rd) + i * esize, res[i]);
+            if (!q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -677,6 +783,12 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         int auth_zero = (insn & 0xffdff81fu) == 0xd61f081fu;
         int auth_reg = (insn & 0xffdff800u) == 0xd71f0800u;
         if (auth_ret || auth_zero || auth_reg) {
+            if (auth_ret && superblock && inline_lr && *inline_lr != 0) {
+                // Leaf BL + RETAA/RETAB superblock inlining (arm64e).
+                *next_pc = *inline_lr;
+                *inline_lr = 0;
+                return 2;
+            }
             unsigned target_r = auth_ret ? 30u : rn;
             if (target_r != 31u) {
                 IrValue target = ir_bin(b, IR_AND, get_reg(b, target_r, 1, 0),

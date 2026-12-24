@@ -1338,10 +1338,10 @@ static void emit_a64_jump_or_chain(EmitState *st, const IrBlock *block, int with
             a64_mov_imm32(b, 11, off);
             a64_add_reg(b, 1, 11, R_FAST, 11);
         } else {
-            // idx = ((pc ^ (pc >> 10)) & 1023)
-            a64_lsr_imm(b, 1, 11, pc_reg, 10);
+            // idx = ((pc ^ (pc >> IR_JIT_CHAIN_BITS)) & (IR_JIT_CHAIN_SIZE - 1))
+            a64_lsr_imm(b, 1, 11, pc_reg, IR_JIT_CHAIN_BITS);
             a64_eor_reg(b, 1, 11, pc_reg, 11);
-            a64_ubfm(b, 0, 11, 11, 0, 9);
+            a64_ubfm(b, 0, 11, 11, 0, IR_JIT_CHAIN_BITS - 1);
             a64_lsl_imm(b, 1, 11, 11, 4);
             a64_mov_imm32(b, 16, (uint32_t)offsetof(IrJitFastCtx, chain));
             a64_add_reg(b, 1, 11, 11, 16);

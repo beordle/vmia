@@ -20,12 +20,12 @@
 #include <string.h>
 
 enum {
-    IR_JIT_BODY_OFFSET = 128,
+    IR_JIT_BODY_OFFSET = 160,
     IR_JIT_ENV_MAX_SPAN = 256,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
-    IR_JIT_CHAIN_BITS = 10,
-    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
+    IR_JIT_CHAIN_BITS = 13,
+    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 8192 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
 };
@@ -106,7 +106,7 @@ typedef struct IrJitFastCtx {
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
-    return (uint32_t)((pc ^ (pc >> 10)) & (IR_JIT_CHAIN_SIZE - 1u));
+    return (uint32_t)((pc ^ (pc >> IR_JIT_CHAIN_BITS)) & (IR_JIT_CHAIN_SIZE - 1u));
 }
 
 static inline void ir_jit_tlb_flush(IrJitFastCtx *fast) {

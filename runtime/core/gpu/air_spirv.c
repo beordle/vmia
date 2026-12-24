@@ -604,6 +604,8 @@ typedef struct {
     uint32_t id_c_vec4_one;
     uint32_t id_ptr_pc_u32;
     uint32_t id_var_pc;
+    uint32_t u32_const_val[512];
+    uint32_t u32_const_id[512];
 } SpvEmitCtx;
 
 static uint32_t spv_kind_type_id(const SpvEmitCtx *c, SpvValKind k) {
@@ -649,6 +651,21 @@ static SpvValKind spv_air_type_to_kind(const AirBcModule *mod, uint32_t type_idx
 static uint32_t spv_emit_u32_const(SpvEmitCtx *c, uint32_t val) {
     if (val == 0) return c->id_c_u32_zero;
     if (val == 1) return c->id_c_u32_one;
+    uint32_t h = (val * 2654435761u) & 511u;
+    for (uint32_t probe = 0; probe < 16u; ++probe) {
+        uint32_t slot = (h + probe) & 511u;
+        if (c->u32_const_id[slot] == 0) {
+            uint32_t id = (*c->next_id)++;
+            spv_op(c->extra_consts, SPV_OP_CONSTANT, 4);
+            spv_push(c->extra_consts, c->id_u32);
+            spv_push(c->extra_consts, id);
+            spv_push(c->extra_consts, val);
+            c->u32_const_val[slot] = val;
+            c->u32_const_id[slot] = id;
+            return id;
+        }
+        if (c->u32_const_val[slot] == val) return c->u32_const_id[slot];
+    }
     uint32_t id = (*c->next_id)++;
     spv_op(c->extra_consts, SPV_OP_CONSTANT, 4);
     spv_push(c->extra_consts, c->id_u32);

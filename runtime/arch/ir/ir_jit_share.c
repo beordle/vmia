@@ -5,7 +5,7 @@
 
 enum {
     IR_JIT_SHARE_MAGIC = 0x564d4a53u, // "VMJS"
-    IR_JIT_SHARE_SETS = 16384u,       // 16K sets * 4 ways = 65,536 shared blocks (256 KiB directory)
+    IR_JIT_SHARE_SETS = 65536u,       // 64K sets * 4 ways = 262,144 shared blocks (1 MiB directory)
     IR_JIT_SHARE_WAYS = 4u,
     IR_JIT_SHARE_MIN_CODE_ROOM = 4096u,
     IR_JIT_SHARE_SPIN_LIMIT = 131072u,
@@ -318,6 +318,27 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
         return NULL;
     }
 
+    // Compact metadata in place when the emitted machine code never references `&e->block`
+    // (no IR_JIT_RELOC_META_* relocations), dropping `insn_pc[]` and `ops[]` (~8-10x smaller).
+    int need_ir = !share->emit_reloc;
+    for (size_t r = 0; !need_ir && r < nrelocs; ++r) {
+        if (relocs_tmp[r].kind == IR_JIT_RELOC_META_A64 ||
+            relocs_tmp[r].kind == IR_JIT_RELOC_META_X64) {
+            need_ir = 1;
+        }
+    }
+    if (!need_ir) {
+        uint8_t *compact_orig = base + entry_sz;
+        memcpy(compact_orig, orig_code, orig_len);
+        e->orig_code = compact_orig;
+        e->block.insn_pc = NULL;
+        e->block.ops = NULL;
+        e->block.ninsns = 0;
+        e->block.insn_cap = 0;
+        e->block.op_cap = 0;
+        base_meta = entry_sz + code_copy_sz;
+    }
+
     size_t relocs_sz = align_up(nrelocs * sizeof(IrJitReloc), 8u);
     size_t total_meta = align_up(base_meta + relocs_sz, 16u);
     if (total_meta > share->meta_cap - meta_at || total_meta > UINT32_MAX) {
@@ -537,8 +558,12 @@ int ir_jit_share_load(IrJitShare *share,
             e->nrelocs > IR_JIT_SHARE_MAX_RELOCS) {
             goto fail_unlock;
         }
-        size_t insns_sz = align_up((size_t)e->block.ninsns * sizeof(uint64_t), 8u);
-        size_t ops_sz = align_up((size_t)e->block.nops * sizeof(IrOp), 8u);
+        int has_ir = (e->block.op_cap != 0 || e->block.insn_cap != 0);
+        if (has_ir && (e->block.op_cap != e->block.nops || e->block.insn_cap != e->block.ninsns)) {
+            goto fail_unlock;
+        }
+        size_t insns_sz = has_ir ? align_up((size_t)e->block.ninsns * sizeof(uint64_t), 8u) : 0u;
+        size_t ops_sz = has_ir ? align_up((size_t)e->block.nops * sizeof(IrOp), 8u) : 0u;
         size_t code_copy_sz = align_up((size_t)e->orig_len, 8u);
         size_t relocs_sz = align_up((size_t)e->nrelocs * sizeof(IrJitReloc), 8u);
         size_t base_meta = entry_sz + insns_sz + ops_sz + code_copy_sz;
@@ -555,24 +580,26 @@ int ir_jit_share_load(IrJitShare *share,
         }
 
         uint8_t *ebase = meta_buf + off;
-        uint64_t *dst_insns = (uint64_t *)(void *)(ebase + entry_sz);
-        IrOp *dst_ops = (IrOp *)(void *)(ebase + entry_sz + insns_sz);
+        uint64_t *dst_insns = has_ir ? (uint64_t *)(void *)(ebase + entry_sz) : NULL;
+        IrOp *dst_ops = has_ir ? (IrOp *)(void *)(ebase + entry_sz + insns_sz) : NULL;
         uint8_t *dst_orig = ebase + entry_sz + insns_sz + ops_sz;
 
-        for (uint32_t k = 0; k < e->block.nops; ++k) {
-            IrOp *op = &dst_ops[k];
-            if (op->op == IR_CALL || op->op == IR_CALL_IF) {
-                uint64_t hptr = op->imm + exe_delta;
-                int matched = 0;
-                for (uint32_t hid = 0; hid < expected_guest->helper_count; ++hid) {
-                    if (expected_guest->helpers &&
-                        (uint64_t)(uintptr_t)expected_guest->helpers[hid] == hptr) {
-                        matched = 1;
-                        break;
+        if (has_ir) {
+            for (uint32_t k = 0; k < e->block.nops; ++k) {
+                IrOp *op = &dst_ops[k];
+                if (op->op == IR_CALL || op->op == IR_CALL_IF) {
+                    uint64_t hptr = op->imm + exe_delta;
+                    int matched = 0;
+                    for (uint32_t hid = 0; hid < expected_guest->helper_count; ++hid) {
+                        if (expected_guest->helpers &&
+                            (uint64_t)(uintptr_t)expected_guest->helpers[hid] == hptr) {
+                            matched = 1;
+                            break;
+                        }
                     }
+                    if (!matched) goto fail_unlock;
+                    op->imm = hptr;
                 }
-                if (!matched) goto fail_unlock;
-                op->imm = hptr;
             }
         }
 
@@ -585,7 +612,7 @@ int ir_jit_share_load(IrJitShare *share,
             int prc = -1;
             switch (rkind) {
             case IR_JIT_RELOC_META_A64:
-                if (arch == IR_JIT_SHARE_HOST_AARCH64)
+                if (has_ir && arch == IR_JIT_SHARE_HOST_AARCH64)
                     prc = patch_a64_mov64(code_dst, e->code_bytes, roff, meta_delta, 1, expected_block_ptr);
                 break;
             case IR_JIT_RELOC_EXE_A64:
@@ -593,7 +620,7 @@ int ir_jit_share_load(IrJitShare *share,
                     prc = patch_a64_mov64(code_dst, e->code_bytes, roff, exe_delta, 0, 0);
                 break;
             case IR_JIT_RELOC_META_X64:
-                if (arch == IR_JIT_SHARE_HOST_X86_64)
+                if (has_ir && arch == IR_JIT_SHARE_HOST_X86_64)
                     prc = patch_x64_imm64(code_dst, e->code_bytes, roff, meta_delta, 1, expected_block_ptr);
                 break;
             case IR_JIT_RELOC_EXE_X64:
@@ -609,10 +636,10 @@ int ir_jit_share_load(IrJitShare *share,
         e->fn = (IrJitShareBlockFn)(uintptr_t)code_dst;
         e->orig_code = dst_orig;
         e->block.guest = expected_guest;
-        e->block.insn_pc = e->block.ninsns ? dst_insns : NULL;
-        e->block.ops = e->block.nops ? dst_ops : NULL;
-        e->block.insn_cap = e->block.ninsns;
-        e->block.op_cap = e->block.nops;
+        e->block.insn_pc = (has_ir && e->block.ninsns) ? dst_insns : NULL;
+        e->block.ops = (has_ir && e->block.nops) ? dst_ops : NULL;
+        e->block.insn_cap = has_ir ? e->block.ninsns : 0u;
+        e->block.op_cap = has_ir ? e->block.nops : 0u;
         e->block.term.ic_target = 0;
 
         bucket_insert_locked(hdr, key_set_index(&e->key), (uint32_t)off);

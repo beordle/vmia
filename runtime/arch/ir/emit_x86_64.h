@@ -30,4 +30,12 @@ int ir_x64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t
 int ir_x64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
                           IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
 
+// Direct-MMU variants for 1:1 identity-mapped 39-bit guest address spaces (e.g. Darwin arm64e on
+// Linux x86-64, space.high <= 512 GiB): bypasses the software TLB and emits 39-bit masked direct
+// hardware loads/stores (`shl 25; shr 25; mov/movdqu`), relying on the host MMU + SIGSEGV handler
+// for page protection and fault delivery. Unlocks caller-saved GPRs across loads and stores.
+int ir_x64_emit_jit_direct(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+int ir_x64_emit_jit_direct_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                                 IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
+
 #endif

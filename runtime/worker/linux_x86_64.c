@@ -214,6 +214,7 @@
 #include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -2595,6 +2596,7 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
 typedef struct {
     LinuxAddressSpace *space;
     _Atomic uint64_t map_gen;
+    int direct_mmu;
 } A64JitSpace;
 
 typedef struct {
@@ -2625,7 +2627,20 @@ static struct {
     int cache_keeping;
     int cache_saved;
     int stats_dumped;
+    int direct_mmu;
 } a64_jit;
+
+typedef struct {
+    int active;
+    sigjmp_buf jmp;
+    A64JitThread *jt;
+    int signal;
+    int code;
+    uint64_t addr;
+    uint64_t gpins[4];
+} A64DirectFaultState;
+
+static _Thread_local A64DirectFaultState a64_direct_fault;
 
 static inline A64JitThread *a64_jit_of(LinuxGuestThread *thread) {
     return (A64JitThread *)thread->engine_state;
@@ -2635,6 +2650,28 @@ static void a64_jit_on_fault(int signal, siginfo_t *info, void *context) {
     if (info->si_code <= 0 && a64_jit.sent_signal) {
         a64_jit.sent_signal(signal, info, context);
         return;
+    }
+    if ((signal == SIGSEGV || signal == SIGBUS) && a64_direct_fault.active && context) {
+        const ucontext_t *uc = (const ucontext_t *)context;
+        uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+        A64JitThread *jt = a64_direct_fault.jt;
+        int in_priv = jt && jt->arena &&
+                      rip >= (uintptr_t)jt->arena &&
+                      rip < (uintptr_t)jt->arena + jt->arena_cap;
+        int in_share = a64_jit.share_enabled && a64_jit.share_code_buf &&
+                       rip >= (uintptr_t)a64_jit.share_code_buf &&
+                       rip < (uintptr_t)a64_jit.share_code_buf + A64_SHARED_CODE_BYTES;
+        if (in_priv || in_share) {
+            a64_direct_fault.active = 0;
+            a64_direct_fault.signal = signal;
+            a64_direct_fault.code = info ? info->si_code : SEGV_MAPERR;
+            a64_direct_fault.addr = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+            a64_direct_fault.gpins[0] = (uint64_t)uc->uc_mcontext.gregs[REG_R12];
+            a64_direct_fault.gpins[1] = (uint64_t)uc->uc_mcontext.gregs[REG_R13];
+            a64_direct_fault.gpins[2] = (uint64_t)uc->uc_mcontext.gregs[REG_R8];
+            a64_direct_fault.gpins[3] = (uint64_t)uc->uc_mcontext.gregs[REG_R9];
+            siglongjmp(a64_direct_fault.jmp, 1);
+        }
     }
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
@@ -2768,8 +2805,8 @@ static void a64_jit_on_root_exit(void) {
             loaded = ir_jit_share_loaded_count(&a64_jit.share);
         }
         fprintf(stderr,
-                "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu loaded=%llu\n",
-                a64_jit.share_enabled, (unsigned long long)pub, (unsigned long long)hits,
+                "[ir-jit-share] enabled=%d direct_mmu=%d published=%llu hits=%llu meta_used=%zu code_used=%zu loaded=%llu\n",
+                a64_jit.share_enabled, a64_jit.direct_mmu, (unsigned long long)pub, (unsigned long long)hits,
                 mused, cused, (unsigned long long)loaded);
     }
 }
@@ -2817,6 +2854,19 @@ static const char *a64_jit_open(LinuxAddressSpace *space, LinuxEngineSpace **ope
     A64JitSpace *esp = calloc(1, sizeof(*esp));
     if (!esp) return "no memory for AArch64 IR JIT space";
     esp->space = space;
+    int direct_ok = !debug_option("no-direct-mmu") &&
+                    !guest_window_active(&space->window.view) &&
+                    !space->memory.paged && !space->memory.lazy && !space->memory.swap &&
+                    space->high > 0 && space->high <= UINT64_C(0x8000000000) &&
+                    (uintptr_t)&a64_jit >= UINT64_C(0x8000000000) &&
+                    (uintptr_t)space >= UINT64_C(0x8000000000);
+    if (direct_ok) {
+        esp->direct_mmu = 1;
+        a64_jit.direct_mmu = 1;
+        if (a64_jit.share_enabled) {
+            ir_jit_share_set_reloc_emitter(&a64_jit.share, ir_x64_emit_jit_direct_reloc);
+        }
+    }
     if (a64_jit.share_enabled && !guest_window_active(&space->window.view) && !space->arena_end &&
         space->low <= UINT64_C(0x180000000000) && space->high >= UINT64_C(0x400000000000)) {
         space->lib_hint_low = UINT64_C(0x180000000000);
@@ -2851,16 +2901,18 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
     jt->arena = arena;
     jt->arena_cap = cap;
     jt->space = esp;
+    IrJitEmitFn emit_fn = esp->direct_mmu ? ir_x64_emit_jit_direct : ir_x64_emit_jit;
     jt->core = parent
                    ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->map_gen,
-                                                &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
+                                                &worker.cpu, NULL, emit_fn, arena, cap, stack, tls)
                    : cross_aarch64_thread_new(&esp->space->memory, &esp->map_gen,
-                                              &worker.cpu, NULL, ir_x64_emit_jit, arena, cap);
+                                              &worker.cpu, NULL, emit_fn, arena, cap);
     if (!jt->core) {
         munmap(arena, cap);
         free(jt);
         return NULL;
     }
+    cross_aarch64_thread_set_direct_mmu(jt->core, esp->direct_mmu);
     if (a64_jit.share_enabled) cross_aarch64_thread_attach_share(jt->core, &a64_jit.share);
     return jt;
 }
@@ -2942,14 +2994,48 @@ static _Noreturn void a64_jit_resume(LinuxGuestThread *thread) {
             cross_aarch64_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
         }
 
-        uint64_t budget = proc->live_threads > 1 ? 256u : 1024u;
+        uint64_t budget = proc->live_threads > 1 ? 4096u : 8192u;
         IrExit ex;
         uint64_t nr = 0;
         uint64_t call_args[6] = {0};
         KernelGuestFault fault = {0};
+        int rc = 0;
+        volatile int direct_faulted = 0;
         kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-        int rc = cross_aarch64_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
+        if (jt->space->direct_mmu) {
+            a64_direct_fault.jt = jt;
+            if (sigsetjmp(a64_direct_fault.jmp, 0) == 0) {
+                a64_direct_fault.active = 1;
+                rc = cross_aarch64_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
+                a64_direct_fault.active = 0;
+            } else {
+                a64_direct_fault.active = 0;
+                direct_faulted = 1;
+            }
+        } else {
+            rc = cross_aarch64_thread_run_slice(jt->core, budget, &ex, &nr, call_args, &fault);
+        }
         kernel_lock_release(task);
+
+        if (direct_faulted) {
+            sigset_t unblock;
+            sigemptyset(&unblock);
+            sigaddset(&unblock, SIGSEGV);
+            sigaddset(&unblock, SIGBUS);
+            pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+            fault = (KernelGuestFault){
+                .signal = a64_direct_fault.signal,
+                .code = a64_direct_fault.code,
+                .address = a64_direct_fault.addr,
+                .precise = 1,
+            };
+            cross_aarch64_thread_sync_direct_gpins(jt->core, a64_direct_fault.gpins);
+            thread->guest_fs = cross_aarch64_thread_get_tls(jt->core);
+            cross_aarch64_thread_save_regs(jt->core, regs_buf, 0);
+            a64_jit.safe_point(thread, (GuestContext *)(void *)regs_buf, &fault);
+            cross_aarch64_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
+            continue;
+        }
 
         if (rc != 0) {
             fprintf(stderr, "vmia: AArch64 IR JIT execution failed\n");
@@ -4141,6 +4227,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
     {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
     {"wasm-interp", NULL, "force interpreter for native wasm32 guests (disable JIT)"},
+    {"no-direct-mmu", NULL, "disable direct hardware MMU fast lane in AArch64 IR JIT"},
     {NULL, NULL, NULL},
 };
 
@@ -4424,6 +4511,10 @@ int instance_run(const RunSpec *spec) {
                 }
             }
         }
+        // Keep Mesa Lavapipe's CPU LLVM shader JIT fast on huge macOS QuartzCore uber-shaders
+        // (e.g. 40K-op fixed_frag_lph_cpf) and cap worker threads to avoid 64-core sync overhead.
+        setenv("GALLIVM_PERF", "nopt,no_quad_lod", 0);
+        setenv("LP_NUM_THREADS", "8", 0);
         (void)linux_darwin_host(); // probe Vulkan/Lavapipe before Landlock
     }
     enter_linux_sandbox(spec);

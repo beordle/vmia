@@ -76,6 +76,8 @@ void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_re
 
 // Darwin (arm64e Mach-O) mode & opaque-register helpers for non-AArch64 workers.
 void cross_aarch64_thread_set_darwin(CrossAArch64Thread *t, int darwin);
+void cross_aarch64_thread_set_direct_mmu(CrossAArch64Thread *t, int direct_mmu);
+void cross_aarch64_thread_sync_direct_gpins(CrossAArch64Thread *t, const uint64_t gpins[4]);
 void cross_aarch64_darwin_load_start(CrossAArch64Thread *t, const DarwinThreadStart *start);
 void cross_aarch64_darwin_recover_pc(KernelTask *task, void *opaque_regs);
 GuestSyscallResult cross_aarch64_darwin_syscall(KernelTask *task, const DarwinHost *host,

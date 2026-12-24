@@ -31,6 +31,7 @@ struct CrossAArch64Thread {
     IrJit jit;
     int jit_inited;
     int darwin_mode;
+    int direct_mmu;
     GuestMemory *memory;
     _Atomic uint64_t *map_gen;
     CrossAArch64FileMemo share_memo[4];
@@ -92,7 +93,9 @@ static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size)
 }
 
 static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
-    if (page_addr >> 56) return NULL; // TBI-tagged pointers take the slow path with a64_strip_tbi
+    // Strip ARM64 TBI top byte so tagged ObjC/Swift pointers hit the inline 4 KiB software TLB
+    // at zero extra JIT cost: delta = host_page - tagged_page_addr wraps cleanly in 64-bit arithmetic.
+    page_addr = a64_strip_tbi(page_addr);
     const GuestMemory *mem = (const GuestMemory *)ctx;
     unsigned req = write ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
     if (write && mem->paged && cow_split) *cow_split = 1;
@@ -319,6 +322,7 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
     t->st.amx = NULL;
     t->st.env = &t->env;
     t->darwin_mode = parent->darwin_mode;
+    t->direct_mmu = parent->direct_mmu;
     memcpy(t->vbuf, parent->vbuf, sizeof(t->vbuf));
     if (parent_opaque_regs) {
         aarch64_cpu_state_load(&t->st, (const GuestContext *)parent_opaque_regs);
@@ -382,7 +386,9 @@ static int cross_aarch64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShar
         .ctime_ns = hit->ctime_ns,
         .file_offset = r->mapping.offset + (pc - r->start.value),
         .pc = pc,
-        .flavor = ((uint64_t)(t->darwin_mode ? 1u : 0u) << 40) | ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
+        .flavor = ((uint64_t)(t->direct_mmu ? 1u : 0u) << 41) |
+                  ((uint64_t)(t->darwin_mode ? 1u : 0u) << 40) |
+                  ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
     };
     return 1;
 }
@@ -442,6 +448,20 @@ void cross_aarch64_thread_set_darwin(CrossAArch64Thread *t, int darwin) {
         t->darwin_mode = want;
         if (t->jit_inited) ir_jit_flush(&t->jit);
     }
+}
+
+void cross_aarch64_thread_set_direct_mmu(CrossAArch64Thread *t, int direct_mmu) {
+    if (!t) return;
+    t->direct_mmu = direct_mmu ? 1 : 0;
+}
+
+void cross_aarch64_thread_sync_direct_gpins(CrossAArch64Thread *t, const uint64_t gpins[4]) {
+    if (!t || !gpins) return;
+    // Matches aarch64_ir_guest.pinned_offsets: {X0, X1, X30, SP}.
+    t->st.x[0] = gpins[0];
+    t->st.x[1] = gpins[1];
+    t->st.x[30] = gpins[2];
+    t->st.sp = gpins[3];
 }
 
 void cross_aarch64_darwin_load_start(CrossAArch64Thread *t, const DarwinThreadStart *start) {
