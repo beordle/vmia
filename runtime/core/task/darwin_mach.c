@@ -3146,7 +3146,7 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         recv_blocker->wake_ctx = NULL;
         kernel_blocker_reset(recv_blocker);
         int64_t sleep_at = wake_at;
-        if (darwin_windowserver_has_event_port()) {
+        if (darwin_windowserver_has_event_port(state)) {
             int64_t vws_poll = kernel_clock_monotonic_ns() + 8000000LL;
             if (sleep_at < 0 || sleep_at > vws_poll) sleep_at = vws_poll;
         }
@@ -3978,9 +3978,8 @@ static int darwin_host_processor_info_rpc(KernelTask *task, const DarwinHost *da
     uint32_t data_bytes = total_words * (uint32_t)sizeof(int32_t);
     int32_t data[64 * 5];
     memset(data, 0, data_bytes);
-    static _Atomic uint32_t cpu_sample_seq = 0;
     uint32_t seq = (request.flavor == 2)
-                       ? (atomic_fetch_add_explicit(&cpu_sample_seq, 1u, memory_order_relaxed) + 1u)
+                       ? (atomic_fetch_add_explicit(&task->process->darwin.cpu_sample_sequence, 1u, memory_order_relaxed) + 1u)
                        : 0u;
     for (uint32_t i = 0; i < ncpus; ++i) {
         int32_t *p = &data[i * words_per_cpu];
@@ -5757,11 +5756,19 @@ int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
     if (opcode != 1 && opcode != 2) return -LINUX_EOPNOTSUPP;
     GuestSyscall call = {.number = 98, .args = {args[1], KERNEL_FUTEX_PRIVATE_FLAG}};
     if (number == 516) {
+        int count = (opcode == 2 || (operation & 0x300u)) ? INT32_MAX : 1;
         call.args[1] |= KERNEL_FUTEX_WAKE;
         // ulock_wait always returns 0 (no remaining-waiter count), so waking only one
         // waiter on UL_UNFAIR_LOCK can strand other waiters without the contended bit.
-        call.args[2] = (opcode == 2 || (operation & 0x300u)) ? INT32_MAX : 1;
+        call.args[2] = (uint64_t)count;
         int64_t result = kernel_darwin_linux_syscall(task, &call).value;
+        // Waiters in darwin_ulock may sleep via portable_futex_wait_until -> host_word_wait
+        // (shared FUTEX_WAIT_BITSET key), so also wake host futex_words.
+        if (task->process && task->process->futex_words && task->process->futex_words->wake) {
+            int hw = task->process->futex_words->wake(task->process->futex_words,
+                                                      task->process->memory, args[1], count);
+            if (hw > 0) result = result > 0 ? result + hw : hw;
+        }
         return result == 0 ? -LINUX_ENOENT : (result < 0 ? result : 0);
     }
     if (opcode == 2) {

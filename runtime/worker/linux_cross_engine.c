@@ -4,6 +4,7 @@
 
 #include "worker/linux_cross_engine.h"
 
+#include "abi/aarch64/registers.h"
 #include "abi/cpu_model.h"
 #include "arch/ir/ir_jit_share.h"
 #include "core/event/kernel_lock.h"
@@ -95,6 +96,7 @@ static struct {
     IrJitShareBuildId build_id;
     int have_build_id;
     char cache_file[32]; // the instance's file of translations, once linux_cross_engine_name named it
+    char darwin_file[32]; // what it is when the first program is Darwin's
     int cache_keeping;
     int cache_saved;
     int stats_dumped;
@@ -179,14 +181,21 @@ void linux_cross_engine_name(const RunSpec *spec, const char *cache_dir) {
     const char *root_id = (spec->root.host && *spec->root.host) ? spec->root.host
                           : (spec->root_source ? spec->root_source : "");
     const char *cpu_id = (spec->cpu && *spec->cpu) ? spec->cpu : "default";
-    const char *prog_id = spec->argv.items[0];
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     h = jit_fnv1a(h, tag, sizeof(tag));
     h = jit_fnv1a(h, &engine.build_id, sizeof(engine.build_id));
     h = jit_fnv1a(h, root_id, strlen(root_id) + 1u);
     h = jit_fnv1a(h, cpu_id, strlen(cpu_id) + 1u);
-    h = jit_fnv1a(h, prog_id, strlen(prog_id) + 1u);
-    snprintf(engine.cache_file, sizeof(engine.cache_file), "%016llx", (unsigned long long)h);
+    const char *prog_id = spec->argv.items[0];
+    static const char darwin[] = "";  // no program's name
+    uint64_t program = jit_fnv1a(h, prog_id, strlen(prog_id) + 1u);
+    snprintf(engine.cache_file, sizeof(engine.cache_file), "%016llx", (unsigned long long)program);
+    snprintf(engine.darwin_file, sizeof(engine.darwin_file), "%016llx",
+             (unsigned long long)jit_fnv1a(h, darwin, sizeof(darwin)));
+}
+
+void linux_cross_engine_name_darwin(void) {
+    if (engine.cache_file[0]) memcpy(engine.cache_file, engine.darwin_file, sizeof(engine.cache_file));
 }
 
 // Attaches the file linux_cross_engine_name named to the pool linux_cross_executor_init made, once: mapped, not read,
@@ -466,8 +475,19 @@ static void jit_exec(LinuxEngineSpace *engine_space) {
 
 static void jit_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     LinuxCrossThread *jt = jit_of(thread);
-    if (cross_thread_start(jt->core, cross_guest(program->machine), program->entry, program->sp, thread->guest_fs, regs))
+    const CrossGuest *guest = program->darwin_macho ? &cross_guest_aarch64_darwin : cross_guest(program->machine);
+    if (cross_thread_start(jt->core, guest, program->entry, program->sp, thread->guest_fs, regs))
         engine.failed(thread);
+}
+
+void linux_cross_engine_darwin_start(LinuxGuestThread *thread, const DarwinThreadStart *start) {
+    _Alignas(64) uint64_t words[CROSS_CONTEXT_WORDS] = {0}; // its vector registers none: the CPU's stay
+    GuestContext *regs = (GuestContext *)(void *)words;
+    GuestAarch64Registers r = guest_aarch64_registers(regs);
+    memcpy(r.x, start->registers, sizeof(start->registers));
+    *r.sp = start->sp;
+    *r.pc = start->pc;
+    cross_thread_load_regs(jit_of(thread)->core, regs, start->tls);
 }
 
 static int jit_copy_thread(LinuxGuestThread *parent, LinuxGuestThread *child,

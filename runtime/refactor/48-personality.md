@@ -133,8 +133,9 @@
 - 安装映像时（`fixed_native.c:686-703`）对每个进程都调 `kernel_darwin_reset`、
   `kernel_darwin_kevent_proc_reset`、`kernel_darwin_workqueue_proc_reset`，ELF 也不例外；
   `darwin_guest.c:1020` 对每个 macOS 进程调 `kernel_darwin_abi_init`。
-- Linux 宿主上的 worker 把 Mach-O 交给 `kernel_program_prepare`，得到 `-LINUX_ENOEXEC`
-  （`program.h:46-49` 的约定），没有说明是 Mach-O。
+- Linux 宿主上的 worker 里，machine 是 AArch64 的进程（AArch64 宿主上的全部，x86-64 宿主上经 `linux_cross_engine` 的）
+  也走 `kernel_program_prepare_darwin`；x86-64 进程的 Mach-O 交给 `kernel_program_prepare`，得到 `-LINUX_ENOEXEC`
+  （`program.h` 的约定），没有说明是 Mach-O（[06-hosts.md](06-hosts.md) 6.3.1）。
 
 ### 2.5 进程表
 
@@ -500,9 +501,9 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 - 是否存在对外发布过的 Darwin 快照，没有查到记录。
 - 对 FreeBSD `sysentvec` 的对照只用到它的公开结构名，没有对照具体版本的源码。
 
-## 8. AArch64 Linux 宿主上的 Darwin 程序
+## 8. Linux 宿主上的 Darwin 程序
 
-Linux AArch64 的 worker 装 Mach-O 程序（`sources.txt` 的 `[linux-aarch64]`）。`DarwinHost` 只有一份：`core/task/darwin_portable_host.c` 的缺省实现，加上 `worker/linux_x86_64.c` 填的几个（`linux_darwin_*`：线程、spawn、装共享缓存、换程序）。要点：
+Linux worker 装 Mach-O 程序，AArch64 和 x86-64 宿主用同一份代码；x86-64 宿主只差执行它的引擎（[06-hosts.md](06-hosts.md) 6.3.1 节）。`DarwinHost` 只有一份：`core/task/darwin_portable_host.c` 的缺省实现，加上 `worker/linux_x86_64.c` 填的几个（`linux_darwin_*`：线程、spawn、装共享缓存、换程序）。要点：
 
 - **commpage**：`host/linux/program.c` 的 `install_darwin_commpage` 经 `mm_map` 放在客体的 `0xfffff4000`、`0xfffff8000`、`0xfffffc000`，在放程序和栈之前：64 GiB 的窗口里栈在最顶上，后放会盖掉它。
 - **CPU 数和内存**用给 Linux 客体看的同一组（`kernel_online_cpus`、`KERNEL_RAM_KB`），`hw.pagesize` 是客体的页大小。
@@ -512,6 +513,6 @@ Linux AArch64 的 worker 装 Mach-O 程序（`sources.txt` 的 `[linux-aarch64]`
 - **`fsgetpath`**：macOS 问内核，这里没有那个调用，进程记住最近打开的 1024 个文件的号和路径（`DarwinOpenedPaths`），不在其中的回答 `ENOENT`。
 - **39 位地址空间的内核**上 arena 放不下，自动用客体窗口（`core/instance/window_setting.h`）。
 
-**测试**：`tests/linux/darwin_calls.c`（检查 L 在 AArch64 Linux 上，`tests/linux/aarch64.sh`）：不带 libSystem 和 dyld 的 Mach-O 程序，由 `tests/linux/macho_static.py` 从 ELF 转成。它查 commpage、指针认证、出错的返回、`fsgetpath`、fork 加 execve、bsdthread，在直接的地址空间和 64 GiB 的窗口里各跑一次。
+**测试**：`tests/linux/darwin_calls.c`（检查 L：AArch64 宿主是 `tests/linux/aarch64.sh`，x86-64 宿主是 `run.sh` 的 `irjit-darwin-calls`，后者只跑直接的地址空间）：不带 libSystem 和 dyld 的 Mach-O 程序，由 `tests/linux/macho_static.py` 从 ELF 转成。它查 commpage、指针认证、出错的返回、`fsgetpath`、fork 加 execve、bsdthread，在直接的地址空间和 64 GiB 的窗口里各跑一次。
 
 **没有验证的**：带 dyld 和共享缓存的程序（要一份 macOS 或 iOS 的系统，检查里没有）、posix_spawn、workqueue、Mach 消息的中继、39 位地址空间的内核。

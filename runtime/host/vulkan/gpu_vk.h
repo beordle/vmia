@@ -14,6 +14,7 @@
 // 1 = force Route A (pure-C air_mtlb.c), 2 = force Route B (host dynamic libLLVM air_llvm.c).
 void kernel_gpu_vulkan_set_air_mode(int mode);
 void kernel_gpu_vulkan_set_trace(int level);
+void kernel_gpu_vulkan_set_cache_dir(const char *dir);
 
 const KernelGpuBackend *kernel_gpu_vulkan_backend_probe(void);
 

@@ -24,6 +24,11 @@ typedef struct AArch64LiftOptions {
     int no_optimize;
     int superblock;
     int stop_at_call;
+    // The guest is a program of macOS's (arm64, arm64e): pointer authentication strips and never
+    // fails, TPIDRRO_EL0 is the thread's pointer, the system registers and the matrix coprocessor it
+    // uses are there, and so are the features it does not ask for (advsimd.h). A Linux program's code
+    // must not see any of it.
+    int darwin;
 } AArch64LiftOptions;
 
 int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, const AArch64LiftOptions *options);

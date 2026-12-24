@@ -2,8 +2,10 @@
 
 #include "cpu_state.h"
 #include "advsimd.h"
+#include "amx.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *slot_name(uint32_t offset) {
@@ -35,6 +37,7 @@ static const char *slot_name(uint32_t offset) {
     case AARCH64_SLOT_EXCL_ADDR: return "excl_addr";
     case AARCH64_SLOT_EXCL_SIZE: return "excl_size";
     case AARCH64_SLOT_SCRATCH: return "scratch";
+    case AARCH64_SLOT_GUEST_APRR: return "guest_aprr";
     default: return NULL;
     }
 }
@@ -50,6 +53,7 @@ static uint64_t helper_mrs(void *state, uint64_t sysreg, uint64_t b, uint64_t c)
     case 0xdf01: // CNTVCT_EL0 (op0=3 op1=3 CRn=14 CRm=0 op2=2 -> enc bits [20:5])
     case 0xdf02: // CNTVCT_EL0 (standard encoding 0x5f02 / 0xdf02)
     case 0x5f02:
+    case 0xe7d6: // S3_4_C15_C10_6: Apple's copy of the counter, which reads without a barrier
         return (s->env && s->env->cntvct) ? s->env->cntvct(s->env->ctx) : 0;
     case 0x5f00: // CNTFRQ_EL0
     case 0xdf00:
@@ -68,17 +72,16 @@ static uint64_t helper_mrs(void *state, uint64_t sysreg, uint64_t b, uint64_t c)
 // The FP and AdvSIMD helpers: `a` holds the instruction word. Both execute any instruction of the
 // "Data processing - scalar floating-point and Advanced SIMD" group (advsimd.c); they keep the two
 // numbers that code made ahead of time calls them by. Version 2: every encoding, as the Arm ARM
-// computes it (version 1 had a subset, without FPCR or FPSR).
+// computes it (version 1 had a subset, without FPCR or FPSR). `b` is the features of Armv8.2 that the
+// guest has (AARCH64_FEATURE_*).
 static uint64_t helper_fp_op(void *state, uint64_t insn, uint64_t b, uint64_t c) {
-    (void)b;
     (void)c;
-    return (uint64_t)aarch64_advsimd_exec(state, (uint32_t)insn);
+    return (uint64_t)aarch64_advsimd_exec(state, (uint32_t)insn, (unsigned)b);
 }
 
 static uint64_t helper_simd_op(void *state, uint64_t insn, uint64_t b, uint64_t c) {
-    (void)b;
     (void)c;
-    return (uint64_t)aarch64_advsimd_exec(state, (uint32_t)insn);
+    return (uint64_t)aarch64_advsimd_exec(state, (uint32_t)insn, (unsigned)b);
 }
 
 // CRC32 and CRC32C (Arm ARM, "CRC32", "CRC32C"): the bit-reflected CRC of the low 8 << sz bits of
@@ -96,6 +99,36 @@ static uint64_t helper_crc32(void *state, uint64_t crc, uint64_t data, uint64_t 
     return value;
 }
 
+// The matrix coprocessor's instructions (amx.h). A helper never faults (IrHelper), so their memory
+// goes through the scratch: the block loads it before the first helper is called, and stores what the
+// second one left there.
+typedef struct {
+    AArch64CpuState *s;
+    uint64_t base;
+} AmxMemory;
+static int amx_scratch_read(void *ctx, uint64_t addr, void *dst, size_t len) {
+    const AmxMemory *m = ctx;
+    if (addr - m->base > sizeof m->s->scratch - len) return -1;
+    memcpy(dst, m->s->scratch + (addr - m->base), len);
+    return 0;
+}
+static int amx_scratch_write(void *ctx, uint64_t addr, const void *src, size_t len) {
+    const AmxMemory *m = ctx;
+    if (addr - m->base > sizeof m->s->scratch - len) return -1;
+    memcpy(m->s->scratch + (addr - m->base), src, len);
+    return 0;
+}
+static uint64_t helper_amx(void *state, uint64_t insn, uint64_t b, uint64_t c) {
+    (void)b;
+    (void)c;
+    AArch64CpuState *s = state;
+    unsigned rt = (unsigned)insn & 31u;
+    if (!s->amx) s->amx = calloc(1, sizeof *s->amx);
+    if (!s->amx) return 1;
+    AmxMemory memory = {s, (rt < 31u ? s->x[rt] : 0) & AARCH64_AMX_ADDRESS};
+    return aarch64_amx_exec(s->amx, (uint32_t)insn, s->x, amx_scratch_read, amx_scratch_write, &memory) != 0;
+}
+
 static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1};
 const IrHelper aarch64_helper_fp_op = {"aarch64_fp_op", helper_fp_op, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
                                        AARCH64_HELPER_FP_OP, 2};
@@ -104,11 +137,19 @@ const IrHelper aarch64_helper_simd_op = {"aarch64_simd_op", helper_simd_op,
 
 const IrHelper aarch64_helper_crc32 = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1};
 
+static const IrHelper helper_amx_def = {"aarch64_amx", helper_amx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+                                        AARCH64_HELPER_AMX, 1};
+static const IrHelper helper_amx_store_def = {"aarch64_amx_store", helper_amx,
+                                              IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
+                                              AARCH64_HELPER_AMX_STORE, 1};
+
 const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_MRS] = &helper_mrs_def,
     [AARCH64_HELPER_FP_OP] = &aarch64_helper_fp_op,
     [AARCH64_HELPER_SIMD_OP] = &aarch64_helper_simd_op,
     [AARCH64_HELPER_CRC32] = &aarch64_helper_crc32,
+    [AARCH64_HELPER_AMX] = &helper_amx_def,
+    [AARCH64_HELPER_AMX_STORE] = &helper_amx_store_def,
 };
 
 // The vector floating point a back end may run itself, guarded (IrSimdCall, ir.h), of 2S, 4S and 2D
@@ -365,6 +406,11 @@ _Static_assert(AARCH64_SLOT_V + sizeof(uint32_t) == AARCH64_SLOT_N + 4u * sizeof
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env) {
     memset(s, 0, sizeof *s);
     s->env = env;
+}
+
+void aarch64_cpu_state_destroy(AArch64CpuState *s) {
+    free(s->amx);
+    s->amx = NULL;
 }
 
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env) { s->env = env; }

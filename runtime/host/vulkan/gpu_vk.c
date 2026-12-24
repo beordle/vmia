@@ -17,7 +17,7 @@ static void vk_dlclose(VmiaDlHandle h) { if (h) FreeLibrary(h); }
 #else
 #include <dlfcn.h>
 typedef void *VmiaDlHandle;
-static VmiaDlHandle vk_dlopen(const char *name) { return dlopen(name, RTLD_LAZY | RTLD_LOCAL); }
+static VmiaDlHandle vk_dlopen(const char *name) { return dlopen(name, RTLD_LAZY | RTLD_GLOBAL); }
 static void *vk_dlsym(VmiaDlHandle h, const char *sym) { return dlsym(h, sym); }
 static void vk_dlclose(VmiaDlHandle h) { if (h) dlclose(h); }
 #endif
@@ -714,6 +714,17 @@ typedef VkResult (*PFN_vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutC
 typedef void (*PFN_vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void *);
 typedef VkResult (*PFN_vkCreateRenderPass)(VkDevice, const VkRenderPassCreateInfo *, const void *, VkRenderPass *);
 typedef void (*PFN_vkDestroyRenderPass)(VkDevice, VkRenderPass, const void *);
+typedef struct {
+    uint32_t sType; // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO = 17
+    const void *pNext;
+    uint32_t flags;
+    size_t initialDataSize;
+    const void *pInitialData;
+} VkPipelineCacheCreateInfo;
+
+typedef VkResult (*PFN_vkCreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo *, const void *, VkPipelineCache *);
+typedef void (*PFN_vkDestroyPipelineCache)(VkDevice, VkPipelineCache, const void *);
+typedef VkResult (*PFN_vkGetPipelineCacheData)(VkDevice, VkPipelineCache, size_t *, void *);
 typedef VkResult (*PFN_vkCreateGraphicsPipelines)(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const void *, VkPipeline *);
 typedef VkResult (*PFN_vkCreateComputePipelines)(VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo *, const void *, VkPipeline *);
 typedef void (*PFN_vkDestroyPipeline)(VkDevice, VkPipeline, const void *);
@@ -897,6 +908,11 @@ typedef struct {
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout;
     PFN_vkCreateRenderPass create_render_pass;
     PFN_vkDestroyRenderPass destroy_render_pass;
+    PFN_vkCreatePipelineCache create_pipeline_cache;
+    PFN_vkDestroyPipelineCache destroy_pipeline_cache;
+    PFN_vkGetPipelineCacheData get_pipeline_cache_data;
+    VkPipelineCache pipeline_cache;
+    uint32_t pso_created_since_save;
     PFN_vkCreateGraphicsPipelines create_gfx_pipelines;
     PFN_vkCreateComputePipelines create_comp_pipelines;
     PFN_vkDestroyPipeline destroy_pipeline;
@@ -986,6 +1002,7 @@ typedef struct {
 typedef struct {
     AirMtlb mtlb;
     int has_mtlb;
+    uint64_t mtlb_hash;
 } VkGpuLibrary;
 
 struct VkGpuFunction {
@@ -1014,6 +1031,8 @@ static void vk_function_release(VkGpuCtx *c, VkGpuFunction *fn) {
     free(fn);
 }
 
+static char g_vk_cache_dir[512];
+
 static VmiaDlHandle vk_open_runtime(void) {
 #ifdef _WIN32
     return vk_dlopen("vulkan-1.dll");
@@ -1030,6 +1049,14 @@ static VmiaDlHandle vk_open_runtime(void) {
     }
     return NULL;
 #else
+    // Mesa Lavapipe's LLVM ORC JIT resolves llvm_orc_registerEHFrameSectionWrapper via RTLD_DEFAULT;
+    // because libvulkan.so.1 opens ICDs with RTLD_LOCAL, pre-promote libLLVM into the global namespace.
+    static const char *const kLlvmLibs[] = {
+        "libLLVM.so", "libLLVM-20.so", "libLLVM-19.so", "libLLVM-18.so", "libLLVM-17.so", "libLLVM-16.so",
+    };
+    for (size_t i = 0; i < sizeof(kLlvmLibs) / sizeof(kLlvmLibs[0]); ++i) {
+        if (dlopen(kLlvmLibs[i], RTLD_LAZY | RTLD_GLOBAL)) break;
+    }
     static const char *const kLibs[] = {
         "libvulkan.so.1",
         "libvulkan.so",
@@ -1366,6 +1393,9 @@ static void *vk_context_create(void) {
     c->cmd_draw_indexed = (PFN_vkCmdDrawIndexed)gipa(inst, "vkCmdDrawIndexed");
     c->create_render_pass = (PFN_vkCreateRenderPass)gipa(inst, "vkCreateRenderPass");
     c->destroy_render_pass = (PFN_vkDestroyRenderPass)gipa(inst, "vkDestroyRenderPass");
+    c->create_pipeline_cache = (PFN_vkCreatePipelineCache)gipa(inst, "vkCreatePipelineCache");
+    c->destroy_pipeline_cache = (PFN_vkDestroyPipelineCache)gipa(inst, "vkDestroyPipelineCache");
+    c->get_pipeline_cache_data = (PFN_vkGetPipelineCacheData)gipa(inst, "vkGetPipelineCacheData");
     c->create_gfx_pipelines = (PFN_vkCreateGraphicsPipelines)gipa(inst, "vkCreateGraphicsPipelines");
     c->create_comp_pipelines = (PFN_vkCreateComputePipelines)gipa(inst, "vkCreateComputePipelines");
     c->destroy_pipeline = (PFN_vkDestroyPipeline)gipa(inst, "vkDestroyPipeline");
@@ -1399,6 +1429,38 @@ static void *vk_context_create(void) {
             .queueFamilyIndex = qf_idx,
         };
         (void)create_cp(dev, &cpci, NULL, &c->cmd_pool);
+    }
+    if (c->create_pipeline_cache) {
+        void *init_data = NULL;
+        size_t init_size = 0;
+        if (g_vk_cache_dir[0]) {
+            char ppath[600];
+            if (snprintf(ppath, sizeof(ppath), "%s/vk_pipeline.cache", g_vk_cache_dir) < (int)sizeof(ppath)) {
+                FILE *pf = fopen(ppath, "rb");
+                if (pf) {
+                    if (fseek(pf, 0, SEEK_END) == 0) {
+                        long sz = ftell(pf);
+                        if (sz > 0 && sz <= 64 * 1024 * 1024 && fseek(pf, 0, SEEK_SET) == 0) {
+                            init_data = malloc((size_t)sz);
+                            if (init_data && fread(init_data, 1, (size_t)sz, pf) == (size_t)sz) {
+                                init_size = (size_t)sz;
+                            } else {
+                                free(init_data);
+                                init_data = NULL;
+                            }
+                        }
+                    }
+                    (void)fclose(pf);
+                }
+            }
+        }
+        VkPipelineCacheCreateInfo pcci = {
+            .sType = 17, // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+            .initialDataSize = init_size,
+            .pInitialData = init_data,
+        };
+        (void)c->create_pipeline_cache(dev, &pcci, NULL, &c->pipeline_cache);
+        free(init_data);
     }
 
     PFN_vkCreateDescriptorSetLayout create_dsl =
@@ -1711,9 +1773,35 @@ static void *vk_context_create(void) {
     return c;
 }
 
+static void vk_pipeline_cache_save(VkGpuCtx *c) {
+    if (!c || !c->device || !c->pipeline_cache || !c->get_pipeline_cache_data || !g_vk_cache_dir[0]) return;
+    size_t sz = 0;
+    if (c->get_pipeline_cache_data(c->device, c->pipeline_cache, &sz, NULL) != VK_SUCCESS ||
+        sz == 0 || sz > 64 * 1024 * 1024) return;
+    void *buf = malloc(sz);
+    if (!buf) return;
+    if (c->get_pipeline_cache_data(c->device, c->pipeline_cache, &sz, buf) == VK_SUCCESS && sz > 0) {
+        char path[600], tmp[620];
+        if (snprintf(path, sizeof(path), "%s/vk_pipeline.cache", g_vk_cache_dir) < (int)sizeof(path) &&
+            snprintf(tmp, sizeof(tmp), "%s.tmp.%p", path, (void *)c) < (int)sizeof(tmp)) {
+            FILE *f = fopen(tmp, "wb");
+            if (f) {
+                int ok = fwrite(buf, 1, sz, f) == sz;
+                if (fclose(f) != 0) ok = 0; // a full disk may say so only here
+                if (ok) (void)rename(tmp, path);
+                else (void)remove(tmp);
+            }
+        }
+    }
+    free(buf);
+}
+
 static void vk_context_destroy(void *ctx) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!c) return;
+    vk_pipeline_cache_save(c);
+    if (c->pipeline_cache && c->device && c->destroy_pipeline_cache)
+        c->destroy_pipeline_cache(c->device, c->pipeline_cache, NULL);
     if (c->soft_ctx) kernel_gpu_soft_backend.context_destroy(c->soft_ctx);
     if (c->dummy_sampler && c->device && c->destroy_sampler) c->destroy_sampler(c->device, c->dummy_sampler, NULL);
     if (c->dummy_img_view && c->device && c->destroy_img_view) c->destroy_img_view(c->device, c->dummy_img_view, NULL);
@@ -1763,6 +1851,15 @@ static void vk_get_caps(void *ctx, VmiaGpuCaps *caps) {
     }
 }
 
+static uint64_t vk_fnv1a(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 static void *vk_library_create(void *ctx, const void *data, size_t size, int is_source) {
     (void)ctx;
     VkGpuLibrary *lib = calloc(1, sizeof(*lib));
@@ -1770,6 +1867,8 @@ static void *vk_library_create(void *ctx, const void *data, size_t size, int is_
     if (!is_source && data && size >= 0x58) {
         if (air_mtlb_parse(&lib->mtlb, data, size, 1) == 0) {
             lib->has_mtlb = 1;
+            uint64_t h = vk_fnv1a(UINT64_C(14695981039346656037), &size, sizeof(size));
+            lib->mtlb_hash = vk_fnv1a(h, data, size);
         }
     }
     return lib;
@@ -1817,15 +1916,97 @@ static uint32_t vk_get_function_type(void *ctx, void *lib_obj, const char *name)
     return kernel_gpu_soft_backend.get_function_type(c ? c->soft_ctx : NULL, NULL, name);
 }
 
-static int g_vk_air_mode = 0; // 0=auto, 1=pure-C (Route A), 2=libLLVM (Route B)
 static int g_vk_trace = 0;
 
 void kernel_gpu_vulkan_set_air_mode(int mode) {
-    g_vk_air_mode = mode;
+    (void)mode; // Vulkan backend always uses host libLLVM (air_llvm.c); no pure-C skeleton fallback.
 }
 
 void kernel_gpu_vulkan_set_trace(int level) {
     g_vk_trace = level;
+}
+
+void kernel_gpu_vulkan_set_cache_dir(const char *dir) {
+    if (!dir || !dir[0]) {
+        g_vk_cache_dir[0] = '\0';
+        return;
+    }
+    snprintf(g_vk_cache_dir, sizeof(g_vk_cache_dir), "%s", dir);
+}
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t word_count;
+    uint32_t stage;
+    uint32_t binding_count;
+    uint32_t translated_insts;
+    uint32_t lowered_intrinsics;
+    uint32_t fallback_intrinsics;
+    char entry_name[128];
+} VkSpvCacheHdr;
+
+static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
+    if (!g_vk_cache_dir[0] || !out) return -1;
+    char path[600];
+    if (snprintf(path, sizeof(path), "%s/spv_%016llx.bin", g_vk_cache_dir, (unsigned long long)key) >= (int)sizeof(path))
+        return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    VkSpvCacheHdr hdr;
+    int rc = -1;
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 1u &&
+        hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u) {
+        AirSpirvBinding bindings[32];
+        memset(bindings, 0, sizeof(bindings));
+        if (hdr.binding_count == 0 || fread(bindings, sizeof(AirSpirvBinding), hdr.binding_count, f) == hdr.binding_count) {
+            uint32_t *words = malloc((size_t)hdr.word_count * sizeof(uint32_t));
+            if (words && fread(words, sizeof(uint32_t), hdr.word_count, f) == hdr.word_count) {
+                memset(out, 0, sizeof(*out));
+                out->words = words;
+                out->word_count = hdr.word_count;
+                out->stage = (AirFuncType)hdr.stage;
+                memcpy(out->entry_name, hdr.entry_name, sizeof(out->entry_name));
+                out->entry_name[sizeof(out->entry_name) - 1] = '\0';
+                if (hdr.binding_count) memcpy(out->bindings, bindings, hdr.binding_count * sizeof(AirSpirvBinding));
+                out->binding_count = hdr.binding_count;
+                out->translated_insts = hdr.translated_insts;
+                out->lowered_intrinsics = hdr.lowered_intrinsics;
+                out->fallback_intrinsics = hdr.fallback_intrinsics;
+                rc = 0;
+            } else {
+                free(words);
+            }
+        }
+    }
+    (void)fclose(f);
+    return rc;
+}
+
+static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
+    if (!g_vk_cache_dir[0] || !spv || !spv->words || spv->word_count < 5u || spv->binding_count > 32u) return;
+    char path[600], tmp[620];
+    if (snprintf(path, sizeof(path), "%s/spv_%016llx.bin", g_vk_cache_dir, (unsigned long long)key) >= (int)sizeof(path) ||
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%p", path, (const void *)spv) >= (int)sizeof(tmp)) return;
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    VkSpvCacheHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = 0x56505356u;
+    hdr.version = 1u;
+    hdr.word_count = (uint32_t)spv->word_count;
+    hdr.stage = (uint32_t)spv->stage;
+    hdr.binding_count = spv->binding_count;
+    hdr.translated_insts = spv->translated_insts;
+    hdr.lowered_intrinsics = spv->lowered_intrinsics;
+    hdr.fallback_intrinsics = spv->fallback_intrinsics;
+    memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
+    int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+             (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
+             fwrite(spv->words, sizeof(uint32_t), spv->word_count, f) == spv->word_count;
+    if (fclose(f) != 0) ok = 0; // a full disk may say so only here
+    if (ok) (void)rename(tmp, path);
+    else (void)remove(tmp);
 }
 
 static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
@@ -1884,27 +2065,43 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
         }
     }
     if (lib && lib->has_mtlb && desc && desc->name[0]) {
-        int tr_rc = -1;
-        if (g_vk_air_mode != 1 && air_llvm_available()) {
-            if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
-                fprintf(stderr, "[vk-fn] %s fc_cnt=%u:", desc->name, fc_cnt);
-                for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
-                    if (fc_names[fi]) fprintf(stderr, " %s=%u", fc_names[fi], fc_vals[fi]);
-                    else fprintf(stderr, " #%u=%u", fc_ids[fi], fc_vals[fi]);
-                }
-                fprintf(stderr, "\n");
-            }
-            tr_rc = air_llvm_mtlb_translate_to_spirv_specialized(&lib->mtlb, desc->name,
-                                                                 fc_ids, fc_names, fc_vals, fc_cnt, &fn->spv);
-            if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
-                fprintf(stderr, "[vk-fn-spv] %s rc=%d words=%zu lowered=%u fb=%u\n",
-                        desc->name, tr_rc, fn->spv.word_count, fn->spv.lowered_intrinsics, fn->spv.fallback_intrinsics);
-            }
+        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v1", 11);
+        spv_key = vk_fnv1a(spv_key, &lib->mtlb_hash, sizeof(lib->mtlb_hash));
+        spv_key = vk_fnv1a(spv_key, desc->name, strlen(desc->name) + 1u);
+        for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
+            spv_key = vk_fnv1a(spv_key, &fc_ids[fi], sizeof(fc_ids[fi]));
+            if (fc_names[fi]) spv_key = vk_fnv1a(spv_key, fc_names[fi], strlen(fc_names[fi]) + 1u);
+            spv_key = vk_fnv1a(spv_key, &fc_vals[fi], sizeof(fc_vals[fi]));
         }
-        if (tr_rc != 0 && g_vk_air_mode != 2) {
-            tr_rc = air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
+        int tr_rc = vk_spv_cache_load(spv_key, &fn->spv);
+        int from_cache = (tr_rc == 0);
+        if (!from_cache) {
+            if (air_llvm_available()) {
+                if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
+                    fprintf(stderr, "[vk-fn] %s fc_cnt=%u:", desc->name, fc_cnt);
+                    for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
+                        if (fc_names[fi]) fprintf(stderr, " %s=%u", fc_names[fi], fc_vals[fi]);
+                        else fprintf(stderr, " #%u=%u", fc_ids[fi], fc_vals[fi]);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                tr_rc = air_llvm_mtlb_translate_to_spirv_specialized(&lib->mtlb, desc->name,
+                                                                     fc_ids, fc_names, fc_vals, fc_cnt, &fn->spv);
+                if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
+                    fprintf(stderr, "[vk-fn-spv] %s rc=%d words=%zu lowered=%u fb=%u\n",
+                            desc->name, tr_rc, fn->spv.word_count, fn->spv.lowered_intrinsics, fn->spv.fallback_intrinsics);
+                }
+            } else {
+                static _Atomic int warned_no_llvm = 0;
+                if (!atomic_exchange_explicit(&warned_no_llvm, 1, memory_order_relaxed)) {
+                    fprintf(stderr,
+                            "vmia: vulkan: host libLLVM not found (install libLLVM / llvm); "
+                            "cannot translate Metal AIR shaders to SPIR-V (no pure-C skeleton fallback)\n");
+                }
+            }
         }
         if (tr_rc == 0 && air_spirv_validate_basic(fn->spv.words, fn->spv.word_count) == 0) {
+            if (!from_cache) vk_spv_cache_save(spv_key, &fn->spv);
             fn->has_spv = 1;
             if (c && c->device && c->create_shader_module) {
                 VkShaderModuleCreateInfo smci = {
@@ -2580,7 +2777,6 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 for (uint32_t i = 0; i < na; ++i) loc_mask |= (1u << vattrs[i].location);
                 if (!(loc_mask & (1u << 3)) && na < 16) {
                     if (!(used_mask & 1u) && nb < 16) {
-                        used_mask |= 1u;
                         vbinds[nb++] = (VkVertexInputBindingDescription){.binding = 0, .stride = 0, .inputRate = 0};
                     }
                     vattrs[na++] = (VkVertexInputAttributeDescription){.location = 3, .binding = 0, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .offset = 64};
@@ -2709,7 +2905,11 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 }
                 fprintf(stderr, "\n");
             }
-            VkResult pr = c->create_gfx_pipelines(c->device, 0, 1, &gpci, NULL, &pso->pipeline);
+            VkResult pr = c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &pso->pipeline);
+            if (pr == VK_SUCCESS && ++c->pso_created_since_save >= 8u) {
+                c->pso_created_since_save = 0;
+                vk_pipeline_cache_save(c);
+            }
             if (pr != VK_SUCCESS && g_vk_trace) {
                 fprintf(stderr, "[vk-pso-ERR] vs=%s fs=%s res=%d\n", pso->vname, pso->fname, (int)pr);
             }
@@ -2770,7 +2970,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
         .pColorBlendState = &cb, .pDynamicState = &ds, .layout = c->empty_layout,
         .renderPass = pso->rp, .basePipelineIndex = -1,
     };
-    (void)c->create_gfx_pipelines(c->device, 0, 1, &gpci, NULL, &pso->topo_pipes[topo]);
+    (void)c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &pso->topo_pipes[topo]);
     return pso->topo_pipes[topo] ? pso->topo_pipes[topo] : pso->pipeline;
 }
 
@@ -2804,7 +3004,7 @@ static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx,
                 .layout = c->empty_layout,
                 .basePipelineIndex = -1,
             };
-            (void)c->create_comp_pipelines(c->device, 0, 1, &cpci, NULL, &pso->pipeline);
+            (void)c->create_comp_pipelines(c->device, c->pipeline_cache, 1, &cpci, NULL, &pso->pipeline);
         }
     }
     return pso;

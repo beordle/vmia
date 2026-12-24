@@ -437,6 +437,45 @@ typedef struct {
 
 enum { DARWIN_VP_CALLS = 16 };
 
+enum { DARWIN_WS_WINDOWS = 32, DARWIN_WS_CA_CLIENTS = 32, DARWIN_WS_COLOR_SPACES = 16 };
+
+typedef struct {
+    int active;
+    uint32_t wid;
+    uint32_t ca_client_id;
+    double x, y, w, h;
+    char title[256];
+} DarwinWindowServerWindow;
+
+typedef struct {
+    uint32_t id;
+    uint32_t len;
+    unsigned char *bytes; // malloc'd
+} DarwinWindowServerColorSpace;
+
+// The built-in window server as one program sees it (darwin_windowserver.h): its windows, its
+// layer contexts, and what tells its clicks and its pointer's movements from their predecessors.
+typedef struct {
+    DarwinWindowServerWindow windows[DARWIN_WS_WINDOWS];
+    struct { uint32_t port, client_id; } ca_clients[DARWIN_WS_CA_CLIENTS];
+    DarwinWindowServerColorSpace color_spaces[DARWIN_WS_COLOR_SPACES];
+    uint32_t next_wid; // 0: not used yet (darwin_windowserver_init)
+    uint32_t active_wid;
+    uint32_t next_surface_id;
+    uint32_t last_cs_id;
+    uint32_t event_port;
+    uint32_t next_ca_client_id;
+    uint32_t next_ca_context_id;
+    int16_t mouse_event_number;
+    uint32_t click_state;
+    uint64_t last_click_ns;
+    double last_click_x, last_click_y;
+    uint32_t last_click_button, last_click_wid;
+    int last_pointer_valid;
+    double last_pointer_x, last_pointer_y;
+    uint32_t last_pointer_wid;
+} DarwinWindowServer;
+
 typedef struct {
     uint64_t shared_cache_base;
     DarwinSendFailure missing_destination, unsupported_send, unsupported_rpc;
@@ -562,6 +601,10 @@ typedef struct {
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
+    DarwinWindowServer windowserver;
+    // Numbers of the assertions and of the processors' load samples this process has been given.
+    _Atomic uint64_t assertion_sequence;
+    _Atomic uint32_t cpu_sample_sequence;
     struct DarwinOpenedPaths *opened_paths; // fsgetpath without the host's (darwin_fs.c)
     uint8_t active; // 1 when running a Darwin Mach-O guest image
     char home[256];
