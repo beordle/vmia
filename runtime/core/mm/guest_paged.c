@@ -322,6 +322,9 @@ static void maybe_dedup_ro(GuestPaged *window, uint64_t chunk) {
         uintptr_t peer = window->host->dedup_ro(window->host->context, cur);
         if (peer && peer != cur) {
             window->slot[chunk] = peer;
+            // Publish `peer` into load[]/store[] before releasing `cur` so concurrent readers
+            // never observe `load[chunk] == cur` after `cur` has been released.
+            settle(window, chunk);
             let_go(window, cur);
         }
     }
