@@ -33,6 +33,8 @@ uint8_t kernel_dirent_type(uint32_t mode);
 // How many CPUs the guest is shown (1 to 64): /proc/cpuinfo, /sys/devices/system/cpu/online and
 // sched_getaffinity's mask agree on it.
 int kernel_online_cpus(void);
+// The memory the guest is shown (core/sys_misc.h).
+enum { KERNEL_RAM_KB = 8 * 1024 * 1024 };
 
 // The text of a generated file and where a reader is in it (core/fs/kernfs.c, "Generated text"):
 // the process's (data, size, offset, flags) until a second process holds the open description, then

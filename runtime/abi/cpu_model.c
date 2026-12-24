@@ -416,10 +416,25 @@ void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
     if (model->machine == GUEST_AARCH64) {
         *out = (GuestCpuAux){.hwcap = model->words[GUEST_CPU_AARCH64_HWCAP],
                              .hwcap2 = model->words[GUEST_CPU_AARCH64_HWCAP2], .platform = "aarch64"};
+        // What arm64's compat layer shows an AArch32 program, whatever the model: what the front end
+        // executes (arch/aarch32). HALF, THUMB, FAST_MULT, EDSP, TLS, IDIVA, IDIVT and LPAE are
+        // COMPAT_ELF_HWCAP_DEFAULT, VFP, VFPv3, VFPv4, NEON and VFPD32 what arm64 adds for a core with
+        // floating point and Advanced SIMD.
+        enum { HALF = 1 << 1, THUMB = 1 << 2, FAST_MULT = 1 << 4, VFP = 1 << 6, EDSP = 1 << 7, NEON = 1 << 12,
+               VFPv3 = 1 << 13, TLS = 1 << 15, VFPv4 = 1 << 16, IDIVA = 1 << 17, IDIVT = 1 << 18,
+               VFPD32 = 1 << 19, LPAE = 1 << 20 };
+        // The Cryptographic Extension (AES, VMULL.P64, SHA1, SHA256) and CRC32.
+        enum { AES = 1 << 0, PMULL = 1 << 1, SHA1 = 1 << 2, SHA2 = 1 << 3, CRC32 = 1 << 4 };
+        out->compat32.hwcap = HALF | THUMB | FAST_MULT | VFP | EDSP | NEON | VFPv3 | TLS | VFPv4 | IDIVA | IDIVT |
+                              VFPD32 | LPAE;
+        out->compat32.hwcap2 = AES | PMULL | SHA1 | SHA2 | CRC32;
+        out->compat32.platform = "v8l";
     } else {
         // Linux's x86 AT_HWCAP is CPUID 1 EDX. Its AT_HWCAP2 (ring-3 MWAIT, FSGSBASE) stays 0: the
         // engines keep the guest's FS base themselves.
         *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1], .hwcap2 = 0, .platform = "x86_64"};
+        out->compat32.hwcap = out->hwcap;
+        out->compat32.platform = "i686";
     }
     out->minsigstksz = frame.min_stack;
 }

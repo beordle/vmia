@@ -1,14 +1,79 @@
 #include "core/task/program.h"
+#include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+#include "core/linux_errno.h"
+#include "core/task/darwin_syscall.h"
+#include "core/task/task.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
+#include "abi/guest_abi.h"
 
+#include <stdlib.h>
 #include <string.h>
 
-int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
+// Provide SSL_CERT_FILE for Darwin guests when the caller did not configure
+// custom roots and the guest VFS contains a standard CA bundle. This lets
+// non-Security.framework TLS stacks (e.g. rustls-native-certs, OpenSSL, Go)
+// verify HTTPS peers while legacy com.apple.SecurityServer is isolated,
+// without depending on the host OS.
+static void darwin_ensure_default_ca_env(KernelFiles *files, KernelExec *exec) {
+    if (!files || !exec) return;
+    for (size_t i = 0; i < exec->envc; ++i) {
+        if (!exec->envp[i]) continue;
+        if (!strncmp(exec->envp[i], "SSL_CERT_FILE=", 14) ||
+            !strncmp(exec->envp[i], "SSL_CERT_DIR=", 13))
+            return;
+    }
+    static const char *const kBundles[] = {
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    };
+    const char *found = NULL;
+    for (size_t i = 0; i < sizeof(kBundles) / sizeof(kBundles[0]); ++i) {
+        KernelPath kp;
+        if (kernel_path_resolve(files, KERNEL_AT_FDCWD, kBundles[i], KERNEL_PATH_FOLLOW, &kp))
+            continue;
+        int ok = 0;
+        const KernelMount *m = kp.mount;
+        KernelStat st;
+        if (m && m->ops && m->ops->stat && !m->ops->stat(m->fs, kp.node, kp.rest, 1, &st)) {
+            ok = 1;
+        } else if (m && m->fallback && m->fallback->ops && m->fallback->ops->stat) {
+            const char *rel = kernel_mount_relative_path(m->fallback, kBundles[i]);
+            if (rel && !m->fallback->ops->stat(m->fallback->fs, m->fallback->root, rel, 1, &st))
+                ok = 1;
+        }
+        kernel_path_release(&kp);
+        if (ok) {
+            found = kBundles[i];
+            break;
+        }
+    }
+    if (!found) return;
+    size_t prefix_len = sizeof("SSL_CERT_FILE=") - 1;
+    size_t path_len = strlen(found);
+    char *entry = malloc(prefix_len + path_len + 1);
+    if (!entry) return;
+    memcpy(entry, "SSL_CERT_FILE=", prefix_len);
+    memcpy(entry + prefix_len, found, path_len + 1);
+    char **grown = realloc(exec->envp, (exec->envc + 2) * sizeof(*grown));
+    if (!grown) {
+        free(entry);
+        return;
+    }
+    grown[exec->envc] = entry;
+    grown[exec->envc + 1] = NULL;
+    exec->envp = grown;
+    exec->envc += 1;
+}
+
+int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     const KernelFileBytes *bytes = &program->exec.contents;
     if (!darwin_macho_candidate(bytes->data, bytes->size))
-        return kernel_program_prepare(files, GUEST_AARCH64, program);
+        return kernel_program_prepare(files, machine, program);
 
     int error = darwin_macho_plan(bytes->data, bytes->size, DARWIN_MH_EXECUTE, &program->image,
                                  &program->darwin_executable);
@@ -17,8 +82,77 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
         error = kernel_files_load(files, program->image.interpreter, loader, &program->interpreter_file);
         if (!error) error = darwin_macho_plan(loader->data, loader->size, DARWIN_MH_DYLINKER, &program->interpreter, NULL);
     }
-    if (!error) program->darwin_macho = 1;
+    if (!error) {
+        program->machine = program->image.machine = GUEST_AARCH64;
+        program->darwin_macho = 1;
+        darwin_ensure_default_ca_env(files, &program->exec);
+    }
     return error;
+}
+
+void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size) {
+    if (!page || size < 0x100) return;
+    memset(page, 0, size);
+    memcpy(page + 0x000, "commpage 64-bit", 15);
+    uint64_t caps64 = UINT64_C(0x0000000000000001); // kHasARMv8 / baseline 64-bit ARM
+    uint32_t caps32 = (uint32_t)caps64;
+    uint16_t version = 3;
+    uint16_t cache_line = 64;
+    uint8_t page_shift = (uint8_t)(page_size == 16384 ? 14 : 12);
+    uint64_t mem_size = (uint64_t)KERNEL_RAM_KB * 1024;
+    const uint8_t cpus = (uint8_t)kernel_online_cpus(); // 64 at most
+    uint32_t cpufamily = 0x1b588bb3u; // CPUFAMILY_ARM_FIRESTORM_ICESTORM
+    memcpy(page + 0x010, &caps64, sizeof(caps64));         // _COMM_PAGE_CPU_CAPABILITIES64
+    memcpy(page + 0x01e, &version, sizeof(version));       // _COMM_PAGE_VERSION
+    memcpy(page + 0x020, &caps32, sizeof(caps32));         // _COMM_PAGE_CPU_CAPABILITIES
+    page[0x024] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_32
+    page[0x025] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_64
+    memcpy(page + 0x026, &cache_line, sizeof(cache_line)); // _COMM_PAGE_CACHE_LINESIZE
+    page[0x034] = cpus;                                    // _COMM_PAGE_ACTIVE_CPUS
+    page[0x035] = cpus;                                    // _COMM_PAGE_PHYSICAL_CPUS
+    page[0x036] = cpus;                                    // _COMM_PAGE_LOGICAL_CPUS
+    page[0x037] = page_shift;                              // _COMM_PAGE_KERNEL_PAGE_SHIFT
+    memcpy(page + 0x038, &mem_size, sizeof(mem_size));     // _COMM_PAGE_MEMORY_SIZE
+    memcpy(page + 0x080, &cpufamily, sizeof(cpufamily));   // _COMM_PAGE_CPUFAMILY
+    page[0x090] = 3;                                       // _COMM_PAGE_DEV_FIRM / version
+    page[0x091] = 1;                                       // _COMM_PAGE_USER_TIMEBASE (enable CNTVCT)
+    page[0x092] = 1;
+}
+
+int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task,
+                                   const DarwinHost *darwin, int is_macho,
+                                   char *const *envp, size_t envc,
+                                   KernelProcessTable *ptable, KernelWake *wake,
+                                   int start_client) {
+    if (!process) return -LINUX_EINVAL;
+    static GuestAbi darwin_arm64_abi;
+    static const GuestAbi *base_arm64_abi = NULL;
+    if (is_macho && process->abi && process->abi != &darwin_arm64_abi) {
+        base_arm64_abi = process->abi;
+        darwin_arm64_abi = *process->abi;
+        darwin_arm64_abi.signal_frame_push = kernel_darwin_signal_frame;
+        process->abi = &darwin_arm64_abi;
+    } else if (!is_macho && process->abi == &darwin_arm64_abi && base_arm64_abi) {
+        process->abi = base_arm64_abi;
+    }
+    kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
+    if (main_task) {
+        struct KernelThreadBlocker *saved_blocker = main_task->darwin.wait_blocker;
+        memset(&main_task->darwin, 0, sizeof(main_task->darwin));
+        main_task->darwin.wait_blocker = saved_blocker;
+    }
+    process->darwin.active = is_macho ? 1u : 0u;
+    if (!is_macho) return 0;
+    if (envp && envc) kernel_darwin_set_env_meta(&process->darwin, envp, envc);
+    if (start_client && process->pid == 1 && ptable && ptable->records &&
+        !(ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+        int dpid = kernel_ptable_darwin_start_client(ptable);
+        if (dpid < 0) return dpid;
+        if (wake) kernel_wake_rebind_pid(wake);
+        process->pid = dpid;
+        if (main_task) main_task->tid = dpid;
+    }
+    return 0;
 }
 
 static void apply_verified_signer(KernelProgram *program, int verified_ok, int apple_platform,

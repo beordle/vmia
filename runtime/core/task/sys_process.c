@@ -3,9 +3,11 @@
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
 #include "core/task/timer.h"
+#include "core/task/vdso.h"
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
 #include "core/linux_errno.h"
+#include "core/syscall_compat.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
@@ -303,6 +305,11 @@ static void tell_pidfds(Instance *instance) {
 }
 
 void kernel_task_exit(KernelTask *task) {
+    if (task->darwin.wait_blocker) {
+        kernel_blocker_destroy(task->darwin.wait_blocker);
+        free(task->darwin.wait_blocker);
+        task->darwin.wait_blocker = NULL;
+    }
     if (task->record.log) record_end(task);
     kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);
@@ -635,9 +642,24 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
-// struct robust_list_head: three pointer-wide words (IA-32's compat_robust_list_head 12 bytes).
+void kernel_process_program_installed(KernelProcess *process, const GuestAbi *abi, GuestAddress vdso) {
+    GuestAddress sigreturn = {0}, legacy = {0};
+    if (abi->machine == GUEST_AARCH32) {
+        sigreturn.value = GUEST_AARCH32_VECTORS_BASE + GUEST_AARCH32_SIGRETURN_OFFSET;
+    } else if (vdso.value && abi->machine == GUEST_I386) {
+        sigreturn = guest_vdso_ia32_rt_sigreturn(vdso);
+        legacy = guest_vdso_ia32_sigreturn(vdso);
+    } else if (vdso.value && abi->machine == GUEST_AARCH64) {
+        sigreturn = guest_vdso_arm64_sigreturn(vdso);
+    }
+    process->abi = abi;
+    process->vdso_sigreturn = sigreturn.value;
+    process->vdso_sigreturn_legacy = legacy.value;
+}
+
+// struct robust_list_head: three pointer-wide words (a 32-bit ABI's compat_robust_list_head 12 bytes).
 static size_t robust_width(const KernelProcess *process) {
-    return process->abi && process->abi->machine == GUEST_I386 ? 4 : 8;
+    return process->abi && guest_machine_is_32bit(process->abi->machine) ? 4 : 8;
 }
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {

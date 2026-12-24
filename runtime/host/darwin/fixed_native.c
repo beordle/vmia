@@ -10,6 +10,7 @@
 #include "core/syscall_fast.h"
 #include "core/task/image.h"
 #include "core/task/darwin_cfprefsd.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/clock.h"
 #include "host/posix/errno_map.h"
@@ -83,6 +84,10 @@ const DebugOptionInfo fixed_native_debug_options[] = {
     {"darwin-diag-dir", "DIR",
      "write Darwin crash and inspection reports in DIR (default /tmp/vmia-diag), and failed host RPCs to DIR/rpc-errors.log"},
     {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
+    {"darwin-portable", NULL, "run Darwin guests via core/ portable host callbacks and synthesized commpage (no macOS host bridge)"},
+    {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe/MoltenVK, soft uses core software)"},
+    {"darwin-virtual-frame", "PATH", "dump unlocked virtual IOSurface frames to PATH (binary PPM)"},
+    {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
     {"shadow-share", "auto|dual|jit|off",
      "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
@@ -137,6 +142,9 @@ typedef struct DarwinThread {
     // Live only in a pthread started by fn_thread_start. Its original stack
     // belongs to libpthread, independently of the engine's dispatch stack.
     sigjmp_buf host_return;
+    // An execve that moves the process to the successor (leave_engine): its call and how it ended.
+    GuestSyscall moving_call;
+    GuestSyscallResult moving_result;
     _Atomic uintptr_t host_mach_thread;
     struct DarwinThread *next_buried;
 } DarwinThread;
@@ -162,6 +170,7 @@ typedef struct FixedProcess {
     KernelProcess *process;
     GuestFdTable *files;  // a process made here: its descriptors and file state (darwin_guest.c's)
     KernelFiles *kernel_files;
+    int moved;            // it goes on in the successor (fixed_native_set_successor)
 } FixedProcess;
 
 typedef struct {
@@ -223,6 +232,9 @@ static DarwinThread *engine_thread(DarwinGuestThread *thread) {
 static DarwinThread *running_thread(void) {
     return engine_thread(darwin_guest_thread_current());
 }
+
+// The engine of the programs this one does not run (fixed_native.h).
+static const FixedNativeSuccessor *successor;
 
 // The engine's part of the guest process whose memory `process` runs in.
 static FixedProcess *process_of(const KernelProcess *process) {
@@ -983,8 +995,15 @@ const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process
                                 path, argc, argv, envc, envp, sp, entry);
 }
 
-const char *fixed_native_install_program(DarwinGuestSpace *space, const KernelProgram *image,
+const char *fixed_native_install_program(DarwinGuestSpace *space, KernelProgram *image,
                                          GuestAddress *sp, GuestAddress *entry) {
+    if (image->image.machine == GUEST_AARCH32) {
+        if (!successor) return "this engine runs no 32-bit ARM program";
+        FixedProcess *self = bind_space(space);
+        if (darwin_space_become_subpages(space)) return "no memory for a 32-bit ARM program's address space";
+        self->moved = 1;
+        return successor->install(space, self->process ? self->process : darwin_guest_process(), image, sp, entry);
+    }
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
     return install_program_impl(space, NULL, image, &image->image, &program_file, &image->interpreter,
@@ -1298,7 +1317,40 @@ static void enter_thread(DarwinThread *st) {
 
 static _Noreturn void exit_thread(DarwinThread *state, int status);
 
-enum { RETURN_FIRST = 1, RETURN_AND_BURY };
+enum { RETURN_FIRST = 1, RETURN_AND_BURY, RETURN_MOVED };
+
+// ---- Programs of the successor (fixed_native.h) ----------------------------------------------------
+
+void fixed_native_set_successor(const FixedNativeSuccessor *engine_after) { successor = engine_after; }
+const FixedNativeSuccessor *fixed_native_successor(void) { return successor; }
+
+// The calling thread, the process's only one, runs the installed program in the successor, on its host
+// thread's own stack; `call` is the execve it comes from, or NULL. Returns once the thread ended.
+static void run_moved(DarwinThread *state, const GuestSyscall *call) {
+    FixedProcess *self = process_of(state->thread.task.process);
+    state->exec_pending = 0;
+    lock_engine_state();
+    aarch64_shadow_thread_exit(&state->arch);
+    unlock_engine_state();
+    const int ends_with_process = state == self->first;
+    FixedNativeMove move = {
+        .thread = &state->thread, .sp = state->pending_sp, .entry = state->pending_entry, .call = call,
+        .result = state->moving_result,
+        .self = {.process = self->process ? self->process : darwin_guest_process(),
+                 .task = self->first ? &self->first->thread.task : &state->thread.task, .files = self->files,
+                 .kernel_files = self->kernel_files, .host = self}};
+    successor->run(&move);
+    // The first thread's storage goes with the process (fixed_native_process_release).
+    if (!ends_with_process) bury(state);
+}
+
+// The end of an execve that moved the process: back on the host thread's own stack, with the call's
+// locks held.
+static _Noreturn void leave_engine(DarwinThread *state, const GuestSyscall *call, GuestSyscallResult result) {
+    state->moving_call = *call;
+    state->moving_result = result;
+    siglongjmp(state->host_return, RETURN_MOVED);
+}
 
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
@@ -1313,6 +1365,9 @@ static void *fn_thread_start(void *opaque) {
     case RETURN_FIRST:
         // The process owns the first thread until fixed_native_process_release.
         return NULL;
+    case RETURN_MOVED:
+        run_moved(st, &st->moving_call);
+        return NULL;
     }
     KernelTask *task = &st->thread.task;
     enter_thread(st);
@@ -1323,6 +1378,11 @@ static void *fn_thread_start(void *opaque) {
     const GuestMemory *memory = &self->space->memory;
     if (st->set_tid && writable_tid(memory, st->set_tid))
         publish_tid(memory, st->set_tid, (uint32_t)kernel_gettid(task));
+    if (st->exec_pending && self->moved) {
+        kernel_lock_release(task);
+        run_moved(st, NULL);
+        return NULL;
+    }
     // A new process's first thread starts its program (fixed_native_load), with SP the window's.
     if (st->exec_pending) {
         st->exec_pending = 0;
@@ -2044,23 +2104,6 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     return result;
 }
 
-// A synthetic KernelTask used by host relay/dispatch callbacks (Mach polling, memory pressure,
-// Mach ingest) when no guest thread is currently on the stack. Inherit the process's credentials
-// from an existing guest thread so workqueue workers spawned from relay callbacks run with the
-// process's real UID/GID rather than falling back to kernel_cred_initial() (root).
-static void init_holder_task(KernelTask *holder, KernelProcess *proc) {
-    *holder = (KernelTask){.process = proc};
-    holder->work = &holder->own_work;
-    for (KernelTask *t = proc->tasks; t; t = t->next_task) {
-        if (t->has_cred) {
-            holder->cred = t->cred;
-            holder->has_cred = 1;
-            holder->secure_exec = t->secure_exec;
-            break;
-        }
-    }
-}
-
 static _Atomic int restore_in_progress;
 static _Atomic int relay_quiesce;
 static _Atomic int relay_in_flight;
@@ -2089,8 +2132,7 @@ static void relay_memory_pressure(void *context) {
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.memory_pressure_source == source) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             kernel_darwin_memory_pressure(&holder, darwin_guest_mach_host(), notes);
             kernel_current = NULL;
@@ -2130,8 +2172,7 @@ void fixed_native_poll_mach_locked(void) {
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.active && engine.darwin_image) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, darwin_guest_mach_host());
             kernel_darwin_kevent_proc_ready(proc);
@@ -2155,8 +2196,7 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
         if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
             proc->tasks && engine.darwin_image) {
             KernelTask holder;
-            init_holder_task(&holder, proc);
-            holder.darwin.abi_lock_held = 1;
+            kernel_darwin_relay_task(&holder, proc);
             kernel_current = &holder;
             accepted = kernel_darwin_ingest_mach(&holder, darwin_guest_mach_host(),
                                                 name, receiver, message, capacity);
@@ -2301,27 +2341,7 @@ void fixed_native_fork_child(int host_writes) {
     sigaltstack(&alt, NULL);
     if (engine.darwin_image) {
         kernel_darwin_fork(&darwin_guest_process()->darwin);
-        // XNU fork_create_child creates a fresh initial thread in the child: no inherited
-        // workqueue/workloop binding, old thread port (so thread_self_trap yields DARWIN_THREAD_SELF),
-        // special reply port, voucher, or per-thread credentials.
-        DarwinAbiThread *dt = &state->thread.task.darwin;
-        dt->stack_bottom = 0;
-        dt->pthread = 0;
-        dt->workloop = 0;
-        dt->self_port = 0;
-        dt->special_reply_port = 0;
-        dt->priority = 0;
-        dt->voucher = 0;
-        dt->restart_pending = 0;
-        dt->event_manager = 0;
-        dt->abi_lock_held = 0;
-        dt->has_thread_ids = 0;
-        memset(&dt->thread_cred, 0, sizeof(dt->thread_cred));
-        dt->cancel_state = 0;
-        dt->suspend_count = 0;
-        dt->suspend_blocker = NULL;
-        dt->receipt_pos = 0;
-        dt->kevent_fault_pos = 0;
+        kernel_darwin_thread_forked(&state->thread.task.darwin);
     }
     darwin_snapshot_gate_forked();
     darwin_guest_after_fork_ready();
@@ -3060,6 +3080,7 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
+    if (state->exec_pending && self->moved) leave_engine(state, &call, result);
     // execve replaced the program: the thread's state is the new program's, at its entry, and the
     // call ends as any other in those registers (a tracer's exit stop sees them).
     if (state->exec_pending) {
@@ -3218,6 +3239,12 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     uintptr_t raw_addr = (uintptr_t)info->si_addr;
     unsigned esr = uc->uc_mcontext->__es.__esr;
     unsigned ec = esr >> 26;
+    // The successor's threads check guest memory themselves: a fault there is the worker's own.
+    DarwinGuestThread *faulting = darwin_guest_thread_current();
+    if (faulting && faulting->engine_state) {
+        signal(sig, SIG_DFL);
+        return;
+    }
     // A page of a chunked guest window's tables that translated code read first: made, and the read
     // goes again (arch/window.h).
     FixedProcess *self = running_process();
@@ -3411,9 +3438,11 @@ static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t id
     return 0;
 }
 
-static void shared_mapped_file(void *backend, uint64_t start, uint64_t size, uint64_t offset, int fd) {
+static const ExecHooks hooks;
+
+static void shared_mapped_file(const GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd) {
     struct stat st;
-    if (!shared_banks.base || !backend || fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    if (!shared_banks.base || memory->exec != &hooks || fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
     ShadowFileIdentity file = {
         .dev = (uint64_t)st.st_dev,
         .ino = (uint64_t)st.st_ino,
@@ -3423,7 +3452,7 @@ static void shared_mapped_file(void *backend, uint64_t start, uint64_t size, uin
         .ctime_sec = st.st_ctimespec.tv_sec,
         .ctime_nsec = st.st_ctimespec.tv_nsec,
     };
-    aarch64_shadow_mapped_file((AArch64ShadowSpace *)backend, start, size, offset, &file);
+    aarch64_shadow_mapped_file(memory->exec_backend, start, size, offset, &file);
 }
 
 static int darwin_worker_build(uint64_t build[4]) {
@@ -3756,6 +3785,10 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     engine.diagnostic_fd = diag;
     engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
+    if (debug_option("darwin-virtual-frame"))
+        kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
+    if (debug_option("darwin-virtual-events"))
+        kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
     self->threads = 1;
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
@@ -3801,6 +3834,10 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
 }
 
 static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
+    if (sigsetjmp(thread->host_return, 0) == RETURN_MOVED) {
+        run_moved(thread, &thread->moving_call);
+        pthread_exit(NULL);
+    }
     enter_thread(thread);
     kernel_current = &thread->thread.task;
     if (gdb_rsp_active()) { // the debugger sees the program before its first instruction
@@ -3827,6 +3864,8 @@ static void checkpoint_thread_state(void *opaque, KernelTask *task, KernelSnapsh
 // DarwinSnapshotEngine.prepare: the root process's memory, of which core/mm keeps all but that of a
 // program at fixed addresses without a window (the host's own).
 static const char *prepare_inprocess_snapshot(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory) {
+    if (process->memory->exec != &hooks)
+        return "a process that started a 32-bit ARM program cannot be snapshotted";
     FixedProcess *self = process_of(process);
     if (!self || !self->space || !darwin_space_managed(self->space))
         return "the program is at fixed addresses, in the host's own memory: a position-independent one can be "
@@ -3841,7 +3880,7 @@ static const char *prepare_inprocess_snapshot(KernelProcess *process, KernelSnap
 }
 
 static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
-    return prepare_inprocess_snapshot(engine.root.process, save, memory);
+    return prepare_inprocess_snapshot(darwin_guest_process(), save, memory);
 }
 
 static DarwinSnapshotEngine snapshot_engine = {
@@ -3865,6 +3904,18 @@ const DarwinSnapshotEngine *fixed_native_snapshot_engine(void) {
 
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,
                      int snapshots) {
+    if (bind_space(space)->moved) { // the first program is the successor's
+        engine.diagnostic_fd = diagnostic_fd;
+        engine.trace = trace;
+        DarwinGuestThread *thread = darwin_guest_thread_current();
+        thread->tid = darwin_guest_process()->pid;
+        kernel_current = &thread->task;
+        if (start_snapshot_gate(snapshots)) return 125;
+        const FixedNativeMove move = {.thread = thread, .sp = sp, .entry = entry,
+                                      .self = {.process = darwin_guest_process(), .task = &thread->task}};
+        successor->run(&move);
+        pthread_exit(NULL);
+    }
     if (start_engine(space, diagnostic_fd, trace)) return 125;
 
     DarwinThread *main_thread = NULL;

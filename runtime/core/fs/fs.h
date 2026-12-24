@@ -74,7 +74,7 @@ typedef struct {
 enum { KERNEL_FS_WALK = 2, KERNEL_FS_LINK = 3, KERNEL_FS_RAW_LINK = 4 };
 // A tree probe can return the final link's own metadata (NOFOLLOW) or its
 // unmodified contents (READLINK). Intermediate links always need core/.
-enum { KERNEL_TREE_SEARCH_ALL = 1, KERNEL_TREE_NOFOLLOW = 2, KERNEL_TREE_READLINK = 4 };
+enum { KERNEL_TREE_SEARCH_ALL = 1, KERNEL_TREE_NOFOLLOW = 2, KERNEL_TREE_READLINK = 4, KERNEL_TREE_OPEN_FILE = 8 };
 typedef struct KernelFsLink {
     char target[KERNEL_PATH_MAX]; // `length` bytes and a NUL
     size_t length;
@@ -130,6 +130,11 @@ typedef struct KernelFsOps {
     // Like lookup, but may omit directory file flags. Only for identity
     // checks or when the caller reads those flags itself. Optional.
     int (*lookup_identity)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // Like lookup, for intermediate directory traversal where the caller only needs
+    // to distinguish a directory (returning an owned node in *child with S_IFDIR in
+    // out->mode) from a non-directory, symlink, or whiteout; full stat/owner metadata
+    // may be omitted when the entry is a directory. Optional.
+    int (*lookup_dir)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
     // Optional shortcut through directories strictly below dir. Every component
     // must be a directory, never a link. On success transfer an owned node,
     // otherwise the caller walks normally. Only for callers with search override.
@@ -226,7 +231,10 @@ typedef struct KernelFsOps {
     // default_permissions asks its daemon, procfs's sysctls answer by capability (proc_sys_permission).
     // access(2) and open ask it; 0 or a negative errno, or KERNEL_FS_ACCESS_BY_MODE to leave it to
     // core/, which decides from what stat says, as it does for every file system without this slot.
-    // A read-only mount was checked already.
+    // A read-only mount was checked already. The path walk asks it too, for search permission in
+    // each directory it passes (`mode` KERNEL_ACCESS_EXECUTE | KERNEL_ACCESS_LOOKUP, Linux's MAY_EXEC
+    // of a lookup, without MAY_ACCESS or MAY_CHDIR): procfs lets a process into its own fd directory
+    // (proc_fd_permission), FUSE without default_permissions checks nothing there (fuse_permission).
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
@@ -298,7 +306,8 @@ const char *kernel_path_below(const char *path, const char *prefix);
 // Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the calling
 // thread every access in `access` (KERNEL_ACCESS_*), as Linux's generic_permission decides with
 // the thread's file-system ids, groups and capabilities (core/task/cred.h). Returns 0 or -LINUX_EACCES.
-enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
+// KERNEL_ACCESS_LOOKUP marks KernelFsOps.access's question of the path walk; it is no access.
+enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4, KERNEL_ACCESS_LOOKUP = 8 };
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
 
 // generic_permission for core/: whether `status`, the stat of `path` under `dir` of the file system

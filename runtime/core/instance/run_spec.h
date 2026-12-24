@@ -96,6 +96,10 @@ typedef struct {
     const char *insn_policy;
     // Execution engine: "auto" (default), "hv" (Apple Hypervisor.framework on macOS arm64), or "shadow".
     const char *engine;
+    // --isa: a second instruction set the instance's processes may run code of on their own threads,
+    // through /dev/vmia-isa (core/fs/isa_dev.h, refactor/60-native-bridge.md): "aarch64", or NULL for
+    // none, and then the device is not there.
+    const char *isa;
 
     const char *egress; // where the guest's network traffic goes, or NULL for direct
     const char *dns;    // the DNS rules, or NULL for the egress setting's default
@@ -121,6 +125,12 @@ typedef struct {
     // --unsafe: opt-in high-performance mode (skip optional OS sandbox layers and enable native
     // hybrid execution on Linux x86-64). Default is false (safe by default).
     bool unsafe;
+
+    // Full Darwin system boot (PID 1 /sbin/launchd + WindowServer): set by --boot,
+    // `vmia boot-darwin`, or running `/sbin/launchd` in a root.
+    bool boot_darwin;
+    const char *control_socket; // explicit control socket path (--control SOCKET), or NULL
+    int vp_key_fd;              // optional Volume Protection key fd (--vp-key-fd FD), 0 when unset
 
     const char *record;
     unsigned record_full, record_tid;
@@ -170,7 +180,8 @@ typedef struct {
     // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
-    bool gui, gui_host, gpu, audio, serial;
+    bool gui, gui_host, gpu, audio, serial, boot_darwin;
+    bool isa_aarch64; // --isa aarch64: the worker has a second executor for AArch64 code
     bool gui_screen; // --gui=screen=WxH: a framebuffer and its touchscreen (core/instance/screen.h)
 } RunHost;
 

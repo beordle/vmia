@@ -3,6 +3,7 @@
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
 #include "core/util/debug_options.h"
+#include "darwin_virtual_display.h"
 #include "display_headless.h"
 #include "gui.h"
 #ifdef VMIA_HAS_COCOA
@@ -53,8 +54,10 @@ static DarwinGui *start_with_hal(DarwinGui *g, const RunGui *settings, const Hos
         darwin_gui_stop(g);
         return NULL;
     }
-    HostDisplayCallbacks cb;
-    display_gui_callbacks(g->gui, &cb);
+    HostDisplayCallbacks wl_cb, cb;
+    display_gui_callbacks(g->gui, &wl_cb);
+    darwin_virtual_display_attach(hal);
+    darwin_virtual_display_wrap_callbacks(&wl_cb, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
 #ifdef VMIA_HAS_COCOA
     if (g->cocoa) cocoa_display_set_callbacks(g->cocoa, &cb);
@@ -136,6 +139,7 @@ DarwinGui *darwin_gui_start(const char *gui, struct Instance *instance, struct K
 
 void darwin_gui_stop(DarwinGui *g) {
     if (!g) return;
+    darwin_virtual_display_detach();
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
     if (g->lock_init) pthread_mutex_destroy(&g->lock);
@@ -148,6 +152,31 @@ void darwin_gui_stop(DarwinGui *g) {
     }
 #endif
     free(g);
+}
+
+int darwin_gui_needs_main_loop(const DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    return g && g->cocoa != NULL;
+#else
+    (void)g;
+    return 0;
+#endif
+}
+
+void darwin_gui_run_main_loop(DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    if (g && g->cocoa) cocoa_display_run(g->cocoa);
+#else
+    (void)g;
+#endif
+}
+
+void darwin_gui_quit_main_loop(DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    if (g && g->cocoa) cocoa_display_stop(g->cocoa);
+#else
+    (void)g;
+#endif
 }
 
 static int darwin_gui_dev_save(void *ctx, SnapshotWriter *out) {

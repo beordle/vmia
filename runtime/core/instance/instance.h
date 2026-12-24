@@ -76,6 +76,8 @@ typedef struct {
 } KernelKeeper;
 
 typedef struct {
+    _Atomic uint32_t active;     // currently claimed keeper entries
+    _Atomic uint32_t high_water; // max slot index + 1 ever claimed
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 
@@ -253,6 +255,9 @@ struct Instance {
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
+    // The second instruction set its processes may run code of (/dev/vmia-isa, core/fs/isa_dev.h): NULL
+    // where it was not asked for (vmia run --isa), and then there is no such device.
+    const struct KernelIsa *isa;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
     // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.

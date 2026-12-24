@@ -18,6 +18,7 @@
 
 typedef struct {
     const char *name; // diagnostic prefix (e.g. "vmia-x86-shadow")
+    size_t banks;     // how many, SHADOW_SHARED_MAX_BANKS at most
     size_t code_end;  // bytes in a bank up to the end of shared code
     size_t cell_bytes; // bytes of copy-on-write cells at a bank's end (0 when none)
     size_t empty_cell; // offset of the empty block header in a bank's header (when cell_bytes > 0)

@@ -1,5 +1,6 @@
 #!/bin/sh
-# ReDroid 10 x86-64 on the Linux x86-64 worker (the shadow engine), to sys.boot_completed.
+# ReDroid 10 on the Linux x86-64 worker (the shadow engine), to sys.boot_completed: the x86-64 image,
+# or the arm64 one, whose programs run as AArch64 guests on the cross path (worker/cross_aarch64_elf.c).
 # Usage: sh tests/android/run_redroid_shadow.sh VMIA REDROID_ROOTFS
 # REDROID_ROOTFS is the image's layer unpacked by tests/android/unpack_layer.py, which keeps the
 # links and the owners (runtime/refactor/43-android-devices.md, "x86-64 ReDroid 在 Linux shadow 上").
@@ -70,16 +71,35 @@ if [ ! -d "$state/system" ]; then
     mv "$state/root/vendor" "$state/vendor"
     mkdir "$state/root/system" "$state/root/vendor"
 fi
-"${ZIG:-zig}" cc -target x86_64-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
+# The launcher is a program of the image's own architecture (ELF e_machine of its init: 0xb7 AArch64),
+# so that its exec of /init stays in one guest machine.
+arch=x86_64
+[ "$(od -An -tx1 -j18 -N1 "$state/system/bin/init" | tr -d ' ')" = b7 ] && arch=aarch64
+"${ZIG:-zig}" cc -target $arch-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
-python3 -I -B - "$state" "$here/../../runtime/tools" <<'PY'
+# The image keeps both zygotes: an x86-64 one its IA-32 zygote, an arm64 one its AArch32 zygote, which
+# runs on the worker's AArch32 path (runtime/refactor/58-aarch32.md). VMIA_ANDROID_64ONLY=1 makes an
+# arm64 image the 64-bit-only device AOSP also builds: zygote64 alone (init.zygote64.rc is AOSP's, the
+# primary service of init.zygote64_32.rc) and no 32-bit ABI in the lists.
+python3 -I -B - "$state" "$here/../../runtime/tools" "$arch" "${VMIA_ANDROID_64ONLY:-0}" <<'PY'
 from pathlib import Path
+import re
 import sys
 sys.path.insert(0, sys.argv[2])
 from pack_rootfs import pack_rootfs
 
 state = Path(sys.argv[1])
 root = state / 'root'
+if sys.argv[3] == 'aarch64' and sys.argv[4] == '1':
+    both = (root / 'init.zygote64_32.rc').read_text()
+    (root / 'init.zygote64.rc').write_text(both.split('\n\nservice zygote_secondary ')[0] + '\n')
+    for path in (state / 'vendor' / 'default.prop', state / 'system' / 'build.prop', state / 'vendor' / 'build.prop'):
+        old = text = path.read_text()
+        text = text.replace('ro.zygote=zygote64_32', 'ro.zygote=zygote64')
+        text = re.sub(r'^(ro(?:\.vendor)?\.product\.cpu\.abilist)=.*$', r'\1=arm64-v8a', text, flags=re.M)
+        text = re.sub(r'^(ro(?:\.vendor)?\.product\.cpu\.abilist32)=.*$', r'\1=', text, flags=re.M)
+        if text != old:
+            path.write_text(text)
 for name in ('default.prop', 'build.prop'):
     path = state / 'vendor' / name
     old = text = path.read_text()

@@ -114,7 +114,8 @@ void linux_broker_set_translation_cache(const char *directory, uint64_t budget);
 // descriptor that reads it; TAKEN says it was taken (it is touched), REFUSED that it could not be (it
 // goes); WRITE returns a descriptor of a new file to write in its place; KEEP puts that in its place,
 // DISCARD drops it, DROP drops it and the file. -1 with errno on failure (ENOENT: no file, or none kept;
-// EFBIG: KEEP's file alone was larger than the directory's budget, and went).
+// EFBIG: KEEP's file alone was larger than the directory's budget, and went). ROOM is
+// linux_broker_cache_room's step.
 typedef enum {
     LINUX_BROKER_CACHE_OPEN = 1,
     LINUX_BROKER_CACHE_TAKEN,
@@ -123,8 +124,20 @@ typedef enum {
     LINUX_BROKER_CACHE_KEEP,
     LINUX_BROKER_CACHE_DISCARD,
     LINUX_BROKER_CACHE_DROP,
+    LINUX_BROKER_CACHE_ROOM,
 } LinuxBrokerCache;
-int linux_broker_cache(LinuxBrokerCache step, const char *name);
+// The instance keeps a file of each, named once by the engine that makes it: the shadow engine's
+// translations (host/linux/shadow_share.c: the guests of the host's own instruction set) and the IR
+// JIT's (worker/linux_cross_engine.c: AArch64 guests' on an x86-64 host, AArch32 ones' on both).
+typedef enum {
+    LINUX_BROKER_CACHE_SHADOW,
+    LINUX_BROKER_CACHE_CROSS,
+    LINUX_BROKER_CACHE_FILES,
+} LinuxBrokerCacheFile;
+int linux_broker_cache(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name);
+// How many bytes the instance's file `which` may take now: the budget of its directory
+// (core/util/cache_budget.h), which a file written no larger is kept within. 0 when nothing is kept.
+uint64_t linux_broker_cache_room(LinuxBrokerCacheFile which);
 
 struct HostSerialConfig;
 // The instance's --serial ports (host/posix/serial.h), set before linux_broker_start: the broker

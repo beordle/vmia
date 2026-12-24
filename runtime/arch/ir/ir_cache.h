@@ -16,6 +16,58 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// What a guest whose code is not coherent with its stores (IrGuest.code_sync_offset) said it
+// changed, for every thread of one address space: how many times, and the last IR_CODE_SYNC_LOG
+// ranges. Code of memory that can be written is compared with what was translated only once a range
+// it overlaps was named since it was last compared (or the log no longer holds the ones since): the
+// architecture lets the old instructions run until then. Zeroed to start.
+enum { IR_CODE_SYNC_LOG = 32 };
+typedef struct IrCodeSync {
+    _Atomic uint64_t count;
+    struct {
+        _Atomic uint64_t seq; // the count that named it, or 0 while it is being written
+        _Atomic uint64_t lo, hi;
+    } log[IR_CODE_SYNC_LOG];
+} IrCodeSync;
+
+// Counts [lo, hi) as named.
+static inline void ir_code_sync_note(IrCodeSync *sync, uint64_t lo, uint64_t hi) {
+    uint64_t n = atomic_fetch_add_explicit(&sync->count, 1, memory_order_acq_rel) + 1;
+    __typeof__(sync->log[0]) *e = &sync->log[n % IR_CODE_SYNC_LOG];
+    atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&e->lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&e->hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&e->seq, n, memory_order_release);
+}
+
+// 1 when none of the ranges named after count `since`, up to `now`, overlaps [lo, hi), as far as
+// the log can tell; 0 when one does or it cannot.
+static inline int ir_code_sync_untouched(const IrCodeSync *sync, uint64_t since, uint64_t now, uint64_t lo,
+                                         uint64_t hi) {
+    if (now - since > IR_CODE_SYNC_LOG) return 0;
+    for (uint64_t n = since + 1; n <= now && n > since; ++n) {
+        const __typeof__(sync->log[0]) *e = &sync->log[n % IR_CODE_SYNC_LOG];
+        if (atomic_load_explicit(&e->seq, memory_order_acquire) != n) return 0;
+        uint64_t elo = atomic_load_explicit(&e->lo, memory_order_relaxed);
+        uint64_t ehi = atomic_load_explicit(&e->hi, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&e->seq, memory_order_relaxed) != n) return 0;
+        if (elo < hi && lo < ehi) return 0;
+    }
+    return 1;
+}
+
+// The range that count `n` named, if the log still holds it whole: 1, else 0.
+static inline int ir_code_sync_range(const IrCodeSync *sync, uint64_t n, uint64_t *lo, uint64_t *hi) {
+    const __typeof__(sync->log[0]) *e = &sync->log[n % IR_CODE_SYNC_LOG];
+    if (atomic_load_explicit(&e->seq, memory_order_acquire) != n) return 0;
+    *lo = atomic_load_explicit(&e->lo, memory_order_relaxed);
+    *hi = atomic_load_explicit(&e->hi, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    return atomic_load_explicit(&e->seq, memory_order_relaxed) == n;
+}
+
 typedef struct IrCacheHost {
     void *ctx;
     const IrGuest *guest;
@@ -37,6 +89,9 @@ typedef struct IrCacheHost {
     // compared with the asker's code once before its generation counts. Never the same number for
     // two askers, as long as the cache lives (not an address, which a later one may have).
     uint64_t owner;
+    // Where the guest names the code it changed (IrGuest.code_sync_offset), what its address space
+    // was told; NULL: code that can be written is compared before every run.
+    IrCodeSync *code_sync;
 } IrCacheHost;
 
 typedef struct IrCacheEntry IrCacheEntry;

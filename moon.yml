@@ -186,6 +186,14 @@ tasks:
           runtime/core/task/darwin_xpc.c \
           $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
         "$VMIA_MOON_OUT/test_darwin_compat"
+        # shellcheck disable=SC2086
+        DARWIN_SRCS="$(runtime_sources runtime abi-darwin)"
+        cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+          -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \
+          tests/core/test_darwin_windowserver.c \
+          $DARWIN_SRCS $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_windowserver"
+        "$VMIA_MOON_OUT/test_darwin_windowserver"
       fi
     inputs:
       - 'runtime/core/**/*'
@@ -1231,8 +1239,9 @@ tasks:
       mkdir -p "$VMIA_MOON_OUT/unit"
       cc -O2 -Wall -Wextra -Werror -Iruntime -Iruntime/host/posix \
         tests/arch/aarch64/test_ir_diff.c \
-        runtime/arch/aarch64/lift.c runtime/arch/aarch64/cpu_state.c \
+        runtime/arch/aarch64/lift.c runtime/arch/aarch64/cpu_state.c runtime/arch/aarch64/advsimd.c \
         runtime/arch/ir/ir.c runtime/arch/ir/ir_check.c runtime/arch/ir/opt.c runtime/arch/ir/ir_interp.c \
+        runtime/third_party/softfloat3/*.c \
         -lm -o "$VMIA_MOON_OUT/unit/test_ir_diff"
       IR_DIFF_COUNT="${IR_DIFF_COUNT:-500}" "$VMIA_MOON_OUT/unit/test_ir_diff"
     inputs:

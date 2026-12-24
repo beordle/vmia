@@ -28,12 +28,22 @@ struct KernelStopWait;
 struct KernelThreadBlocker;
 struct KernelSignalDispositions;
 
+// KernelProcess.compat: the 32-bit ABIs a worker runs beside its own.
+enum { KERNEL_COMPAT_I386 = 1u << 0, KERNEL_COMPAT_AARCH32 = 1u << 1 };
+
+// The bit of KernelProcess.compat that `machine` needs, or 0 for a machine that is not a 32-bit one.
+static inline unsigned kernel_compat_bit(GuestMachine machine) {
+    return machine == GUEST_I386 ? KERNEL_COMPAT_I386 : machine == GUEST_AARCH32 ? KERNEL_COMPAT_AARCH32 : 0;
+}
+
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
-    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
-    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
-    uint8_t ia32;
+    // The 32-bit ABIs the worker runs beside its own (KERNEL_COMPAT_*): IA-32 programs on its x86-64
+    // CPU, as Linux's IA32_EMULATION (refactor/57-ia32.md), AArch32 ones in an AArch64 process, as
+    // arm64's CONFIG_COMPAT (refactor/58-aarch32.md). A file of such a machine is prepared as that
+    // machine (kernel_program_machine).
+    uint8_t compat;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -60,6 +70,7 @@ typedef struct KernelProcess {
     DarwinAbiState darwin;
     DarwinAuditInfo darwin_audit; // the guest audit session survives exec
     uint32_t darwin_task_qos[2]; // base latency and throughput policies of the task
+    int32_t darwin_iopolicy_types[16]; // per-thread iopolicysys values (e.g. IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES)
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
@@ -261,10 +272,18 @@ typedef struct KernelTask {
     // --debug syscall-stats: what the thread's calls were since its last line (core/trace.c), or NULL.
     struct KernelSyscallStats *syscall_stats;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    // The machine whose layouts and encodings the system call the thread is in uses, when it is not
+    // its process's: a call of another instruction set (core/fs/isa_dev.h, GUEST_AARCH64 in an x86-64
+    // process). 0 otherwise. Read through kernel_call_machine.
+    uint16_t call_machine;
+    // What the thread keeps of running another instruction set (core/fs/isa_dev.h): NULL until its
+    // first VMIA_ISA_RUN, freed with the task.
+    struct KernelIsaThread *isa;
     // The thread is in an IA-32 system call (int $0x80; core/syscall_ia32.c): Linux's
     // in_compat_syscall(), for what a call reads of guest memory in IA-32's layout (execve's vectors).
     uint8_t compat_call;
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
+    int32_t darwin_iopolicy_types[16]; // per-thread iopolicysys values (e.g. IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES)
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
     // thread's own in saved_mask until the signals it let in are delivered. Other threads read the
@@ -371,6 +390,13 @@ int kernel_signal_fatal_pending(const KernelTask *task);
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
 extern _Thread_local KernelTask *kernel_current;
 
+// The machine in whose layouts the system call `task` is in reads and writes guest memory (struct
+// stat, the open flags' bits, the IPC structures): `own`, its process's or its files', unless the
+// call is one of another instruction set (KernelTask.call_machine).
+static inline GuestMachine kernel_call_machine(const KernelTask *task, GuestMachine own) {
+    return task && task->call_machine ? (GuestMachine)task->call_machine : own;
+}
+
 // Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
 // taken: a worker asks at a system call's return, where it can end the slice.
 // Linux's in_compat_syscall(): the thread is in an IA-32 system call (KernelTask.compat_call).
@@ -382,7 +408,7 @@ static inline void kernel_process_inherit_kind(KernelProcess *child, const Kerne
     child->machine = parent->machine;
     child->abi = parent->abi;
     child->dual_isa = parent->dual_isa;
-    child->ia32 = parent->ia32;
+    child->compat = parent->compat;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
     child->signal_layout = parent->signal_layout;

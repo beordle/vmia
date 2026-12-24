@@ -34,8 +34,10 @@ void vmia_gpu_metal_flush_surfaces(void) {
         }
     }
 }
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include "host/darwin/gpu_ipc.h"
 #include "host/darwin/gpu_metal.h"
 
 static void gpu_diag_log(const char *fmt, ...) {
@@ -55,11 +57,55 @@ static void gpu_diag_log(const char *fmt, ...) {
 }
 
 typedef struct {
+    GpuFenceShm *shm;
+    size_t shm_size;
+    int notify_wfd;
+    uint32_t refcount;
+} HostMetalFenceState;
+
+static void metal_fence_state_retain(HostMetalFenceState *fs) {
+    if (fs) __atomic_add_fetch(&fs->refcount, 1, __ATOMIC_RELAXED);
+}
+
+static void metal_fence_state_release(HostMetalFenceState *fs) {
+    if (!fs) return;
+    if (__atomic_sub_fetch(&fs->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (fs->notify_wfd >= 0) close(fs->notify_wfd);
+        if (fs->shm && fs->shm_size) munmap(fs->shm, fs->shm_size);
+        free(fs);
+    }
+}
+
+static void metal_fence_signal(HostMetalFenceState *fs, uint64_t fence) {
+    if (!fs || !fs->shm || !fence) return;
+    uint64_t prev = __atomic_load_n(&fs->shm->completed_fence, __ATOMIC_RELAXED);
+    while (fence > prev &&
+           !__atomic_compare_exchange_n(&fs->shm->completed_fence, &prev, fence, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    if (fs->notify_wfd >= 0 && __atomic_load_n(&fs->shm->waiters, __ATOMIC_ACQUIRE) > 0) {
+        uint8_t b = 1;
+        (void)write(fs->notify_wfd, &b, 1);
+    }
+}
+
+typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    pthread_mutex_t cmd_lock;
     id<MTLCommandBuffer> last_cmd;
     uint64_t last_fence;
+    HostMetalFenceState *fence_state;
+    uint32_t fallback_surface_count;
 } HostMetalContext;
+
+static void metal_wait_last_cmd(HostMetalContext *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->cmd_lock);
+    id<MTLCommandBuffer> cb = ctx->last_cmd;
+    ctx->last_cmd = nil;
+    pthread_mutex_unlock(&ctx->cmd_lock);
+    if (cb) [cb waitUntilCompleted];
+}
 
 typedef struct {
     id<MTLBuffer> buffer;
@@ -71,6 +117,7 @@ typedef struct {
 typedef struct {
     id<MTLTexture> texture;
     id<MTLBuffer> backing_buffer; // zero-copy MTLBuffer over guest IOSurface/backing pages when page-aligned
+    int zero_copy_surface;        // 1 when texture itself is a linear view directly over guest IOSurface pages
     IOSurfaceRef iosurface;
     uint32_t plane_count;
     VmiaGpuSurfacePlane planes[4];
@@ -256,21 +303,50 @@ static void *metal_context_create(void) {
         if (!q) return NULL;
         HostMetalContext *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) return NULL;
+        pthread_mutex_init(&ctx->cmd_lock, NULL);
         ctx->device = dev;
         ctx->queue = q;
         return ctx;
     }
 }
 
+void darwin_host_metal_set_fence_shm(void *vctx, void *shm_ptr, size_t shm_size, int notify_wfd) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (!ctx || !shm_ptr || shm_size < sizeof(GpuFenceShm)) {
+        if (notify_wfd >= 0) close(notify_wfd);
+        if (shm_ptr && shm_size) munmap(shm_ptr, shm_size);
+        return;
+    }
+    HostMetalFenceState *fs = calloc(1, sizeof(*fs));
+    if (!fs) {
+        if (notify_wfd >= 0) close(notify_wfd);
+        munmap(shm_ptr, shm_size);
+        return;
+    }
+    fs->shm = (GpuFenceShm *)shm_ptr;
+    fs->shm_size = shm_size;
+    fs->notify_wfd = notify_wfd;
+    fs->refcount = 1;
+    if (ctx->fence_state) metal_fence_state_release(ctx->fence_state);
+    ctx->fence_state = fs;
+}
+
+void darwin_host_metal_signal_fence(void *vctx, uint64_t fence) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (ctx && ctx->fence_state && fence) metal_fence_signal(ctx->fence_state, fence);
+}
+
 static void metal_context_destroy(void *vctx) {
     if (!vctx) return;
     @autoreleasepool {
         HostMetalContext *ctx = (HostMetalContext *)vctx;
-        if (ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        metal_wait_last_cmd(ctx);
         vmia_gpu_metal_flush_surfaces();
+        if (ctx->fence_state) {
+            metal_fence_state_release(ctx->fence_state);
+            ctx->fence_state = NULL;
+        }
+        pthread_mutex_destroy(&ctx->cmd_lock);
         ctx->queue = nil;
         ctx->device = nil;
         free(ctx);
@@ -350,6 +426,8 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
             if (!ht) return NULL;
             ht->texture = view;
             ht->backing_buffer = pt->backing_buffer;
+            ht->zero_copy_surface = pt->zero_copy_surface;
+            if (ht->backing_buffer) ++ctx->fallback_surface_count;
             ht->guest_pixels_va = pt->guest_pixels_va;
             ht->pixels_size = pt->pixels_size;
             ht->width = (uint32_t)view.width;
@@ -436,6 +514,8 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         }
         size_t page = (size_t)getpagesize();
         id<MTLBuffer> backing = linear_fallback_backing;
+        int zero_copy_surface = 0;
+        uint32_t eff_bpr = desc->bytes_per_row ? desc->bytes_per_row : desc->width * 4;
         if (!backing && !host_surf && shared_pixels_host_va && desc->pixels_size &&
             ((uintptr_t)shared_pixels_host_va & (page - 1)) == 0 && (desc->pixels_size & (page - 1)) == 0) {
             backing = [ctx->device newBufferWithBytesNoCopy:shared_pixels_host_va
@@ -443,13 +523,35 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
         }
+        if (!tex && backing && td.textureType == MTLTextureType2D &&
+            td.mipmapLevelCount == 1 && td.arrayLength == 1 && td.sampleCount == 1 &&
+            td.storageMode == MTLStorageModeShared &&
+            (uint64_t)eff_bpr * desc->height <= desc->pixels_size) {
+            NSUInteger align = [ctx->device minimumLinearTextureAlignmentForPixelFormat:td.pixelFormat];
+            if (align && (eff_bpr % align) == 0) {
+                @try {
+                    tex = [backing newTextureWithDescriptor:td offset:0 bytesPerRow:eff_bpr];
+                    if (tex) zero_copy_surface = 1;
+                } @catch (NSException *ex) {
+                    tex = nil;
+                }
+            }
+        }
+        if (!tex) tex = [ctx->device newTextureWithDescriptor:td];
+        if (!tex) {
+            td.storageMode = MTLStorageModePrivate;
+            tex = [ctx->device newTextureWithDescriptor:td];
+        }
+        if (!tex) return NULL;
         HostMetalTexture *ht = calloc(1, sizeof(*ht));
         if (!ht) {
             if (host_surf) CFRelease(host_surf);
             return NULL;
         }
         ht->texture = tex;
-        ht->backing_buffer = backing;
+        ht->backing_buffer = zero_copy_surface ? nil : backing;
+        ht->zero_copy_surface = zero_copy_surface;
+        if (ht->backing_buffer) ++ctx->fallback_surface_count;
         ht->iosurface = host_surf;
         ht->plane_count = desc->plane_count <= 4 ? desc->plane_count : 4u;
         for (uint32_t p = 0; p < ht->plane_count; ++p) ht->planes[p] = desc->planes[p];
@@ -457,10 +559,33 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         ht->pixels_size = desc->pixels_size;
         ht->width = desc->width;
         ht->height = desc->height;
-        ht->bytes_per_row = desc->bytes_per_row ? desc->bytes_per_row : desc->width * 4;
+        ht->bytes_per_row = eff_bpr;
         if (ht->iosurface && ht->guest_pixels_va) sync_iosurface_from_guest(ht);
         return ht;
     }
+}
+
+enum { VMIA_LIB_CACHE_SLOTS = 512 };
+typedef struct {
+    uint64_t hash;
+    size_t len;
+    uint32_t language_version;
+    uint32_t compile_flags;
+    uint8_t *source;
+    id<MTLLibrary> library;
+} MetalLibCacheEntry;
+static pthread_mutex_t g_lib_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static MetalLibCacheEntry g_lib_cache[VMIA_LIB_CACHE_SLOTS];
+static uint32_t g_lib_cache_next = 0;
+
+static uint64_t fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
 }
 
 static void *metal_library_create_opts(void *vctx, const void *data, size_t size, int is_source,
@@ -470,21 +595,52 @@ static void *metal_library_create_opts(void *vctx, const void *data, size_t size
     @autoreleasepool {
         NSError *err = nil;
         id<MTLLibrary> lib = nil;
+        uint64_t src_hash = 0;
         if (is_source) {
-            NSString *src = [[NSString alloc] initWithBytes:data length:size encoding:NSUTF8StringEncoding];
-            if (!src) return NULL;
-            MTLCompileOptions *opts = nil;
-            if (language_version || compile_flags) {
-                opts = [MTLCompileOptions new];
-                if (language_version) opts.languageVersion = (MTLLanguageVersion)language_version;
-                if (compile_flags & 1u) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    opts.fastMathEnabled = (compile_flags & 2u) != 0;
-#pragma clang diagnostic pop
+            src_hash = fnv1a_64(data, size);
+            pthread_mutex_lock(&g_lib_cache_lock);
+            for (uint32_t i = 0; i < VMIA_LIB_CACHE_SLOTS; ++i) {
+                MetalLibCacheEntry *e = &g_lib_cache[i];
+                if (e->library && e->hash == src_hash && e->len == size &&
+                    e->language_version == language_version && e->compile_flags == compile_flags &&
+                    e->source && memcmp(e->source, data, size) == 0) {
+                    lib = e->library;
+                    break;
                 }
             }
-            lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
+            pthread_mutex_unlock(&g_lib_cache_lock);
+            if (!lib) {
+                NSString *src = [[NSString alloc] initWithBytes:data length:size encoding:NSUTF8StringEncoding];
+                if (!src) return NULL;
+                MTLCompileOptions *opts = nil;
+                if (language_version || compile_flags) {
+                    opts = [MTLCompileOptions new];
+                    if (language_version) opts.languageVersion = (MTLLanguageVersion)language_version;
+                    if (compile_flags & 1u) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        opts.fastMathEnabled = (compile_flags & 2u) != 0;
+#pragma clang diagnostic pop
+                    }
+                }
+                lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
+                if (lib && size <= 512u * 1024u) {
+                    uint8_t *copy = malloc(size);
+                    if (copy) {
+                        memcpy(copy, data, size);
+                        pthread_mutex_lock(&g_lib_cache_lock);
+                        uint32_t slot = g_lib_cache_next++ % VMIA_LIB_CACHE_SLOTS;
+                        free(g_lib_cache[slot].source);
+                        g_lib_cache[slot].hash = src_hash;
+                        g_lib_cache[slot].len = size;
+                        g_lib_cache[slot].language_version = language_version;
+                        g_lib_cache[slot].compile_flags = compile_flags;
+                        g_lib_cache[slot].source = copy;
+                        g_lib_cache[slot].library = lib;
+                        pthread_mutex_unlock(&g_lib_cache_lock);
+                    }
+                }
+            }
         } else {
             dispatch_data_t dd = dispatch_data_create(data, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             lib = [ctx->device newLibraryWithData:dd error:&err];
@@ -1291,10 +1447,18 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
     if (!backend_obj) return;
     @autoreleasepool {
-        if (ctx && ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
+        // Only drain in-flight GPU work when destroying a resource whose host mmap
+        // backing is about to be unmapped by gpu_server; Metal retains all other
+        // objects referenced by in-flight command buffers until GPU completion.
+        int needs_drain = 0;
+        if (kind == VMIA_GPU_OBJ_BUFFER) {
+            HostMetalBuffer *hb = (HostMetalBuffer *)backend_obj;
+            needs_drain = hb->zero_copy;
+        } else if (kind == VMIA_GPU_OBJ_TEXTURE) {
+            HostMetalTexture *ht = (HostMetalTexture *)backend_obj;
+            needs_drain = (ht->backing_buffer != nil || ht->zero_copy_surface);
         }
+        if (needs_drain && ctx) metal_wait_last_cmd(ctx);
         switch (kind) {
         case VMIA_GPU_OBJ_BUFFER: {
             HostMetalBuffer *hb = (HostMetalBuffer *)backend_obj;
@@ -1304,6 +1468,7 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
         }
         case VMIA_GPU_OBJ_TEXTURE: {
             HostMetalTexture *ht = (HostMetalTexture *)backend_obj;
+            if (ht->backing_buffer && ctx && ctx->fallback_surface_count) --ctx->fallback_surface_count;
             ht->texture = nil;
             ht->backing_buffer = nil;
             if (ht->iosurface) {
@@ -1392,7 +1557,7 @@ typedef struct {
 
 static void metal_surface_list_add(MetalSurfaceList *list, HostMetalTexture *texture) {
     if (!texture || !texture->texture || !texture->bytes_per_row) return;
-    if (!texture->backing_buffer && !(texture->iosurface && texture->guest_pixels_va)) return;
+    if (!texture->backing_buffer && !texture->zero_copy_surface && !(texture->iosurface && texture->guest_pixels_va)) return;
     for (uint32_t i = 0; i < list->count; ++i)
         if (list->items[i] == texture) return;
     if (list->count < sizeof(list->items) / sizeof(list->items[0]))
@@ -1418,9 +1583,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
         id<MTLRenderCommandEncoder> renc = nil;
         id<MTLComputeCommandEncoder> cenc = nil;
+        id<MTLBlitCommandEncoder> benc = nil;
         @try {
         // Import shared pixels once before encoding any reads or partial writes.
-        {
+        // Skip the full pre-pass when all IOSurface textures are zero-copy linear views.
+        if (ctx->fallback_surface_count > 0) {
             MetalSurfaceList reads = {0};
             const uint8_t *sp = (const uint8_t *)cmd_bytes;
             size_t soff = 0;
@@ -1484,11 +1651,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 id<MTLBlitCommandEncoder> blitIn = nil;
                 for (uint32_t k = 0; k < reads.count; ++k) {
                     HostMetalTexture *ht = reads.items[k];
-                    if (ht->iosurface && ht->guest_pixels_va) {
+                    if (ht && ht->iosurface && ht->guest_pixels_va) {
                         sync_iosurface_from_guest(ht);
                         continue;
                     }
-                    if (!ht->backing_buffer) continue;
+                    if (!ht || !ht->backing_buffer) continue;
                     if (!blitIn) blitIn = [cb blitCommandEncoder];
                     [blitIn copyFromBuffer:ht->backing_buffer
                               sourceOffset:0
@@ -1519,6 +1686,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             case VMIA_GPU_CMD_BEGIN_RENDER_PASS: {
                 if (renc) { [renc endEncoding]; renc = nil; }
                 if (cenc) { [cenc endEncoding]; cenc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (hdr.size < sizeof(VmiaGpuCmdBeginRenderPass)) break;
                 VmiaGpuCmdBeginRenderPass rp;
                 memcpy(&rp, cmd, sizeof(rp));
@@ -1966,11 +2134,10 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalBuffer *sb = kernel_gpu_lookup(gctx, bc.src_buffer, VMIA_GPU_OBJ_BUFFER);
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bc.dst_buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!sb || !db || !sb->buffer || !db->buffer) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:sb->buffer sourceOffset:(NSUInteger)bc.src_offset
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromBuffer:sb->buffer sourceOffset:(NSUInteger)bc.src_offset
                             toBuffer:db->buffer destinationOffset:(NSUInteger)bc.dst_offset
                                 size:(NSUInteger)bc.size];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_FILL_BUF: {
@@ -1981,10 +2148,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&bf, cmd, sizeof(bf));
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bf.buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!db || !db->buffer) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit fillBuffer:db->buffer range:NSMakeRange((NSUInteger)bf.offset, (NSUInteger)bf.length)
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc fillBuffer:db->buffer range:NSMakeRange((NSUInteger)bf.offset, (NSUInteger)bf.length)
                            value:(uint8_t)bf.value];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_COPY_TEX_TO_TEX: {
@@ -1996,9 +2162,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalTexture *st = kernel_gpu_lookup(gctx, bt.src_texture, VMIA_GPU_OBJ_TEXTURE);
                 HostMetalTexture *dt = kernel_gpu_lookup(gctx, bt.dst_texture, VMIA_GPU_OBJ_TEXTURE);
                 if (!st || !dt || !st->texture || !dt->texture) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!benc) benc = [cb blitCommandEncoder];
                 if (bt.slice_count > 0 && bt.level_count > 0) {
-                    [blit copyFromTexture:st->texture
+                    [benc copyFromTexture:st->texture
                               sourceSlice:bt.src_slice
                               sourceLevel:bt.src_level
                                 toTexture:dt->texture
@@ -2007,7 +2173,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                                sliceCount:bt.slice_count
                                levelCount:bt.level_count];
                 } else if (bt.width && bt.height) {
-                    [blit copyFromTexture:st->texture
+                    [benc copyFromTexture:st->texture
                               sourceSlice:bt.src_slice
                               sourceLevel:bt.src_level
                              sourceOrigin:MTLOriginMake(bt.src_x, bt.src_y, bt.src_z)
@@ -2017,7 +2183,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                          destinationLevel:bt.dst_level
                         destinationOrigin:MTLOriginMake(bt.dst_x, bt.dst_y, bt.dst_z)];
                 }
-                [blit endEncoding];
                 metal_surface_list_add(&written, dt);
                 break;
             }
@@ -2030,8 +2195,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalBuffer *sb = kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 HostMetalTexture *dt = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 if (!sb || !dt || !sb->buffer || !dt->texture || !bt.width || !bt.height) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:sb->buffer
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromBuffer:sb->buffer
                         sourceOffset:(NSUInteger)bt.buffer_offset
                    sourceBytesPerRow:bt.bytes_per_row
                  sourceBytesPerImage:bt.bytes_per_image
@@ -2041,7 +2206,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     destinationLevel:bt.level
                    destinationOrigin:MTLOriginMake(bt.x, bt.y, bt.z)
                              options:(MTLBlitOption)bt.options];
-                [blit endEncoding];
                 metal_surface_list_add(&written, dt);
                 break;
             }
@@ -2054,8 +2218,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalTexture *st = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!st || !db || !st->texture || !db->buffer || !bt.width || !bt.height) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromTexture:st->texture
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromTexture:st->texture
                           sourceSlice:bt.slice
                           sourceLevel:bt.level
                          sourceOrigin:MTLOriginMake(bt.x, bt.y, bt.z)
@@ -2065,7 +2229,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                destinationBytesPerRow:bt.bytes_per_row
              destinationBytesPerImage:bt.bytes_per_image
                               options:(MTLBlitOption)bt.options];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS: {
@@ -2076,14 +2239,14 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&ch, cmd, sizeof(ch));
                 HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
                 if (!ht || !ht->texture || ht->texture.mipmapLevelCount <= 1) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit generateMipmapsForTexture:ht->texture];
-                [blit endEncoding];
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc generateMipmapsForTexture:ht->texture];
                 metal_surface_list_add(&written, ht);
                 break;
             }
             case VMIA_GPU_CMD_BEGIN_COMPUTE:
                 if (renc) { [renc endEncoding]; renc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (!cenc) cenc = [cb computeCommandEncoder];
                 break;
             case VMIA_GPU_CMD_END_COMPUTE:
@@ -2179,10 +2342,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 } else if (fo.encoder_kind == 2) {
                     if (renc) { [renc endEncoding]; renc = nil; }
                     if (cenc) { [cenc endEncoding]; cenc = nil; }
-                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                    if (is_update) [blit updateFence:hf->fence];
-                    else [blit waitForFence:hf->fence];
-                    [blit endEncoding];
+                    if (!benc) benc = [cb blitCommandEncoder];
+                    if (is_update) [benc updateFence:hf->fence];
+                    else [benc waitForFence:hf->fence];
                 }
                 break;
             }
@@ -2266,6 +2428,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             case VMIA_GPU_CMD_WAIT_EVENT: {
                 if (renc) { [renc endEncoding]; renc = nil; }
                 if (cenc) { [cenc endEncoding]; cenc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (hdr.size < sizeof(VmiaGpuCmdEventOp)) break;
                 VmiaGpuCmdEventOp eo;
                 memcpy(&eo, cmd, sizeof(eo));
@@ -2423,12 +2586,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&ci, cmd, sizeof(ci));
                 HostMetalIcb *hi = kernel_gpu_lookup(gctx, ci.src_icb, VMIA_GPU_OBJ_ICB);
                 if (!hi || !hi->icb) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!benc) benc = [cb blitCommandEncoder];
                 if (hdr.op == VMIA_GPU_CMD_RESET_ICB)
-                    [blit resetCommandsInBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
+                    [benc resetCommandsInBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
                 else
-                    [blit optimizeIndirectCommandBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
-                [blit endEncoding];
+                    [benc optimizeIndirectCommandBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
                 break;
             }
             case VMIA_GPU_CMD_COPY_ICB: {
@@ -2440,10 +2602,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalIcb *si = kernel_gpu_lookup(gctx, ci.src_icb, VMIA_GPU_OBJ_ICB);
                 HostMetalIcb *di = kernel_gpu_lookup(gctx, ci.dst_icb, VMIA_GPU_OBJ_ICB);
                 if (!si || !di || !si->icb || !di->icb) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyIndirectCommandBuffer:si->icb sourceRange:NSMakeRange(ci.src_loc, ci.src_len)
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyIndirectCommandBuffer:si->icb sourceRange:NSMakeRange(ci.src_loc, ci.src_len)
                                     destination:di->icb destinationIndex:ci.dst_idx];
-                [blit endEncoding];
                 break;
             }
             default:
@@ -2454,12 +2615,12 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         if (cenc) { [cenc endEncoding]; cenc = nil; }
 
         // GPU-DMA copy rendered private textures directly into zero-copy guest IOSurface backing pages (0 CPU memcpy!).
-        if (written.count > 0) {
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (ctx->fallback_surface_count > 0 && written.count > 0) {
             for (uint32_t i = 0; i < written.count; ++i) {
                 HostMetalTexture *ht = written.items[i];
                 if (!ht || !ht->texture || !ht->backing_buffer) continue;
-                [blit copyFromTexture:ht->texture
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromTexture:ht->texture
                           sourceSlice:0
                           sourceLevel:0
                          sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -2469,18 +2630,41 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                destinationBytesPerRow:ht->bytes_per_row
              destinationBytesPerImage:ht->pixels_size];
             }
-            [blit endEncoding];
         }
+        if (benc) { [benc endEncoding]; benc = nil; }
 
-        [cb commit];
-        if (written.count > 0) {
-            // Ensure GPU-DMA blit into cross-process guest IOSurface backing pages completes
-            // before returning so another process (e.g. Browser/CARenderServer) never snapshots
-            // stale or half-drawn pixels from backing_buffer.
+        uint64_t my_fence = fence_out ? *fence_out : ctx->last_fence + 1;
+        HostMetalFenceState *fs = ctx->fence_state;
+        if (fs) {
+            // Proxied mode with lock-free shared fence page: pipeline ALL submits (including
+            // IOSurface renders) onto the GPU without stalling GPU_IPC_SUBMIT. Both
+            // VMIAMetal completion handlers and kernel_darwin_surface_send() flush via
+            // the shared fence page before exposing pixels to the CPU or CARenderServer.
+            metal_fence_state_retain(fs);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+                (void)doneCb;
+                metal_fence_signal(fs, my_fence);
+                metal_fence_state_release(fs);
+            }];
+            [cb commit];
+            pthread_mutex_lock(&ctx->cmd_lock);
+            ctx->last_cmd = cb;
+            pthread_mutex_unlock(&ctx->cmd_lock);
+        } else if (written.count > 0) {
+            // Standalone direct Metal fallback: wait synchronously for IOSurface writes.
+            [cb commit];
             [cb waitUntilCompleted];
+            vmia_gpu_metal_flush_surfaces();
+            pthread_mutex_lock(&ctx->cmd_lock);
+            ctx->last_cmd = nil;
+            pthread_mutex_unlock(&ctx->cmd_lock);
+        } else {
+            [cb commit];
+            pthread_mutex_lock(&ctx->cmd_lock);
+            ctx->last_cmd = cb;
+            pthread_mutex_unlock(&ctx->cmd_lock);
         }
-        ctx->last_cmd = cb;
-        ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
+        ctx->last_fence = my_fence;
         static int trace_gpu = -1;
         static int trace_dump_count = 0;
         static int trace_ws_big_count = 0;
@@ -2590,9 +2774,19 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             gpu_diag_log("[vmia-gpu] submit exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
             if (renc) { [renc endEncoding]; renc = nil; }
             if (cenc) { [cenc endEncoding]; cenc = nil; }
+            if (benc) { [benc endEncoding]; benc = nil; }
             return -1;
         }
     }
+}
+
+int darwin_host_metal_is_idle(void *vctx) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (!ctx) return 1;
+    pthread_mutex_lock(&ctx->cmd_lock);
+    int idle = (ctx->last_cmd == nil);
+    pthread_mutex_unlock(&ctx->cmd_lock);
+    return idle;
 }
 
 static int metal_wait_fence(void *vctx, uint64_t fence) {
@@ -2600,10 +2794,7 @@ static int metal_wait_fence(void *vctx, uint64_t fence) {
     if (!ctx) return -1;
     (void)fence;
     @autoreleasepool {
-        if (ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        metal_wait_last_cmd(ctx);
         vmia_gpu_metal_flush_surfaces();
     }
     return 0;
@@ -2651,10 +2842,7 @@ static int metal_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadD
     HostMetalTexture *ht = (HostMetalTexture *)tex_obj;
     if (!ht || !ht->texture || !desc || !out_pixels || !desc->width || !desc->height) return -1;
     @autoreleasepool {
-        if (ctx && ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        if (ctx) metal_wait_last_cmd(ctx);
         @try {
             uint32_t d = desc->depth ? desc->depth : 1;
             MTLRegion region = MTLRegionMake3D(desc->x, desc->y, desc->z, desc->width, desc->height, d);

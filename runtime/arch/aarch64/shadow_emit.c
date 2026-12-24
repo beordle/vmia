@@ -2,6 +2,7 @@
 #include "decode.h"
 #include "insn_isa.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -444,13 +445,48 @@ static void plan_add(RegPlan *p, unsigned shift, unsigned reg, unsigned access) 
     p->fields[p->count++] = (RegField){shift, reg, access};
 }
 
+static _Atomic int g_host_has_pauth = 1;
+
+void aarch64_shadow_set_host_pauth(int supported) {
+    atomic_store_explicit(&g_host_has_pauth, supported ? 1 : 0, memory_order_relaxed);
+}
+
+static inline int host_has_pauth(void) {
+    return atomic_load_explicit(&g_host_has_pauth, memory_order_relaxed);
+}
+
+// Portable ARMv8.0 software PAC strip (for CPUs without FEAT_PAuth, e.g. Raspberry Pi / Graviton2):
+// - Instruction pointers (AUTIA/AUTIB/XPACI/RETAA/BLRAA): UBFX Xr, Xr, #0, #48 clears bits [63:48].
+// - Data pointers (AUTDA/AUTDB/XPACD/LDRAA/LDRAB): AND Xr, Xr, #0xff00ffffffffffff strips bits
+//   [55:48] while preserving the ARM64 TBI top byte [63:56] used by libobjc/Swift/libmalloc tags.
+static inline uint32_t strip_pac_insn(unsigned reg) {
+    return 0xd340bc00u | ((reg & 31u) << 5) | (reg & 31u);
+}
+
+// Whether this translation signs and authenticates with the CPU's keys. Away from Apple's hosts a
+// Darwin guest never does: its shared cache is rebased with unsigned pointers there, which the
+// hardware would refuse.
+static int hardware_pauth(const EmitCtx *c) {
+#if !defined(__APPLE__)
+    if (c->darwin_syscalls) return 0;
+#else
+    (void)c;
+#endif
+    return host_has_pauth();
+}
+
+static inline uint32_t strip_pac_data(unsigned reg) {
+    return 0x9248dc00u | ((reg & 31u) << 5) | (reg & 31u);
+}
+
 static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsigned rt) {
     // When writeback overlaps the destination, ARM permits suppressing writeback.
     int writeback = (insn & 0x800u) && rn != rt;
+    int hw_pauth = hardware_pauth(c);
     RegPlan plan = {0};
     plan_add(&plan, 5, rn, writeback ? RU_RW : RU_READ);
     plan_add(&plan, 0, rt, RU_WRITE);
-    if ((!c->fixed_window_bits && c->window == AARCH64_WINDOW_NONE) || rn == 31) {
+    if (hw_pauth && ((!c->fixed_window_bits && c->window == AARCH64_WINDOW_NONE) || rn == 31)) {
         emit_wrapped_plain(c, insn, &plan);
         return;
     }
@@ -461,22 +497,28 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     rt = rewritten & 31u;
     // Authentication and writeback use the guest address. Only the memory access uses host translation.
     emit_vreg_prologue(c, &wrap);
-    emit(c, mov_reg64(26, rn));
-#if !defined(__APPLE__)
-    if (c->darwin_syscalls)
-        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
-    else
-#endif
-        emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+    if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
+    else emit(c, mov_reg64(26, rn));
+    if (hw_pauth) emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+    else emit(c, strip_pac_data(26));
     unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
     int64_t offset = sign_ext(immediate, 10) * 8;
     if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
     else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
     else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
     if (writeback) emit(c, str_x28(26, FN_SCRATCH2));
-    emit_effective_address_redirect(c, wrap.used_mask | (1u << rn) | (1u << rt));
+    if (c->fixed_window_bits || c->window != AARCH64_WINDOW_NONE) {
+        emit_effective_address_redirect(c, wrap.used_mask | (1u << rn) | (1u << rt));
+    }
     emit(c, 0xf9400340u | rt); // ldr Xt, [x26]
-    if (writeback) emit(c, ldr_x28(rn, FN_SCRATCH2));
+    if (writeback) {
+        if (rn == 31) {
+            emit(c, ldr_x28(26, FN_SCRATCH2));
+            emit(c, 0x9100035fu); // mov sp, x26
+        } else {
+            emit(c, ldr_x28(rn, FN_SCRATCH2));
+        }
+    }
     emit_vreg_epilogue(c, &wrap);
 }
 
@@ -579,6 +621,7 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64Cou
     emit_lookup_miss(c, 0xb4000000u | 16u);                                  // cbz x16
     emit(c, 0xf9400000u | (FN_PAGE_GUEST / 8) << 10 | 16u << 5 | 17u);       // ldr x17, [x16, #GUEST]
     emit(c, 0xca000000u | 26u << 16 | 17u << 5 | 17u);                       // eor x17, x17, x26
+    // Mask to bits [63:FN_CODE_SHIFT] and [1:0]: misalignment misses with a tag mismatch.
     emit(c, 0x92000000u | logical_imm64(FN_CODE_SHIFT, 66 - FN_CODE_SHIFT) | 17u << 5 | 17u);
     emit_lookup_miss(c, 0xb5000000u | 17u);                                  // cbnz x17
     emit(c, 0xf9400000u | (FN_PAGE_LOOKUP_GEN / 8) << 10 | 16u << 5 | 17u);  // ldr x17, [x16, #LOOKUP_GEN]
@@ -841,22 +884,21 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
     if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
     else emit(c, mov_reg64(26, target));
 
-#if !defined(__APPLE__)
-    if (c->darwin_syscalls) {
-        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
-    } else
-#endif
-    if (zero) {
-        emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
-    } else {
-        int modifier_slot = vreg_slot(modifier);
-        if (modifier_slot >= 0) {
-            emit(c, str_x28(16, FN_SCRATCH2));
-            emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
-            modifier = 16;
+    if (hardware_pauth(c)) {
+        if (zero) {
+            emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
+        } else {
+            int modifier_slot = vreg_slot(modifier);
+            if (modifier_slot >= 0) {
+                emit(c, str_x28(16, FN_SCRATCH2));
+                emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
+                modifier = 16;
+            }
+            emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
+            if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
         }
-        emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
-        if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
+    } else {
+        emit(c, strip_pac_insn(26));
     }
     emit(c, str_x28(26, FN_BRANCH_TARGET));
     int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
@@ -1623,29 +1665,89 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_authenticated_load(c, insn, raw_rn, raw_rd);
             return;
         }
+        if (!hardware_pauth(c) && (insn & 0xffe0fc00u) == 0x9ac03000u) {
+            // PACGA Xd, Xn, Xm|SP: zero Xd on ARMv8.0 fallback (passthrough on FEAT_PAuth hosts).
+            if (raw_rd != 31) {
+                int slot = vreg_slot(raw_rd);
+                if (slot >= 0) {
+                    emit(c, 0xd280001au); // movz x26, #0
+                    emit(c, str_x28(26, (unsigned)slot * 8));
+                } else {
+                    emit(c, 0xd2800000u | (raw_rd & 31u)); // movz Xd, #0
+                }
+            }
+            return;
+        }
+        if (!hardware_pauth(c) && (insn & 0xfffffc1fu) == 0xd503201fu) {
+            // HINT-space PAuth instructions: prevent hardware signing when running in soft PAuth mode.
+            switch (insn) {
+            case 0xd503231fu: // PACIAZ
+            case 0xd503233fu: // PACIASP
+            case 0xd503235fu: // PACIBZ
+            case 0xd503237fu: // PACIBSP
+            case 0xd503211fu: // PACIA1716
+            case 0xd503215fu: // PACIB1716
+                return; // NOP
+            case 0xd503239fu: // AUTIAZ
+            case 0xd50323bfu: // AUTIASP
+            case 0xd50323dfu: // AUTIBZ
+            case 0xd50323ffu: // AUTIBSP
+            case 0xd50320ffu: // XPACLRI
+            {
+                int slot = vreg_slot(30);
+                if (slot >= 0) {
+                    emit(c, ldr_x28(26, (unsigned)slot * 8));
+                    emit(c, strip_pac_insn(26));
+                    emit(c, str_x28(26, (unsigned)slot * 8));
+                } else {
+                    emit(c, strip_pac_insn(30));
+                }
+                return;
+            }
+            case 0xd503219fu: // AUTIA1716
+            case 0xd50321dfu: // AUTIB1716
+            {
+                int slot = vreg_slot(17);
+                if (slot >= 0) {
+                    emit(c, ldr_x28(26, (unsigned)slot * 8));
+                    emit(c, strip_pac_insn(26));
+                    emit(c, str_x28(26, (unsigned)slot * 8));
+                } else {
+                    emit(c, strip_pac_insn(17));
+                }
+                return;
+            }
+            default:
+                break;
+            }
+        }
         if ((insn & 0xffff8000u) == 0xdac10000u) {
-#if !defined(__APPLE__)
-            if (c->darwin_syscalls) {
-                unsigned op2 = (insn >> 10) & 0x1fu;
-                int is_pac = (op2 <= 3u) || (op2 >= 8u && op2 <= 11u);
+            // PAC, AUT and XPAC modify their destination's existing pointer.
+            if (hardware_pauth(c)) {
+                RegPlan plan = {0};
+                plan_add(&plan, 0, raw_rd, RU_RW);
+                plan_add(&plan, 5, raw_rn, RU_READ);
+                emit_wrapped_plain(c, insn, &plan);
+            } else {
+                // Portable ARMv8.0 software PAuth:
+                // - bit14=0, op2<=3: PACIA/PACIB/PACDA/PACDB/PACIZA/PACIZB/PACDZA/PACDZB -> NOP.
+                // - bit14=0, op2 in {4,5} (AUTIA/AUTIB/AUTIZA/AUTIZB) or bit14=1, op2=0 (XPACI) -> strip insn PAC.
+                // - bit14=0, op2 in {6,7} (AUTDA/AUTDB/AUTDZA/AUTDZB) or bit14=1, op2=1 (XPACD) -> strip data PAC (preserve TBI).
+                unsigned op2 = (insn >> 10) & 0x7u;
+                int is_xpac = (insn & 0x4000u) != 0;
+                int is_pac = !is_xpac && op2 <= 3u;
+                int is_data = is_xpac ? (op2 == 1u) : (op2 >= 6u);
                 if (!is_pac && raw_rd != 31) {
                     int slot = vreg_slot(raw_rd);
                     if (slot >= 0) {
                         emit(c, ldr_x28(26, (unsigned)slot * 8));
-                        emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48
+                        emit(c, is_data ? strip_pac_data(26) : strip_pac_insn(26));
                         emit(c, str_x28(26, (unsigned)slot * 8));
                     } else {
-                        emit(c, 0xd340bc00u | (raw_rd << 5) | raw_rd); // ubfx Xd, Xd, #0, #48
+                        emit(c, is_data ? strip_pac_data(raw_rd) : strip_pac_insn(raw_rd));
                     }
                 }
-                return;
             }
-#endif
-            // PAC, AUT and XPAC modify their destination's existing pointer.
-            RegPlan plan = {0};
-            plan_add(&plan, 0, raw_rd, RU_RW);
-            plan_add(&plan, 5, raw_rn, RU_READ);
-            emit_wrapped_plain(c, insn, &plan);
             return;
         }
         if (c->darwin_syscalls && (insn & 0xffe0001fu) == 0xd4000001u) {
@@ -1655,14 +1757,6 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if (c->darwin_syscalls && (insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
-#if !defined(__APPLE__)
-            // On non-Apple ARM64 hosts (e.g. 39-bit VA Android), HINT-space PACIASP/PACIBSP/AUTIASP/AUTIBSP/XPACLRI
-            // would sign LR in bits 39..54 with host keys; treat them as NOPs under software PAC mode.
-            if ((insn & 0xfffffc1fu) == 0xd503201fu) {
-                unsigned imm = (insn >> 5) & 0x7fu;
-                if (imm == 7u || (imm >= 8u && imm <= 15u) || (imm >= 24u && imm <= 31u)) return;
-            }
-#endif
             if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
                 if (raw_rd != 31) {
                     int slot = vreg_slot(raw_rd);
@@ -1689,19 +1783,20 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             if (sysop == 0xd53cfac0u) {
                 RegPlan plan = {0};
                 plan_add(&plan, 0, raw_rd, RU_WRITE);
-#if defined(__APPLE__)
+#ifdef __APPLE__
                 emit_wrapped_plain(c, insn, &plan);
 #else
-                emit_wrapped_plain(c, 0xd53be040u | (insn & 31u), &plan); // MRS Xt, CNTVCT_EL0
+                // Portable ARMv8 fallback: read architectural CNTVCT_EL0 instead of Apple-private sysreg.
+                emit_wrapped_plain(c, 0xd53be040u | raw_rd, &plan);
 #endif
                 return;
             }
             if (sysop == 0xd53ef1a0u) {
-                // Virtualized MRS Xt, S3_6_C15_C1_5 (APRR_EL0): return per-thread guest_aprr
-                // when non-zero, else fall back to host APRR_EL0 so initial reads match host.
+                // Virtualized MRS Xt, S3_6_C15_C1_5 (APRR_EL0): return per-thread guest_aprr.
+                // Only fall back to host APRR_EL0 on Apple Silicon macOS (non-Apple/Linux EL0 traps).
                 if (raw_rd != 31) {
                     emit(c, ldr_x28(26, FN_GUEST_APRR));
-#if defined(__APPLE__)
+#ifdef __APPLE__
                     emit(c, 0xb5000040u | 26u);        // cbnz x26, +8
                     emit(c, 0xd53ef1a0u | 26u);        // mrs x26, S3_6_c15_c1_5
 #endif

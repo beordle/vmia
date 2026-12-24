@@ -233,6 +233,17 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
+static int file_write_held(void *object, const void *buffer, size_t length, int64_t offset, int64_t *result) {
+    HostFile *file = object;
+    if (offset >= 0) {
+        *result = file_pwrite(object, buffer, length, offset);
+        return 1;
+    }
+    if (file_kind(file) != FILE_REGULAR) return 0;
+    *result = result_of(write(file->fd, buffer, length));
+    return 1;
+}
+
 // ---- Directories: the host's side of core/fs/listing.h ------------------------------------------
 
 #ifdef __linux__
@@ -897,6 +908,19 @@ static int write_owner(int dir, const char *name, int nofollow, const KernelOwne
 
 static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
 
+int host_file_fchmod(int fd, unsigned mode) {
+    int result = fchmod(fd, (mode_t)mode);
+#ifdef __linux__
+    if (result && errno == EBADF) {
+        char link[32];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        result = chmod(link, (mode_t)mode);
+        if (result && errno == ENOENT) errno = EBADF; // no such descriptor
+    }
+#endif
+    return result;
+}
+
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow) {
     if (fchmodat_broker) return fchmodat_broker(dir, name, mode);
     return fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
@@ -905,7 +929,7 @@ int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow) {
 // The host's permission bits of the file (never a set-ID or sticky bit: host_file.h).
 static int chmod_at(int dir, const char *name, int nofollow, mode_t mode) {
     mode &= HOST_FILE_PERMISSIONS;
-    if (!strcmp(name, ".")) return fchmod_broker ? fchmod_broker(dir, mode) : fchmod(dir, mode);
+    if (!strcmp(name, ".")) return fchmod_broker ? fchmod_broker(dir, mode) : host_file_fchmod(dir, mode);
     return host_file_fchmodat(dir, name, mode, nofollow);
 }
 
@@ -1827,6 +1851,7 @@ const KernelFileOps host_file_ops = {
 #endif
     .read_held = file_read_held,
     .pwrite = file_pwrite,
+    .write_held = file_write_held,
     .positioned_io = file_positioned_io,
     .atomic_position = file_atomic_position,
     .lseek = file_lseek,

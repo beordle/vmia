@@ -14,6 +14,8 @@
 #include "display/display_cocoa.h"
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
+#include "core/task/darwin_portable_host.h"
+#include "host/vulkan/gpu_vk.h"
 #include "core/task/darwin_syscall.h"
 #include "window_memory.h"
 #include "darwin_file.h"
@@ -119,6 +121,11 @@ typedef struct DarwinGuestProcess {
     int exit_ran;
     _Atomic int relay_stop;
     struct DarwinGuestProcess *next; // the host process's processes, under threads_lock
+    // The engine that runs it (darwin_guest_process_set_engine), its interfaces for core with that
+    // engine's memory and tasks, and what it does about host signals (NULL: the worker's).
+    const DarwinGuestEngine *engine;
+    Host host;
+    _Atomic(const DarwinSignalEngine *) signals;
 } DarwinGuestProcess;
 
 static DarwinGuestProcess root;
@@ -186,7 +193,53 @@ static DarwinGuestSettings *given;
 
 InstanceJobs *darwin_guest_local_jobs(void) { return given ? given->local_jobs : NULL; }
 
-const DarwinHost *darwin_guest_mach_host(void) { return given ? given->mach : NULL; }
+const DarwinHost *darwin_guest_mach_host(void) {
+    if (!given || !given->mach) return NULL;
+    static DarwinHost resolved;
+    static const DarwinHost *resolved_for = NULL;
+    static int resolved_portable = -1;
+    int portable = debug_option("darwin-portable") != NULL;
+    const char *gpu_opt = debug_option("darwin-gpu");
+    if (resolved_for != given->mach || resolved_portable != portable) {
+        const KernelGpuBackend *sel_gpu = given->mach->gpu_backend;
+        if (gpu_opt && strcmp(gpu_opt, "vulkan") == 0) {
+            const KernelGpuBackend *vk = kernel_gpu_vulkan_backend_probe();
+            sel_gpu = vk ? vk : &kernel_gpu_soft_backend;
+        } else if (gpu_opt && strcmp(gpu_opt, "soft") == 0) {
+            sel_gpu = &kernel_gpu_soft_backend;
+        }
+        if (portable) {
+            // Portable mode: pure core/ darwin_portable_host baseline + only the local
+            // worker's own process execution & VM primitives (no macOS host bridge).
+            DarwinHost local_exec = {
+                .spawn = given->mach->spawn,
+                .map_shared_object = given->mach->map_shared_object,
+                .reserve_guard_at = given->mach->reserve_guard_at,
+                .release_guard_at = given->mach->release_guard_at,
+                .remap_private = given->mach->remap_private,
+                .remap_shared = given->mach->remap_shared,
+                .unlock_before_wait = given->mach->unlock_before_wait,
+                .lock_after_wait = given->mach->lock_after_wait,
+                .thread_start = given->mach->thread_start,
+                .thread_rendezvous = given->mach->thread_rendezvous,
+                .futex_wait_until = given->mach->futex_wait_until,
+                .absolute_ticks = given->mach->absolute_ticks,
+                .timebase = given->mach->timebase,
+                .gpu_backend = sel_gpu,
+                .service_trace_enabled = given->mach->service_trace_enabled,
+                .trace_stderr = given->mach->trace_stderr,
+            };
+            kernel_darwin_host_with_defaults(&local_exec, &resolved);
+        } else {
+            DarwinHost merged_in = *given->mach;
+            merged_in.gpu_backend = sel_gpu;
+            kernel_darwin_host_with_defaults(&merged_in, &resolved);
+        }
+        resolved_for = given->mach;
+        resolved_portable = portable;
+    }
+    return &resolved;
+}
 
 void darwin_guest_set_settings(DarwinGuestSettings *settings) {
     given = settings;
@@ -315,6 +368,12 @@ const GuestCpuModel *darwin_guest_cpu(void) { return mounts.vfs.proc.cpu; }
 enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
 
 static _Atomic(const DarwinSignalEngine *) signal_engine;
+
+// What runs the threads of `process` does about host signals. Async-signal-safe.
+static const DarwinSignalEngine *signals_of(const KernelProcess *process) {
+    const DarwinSignalEngine *own = atomic_load_explicit(&owner_of(process)->signals, memory_order_acquire);
+    return own ? own : atomic_load_explicit(&signal_engine, memory_order_acquire);
+}
 // What changes the processes' lists of threads (DarwinGuestProcess.threads) and the list of
 // processes takes. After core's locks and children_lock, before the engine's.
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -375,7 +434,7 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
 }
 
 void darwin_guest_kick(DarwinGuestThread *thread) {
-    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+    const DarwinSignalEngine *engine = signals_of(thread->task.process);
     if (engine && engine->kick) {
         engine->kick(thread);
         return;
@@ -433,8 +492,8 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
         else
             kernel_signal_post(&self->process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
     }
-    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
-    if (thread && engine && engine->interrupt) engine->interrupt(context);
+    const DarwinSignalEngine *engine = thread ? signals_of(thread->task.process) : NULL;
+    if (engine && engine->interrupt) engine->interrupt(context);
     errno = saved_errno;
 }
 
@@ -558,7 +617,7 @@ static const HostProc host_proc = {.route_signal = route_signal, .default_action
                                    .end_alone = end_alone};
 // The worker's Host: these, with the engine's memory and task tables (DarwinGuestEngine.mem, .task)
 // or this file's (darwin_guest_mem, darwin_guest_task); set by darwin_guest_init.
-static Host host_system = {.thread = &host_thread, .proc = &host_proc, .events = &host_events};
+static const Host host_system = {.thread = &host_thread, .proc = &host_proc, .events = &host_events};
 
 static DarwinMappedFileHook mapped_file_hook;
 
@@ -566,7 +625,23 @@ void darwin_guest_set_mapped_file_hook(DarwinMappedFileHook hook) { mapped_file_
 
 void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd) {
     if (mapped_file_hook && memory && memory->exec_backend && fd >= 0 && size)
-        mapped_file_hook(memory->exec_backend, start, size, offset, fd);
+        mapped_file_hook(memory, start, size, offset, fd);
+}
+
+static void run_on(DarwinGuestProcess *self, const DarwinGuestEngine *engine) {
+    self->engine = engine;
+    self->host = host_system;
+    self->host.mem = engine->mem ? engine->mem : &darwin_guest_mem;
+    self->host.task = engine->task ? engine->task : &darwin_guest_task;
+    self->process.host = &self->host;
+    self->process.compat = (uint8_t)kernel_compat_bit(engine->compat32);
+}
+
+void darwin_guest_process_set_engine(KernelProcess *process, const DarwinGuestEngine *engine,
+                                     const DarwinSignalEngine *signals) {
+    DarwinGuestProcess *self = owner_of(process);
+    run_on(self, engine);
+    atomic_store_explicit(&self->signals, signals, memory_order_release);
 }
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
@@ -575,7 +650,7 @@ void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
 }
 
 void darwin_guest_set_engine(const DarwinGuestEngine *engine) {
-    task.engine = engine;
+    task.engine = root.engine = engine;
 }
 
 // The relay of a guest process: after every signal posted to it, its signalfds look again and its
@@ -802,9 +877,12 @@ static void measure_platform_code(KernelProgram *program) {
 }
 
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
+    // A 32-bit program is Linux's alone.
+    GuestMachine machine = kernel_program_machine(&current()->process, &program->exec);
+    if (guest_machine_is_32bit(machine)) return kernel_program_prepare(files, machine, program);
     const DarwinHost *mach = darwin_guest_mach_host();
     if (!mach) return kernel_program_prepare(files, root.process.machine, program);
-    int error = kernel_program_prepare_darwin(files, program);
+    int error = kernel_program_prepare_darwin(files, GUEST_AARCH64, program);
 #if defined(__aarch64__)
     if (!error) {
         kernel_program_verify_darwin_signer_cached(program, current()->process.instance);
@@ -888,8 +966,9 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
 
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
+    const DarwinGuestEngine *engine = current()->engine;
     if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
-    return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
+    return engine->check && engine->check(program) ? -LINUX_ENOEXEC : 0;
 }
 
 static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *program, KernelFiles **files,
@@ -917,7 +996,8 @@ static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *prog
 static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
     (void)context, (void)caller;
     if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
-    return task.engine->build ? task.engine->build(program) : 0;
+    const DarwinGuestEngine *engine = current()->engine;
+    return engine->build ? engine->build(program) : 0;
 }
 
 static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
@@ -938,7 +1018,7 @@ static int exec_replace(void *context, KernelTask *caller, KernelProgram *progra
         if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
         _exit(rc & 0xff);
     }
-    int error = task.engine->replace(program);
+    int error = current()->engine->replace(program);
     if (!error) darwin_guest_show_program(program);
     return error;
 }
@@ -1134,14 +1214,12 @@ static int install_standard_streams(void) {
 
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       int restoring) {
-    host_system.mem = engine->mem ? engine->mem : &darwin_guest_mem;
-    host_system.task = engine->task ? engine->task : &darwin_guest_task;
     // Cleared and set in place, never built as a value: KernelProcess is over a megabyte
     // (core/task/task.h), more than a stack it may be built on holds.
     memset(&root.process, 0, sizeof(root.process));
     root.process.machine = engine->machine;
     root.process.abi = engine->abi;
-    root.process.host = &host_system;
+    run_on(&root, engine);
     root.process.memory = memory;
     root.process.files = &root.kernel_files;
     root.process.sockets = &root.sockets;
@@ -1542,21 +1620,21 @@ void darwin_guest_after_fork_ready(void) {
     atomic_store_explicit(&child_relay_in_flight, 0, memory_order_relaxed);
     GuestMemory *memory = current()->memory;
     DarwinGuestSpace *space = current()->space;
-    if (memory->region_root && !guest_regions_reserve(memory, memory->region_count)) _exit(125);
-    size_t retained = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = *guest_region_at(memory, i);
-        if (!(region.permissions & GUEST_DONTFORK)) {
-            memory->regions[retained++] = region;
-            continue;
+    for (;;) {
+        uint64_t drop_start = 0, drop_size = 0;
+        for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r)) {
+            if (r->permissions & GUEST_DONTFORK) {
+                drop_start = r->start.value;
+                drop_size = r->size;
+                break;
+            }
         }
-        exec_invalidate(memory, region.start.value, region.size);
-        int err = space ? darwin_space_unmap(space, (void *)(uintptr_t)region.start.value, region.size)
-                        : munmap(guest_memory_data(memory, region.start.value), region.size);
-        if (err) _exit(125);
+        if (!drop_size) break;
+        exec_invalidate(memory, drop_start, drop_size);
+        int err = space ? darwin_space_unmap(space, (void *)(uintptr_t)drop_start, drop_size)
+                        : munmap(guest_memory_data(memory, drop_start), drop_size);
+        if (err || mm_record_unmap(memory, drop_start, drop_size)) _exit(125);
     }
-    memory->regions_indexed = 0;
-    memory->region_count = retained;
     kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
     kernel_wake_service_arm(&shared_instance.wake, 1);
 }
@@ -1955,17 +2033,15 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
                 if (r) { free(slice); return r; }
                 dest = (void *)(uintptr_t)args[0];
             } else {
-                GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
-                    ? guest_regions_reserve(current()->memory, current()->memory->region_count + 1) : NULL;
-                if (!regions) { free(slice); return -LINUX_ENOMEM; }
-                current()->memory->regions_indexed = 0;
-                current()->memory->regions = regions;
                 dest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
                 if (dest == MAP_FAILED) { free(slice); return -darwin_linux_errno(errno); }
                 unsigned permissions = guest_permissions(args[2]) | GUEST_ANONYMOUS;
-                regions[current()->memory->region_count++] = (GuestRegion){
-                    .start = {(uintptr_t)dest}, .size = size, .permissions = permissions,
-                };
+                int rerr = mm_record_map(current()->memory, (uintptr_t)dest, size, permissions);
+                if (rerr) {
+                    munmap(dest, size);
+                    free(slice);
+                    return rerr;
+                }
             }
             if (from_slice) {
                 if (slice_len) memcpy(dest, slice, slice_len < size ? slice_len : size);
@@ -2002,7 +2078,10 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (mapping.fd < 0) return -LINUX_ENODEV;
         struct stat info;
         if (fstat(mapping.fd, &info)) return -darwin_linux_errno(errno);
-        if (!S_ISREG(info.st_mode)) return -LINUX_ENODEV;
+        // macOS POSIX shared memory descriptors (shm_open / DTYPE_PSXSHM) report st_mode == 0
+        // (S_IFMT == 0) rather than S_IFREG. Allow them for internal MmSource shared mappings.
+        if (!S_ISREG(info.st_mode) && !(source && (info.st_mode & S_IFMT) == 0))
+            return -LINUX_ENODEV;
         int acc = fcntl(mapping.fd, F_GETFL);
         if (acc < 0) return -darwin_linux_errno(errno);
         acc &= O_ACCMODE;
@@ -2065,14 +2144,6 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
 
     int flags = (is_shared ? MAP_SHARED : MAP_PRIVATE) | (is_anon ? MAP_ANON : 0);
-    GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
-        ? guest_regions_reserve(current()->memory, current()->memory->region_count + 1) : NULL;
-    if (!regions) {
-        kernel_objects_unlisted(current()->memory, mapping.object);
-        return -LINUX_ENOMEM;
-    }
-    current()->memory->regions_indexed = 0;
-    current()->memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
     void *address = MAP_FAILED;
     if (current()->memory->fixed_backing && current()->memory->fixed_end) {
@@ -2107,13 +2178,15 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
     unsigned permissions = guest_permissions(args[2]) | mapping.restrictions |
                            (is_anon ? GUEST_ANONYMOUS : 0) | (is_shared ? GUEST_SHARED : 0);
-    regions[current()->memory->region_count++] = (GuestRegion){
-        .start = {(uintptr_t)address}, .size = size, .permissions = permissions,
-        .object = mapping.object, .offset = mapping.offset,
-    };
-    kernel_object_mapping_added(current()->memory, mapping.object, permissions);
+    int rerr = mm_record_map_object(current()->memory, (uintptr_t)address, size, permissions,
+                                    mapping.object, mapping.offset);
+    if (rerr) {
+        munmap(address, size);
+        kernel_objects_unlisted(current()->memory, mapping.object);
+        return rerr;
+    }
     // A new view of a shared object can write code the engine translated from another view.
-    if (is_shared) exec_invalidate(current()->memory, (uintptr_t)address, size);
+    if (is_shared) exec_shared_view(current()->memory, (uintptr_t)address, size);
     else if (!is_anon && mapping.fd >= 0 && (args[2] & (4 | 2)) == 4)
         darwin_guest_notify_mapped_file(current()->memory, (uintptr_t)address, size, mapping.offset, mapping.fd);
     return (intptr_t)address;
@@ -2145,16 +2218,10 @@ static int64_t map_guest(GuestFileDescription *file, const uint64_t args[6]) {
     return map_guest_backing(file, args, NULL);
 }
 
-static GuestRegion region_slice(GuestRegion region, uint64_t start, uint64_t size) {
-    if (kernel_object_valid(region.object)) region.offset += start - region.start.value;
-    region.start.value = start;
-    region.size = size;
-    return region;
-}
-
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
                                    const DarwinMapping *mapping) {
-    size_t mask = current()->memory->page_size - 1;
+    GuestMemory *mem = current()->memory;
+    size_t mask = mem->page_size - 1;
     if ((start & mask) || size > SIZE_MAX - mask) return -22;
     if (!size) return change == MEMORY_PROTECT ? 0 : -22;
     if (!can_protect(protection)) return -13;
@@ -2166,103 +2233,83 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
     int split_main_stack = 0;
-    GuestMemory without_stack = *current()->memory;
+    GuestMemory without_stack = *mem;
     without_stack.stack.size = 0;
     if (is_replace) {
         if (!start) return -LINUX_EINVAL;
-        if (current()->memory->stack.size &&
-            start < current()->memory->stack.start.value + current()->memory->stack.size &&
-            end > current()->memory->stack.start.value)
+        if (mem->stack.size && start < mem->stack.start.value + mem->stack.size && end > mem->stack.start.value)
             split_main_stack = 1;
     } else {
         if (guest_memory_piece_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
-    size_t count = current()->memory->region_count;
-    if (count >= SIZE_MAX / sizeof(GuestRegion) - 5) return -12;
-    GuestRegion *updated = malloc((count + 5) * sizeof(*updated));
-    if (!updated) return -12;
-    size_t used = 0;
+    unsigned access = guest_permissions(protection);
+    unsigned forbidden = 0;
+    if (change == MEMORY_PROTECT) {
+        unsigned requested = access & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
+        forbidden = requested << GUEST_MAY_NOT_SHIFT;
+        if (access & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
+        if (protection) forbidden |= GUEST_NO_ACCESS;
+        if (protection & 4) forbidden |= GUEST_NO_EXEC;
+    }
     int changed_code = 0;
-    for (size_t index = 0; index < count; ++index) {
-        GuestRegion region = *guest_region_at(current()->memory, index);
-        uint64_t low = region.start.value, high = low + region.size;
-        if (low >= end || high <= start) {
-            updated[used++] = region;
+    int need_exec_invalidate = (protection & 4) != 0 ||
+                               (is_replace && mapping && (mapping->fd >= 0 || change == MEMORY_REPLACE_SHARED));
+    int protect_noop = (change == MEMORY_PROTECT);
+    int ordered = (mem->region_root != NULL || mem->regions_indexed != 0);
+    for (const GuestRegion *r = mm_region_from(mem, start); r; r = guest_region_next(mem, r)) {
+        uint64_t low = r->start.value, high = low + r->size;
+        if (low >= end) {
+            if (ordered) break;
             continue;
         }
-        uint64_t from = low > start ? low : start;
-        uint64_t to = high < end ? high : end;
-        if (low < from) updated[used++] = region_slice(region, low, from - low);
+        if (high <= start) continue;
         if (change == MEMORY_PROTECT) {
-            unsigned access = guest_permissions(protection);
-            unsigned requested = access & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
-            unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
-            if (access & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
-            if (protection) forbidden |= GUEST_NO_ACCESS;
-            if (protection & 4) forbidden |= GUEST_NO_EXEC;
-            if (region.permissions & forbidden) {
-                free(updated);
-                return -LINUX_EACCES;
+            if (r->permissions & forbidden) return -LINUX_EACCES;
+            unsigned new_perms = (r->permissions & ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC)) | access;
+            if (new_perms != r->permissions) {
+                protect_noop = 0;
+                if ((r->permissions & GUEST_EXEC) ? (new_perms & GUEST_WRITE) : (new_perms & GUEST_EXEC))
+                    changed_code = 1;
             }
-            GuestRegion middle = region_slice(region, from, to - from);
-            middle.permissions &= ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC);
-            middle.permissions |= guest_permissions(protection);
-            if ((region.permissions & GUEST_EXEC) ? (middle.permissions & GUEST_WRITE) :
-                                                    (middle.permissions & GUEST_EXEC)) changed_code = 1;
-            updated[used++] = middle;
         }
-        if (high > to) updated[used++] = region_slice(region, to, high - to);
+        if ((r->permissions & (GUEST_EXEC | GUEST_SHARED)) ||
+            ((r->permissions & (GUEST_READ | GUEST_WRITE)) == GUEST_READ))
+            need_exec_invalidate = 1;
     }
-    if (split_main_stack) {
-        GuestRegion stack = current()->memory->stack;
-        stack.permissions |= GUEST_ANONYMOUS;
-        uint64_t low = stack.start.value, high = low + stack.size;
-        uint64_t from = low > start ? low : start;
-        uint64_t to = high < end ? high : end;
-        if (low < from) updated[used++] = region_slice(stack, low, from - low);
-        if (high > to) updated[used++] = region_slice(stack, to, high - to);
-    }
-    unsigned permissions = 0;
-    if (is_replace) {
-        permissions = guest_permissions(protection) | mapping->restrictions |
-                      (mapping->fd < 0 ? GUEST_ANONYMOUS : 0) |
-                      (change == MEMORY_REPLACE_SHARED ? GUEST_SHARED : 0);
-        updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = permissions,
-                                        .object = mapping->object, .offset = mapping->offset};
-    }
-    void *address = guest_memory_data(current()->memory, start);
+    if (protect_noop) return 0;
+
+    void *address = guest_memory_data(mem, start);
     if (changed_code) kernel_darwin_set_platform_code(&current()->process, DARWIN_PLATFORM_CODE_UNKNOWN);
-    exec_invalidate(current()->memory, start, size);
+    if (need_exec_invalidate) exec_invalidate(mem, start, size);
     int result;
     if (is_replace) {
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
-                     (mapping->fd < 0 ? MAP_ANON : 0);
+                     (!mapping || mapping->fd < 0 ? MAP_ANON : 0);
         result = mmap(address, (size_t)size, darwin_protection(protection), mflags,
-                                 mapping->fd, (off_t)mapping->offset) == MAP_FAILED ? -1 : 0;
+                      mapping ? mapping->fd : -1, (off_t)(mapping ? mapping->offset : 0)) == MAP_FAILED ? -1 : 0;
     } else if (change == MEMORY_UNMAP)
         result = munmap(address, (size_t)size);
     else
         result = mprotect(address, (size_t)size, darwin_protection(protection));
-    if (result) {
-        int error = errno;
-        free(updated);
-        return -darwin_linux_errno(error);
+    if (result) return -darwin_linux_errno(errno);
+
+    if (split_main_stack) {
+        GuestRegion stack = mem->stack;
+        int serr = mm_record_map(mem, stack.start.value, stack.size, stack.permissions | GUEST_ANONYMOUS);
+        if (serr) return serr;
+        mem->stack = (GuestRegion){0};
     }
-    GuestMemory old = *current()->memory;
-    current()->memory->region_refs = NULL;
-    current()->memory->region_root = NULL;
-    current()->memory->regions_indexed = 0;
-    current()->memory->regions = updated;
-    current()->memory->region_count = used;
-    if (split_main_stack) current()->memory->stack = (GuestRegion){0};
-    if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
-    for (size_t i = 0; change != MEMORY_PROTECT && i < count; ++i)
-        if (guest_region_at(&old, i)->start.value < end &&
-            guest_region_at(&old, i)->start.value + guest_region_at(&old, i)->size > start)
-            kernel_objects_unlisted(current()->memory, guest_region_at(&old, i)->object);
-    guest_regions_dispose(&old);
-    return 0;
+    if (is_replace) {
+        unsigned permissions = access | (mapping ? mapping->restrictions : 0) |
+                               (!mapping || mapping->fd < 0 ? GUEST_ANONYMOUS : 0) |
+                               (change == MEMORY_REPLACE_SHARED ? GUEST_SHARED : 0);
+        return mm_record_map_object(mem, start, size, permissions,
+                                    mapping ? mapping->object : (KernelObjectId){0},
+                                    mapping ? mapping->offset : 0);
+    }
+    if (change == MEMORY_UNMAP) return mm_record_unmap(mem, start, size);
+    return mm_record_protect(mem, start, size, access);
 }
 
 static int64_t mremap_guest(const uint64_t args[6]) {
@@ -2290,20 +2337,15 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     if (!fixed && a_new > a_old) {
         uint64_t tail = old_addr + a_old;
         uint64_t grow = a_new - a_old;
-        if (mm_range_free(current()->memory, tail, grow) &&
-            current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1) {
+        if (mm_range_free(current()->memory, tail, grow)) {
             void *ext = mmap((void *)(uintptr_t)tail, (size_t)grow, darwin_protection(prot),
                              MAP_ANON | MAP_PRIVATE, -1, 0);
             if (ext == (void *)(uintptr_t)tail) {
-                GuestRegion *regions = guest_regions_reserve(current()->memory, current()->memory->region_count + 1);
-                if (!regions) {
+                int rerr = mm_record_map(current()->memory, tail, grow, guest_permissions(prot) | GUEST_ANONYMOUS);
+                if (rerr) {
                     munmap(ext, (size_t)grow);
-                    return -LINUX_ENOMEM;
+                    return rerr;
                 }
-                current()->memory->regions_indexed = 0;
-                current()->memory->regions = regions;
-                regions[current()->memory->region_count++] =
-                    (GuestRegion){.start = {tail}, .size = grow, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
                 return (int64_t)old_addr;
             }
             if (ext != MAP_FAILED) munmap(ext, (size_t)grow);
@@ -2320,51 +2362,30 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             new_addr < current()->memory->stack.start.value + current()->memory->stack.size &&
             new_addr + a_new > current()->memory->stack.start.value)
             return -LINUX_EINVAL;
-        // Split/remove any overlapping regions at [new_addr, new_addr + a_new) and insert new region.
-        size_t count = current()->memory->region_count;
-        if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
-        GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
-        if (!updated) return -LINUX_ENOMEM;
-        size_t used = 0;
+        GuestMemory *mem = current()->memory;
         uint64_t d_end = new_addr + a_new;
-        for (size_t i = 0; i < count; ++i) {
-            GuestRegion r = *guest_region_at(current()->memory, i);
-            uint64_t rl = r.start.value, rh = rl + r.size;
-            if (rl >= d_end || rh <= new_addr) {
-                updated[used++] = r;
+        int ordered = (mem->region_root != NULL || mem->regions_indexed != 0);
+        for (const GuestRegion *r = mm_region_from(mem, new_addr); r; r = guest_region_next(mem, r)) {
+            if (r->start.value >= d_end) {
+                if (ordered) break;
                 continue;
             }
-            if (!(r.permissions & GUEST_ANONYMOUS)) {
-                free(updated);
-                return -LINUX_EACCES;
-            }
-            if (rl < new_addr) updated[used++] = (GuestRegion){.start = {rl}, .size = new_addr - rl, .permissions = r.permissions};
-            if (rh > d_end) updated[used++] = (GuestRegion){.start = {d_end}, .size = rh - d_end, .permissions = r.permissions};
+            if (r->start.value + r->size <= new_addr) continue;
+            if (!(r->permissions & GUEST_ANONYMOUS)) return -LINUX_EACCES;
         }
-        exec_invalidate(current()->memory, new_addr, a_new);
+        exec_invalidate(mem, new_addr, a_new);
         dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
-                                   MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
-        if (dest_ptr == MAP_FAILED) {
-            int e = errno;
-            free(updated);
-            return -darwin_linux_errno(e);
-        }
-        mm_copy_readable(current()->memory, dest_ptr, old_addr, copy_len);
+                        MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+        if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
+        mm_copy_readable(mem, dest_ptr, old_addr, copy_len);
         if (darwin_protection(prot) != (PROT_READ | PROT_WRITE))
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
-        updated[used++] = (GuestRegion){.start = {new_addr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
-        guest_regions_dispose(current()->memory);
-        current()->memory->regions = updated;
-        current()->memory->region_count = used;
+        int rerr = mm_record_map(mem, new_addr, a_new, guest_permissions(prot) | GUEST_ANONYMOUS);
+        if (rerr) return rerr;
         change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
         return (int64_t)new_addr;
     }
 
-    if (current()->memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = guest_regions_reserve(current()->memory, current()->memory->region_count + 1);
-    if (!regions) return -LINUX_ENOMEM;
-    current()->memory->regions_indexed = 0;
-    current()->memory->regions = regions;
     dest_ptr = mmap(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
     mm_copy_readable(current()->memory, dest_ptr, old_addr, copy_len);
@@ -2374,8 +2395,11 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         munmap(dest_ptr, (size_t)a_new);
         return -darwin_linux_errno(e);
     }
-    current()->memory->regions[current()->memory->region_count++] =
-        (GuestRegion){.start = {(uintptr_t)dest_ptr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
+    int rerr = mm_record_map(current()->memory, (uintptr_t)dest_ptr, a_new, guest_permissions(prot) | GUEST_ANONYMOUS);
+    if (rerr) {
+        munmap(dest_ptr, (size_t)a_new);
+        return rerr;
+    }
     change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
     return (int64_t)(uintptr_t)dest_ptr;
 }
@@ -2383,45 +2407,30 @@ static int64_t mremap_guest(const uint64_t args[6]) {
 static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     size_t mask = current()->memory->page_size - 1;
     if ((start & mask) || size > SIZE_MAX - mask) return -22;
-    if (advice != 4) {
-        switch (advice) {
-        case 0:  // MADV_NORMAL
-        case 1:  // MADV_RANDOM
-        case 2:  // MADV_SEQUENTIAL
-        case 3:  // MADV_WILLNEED
-        case 8:  // MADV_FREE
-        case 10: // MADV_DONTFORK
-        case 11: // MADV_DOFORK
-        case 12: // MADV_MERGEABLE
-        case 13: // MADV_UNMERGEABLE
-        case 14: // MADV_HUGEPAGE
-        case 15: // MADV_NOHUGEPAGE
-        case 16: // MADV_DONTDUMP
-        case 17: // MADV_DODUMP
-        case 18: // MADV_WIPEONFORK
-        case 19: // MADV_KEEPONFORK
-            return 0;
-        default:
-            return -22;
-        }
-    }
+    if (advice != 4)
+        return (advice <= 3 || advice == 8 || (advice >= 10 && advice <= 19)) ? 0 : -22;
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
     if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
         return -12;
+    GuestMemory *mem = current()->memory;
     uint64_t end = start + size;
-    for (size_t index = 0; index < current()->memory->region_count; ++index) {
-        GuestRegion region = *guest_region_at(current()->memory, index);
-        uint64_t low = region.start.value, high = low + region.size;
-        if (low >= end || high <= start) continue;
+    int ordered = (mem->region_root != NULL || mem->regions_indexed != 0);
+    for (const GuestRegion *r = mm_region_from(mem, start); r; r = guest_region_next(mem, r)) {
+        uint64_t low = r->start.value, high = low + r->size;
+        if (low >= end) {
+            if (ordered) break;
+            continue;
+        }
+        if (high <= start) continue;
         uint64_t from = low > start ? low : start;
         uint64_t to = high < end ? high : end;
-        int protection = (region.permissions & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) |
-                         (region.permissions & GUEST_WRITE ? PROT_WRITE : 0);
+        int protection = (r->permissions & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) |
+                         (r->permissions & GUEST_WRITE ? PROT_WRITE : 0);
         // The range is private anonymous memory owned by this worker. Replace
         // it with zero-fill pages while preserving its existing access rights.
-        exec_invalidate(current()->memory, from, to - from);
-        if (mmap(guest_memory_data(current()->memory, from), to - from, protection,
+        exec_invalidate(mem, from, to - from);
+        if (mmap(guest_memory_data(mem, from), to - from, protection,
                  MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
             return -darwin_linux_errno(errno);
     }
@@ -2894,7 +2903,7 @@ int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                 KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
     if (args[0] & ~fork_flags) return -LINUX_EINVAL;
-    uint64_t align_mask = task->process->machine == GUEST_AARCH64 ? 15 : 7;
+    uint64_t align_mask = task->process->abi->machine == GUEST_AARCH64 ? 15 : 7;
     if (args[1] && ((args[1] & align_mask) || args[1] < 16 ||
         guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
         return -LINUX_EFAULT;
@@ -2987,7 +2996,8 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = model->machine;
     self->process.abi = model->abi;
-    self->process.host = &host_system;
+    run_on(self, owner_of(creator)->engine);
+    atomic_init(&self->signals, atomic_load_explicit(&owner_of(creator)->signals, memory_order_relaxed));
     self->process.memory = memory;
     self->process.instance = model->instance;
     self->process.files = &self->kernel_files;

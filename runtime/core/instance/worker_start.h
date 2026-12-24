@@ -8,7 +8,7 @@
 //
 // The record is the bytes "VMIAWS1" and a NUL, then pairs of NUL-ended strings, a key and its
 // value: `arg`, `env`, `debug` and `publish` once per item, in order; `cwd`, `user`, `trace`,
-// `cpu`, `insn-policy`, `egress`, `dns` and `remap` at most once; `allow-setuid`, `restore` and
+// `cpu`, `platform`, `insn-policy`, `egress`, `dns` and `remap` at most once; `allow-setuid`, `restore` and
 // `ready` with the value "1". A key a worker does not know makes the record not one: launcher and
 // worker are one build.
 #include "run_spec.h"
@@ -28,6 +28,9 @@ typedef struct {
     RunStrings publish;
     const char *cwd; // the guest's working directory (-w); NULL: /
     const char *user, *trace, *cpu, *insn_policy, *engine, *egress, *dns; // NULL when not given
+    // The guest platform of its program where the worker runs more than one and must know before it
+    // starts (macOS's x86_64 slice: linux/arm64), as RunSpec.platform; NULL: the host's.
+    const char *platform;
     // A restore's guest mount points taken from the command line whatever the snapshot recorded
     // (run_spec_remap); NULL: none.
     const char *remap;
@@ -40,7 +43,7 @@ typedef struct {
     // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer), total
     // member count, and the member's recorded guest PID (for remote HTTP/COS restore).
     uint32_t restore_member, restore_member_count, restore_member_pid;
-    bool allow_setuid, restore, restore_lazy, standby, pinned_pack, audio, tty, unsafe;
+    bool allow_setuid, restore, restore_lazy, standby, pinned_pack, audio, tty, unsafe, boot_darwin;
     int gpu; // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF
     uint16_t tty_cols, tty_rows;
     // The worker says, once, that its program is about to run or its snapshot to resume

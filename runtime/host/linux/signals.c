@@ -300,6 +300,14 @@ static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
     return result < 0 ? -(long)errno : result;
 }
 
+// HostThread.interrupt_seen: the kick is answered, so that the thread's next host call sleeps
+// (linux_host_call looks at thread->interrupted before it starts). A kick sent after this sets it
+// again. The engines' own kicks are for threads that run guest code, not for one in a system call.
+static void interrupt_seen(KernelTask *task) {
+    LinuxGuestThread *thread = linux_thread_current();
+    if (thread && host->task(thread) == task) atomic_store(&thread->interrupted, 0);
+}
+
 // HostThread.named: the calling thread takes the guest thread's name.
 static void named(KernelTask *task, const char *name) {
     (void)task;
@@ -337,6 +345,7 @@ static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .host_call = host_call,
+                                       .interrupt_seen = interrupt_seen,
                                        .start = posix_kernel_thread_start, .named = named,
                                        .cpu_time = cpu_time};
 // `process` stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):

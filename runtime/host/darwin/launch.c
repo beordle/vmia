@@ -187,51 +187,21 @@ static void install_guest_plugins(const char *worker, const char *upper) {
         (void)copy_file_mode(src_bin, path, 0755);
 }
 
-static int role_boot_darwin(int argc, char **argv) {
-    const char *rootfs = NULL;
-    const char *control = NULL;
-    const char *upper = NULL;
-    InstanceSettings settings = {0};
-    const char *restore_path = NULL;
-    int restore_lazy = 0;
-    int unsandboxed = 0;
-    int vp_fd = -1;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--control") && i + 1 < argc) {
-            control = argv[++i];
-        } else if (!strcmp(argv[i], "--vp-key-fd") && i + 1 < argc) {
-            char *end;
-            long fd = strtol(argv[++i], &end, 10);
-            if (vp_fd >= 0 || *end || fd < 3 || fd > INT_MAX || fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0)
-                return 2;
-            vp_fd = (int)fd;
-        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
-            settings.record = argv[++i];
-            if (settings.record[0] != '/') return 2;
-        } else if (!strcmp(argv[i], "--record-full")) {
-            settings.record_full = 1;
-        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
-            upper = argv[++i];
-        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
-            restore_path = argv[++i];
-        } else if (!strcmp(argv[i], "--lazy")) {
-            restore_lazy = 1;
-        } else if (!strcmp(argv[i], "--unsandboxed")) {
-            unsandboxed = 1;
-        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
-            return 0;
-        } else if (!rootfs && argv[i][0] != '-') {
-            rootfs = argv[i];
-        } else {
-            fprintf(stderr, "vmia: boot-darwin: unexpected argument '%s'\n", argv[i]);
-            return 2;
-        }
-    }
-    if (!rootfs) {
-        fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
-        return 2;
-    }
+static int run_boot_darwin(const RunSpec *spec) {
+    const char *rootfs = spec->root.host;
+    const char *control = spec->control_socket;
+    const char *upper = spec->upper;
+    InstanceSettings settings = {
+        .record = spec->record,
+        .record_full = spec->record_full,
+        .record_tid = spec->record_tid,
+    };
+    const char *restore_path = spec->restore;
+    int restore_lazy = spec->restore_lazy ? 1 : 0;
+    int unsandboxed = spec->unsafe || strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    int vp_fd = spec->vp_key_fd >= 3 ? spec->vp_key_fd : -1;
+    if (vp_fd >= 0 && fcntl(vp_fd, F_SETFD, FD_CLOEXEC) < 0) return 2;
+    if (!rootfs) return fail("boot-darwin requires --root DIR");
     if (upper) {
         if (!strcmp(rootfs, "/")) {
             char path[PATH_MAX];
@@ -330,98 +300,25 @@ static int role_boot_darwin(int argc, char **argv) {
     return instance_boot_darwin(worker, rootfs, upper, control);
 }
 
-static int role_snapshot_darwin(int argc, char **argv) {
-    const char *control = NULL;
-    const char *output = NULL;
-    uint32_t options = 0;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stdout);
-            return 0;
-        } else if (!strcmp(argv[i], "--stop")) {
-            options |= DARWIN_SNAPSHOT_STOP;
-        } else if (!control && argv[i][0] != '-') {
-            control = argv[i];
-        } else if (!output && argv[i][0] != '-') {
-            output = argv[i];
-        } else {
-            fprintf(stderr, "vmia: snapshot-darwin: unexpected argument '%s'\n", argv[i]);
-            return 2;
-        }
-    }
-    if (!control || !output) {
-        fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stderr);
-        return 2;
-    }
-    int fd = open(output, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return fail("cannot create %s: %s", output, strerror(errno));
-    DarwinInstanceSnapshotReply reply = {0};
-    int err = darwin_instance_snapshot(control, fd, options, &reply);
-    close(fd);
-    if (err) {
-        unlink(output);
-        if (reply.message[0]) return fail("snapshot-darwin failed: %s (%s)", reply.message, strerror(err));
-        return fail("snapshot-darwin failed: %s", strerror(err));
-    }
-    fprintf(stderr, "vmia: snapshot saved to %s (%llu bytes)\n", output, (unsigned long long)reply.bytes);
-    return 0;
-}
-
-static int role_exec_darwin(int argc, char **argv) {
-    if (argc < 4 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
-        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
-        return (argc >= 3 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) ? 0 : 2;
-    }
-    const char *control = argv[2];
-    const char *user = "0:0";
-    int cmd_idx = 3;
-    if (cmd_idx + 1 < argc && !strcmp(argv[cmd_idx], "--user")) {
-        user = argv[cmd_idx + 1];
-        cmd_idx += 2;
-    }
-    if (cmd_idx >= argc) {
-        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
-        return 2;
-    }
-    static const char *const exec_debug[] = {"window=chunked:8", "window-fork=host"};
-    WorkerStart start = {
-        .argv = {.items = (const char **)&argv[cmd_idx], .count = (size_t)(argc - cmd_idx)},
-        .debug = {.items = (const char **)exec_debug, .count = 2},
-        .user = user,
-        .allow_setuid = true,
-        .gpu = RUN_GPU_OFF,
-        .audio = true,
-    };
-    char *record = NULL;
-    size_t size = 0;
-    if (worker_start_encode(&start, &record, &size)) return fail("cannot encode exec-darwin start record");
-    int streams[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
-    int32_t status = 0;
-    int rc = instance_member(control, record, size, streams, NULL, -1, &status);
-    free(record);
-    if (rc) return rc;
-    return (status & 0x7f) ? 128 + (status & 0x7f) : ((status >> 8) & 0xff);
-}
-
-static int role_inspect_darwin(int argc, char **argv) {
+static int run_inspect_darwin(const RunStrings *args) {
     int crashes_only = 0;
     const char *filter = NULL;
     // Where the workers write their reports: --debug darwin-diag-dir=DIR of the instance.
     const char *dir = "/tmp/vmia-diag";
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia inspect-darwin [--crashes] [--dir DIR] [COMM_OR_PID]\n"
+    for (size_t i = 0; i < args->count; ++i) {
+        if (!strcmp(args->items[i], "-h") || !strcmp(args->items[i], "--help")) {
+            fputs("usage: vmia inspect [--crashes] [--dir DIR] [COMM_OR_PID]\n"
                   "  Triggers live SIGINFO flight-recorder snapshots for all Darwin workers\n"
                   "  (or lists recorded crash reports with --crashes) from DIR (/tmp/vmia-diag), the\n"
                   "  instance's --debug darwin-diag-dir.\n",
                   stdout);
             return 0;
         }
-        if (!strcmp(argv[i], "--crashes")) crashes_only = 1;
-        else if (!strcmp(argv[i], "--dir") && i + 1 < argc && *argv[i + 1]) dir = argv[++i];
-        else if (!filter) filter = argv[i];
+        if (!strcmp(args->items[i], "--crashes")) crashes_only = 1;
+        else if (!strcmp(args->items[i], "--dir") && i + 1 < args->count && *args->items[i + 1]) dir = args->items[++i];
+        else if (!filter) filter = args->items[i];
         else {
-            fprintf(stderr, "vmia: inspect-darwin: unexpected argument '%s'\n", argv[i]);
+            fprintf(stderr, "vmia: inspect: unexpected argument '%s'\n", args->items[i]);
             return 2;
         }
     }
@@ -523,19 +420,7 @@ static void keep_command_words(int argc, char **argv) {
 
 int instance_role(int argc, char **argv) {
     keep_command_words(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "inspect-darwin")) return role_inspect_darwin(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "trace-darwin")) return role_trace_darwin(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {
-        if (argc != 3) {
-            fputs("usage: vmia stop-darwin CONTROL_SOCKET\n", stderr);
-            return 2;
-        }
-        return instance_stop(argv[2]);
-    }
     if (argc >= 2 && !strcmp(argv[1], "display")) {
         // --dump-png FILE: what `vmia run --gui=framebuffer --debug gui-dump-png=FILE` gives its viewer.
         int dumps = argc == 5 && !strcmp(argv[3], "--dump-png");
@@ -555,7 +440,11 @@ int instance_role(int argc, char **argv) {
         return INSTANCE_FAILED;
     }
     close(WORKER_START_FD);
-    if (!start.unsafe && !getenv("ELFRUN_UNSANDBOXED")) {
+    int want_cocoa_gui = start.gui && strcmp(start.gui, "headless") != 0 &&
+                         strcmp(start.gui, "headless-once") != 0 &&
+                         strcmp(start.gui, "host") != 0 &&
+                         strcmp(start.gui, "framebuffer") != 0;
+    if (!start.unsafe && !want_cocoa_gui && !getenv("ELFRUN_UNSANDBOXED")) {
         int want_hv = 0;
 #if defined(__aarch64__)
         want_hv = !start.engine || strcmp(start.engine, "shadow") != 0;
@@ -714,6 +603,20 @@ static int is_remote_restore_url(const char *s) {
 // *size: its program `argv`, environment `env` and identity `user`, or the snapshot's process
 // (`restore`); the rest, the instance's. The `first` member publishes the instance's ports. 0, E2BIG
 // or ENOMEM.
+#if defined(__x86_64__)
+// This slice runs programs of an ARM architecture too, in an engine its worker chooses as it starts
+// (worker/darwin_cross_engine.h): the platform of the program, or NULL for the slice's own.
+static const char *program_platform(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd) {
+    if (spec->platform) return spec->platform;
+    RunSpec look = *spec;
+    look.argv = argv;
+    look.cwd = cwd;
+    GuestMachine machine;
+    if (posix_program_machine(&look, &env, &machine)) return NULL;
+    return machine == GUEST_AARCH64 || machine == GUEST_AARCH32 ? "linux/arm64" : NULL;
+}
+#endif
+
 static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env, const char *cwd, const char *user,
                             bool first, bool restore, bool ready, bool tty, uint16_t tty_cols, uint16_t tty_rows,
                             uint32_t restore_member, uint32_t restore_member_count, uint32_t restore_member_pid,
@@ -730,6 +633,9 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
                          .restore_member_pid = restore_member_pid,
                          .remap = remap, .ready = ready};
     worker_start_of_instance(spec, &start);
+#if defined(__x86_64__)
+    if (!restore) start.platform = program_platform(spec, argv, env, cwd);
+#endif
     start.tty = tty;
     start.tty_cols = tty_cols;
     start.tty_rows = tty_rows;
@@ -854,8 +760,7 @@ static void resume(void *host, int end) { resume_snapshot(((const Channel *)host
 // answers the client.
 typedef struct {
     Channel *channel;
-    int client;
-    int streams[3];
+    PosixControlCommand command; // its own client connection, and the streams
     char *record;
     size_t size;
 } Exec;
@@ -866,12 +771,11 @@ static void *run_exec(void *opaque) {
     int32_t status = 0;
     // A process that cannot start its program says why on the client's standard error, as the
     // first one does; a worker that cannot start at all is said on the run's, and ends with 125.
-    if (instance_member(channel->supervisor, exec->record, exec->size, exec->streams, NULL, -1, &status))
+    if (instance_member(channel->supervisor, exec->record, exec->size, exec->command.streams, NULL, -1, &status))
         status = INSTANCE_FAILED << 8;
-    ControlStream stream = posix_control_stream(&exec->client);
+    ControlStream stream = posix_control_stream(&exec->command.client);
     (void)kernel_control_exited(&stream, status); // a client that went away leaves the process be
-    close(exec->client);
-    for (int fd = 0; fd < 3; ++fd) close(exec->streams[fd]);
+    posix_control_let_go(&exec->command);
     free(exec->record);
     free(exec);
     pthread_mutex_lock(&channel->lock);
@@ -887,12 +791,13 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     Channel *channel = host;
     Exec *exec = calloc(1, sizeof(*exec));
     if (!exec) return -LINUX_ENOMEM;
-    *exec = (Exec){.channel = channel, .client = -1, .streams = {-1, -1, -1}};
+    exec->channel = channel;
+    posix_control_hold(&exec->command);
     void *request = NULL;
     size_t size = 0;
     ControlExec asked = {0};
     int decoded = 0;
-    int error = posix_control_take_request(*(const int *)stream->stream, &request, &size, exec->streams);
+    int error = posix_control_take_request(*(const int *)stream->stream, &request, &size, &exec->command);
     if (error) {
         snprintf(message, capacity, "cannot read the request (%d)", error);
         goto fail;
@@ -910,7 +815,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
         error = error == E2BIG ? -LINUX_E2BIG : -LINUX_ENOMEM;
         goto fail;
     }
-    if ((exec->client = fcntl(*(const int *)stream->stream, F_DUPFD_CLOEXEC, 0)) < 0) {
+    if ((exec->command.client = fcntl(*(const int *)stream->stream, F_DUPFD_CLOEXEC, 0)) < 0) {
         snprintf(message, capacity, "cannot keep the client: %s", strerror(errno));
         error = -LINUX_EMFILE;
         goto fail;
@@ -935,9 +840,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
 fail:
     if (decoded) kernel_control_exec_free(&asked);
     free(request);
-    if (exec->client >= 0) close(exec->client);
-    for (int fd = 0; fd < 3; ++fd)
-        if (exec->streams[fd] >= 0) close(exec->streams[fd]);
+    posix_control_let_go(&exec->command);
     free(exec->record);
     free(exec);
     return error;
@@ -1183,6 +1086,33 @@ static const char *unsupported(const RunSpec *spec) {
 static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
+    char comp_env[PATH_MAX + 32] = "";
+    if (!spec->restore && spec->gui && strcmp(spec->gui, "host") != 0 &&
+        strcmp(spec->gui, "framebuffer") != 0 && spec->root.host && !strcmp(spec->root.host, "/")) {
+        int has_insert = 0;
+        for (size_t i = 0; i < environment.count; ++i) {
+            if (!strncmp(environment.items[i], "DYLD_INSERT_LIBRARIES=", 22)) {
+                has_insert = 1;
+                break;
+            }
+        }
+        if (!has_insert) {
+            char exe[PATH_MAX];
+            uint32_t esz = sizeof(exe);
+            if (_NSGetExecutablePath(exe, &esz) == 0) {
+                char *slash = strrchr(exe, '/');
+                if (slash) {
+                    *slash = '\0';
+                    char comp_path[PATH_MAX];
+                    if (snprintf(comp_path, sizeof(comp_path), "%s/VMIACompositor.dylib", exe) < (int)sizeof(comp_path) &&
+                        access(comp_path, R_OK) == 0 &&
+                        snprintf(comp_env, sizeof(comp_env), "DYLD_INSERT_LIBRARIES=%s", comp_path) < (int)sizeof(comp_env)) {
+                        (void)run_strings_add(&environment, comp_env);
+                    }
+                }
+            }
+        }
+    }
     bool use_tty = !spec->detach && !spec->restore &&
                    (spec->tty || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)));
     uint16_t cols = 0, rows = 0;
@@ -1290,7 +1220,7 @@ static void prune_ir_jit_cache_dir(const char *dir_path) {
     int directory = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return;
     const char *budget = debug_option("translation-cache-limit");
-    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0);
+    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0, NULL);
     close(directory);
 }
 
@@ -1332,6 +1262,7 @@ static const char *prepare_ir_jit_cache_path(const RunSpec *spec, char *out, siz
 }
 
 int instance_run(const RunSpec *spec) {
+    if (spec->boot_darwin) return run_boot_darwin(spec);
     // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
@@ -1574,4 +1505,83 @@ done:
 int instance_list_devices(void) {
     int error = darwin_serial_list();
     return error ? fail("cannot list the serial ports: %s", strerror(error)) : 0;
+}
+
+int instance_control_request(const char *socket_path, const char *command, const char *file,
+                             char *message, size_t capacity) {
+    if (!strcmp(command, "stop")) {
+        int rc = instance_stop(socket_path);
+        if (rc && message && capacity) snprintf(message, capacity, "stop %s failed", socket_path);
+        return rc ? CONTROL_BROKEN : CONTROL_OK;
+    }
+    if (!strncmp(command, "snapshot", 8)) {
+        if (!file) {
+            if (message && capacity) snprintf(message, capacity, "snapshot requires an output path");
+            return CONTROL_REJECTED;
+        }
+        uint32_t options = strstr(command, "-exit") ? DARWIN_SNAPSHOT_STOP : 0;
+        int fd = open(file, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (message && capacity) snprintf(message, capacity, "cannot create %s: %s", file, strerror(errno));
+            return CONTROL_BROKEN;
+        }
+        DarwinInstanceSnapshotReply reply = {0};
+        int err = darwin_instance_snapshot(socket_path, fd, options, &reply);
+        close(fd);
+        if (err) {
+            unlink(file);
+            if (message && capacity) {
+                if (reply.message[0]) snprintf(message, capacity, "snapshot failed: %s (%s)", reply.message, strerror(err));
+                else snprintf(message, capacity, "snapshot failed: %s", strerror(err));
+            }
+            return CONTROL_REJECTED;
+        }
+        fprintf(stderr, "vmia: snapshot saved to %s (%llu bytes)\n", file, (unsigned long long)reply.bytes);
+        return CONTROL_OK;
+    }
+    if (message && capacity) snprintf(message, capacity, "unsupported control-socket command '%s'", command);
+    return CONTROL_REJECTED;
+}
+
+int instance_control_exec(const char *socket_path, const RunSpec *spec) {
+    static const char *const exec_debug[] = {"window=chunked:8", "window-fork=host"};
+    WorkerStart start = {
+        .argv = spec->argv,
+        .debug = {.items = (const char **)exec_debug, .count = 2},
+        .user = spec->user ? spec->user : "0:0",
+        .allow_setuid = true,
+        .gpu = RUN_GPU_OFF,
+        .audio = true,
+    };
+    char *record = NULL;
+    size_t size = 0;
+    if (worker_start_encode(&start, &record, &size)) return fail("cannot encode exec start record");
+    int input = spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (input < 0) {
+        free(record);
+        return fail("cannot open /dev/null: %s", strerror(errno));
+    }
+    int streams[3] = {input, STDOUT_FILENO, STDERR_FILENO};
+    int32_t status = 0;
+    int rc = instance_member(socket_path, record, size, streams, NULL, -1, &status);
+    if (!spec->interactive) close(input);
+    free(record);
+    if (rc) return rc;
+    return (status & 0x7f) ? 128 + (status & 0x7f) : ((status >> 8) & 0xff);
+}
+
+int instance_inspect(const RunStrings *args) {
+    return run_inspect_darwin(args);
+}
+
+int instance_trace_darwin(const RunStrings *args) {
+    int argc = (int)args->count + 2;
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) return fail("out of memory");
+    argv[0] = "vmia";
+    argv[1] = "trace-darwin";
+    for (size_t i = 0; i < args->count; ++i) argv[i + 2] = (char *)args->items[i];
+    int rc = role_trace_darwin(argc, argv);
+    free(argv);
+    return rc;
 }

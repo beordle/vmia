@@ -64,7 +64,7 @@ static int put_stat(const KernelFiles *files, const GuestMemory *memory, uint64_
     KernelStat visible = *status;
     visible.uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, status->uid);
     visible.gid = kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, status->gid);
-    if (files->machine == GUEST_X86_64) {
+    if (kernel_call_machine(kernel_current, files->machine) == GUEST_X86_64) {
         LinuxStatX86_64 value;
         abi_encode_stat_x86_64(&visible, &value);
         return put(memory, address, &value, sizeof(value));
@@ -853,7 +853,7 @@ static int64_t sys_openat2(KernelFiles *files, const GuestMemory *memory, const 
     if (error) return error;
     // The flags come in the guest's encoding, which differs on x86-64 only by where four known
     // bits are: what is unknown in one is unknown in the other.
-    uint64_t flags = how.flags >> 32 ? how.flags : kernel_open_flags_from_arch(files->machine, how.flags);
+    uint64_t flags = how.flags >> 32 ? how.flags : kernel_open_flags_from_arch(kernel_call_machine(kernel_current, files->machine), how.flags);
     if (flags & ~KOPEN_VALID) return -LINUX_EINVAL;
     if (how.resolve & ~(uint64_t)(LINUX_RESOLVE_CACHED * 2 - 1)) return -LINUX_EINVAL;
     if ((how.resolve & LINUX_RESOLVE_BENEATH) && (how.resolve & LINUX_RESOLVE_IN_ROOT)) return -LINUX_EINVAL;
@@ -3863,4 +3863,27 @@ int64_t kernel_files_clonefileat(KernelFiles *files, const GuestMemory *memory,
     kernel_opened_release(&src_opened);
     if (src_fd_file) guest_file_release(src_fd_file);
     return error;
+}
+
+int kernel_files_mkdir_path(KernelFiles *files, const char *path, uint32_t mode) {
+    if (!files || !path || path[0] != '/') return -LINUX_EINVAL;
+    char buf[KERNEL_PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf)) return -LINUX_ENAMETOOLONG;
+    memcpy(buf, path, len + 1u);
+    for (size_t i = 1u; i <= len; ++i) {
+        if (buf[i] != '/' && buf[i] != '\0') continue;
+        char saved = buf[i];
+        buf[i] = '\0';
+        char step[KERNEL_PATH_MAX];
+        memcpy(step, buf, i + 1u);
+        KernelPath kp = {0};
+        int err = kernel_path_resolve(files, KERNEL_AT_FDCWD, step, KERNEL_PATH_ENTRY, &kp);
+        if (!err) {
+            (void)kernel_files_mkdir(&kp, mode & 07777u, 0);
+            kernel_path_release(&kp);
+        }
+        buf[i] = saved;
+    }
+    return 0;
 }

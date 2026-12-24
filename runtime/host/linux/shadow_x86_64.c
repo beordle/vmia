@@ -420,6 +420,7 @@ static int shared_headers(unsigned char *base, size_t count) {
 
 const LinuxShadowShareLayout linux_shadow_share_layout = {
     .name = "vmia-x86-shadow",
+    .banks = 8,
     .code_end = X86_SHARED_CODE_END,
     .cell_bytes = X86_SHARED_CELL_BYTES,
     .empty_cell = X86_SHADOW_EMPTY_HEADER,
@@ -1265,7 +1266,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
-    if (program->ia32) x86_shadow_thread_ia32(&shadow->state);
+    if (program->machine == GUEST_I386) x86_shadow_thread_ia32(&shadow->state);
     if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;

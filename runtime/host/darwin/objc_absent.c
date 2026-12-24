@@ -71,5 +71,18 @@ int darwin_host_metal_read_buffer(void *buf_obj, void *data, size_t len, size_t 
     return -1;
 }
 
+int darwin_host_metal_is_idle(void *vctx) {
+    (void)vctx;
+    return 1;
+}
+
+void darwin_host_metal_set_fence_shm(void *vctx, void *shm_ptr, size_t shm_size, int notify_wfd) {
+    (void)vctx, (void)shm_ptr, (void)shm_size, (void)notify_wfd;
+}
+
+void darwin_host_metal_signal_fence(void *vctx, uint64_t fence) {
+    (void)vctx, (void)fence;
+}
+
 void vmia_gpu_metal_flush_surfaces(void);
 void vmia_gpu_metal_flush_surfaces(void) {}

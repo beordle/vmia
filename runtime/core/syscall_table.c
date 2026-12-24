@@ -1,5 +1,5 @@
 #include "syscall_table.h"
-#include "core/syscall_ia32.h"
+#include "core/syscall_compat.h"
 
 // Every system call core/syscall.c dispatches, once, by name:
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
@@ -23,8 +23,8 @@
 // that changes the address space, and take the lock again after its sleep only to let go of it.
 #define SYSCALLS(BOTH, X86, A64)                                                   \
     /* Files and descriptors */                                                    \
-    BOTH(read, 0, 63, FILE, BLOCK)                                                   \
-    BOTH(write, 1, 64, FILE, BLOCK)                                                  \
+    BOTH(read, 0, 63, FILE, BLOCK | DRAIN_R)                                         \
+    BOTH(write, 1, 64, FILE, BLOCK | DRAIN_W)                                        \
     X86(open, 2, PATH, BLOCK)                                                            \
     BOTH(close, 3, 57, PATH, BLOCK)                                                    \
     X86(stat, 4, PATH, BLOCK)                                                            \
@@ -35,8 +35,8 @@
     BOTH(ioctl, 16, 29, FD, 0)                                                     \
     BOTH(pread64, 17, 67, FILE, BLOCK)                                               \
     BOTH(pwrite64, 18, 68, FILE, BLOCK)                                              \
-    BOTH(readv, 19, 65, FILE, BLOCK)                                                 \
-    BOTH(writev, 20, 66, FILE, BLOCK)                                                \
+    BOTH(readv, 19, 65, FILE, BLOCK | DRAIN_R)                                       \
+    BOTH(writev, 20, 66, FILE, BLOCK | DRAIN_W)                                      \
     X86(access, 21, PATH, BLOCK)                                                         \
     X86(pipe, 22, FD, 0)                                                           \
     X86(select, 23, FD, BLOCK)                                                     \
@@ -135,14 +135,14 @@
     BOTH(fchmodat2, 452, 452, FD, BLOCK)                                           \
     /* Sockets */                                                                  \
     BOTH(socket, 41, 198, FD, 0)                                                   \
-    BOTH(connect, 42, 203, FD, BLOCK)                                              \
-    BOTH(accept, 43, 202, FD, BLOCK)                                               \
-    BOTH(sendto, 44, 206, FILE, BLOCK)                                               \
-    BOTH(recvfrom, 45, 207, FILE, BLOCK)                                             \
-    BOTH(sendmsg, 46, 211, FILE, BLOCK)                                              \
-    BOTH(recvmsg, 47, 212, FILE, BLOCK)                                              \
-    BOTH(recvmmsg, 299, 243, FILE, BLOCK)                                            \
-    BOTH(sendmmsg, 307, 269, FILE, BLOCK)                                            \
+    BOTH(connect, 42, 203, FD, BLOCK | DRAIN_W)                                    \
+    BOTH(accept, 43, 202, FD, BLOCK | DRAIN_R)                                     \
+    BOTH(sendto, 44, 206, FILE, BLOCK | DRAIN_W)                                     \
+    BOTH(recvfrom, 45, 207, FILE, BLOCK | DRAIN_R)                                   \
+    BOTH(sendmsg, 46, 211, FILE, BLOCK | DRAIN_W)                                    \
+    BOTH(recvmsg, 47, 212, FILE, BLOCK | DRAIN_R)                                    \
+    BOTH(recvmmsg, 299, 243, FILE, BLOCK | DRAIN_R)                                  \
+    BOTH(sendmmsg, 307, 269, FILE, BLOCK | DRAIN_W)                                  \
     BOTH(shutdown, 48, 210, FILE, 0)                                                 \
     BOTH(bind, 49, 200, FD, 0)                                                     \
     BOTH(listen, 50, 201, FD, 0)                                                   \
@@ -151,7 +151,7 @@
     BOTH(socketpair, 53, 199, FD, 0)                                               \
     BOTH(setsockopt, 54, 208, FILE, 0)                                               \
     BOTH(getsockopt, 55, 209, FILE, 0)                                               \
-    BOTH(accept4, 288, 242, FD, BLOCK)                                             \
+    BOTH(accept4, 288, 242, FD, BLOCK | DRAIN_R)                                   \
     /* Memory */                                                                   \
     BOTH(mmap, 9, 222, MMF, 0) /* a file mapping reads the descriptor table */     \
     BOTH(mprotect, 10, 226, MMW, 0)                                                \
@@ -311,7 +311,8 @@
 
 enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, MMF = KSYS_LOCK_MM_FILE,
        FD = KSYS_LOCK_FD, PATH = KSYS_LOCK_PATH,
-       FILE = KSYS_LOCK_FILE, SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
+       FILE = KSYS_LOCK_FILE, SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK,
+       DRAIN_R = KSYS_DRAIN_READ, DRAIN_W = KSYS_DRAIN_WRITE };
 
 enum { SYSCALL_NUMBERS = 512 };
 
@@ -325,8 +326,9 @@ static const KernelSyscallInfo x86_64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH
 static const KernelSyscallInfo aarch64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH_A64, SKIP, ONE)};
 
 KernelSyscallInfo kernel_syscall_info(GuestMachine machine, uint64_t number) {
-    // IA-32's calls are the x86-64 calls Linux's IA32_EMULATION makes of them (core/syscall_ia32.c).
-    if (machine == GUEST_I386) machine = GUEST_X86_64, number = kernel_ia32_x86_number(number);
+    // A 32-bit ABI's calls are the native calls Linux's compat layer makes of them (core/syscall_compat.h).
+    if (kernel_compat_machine(machine))
+        number = kernel_compat_native_number(machine, number), machine = kernel_compat_native_machine(machine);
     if (number >= SYSCALL_NUMBERS) return (KernelSyscallInfo){0};
     return machine == GUEST_X86_64 ? x86_64_syscalls[number] : aarch64_syscalls[number];
 }

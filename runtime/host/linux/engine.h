@@ -111,6 +111,10 @@ typedef struct {
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // The CPU the guest is shown, the worker's, and how a thread the engine cannot run on ends: for
+    // the cross engine (worker/linux_cross_engine.h).
+    const GuestCpuModel *model;
+    void (*failed)(LinuxGuestThread *thread);
     // The instance's shared translations (core/instance/code_share.h), their index, and the process
     // table whose lock words guard them: with the shared banks (linux_shadow_share_reserve), the
     // engine shares translations with the instance's other processes. NULL: it does not.
@@ -125,7 +129,10 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp, vdso;
-    int ia32; // an IA-32 program, which starts in compatibility mode (refactor/57-ia32.md)
+    int darwin_macho;
+    // The program's machine: an IA-32 one starts in compatibility mode (refactor/57-ia32.md), an
+    // AArch32 one in AArch32 (58-aarch32.md); GUEST_X86_64 or GUEST_AARCH64 otherwise.
+    GuestMachine machine;
 } LinuxProgram;
 
 // The engine of one guest address space (LinuxEngine.open): what it made of the code in that
@@ -169,6 +176,9 @@ typedef struct {
     // Continues `thread` (attached on this host thread) from the state start, clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
+    // As resume, from `regs`: `thread` ran in another engine until its execve started a program of
+    // this one's (start with these `regs`), and that call has ended.
+    void (*enter)(LinuxGuestThread *thread, GuestContext *regs);
     // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the
     // registers of the record GuestAbi.context_encode made, and its guest_fs. Returns 0 or a
     // negative Linux errno (-LINUX_ENOTSUP: the record has vector state this host does not keep).
@@ -211,6 +221,9 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+#if defined(__aarch64__)
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls);
+#endif
 #if !defined(__aarch64__)
 // The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
 // x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that
@@ -279,11 +292,5 @@ long linux_thread_host_call(LinuxGuestThread *thread, long number, const uint64_
 // In the kick's handler, with its ucontext_t: a thread about to make a host call through
 // linux_thread_host_call does not make it.
 void linux_thread_steer_host_call(void *context);
-
-#if defined(__aarch64__)
-void linux_aarch64_shadow_set_darwin(LinuxEngineSpace *space, int darwin);
-int linux_aarch64_shadow_darwin_thread(LinuxGuestThread *parent, LinuxGuestThread *child,
-                                       uint64_t pc, uint64_t sp, uint64_t tls, const uint64_t regs[6]);
-#endif
 
 #endif

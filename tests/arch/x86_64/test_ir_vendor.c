@@ -471,6 +471,7 @@ static void check_sixteenth_byte(void) {
         int fetches;
     } cpus[] = {
         {GUEST_CPU_VENDOR_INTEL, 0x000606a6, 1}, // Ice Lake server (Xeon Platinum 8370C)
+        {GUEST_CPU_VENDOR_INTEL, 0x00050657, 1}, // Cascade Lake (a 2.8 GHz Xeon, stepping 7)
         {GUEST_CPU_VENDOR_INTEL, 0x000c06f2, 0}, // Emerald Rapids
         {GUEST_CPU_VENDOR_INTEL, 0x000306c3, 0}, // Haswell, as vmia.wasm shows it: not measured
         {GUEST_CPU_VENDOR_AMD, 0x000606a6, 0},   // AMD's, whatever the number

@@ -142,6 +142,29 @@ static inline void x64_modrm_sib(X64Buf *b, unsigned reg, unsigned base, unsigne
     }
 }
 
+// [base + idx + disp] (idx must not be RSP).
+static inline void x64_modrm_sib_disp(X64Buf *b, unsigned reg, unsigned base, unsigned idx, int32_t disp) {
+    if (idx == X64_RSP) {
+        b->error = 1;
+        return;
+    }
+    unsigned b7 = base & 7u;
+    unsigned r7 = reg & 7u;
+    uint8_t sib = (uint8_t)(((idx & 7u) << 3) | b7);
+    if (disp == 0 && b7 != 5u) {
+        x64_u8(b, (uint8_t)(0x04u | (r7 << 3)));
+        x64_u8(b, sib);
+    } else if (disp >= -128 && disp <= 127) {
+        x64_u8(b, (uint8_t)(0x44u | (r7 << 3)));
+        x64_u8(b, sib);
+        x64_u8(b, (uint8_t)(int8_t)disp);
+    } else {
+        x64_u8(b, (uint8_t)(0x84u | (r7 << 3)));
+        x64_u8(b, sib);
+        x64_u32(b, (uint32_t)disp);
+    }
+}
+
 // ---- System, Stack, Control Flow ------------------------------------------------------------
 
 static inline void x64_nop(X64Buf *b) { x64_u8(b, 0x90u); }
@@ -210,6 +233,13 @@ static inline void x64_jmp_reg(X64Buf *b, unsigned reg) {
     x64_modrm_reg(b, 4, reg);
 }
 
+// jmp [base + disp]
+static inline void x64_jmp_mem(X64Buf *b, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0xffu);
+    x64_modrm_disp(b, 4, base, disp);
+}
+
 // ---- Moves, Loads, Stores, Extensions -------------------------------------------------------
 
 static inline void x64_mov_rr(X64Buf *b, int is64, unsigned dst, unsigned src) {
@@ -244,6 +274,55 @@ static inline void x64_lea_disp(X64Buf *b, unsigned dst, unsigned base, int32_t 
     x64_rex(b, 1, dst, 0, base, 0);
     x64_u8(b, 0x8du);
     x64_modrm_disp(b, dst, base, disp);
+}
+
+// mov dst, imm that leaves the flags alone (x64_mov_ri32 makes XOR of a zero).
+static inline void x64_mov_ri64_keep_flags(X64Buf *b, unsigned dst, uint64_t imm) {
+    if (imm <= UINT32_MAX) {
+        if (dst >= 8) x64_u8(b, 0x41u);
+        x64_u8(b, (uint8_t)(0xb8u | (dst & 7u)));
+        x64_u32(b, (uint32_t)imm);
+        return;
+    }
+    x64_rex(b, 1, 0, 0, dst, 0);
+    x64_u8(b, (uint8_t)(0xb8u | (dst & 7u)));
+    x64_u64(b, imm);
+}
+
+// lea dst, [base + disp]; is64 = 0 keeps the low 32 bits of the sum, zero-extended.
+static inline void x64_lea(X64Buf *b, int is64, unsigned dst, unsigned base, int32_t disp) {
+    x64_rex(b, is64, dst, 0, base, 0);
+    x64_u8(b, 0x8du);
+    x64_modrm_disp(b, dst, base, disp);
+}
+
+// lea dst, [base + idx + disp] (idx must not be RSP).
+static inline void x64_lea_sib(X64Buf *b, int is64, unsigned dst, unsigned base, unsigned idx, int32_t disp) {
+    x64_rex(b, is64, dst, idx, base, 0);
+    x64_u8(b, 0x8du);
+    x64_modrm_sib_disp(b, dst, base, idx, disp);
+}
+
+// mov [base + disp], imm of 1 << size_log2 bytes (the 64-bit form sign-extends imm).
+static inline void x64_mov_mi(X64Buf *b, unsigned size_log2, unsigned base, int32_t disp, uint32_t imm) {
+    if (size_log2 == 1) x64_u8(b, 0x66u);
+    x64_rex(b, size_log2 == 3, 0, 0, base, 0);
+    x64_u8(b, size_log2 == 0 ? 0xc6u : 0xc7u);
+    x64_modrm_disp(b, 0, base, disp);
+    if (size_log2 == 0) x64_u8(b, (uint8_t)imm);
+    else if (size_log2 == 1) { x64_u8(b, (uint8_t)imm); x64_u8(b, (uint8_t)(imm >> 8)); }
+    else x64_u32(b, imm);
+}
+
+// mov [base + idx], imm (idx must not be RSP).
+static inline void x64_mov_mi_sib(X64Buf *b, unsigned size_log2, unsigned base, unsigned idx, uint32_t imm) {
+    if (size_log2 == 1) x64_u8(b, 0x66u);
+    x64_rex(b, size_log2 == 3, 0, idx, base, 0);
+    x64_u8(b, size_log2 == 0 ? 0xc6u : 0xc7u);
+    x64_modrm_sib(b, 0, base, idx);
+    if (size_log2 == 0) x64_u8(b, (uint8_t)imm);
+    else if (size_log2 == 1) { x64_u8(b, (uint8_t)imm); x64_u8(b, (uint8_t)(imm >> 8)); }
+    else x64_u32(b, imm);
 }
 
 // size_log2: 0=u8->u32, 1=u16->u32, 2=u32, 3=u64 (all zero-extend to 64-bit).
@@ -378,6 +457,42 @@ static inline void x64_and_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x6
 static inline void x64_sub_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x64_alu_ri(b, 5, is64, d, imm); }
 static inline void x64_cmp_ri(X64Buf *b, int is64, unsigned d, int32_t imm) { x64_alu_ri(b, 7, is64, d, imm); }
 
+// op reg, [base + disp]: 0x03 add, 0x0b or, 0x23 and, 0x2b sub, 0x33 xor, 0x3b cmp.
+static inline void x64_alu_rm(X64Buf *b, uint8_t op, int is64, unsigned reg, unsigned base, int32_t disp) {
+    x64_rex(b, is64, reg, 0, base, 0);
+    x64_u8(b, op);
+    x64_modrm_disp(b, reg, base, disp);
+}
+
+// op [base + disp], imm8 (sign-extended): subop 0 add, 5 sub, 7 cmp.
+static inline void x64_alu_mi8(X64Buf *b, unsigned subop, int is64, unsigned base, int32_t disp, int8_t imm) {
+    x64_rex(b, is64, 0, 0, base, 0);
+    x64_u8(b, 0x83u);
+    x64_modrm_disp(b, subop, base, disp);
+    x64_u8(b, (uint8_t)imm);
+}
+
+static inline void x64_test_ri(X64Buf *b, int is64, unsigned r, int32_t imm) {
+    x64_rex(b, is64, 0, 0, r, 0);
+    x64_u8(b, 0xf7u);
+    x64_modrm_reg(b, 0, r);
+    x64_u32(b, (uint32_t)imm);
+}
+
+// imul dst, src, imm
+static inline void x64_imul_rri(X64Buf *b, int is64, unsigned dst, unsigned src, int32_t imm) {
+    x64_rex(b, is64, dst, 0, src, 0);
+    if (imm >= -128 && imm <= 127) {
+        x64_u8(b, 0x6bu);
+        x64_modrm_reg(b, dst, src);
+        x64_u8(b, (uint8_t)(int8_t)imm);
+    } else {
+        x64_u8(b, 0x69u);
+        x64_modrm_reg(b, dst, src);
+        x64_u32(b, (uint32_t)imm);
+    }
+}
+
 static inline void x64_not_r(X64Buf *b, int is64, unsigned dst) {
     x64_rex(b, is64, 0, 0, dst, 0);
     x64_u8(b, 0xf7u);
@@ -468,6 +583,14 @@ static inline void x64_setcc(X64Buf *b, X64Cond cc, unsigned dst) {
     x64_u8(b, 0x0fu);
     x64_u8(b, (uint8_t)(0x90u | ((unsigned)cc & 0xfu)));
     x64_modrm_reg(b, 0, dst);
+}
+
+// setcc byte [base + disp]
+static inline void x64_setcc_disp(X64Buf *b, X64Cond cc, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0x0fu);
+    x64_u8(b, (uint8_t)(0x90u | ((unsigned)cc & 0xfu)));
+    x64_modrm_disp(b, 0, base, disp);
 }
 
 static inline void x64_cmovcc(X64Buf *b, X64Cond cc, int is64, unsigned dst, unsigned src) {
@@ -610,6 +733,90 @@ static inline void x64_pclmulqdq(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, 
     x64_u8(b, imm8);
 }
 
+// PALIGNR (SSSE3): dst = bytes imm8.. of the 32-byte dst:src (src in the low half).
+static inline void x64_palignr(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, 0x0fu);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+// SHUFPS: dst = {dst[imm 1:0], dst[imm 3:2], src[imm 5:4], src[imm 7:6]} (32-bit lanes, low first).
+static inline void x64_shufps(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0xc6u);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+// PADDD: four 32-bit lane sums.
+static inline void x64_paddd(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) { x64_sse_pbin(b, 0xfeu, dst_xmm, src_xmm); }
+
+// SHA extensions (no prefix, 0F 38 op): SHA256RNDS2 0xCB (XMM0 the implicit third operand),
+// SHA256MSG1 0xCC, SHA256MSG2 0xCD.
+static inline void x64_sha_0f38(X64Buf *b, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x38u); x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
+// ---- Packed SSE2 floating point (pd 0: four binary32, pd 1: two binary64) --------------------
+
+static inline void x64_sse_packed(X64Buf *b, int pd, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
+    if (pd) x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+// ADDPx 58, MULPx 59, SUBPx 5C, DIVPx 5E
+static inline void x64_addp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x58u, d, s); }
+static inline void x64_mulp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x59u, d, s); }
+static inline void x64_subp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5cu, d, s); }
+static inline void x64_divp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5eu, d, s); }
+// MINPx 5D, MAXPx 5F: d = d < s ? d : s (d > s ? d : s); s when they are equal or either is a NaN.
+static inline void x64_minp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5du, d, s); }
+static inline void x64_maxp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5fu, d, s); }
+// CMPPx: each lane of d = d <pred> s (0 EQ, 1 LT, 2 LE, 3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD) as a mask.
+static inline void x64_cmpp(X64Buf *b, int pd, unsigned d, unsigned s, uint8_t pred) {
+    x64_sse_packed(b, pd, 0xc2u, d, s);
+    x64_u8(b, pred);
+}
+// MOVMSKPx: the lanes' sign bits into a general register.
+static inline void x64_movmskp(X64Buf *b, int pd, unsigned dst_gpr, unsigned src_xmm) {
+    x64_sse_packed(b, pd, 0x50u, dst_gpr, src_xmm);
+}
+// CVTDQ2PS (four i32 to binary32, MXCSR rounding) and CVTTPS2DQ (toward zero).
+static inline void x64_cvtdq2ps(X64Buf *b, unsigned d, unsigned s) { x64_sse_packed(b, 0, 0x5bu, d, s); }
+static inline void x64_cvttps2dq(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x5bu);
+    x64_modrm_reg(b, d, s);
+}
+// MOVSD xmm, xmm (sd) or MOVSS xmm, xmm: d's low 8 (4) bytes become s's, the rest of d stays.
+static inline void x64_movs_rr(X64Buf *b, int sd, unsigned d, unsigned s) {
+    x64_u8(b, sd ? 0xf2u : 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x10u);
+    x64_modrm_reg(b, d, s);
+}
+// MOVQ xmm, xmm: the low 8 bytes, the high 8 zeroed.
+static inline void x64_movq_rr(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x7eu);
+    x64_modrm_reg(b, d, s);
+}
+// PSLLD/PSRLD (q 0) or PSLLQ/PSRLQ (q 1) by an immediate: left (ext 6) or logical right (ext 2).
+static inline void x64_pshift_imm(X64Buf *b, int q, unsigned ext, unsigned xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, 0, 0, xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, q ? 0x73u : 0x72u);
+    x64_modrm_reg(b, ext, xmm);
+    x64_u8(b, imm8);
+}
+
 static inline void x64_vex128_0f38(X64Buf *b, int w, uint8_t op, unsigned dst_xmm, unsigned src1_xmm, unsigned src2_xmm) {
     uint8_t r_inv = (uint8_t)((~(dst_xmm >> 3)) & 1u);
     uint8_t b_inv = (uint8_t)((~(src2_xmm >> 3)) & 1u);
@@ -619,6 +826,43 @@ static inline void x64_vex128_0f38(X64Buf *b, int w, uint8_t op, unsigned dst_xm
     x64_u8(b, (uint8_t)(((w != 0) << 7) | (v_inv << 3) | 0x01u));
     x64_u8(b, op);
     x64_modrm_reg(b, dst_xmm, src2_xmm);
+}
+
+// VFMADD231Px (kind 0: d = a * b + d), VFMSUB231Px (1: a * b - d), VFNMADD231Px (2: -(a * b) + d),
+// VFNMSUB231Px (3: -(a * b) - d), rounded once; VEX.128 (FMA), pd: binary64 lanes.
+static inline void x64_vfma231p(X64Buf *b, int pd, unsigned kind, unsigned d, unsigned a, unsigned s) {
+    x64_vex128_0f38(b, pd, (uint8_t)(0xb8u + 2u * (kind & 3u)), d, a, s);
+}
+
+// The same of lane 0 alone (VFMADD231Sx and the rest; the other lanes of d are kept), is64: binary64.
+static inline void x64_vfma231s(X64Buf *b, int is64, unsigned kind, unsigned d, unsigned a, unsigned s) {
+    x64_vex128_0f38(b, is64, (uint8_t)(0xb9u + 2u * (kind & 3u)), d, a, s);
+}
+
+// MOVSS/MOVSD xmm, [base + disp]: lane 0 loaded, the other lanes zeroed.
+static inline void x64_movs_load_disp(X64Buf *b, int is64, unsigned xmm, unsigned base, int32_t disp) {
+    x64_u8(b, is64 ? 0xf2u : 0xf3u);
+    x64_rex(b, 0, xmm, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x10u);
+    x64_modrm_disp(b, xmm, base, disp);
+}
+
+// LDMXCSR (store 0) and STMXCSR (store 1) [base + disp].
+static inline void x64_mxcsr_disp(X64Buf *b, int store, unsigned base, int32_t disp) {
+    x64_rex(b, 0, 0, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0xaeu);
+    x64_modrm_disp(b, store ? 3u : 2u, base, disp);
+}
+
+// ROUNDSS/ROUNDSD (SSE4.1): lane 0 of d = lane 0 of s rounded to an integral value, the other lanes
+// of d kept. imm8: 0 to nearest (ties to even), 1 down, 2 up, 3 toward zero; + 8 raises no inexact
+// in MXCSR.
+static inline void x64_rounds(X64Buf *b, int is64, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, is64 ? 0x0bu : 0x0au);
+    x64_modrm_reg(b, d, s);
+    x64_u8(b, imm8);
 }
 
 static inline void x64_crc32(X64Buf *b, unsigned size_log2, unsigned dst_gpr, unsigned src_gpr) {

@@ -245,6 +245,44 @@ static void test_diff_scalar_ops(void) {
     }
 }
 
+// IR_ADDV and IR_SUBV (the V flag of an addition and of a subtraction), as a value, selected on
+// and branched on, at the boundaries of signed overflow in both widths.
+static void test_diff_overflow_ops(void) {
+    static const uint64_t vals[] = {0, 1, 2, 0x7ffffffe, 0x7fffffff, 0x80000000u, 0x80000001u, 0xffffffffu,
+                                    UINT64_C(0x7ffffffffffffffe), UINT64_C(0x7fffffffffffffff),
+                                    UINT64_C(0x8000000000000000), UINT64_C(0x8000000000000001), UINT64_MAX};
+    enum { N = sizeof(vals) / sizeof(vals[0]) };
+    TestRam ram;
+    memset(&ram, 0, sizeof(ram));
+    for (int wide = 0; wide <= 1; ++wide) {
+        for (int sub = 0; sub <= 1; ++sub) {
+            IrBlock b;
+            ir_block_init(&b, &test_guest);
+            ir_begin_insn(&b, 0x1000);
+            IrType ty = wide ? IR_I64 : IR_I32;
+            IrValue x = ir_get(&b, ty, (uint32_t)offsetof(TestState, r[0]));
+            IrValue y = ir_get(&b, ty, (uint32_t)offsetof(TestState, r[1]));
+            IrValue v = ir_cmp(&b, sub ? IR_SUBV : IR_ADDV, x, y);
+            IrValue k = ir_cmp(&b, sub ? IR_SUBV : IR_ADDV, x, ir_const(&b, ty, 1));
+            ir_put(&b, (uint32_t)offsetof(TestState, r[2]), ir_conv(&b, IR_ZEXT, IR_I64, v));
+            ir_put(&b, (uint32_t)offsetof(TestState, r[3]), ir_conv(&b, IR_ZEXT, IR_I64, k));
+            ir_put(&b, (uint32_t)offsetof(TestState, r[4]),
+                   ir_select(&b, v, ir_const(&b, IR_I64, 0x1111), ir_const(&b, IR_I64, 0x2222)));
+            ir_term_branch(&b, v, 0x2000, 0x3000);
+            for (unsigned i = 0; i < N; ++i) {
+                for (unsigned j = 0; j < N; ++j) {
+                    TestState st;
+                    memset(&st, 0, sizeof(st));
+                    st.r[0] = vals[i];
+                    st.r[1] = vals[j];
+                    diff_block(&b, &st, sizeof(st), &ram, 1);
+                }
+            }
+            ir_block_destroy(&b);
+        }
+    }
+}
+
 static void test_diff_mem_calls_exits_and_fp(void) {
     TestRam ram;
     for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 37u + 11u);
@@ -1286,6 +1324,7 @@ int main(void) {
 #if defined(__aarch64__) || defined(__arm64__)
     jit_init();
     test_diff_scalar_ops();
+    test_diff_overflow_ops();
     test_diff_mem_calls_exits_and_fp();
     test_diff_real_lifted_aarch64();
     test_diff_edge_cases();

@@ -68,11 +68,15 @@ enum {
     // share them.
     KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
     KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
+    KERNEL_TMPFS_HASH_BUCKETS = (KERNEL_TMPFS_ENTRIES >= 4096 ? 4096 : 64),
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 7,
+    KERNEL_TMPFS_VERSION = 9,
+    // Releases of bind mounts' roots that wait for the store's lock (kernel_tmpfs_release_bind).
+    KERNEL_TMPFS_DEFERRED = 64,
+    KERNEL_TMPFS_UNMOUNTS = 16,
     KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
     KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
@@ -87,6 +91,8 @@ typedef struct {
     uint32_t mount;          // its mount (index + 1)
     uint32_t generation;     // moves when the record is freed: a directory handle of the old node is stale
     uint32_t first, last;    // a directory's entries, in the order of their cookies
+    uint32_t entry_count;    // number of linked entries in this directory
+    uint32_t dir_version;    // bumped on entry_append/entry_remove to validate getdents64 cursors
     uint32_t entry;          // a directory's entry, or a memfd's detached label
     uint32_t subdirectories;
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
@@ -118,6 +124,9 @@ typedef struct {
     uint32_t node;     // what it names while linked; 0 after
     uint32_t dir;      // the directory it is in, or was last in, which it holds
     uint32_t next;     // the next entry of the directory
+    uint32_t prev;     // the previous entry of the directory (O(1) entry_remove)
+    uint32_t hash_next; // next entry in store->entry_hash bucket
+    uint32_t name_hash; // cached FNV-1a hash of (dir, name)
     uint32_t refcount; // held while linked, by open files, by the directory it names
     uint32_t linked;
     uint32_t next_free;
@@ -142,6 +151,9 @@ typedef struct {
 
 typedef struct {
     int64_t offset;
+    int64_t dir_cursor_offset; // offset when dir_cursor was saved
+    uint32_t dir_cursor;       // cached entry index for getdents64 (UINT32_MAX = EOF, 0 = none)
+    uint32_t dir_version;      // node->dir_version when dir_cursor was saved
     unsigned flags;
 } KernelTmpFileState;
 
@@ -173,11 +185,23 @@ typedef struct KernelTmpStore {
     uint32_t free_nodes, free_entries; // the free lists
     uint32_t used_nodes, used_entries; // records above these were never used
     uint32_t mapped_only;    // memfd nodes retained after the last FD reference
-    uint32_t reserved2;
+    // Some slot of `deferred` holds a node whose bind mount let go of it while another process
+    // held the lock: the next to take the lock unrefs it (tmpfs.c, drain_deferred).
+    _Atomic uint32_t deferred_pending;
+    _Atomic uint32_t deferred[KERNEL_TMPFS_DEFERRED];
+    // The same for a mount whose record left its last mount namespace while another process held
+    // the lock (tmpfs.c, tmp_type_unmount): the next to take the lock retires it, if it is still
+    // the mount of that name. state: 0 free, 1 being written, 2 to do.
+    struct {
+        _Atomic uint32_t state;
+        uint32_t key;
+        char name[KERNEL_TMPFS_MOUNT_NAME];
+    } unmounts[KERNEL_TMPFS_UNMOUNTS];
     uint64_t next_ino, next_object, next_mount;
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
+    uint32_t entry_hash[KERNEL_TMPFS_HASH_BUCKETS];
     KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
     KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
     KernelAshmemRange ashmem_ranges[KERNEL_ASHMEM_RANGES];

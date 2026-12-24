@@ -110,6 +110,11 @@ typedef struct {
     uint32_t width, height, bytes_per_element, bytes_per_row, pixel_format;
     uint64_t size;
     uint8_t pixel_size_casting_allowed;
+    uint32_t window_id;
+    uint32_t scale;
+    int32_t screen_x, screen_y;
+    uint32_t popup_parent_wid;
+    int32_t popup_x, popup_y;
     uint32_t plane_count;
     DarwinSurfacePlaneLayout planes[DARWIN_SURFACE_MAX_PLANES];
 } DarwinSurfaceLayout;

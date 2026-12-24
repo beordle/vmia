@@ -2710,3 +2710,153 @@ int64_t kernel_poll_fds_with(KernelEpollRegistry *reg, GuestFdTable *files, Gues
     kernel_blocker_destroy(&blocker);
     return ready_count;
 }
+int64_t kernel_guest_poll(const GuestMemory *memory, const GuestFdEventOps *events, GuestFdTable *files,
+                          uint64_t fds_addr, uint32_t count, int64_t *remaining_ns,
+                          const GuestPollSource *source) {
+    if (!events || !events->poll) return -LINUX_ENOSYS;
+    _Static_assert(sizeof(GuestPollFd) == 8, "Linux/Darwin pollfd layout");
+    if (count > GUEST_FD_LIMIT) return -LINUX_EINVAL;
+    GuestAddress address = {fds_addr};
+    size_t bytes = (size_t)count * sizeof(GuestPollFd);
+    GuestPollFd stack_fds[64];
+    GuestPollFd *fds = count <= 64 ? stack_fds : kernel_call_alloc(bytes);
+    if (!fds) return -LINUX_ENOMEM;
+    if (bytes) {
+        if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) {
+            if (fds != stack_fds) kernel_call_free(fds);
+            return -LINUX_EFAULT;
+        }
+        guest_memory_read(memory, address.value, fds, bytes);
+    }
+    int64_t result = (source && count && events->poll_with)
+                         ? events->poll_with(files, fds, count, remaining_ns, source)
+                         : events->poll(files, fds, count, remaining_ns);
+    if (result >= 0 && bytes) {
+        // Only revents needs write access. Earlier entries stay written if a later store faults.
+        size_t prefix = guest_memory_prefix(memory, address, bytes, GUEST_WRITE) / sizeof(GuestPollFd);
+        if (prefix) {
+            unsigned char *span = guest_memory_span(memory, address.value, prefix * sizeof(GuestPollFd));
+            if (span) {
+                for (size_t i = 0; i < prefix; ++i)
+                    memcpy(span + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
+                           &fds[i].revents, sizeof(fds[i].revents));
+            } else {
+                for (size_t i = 0; i < prefix; ++i)
+                    guest_memory_write(memory,
+                                       address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
+                                       &fds[i].revents, sizeof(fds[i].revents));
+            }
+        }
+        for (size_t i = prefix; i < count; ++i) {
+            uint64_t field = address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents);
+            int error = guest_copy_out(memory, field, &fds[i].revents, sizeof(fds[i].revents));
+            if (error) {
+                result = error;
+                break;
+            }
+        }
+    }
+    if (fds != stack_fds) kernel_call_free(fds);
+    return result;
+}
+
+int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *events, GuestFdTable *files,
+                            int32_t nfds, uint64_t raddr, uint64_t waddr, uint64_t eaddr,
+                            size_t set_bytes, int64_t *remaining_ns, const GuestPollSource *source) {
+    if (!events || !events->poll) return -LINUX_ENOSYS;
+    if (nfds < 0) return -LINUX_EINVAL;
+    if (nfds > GUEST_FD_LIMIT) nfds = GUEST_FD_LIMIT;
+    size_t words = (set_bytes + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+    if (words > GUEST_FD_BITMAP_WORDS) return -LINUX_EINVAL;
+
+    uint64_t in_sets[3][GUEST_FD_BITMAP_WORDS];
+    uint64_t out_sets[3][GUEST_FD_BITMAP_WORDS];
+    const uint64_t addrs[3] = {raddr, waddr, eaddr};
+    if (words) {
+        for (int s = 0; s < 3; ++s) {
+            if (addrs[s] && set_bytes) {
+                in_sets[s][words - 1] = 0;
+                int error = guest_copy_in(memory, addrs[s], in_sets[s], set_bytes);
+                if (error) return error;
+            } else {
+                memset(in_sets[s], 0, words * sizeof(uint64_t));
+            }
+        }
+        unsigned tail_bits = (unsigned)nfds & 63u;
+        if (tail_bits) {
+            uint64_t tail_mask = (UINT64_C(1) << tail_bits) - 1u;
+            size_t last_word = (size_t)nfds >> 6;
+            for (int s = 0; s < 3; ++s) in_sets[s][last_word] &= tail_mask;
+        }
+    }
+
+    uint32_t active = 0;
+    for (size_t w = 0; w < words; ++w) {
+        uint64_t any = in_sets[0][w] | in_sets[1][w] | in_sets[2][w];
+        if (any) active += (uint32_t)__builtin_popcountll(any);
+    }
+
+    GuestPollFd stack_fds[64];
+    GuestPollFd *fds = active <= 64 ? stack_fds : kernel_call_alloc((size_t)active * sizeof(*fds));
+    if (!fds) return -LINUX_ENOMEM;
+    uint32_t count = 0;
+    for (size_t w = 0; w < words; ++w) {
+        uint64_t r = in_sets[0][w], wr = in_sets[1][w], e = in_sets[2][w];
+        uint64_t any = r | wr | e;
+        while (any) {
+            unsigned bit_idx = (unsigned)__builtin_ctzll(any);
+            uint64_t bit = UINT64_C(1) << bit_idx;
+            any &= any - 1u;
+            uint16_t ev = 0;
+            if (r & bit) ev |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
+            if (wr & bit) ev |= GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
+            if (e & bit) ev |= GUEST_EVENT_PRI;
+            fds[count++] = (GuestPollFd){.fd = (int32_t)(w * 64u + bit_idx), .events = ev, .revents = 0};
+        }
+    }
+
+    int64_t result = (source && count && events->poll_with)
+                         ? events->poll_with(files, fds, count, remaining_ns, source)
+                         : events->poll(files, fds, count, remaining_ns);
+    if (result < 0) {
+        if (fds != stack_fds) kernel_call_free(fds);
+        return result;
+    }
+
+    if (words) {
+        for (int s = 0; s < 3; ++s)
+            if (addrs[s]) memset(out_sets[s], 0, words * sizeof(uint64_t));
+    }
+    int64_t ready_bits = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t rev = fds[i].revents;
+        if (rev & LINUX_POLLNVAL) {
+            if (fds != stack_fds) kernel_call_free(fds);
+            return -LINUX_EBADF;
+        }
+        int32_t fd = fds[i].fd;
+        uint64_t bit = UINT64_C(1) << ((unsigned)fd & 63u);
+        size_t word = (size_t)fd >> 6;
+        if (raddr && (fds[i].events & GUEST_EVENT_IN) &&
+            (rev & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_HUP | GUEST_EVENT_ERR))) {
+            out_sets[0][word] |= bit;
+            ++ready_bits;
+        }
+        if (waddr && (fds[i].events & GUEST_EVENT_OUT) &&
+            (rev & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_ERR))) {
+            out_sets[1][word] |= bit;
+            ++ready_bits;
+        }
+        if (eaddr && (fds[i].events & GUEST_EVENT_PRI) && (rev & GUEST_EVENT_PRI)) {
+            out_sets[2][word] |= bit;
+            ++ready_bits;
+        }
+    }
+    if (fds != stack_fds) kernel_call_free(fds);
+    for (int s = 0; s < 3; ++s) {
+        if (!addrs[s] || !set_bytes) continue;
+        int error = guest_copy_out(memory, addrs[s], out_sets[s], set_bytes);
+        if (error) return error;
+    }
+    return ready_bits;
+}

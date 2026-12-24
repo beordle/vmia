@@ -35,10 +35,13 @@ int instance_list(const char *state_dir, void (*each)(void *context, const Insta
 
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
                      size_t capacity) {
+    if (name && strchr(name, '/'))
+        return instance_control_request(name, command, file, message, capacity);
     return posix_control_request(state_dir, name, command, file, message, capacity);
 }
 
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
+    if (name && strchr(name, '/')) return instance_control_exec(name, spec);
     RunStrings environment;
     if (run_spec_environment(spec, environ, &environment)) {
         fputs("vmia: cannot allocate the process's environment\n", stderr);

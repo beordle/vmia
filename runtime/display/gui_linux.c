@@ -2,6 +2,7 @@
 
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
+#include "darwin_virtual_display.h"
 #include "core/util/debug_options.h"
 #include "display_headless.h"
 #include "display_x11.h"
@@ -99,8 +100,10 @@ LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, str
         linux_gui_stop(g);
         return NULL;
     }
-    HostDisplayCallbacks cb;
-    display_gui_callbacks(g->gui, &cb);
+    HostDisplayCallbacks wl_cb, cb;
+    display_gui_callbacks(g->gui, &wl_cb);
+    darwin_virtual_display_attach(&hal);
+    darwin_virtual_display_wrap_callbacks(&wl_cb, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->x11) x11_display_set_callbacks(g->x11, &cb);
 
@@ -117,6 +120,7 @@ LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, str
 
 void linux_gui_stop(LinuxGui *g) {
     if (!g) return;
+    darwin_virtual_display_detach();
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
     if (g->lock_init) pthread_mutex_destroy(&g->lock);

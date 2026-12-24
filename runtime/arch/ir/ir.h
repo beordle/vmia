@@ -49,7 +49,7 @@ typedef uint32_t IrValue;
 // (division by zero), the front end checks first with EXIT_IF.
 #define IR_OPCODES(X)                                                                              \
     X(NOP)          /* nothing: what the optimizer leaves before it compacts                    */ \
-    X(CONST)        /* ty imm                                                                    */ \
+    X(CONST)        /* ty imm; aux IR_CONST_PC: an address that moves with the block (IrBlock)   */ \
     X(GET)          /* ty, imm = offset in the guest state                                       */ \
     X(PUT)          /* a (of type sty), imm = offset                                             */ \
     X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR)                                                       \
@@ -100,7 +100,8 @@ typedef uint32_t IrValue;
     X(FTOSI)        /* signed integer ty (i32, i64) of float a (sty): toward zero, saturated, NaN 0 */ \
     X(SITOF)        /* float ty of signed integer a (sty: i32, i64)                              */ \
     X(FCVT)         /* float ty of float a of the other width (sty)                               */ \
-    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */
+    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */ \
+    X(ADDV) X(SUBV) /* i32: 1 when a + b (a - b) of type sty (i32, i64) overflows as signed integers */
 
 typedef enum {
 #define IR_OPCODE_ENUM(name) IR_##name,
@@ -116,6 +117,15 @@ enum {
     IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
 };
 
+// CONST's aux.
+enum {
+    // An address that depends on where the block runs: imm is its value when the block runs at
+    // IrBlock.pc; run at another address it is imm plus the difference (refactor/37-ir.md, section
+    // 2, "与地址无关的块"). The front end makes these of its PC-relative addresses (ADR, a call's
+    // return address); the optimizer folds them only where the result stays such an address.
+    IR_CONST_PC = 1,
+};
+
 typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
 
 // Why a block leaves at a trap (EXIT_IF, IR_TERM_TRAP). The engine of the guest's architecture
@@ -125,8 +135,9 @@ typedef enum {
     IR_TRAP_ILLEGAL,       // an instruction the guest's CPU does not have (also its CPU model's: SIGILL)
     IR_TRAP_UNIMPLEMENTED, // one the front end does not translate yet: the guest sees SIGILL, the engine may say which
     IR_TRAP_DIVIDE,        // integer division by zero or overflow
-    IR_TRAP_BREAKPOINT,    // a breakpoint or other interrupt the instruction raises after it; the trap's pc is the
-                           // next instruction's, info names it (x86: the vector, 3, 4 or 1; AArch64: BRK's immediate)
+    IR_TRAP_BREAKPOINT,    // a breakpoint or other interrupt instruction; info names it (x86: the vector, 3, 4 or 1;
+                           // AArch64, AArch32: the immediate of BRK or BKPT). The trap's pc is what Linux reports:
+                           // the next instruction's on x86, the breakpoint's own on ARM
     IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n); info is its error code
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
@@ -182,7 +193,6 @@ enum {
     // compute the cold values before k and apply each cold PUT before k whose killer is not
     // before k (ir_op_cold_put_applies).
     IR_OP_COLD = 1,
-    IR_OP_PC_REL = 2, // IR_CONST holds a guest PC/RIP-relative address; PIC back ends add pc_delta
 };
 
 typedef enum {
@@ -215,8 +225,22 @@ typedef enum {
     IR_SIMD_SQRT, IR_SIMD_DOT, IR_SIMD_FROM_INT, IR_SIMD_TO_INT, IR_SIMD_RESIZE,
     IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_CMP, IR_SIMD_FLAGS,
     IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
-    IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32,
+    IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32, IR_SIMD_SHA256,
+    IR_SIMD_ROUND, // src rounded to an integral value in the same format (round_mode), inexact never raised
 } IrSimdOp;
+
+// IR_SIMD_ROUND and a scalar IR_SIMD_TO_INT with zero_rest: where a value that is not integral goes.
+enum { IR_ROUND_NEAREST_EVEN, IR_ROUND_DOWN, IR_ROUND_UP, IR_ROUND_ZERO, IR_ROUND_NEAREST_AWAY };
+
+// IR_SIMD_SHA256: one step of SHA-256 on 32-bit lanes, lane 0 in the low bytes, as the Arm ARM
+// defines its instructions (no guard: the result is exact). d is the slot `dst` (read and written),
+// n is `lhs`, m is `src`.
+//   HASH:  four rounds on the state {a,b,c,d} = d, {e,f,g,h} = n (lane 0 = a, e) with the four words
+//          W[i] + K[i] of m; the new {a,b,c,d} (SHA256H)
+//   HASH2: the same four rounds with {a,b,c,d} = n, {e,f,g,h} = d; the new {e,f,g,h} (SHA256H2)
+//   SU0:   d[i] + sigma0({d1,d2,d3,n0}[i])                                       (SHA256SU0)
+//   SU1:   the message schedule's next four words from d, n and m                (SHA256SU1)
+enum { IR_SHA256_HASH, IR_SHA256_HASH2, IR_SHA256_SU0, IR_SHA256_SU1 };
 
 typedef struct IrSimdCall {
     IrSimdOp op;
@@ -237,7 +261,50 @@ typedef struct IrSimdCall {
     uint8_t blend_shift; // log2 of mask lane width in bytes (or CRC32 data size log2: 0..3)
     uint8_t fma_order, fma_kind; // FMA: 0=132, 1=213, 2=231; kind: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd
     uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc; CLMUL: imm8
+    uint8_t sha_kind; // SHA256: IR_SHA256_*
+    // Three-operand forms (AArch64's Vd = Vn op Vm): the first operand's slot. A two-operand front end
+    // (x86: dst op= src) sets it to dst.
+    uint32_t lhs;
+    // The second operand is +0.0 in every lane (AArch64's comparisons with zero), not src.
+    uint8_t rhs_zero;
+    // Only the low 8 bytes are operated on (AArch64's 2S); the destination's high 8 are zeroed.
+    uint8_t half;
+    // A second guard word: (state[control2] & mask2) == expected2 as well (none when mask2 is 0).
+    // AArch64 keeps its control (FPCR) and its sticky flags (FPSR) in two registers.
+    uint32_t control2, mask2, expected2;
+    // The second operand is lane src_lane - 1 of src in every lane, when src_lane is not 0 (AArch64's
+    // forms "by element": FMUL, FMLA, FMLS Vd, Vn, Vm.S[i]).
+    uint8_t src_lane;
+    // FROM_INT, TO_INT: fixed point with fbits fraction bits (the float is the integer / 2^fbits),
+    // and the integer unsigned (AArch64's UCVTF, FCVTZU and their fixed-point forms).
+    uint8_t fbits, int_unsigned;
+    // MIN, MAX: -0 is below +0, whichever operand is first (AArch64's FMIN, FMAX; IEEE 754-2019's
+    // minimum and maximum of numbers). Without it equal operands give src (x86's MINPS, MAXPS).
+    uint8_t signed_zero;
+    // With scalar: the destination's other lanes are zeroed (AArch64's scalar forms: Sd or Dd is
+    // lane 0 of Vd), not kept (x86's ADDSS). The operands are then lhs and src, the addend of an FMA
+    // of order 2 is lhs (dst = mask_reg * src + lhs: AArch64's FMADD has four registers), and the
+    // integer of a conversion is a 64-bit slot of a general register: TO_INT writes all of it (the
+    // result zero-extended from the width int64 says), FROM_INT reads that width of it.
+    uint8_t zero_rest;
+    // The result's sign is inverted (AArch64's FNMUL).
+    uint8_t negate;
+    // IR_SIMD_ROUND, and TO_INT with zero_rest: IR_ROUND_* (TO_INT's truncate is then not read).
+    uint8_t round_mode;
+    // The second guard word is the guest's sticky inexact flag, already set: a back end may also run
+    // the operation itself when it is clear, if it can tell that the result is exact.
+    uint8_t exact_ok;
 } IrSimdCall;
+
+// Whether a lowering uses a field above that a back end which predates it does not read
+// (lhs other than dst, rhs_zero, half, control2, src_lane, fbits, int_unsigned, signed_zero,
+// zero_rest, negate, exact_ok): such a back end calls the helper instead. IR_SIMD_SHA256 always reads lhs
+// and IR_SIMD_ROUND is always of the zero_rest kind so far: a back end that does not know the op
+// calls the helper.
+static inline int ir_simd_call_extended(const IrSimdCall *c) {
+    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->src_lane || c->fbits || c->int_unsigned ||
+           c->signed_zero || c->zero_rest || c->negate || c->exact_ok || c->op == IR_SIMD_SHA256 || c->op == IR_SIMD_ROUND;
+}
 
 // The guest state's layout, as its front end defines it.
 typedef struct IrGuest {
@@ -251,6 +318,10 @@ typedef struct IrGuest {
     uint32_t scratch_offset, scratch_size;
     // Wasm spin-loop detection ignores writes to arithmetic flags when looking for counters.
     uint32_t flags_offset, flags_size;
+    // 1 when each flag is an i32 slot that holds 0 or 1 and nothing else, whoever writes it (the
+    // front end's PUTs, its helpers, the code that loads the state): a back end may then read and
+    // write the slot's low byte alone (the state is little-endian on every host there is).
+    uint8_t flags_bool;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
@@ -266,6 +337,13 @@ typedef struct IrGuest {
     // Optional guest stack/frame pointer offsets (e.g. RSP/RBP or SP/X29) routed to the stack superpage lane.
     uint16_t stack_offsets[2];
     uint8_t stack_offset_count;
+    // Where the guest must say which code it changed before that code runs (AArch64: IC IVAU, with
+    // CTR_EL0.DIC clear), the offset of two i64 in its state that name it since it was last taken:
+    // the bitwise NOT of the lowest address, then the end (0, 0: nothing named). A front end widens
+    // them and leaves its block (EXIT_IF to the next instruction) at the barrier that completes
+    // them; ir_jit takes them there (IrCacheHost.code_sync). 0: the guest's code is coherent with its
+    // stores (x86), and code that can be written is compared before every run.
+    uint32_t code_sync_offset;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
@@ -319,6 +397,15 @@ typedef struct IrBlock {
     uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
     uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
     uint8_t spin_hint; // 1 when the block contains an explicit spin-wait hint (PAUSE / YIELD / WFE)
+    // 1 when the block runs alike at any address whose distance from pc is a multiple of 4 KiB: every
+    // address it holds that depends on where it runs is relative to pc (term pcs, EXIT_IF targets,
+    // insn_pc, ranges: each one moves with it) or an IR_CONST_PC constant; no other value is one.
+    // The front end sets it (the AArch64 one does); ir_optimize keeps it true. A tier that runs a
+    // block only at pc may ignore it (refactor/37-ir.md, section 2).
+    uint8_t relocatable;
+    // The first of the link slots the block's code uses on a host whose code links blocks through
+    // data (arch/ir/ir_jit_fast.h, IrJitLink); whoever has the code made sets it.
+    uint32_t link_base;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -344,6 +431,18 @@ uint32_t ir_begin_insn(IrBlock *b, uint64_t pc);
 IrValue ir_emit(IrBlock *b, const IrOp *op);
 
 IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm);
+// An address (i64, or i32 in a compat block) of the block's own code or data, computed from where
+// the block runs (IR_CONST_PC).
+IrValue ir_const_pc(IrBlock *b, IrType ty, uint64_t address);
+static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && (op->aux & IR_CONST_PC); }
+// A constant whose value does not depend on where the block runs.
+static inline int ir_is_plain_const(const IrOp *op) { return op->op == IR_CONST && !(op->aux & IR_CONST_PC); }
+// Whether a relocatable block can be generated to run at any address: every address it holds is
+// within 2 GiB of its pc, so an IR_CONST_PC constant is pc plus a 32-bit distance, and its traps
+// report no absolute address. Where a compat block goes on may differ from its pc above bit 32 as
+// well (AArch32's keys: arch/aarch32/lift.h), by a distance that is the same wherever it runs. What
+// a back end that makes code of one shape for every address checks.
+int ir_block_movable(const IrBlock *b);
 IrValue ir_get(IrBlock *b, IrType ty, uint32_t offset);
 void ir_put(IrBlock *b, uint32_t offset, IrValue v);
 // Two operands of one type, a result of it: ADD .. ROR, UMULH .. SREM, ANDN, and the vector ones

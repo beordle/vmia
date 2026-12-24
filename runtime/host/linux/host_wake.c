@@ -34,6 +34,14 @@ static void *thread_main(void *argument) {
     return NULL;
 }
 
+// The relay takes signals and serves other processes' reads of its memory; for a Darwin program
+// (AArch64) it carries out Mach messages too, whose calls keep their buffers on the stack.
+#if defined(__aarch64__)
+enum { RELAY_STACK_BYTES = 512 << 10 };
+#else
+enum { RELAY_STACK_BYTES = 64 << 10 };
+#endif
+
 static int start_thread(void *context, const KernelWakeThread *start) {
     (void)context;
     // The new thread takes the creator's mask: every signal blocked (rt_sigprocmask directly, as
@@ -43,7 +51,7 @@ static int start_thread(void *context, const KernelWakeThread *start) {
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attributes, 64 * 1024);
+    pthread_attr_setstacksize(&attributes, RELAY_STACK_BYTES);
     pthread_t thread;
     int error = pthread_create(&thread, &attributes, thread_main, (void *)start);
     pthread_attr_destroy(&attributes);

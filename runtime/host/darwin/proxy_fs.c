@@ -55,13 +55,37 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     return opened_file(fs, fd, kflags, out);
 }
 
+static int opened_regular_file(const ProxyFs *fs, int fd, uint64_t kflags, int flags_exact, KernelOpened *out) {
+    if (!flags_exact && !(kflags & KOPEN_PATH)) {
+        int error, flags = fcntl(fd, F_GETFL);
+        if (flags < 0) {
+            error = -linux_errno_from_posix(errno);
+            close(fd);
+            return error;
+        }
+        int want = (kflags & KOPEN_NONBLOCK) ? O_NONBLOCK : 0;
+        if ((flags & O_NONBLOCK) != want && fcntl(fd, F_SETFL, want ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK))) {
+            error = -linux_errno_from_posix(errno);
+            close(fd);
+            return error;
+        }
+    }
+    return darwin_proxy_regular_file(fd, fs, kflags, &out->resource);
+}
+
 // The open file of `fd`, which the launcher opened for `kflags`.
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out) {
     if (kflags & KOPEN_PATH) return darwin_proxy_file(fd, fs, kflags, &out->resource);
     // The launcher opened it without waiting; the open file is shared with it, and takes the
     // guest's flag now.
     int error, flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, kflags & KOPEN_NONBLOCK ? flags | O_NONBLOCK : flags & ~O_NONBLOCK)) {
+    if (flags < 0) {
+        error = -linux_errno_from_posix(errno);
+        close(fd);
+        return error;
+    }
+    int want = (kflags & KOPEN_NONBLOCK) ? O_NONBLOCK : 0;
+    if ((flags & O_NONBLOCK) != want && fcntl(fd, F_SETFL, want ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK))) {
         error = -linux_errno_from_posix(errno);
         close(fd);
         return error;
@@ -271,18 +295,38 @@ static int tree_redirect(const RootfsReply *reply, char *out) {
 static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out, char *redirect) {
     KernelOverlayFs *overlay = opaque;
     const KernelHostfs *lower = overlay->layers[1].fs;
+    const ProxyFs *lower_fs = lower->fs;
     uint64_t generation = kernel_dcache_generation();
     RootfsReply reply;
     int fd = -1;
     enum RootfsQuery query = kflags & KOPEN_DIRECTORY ? ROOTFS_OVERLAY_OPEN_DIR : ROOTFS_OVERLAY_OPEN_READ;
     unsigned mode = KERNEL_TREE_SEARCH_ALL | (redirect ? ROOTFS_TREE_REDIRECT : 0);
     if (kflags & KOPEN_NOFOLLOW) mode |= KERNEL_TREE_NOFOLLOW;
-    if (call(lower->fs, query, ROOT_NODE, path, overlay->device, mode, &reply, &fd))
+    uint32_t open_flags = 0;
+    if (query == ROOTFS_OVERLAY_OPEN_READ && !(kflags & (KOPEN_CREAT | KOPEN_TRUNC | KOPEN_PATH | KOPEN_DIRECTORY))) {
+        mode |= ROOTFS_TREE_OPEN_DIRECT;
+        open_flags = (uint32_t)(kflags & (KOPEN_ACCMODE | KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_SYNC | KOPEN_DSYNC));
+    }
+    RootfsRequest request = {.query = query, .nodes = {node_at(lower_fs, ROOT_NODE), {-1, lower_fs->mount}},
+                             .paths = {path, ""}, .flags = overlay->device, .mode = mode, .uid = open_flags};
+    if (proxy_rootfs_call(lower_fs->channel, &request, &reply, &fd))
         return KERNEL_FS_WALK;
     if (reply.outcome || fd < 0) {
         if (fd >= 0) close(fd);
         if (reply.outcome == KERNEL_FS_LINK) return tree_redirect(&reply, redirect);
-        return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
+        return reply.outcome < 0 ? reply.outcome : KERNEL_FS_WALK;
+    }
+    if (reply.layer & ROOTFS_LAYER_OPENED) {
+        int flags_exact = (reply.layer & ROOTFS_LAYER_FLAGS_EXACT) != 0;
+        unsigned layer = reply.layer & ~(ROOTFS_LAYER_OPENED | ROOTFS_LAYER_FLAGS_EXACT);
+        if (layer > 1u) {
+            close(fd);
+            return KERNEL_FS_WALK;
+        }
+        KernelHostfs *hfs = overlay->layers[layer].fs;
+        *out = (KernelOpened){0};
+        int error = opened_regular_file(hfs->fs, fd, kflags, flags_exact, out);
+        return error ? error : kernel_hostfs_open_marker(hfs, kflags, out);
     }
     if (reply.layer > 1u) {
         close(fd);
@@ -763,6 +807,7 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         if (direct && reply.mounts.host_path[0] &&
             !dir_fs_init(&fs[mount].direct, reply.mounts.host_path, block)) {
             fs[mount].is_direct = 1;
+            fs[mount].direct.cache = fs_cache_policy(&fs[mount]);
             KernelFsNode root = dir_fs_root(&fs[mount].direct);
             if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
                 KernelStat status;

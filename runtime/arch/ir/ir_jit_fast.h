@@ -5,6 +5,8 @@
 //   1. 256-entry 4 KiB page inline software TLB (CoW-safe & map_gen-guarded)
 //   2. 1024-entry RX-only direct block-chaining jump table (skips outer prologue/epilogue)
 //   3. Bounded multi-block execution budget (1 for single-step lockstep, N for ir_jit_run)
+//   4. Per-exit link slots (IrJitLink): where a block's exit last went, found by an index that is
+//      the exit's own rather than by hashing the target at run time
 //
 // Both emit_aarch64.c and emit_x86_64.c pad their outer 5-argument JIT prologue to
 // IR_JIT_BODY_OFFSET (128 bytes), so every compiled block's inner chaining entry is at
@@ -28,6 +30,9 @@ enum {
     IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
+    IR_JIT_LINK_BITS = 16,
+    IR_JIT_LINK_SIZE = 1u << IR_JIT_LINK_BITS,     // 65536 slots, of which a page costs memory once used
+    IR_JIT_LINK_NOTES = 1u << 15,                  // links made before all are dropped at once
 };
 
 // Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
@@ -65,6 +70,50 @@ typedef struct IrJitRasEntry {
 
 _Static_assert(sizeof(IrJitRasEntry) == 16, "IrJitRasEntry must be 16 bytes (index << 4)");
 
+// A link slot: where one exit of a block last went. Emitted code never changes after it is made
+// (it is shared between processes and kept on disk, ir_jit_share.h), so a block is linked to the
+// next through data of the thread running it: the exit compares the address it is going to with the
+// slot's and jumps through the slot. The slot is found by the exit, not by the target: its index is
+// a constant in the code (ir_jit_link_at), the same for every thread and process that runs the
+// code. Whoever has a block made gives it a run of slots of its own (IrBlock.link_base); a run that
+// passes the table's end starts again at its beginning, and two exits that so share a slot only
+// take turns in it, since the target is compared. ir_jit.c fills a slot when an exit reported that
+// it missed (IrJitFastCtx.link_req) and empties it whenever the chain table loses the same block
+// (ir_jit_chain_flush, ir_jit_links_drop).
+typedef struct IrJitLink {
+    uint64_t key;      // the target's guest PC + 1; 0 = empty, so memory never written holds none
+    uintptr_t body;    // (uintptr_t)fn + IR_JIT_BODY_OFFSET of the target's code
+} IrJitLink;
+
+_Static_assert(sizeof(IrJitLink) == 16, "IrJitLink must be 16 bytes (index << 4)");
+
+// One link made (IrJitFastCtx.link_notes): the slot it filled, and the next note of a link to the
+// same block (index + 1, 0 ends the list), so that a block's links are found when it goes.
+typedef struct IrJitLinkNote {
+    uint32_t at;
+    uint32_t next;
+} IrJitLinkNote;
+
+// A block's slots, from IrBlock.link_base on.
+enum {
+    IR_JIT_LINK_TAKEN = 0, // the terminator: a direct jump or call, a branch taken, an indirect jump's last target
+    IR_JIT_LINK_OTHER = 1, // the terminator: a branch not taken; the block at a call's return address
+    IR_JIT_LINK_SIDE = 2,  // then one for each exit before the block's end (IR_EXIT_IF without a trap), in order
+};
+
+static inline uint32_t ir_jit_link_at(const IrBlock *b, uint32_t which) {
+    return (b->link_base + which) & (IR_JIT_LINK_SIZE - 1u);
+}
+
+// How many slots the block's code uses.
+static inline uint32_t ir_jit_block_links(const IrBlock *b) {
+    uint32_t n = IR_JIT_LINK_SIDE;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        if (b->ops[i].op == IR_EXIT_IF && b->ops[i].aux == IR_TRAP_NONE) ++n;
+    }
+    return n;
+}
+
 // Relocation records for host pointers embedded inside emitted native machine code, enabling
 // ASLR-safe persistence and restoration of `IrJitShare` code caches across OS processes.
 typedef enum {
@@ -81,11 +130,22 @@ typedef struct IrJitReloc {
 
 _Static_assert(sizeof(IrJitReloc) == 8, "IrJitReloc must be 8 bytes");
 
-// Callback supplied by GuestMemory-backed runners (cross_aarch64_elf / cross_x86_64_elf):
+// The calling convention of emitted code and of the C functions it calls: the host's own, but on
+// x86-64 System V's everywhere (emit_x86_64.c), which is not Windows'.
+#if defined(_WIN32) && defined(__x86_64__)
+#define IR_JIT_ABI __attribute__((sysv_abi))
+#else
+#define IR_JIT_ABI
+#endif
+
+// Callback supplied by GuestMemory-backed runners (cross_elf / cross_x86_64_elf):
 // resolves a 4 KiB-aligned guest `page_addr` to a contiguous host pointer if all 4096 bytes
 // have READ (and WRITE + exclusive ownership if `write != 0`), else NULL.
 // Sets `*cow_split = 1` whenever making the page writable may have relocated CoW sibling pages.
 typedef void *(*IrJitPageHostFn)(void *ctx, uint64_t page_addr, int write, int *cow_split);
+// The extent that holds `addr`: 1 with `*out` filled, else 0. With 0 it may leave in `*out` the
+// range [base, end) around `addr` in which it would answer 0 for every address until the memory's
+// layout changes there (limit256 0; end 0 when it does not say).
 typedef int (*IrJitExtentFn)(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stack);
 
 typedef struct IrJitFastCtx {
@@ -103,6 +163,22 @@ typedef struct IrJitFastCtx {
     IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +128: 256-entry 4 KiB page software TLB (<= 504 for A64 LDP!)
     IrJitChainEntry chain[IR_JIT_CHAIN_SIZE];
     IrJitRasEntry ras[IR_JIT_RAS_SIZE];
+    // Link slots (IrJitLink), IR_JIT_LINK_SIZE of them, zeroed; NULL where there are none, and then
+    // no code that uses them may run with a budget (an exit looks at its slot only once it has
+    // taken one from the budget). The owner of the context allocates them (ir_jit_links_alloc).
+    IrJitLink *links;
+    // What an exit that found its slot empty or holding another target left for whoever runs the
+    // next block: the slot's index + 1. Zeroed before a block is entered from outside.
+    uint32_t link_req;
+    uint32_t link_notes_len;
+    IrJitLinkNote *link_notes; // IR_JIT_LINK_NOTES of them: every link made since the last flush
+    uint64_t link_epoch;       // counts the flushes: a list of notes kept from before one is void
+    // Guest memory [no_ext_lo, no_ext_hi) in which extent_host last found no extent, as it said
+    // itself (IrJitExtentFn): it is not asked again for an address there. Kept only where every
+    // change of the memory's layout is told (no_ext_keep: ir_jit_attach_space), and forgotten with
+    // the TLB.
+    uint64_t no_ext_lo, no_ext_hi;
+    int no_ext_keep;
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
@@ -112,7 +188,38 @@ static inline uint32_t ir_jit_chain_index(uint64_t pc) {
 static inline void ir_jit_tlb_flush(IrJitFastCtx *fast) {
     fast->stk_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
     fast->rw_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
+    fast->no_ext_lo = fast->no_ext_hi = 0;
     memset(fast->tlb, 0xff, sizeof(fast->tlb));
+}
+
+// Whether extent_host is known to have no extent for `addr` (IrJitFastCtx.no_ext_lo).
+static inline int ir_jit_no_extent(const IrJitFastCtx *fast, uint64_t addr) {
+    return addr - fast->no_ext_lo < fast->no_ext_hi - fast->no_ext_lo;
+}
+
+// Drops what the TLB and the extents hold of guest memory in [lo, hi).
+static inline void ir_jit_tlb_forget(IrJitFastCtx *fast, uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
+    if (fast->no_ext_lo < hi && lo < fast->no_ext_hi) fast->no_ext_lo = fast->no_ext_hi = 0;
+    IrJitExtent *ext[2] = {&fast->stk_ext, &fast->rw_ext};
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (ext[i]->limit256 != 0 && ext[i]->base < hi && lo < ext[i]->end)
+            *ext[i] = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
+    }
+    uint64_t first = lo >> 12, last = (hi - 1u) >> 12;
+    if (last - first < IR_JIT_TLB_SIZE) {
+        for (uint64_t tag = first; tag <= last; ++tag) {
+            IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
+            if (e->rtag == tag) e->rtag = ~UINT64_C(0);
+            if (e->wtag == tag) e->wtag = ~UINT64_C(0);
+        }
+        return;
+    }
+    for (unsigned i = 0; i < IR_JIT_TLB_SIZE; ++i) {
+        IrJitTlbEntry *e = &fast->tlb[i];
+        if (e->rtag >= first && e->rtag <= last) e->rtag = ~UINT64_C(0);
+        if (e->wtag >= first && e->wtag <= last) e->wtag = ~UINT64_C(0);
+    }
 }
 
 static inline void ir_jit_tlb_try_fill_extent(const IrMemory *m, IrJitFastCtx *fast,
@@ -129,12 +236,16 @@ static inline void ir_jit_tlb_try_fill_extent(const IrMemory *m, IrJitFastCtx *f
         fast->rw_ext = ext;
         return;
     }
-    if (fast->extent_host) {
+    if (fast->extent_host && !ir_jit_no_extent(fast, addr)) {
         IrJitExtent ext = {0};
         int is_stk = 0;
-        if (fast->extent_host(fast->page_ctx, addr, &ext, &is_stk) &&
-            ext.end > ext.base && (ext.end - ext.base) >= 4096u &&
-            ext.limit256 == (ext.end - ext.base) - IR_JIT_ENV_MAX_SPAN) {
+        if (!fast->extent_host(fast->page_ctx, addr, &ext, &is_stk)) {
+            if (fast->no_ext_keep && ext.base <= addr && addr < ext.end) {
+                fast->no_ext_lo = ext.base;
+                fast->no_ext_hi = ext.end;
+            }
+        } else if (ext.end > ext.base && (ext.end - ext.base) >= 4096u &&
+                   ext.limit256 == (ext.end - ext.base) - IR_JIT_ENV_MAX_SPAN) {
             if (want_stack) {
                 fast->stk_ext = ext;
             } else if (is_stk) {
@@ -182,18 +293,18 @@ static inline void ir_jit_peel_const_add(const IrBlock *b, IrValue *cur_io, uint
         const IrOp *op = &b->ops[cur];
         if ((IrType)op->ty != IR_I64) break;
         if (op->op == IR_ADD) {
-            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+            if (op->b < b->nops && ir_is_plain_const(&b->ops[op->b])) {
                 acc += b->ops[op->b].imm;
                 cur = op->a;
                 continue;
             }
-            if (op->a < b->nops && b->ops[op->a].op == IR_CONST) {
+            if (op->a < b->nops && ir_is_plain_const(&b->ops[op->a])) {
                 acc += b->ops[op->a].imm;
                 cur = op->b;
                 continue;
             }
         } else if (op->op == IR_SUB) {
-            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+            if (op->b < b->nops && ir_is_plain_const(&b->ops[op->b])) {
                 acc -= b->ops[op->b].imm;
                 cur = op->a;
                 continue;
@@ -286,10 +397,10 @@ static inline int ir_jit_same_shift_or_val(const IrBlock *b, IrValue v1, IrValue
     if (v1 == v2) return 1;
     if (v1 >= b->nops || v2 >= b->nops) return 0;
     const IrOp *o1 = &b->ops[v1], *o2 = &b->ops[v2];
-    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm) return 1;
+    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm && o1->aux == o2->aux) return 1;
     if (o1->op == IR_SHL && o2->op == IR_SHL && o1->ty == o2->ty && (IrType)o1->ty == IR_I64 &&
         o1->a == o2->a && o1->b < b->nops && o2->b < b->nops &&
-        b->ops[o1->b].op == IR_CONST && b->ops[o2->b].op == IR_CONST &&
+        ir_is_plain_const(&b->ops[o1->b]) && ir_is_plain_const(&b->ops[o2->b]) &&
         b->ops[o1->b].imm == b->ops[o2->b].imm) {
         return 1;
     }
@@ -443,6 +554,20 @@ static inline void ir_jit_mark_dead_ops(const IrBlock *block, const IrJitMemEnv 
     }
 }
 
+// Empties every link slot: those the notes name, which are all that were filled.
+static inline void ir_jit_links_flush(IrJitFastCtx *fast) {
+    if (fast->links && fast->link_notes) {
+        for (uint32_t i = 0; i < fast->link_notes_len; ++i) {
+            fast->links[fast->link_notes[i].at] = (IrJitLink){0, 0};
+        }
+    }
+    fast->link_notes_len = 0;
+    fast->link_req = 0;
+    fast->link_epoch++;
+}
+
+// Forgets every block the thread could reach without asking: the chain table, the return stack and
+// the link slots. Whatever makes a translation stale for the thread calls this (ir_jit.c).
 static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     for (uint32_t i = 0; i < IR_JIT_CHAIN_SIZE; ++i) {
         fast->chain[i].pc = ~UINT64_C(0);
@@ -452,6 +577,28 @@ static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     for (uint32_t i = 0; i < IR_JIT_RAS_SIZE; ++i) {
         fast->ras[i].pc = ~UINT64_C(0);
         fast->ras[i].body = 0;
+    }
+    ir_jit_links_flush(fast);
+}
+
+// Fills slot `at` with the block at `pc` whose code's body is `body`, and notes it at the head of
+// the list `*head` (the target's: index + 1 of its newest note). Returns 0 when there is no room
+// to note it: the caller flushes and may link again.
+static inline int ir_jit_link_set(IrJitFastCtx *fast, uint32_t at, uint64_t pc, uintptr_t body, uint32_t *head) {
+    if (!fast->links || !fast->link_notes || at >= IR_JIT_LINK_SIZE) return 1;
+    if (fast->link_notes_len >= IR_JIT_LINK_NOTES) return 0;
+    fast->link_notes[fast->link_notes_len] = (IrJitLinkNote){.at = at, .next = *head};
+    *head = ++fast->link_notes_len;
+    fast->links[at] = (IrJitLink){.key = pc + 1u, .body = body};
+    return 1;
+}
+
+// Empties the slots of the list `head` that still lead to the block at `pc`.
+static inline void ir_jit_links_drop(IrJitFastCtx *fast, uint32_t head, uint64_t pc) {
+    if (!fast->links || !fast->link_notes) return;
+    for (uint32_t n = head; n && n <= fast->link_notes_len; n = fast->link_notes[n - 1u].next) {
+        IrJitLink *l = &fast->links[fast->link_notes[n - 1u].at];
+        if (l->key == pc + 1u) *l = (IrJitLink){0, 0};
     }
 }
 
@@ -710,10 +857,23 @@ static inline int ir_jit_tlb_store_v128_slow(const IrMemory *m, IrJitFastCtx *fa
 // hot native code path and reconstructed here ONLY when the block exits early at `at` via a memory
 // fault or trap (matching `ir_interp.c:recover()` bit-for-bit).
 
-static inline IrV128 ir_jit_cold_read_val(const IrBlock *b, const uint64_t *values, IrValue v) {
+// How far from its pc a block is running: what its IR_CONST_PC constants add. Read from the guest's
+// PC, which holds the address the block was entered at until the block leaves (IrGuest.pc_offset),
+// so only before an exit writes it; 0 for a block that is not relocatable (it runs only at its pc).
+static inline uint64_t ir_jit_block_bias(const IrBlock *b, const void *state) {
+    if (!b->relocatable || !state) return 0;
+    uint64_t pc;
+    memcpy(&pc, (const unsigned char *)state + b->guest->pc_offset, sizeof pc);
+    return pc - b->pc;
+}
+
+static inline IrV128 ir_jit_cold_read_val(const IrBlock *b, const uint64_t *values, IrValue v, uint64_t bias) {
     if (v >= b->nops) return (IrV128){0, 0};
     const IrOp *def = &b->ops[v];
-    if (def->op == IR_CONST) return (IrV128){def->imm & ir_mask((IrType)def->ty), 0};
+    if (def->op == IR_CONST) {
+        uint64_t imm = ir_is_const_pc(def) ? def->imm + bias : def->imm;
+        return (IrV128){imm & ir_mask((IrType)def->ty), 0};
+    }
     if (!values) return (IrV128){0, 0};
     if ((IrType)def->ty == IR_V128) return (IrV128){values[2u * v], values[2u * v + 1u]};
     return (IrV128){values[2u * v] & ir_mask((IrType)def->ty), 0};
@@ -761,6 +921,8 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
     case IR_LEU: r = ir_op_leu(sty, a, bb); break;
     case IR_LTS: r = ir_op_lts(sty, a, bb); break;
     case IR_LES: r = ir_op_les(sty, a, bb); break;
+    case IR_ADDV: r = ir_op_addv(sty, a, bb); break;
+    case IR_SUBV: r = ir_op_subv(sty, a, bb); break;
     case IR_SELECT: return a ? vb : vc;
     case IR_ZEXT: return (IrV128){ir_op_zext(sty, a), 0};
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
@@ -795,24 +957,101 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
 static inline void ir_jit_recover_cold(const IrBlock *b, uint64_t *values, void *state, uint32_t at) {
     if (!b || !values || !state) return;
     unsigned char *st = (unsigned char *)state;
+    uint64_t bias = ir_jit_block_bias(b, state);
     for (uint32_t i = 0; i < at && i < b->nops; ++i) {
         const IrOp *op = &b->ops[i];
         if (!(op->flags & IR_OP_COLD)) continue;
         if (op->op == IR_PUT) {
             if (ir_op_cold_put_applies(b, i, at)) {
-                IrV128 x = ir_jit_cold_read_val(b, values, op->a);
+                IrV128 x = ir_jit_cold_read_val(b, values, op->a, bias);
                 if ((IrType)op->sty == IR_V128) ir_v128_bytes(x, st + op->imm);
                 else ir_store_le(st + op->imm, x.lo, ir_type_bytes((IrType)op->sty));
             }
         } else {
-            IrV128 va = ir_jit_cold_read_val(b, values, op->a);
-            IrV128 vb = ir_jit_cold_read_val(b, values, op->b);
-            IrV128 vc = ir_jit_cold_read_val(b, values, op->c);
+            IrV128 va = ir_jit_cold_read_val(b, values, op->a, bias);
+            IrV128 vb = ir_jit_cold_read_val(b, values, op->b, bias);
+            IrV128 vc = ir_jit_cold_read_val(b, values, op->c, bias);
             IrV128 res = ir_jit_eval_pure(op, va, vb, vc);
+            if (ir_is_const_pc(op)) res.lo += bias;
             values[2u * i] = res.lo;
             values[2u * i + 1u] = res.hi;
         }
     }
+}
+
+
+// ---- Leaving a block from its slow paths: what every host's emitter calls ---------------------
+// Each is called before the block's code writes the guest's PC (ir_jit_block_bias), and writes it.
+
+static inline void ir_jit_set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
+    memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
+}
+
+// A memory fault of operation `op` at `addr`.
+static inline void ir_jit_exit_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values, int fault,
+                                     uint64_t addr, int write, IrExit *exit) {
+    uint32_t op_idx = (uint32_t)(op - b->ops);
+    uint64_t pc = b->insn_pc[op->insn] + ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->kind = IR_EXIT_FAULT;
+    exit->fault = (uint8_t)fault;
+    exit->write = (uint8_t)(write != 0);
+    exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
+    exit->insn = op->insn;
+    exit->pc = pc;
+    exit->info = addr;
+    ir_jit_recover_cold(b, values, state, op_idx);
+    ir_jit_set_state_pc(b, state, pc);
+}
+
+// The trap of EXIT_IF operation `op_idx`.
+static inline void ir_jit_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
+    const IrOp *op = &b->ops[op_idx];
+    uint64_t pc = b->insn_pc[op->insn] + ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->kind = IR_EXIT_TRAP;
+    exit->trap = op->aux;
+    exit->insn = op->insn;
+    exit->pc = pc;
+    exit->info = op->imm;
+    ir_jit_recover_cold(b, values, state, op_idx);
+    ir_jit_set_state_pc(b, state, pc);
+}
+
+// The block's terminator; `aux_val` is a branch's condition or an indirect jump's target.
+static inline void ir_jit_exit_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
+    const IrTerm *t = &b->term;
+    uint64_t bias = ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->insn = t->insn;
+    switch (t->kind) {
+    case IR_TERM_JUMP:
+        exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
+        exit->pc = t->pc + bias;
+        break;
+    case IR_TERM_BRANCH:
+        exit->kind = IR_EXIT_JUMP;
+        exit->pc = (aux_val ? t->pc : t->pc_false) + bias;
+        break;
+    case IR_TERM_JUMP_IND:
+        exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
+        exit->pc = aux_val;
+        break;
+    case IR_TERM_SYSCALL:
+        exit->kind = IR_EXIT_SYSCALL;
+        exit->pc = t->pc + bias;
+        break;
+    case IR_TERM_TRAP:
+    default:
+        exit->kind = IR_EXIT_TRAP;
+        exit->trap = t->trap;
+        exit->pc = t->pc + bias;
+        exit->info = t->info;
+        break;
+    }
+    ir_jit_set_state_pc(b, state, exit->pc);
 }
 
 #endif

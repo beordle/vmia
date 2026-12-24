@@ -576,6 +576,133 @@ static void host_service_connection_cancel(uint32_t endpoint) {
 
 __attribute__((weak)) extern void vmia_gpu_metal_flush_surfaces(void);
 
+enum {
+    HOST_SURF_POOL_MAX = 48,
+    HOST_SURF_POOL_MAX_BYTES = 192u * 1024u * 1024u,
+    HOST_SURF_POOL_MAX_SINGLE = 32u * 1024u * 1024u,
+};
+
+typedef struct {
+    int used;
+    uint64_t last_seq;
+    DarwinSurfaceLayout layout;
+    DarwinSurfaceInfo out;
+} HostSurfacePoolEntry;
+
+static pthread_mutex_t g_host_surf_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_host_surf_pool_pid = 0;
+static uint64_t g_host_surf_pool_seq = 0;
+static uint64_t g_host_surf_pool_bytes = 0;
+static HostSurfacePoolEntry g_host_surf_pool[HOST_SURF_POOL_MAX];
+
+static int host_surf_layout_equal(const DarwinSurfaceLayout *a, const DarwinSurfaceLayout *b) {
+    if (a->width != b->width || a->height != b->height ||
+        a->bytes_per_element != b->bytes_per_element || a->bytes_per_row != b->bytes_per_row ||
+        a->pixel_format != b->pixel_format || a->size != b->size || a->plane_count != b->plane_count)
+        return 0;
+    if (a->plane_count >= 2) {
+        for (uint32_t p = 0; p < a->plane_count && p < DARWIN_SURFACE_MAX_PLANES; ++p) {
+            if (a->planes[p].width != b->planes[p].width || a->planes[p].height != b->planes[p].height ||
+                a->planes[p].bytes_per_element != b->planes[p].bytes_per_element ||
+                a->planes[p].bytes_per_row != b->planes[p].bytes_per_row ||
+                a->planes[p].offset != b->planes[p].offset || a->planes[p].size != b->planes[p].size)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+// IOSurface's shared kernel/user control page stores the live global use count
+// (including active Mach port send rights held by CARenderServer) at offset +24.
+// When it reads 0, no external consumer references the surface, so its already-mapped
+// pages can be reused safely without page-faulting a fresh allocation.
+static int host_surf_is_idle(const DarwinSurfaceInfo *out) {
+    if (!out->control) return 0;
+    return __atomic_load_n((const uint32_t *)(uintptr_t)(out->control + 24), __ATOMIC_ACQUIRE) == 0;
+}
+
+static int host_surf_pool_acquire(const DarwinSurfaceLayout *layout, DarwinSurfaceInfo *out) {
+    pid_t pid = getpid();
+    pthread_mutex_lock(&g_host_surf_pool_lock);
+    if (g_host_surf_pool_pid != pid) {
+        memset(g_host_surf_pool, 0, sizeof(g_host_surf_pool));
+        g_host_surf_pool_pid = pid;
+        g_host_surf_pool_bytes = 0;
+        g_host_surf_pool_seq = 0;
+    }
+    for (int i = 0; i < HOST_SURF_POOL_MAX; ++i) {
+        HostSurfacePoolEntry *e = &g_host_surf_pool[i];
+        if (e->used && host_surf_layout_equal(&e->layout, layout) && host_surf_is_idle(&e->out)) {
+            *out = e->out;
+            g_host_surf_pool_bytes -= e->out.size;
+            e->used = 0;
+            pthread_mutex_unlock(&g_host_surf_pool_lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_host_surf_pool_lock);
+    return 0;
+}
+
+static void host_surf_pool_release(io_connect_t conn, const DarwinSurfaceLayout *layout,
+                                   const DarwinSurfaceInfo *out) {
+    if (!out->control || !out->id || !out->size || out->size > HOST_SURF_POOL_MAX_SINGLE) {
+        (void)IOConnectTrap1(conn, 4, out->id); // RELEASE
+        (void)IOConnectTrap1(conn, 5, out->id); // DESTROY_MAPPING
+        return;
+    }
+    uint32_t evict_ids[HOST_SURF_POOL_MAX];
+    int evict_count = 0;
+    int release_self = 0;
+    pid_t pid = getpid();
+    pthread_mutex_lock(&g_host_surf_pool_lock);
+    if (g_host_surf_pool_pid != pid) {
+        release_self = 1;
+    } else {
+        for (;;) {
+            int free_slot = -1;
+            for (int i = 0; i < HOST_SURF_POOL_MAX; ++i) {
+                if (!g_host_surf_pool[i].used) { free_slot = i; break; }
+            }
+            if (free_slot >= 0 && g_host_surf_pool_bytes + out->size <= HOST_SURF_POOL_MAX_BYTES) {
+                HostSurfacePoolEntry *e = &g_host_surf_pool[free_slot];
+                e->used = 1;
+                e->last_seq = ++g_host_surf_pool_seq;
+                e->layout = *layout;
+                e->out = *out;
+                g_host_surf_pool_bytes += out->size;
+                break;
+            }
+            // Evict the oldest idle entry to make room.
+            int victim = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < HOST_SURF_POOL_MAX; ++i) {
+                HostSurfacePoolEntry *e = &g_host_surf_pool[i];
+                if (e->used && e->last_seq < oldest && host_surf_is_idle(&e->out)) {
+                    oldest = e->last_seq;
+                    victim = i;
+                }
+            }
+            if (victim < 0) {
+                release_self = 1;
+                break;
+            }
+            evict_ids[evict_count++] = g_host_surf_pool[victim].out.id;
+            g_host_surf_pool_bytes -= g_host_surf_pool[victim].out.size;
+            g_host_surf_pool[victim].used = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_host_surf_pool_lock);
+    for (int i = 0; i < evict_count; ++i) {
+        (void)IOConnectTrap1(conn, 4, evict_ids[i]); // RELEASE
+        (void)IOConnectTrap1(conn, 5, evict_ids[i]); // DESTROY_MAPPING
+    }
+    if (release_self) {
+        (void)IOConnectTrap1(conn, 4, out->id); // RELEASE
+        (void)IOConnectTrap1(conn, 5, out->id); // DESTROY_MAPPING
+    }
+}
+
 // Publish a private snapshot for the render server. No global surface ID or
 // host GPU connection is exposed to the guest. Uses a per-PID IOSurfaceRoot
 // IOConnect instead of IOSurfaceCreate(), because IOSurface.framework caches
@@ -600,15 +727,17 @@ static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t
     if (vmia_gpu_metal_flush_surfaces) vmia_gpu_metal_flush_surfaces();
     io_connect_t conn = host_surface_root_connect();
     if (!conn) return KERN_FAILURE;
-    char xml[2048];
-    int n = format_surface_xml(layout, 0, 0, xml, sizeof(xml));
-    if (n <= 0) return KERN_INVALID_ARGUMENT;
-    uint64_t scalar = 0;
     DarwinSurfaceInfo out = {0};
-    size_t out_sz = sizeof(out);
-    if (IOConnectCallMethod(conn, DARWIN_SURFACE_CREATE, &scalar, 1, xml, (size_t)n + 1,
-                            NULL, NULL, &out, &out_sz) != KERN_SUCCESS || !out.pixels || !out.id)
-        return KERN_FAILURE;
+    if (!host_surf_pool_acquire(layout, &out)) {
+        char xml[2048];
+        int n = format_surface_xml(layout, 0, 0, xml, sizeof(xml));
+        if (n <= 0) return KERN_INVALID_ARGUMENT;
+        uint64_t scalar = 0;
+        size_t out_sz = sizeof(out);
+        if (IOConnectCallMethod(conn, DARWIN_SURFACE_CREATE, &scalar, 1, xml, (size_t)n + 1,
+                                NULL, NULL, &out, &out_sz) != KERN_SUCCESS || !out.pixels || !out.id)
+            return KERN_FAILURE;
+    }
     int result = KERN_FAILURE;
     uint8_t *base = (uint8_t *)(uintptr_t)out.pixels;
     int copied = 0;
@@ -658,8 +787,12 @@ static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t
             result = KERN_SUCCESS;
         }
     }
-    (void)IOConnectTrap1(conn, 4, out.id); // RELEASE
-    (void)IOConnectTrap1(conn, 5, out.id); // DESTROY_MAPPING
+    if (result == KERN_SUCCESS) {
+        host_surf_pool_release(conn, layout, &out);
+    } else {
+        (void)IOConnectTrap1(conn, 4, out.id); // RELEASE
+        (void)IOConnectTrap1(conn, 5, out.id); // DESTROY_MAPPING
+    }
     return result;
 }
 

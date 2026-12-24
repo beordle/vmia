@@ -79,6 +79,8 @@ host/linux/broker.c posix_direct_once host  once-control for posix_direct_key
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
 host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations
+host/linux/broker.c stop_latest instance  the time that deadline is never put off beyond
+host/linux/broker.c stop_written instance  what the first process had written of its translations when the deadline was last put off
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
@@ -103,6 +105,9 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
+host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
+host/posix/control.c held_once host  starts held_commands' fork handlers
 host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that forwards terminal resizes to the guest PTY
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
@@ -145,9 +150,7 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
-worker/cross_aarch64_elf.c g_aarch64_abi_4k host  4 KiB-page variant of guest_abi_aarch64, initialized once
-worker/cross_aarch64_elf.c g_aarch64_abi_4k_ready host  whether g_aarch64_abi_4k was initialized
-worker/linux_x86_64.c a64_jit host  the AArch64 IR JIT engine's settings and shared translation cache
+worker/linux_cross_engine.c engine host  the cross engine's settings and shared translation cache
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
@@ -156,3 +159,29 @@ worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has
 worker/wasm32_guest.c g_wasm32_ctl_snap     host  synchronizes live control-channel VMIAWASM snapshot requests between the worker's control thread and the running wasm32 guest
 
 display/wayland.c wl_debug host  the trace switch (WaylandOptions.debug) of the compositor this host process made last
+core/fs/overlayfs.c threads host  per-thread scratch pool registry for overlayfs path walks
+core/fs/overlayfs.c where_pair_spares host  thread-local spare Where pairs for overlayfs lookups
+core/fs/tmpfs.c threads host  per-thread scratch pool registry for tmpfs file handles
+core/fs/tmpfs.c tmp_file_spare_spares host  thread-local spare TmpFile handles
+core/task/darwin_virtual_fb.c ws_clip_ops host  virtual WindowServer clipboard callback table
+core/task/darwin_virtual_fb.c ws_current_wid host  active virtual WindowServer window id
+core/task/darwin_virtual_fb.c ws_display_scale host  virtual WindowServer backing scale factor
+core/task/darwin_virtual_fb.c ws_dump_has_main_win host  whether virtual framebuffer dump has seen a main window
+core/task/darwin_virtual_fb.c ws_dump_has_nonblack host  whether virtual framebuffer dump has seen non-black pixels
+core/task/darwin_virtual_fb.c ws_e2e_dir host  optional E2E capture output directory
+core/task/darwin_virtual_fb.c ws_ev_count host  queued virtual input event count
+core/task/darwin_virtual_fb.c ws_ev_head host  virtual input event ring head index
+core/task/darwin_virtual_fb.c ws_ev_lock host  lock protecting the virtual input event ring
+core/task/darwin_virtual_fb.c ws_ev_ring host  virtual input event ring buffer
+core/task/darwin_virtual_fb.c ws_ev_tail host  virtual input event ring tail index
+core/task/darwin_virtual_fb.c ws_frame_dump_path host  optional PPM dump path for headless WindowServer capture
+core/task/darwin_virtual_fb.c ws_frame_sink host  registered headless WindowServer frame callback
+core/task/darwin_virtual_fb.c ws_frame_sink_ctx host  context pointer for ws_frame_sink
+core/task/darwin_virtual_fb.c ws_logical_sizes host  cached logical window sizes for virtual WindowServer
+core/task/darwin_virtual_fb.c ws_ops_lock host  lock protecting virtual WindowServer window/clipboard callbacks
+core/task/darwin_virtual_fb.c ws_popups host  active popup window placements in virtual WindowServer
+core/task/darwin_virtual_fb.c ws_win_ops host  virtual WindowServer window operation callbacks
+core/task/darwin_virtual_fb.c ws_window_origins host  cached window origins for virtual WindowServer
+display/darwin_virtual_display.c vdisp host  host display bridge state for Darwin virtual windows
+host/posix/dir_fs.c ready host  whether cached host uid has been initialized
+host/posix/dir_fs.c uid host  cached getuid() result for dir_fs owner checks

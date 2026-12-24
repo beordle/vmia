@@ -142,7 +142,7 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         .truncate = op == X86_SSE_CVTTSS2SI || op == X86_SSE_CVTTSD2SI ||
                     op == X86_SSE_CVTTPS2DQ || op == X86_SSE_CVTTPD2DQ,
         .products = (imm >> 4) & 15, .outputs = imm & 15,
-        .predicate = imm & 7, .less = 1, .equal = 0x40,
+        .predicate = imm & 7, .less = 1, .equal = 0x40, .lhs = X86_SLOT_XMM(dst),
     };
     if (out->op == IR_SIMD_FMA) {
         out->scalar = (imm & X86_FMA_SCALAR) != 0;

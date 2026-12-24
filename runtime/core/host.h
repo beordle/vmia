@@ -63,6 +63,13 @@ typedef struct HostThread {
     // clock_nanosleep: core/task/clock.h) use it; without it, they wait on a blocker, as precise as
     // the host's condition variables.
     int (*sleep_until)(struct KernelTask *task, int64_t deadline_ns);
+    // Optional. The calling thread, which runs `task`, woke from a wait of the kernel's and the
+    // kernel looks again at what an interrupt (above) can be for, as Linux's recalc_sigpending
+    // takes TIF_SIGPENDING off when no signal is left for the thread: an interrupt that came
+    // before this call is answered, and the next host call the thread makes may sleep. One that
+    // comes after it ends that call as any does. A host whose interrupt is not remembered past
+    // the wait it ends needs none.
+    void (*interrupt_seen)(struct KernelTask *task);
 } HostThread;
 
 typedef enum {
@@ -192,8 +199,10 @@ typedef struct HostTask {
     int64_t (*set_tid_address)(struct KernelTask *task, uint64_t address);
     // arch_prctl(2), x86-64's.
     int64_t (*arch_prctl)(struct KernelTask *task, uint64_t code, uint64_t address);
-    // The thread pointer registers of `task` that a GuestContext does not hold, x86-64's FS and GS
-    // bases: read into `bases`, or set from them (core/task/ptrace.c).
+    // The thread pointer registers of `task` that a GuestContext does not hold: x86-64's FS and GS
+    // bases; TPIDR_EL0 (and 0); of an AArch32 program TPIDRRO_EL0 (and 0), its TPIDRURO (mrc p15, 0,
+    // Rt, c13, c0, 3). Read into `bases`, or set from them (core/task/ptrace.c, and AArch32's
+    // set_tls: core/syscall_aarch32.c).
     void (*thread_bases)(struct KernelTask *task, int set, uint64_t bases[2]);
     // IA-32's set_thread_area (`set`) and get_thread_area on the calling thread's TLS entries, the
     // descriptor copied in by core/ (core/syscall_ia32.c). Returns what the call returns. Optional.

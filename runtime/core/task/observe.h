@@ -54,7 +54,7 @@ static inline void kernel_observe_exit(KernelTask *task, uint32_t bits) {
 }
 
 static inline uint32_t kernel_observe_work(const KernelTask *task) {
-    return atomic_load_explicit(task->work, memory_order_relaxed);
+    return task && task->work ? atomic_load_explicit(task->work, memory_order_relaxed) : 0;
 }
 
 // Binds the thread to the word of its record (of its tid as it is now), or to its own when it has

@@ -8,6 +8,8 @@
 #include "arch/ir/emit_x86_64.h"
 #include "arch/ir/ir.h"
 #include "arch/ir/ir_interp.h"
+#include "arch/ir/ir_jit.h"
+#include "arch/ir/ir_ops.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
 #include "check.h"
@@ -56,6 +58,9 @@ typedef struct {
     uint64_t pc;
     unsigned char v[32];
     unsigned char scratch[32];
+    uint32_t f[8]; // flags: 0 or 1 each (xflag_guest)
+    uint64_t pad;
+    unsigned char q[4][16]; // vector registers the back end keeps in host registers (xvpin_guest)
 } XTestState;
 
 static uint64_t xtest_helper_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
@@ -315,6 +320,1057 @@ static void test_live_ir_x64(void) {
     }
 
     munmap(jit, jsz);
+}
+
+// ---- Integer instruction selection (refactor/56-host-emit.md, "整数指令选择") ------------------
+// Random blocks of mixed integer widths against the interpreter: operations on registers and on
+// immediates at the imm8/imm32 boundaries, shifts by constants and by values, conversions (the
+// register invariant: TRUNC and ZEXT that make no code), comparisons of every kind used as a value,
+// by a SELECT, by an EXIT_IF and by the block's branch (the compare made at its use), and, in the
+// JIT's form (ir_x64_emit_jit), guest loads and stores with values alive across them, some of which
+// fault, with PUTs the optimizer made cold in between.
+
+typedef struct {
+    unsigned char data[8192];
+    uint64_t ro_start;
+} XBigRam;
+
+static int xbig_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    XBigRam *ram = (XBigRam *)ctx;
+    if (size > sizeof(ram->data) || addr > sizeof(ram->data) - size) return IR_FAULT_MAPERR;
+    memcpy(out, ram->data + addr, size);
+    return 0;
+}
+
+static int xbig_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    XBigRam *ram = (XBigRam *)ctx;
+    if (size > sizeof(ram->data) || addr > sizeof(ram->data) - size) return IR_FAULT_MAPERR;
+    if (ram->ro_start && addr + size > ram->ro_start) return IR_FAULT_ACCERR;
+    memcpy(ram->data + addr, in, size);
+    return 0;
+}
+
+static void *xbig_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
+    XBigRam *ram = (XBigRam *)ctx;
+    (void)write;
+    *cow_split = 0;
+    return page_addr + 4096u <= sizeof(ram->data) ? ram->data + page_addr : NULL;
+}
+
+enum { XISEL_PLAIN, XISEL_FAST_CALLBACKS, XISEL_FAST_LINEAR, XISEL_FAST_PAGES };
+
+static IrJitFastCtx xisel_fast;
+static uint64_t xisel_blocks, xisel_faults, xisel_side_exits;
+
+// Runs `b` in the interpreter and as native code from the same state and memory; everything a
+// guest could see afterwards must be the same.
+static void diff_x64_isel(uint8_t *jit_page, size_t jit_sz, const IrBlock *b, const XTestState *init_st,
+                          const XBigRam *init_ram, int mode) {
+    static XBigRam ram_ref, ram_jit;
+    char why[256];
+    if (ir_check(b, why, sizeof(why)) != 0) {
+        fprintf(stderr, "ir_check failed: %s\n", why);
+        ir_print(b, stderr);
+        CHECK(0);
+        return;
+    }
+    XTestState st_ref = *init_st, st_jit = *init_st;
+    ram_ref = *init_ram;
+    ram_jit = *init_ram;
+    int linear = mode == XISEL_PLAIN || mode == XISEL_FAST_LINEAR;
+    IrMemory m_ref = {.ctx = &ram_ref, .delta = linear ? (uintptr_t)ram_ref.data : 0,
+                      .limit = linear ? sizeof(ram_ref.data) : 0, .read = xbig_read, .write = xbig_write};
+    IrMemory m_jit = {.ctx = &ram_jit, .delta = linear ? (uintptr_t)ram_jit.data : 0,
+                      .limit = linear ? sizeof(ram_jit.data) : 0, .read = xbig_read, .write = xbig_write};
+
+    IrInterp interp;
+    ir_interp_init(&interp);
+    IrExit ex_ref, ex_jit;
+    memset(&ex_ref, 0xaa, sizeof(ex_ref));
+    memset(&ex_jit, 0x55, sizeof(ex_jit));
+    CHECK_EQ(ir_interp_run(&interp, b, &st_ref, &m_ref, &ex_ref), 0);
+    ir_interp_destroy(&interp);
+
+    size_t nbytes = 0;
+    uint64_t *vals = (uint64_t *)calloc(b->nops ? 2u * b->nops : 2u, sizeof(uint64_t));
+    CHECK(vals != NULL);
+    if (mode == XISEL_PLAIN) {
+        CHECK_EQ(ir_x64_emit(b, jit_page, jit_sz, &nbytes), 0);
+        ((IrX64Fn)(uintptr_t)jit_page)(&st_jit, &m_jit, &ex_jit, vals);
+    } else {
+        CHECK_EQ(ir_x64_emit_jit(b, jit_page, jit_sz, &nbytes), 0);
+        memset(&xisel_fast, 0, sizeof(xisel_fast));
+        ir_jit_tlb_flush(&xisel_fast);
+        ir_jit_chain_flush(&xisel_fast);
+        xisel_fast.exit = &ex_jit;
+        xisel_fast.values = vals;
+        if (mode == XISEL_FAST_PAGES) {
+            xisel_fast.page_ctx = &ram_jit;
+            xisel_fast.page_host = xbig_page_host;
+        }
+        ((IrJitBlockFn)(uintptr_t)jit_page)(&st_jit, &m_jit, &ex_jit, vals, &xisel_fast);
+    }
+    free(vals);
+
+    int same = ex_jit.kind == ex_ref.kind && ex_jit.insn == ex_ref.insn && ex_jit.pc == ex_ref.pc &&
+               ex_jit.info == ex_ref.info && memcmp(&st_jit, &st_ref, sizeof(st_ref)) == 0 &&
+               memcmp(ram_jit.data, ram_ref.data, sizeof(ram_ref.data)) == 0;
+    if (ex_ref.kind == IR_EXIT_FAULT) same = same && ex_jit.fault == ex_ref.fault && ex_jit.write == ex_ref.write;
+    if (ex_ref.kind == IR_EXIT_TRAP) same = same && ex_jit.trap == ex_ref.trap;
+    if (!same) {
+        fprintf(stderr, "isel mismatch (mode %d): exit kind %u/%u insn %u/%u pc %llx/%llx info %llx/%llx\n", mode,
+                ex_jit.kind, ex_ref.kind, ex_jit.insn, ex_ref.insn, (unsigned long long)ex_jit.pc,
+                (unsigned long long)ex_ref.pc, (unsigned long long)ex_jit.info, (unsigned long long)ex_ref.info);
+        for (int r = 0; r < 8; ++r)
+            fprintf(stderr, "  r%d in %016llx jit %016llx ref %016llx\n", r, (unsigned long long)init_st->r[r],
+                    (unsigned long long)st_jit.r[r], (unsigned long long)st_ref.r[r]);
+        ir_print(b, stderr);
+    }
+    CHECK(same);
+    ++xisel_blocks;
+    if (ex_ref.kind == IR_EXIT_FAULT) ++xisel_faults;
+    if (ex_ref.kind == IR_EXIT_JUMP && ex_ref.pc >= 0x9000u && ex_ref.pc < 0xa000u) ++xisel_side_exits;
+}
+
+typedef struct {
+    IrBlock *b;
+    uint64_t *seed;
+    IrValue pool[96];
+    int np;
+    IrValue conds[32];
+    int nc;
+} XGen;
+
+static const IrType xgen_types[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+
+static uint64_t xgen_rand(XGen *g, uint64_t n) { return xorshift64(g->seed) % n; }
+
+// A constant at an edge of the immediate forms, or any.
+static uint64_t xgen_edge(XGen *g) {
+    static const uint64_t edges[] = {
+        0, 1, 2, 0x7f, 0x80, 0x81, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x10000,
+        0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, UINT64_C(0x100000000),
+        UINT64_C(0xffffffff7fffffff), UINT64_C(0xffffffff80000000), UINT64_C(0xffffffffffffff80),
+        UINT64_C(0xffffffffffffff7f), UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000), UINT64_MAX,
+        7, 8, 15, 16, 31, 32, 33, 63, 64,
+    };
+    uint64_t pick = xgen_rand(g, sizeof(edges) / sizeof(edges[0]) + 4u);
+    return pick < sizeof(edges) / sizeof(edges[0]) ? edges[pick] : xorshift64(g->seed);
+}
+
+static IrValue xgen_as(XGen *g, IrValue v, IrType to) {
+    IrType from = ir_value_type(g->b, v);
+    if (from == to) return v;
+    if (ir_type_bytes(to) < ir_type_bytes(from)) return ir_conv(g->b, IR_TRUNC, to, v);
+    return ir_conv(g->b, xgen_rand(g, 2) ? IR_SEXT : IR_ZEXT, to, v);
+}
+
+// An operand of type `ty`: a value of the pool (converted), now and then a constant.
+static IrValue xgen_operand(XGen *g, IrType ty, unsigned const_in) {
+    if (const_in && xgen_rand(g, const_in) == 0) return ir_const(g->b, ty, xgen_edge(g));
+    return xgen_as(g, g->pool[xgen_rand(g, (uint64_t)g->np)], ty);
+}
+
+static void xgen_push(XGen *g, IrValue v) {
+    if (g->np < (int)(sizeof(g->pool) / sizeof(g->pool[0]))) g->pool[g->np++] = v;
+    else g->pool[4 + xgen_rand(g, (uint64_t)g->np - 4u)] = v;
+}
+
+static IrValue xgen_cmp(XGen *g) {
+    static const IrOpcode cmp_ops[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+    IrType sty = xgen_types[xgen_rand(g, 4)];
+    IrValue c;
+    if (xgen_rand(g, 4) == 0) { // (x & y) == 0, != 0: a TEST where the comparison is deferred
+        IrType ty = xgen_rand(g, 2) ? IR_I32 : IR_I64;
+        IrValue x = xgen_operand(g, ty, 0);
+        IrValue m = ir_bin(g->b, IR_AND, x, xgen_operand(g, ty, 2));
+        if (xgen_rand(g, 6) == 0) xgen_push(g, m); // the AND has another use: no TEST
+        c = ir_cmp(g->b, xgen_rand(g, 2) ? IR_EQ : IR_NE, m, ir_const(g->b, ty, 0));
+    } else {
+        IrValue x = xgen_operand(g, sty, 8), y = xgen_operand(g, sty, 3);
+        c = ir_cmp(g->b, cmp_ops[xgen_rand(g, 6)], xgen_rand(g, 5) ? x : y, xgen_rand(g, 9) ? y : x);
+    }
+    if (g->nc < (int)(sizeof(g->conds) / sizeof(g->conds[0]))) g->conds[g->nc++] = c;
+    return c;
+}
+
+// A condition: a comparison made now, one made earlier (operations lie between it and its use), or
+// any i32.
+static IrValue xgen_cond(XGen *g) {
+    uint64_t pick = xgen_rand(g, 8);
+    if (pick < 4) return xgen_cmp(g);
+    if (pick < 7 && g->nc) return g->conds[xgen_rand(g, (uint64_t)g->nc)];
+    return xgen_operand(g, IR_I32, 0);
+}
+
+static void xgen_block(IrBlock *b, uint64_t *seed, int steps, int with_mem) {
+    static const IrOpcode bin_ops[] = {IR_ADD, IR_SUB, IR_MUL, IR_AND, IR_OR, IR_XOR, IR_ANDN};
+    static const IrOpcode shift_ops[] = {IR_SHL, IR_SHR, IR_SAR, IR_ROL, IR_ROR};
+    XGen gen = {.b = b, .seed = seed};
+    XGen *g = &gen;
+    uint64_t pc = 0x4000;
+    ir_begin_insn(b, pc);
+    for (int r = 0; r < 4; ++r) g->pool[g->np++] = ir_get(b, IR_I64, (uint32_t)(r * 8u));
+    for (int k = 0; k < steps; ++k) {
+        ir_begin_insn(b, pc += 4); // one exit point an instruction, before its PUT
+        IrType ty = xgen_types[xgen_rand(g, 4)];
+        uint64_t pick = xgen_rand(g, with_mem ? 20u : 16u);
+        if (pick < 5) {
+            IrValue x = xgen_operand(g, ty, 6);
+            IrValue y = xgen_rand(g, 8) == 0 ? x : xgen_operand(g, ty, 2);
+            xgen_push(g, ir_bin(b, bin_ops[xgen_rand(g, 7)], x, y));
+        } else if (pick < 7) {
+            IrType cty = xgen_types[xgen_rand(g, 4)];
+            xgen_push(g, ir_bin(b, shift_ops[xgen_rand(g, 5)], xgen_operand(g, ty, 8), xgen_operand(g, cty, 2)));
+        } else if (pick == 7) {
+            xgen_push(g, ir_un(b, xgen_rand(g, 2) ? IR_NOT : IR_NEG, xgen_operand(g, ty, 8)));
+        } else if (pick == 8) {
+            xgen_push(g, xgen_operand(g, ty, 0)); // a conversion kept for its own sake
+        } else if (pick == 9) {
+            xgen_push(g, xgen_cmp(g)); // a comparison as a value
+        } else if (pick < 12) {
+            IrValue c = xgen_cond(g);
+            IrValue x = xgen_operand(g, ty, 5), y = xgen_operand(g, ty, 5);
+            xgen_push(g, ir_select(b, c, x, y));
+        } else if (pick < 14) {
+            IrValue c = xgen_cond(g);
+            if (xgen_rand(g, 6) == 0) ir_exit_if(b, c, IR_TRAP_DIVIDE, 0x77u + (uint64_t)k);
+            else ir_exit_if(b, c, IR_TRAP_NONE, 0x9000u + (uint64_t)k * 4u);
+        } else if (pick < 16) {
+            // A PUT that a later one overwrites: cold once optimized, applied when the block leaves early.
+            IrValue v = g->pool[xgen_rand(g, (uint64_t)g->np)];
+            ir_put(b, (uint32_t)((4 + xgen_rand(g, 4)) * 8u), v);
+        } else {
+            // Guest memory: mostly inside the RAM, sometimes past its end (a fault).
+            IrValue base = xgen_operand(g, IR_I64, 0);
+            uint64_t mask = xgen_rand(g, 12) == 0 ? 0x3fffu : 0x1fffu;
+            IrValue addr = ir_bin(b, IR_AND, base, ir_const(b, IR_I64, mask));
+            if (xgen_rand(g, 2)) addr = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, xgen_rand(g, 64)));
+            if (pick < 18) xgen_push(g, ir_load(b, ty, addr, 0));
+            else ir_store(b, addr, xgen_operand(g, ty, 4), 0);
+        }
+    }
+    ir_begin_insn(b, pc += 4);
+    for (int r = 0; r < 4; ++r) ir_put(b, (uint32_t)((4 + r) * 8u), g->pool[xgen_rand(g, (uint64_t)g->np)]);
+    ir_begin_insn(b, pc += 4);
+    if (xgen_rand(g, 4) == 0) ir_term_jump(b, 0x8000);
+    else ir_term_branch(b, xgen_cond(g), 0x8000, 0x8800);
+}
+
+static void xisel_state(XTestState *st, uint64_t *seed) {
+    memset(st, 0, sizeof(*st));
+    for (int r = 0; r < 8; ++r) {
+        uint64_t pick = xorshift64(seed) % 4u;
+        st->r[r] = pick == 0 ? xorshift64(seed) & 0xffu : pick == 1 ? (uint64_t)(int64_t)(int32_t)xorshift64(seed)
+                                                                    : xorshift64(seed);
+    }
+}
+
+static void test_x64_isel(void) {
+    size_t jsz = 1u << 20;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+    static XBigRam ram;
+    uint64_t seed = UINT64_C(0x6973656c2d783634);
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+
+    // 1. Random blocks: both emitters, with and without the optimizer (which marks PUTs cold).
+    for (int iter = 0; iter < 6000; ++iter) {
+        int mode = iter % 4;
+        IrBlock b;
+        ir_block_init(&b, &xtest_guest);
+        xgen_block(&b, &seed, 6 + (int)(xorshift64(&seed) % 40u), mode != XISEL_PLAIN);
+        if ((iter / 4) & 1) ir_optimize(&b);
+        ram.ro_start = mode == XISEL_FAST_CALLBACKS ? 6000u : 0u;
+        for (int run = 0; run < 3; ++run) {
+            XTestState st;
+            xisel_state(&st, &seed);
+            diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 2. Every comparison of every width at its edges, as a value, a SELECT's condition, an
+    //    EXIT_IF's and the branch's, with an operation between the comparison and each use.
+    static const IrOpcode cmp_ops[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+    static const uint64_t edge[] = {0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000,
+                                    0xffffffff, UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+                                    UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (unsigned t = 0; t < 4; ++t) {
+        for (unsigned c = 0; c < 6; ++c) {
+            for (unsigned form = 0; form < 5; ++form) { // reg/reg, reg/imm, imm/reg, same operand, AND then 0
+                IrType ty = xgen_types[t];
+                IrBlock b;
+                ir_block_init(&b, &xtest_guest);
+                ir_begin_insn(&b, 0x4000);
+                IrValue x = ir_get(&b, IR_I64, 0), y = ir_get(&b, IR_I64, 8);
+                if (ty != IR_I64) {
+                    x = ir_conv(&b, IR_TRUNC, ty, x);
+                    y = ir_conv(&b, IR_TRUNC, ty, y);
+                }
+                IrValue k = ir_const(&b, ty, edge[(t * 7u + c * 3u + form) % 15u]);
+                IrValue cv;
+                if (form == 4) {
+                    IrType wty = ty == IR_I64 ? IR_I64 : IR_I32;
+                    IrValue wx = ty == wty ? x : ir_conv(&b, IR_ZEXT, wty, x), wy = ty == wty ? y : ir_conv(&b, IR_SEXT, wty, y);
+                    cv = ir_cmp(&b, cmp_ops[c], ir_bin(&b, IR_AND, wx, (c & 1) ? wy : ir_const(&b, wty, 0x80u)),
+                                ir_const(&b, wty, 0));
+                } else {
+                    cv = ir_cmp(&b, cmp_ops[c], form == 2 ? k : x, form == 1 ? k : form == 3 ? x : y);
+                }
+                IrValue between = ir_bin(&b, IR_SUB, ir_get(&b, IR_I64, 16), ir_get(&b, IR_I64, 24)); // sets flags
+                IrValue sel = ir_select(&b, cv, ir_get(&b, IR_I64, 16), between);
+                ir_begin_insn(&b, 0x4004);
+                ir_exit_if(&b, cv, IR_TRAP_NONE, 0x9000);
+                ir_put(&b, 32, sel);
+                if (c & 1) ir_put(&b, 40, cv); // the 0/1 itself: not deferred
+                ir_begin_insn(&b, 0x4008);
+                ir_term_branch(&b, cv, 0x8000, 0x8800);
+                for (unsigned i = 0; i < 15; ++i) {
+                    for (unsigned j = 0; j < 15; ++j) {
+                        XTestState st;
+                        memset(&st, 0, sizeof(st));
+                        st.r[0] = edge[i];
+                        st.r[1] = edge[j];
+                        st.r[2] = 0x1111;
+                        st.r[3] = 0x2222 + i;
+                        diff_x64_isel(jit, jsz, &b, &st, &ram, (i + j) & 1 ? XISEL_FAST_LINEAR : XISEL_PLAIN);
+                    }
+                }
+                ir_block_destroy(&b);
+            }
+        }
+    }
+
+    // 3. Values in every pool register alive across a load whose slow path calls C (no extent, no
+    //    TLB: every access), then across one that faults: the registers come back, and the state at
+    //    the fault is the one before the faulting instruction.
+    for (int faulting = 0; faulting <= 1; ++faulting) {
+        IrBlock b;
+        ir_block_init(&b, &xtest_guest);
+        ir_begin_insn(&b, 0x4000);
+        IrValue live[8];
+        for (int r = 0; r < 8; ++r)
+            live[r] = ir_bin(&b, IR_ADD, ir_get(&b, IR_I64, (uint32_t)((r & 3) * 8)), ir_const(&b, IR_I64, 0x101u * (uint64_t)(r + 1)));
+        ir_put(&b, 32, live[0]); // cold after ir_optimize: insn 2 overwrites it
+        ir_begin_insn(&b, 0x4004);
+        IrValue ld = ir_load(&b, IR_I32, ir_get(&b, IR_I64, 0), 0);
+        ir_store(&b, ir_bin(&b, IR_ADD, ir_get(&b, IR_I64, 8), ir_const(&b, IR_I64, 8)), live[3], 0);
+        ir_begin_insn(&b, 0x4008);
+        IrValue sum = ir_conv(&b, IR_ZEXT, IR_I64, ld);
+        for (int r = 0; r < 8; ++r) sum = ir_bin(&b, IR_XOR, ir_bin(&b, IR_ADD, sum, live[r]), ir_const(&b, IR_I64, (uint64_t)r));
+        ir_put(&b, 32, sum);
+        ir_term_jump(&b, 0x8000);
+        ir_optimize(&b);
+        XTestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 64;
+        st.r[1] = faulting ? sizeof(ram.data) - 4u : 128;
+        st.r[2] = UINT64_C(0x0123456789abcdef);
+        st.r[3] = UINT64_C(0xfedcba9876543210);
+        ram.ro_start = 0;
+        uint64_t before = xisel_faults;
+        for (int mode = XISEL_FAST_CALLBACKS; mode <= XISEL_FAST_PAGES; ++mode) diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+        CHECK_EQ(xisel_faults - before, faulting ? 3u : 0u);
+        ir_block_destroy(&b);
+    }
+
+    // The random blocks reached what they are for.
+    CHECK(xisel_blocks > 20000u);
+    CHECK(xisel_faults > 200u);
+    CHECK(xisel_side_exits > 500u);
+    munmap(jit, jsz);
+}
+
+// ---- Flags (refactor/56-host-emit.md, "条件标志") ------------------------------------------------
+// A guest whose flags are slots of 0 or 1 (IrGuest.flags_bool), as AArch64's and AArch32's N, Z, C
+// and V are: the back end writes a comparison there with a SETcc to the slot's byte, takes the flags
+// of the ADD, SUB or logical instruction that made a result for the comparisons that follow it, and
+// makes one CMP or TEST serve several of them. Against the interpreter: every comparison (the new
+// IR_ADDV and IR_SUBV among them) of the operands, of them exchanged and of the result with zero,
+// written to flag slots, read back, inverted, selected on, left on and branched on, with operations
+// that keep the host's flags and operations that do not in between, some of which fault.
+
+static const IrGuest xflag_guest = {
+    .name = "xflag", .state_size = sizeof(XTestState),
+    .pc_offset = (uint32_t)offsetof(XTestState, pc),
+    .scratch_offset = (uint32_t)offsetof(XTestState, scratch),
+    .scratch_size = sizeof(((XTestState *)0)->scratch),
+    .flags_offset = (uint32_t)offsetof(XTestState, f),
+    .flags_size = sizeof(((XTestState *)0)->f),
+    .flags_bool = 1,
+    .helpers = xtest_helpers, .helper_count = 1,
+};
+
+// The same with vector registers the back end keeps in host registers (section 4 of test_x64_flags).
+static const IrGuest xflagpin_guest = {
+    .name = "xflagpin", .state_size = sizeof(XTestState),
+    .pc_offset = (uint32_t)offsetof(XTestState, pc),
+    .scratch_offset = (uint32_t)offsetof(XTestState, scratch),
+    .scratch_size = sizeof(((XTestState *)0)->scratch),
+    .flags_offset = (uint32_t)offsetof(XTestState, f),
+    .flags_size = sizeof(((XTestState *)0)->f),
+    .flags_bool = 1,
+    .vpinned_offsets = {(uint16_t)offsetof(XTestState, q[0]), (uint16_t)offsetof(XTestState, q[1]),
+                        (uint16_t)offsetof(XTestState, q[2]), (uint16_t)offsetof(XTestState, q[3])},
+    .vpinned_count = 4,
+    .helpers = xtest_helpers, .helper_count = 1,
+};
+
+enum { XFLAG_CMPS = 8 };
+static const IrOpcode xflag_cmps[XFLAG_CMPS] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES, IR_ADDV, IR_SUBV};
+
+static uint32_t xflag_slot(unsigned j) { return (uint32_t)(offsetof(XTestState, f) + 4u * (j & 7u)); }
+
+// Comparison `op` of pair `pair` of (a, b, res, 0): the operands, exchanged, the result with zero
+// either way round, the result with an operand either way round.
+static IrValue xflag_cmp(IrBlock *b, unsigned op, unsigned pair, IrValue x, IrValue y, IrValue res) {
+    IrValue zero = ir_const(b, ir_value_type(b, x), 0);
+    IrValue l, r;
+    switch (pair % 8u) {
+    case 0: l = x, r = y; break;
+    case 1: l = y, r = x; break;
+    case 2: l = res, r = zero; break;
+    case 3: l = zero, r = res; break;
+    case 4: l = res, r = x; break;
+    case 5: l = x, r = res; break;
+    case 6: l = res, r = y; break;
+    default: l = y, r = res; break;
+    }
+    return ir_cmp(b, xflag_cmps[op % XFLAG_CMPS], l, r);
+}
+
+typedef struct {
+    IrBlock *b;
+    uint64_t *seed;
+    IrValue ints[48];
+    int ni;
+    IrValue bools[48];
+    int nb;
+} XFlagGen;
+
+static uint64_t xflag_rand(XFlagGen *g, uint64_t n) { return xorshift64(g->seed) % n; }
+static IrValue xflag_bool(XFlagGen *g) { return g->bools[xflag_rand(g, (uint64_t)g->nb)]; }
+static void xflag_push_bool(XFlagGen *g, IrValue v) {
+    if (g->nb < 48) g->bools[g->nb++] = v;
+    else g->bools[xflag_rand(g, 48)] = v;
+}
+static IrValue xflag_int(XFlagGen *g, IrType ty, unsigned const_in) {
+    static const uint64_t edges[] = {0, 1, 2, 0x7f, 0x80, 0x7fffffff, 0x80000000, 0xffffffff,
+                                     UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000), UINT64_MAX};
+    if (const_in && xflag_rand(g, const_in) == 0) return ir_const(g->b, ty, edges[xflag_rand(g, 11)]);
+    IrValue v = g->ints[xflag_rand(g, (uint64_t)g->ni)];
+    IrType from = ir_value_type(g->b, v);
+    if (from == ty) return v;
+    return ty == IR_I32 ? ir_conv(g->b, IR_TRUNC, ty, v) : ir_conv(g->b, xflag_rand(g, 2) ? IR_SEXT : IR_ZEXT, ty, v);
+}
+static void xflag_push_int(XFlagGen *g, IrValue v) {
+    if (g->ni < 48) g->ints[g->ni++] = v;
+    else g->ints[4 + xflag_rand(g, 44)] = v;
+}
+
+static void xflag_block(IrBlock *b, uint64_t *seed, int steps, int with_mem) {
+    static const IrOpcode makers[] = {IR_SUB, IR_SUB, IR_SUB, IR_ADD, IR_ADD, IR_AND, IR_OR, IR_XOR};
+    XFlagGen gen = {.b = b, .seed = seed};
+    XFlagGen *g = &gen;
+    uint64_t pc = 0x4000;
+    ir_begin_insn(b, pc);
+    for (int r = 0; r < 4; ++r) g->ints[g->ni++] = ir_get(b, IR_I64, (uint32_t)(r * 8u));
+    for (unsigned j = 0; j < 4; ++j) g->bools[g->nb++] = ir_get(b, IR_I32, xflag_slot(j));
+    for (int k = 0; k < steps; ++k) {
+        ir_begin_insn(b, pc += 4);
+        uint64_t pick = xflag_rand(g, with_mem ? 16u : 14u);
+        if (pick < 6) {
+            // A flag-setting instruction: the result (used later or not), then some of its flags.
+            IrType ty = xflag_rand(g, 2) ? IR_I32 : IR_I64;
+            IrValue x = xflag_int(g, ty, 8), y = xflag_rand(g, 10) == 0 ? x : xflag_int(g, ty, 3);
+            IrValue res = ir_bin(b, makers[xflag_rand(g, 8)], x, y);
+            unsigned n = 1u + (unsigned)xflag_rand(g, 5);
+            IrValue flags[5];
+            for (unsigned f = 0; f < n; ++f) flags[f] = xflag_cmp(b, (unsigned)xflag_rand(g, 8), (unsigned)xflag_rand(g, 8), x, y, res);
+            if (xflag_rand(g, 3) == 0) ir_put(b, (uint32_t)((4 + xflag_rand(g, 4)) * 8u), xflag_int(g, IR_I64, 0)); // keeps the flags
+            for (unsigned f = 0; f < n; ++f) {
+                if (xflag_rand(g, 4)) ir_put(b, xflag_slot((unsigned)xflag_rand(g, 8)), flags[f]);
+                if (xflag_rand(g, 2)) xflag_push_bool(g, flags[f]);
+            }
+            if (xflag_rand(g, 2)) xflag_push_int(g, res);
+        } else if (pick < 8) {
+            // What a front end makes of conditions: inverted, combined, compared, selected.
+            IrValue x = xflag_bool(g), y = xflag_bool(g), v;
+            switch (xflag_rand(g, 6)) {
+            case 0: v = ir_bin(b, IR_XOR, x, ir_const(b, IR_I32, 1)); break;
+            case 1: v = ir_cmp(b, IR_EQ, x, ir_const(b, IR_I32, 0)); break;
+            case 2: v = ir_cmp(b, IR_NE, x, ir_const(b, IR_I32, 0)); break;
+            case 3: v = ir_bin(b, xflag_rand(g, 2) ? IR_AND : IR_OR, x, y); break;
+            case 4: v = ir_cmp(b, IR_EQ, x, y); break;
+            default: v = ir_select(b, xflag_bool(g), x, y); break;
+            }
+            xflag_push_bool(g, v);
+            if (xflag_rand(g, 2)) ir_put(b, xflag_slot((unsigned)xflag_rand(g, 8)), v);
+        } else if (pick == 8) {
+            xflag_push_bool(g, ir_get(b, IR_I32, xflag_slot((unsigned)xflag_rand(g, 8))));
+        } else if (pick < 11) {
+            IrType ty = xflag_rand(g, 2) ? IR_I32 : IR_I64;
+            xflag_push_int(g, ir_select(b, xflag_bool(g), xflag_int(g, ty, 5), xflag_int(g, ty, 5)));
+        } else if (pick < 13) {
+            if (xflag_rand(g, 6) == 0) ir_exit_if(b, xflag_bool(g), IR_TRAP_DIVIDE, 0x77u + (uint64_t)k);
+            else ir_exit_if(b, xflag_bool(g), IR_TRAP_NONE, 0x9000u + (uint64_t)k * 4u);
+        } else if (pick == 13) {
+            ir_put(b, xflag_slot((unsigned)xflag_rand(g, 8)), xflag_rand(g, 3) ? xflag_bool(g) : ir_const(b, IR_I32, xflag_rand(g, 2)));
+        } else {
+            IrValue addr = ir_bin(b, IR_AND, xflag_int(g, IR_I64, 0), ir_const(b, IR_I64, xflag_rand(g, 10) == 0 ? 0x3fffu : 0x1fffu));
+            if (pick == 14) xflag_push_int(g, ir_load(b, IR_I64, addr, 0));
+            else ir_store(b, addr, xflag_int(g, IR_I32, 4), 0);
+        }
+    }
+    ir_begin_insn(b, pc += 4);
+    for (int r = 0; r < 4; ++r) ir_put(b, (uint32_t)((4 + r) * 8u), xflag_int(g, IR_I64, 0));
+    ir_begin_insn(b, pc += 4);
+    if (xflag_rand(g, 5) == 0) ir_term_jump(b, 0x8000);
+    else ir_term_branch(b, xflag_bool(g), 0x8000, 0x8800);
+}
+
+static void test_x64_flags(void) {
+    size_t jsz = 1u << 20;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+    static XBigRam ram;
+    uint64_t seed = UINT64_C(0x666c6167732d7836);
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+    static const uint64_t edge[] = {0, 1, 2, 0x7f, 0x80, 0xff, 0x7ffffffe, 0x7fffffff, 0x80000000, 0x80000001,
+                                    0xfffffffe, 0xffffffff, UINT64_C(0x100000000), UINT64_C(0x7ffffffffffffffe),
+                                    UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000),
+                                    UINT64_C(0x8000000000000001), UINT64_MAX - 1u, UINT64_MAX};
+    enum { NEDGE = sizeof(edge) / sizeof(edge[0]) };
+
+    // 0. What IR_ADDV and IR_SUBV are, against the compiler's own overflow checks.
+    for (unsigned i = 0; i < NEDGE; ++i) {
+        for (unsigned j = 0; j < NEDGE; ++j) {
+            int32_t r32;
+            int64_t r64;
+            CHECK_EQ(ir_op_addv(IR_I32, (uint32_t)edge[i], (uint32_t)edge[j]),
+                     (uint64_t)__builtin_add_overflow((int32_t)edge[i], (int32_t)edge[j], &r32));
+            CHECK_EQ(ir_op_subv(IR_I32, (uint32_t)edge[i], (uint32_t)edge[j]),
+                     (uint64_t)__builtin_sub_overflow((int32_t)edge[i], (int32_t)edge[j], &r32));
+            CHECK_EQ(ir_op_addv(IR_I64, edge[i], edge[j]),
+                     (uint64_t)__builtin_add_overflow((int64_t)edge[i], (int64_t)edge[j], &r64));
+            CHECK_EQ(ir_op_subv(IR_I64, edge[i], edge[j]),
+                     (uint64_t)__builtin_sub_overflow((int64_t)edge[i], (int64_t)edge[j], &r64));
+        }
+    }
+
+    // 1. Random blocks, both emitters, with and without the optimizer.
+    uint64_t blocks0 = xisel_blocks, faults0 = xisel_faults, exits0 = xisel_side_exits;
+    for (int iter = 0; iter < 6000; ++iter) {
+        int mode = iter % 4;
+        IrBlock b;
+        ir_block_init(&b, &xflag_guest);
+        xflag_block(&b, &seed, 4 + (int)(xorshift64(&seed) % 28u), mode != XISEL_PLAIN);
+        if ((iter / 4) & 1) ir_optimize(&b);
+        ram.ro_start = mode == XISEL_FAST_CALLBACKS ? 6000u : 0u;
+        for (int run = 0; run < 3; ++run) {
+            XTestState st;
+            xisel_state(&st, &seed);
+            for (unsigned j = 0; j < 8; ++j) st.f[j] = (uint32_t)(xorshift64(&seed) & 1u);
+            diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+        }
+        ir_block_destroy(&b);
+    }
+    CHECK(xisel_blocks - blocks0 == 18000u);
+    CHECK(xisel_faults - faults0 > 100u);
+    CHECK(xisel_side_exits - exits0 > 500u);
+
+    // 2. Every comparison of every pair, at the edges of carry and overflow, in the shapes the ARM
+    //    front ends make: the instruction's result and four flags written to their slots, a fifth
+    //    comparison that a SELECT, an EXIT_IF and the branch take, the result kept or not, the
+    //    second operand a register, a constant or the first; with nothing, a move, or an operation
+    //    that changes the host's flags between the flags' writes and the uses.
+    for (unsigned width = 0; width < 2; ++width) {
+        for (unsigned maker = 0; maker < 3; ++maker) { // SUB, ADD, AND
+            for (unsigned form = 0; form < 12; ++form) {
+                for (unsigned first = 0; first < 64; first += 5) {
+                    IrType ty = width ? IR_I64 : IR_I32;
+                    IrBlock b;
+                    ir_block_init(&b, &xflag_guest);
+                    ir_begin_insn(&b, 0x4000);
+                    IrValue x = ir_get(&b, IR_I64, 0), y = ir_get(&b, IR_I64, 8);
+                    if (!width) x = ir_conv(&b, IR_TRUNC, ty, x), y = ir_conv(&b, IR_TRUNC, ty, y);
+                    if (form % 4u == 1) y = ir_const(&b, ty, edge[(first + form) % NEDGE]);
+                    if (form % 4u == 2) x = ir_const(&b, ty, edge[(first + form) % NEDGE]);
+                    if (form % 4u == 3) y = x;
+                    IrValue res = ir_bin(&b, maker == 0 ? IR_SUB : maker == 1 ? IR_ADD : IR_AND, x, y);
+                    IrValue fl[5];
+                    for (unsigned f = 0; f < 5; ++f) fl[f] = xflag_cmp(&b, (first + f * 3u) % 8u, (first / 8u + f) % 8u, x, y, res);
+                    for (unsigned f = 0; f < 4; ++f) ir_put(&b, xflag_slot(f), fl[(f + first) % 4u]);
+                    if (form >= 4) ir_put(&b, 32, width ? res : ir_conv(&b, IR_ZEXT, IR_I64, res)); // the result is kept
+                    IrValue other = ir_get(&b, IR_I64, 16);
+                    if (form >= 8) other = ir_bin(&b, IR_ADD, other, ir_get(&b, IR_I64, 24)); // the host's flags go
+                    ir_put(&b, 40, ir_select(&b, fl[4], other, ir_get(&b, IR_I64, 24)));
+                    ir_begin_insn(&b, 0x4004);
+                    ir_exit_if(&b, ir_bin(&b, IR_XOR, fl[first % 4u], ir_const(&b, IR_I32, 1)), IR_TRAP_NONE, 0x9000);
+                    ir_put(&b, xflag_slot(4), ir_get(&b, IR_I32, xflag_slot(first % 4u))); // a flag read back
+                    ir_begin_insn(&b, 0x4008);
+                    ir_term_branch(&b, fl[4], 0x8000, 0x8800);
+                    if (first & 1) ir_optimize(&b);
+                    for (unsigned i = 0; i < NEDGE; ++i) {
+                        for (unsigned j = 0; j < NEDGE; ++j) {
+                            XTestState st;
+                            memset(&st, 0, sizeof(st));
+                            st.r[0] = edge[i];
+                            st.r[1] = edge[j];
+                            st.r[2] = 0x1111;
+                            st.r[3] = 0x2222 + i;
+                            for (unsigned k = 0; k < 8; ++k) st.f[k] = (i + j + k) & 1u;
+                            diff_x64_isel(jit, jsz, &b, &st, &ram, (i + j) & 1 ? XISEL_FAST_LINEAR : XISEL_PLAIN);
+                        }
+                    }
+                    ir_block_destroy(&b);
+                }
+            }
+        }
+    }
+
+    // 3. A fault between a flag's write and the next: the flags the faulting instruction's
+    //    predecessors wrote are in the state, the cold ones (overwritten later in the block) too.
+    for (int faulting = 0; faulting <= 1; ++faulting) {
+        IrBlock b;
+        ir_block_init(&b, &xflag_guest);
+        ir_begin_insn(&b, 0x4000);
+        IrValue x = ir_get(&b, IR_I64, 16), y = ir_get(&b, IR_I64, 24);
+        IrValue d = ir_bin(&b, IR_SUB, x, y);
+        ir_put(&b, xflag_slot(0), ir_cmp(&b, IR_LTS, d, ir_const(&b, IR_I64, 0)));
+        ir_put(&b, xflag_slot(1), ir_cmp(&b, IR_EQ, d, ir_const(&b, IR_I64, 0)));
+        ir_put(&b, xflag_slot(2), ir_cmp(&b, IR_LEU, y, x));
+        ir_put(&b, xflag_slot(3), ir_cmp(&b, IR_SUBV, x, y));
+        ir_begin_insn(&b, 0x4004);
+        IrValue ld = ir_load(&b, IR_I64, ir_get(&b, IR_I64, 8), 0);
+        ir_begin_insn(&b, 0x4008);
+        IrValue s = ir_bin(&b, IR_ADD, ld, x);
+        ir_put(&b, xflag_slot(0), ir_cmp(&b, IR_LTS, s, ir_const(&b, IR_I64, 0)));
+        ir_put(&b, xflag_slot(1), ir_cmp(&b, IR_EQ, s, ir_const(&b, IR_I64, 0)));
+        ir_put(&b, xflag_slot(2), ir_cmp(&b, IR_LTU, s, ld));
+        ir_put(&b, xflag_slot(3), ir_cmp(&b, IR_ADDV, ld, x));
+        ir_put(&b, 32, s);
+        ir_term_branch(&b, ir_cmp(&b, IR_LTU, x, y), 0x8000, 0x8800);
+        ir_optimize(&b);
+        unsigned cold = 0;
+        for (uint32_t i = 0; i < b.nops; ++i) cold += b.ops[i].op == IR_PUT && (b.ops[i].flags & IR_OP_COLD);
+        CHECK_EQ(cold, 4u);
+        for (unsigned i = 0; i < NEDGE; ++i) {
+            for (unsigned j = 0; j < NEDGE; ++j) {
+                XTestState st;
+                memset(&st, 0, sizeof(st));
+                st.r[1] = faulting ? sizeof(ram.data) - 4u : 128;
+                st.r[2] = edge[i];
+                st.r[3] = edge[j];
+                for (unsigned k = 0; k < 8; ++k) st.f[k] = (i + k) & 1u;
+                ram.ro_start = 0;
+                uint64_t before = xisel_faults;
+                for (int mode = XISEL_FAST_CALLBACKS; mode <= XISEL_FAST_PAGES; ++mode) diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+                CHECK_EQ(xisel_faults - before, faulting ? 3u : 0u);
+            }
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 4. A PUT between a comparison's flag writes and its uses, of each kind the emitter says keeps
+    //    the host's flags: a constant (zero among them: no XOR may make it) or a register, to a
+    //    general register's slot, to a flag's, and to the halves and the low quarter of a vector
+    //    register kept in a host register (a scalar result: the value low, zero high).
+    for (unsigned width = 0; width < 2; ++width) {
+        for (unsigned kind = 0; kind < 9; ++kind) {
+            for (unsigned src = 0; src < 5; ++src) {
+                static const uint64_t consts[4] = {0, 1, UINT64_C(0x123456789a), UINT64_MAX};
+                const uint32_t q1 = (uint32_t)offsetof(XTestState, q[1]);
+                IrType ty = width ? IR_I64 : IR_I32;
+                IrBlock b;
+                ir_block_init(&b, &xflagpin_guest);
+                ir_begin_insn(&b, 0x4000);
+                IrValue x = ir_get(&b, IR_I64, 0), y = ir_get(&b, IR_I64, 8);
+                IrValue v64 = src < 4 ? ir_const(&b, IR_I64, consts[src]) : ir_get(&b, IR_I64, 16);
+                IrValue v32 = src < 4 ? ir_const(&b, IR_I32, consts[src]) : ir_conv(&b, IR_TRUNC, IR_I32, v64);
+                IrValue zero = ir_const(&b, IR_I64, 0);
+                if (!width) x = ir_conv(&b, IR_TRUNC, ty, x), y = ir_conv(&b, IR_TRUNC, ty, y);
+                if (kind & 1u) y = ir_const(&b, ty, 0x45);
+                IrValue res = ir_bin(&b, IR_SUB, x, y);
+                ir_put(&b, xflag_slot(0), ir_cmp(&b, IR_LTS, res, ir_const(&b, ty, 0)));
+                ir_put(&b, xflag_slot(1), ir_cmp(&b, IR_EQ, res, ir_const(&b, ty, 0)));
+                ir_put(&b, xflag_slot(2), ir_cmp(&b, IR_LEU, y, x));
+                ir_put(&b, xflag_slot(3), ir_cmp(&b, IR_SUBV, x, y));
+                ir_begin_insn(&b, 0x4004);
+                switch (kind) {
+                case 0: case 1: ir_put(&b, q1, v64), ir_put(&b, q1 + 8u, zero); break; // a scalar result
+                case 2: ir_put(&b, q1, v64); break;
+                case 3: ir_put(&b, q1 + 8u, v64); break;
+                case 4: ir_put(&b, q1, v32); break;
+                case 5: ir_put(&b, q1 + 8u, zero), ir_put(&b, q1, v64); break;
+                case 6: ir_put(&b, 48, v64); break;
+                case 7: ir_put(&b, xflag_slot(5), ir_bin(&b, IR_AND, v32, ir_const(&b, IR_I32, 1))); break;
+                default: ir_put(&b, q1 + 4u, v32); break; // not on the register: through the state
+                }
+                ir_begin_insn(&b, 0x4008);
+                IrValue lo = ir_cmp(&b, IR_LTU, x, y);
+                ir_put(&b, 40, ir_select(&b, lo, ir_get(&b, IR_I64, 0), ir_get(&b, IR_I64, 24)));
+                ir_term_branch(&b, lo, 0x8000, 0x8800);
+                if (src & 1u) ir_optimize(&b);
+                for (unsigned i = 0; i < NEDGE; ++i) {
+                    XTestState st;
+                    xisel_state(&st, &seed);
+                    st.r[0] = edge[i];
+                    st.r[1] = edge[(i * 7u + kind) % NEDGE];
+                    for (unsigned k = 0; k < 8; ++k) st.f[k] = (i + k) & 1u;
+                    ram.ro_start = 0;
+                    for (int mode = 0; mode < 4; ++mode) diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+                    st.r[1] = 0x45;
+                    diff_x64_isel(jit, jsz, &b, &st, &ram, XISEL_FAST_LINEAR);
+                }
+                ir_block_destroy(&b);
+            }
+        }
+    }
+    munmap(jit, jsz);
+}
+
+// ---- Parts of pinned vector registers (refactor/56-host-emit.md, "钉住的向量寄存器的部分读写") ----
+// A guest whose vector registers the back end keeps in host registers for the block
+// (IrGuest.vpinned_offsets): integers of every width written to and read from any bytes of them
+// (a scalar result's two writes, the value to the low half and zero to the high one, with and
+// without a constant between them, alone and in the other order; the halves and quarters; bytes
+// across two registers), between whole registers read, combined and written, helper calls that
+// read the state, accesses that fault and early exits. Against the interpreter, which has only
+// the state.
+
+static const IrGuest xvpin_guest = {
+    .name = "xvpin", .state_size = sizeof(XTestState),
+    .pc_offset = (uint32_t)offsetof(XTestState, pc),
+    .scratch_offset = (uint32_t)offsetof(XTestState, scratch),
+    .scratch_size = sizeof(((XTestState *)0)->scratch),
+    .vpinned_offsets = {(uint16_t)offsetof(XTestState, q[0]), (uint16_t)offsetof(XTestState, q[1]),
+                        (uint16_t)offsetof(XTestState, q[2]), (uint16_t)offsetof(XTestState, q[3])},
+    .vpinned_count = 4,
+    .helpers = xtest_helpers, .helper_count = 1,
+};
+
+static void xvpin_block(IrBlock *b, uint64_t *seed, int steps, int with_mem) {
+    static const IrType widths[4] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    const uint32_t q0 = (uint32_t)offsetof(XTestState, q);
+    XFlagGen gen = {.b = b, .seed = seed};
+    XFlagGen *g = &gen;
+    uint64_t pc = 0x4000;
+    ir_begin_insn(b, pc);
+    for (int r = 0; r < 4; ++r) g->ints[g->ni++] = ir_get(b, IR_I64, (uint32_t)(r * 8u));
+    for (int k = 0; k < steps; ++k) {
+        ir_begin_insn(b, pc += 4);
+        uint64_t pick = xflag_rand(g, with_mem ? 20u : 17u);
+        uint32_t reg = q0 + 16u * (uint32_t)xflag_rand(g, 4);
+        if (pick < 4) {
+            // A scalar result: the value to the low half, zero to the high one.
+            IrValue v = xflag_int(g, IR_I64, 6);
+            unsigned how = (unsigned)xflag_rand(g, 8);
+            if (how == 0) {
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+                ir_put(b, reg, v);
+            } else if (how == 1) {
+                ir_put(b, reg, v);
+            } else if (how == 2) {
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            } else if (how == 3) {
+                ir_put(b, reg, v);
+                ir_put(b, reg + 8u, xflag_int(g, IR_I64, 4));
+            } else if (how == 4) {
+                ir_put(b, reg, v);
+                ir_put(b, 32, xflag_int(g, IR_I64, 0)); // not a constant between: two instructions
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            } else {
+                ir_put(b, reg, v);
+                ir_put(b, reg + 8u, ir_const(b, IR_I64, 0));
+            }
+        } else if (pick < 7) {
+            // Any width at any bytes, across two registers and past the last one too.
+            IrType ty = widths[xflag_rand(g, 4)];
+            uint32_t off = xflag_rand(g, 3) ? reg + (uint32_t)xflag_rand(g, 4) * ir_type_bytes(ty) % 16u
+                                            : q0 + (uint32_t)xflag_rand(g, 64u - ir_type_bytes(ty) + 1u);
+            IrValue v = xflag_int(g, IR_I64, 4);
+            ir_put(b, off, ty == IR_I64 ? v : ir_conv(b, IR_TRUNC, ty, v));
+        } else if (pick < 10) {
+            IrType ty = widths[xflag_rand(g, 4)];
+            uint32_t off = xflag_rand(g, 3) ? reg + (uint32_t)xflag_rand(g, 4) * ir_type_bytes(ty) % 16u
+                                            : q0 + (uint32_t)xflag_rand(g, 64u - ir_type_bytes(ty) + 1u);
+            IrValue v = ir_get(b, ty, off);
+            xflag_push_int(g, ty == IR_I64 ? v : ir_conv(b, xflag_rand(g, 2) ? IR_ZEXT : IR_SEXT, IR_I64, v));
+        } else if (pick < 13) {
+            // Whole registers: read, combined, written to a register or beside them.
+            IrValue x = ir_get(b, IR_V128, reg), y = ir_get(b, IR_V128, q0 + 16u * (uint32_t)xflag_rand(g, 4));
+            IrValue v = xflag_rand(g, 3) ? ir_bin(b, xflag_rand(g, 2) ? IR_XOR : IR_OR, x, y) : x;
+            ir_put(b, xflag_rand(g, 4) ? q0 + 16u * (uint32_t)xflag_rand(g, 4) : (uint32_t)offsetof(XTestState, v), v);
+        } else if (pick == 13) {
+            xflag_push_int(g, ir_call(b, &xtest_helper, IR_I64, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 0)));
+        } else if (pick == 14) {
+            IrValue c = ir_cmp(b, IR_LTU, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 3));
+            if (xflag_rand(g, 4) == 0) ir_exit_if(b, c, IR_TRAP_DIVIDE, 0x77u + (uint64_t)k);
+            else ir_exit_if(b, c, IR_TRAP_NONE, 0x9000u + (uint64_t)k * 4u);
+        } else if (pick < 17) {
+            xflag_push_int(g, ir_bin(b, xflag_rand(g, 2) ? IR_ADD : IR_XOR, xflag_int(g, IR_I64, 0), xflag_int(g, IR_I64, 4)));
+        } else {
+            IrValue addr = ir_bin(b, IR_AND, xflag_int(g, IR_I64, 0), ir_const(b, IR_I64, xflag_rand(g, 8) == 0 ? 0x3fffu : 0x1fffu));
+            if (pick == 17) xflag_push_int(g, ir_load(b, IR_I64, addr, 0));
+            else ir_store(b, addr, xflag_int(g, IR_I32, 4), 0);
+        }
+    }
+    ir_begin_insn(b, pc += 4);
+    for (int r = 0; r < 3; ++r) ir_put(b, (uint32_t)((5 + r) * 8u), xflag_int(g, IR_I64, 0));
+    ir_term_jump(b, 0x8000);
+}
+
+static void test_x64_vpin_parts(void) {
+    size_t jsz = 1u << 20;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+    static XBigRam ram;
+    uint64_t seed = UINT64_C(0x7670696e2d707574);
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+    uint64_t blocks0 = xisel_blocks, faults0 = xisel_faults, exits0 = xisel_side_exits;
+    for (int iter = 0; iter < 6000; ++iter) {
+        int mode = iter % 4;
+        IrBlock b;
+        ir_block_init(&b, &xvpin_guest);
+        xvpin_block(&b, &seed, 3 + (int)(xorshift64(&seed) % 26u), mode != XISEL_PLAIN);
+        if ((iter / 4) & 1) ir_optimize(&b);
+        ram.ro_start = mode == XISEL_FAST_CALLBACKS ? 6000u : 0u;
+        for (int run = 0; run < 2; ++run) {
+            XTestState st;
+            xisel_state(&st, &seed);
+            for (size_t i = 0; i < sizeof(st.q); ++i) ((unsigned char *)st.q)[i] = (unsigned char)xorshift64(&seed);
+            for (size_t i = 0; i < sizeof(st.v); ++i) st.v[i] = (unsigned char)xorshift64(&seed);
+            diff_x64_isel(jit, jsz, &b, &st, &ram, mode);
+        }
+        ir_block_destroy(&b);
+    }
+    CHECK(xisel_blocks - blocks0 == 12000u);
+    CHECK(xisel_faults - faults0 > 50u);
+    CHECK(xisel_side_exits - exits0 > 200u);
+
+    // What the two writes of a scalar result cost: with only that in a block, the code holds no
+    // store of a vector register to the state between its entry and its exit (MOVDQU m128, xmm:
+    // F3 [REX] 0F 7F) but the four at the block's end.
+    IrBlock b;
+    ir_block_init(&b, &xvpin_guest);
+    ir_begin_insn(&b, 0x4000);
+    ir_put(&b, (uint32_t)offsetof(XTestState, q[1]), ir_bin(&b, IR_ADD, ir_get(&b, IR_I64, 0), ir_get(&b, IR_I64, (uint32_t)offsetof(XTestState, q[2]))));
+    ir_put(&b, (uint32_t)offsetof(XTestState, q[1]) + 8u, ir_const(&b, IR_I64, 0));
+    ir_term_jump(&b, 0x4004);
+    size_t n = 0, stores = 0;
+    CHECK_EQ(ir_x64_emit_jit(&b, jit, jsz, &n), 0); // the registers are pinned in this form only
+    for (size_t i = 0; i + 4 < n; ++i) {
+        size_t k = i;
+        if (jit[k] != 0xf3) continue;
+        if ((jit[k + 1] & 0xf0) == 0x40) ++k;
+        stores += jit[k + 1] == 0x0f && jit[k + 2] == 0x7f && (jit[k + 3] & 0xc0) != 0xc0;
+    }
+    CHECK_EQ(stores, 4u);
+    ir_block_destroy(&b);
+    munmap(jit, jsz);
+}
+
+// The optimizer makes the opposite comparison of a comparison inverted (c ^ 1, c == 0) and takes
+// c != 0 for c; IR_ADDV and IR_SUBV, which have no opposite, stay.
+static void test_ir_opt_inverted_comparison(void) {
+    static const struct { IrOpcode from, to; int exchanged; } inv[] = {
+        {IR_EQ, IR_NE, 0}, {IR_NE, IR_EQ, 0}, {IR_LTU, IR_LEU, 1}, {IR_LEU, IR_LTU, 1},
+        {IR_LTS, IR_LES, 1}, {IR_LES, IR_LTS, 1}, {IR_ADDV, IR_XOR, 0}, {IR_SUBV, IR_XOR, 0},
+    };
+    for (unsigned k = 0; k < sizeof(inv) / sizeof(inv[0]); ++k) {
+        for (unsigned how = 0; how < 3; ++how) { // c ^ 1, c == 0, c != 0
+            IrBlock b;
+            ir_block_init(&b, &xtest_guest);
+            ir_begin_insn(&b, 0x1000);
+            IrValue x = ir_get(&b, IR_I64, 0), y = ir_get(&b, IR_I64, 8);
+            IrValue c = ir_cmp(&b, inv[k].from, x, y);
+            IrValue v = how == 0 ? ir_bin(&b, IR_XOR, c, ir_const(&b, IR_I32, 1))
+                                 : ir_cmp(&b, how == 1 ? IR_EQ : IR_NE, c, ir_const(&b, IR_I32, 0));
+            ir_put(&b, 16, ir_conv(&b, IR_ZEXT, IR_I64, v));
+            ir_term_jump(&b, 0x1004);
+            static const uint64_t vals[] = {0, 1, UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000), UINT64_MAX};
+            XTestState want[25];
+            IrInterp interp;
+            ir_interp_init(&interp);
+            XTestRam ram0;
+            memset(&ram0, 0, sizeof(ram0));
+            IrMemory m = {.ctx = &ram0, .read = xram_read, .write = xram_write};
+            IrExit e;
+            for (unsigned i = 0; i < 25; ++i) {
+                memset(&want[i], 0, sizeof(want[i]));
+                want[i].r[0] = vals[i / 5], want[i].r[1] = vals[i % 5];
+                CHECK_EQ(ir_interp_run(&interp, &b, &want[i], &m, &e), 0);
+            }
+            ir_optimize(&b);
+            for (unsigned i = 0; i < 25; ++i) {
+                XTestState got;
+                memset(&got, 0, sizeof(got));
+                got.r[0] = vals[i / 5], got.r[1] = vals[i % 5];
+                CHECK_EQ(ir_interp_run(&interp, &b, &got, &m, &e), 0);
+                CHECK_EQ(memcmp(&got, &want[i], sizeof(got)), 0);
+            }
+            ir_interp_destroy(&interp);
+            const IrOp *put = &b.ops[b.nops - 1u];
+            CHECK_EQ(put->op, IR_PUT);
+            const IrOp *last = &b.ops[b.ops[put->a].a]; // under the ZEXT
+            if (how == 2) {
+                CHECK_EQ(last->op, inv[k].from);
+            } else if (inv[k].to == IR_XOR) {
+                CHECK(last->op == IR_XOR || last->op == IR_EQ);
+            } else {
+                CHECK_EQ(last->op, inv[k].to);
+                CHECK_EQ(b.ops[last->a].imm, inv[k].exchanged ? 8u : 0u); // GET of y first when exchanged
+                CHECK_EQ(b.nops, 5u);                                     // two GETs, the comparison, ZEXT, PUT
+            }
+            ir_block_destroy(&b);
+        }
+    }
+}
+
+// The optimizer makes one comparison of the conditions that take two flags of a subtraction (HI, LS,
+// GE, LT, GT, LE), in the forms the AArch64 and the AArch32 front ends write them, and what the
+// block computes stays what it was.
+static void test_ir_opt_flag_conditions(void) {
+    static const uint64_t vals[] = {0, 1, 2, 0x7fffffff, 0x80000000, 0xffffffff, UINT64_C(0x7fffffffffffffff),
+                                    UINT64_C(0x8000000000000000), UINT64_MAX};
+    enum { N = sizeof(vals) / sizeof(vals[0]), CONDS = 12 };
+    static const IrOpcode want_op[CONDS] = {IR_LTU, IR_LEU, IR_LES, IR_LTS, IR_LTS, IR_LES,
+                                            IR_LTU, IR_LEU, IR_LES, IR_LTS, IR_LTS, IR_LES};
+    for (int wide = 0; wide <= 1; ++wide) {
+        IrBlock b;
+        ir_block_init(&b, &xtest_guest);
+        ir_begin_insn(&b, 0x1000);
+        IrType ty = wide ? IR_I64 : IR_I32;
+        IrValue x = ir_get(&b, ty, 0), y = ir_get(&b, ty, 8), zero = ir_const(&b, ty, 0), one = ir_const(&b, IR_I32, 1);
+        IrValue d = ir_bin(&b, IR_SUB, x, y);
+        IrValue n = ir_cmp(&b, IR_LTS, d, zero), z = ir_cmp(&b, IR_EQ, d, zero);
+        IrValue c = ir_cmp(&b, IR_LEU, y, x), v = ir_cmp(&b, IR_SUBV, x, y);
+        IrValue cond[CONDS];
+        // As AArch32 writes them: HI, LS, GE, LT, GT, LE.
+        cond[0] = ir_bin(&b, IR_ANDN, z, c);
+        cond[1] = ir_bin(&b, IR_XOR, cond[0], one);
+        cond[2] = ir_cmp(&b, IR_EQ, n, v);
+        cond[3] = ir_bin(&b, IR_XOR, cond[2], one);
+        cond[4] = ir_bin(&b, IR_ANDN, z, ir_cmp(&b, IR_EQ, n, v));
+        cond[5] = ir_bin(&b, IR_XOR, cond[4], one);
+        // As AArch64 writes them without a hint.
+        IrValue nz = ir_cmp(&b, IR_EQ, z, ir_const(&b, IR_I32, 0));
+        cond[6] = ir_bin(&b, IR_AND, c, nz);
+        cond[7] = ir_bin(&b, IR_XOR, cond[6], one);
+        cond[8] = ir_cmp(&b, IR_EQ, v, n);
+        cond[9] = ir_cmp(&b, IR_NE, n, v);
+        cond[10] = ir_bin(&b, IR_AND, nz, ir_cmp(&b, IR_EQ, n, v));
+        cond[11] = ir_bin(&b, IR_XOR, cond[10], one);
+        IrValue all = ir_const(&b, IR_I32, 0);
+        for (unsigned k = 0; k < CONDS; ++k)
+            all = ir_bin(&b, IR_OR, all, ir_bin(&b, IR_SHL, cond[k], ir_const(&b, IR_I32, k)));
+        ir_put(&b, 16, ir_conv(&b, IR_ZEXT, IR_I64, all));
+        ir_term_jump(&b, 0x1004);
+
+        XTestState want[N * N];
+        IrInterp interp;
+        ir_interp_init(&interp);
+        XTestRam ram0;
+        memset(&ram0, 0, sizeof(ram0));
+        IrMemory m = {.ctx = &ram0, .read = xram_read, .write = xram_write};
+        IrExit e;
+        for (unsigned i = 0; i < N * N; ++i) {
+            memset(&want[i], 0, sizeof(want[i]));
+            want[i].r[0] = vals[i / N], want[i].r[1] = vals[i % N];
+            CHECK_EQ(ir_interp_run(&interp, &b, &want[i], &m, &e), 0);
+            // What the conditions are, from the operands themselves.
+            uint64_t ux = wide ? vals[i / N] : (uint32_t)vals[i / N], uy = wide ? vals[i % N] : (uint32_t)vals[i % N];
+            int64_t sx = wide ? (int64_t)ux : (int32_t)ux, sy = wide ? (int64_t)uy : (int32_t)uy;
+            unsigned six = (ux > uy) | (unsigned)(ux <= uy) << 1 | (unsigned)(sx >= sy) << 2 | (unsigned)(sx < sy) << 3 |
+                           (unsigned)(sx > sy) << 4 | (unsigned)(sx <= sy) << 5;
+            CHECK_EQ(want[i].r[2], (uint64_t)(six | six << 6));
+        }
+        ir_optimize(&b);
+        for (unsigned i = 0; i < N * N; ++i) {
+            XTestState got;
+            memset(&got, 0, sizeof(got));
+            got.r[0] = vals[i / N], got.r[1] = vals[i % N];
+            CHECK_EQ(ir_interp_run(&interp, &b, &got, &m, &e), 0);
+            CHECK_EQ(memcmp(&got, &want[i], sizeof(got)), 0);
+        }
+        ir_interp_destroy(&interp);
+        // Each condition is one comparison of the operands now: the OR chain's SHL operands.
+        unsigned seen = 0;
+        for (uint32_t i = 0; i < b.nops; ++i) {
+            const IrOp *op = &b.ops[i];
+            if (op->op != IR_SHL || op->ty != IR_I32) continue;
+            unsigned k = (unsigned)b.ops[op->b].imm;
+            CHECK(k < CONDS);
+            const IrOp *cmp = &b.ops[op->a];
+            CHECK_EQ(cmp->op, want_op[k]);
+            CHECK_EQ(cmp->sty, ty);
+            CHECK(b.ops[cmp->a].op == IR_GET && b.ops[cmp->b].op == IR_GET);
+            ++seen;
+        }
+        CHECK(seen >= CONDS - 1u); // cond << 0 is cond itself
+        ir_block_destroy(&b);
+    }
+}
+
+// ---- The optimizer's commutative constants (arch/ir/opt.c) ------------------------------------
+
+static void test_ir_opt_commutative_constant(void) {
+    // 0 | x, 0 + x, 0 ^ x, -1 & x and 1 * x are x: the constant goes second, where the identities look.
+    static const struct { IrOpcode op; uint64_t k; } ids[] = {
+        {IR_OR, 0}, {IR_ADD, 0}, {IR_XOR, 0}, {IR_AND, UINT64_MAX}, {IR_MUL, 1},
+    };
+    for (unsigned t = 0; t < 4; ++t) {
+        for (unsigned k = 0; k < sizeof(ids) / sizeof(ids[0]); ++k) {
+            IrType ty = xgen_types[t];
+            IrBlock b;
+            ir_block_init(&b, &xtest_guest);
+            ir_begin_insn(&b, 0x1000);
+            IrValue x = ir_get(&b, ty, 0);
+            ir_put(&b, 8, ir_bin(&b, ids[k].op, ir_const(&b, ty, ids[k].k), x));
+            ir_term_jump(&b, 0x1004);
+            ir_optimize(&b);
+            CHECK_EQ(b.nops, 2u); // GET, PUT
+            CHECK_EQ(b.ops[0].op, IR_GET);
+            CHECK_EQ(b.ops[1].op, IR_PUT);
+            CHECK_EQ(b.ops[1].a, 0u);
+            ir_block_destroy(&b);
+        }
+    }
+    // What is not an identity keeps its value, with the constant second; SUB is left as it is.
+    static const IrOpcode comm[] = {IR_ADD, IR_MUL, IR_AND, IR_OR, IR_XOR, IR_EQ, IR_NE, IR_SUB};
+    for (unsigned k = 0; k < sizeof(comm) / sizeof(comm[0]); ++k) {
+        IrBlock b;
+        ir_block_init(&b, &xtest_guest);
+        ir_begin_insn(&b, 0x1000);
+        IrValue x = ir_get(&b, IR_I32, 0);
+        IrValue c = ir_const(&b, IR_I32, 0x1234);
+        IrValue v = comm[k] == IR_EQ || comm[k] == IR_NE ? ir_cmp(&b, comm[k], c, x) : ir_bin(&b, comm[k], c, x);
+        ir_put(&b, 8, v);
+        ir_term_jump(&b, 0x1004);
+        IrInterp interp;
+        ir_interp_init(&interp);
+        XTestState s0, s1;
+        memset(&s0, 0, sizeof(s0));
+        s0.r[0] = 0x1234;
+        s0.r[1] = UINT64_MAX;
+        s1 = s0;
+        XTestRam ram0;
+        memset(&ram0, 0, sizeof(ram0));
+        IrMemory m = {.ctx = &ram0, .read = xram_read, .write = xram_write};
+        IrExit e0, e1;
+        CHECK_EQ(ir_interp_run(&interp, &b, &s0, &m, &e0), 0);
+        ir_optimize(&b);
+        CHECK_EQ(ir_interp_run(&interp, &b, &s1, &m, &e1), 0);
+        ir_interp_destroy(&interp);
+        CHECK_EQ(memcmp(&s0, &s1, sizeof(s0)), 0);
+        const IrOp *last = &b.ops[b.ops[b.nops - 1u].a];
+        CHECK_EQ(last->op, comm[k]);
+        if (comm[k] == IR_SUB) CHECK_EQ(b.ops[last->a].op, IR_CONST);
+        else CHECK_EQ(b.ops[last->b].op, IR_CONST);
+        ir_block_destroy(&b);
+    }
 }
 
 // ---- Minimal WASM binary builder for x86-64 WASM JIT live test ------------------------------
@@ -1165,6 +2221,12 @@ int main(void) {
     test_x64_asm_encodings();
 #if defined(__x86_64__) || defined(_M_X64)
     test_live_ir_x64();
+    test_x64_isel();
+    test_x64_flags();
+    test_x64_vpin_parts();
+    test_ir_opt_inverted_comparison();
+    test_ir_opt_flag_conditions();
+    test_ir_opt_commutative_constant();
     test_live_wasm_jit_x64();
     test_redteam_wasm_jit_x64();
     test_live_lifted_x86_64_loop();

@@ -38,6 +38,11 @@ typedef unsigned char *(*DarwinCachePageAt)(void *ctx, uint64_t byte_offset);
 
 int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
                            uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);
+int darwin_cache_rebase_v5_range(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
+                                 uint64_t first, uintptr_t mapped, uint64_t span,
+                                 uint32_t page_begin, uint32_t page_end, DarwinCacheSign sign);
+int darwin_cache_v5_page_count(size_t size, const unsigned char *info, size_t info_size,
+                               uint64_t first, uint64_t span, uint32_t *out_page_count);
 int darwin_cache_rebase_v5_pages(DarwinCachePageAt page_at, void *ctx, size_t size,
                                  const unsigned char *info, size_t info_size,
                                  uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);

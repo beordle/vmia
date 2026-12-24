@@ -282,6 +282,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSTrackingArea *_tracking;
     NSEventModifierFlags _lastMods;
     NSEvent *_lastMouseDown;
+    BOOL _titlebarDragArmed;
+    NSPoint _titlebarDownPt;
     NSMutableString *_markedText;
     NSRange _markedSelectedRange;
     BOOL _imeHandled;
@@ -305,8 +307,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    VmiaWindow *win = (VmiaWindow *)self.window;
-    return (win && win->_isPopup) || [super acceptsFirstMouse:event];
+    (void)event;
+    return YES;
 }
 
 - (void)updateTrackingAreas {
@@ -332,7 +334,20 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     }
 }
 
-- (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)mouseDragged:(NSEvent *)e {
+    if (_titlebarDragArmed && _lastMouseDown) {
+        NSPoint p = [self surfacePointForEvent:e];
+        if (fabs(p.x - _titlebarDownPt.x) >= 4.0 || fabs(p.y - _titlebarDownPt.y) >= 4.0) {
+            _titlebarDragArmed = NO;
+            // performWindowDragWithEvent: consumes mouseUp: inside host WindowServer,
+            // so release the guest's left button first to keep buttons_held balanced.
+            [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
+            [self.window performWindowDragWithEvent:_lastMouseDown];
+            return;
+        }
+    }
+    [self mouseMoved:e];
+}
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 
@@ -350,11 +365,17 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 
 - (void)mouseDown:(NSEvent *)e {
     _lastMouseDown = e;
+    NSPoint p = [self surfacePointForEvent:e];
+    _titlebarDownPt = p;
+    VmiaWindow *vw = (VmiaWindow *)self.window;
+    _titlebarDragArmed = (!(self.window.styleMask & NSWindowStyleMaskTitled) &&
+                          !(vw && vw->_isPopup) && p.y < 52.0);
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
 }
 - (void)mouseUp:(NSEvent *)e {
+    _titlebarDragArmed = NO;
     [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
 }
 - (void)rightMouseDown:(NSEvent *)e {
@@ -398,6 +419,14 @@ static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
     }
     if (!_display->cb.on_pointer_axis) return;
     double mul = e.hasPreciseScrollingDeltas ? 1.0 : 12.0;
+    if (_display->cb.on_scroll_phase &&
+        (e.phase != NSEventPhaseNone || e.momentumPhase != NSEventPhaseNone)) {
+        _display->cb.on_scroll_phase(_display->cb.ctx, _winId,
+                                     -e.scrollingDeltaX * mul, -e.scrollingDeltaY * mul,
+                                     (uint32_t)e.phase, (uint32_t)e.momentumPhase, t);
+        return;
+    }
+    if (!_display->cb.on_pointer_axis) return;
     if (e.scrollingDeltaY != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_VERTICAL, -e.scrollingDeltaY * mul, t);
     if (e.scrollingDeltaX != 0.0)
@@ -405,12 +434,16 @@ static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
 }
 
 - (void)magnifyWithEvent:(NSEvent *)e {
+    if (_display && _display->cb.on_gesture_magnify)
+        _display->cb.on_gesture_magnify(_display->cb.ctx, _winId, e.magnification, (uint32_t)e.phase, cocoa_now_ms());
     if (!_display || !_display->cb.on_gesture) return;
     _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_MAGNIFY,
                             e.magnification, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
 }
 
 - (void)rotateWithEvent:(NSEvent *)e {
+    if (_display && _display->cb.on_gesture_rotate)
+        _display->cb.on_gesture_rotate(_display->cb.ctx, _winId, e.rotation, (uint32_t)e.phase, cocoa_now_ms());
     if (!_display || !_display->cb.on_gesture) return;
     _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_ROTATE,
                             e.rotation, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
@@ -430,6 +463,8 @@ static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
 
 - (void)smartMagnifyWithEvent:(NSEvent *)e {
     (void)e;
+    if (_display && _display->cb.on_gesture_smart_magnify)
+        _display->cb.on_gesture_smart_magnify(_display->cb.ctx, _winId, cocoa_now_ms());
     if (!_display || !_display->cb.on_gesture) return;
     _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_SMART_MAGNIFY,
                             0.0, 0, DISPLAY_PHASE_NONE, cocoa_now_ms());
@@ -439,7 +474,11 @@ static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
     if (!_display || !_display->cb.on_key) return;
     uint32_t lkc = mac_keycode_to_linux(e.keyCode);
     if (!lkc) return;
-    int map_cmd = ((e.modifierFlags & NSEventModifierFlagCommand) &&
+    // Remap Cmd+C/V/X/A/Z/W to Ctrl only for Linux/Wayland guest windows; macOS guest
+    // windows (win_id >= 0x40000000) expect native Command shortcuts.
+    int is_darwin_guest = (_winId >= 0x40000000u);
+    int map_cmd = (!is_darwin_guest &&
+                   (e.modifierFlags & NSEventModifierFlagCommand) &&
                    !(e.modifierFlags & NSEventModifierFlagControl) &&
                    mac_cmd_maps_to_ctrl(e.keyCode)) ? 1 : 0;
     if (pressed && e.keyCode == 0x09 &&
@@ -767,7 +806,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             if (borderless) {
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
-                win.hasShadow = NO;
+                win.hasShadow = popup.parent_id ? NO : YES;
             }
 
             VmiaSurfaceView *view = [[VmiaSurfaceView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height)];
@@ -799,6 +838,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             } else {
                 [win center];
                 [win makeKeyAndOrderFront:nil];
+                [win orderFrontRegardless];
                 [win makeFirstResponder:view];
                 [NSApp activateIgnoringOtherApps:YES];
             }

@@ -22,7 +22,7 @@ typedef struct {
 } DarwinBootCode;
 
 typedef struct {
-    GuestMachine machine; // GUEST_X86_64, GUEST_I386 or GUEST_AARCH64 (resolved when prepared with GUEST_ANY)
+    GuestMachine machine; // GUEST_X86_64, GUEST_I386, GUEST_AARCH64 or GUEST_AARCH32 (resolved when prepared with GUEST_ANY)
     int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
     int darwin_storage_folders;
     int darwin_platform_exec;
@@ -51,12 +51,15 @@ static inline KernelImageFile kernel_program_interpreter_image(const KernelProgr
 // interpreter, or the errno of reading it. The caller releases `program` either way.
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
 // The machine to prepare `exec` for in `process` (KernelProcess): its own; GUEST_ANY for a worker
-// of two (dual_isa); GUEST_I386 for an IA-32 file where the worker runs those (KernelProcess.ia32).
+// of two (dual_isa); a 32-bit machine (GUEST_I386, GUEST_AARCH32) for its file where the worker runs those
+// (KernelProcess.compat).
 // kernel_program_prepare with GUEST_ANY takes 64-bit files alone.
 struct KernelProcess;
 GuestMachine kernel_program_machine(const struct KernelProcess *process, const KernelExec *exec);
 struct Instance;
-int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
+// kernel_program_prepare, or for a Mach-O file, which is always arm64, its own plan.
+int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, KernelProgram *program);
+void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size);
 void kernel_program_verify_darwin_signer(KernelProgram *program);
 void kernel_program_verify_darwin_signer_cached(KernelProgram *program, struct Instance *instance);
 int kernel_program_matches_darwin_code(const KernelProgram *program,

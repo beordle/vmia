@@ -17,6 +17,7 @@
 #include "core/task/program.h"
 #include "core/task/vdso.h"
 #include "host/nommu/paged_space.h"
+#include "worker/nommu_program.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -104,69 +105,15 @@ static inline int64_t nommu_x86_arch_prctl(X86CpuState *s, const GuestMemory *me
     }
 }
 
-static inline void nommu_x86_watch_image(const NommuSpace *space, const KernelImageFile *file,
-                                         const ElfImage *plan, int64_t bias) {
-    if (!space->watch || !file->bytes) return;
-    uint64_t page = space->memory.page_size, mask = page - 1;
-    for (size_t i = 0; i < plan->region_count; ++i) {
-        unsigned permissions = plan->regions[i].permissions;
-        if (!(permissions & GUEST_EXEC) || (permissions & GUEST_WRITE)) continue;
-        KernelImageSegment segment;
-        kernel_image_segment(plan, i, page, &segment);
-        if (!segment.bytes) continue;
-        space->watch->mapped(space->watch_context, (uint64_t)bias + segment.address, (segment.bytes + mask) & ~mask,
-                             file->bytes->data, file->bytes->size, segment.offset);
-    }
-}
-
-static inline int64_t nommu_x86_install_vdso(NommuSpace *space) {
-    size_t page = space->memory.page_size;
-    int64_t address = nommu_space_reserve(space, page);
-    if (address < 0) return address;
-    void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-    MmSpace view = nommu_space_view(space);
-    int error = mm_protect(&view, (uint64_t)address, page, 1 | 4); // PROT_READ | PROT_EXEC
-    return error ? error : address;
-}
-
 static inline int nommu_x86_install_program(NommuSpace *space, struct Instance *instance, KernelProgram *program,
                                             size_t stack_bytes, const GuestCpuAux *cpu_aux, const X86CpuEnv *env,
                                             X86CpuState *cpu_state) {
-    KernelExec *exec = &program->exec;
-    int64_t stack = nommu_space_map_stack(space, stack_bytes);
-    if (stack < 0) return (int)stack;
-    KernelImageFile file = kernel_program_image(program);
-    MmSpace layout = nommu_space_view(space);
-    int64_t bias = kernel_image_load(&layout, instance, &file, &program->image, mm_program_hint(&layout), 0);
-    if (bias < 0) return (int)bias;
-    nommu_x86_watch_image(space, &file, &program->image, bias);
-    uint64_t entry = program->image.entry.value;
-    uint64_t mask = space->memory.page_size - 1;
-    GuestRegion last = program->image.regions[program->image.region_count - 1];
-    space->brk_start = space->brk = (last.start.value + last.size + (uint64_t)bias + mask) & ~mask;
-    GuestAddress interpreter_base = {0};
-    if (program->image.interpreter) {
-        KernelImageFile interpreter = kernel_program_interpreter_image(program);
-        int64_t interp_bias = kernel_image_load(&layout, instance, &interpreter, &program->interpreter, 0, 0);
-        if (interp_bias < 0) return (int)interp_bias;
-        nommu_x86_watch_image(space, &interpreter, &program->interpreter, interp_bias);
-        entry = program->interpreter.entry.value;
-        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interp_bias;
-    }
-    int64_t vdso = nommu_x86_install_vdso(space);
-    if (vdso < 0) return (int)vdso;
-    unsigned char random[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    (void)host_random_bytes(random, sizeof random);
-    GuestAddress sp;
-    if (guest_initial_stack_in(&space->memory, &program->image,
-                               interpreter_base, (GuestAddress){(uint64_t)vdso}, cpu_aux, random, exec->path,
-                               exec->argc, exec->argv, exec->envc, exec->envp, &sp))
-        return -LINUX_E2BIG;
-    kernel_program_loaded(program);
+    NommuProgramStart start;
+    int error = nommu_program_install(space, instance, program, stack_bytes, cpu_aux, GUEST_VDSO_X86_SYSCALL, &start);
+    if (error) return error;
     x86_cpu_state_init(cpu_state, env);
-    cpu_state->rip = entry;
-    cpu_state->gpr[X86_RSP] = sp.value;
+    cpu_state->rip = start.entry;
+    cpu_state->gpr[X86_RSP] = start.sp;
     return 0;
 }
 

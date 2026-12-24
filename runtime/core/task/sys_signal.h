@@ -129,6 +129,12 @@ void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process);
 // KernelWake.receive): it takes the process's SIGNAL locks, or KernelLocks.host, for the time.
 // `process` is the KernelProcess *.
 void kernel_signal_relay(void *process);
+// The thread woke from a system call's wait that it is to wait in again unless something is for it
+// now (core/syscall.c, run_call), with no lock held: an interrupt it was sent is answered
+// (HostThread.interrupt_seen) and the process-directed signals it was chosen for but blocks go on
+// to threads that do not (as kernel_syscall_exit passes them on); the call, run again, then sees a
+// signal it can take (kernel_park_hold). Linux's recalc_sigpending.
+void kernel_signal_recalc(KernelTask *task);
 // A thread left the process (kernel_task_unlink): the signals for the process that it may have been
 // chosen to take go to threads that can (Linux's retarget_shared_pending), each interrupted.
 void kernel_signal_retarget(KernelProcess *process);

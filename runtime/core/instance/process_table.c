@@ -110,6 +110,8 @@ static struct {
 static _Atomic uint32_t local_lock_stripes; // the next thread's stripe
 static _Atomic uint32_t local_exiting;
 static _Thread_local uint32_t thread_locks_held;
+// How many of them are members' words (process_table.h): the others the broker may wait for.
+static _Thread_local uint32_t thread_member_locks_held;
 static _Thread_local _Atomic uint32_t *thread_stripe;
 
 static _Atomic uint32_t *own_stripe(void) {
@@ -196,6 +198,29 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) {
     leave_shared_lock();
 }
 
+void kernel_ptable_wait_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    kernel_ptable_lock_word(table, word);
+    ++thread_member_locks_held;
+}
+
+void kernel_ptable_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    assert(!table || !table->broker); // its holder may be waiting for this process's answer
+    kernel_ptable_wait_member_word(table, word);
+}
+
+int kernel_ptable_try_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    if (!kernel_ptable_try_lock_word(table, word)) return 0;
+    ++thread_member_locks_held;
+    return 1;
+}
+
+void kernel_ptable_unlock_member_word(_Atomic uint32_t *word) {
+    if (thread_member_locks_held) --thread_member_locks_held;
+    kernel_ptable_unlock_word(word);
+}
+
+int kernel_ptable_may_ask_broker(void) { return thread_locks_held == thread_member_locks_held; }
+
 void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
@@ -208,6 +233,7 @@ int kernel_ptable_exit_begun(void) { return atomic_load_explicit(&local_exiting,
 
 void kernel_ptable_after_fork(void) {
     thread_locks_held = 0;
+    thread_member_locks_held = 0;
     for (unsigned stripe = 0; stripe < LOCK_STRIPES; ++stripe)
         atomic_store_explicit(&local_locks_held[stripe].count, 0, memory_order_relaxed);
     atomic_store_explicit(&local_exiting, 0, memory_order_relaxed);

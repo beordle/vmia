@@ -581,7 +581,7 @@ static int64_t mq_open_call(KernelTask *task, GuestFdTable *table, uint64_t name
     if (error) return error;
     char name[KERNEL_MQ_NAME + 1];
     if ((error = queue_name(memory, name_address, name, sizeof(name)))) return error;
-    unsigned flags = (unsigned)kernel_open_flags_from_arch(task->process->machine, raw_flags);
+    unsigned flags = (unsigned)kernel_open_flags_from_arch(kernel_call_machine(task, task->process->machine), raw_flags);
     const KernelFiles *files = kernel_task_files(task);
     uint32_t umask = files ? kernel_files_umask(files) : 022;
     KernelObjectId id;

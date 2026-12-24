@@ -242,7 +242,9 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
     case 8: v = ir_div2(b, PICK(div2s), value(b, IR_I64), value(b, IR_I64), value(b, IR_I64)); break;
     case 9: {
         IrType ty = rn(8) ? int_type() : IR_V128;
-        v = ir_cmp(b, ty == IR_V128 ? (rn(2) ? IR_EQ : IR_NE) : PICK(cmps), value(b, ty), value(b, ty));
+        IrOpcode k = ty == IR_V128 ? (rn(2) ? IR_EQ : IR_NE) : PICK(cmps);
+        if ((ty == IR_I32 || ty == IR_I64) && rn(4) == 0) k = rn(2) ? IR_ADDV : IR_SUBV; // signed overflow: these widths only
+        v = ir_cmp(b, k, value(b, ty), value(b, ty));
         break;
     }
     case 10: {

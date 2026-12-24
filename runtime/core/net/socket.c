@@ -123,12 +123,15 @@ uintptr_t guest_socket_handle(GuestFdResource resource) {
     return tcp_sync_transport(socket) ? (uintptr_t)BAD_SOCKET : (uintptr_t)socket->handle;
 }
 
+// A description's lock is a member's word (core/instance/process_table.h): its holder pins and exports
+// the socket, which asks the broker, and only a process that has the socket open takes it, which the
+// broker's never has.
 static void socket_state_lock(const SocketObject *socket) {
-    if (socket->status) kernel_ptable_lock_word(socket->description_objects->processes, &socket->status->lock);
+    if (socket->status) kernel_ptable_lock_member_word(socket->description_objects->processes, &socket->status->lock);
 }
 
 static void socket_state_unlock(const SocketObject *socket) {
-    if (socket->status) kernel_ptable_unlock_word(&socket->status->lock);
+    if (socket->status) kernel_ptable_unlock_member_word(&socket->status->lock);
 }
 
 int64_t guest_socket_export_native(GuestFdResource resource) {
@@ -220,7 +223,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
             time_wait = kernel_inet_local_close(instance->unix_sockets, lo);
         if (time_wait) loopback_time_wait(socket, &names);
         else loopback_release(socket, &names);
-        if (instance && socket->type == LINUX_DGRAM) kernel_udp_reap(instance);
+        if (instance && socket->state) kernel_socket_state_reap_one(instance, socket->description);
     }
     free(socket);
 }
@@ -487,7 +490,7 @@ static uint32_t udp_readiness(SocketObject *socket, uintptr_t native, uint32_t r
         // The relay already holds its source list lock. Try the description lock without
         // waiting because an I/O holder may be refreshing readiness from inside that lock.
         int acquired = !locked && socket->status &&
-                       kernel_ptable_try_lock_word(socket->description_objects->processes, &socket->status->lock);
+                       kernel_ptable_try_lock_member_word(socket->description_objects->processes, &socket->status->lock);
         int take_error = (locked || acquired) && !atomic_load(&socket->state->udp_error);
         int error = kernel_host_net.udp_poll(native, &ready, take_error);
         if (error) udp_latch_error(socket, error);
@@ -1441,6 +1444,7 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
     }
     kernel_wake_unwatch(instance->wake, &watch);
     kernel_object_put(instance->objects, id); // the broker lets its connection go with it
+    kernel_socket_state_reap_one(instance, id);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
 }
@@ -5718,17 +5722,24 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             if (!err) err = guest_socket_sandbox_address(0, NULL);
             if (err) return err;
         }
-        unsigned char *tmp = kernel_call_alloc(total ? total : 1);
-        if (!tmp) return -LINUX_ENOMEM;
+        void *direct = (msg.vector_count == 1 && total)
+                           ? guest_memory_span(sockets->memory, vecs[0].base.value, total)
+                           : NULL;
+        unsigned char stack_tmp[4096];
+        unsigned char *heap_tmp = (!direct && total > sizeof(stack_tmp)) ? kernel_call_alloc(total) : NULL;
+        if (!direct && total > sizeof(stack_tmp) && !heap_tmp) return -LINUX_ENOMEM;
+        unsigned char *tmp = direct ? (unsigned char *)direct : (heap_tmp ? heap_tmp : stack_tmp);
         if (writing) {
-            size_t off = 0;
-            for (size_t i = 0; i < msg.vector_count; ++i) {
-                if (vecs[i].length) guest_memory_read(sockets->memory, vecs[i].base.value, tmp + off, (size_t)vecs[i].length);
-                off += (size_t)vecs[i].length;
+            if (!direct) {
+                size_t off = 0;
+                for (size_t i = 0; i < msg.vector_count; ++i) {
+                    if (vecs[i].length) guest_memory_read(sockets->memory, vecs[i].base.value, tmp + off, (size_t)vecs[i].length);
+                    off += (size_t)vecs[i].length;
+                }
             }
             int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2],
                                     msg.name ? addr : NULL, msg.name ? msg.name_length : 0);
-            kernel_call_free(tmp);
+            if (heap_tmp) kernel_call_free(heap_tmp);
             if (info && r >= 0) info->short_send = clipped || (size_t)r < total;
             return r;
         }
@@ -5740,13 +5751,15 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             ? kernel_netlink_recvmsg(&resource, tmp, total, (uint32_t)args[2], name, name_len, &pid)
             : ops->recvfrom(resource.metadata, tmp, total, (uint32_t)args[2], name, name_len);
         if (n >= 0) {
-            size_t got = (size_t)n < total ? (size_t)n : total;
-            size_t off = 0;
-            for (size_t i = 0; i < msg.vector_count && off < got; ++i) {
-                size_t chunk = (size_t)vecs[i].length;
-                if (chunk > got - off) chunk = got - off;
-                if (chunk) guest_memory_write(sockets->memory, vecs[i].base.value, tmp + off, chunk);
-                off += chunk;
+            if (!direct) {
+                size_t got = (size_t)n < total ? (size_t)n : total;
+                size_t off = 0;
+                for (size_t i = 0; i < msg.vector_count && off < got; ++i) {
+                    size_t chunk = (size_t)vecs[i].length;
+                    if (chunk > got - off) chunk = got - off;
+                    if (chunk) guest_memory_write(sockets->memory, vecs[i].base.value, tmp + off, chunk);
+                    off += chunk;
+                }
             }
             if (msg.name) {
                 err = write_output(sockets, msg.name, args[1] + offsetof(GuestSocketMessage, name_length),
@@ -5766,7 +5779,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length), &control_size, 8);
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags), &out_flags, 4);
         }
-        kernel_call_free(tmp);
+        if (heap_tmp) kernel_call_free(heap_tmp);
         return n;
     }
     case KSOCK_SHUTDOWN:
