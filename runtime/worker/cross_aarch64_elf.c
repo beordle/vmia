@@ -8,6 +8,7 @@
 #include "core/mm/mm.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/util/debug_options.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@ struct CrossAArch64Thread {
     _Alignas(16) unsigned char vbuf[32][16];
     IrJit jit;
     int jit_inited;
+    int darwin_mode;
     GuestMemory *memory;
     _Atomic uint64_t *map_gen;
     CrossAArch64FileMemo share_memo[4];
@@ -73,17 +75,24 @@ static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, 
     return IR_FAULT_MAPERR;
 }
 
+static inline uint64_t a64_strip_tbi(uint64_t addr) {
+    return addr & UINT64_C(0x00ffffffffffffff);
+}
+
 static int guest_ir_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
+    addr = a64_strip_tbi(addr);
     return guest_copy_in(mem, addr, out, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_READ);
 }
 
 static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
+    addr = a64_strip_tbi(addr);
     return guest_copy_out(mem, addr, in, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_WRITE);
 }
 
 static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
+    if (page_addr >> 56) return NULL; // TBI-tagged pointers take the slow path with a64_strip_tbi
     const GuestMemory *mem = (const GuestMemory *)ctx;
     unsigned req = write ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
     if (write && mem->paged && cow_split) *cow_split = 1;
@@ -185,6 +194,39 @@ static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
     return 0;
 }
 
+static int guest_amx_read(void *ctx, uint64_t addr, void *dst, size_t len) {
+    const GuestMemory *mem = (const GuestMemory *)ctx;
+    return guest_copy_in(mem, a64_strip_tbi(addr), dst, len) == 0 ? 0 : -1;
+}
+
+static int guest_amx_write(void *ctx, uint64_t addr, const void *src, size_t len) {
+    const GuestMemory *mem = (const GuestMemory *)ctx;
+    return guest_copy_out(mem, a64_strip_tbi(addr), src, len) == 0 ? 0 : -1;
+}
+
+static size_t thread_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    const CrossAArch64Thread *t = (const CrossAArch64Thread *)ctx;
+    return guest_read_code(t->memory, pc, out, max);
+}
+
+static int thread_code_writable(void *ctx, uint64_t pc, size_t len) {
+    const CrossAArch64Thread *t = (const CrossAArch64Thread *)ctx;
+    return guest_code_writable(t->memory, pc, len);
+}
+
+static int thread_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
+    const CrossAArch64Thread *t = (const CrossAArch64Thread *)ctx;
+    AArch64LiftSource src = {.ctx = t->memory, .fetch = guest_read_code};
+    AArch64LiftOptions opt = {
+        .max_insns = 64,
+        .no_optimize = 0,
+        .superblock = 1,
+        .stop_at_call = 1,
+        .darwin = t->darwin_mode,
+    };
+    return aarch64_lift_block(b, pc, &src, &opt);
+}
+
 static int guest_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
     AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .stop_at_call = 1};
@@ -247,10 +289,12 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
         .cpu = cpu,
         .cntvct = host_cntvct,
         .cntfrq = UINT64_C(1000000000),
-        .ctx = NULL,
+        .amx_read = guest_amx_read,
+        .amx_write = guest_amx_write,
+        .ctx = memory,
     };
     aarch64_cpu_state_init(&t->st, &t->env);
-    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 12) != 0) {
+    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 17) != 0) {
         free(t);
         return NULL;
     }
@@ -272,7 +316,9 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
                                                      jit_arena, jit_arena_cap);
     if (!t) return NULL;
     t->st = parent->st;
+    t->st.amx = NULL;
     t->st.env = &t->env;
+    t->darwin_mode = parent->darwin_mode;
     memcpy(t->vbuf, parent->vbuf, sizeof(t->vbuf));
     if (parent_opaque_regs) {
         aarch64_cpu_state_load(&t->st, (const GuestContext *)parent_opaque_regs);
@@ -336,7 +382,7 @@ static int cross_aarch64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShar
         .ctime_ns = hit->ctime_ns,
         .file_offset = r->mapping.offset + (pc - r->start.value),
         .pc = pc,
-        .flavor = ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
+        .flavor = ((uint64_t)(t->darwin_mode ? 1u : 0u) << 40) | ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
     };
     return 1;
 }
@@ -349,6 +395,7 @@ void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share)
 
 void cross_aarch64_thread_free(CrossAArch64Thread *t) {
     if (!t) return;
+    aarch64_cpu_state_destroy(&t->st);
     if (t->jit_inited) {
         ir_jit_destroy(&t->jit);
         t->jit_inited = 0;
@@ -388,6 +435,62 @@ void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_re
     t->st.tpidr_el0 = tls;
 }
 
+void cross_aarch64_thread_set_darwin(CrossAArch64Thread *t, int darwin) {
+    if (!t) return;
+    int want = darwin ? 1 : 0;
+    if (t->darwin_mode != want) {
+        t->darwin_mode = want;
+        if (t->jit_inited) ir_jit_flush(&t->jit);
+    }
+}
+
+void cross_aarch64_darwin_load_start(CrossAArch64Thread *t, const DarwinThreadStart *start) {
+    if (!t || !start) return;
+    t->darwin_mode = 1;
+    GuestContext regs = {.sp = start->sp, .pc = start->pc};
+    memcpy(regs.x, start->registers, sizeof(start->registers));
+    memset(t->vbuf, 0, sizeof(t->vbuf));
+    regs.v = t->vbuf;
+    aarch64_cpu_state_load(&t->st, &regs);
+    t->st.tpidr_el0 = start->tls;
+}
+
+void cross_aarch64_darwin_recover_pc(KernelTask *task, void *opaque_regs) {
+    if (!task || !opaque_regs) return;
+    GuestContext *regs = (GuestContext *)opaque_regs;
+    regs->pc = kernel_darwin_recover_pc(task, regs->pc);
+}
+
+GuestSyscallResult cross_aarch64_darwin_syscall(KernelTask *task, const DarwinHost *host,
+                                                void *opaque_regs, uint64_t *tls_io,
+                                                int64_t *out_number, uint64_t *out_second,
+                                                DarwinThreadStart *out_cont, uint64_t *out_saved_pc) {
+    GuestContext *regs = (GuestContext *)opaque_regs;
+    int64_t number = (int64_t)regs->x[16];
+    uint64_t second_result = regs->x[1];
+    uint64_t saved_pc = regs->pc;
+    DarwinThreadStart continuation = {0};
+    GuestSyscallResult result = kernel_darwin_syscall(
+        task, host, number, regs->x, tls_io, &second_result, &continuation);
+    if (number == 2 && result.value >= 0) second_result = (result.value == 0);
+    if (out_number) *out_number = number;
+    if (out_second) *out_second = second_result;
+    if (out_cont) *out_cont = continuation;
+    if (out_saved_pc) *out_saved_pc = saved_pc;
+    return result;
+}
+
+void cross_aarch64_darwin_apply_result(void *opaque_regs, uint64_t saved_pc, int64_t number,
+                                       GuestSyscallResult result, uint64_t second_result,
+                                       const DarwinThreadStart *cont, uint64_t *tls_io) {
+    GuestContext *regs = (GuestContext *)opaque_regs;
+    if (regs->pc == saved_pc) {
+        kernel_darwin_apply_syscall_result(
+            number, result, second_result, cont,
+            regs->x, &regs->sp, &regs->pstate, tls_io, &regs->pc);
+    }
+}
+
 int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, IrExit *out_ex,
                                    uint64_t *out_nr, uint64_t out_args[6],
                                    KernelGuestFault *out_fault) {
@@ -401,13 +504,13 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         .paged = NULL,
     };
     IrCacheHost host = {
-        .ctx = t->memory,
+        .ctx = t,
         .guest = &aarch64_ir_guest,
-        .read_code = guest_read_code,
+        .read_code = thread_read_code,
         .same_code = NULL,
-        .lift = guest_lift_a64,
+        .lift = thread_lift_a64,
         .generation = t->map_gen,
-        .writable = guest_code_writable,
+        .writable = thread_code_writable,
         .owner = (uint64_t)(uintptr_t)t,
     };
     uint64_t ran = 0;
@@ -417,11 +520,23 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         t->st.excl_size = 0;
     }
     if (out_ex->kind == IR_EXIT_SYSCALL) {
-        if (out_nr) *out_nr = t->st.x[8];
+        if (out_nr) *out_nr = t->darwin_mode ? t->st.x[16] : t->st.x[8];
         if (out_args) {
             for (int i = 0; i < 6; ++i) out_args[i] = t->st.x[i];
         }
     } else if (out_ex->kind == IR_EXIT_FAULT || out_ex->kind == IR_EXIT_TRAP) {
+        if (t->darwin_mode &&
+            (debug_option("darwin-service-trace") ||
+             (out_ex->kind == IR_EXIT_TRAP &&
+              (out_ex->trap == IR_TRAP_UNIMPLEMENTED || out_ex->trap == IR_TRAP_ILLEGAL)))) {
+            uint32_t raw_insn = 0;
+            (void)guest_ir_read(t->memory, out_ex->pc, &raw_insn, 4);
+            fprintf(stderr, "vmia a64-ir kind=%u trap=%u fault=%u pc=%#llx insn=%#010x info=%#llx sp=%#llx x0=%#llx x30=%#llx\n",
+                    out_ex->kind, out_ex->trap, out_ex->fault,
+                    (unsigned long long)out_ex->pc, raw_insn, (unsigned long long)out_ex->info,
+                    (unsigned long long)t->st.sp, (unsigned long long)t->st.x[0],
+                    (unsigned long long)t->st.x[30]);
+        }
         aarch64_cpu_exit(&t->st, out_ex);
         if (out_ex->kind == IR_EXIT_TRAP && out_ex->trap == IR_TRAP_FETCH &&
             guest_fault_kind(t->memory, out_ex->info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {

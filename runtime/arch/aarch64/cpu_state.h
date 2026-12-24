@@ -27,6 +27,8 @@ typedef struct AArch64CpuEnv {
     const GuestCpuModel *cpu;
     uint64_t (*cntvct)(void *ctx);
     uint64_t cntfrq; // counter frequency in Hz (default 1000000000 = 1 GHz)
+    int (*amx_read)(void *ctx, uint64_t addr, void *dst, size_t len);
+    int (*amx_write)(void *ctx, uint64_t addr, const void *src, size_t len);
     void *ctx;
 } AArch64CpuEnv;
 
@@ -56,6 +58,8 @@ typedef struct AArch64CpuState {
     uint32_t exit_kind; // AArch64ExitKind
     uint32_t preempt;
     uint64_t exit_info[4]; // [0]=sig, [1]=si_code, [2]=si_addr, [3]=esr
+    uint64_t guest_aprr;
+    void *amx; // lazy-allocated AArch64AmxState for Darwin/Apple Silicon AMX
     const AArch64CpuEnv *env;
 } AArch64CpuState;
 
@@ -75,11 +79,13 @@ typedef struct AArch64CpuState {
 #define AARCH64_SLOT_EXCL_VAL1 ((uint32_t)(offsetof(AArch64CpuState, excl_val) + 8u))
 #define AARCH64_SLOT_EXCL_SIZE ((uint32_t)offsetof(AArch64CpuState, excl_size))
 #define AARCH64_SLOT_SCRATCH ((uint32_t)offsetof(AArch64CpuState, scratch))
+#define AARCH64_SLOT_GUEST_APRR ((uint32_t)offsetof(AArch64CpuState, guest_aprr))
 
 enum {
     AARCH64_HELPER_MRS = 0,
     AARCH64_HELPER_FP_OP,
     AARCH64_HELPER_SIMD_OP,
+    AARCH64_HELPER_AMX,
     AARCH64_HELPER_COUNT,
 };
 
@@ -87,6 +93,7 @@ extern const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT];
 extern const IrGuest aarch64_ir_guest;
 
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env);
+void aarch64_cpu_state_destroy(AArch64CpuState *s);
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env);
 uint64_t aarch64_cpu_state_pstate(const AArch64CpuState *s);
 void aarch64_cpu_state_set_pstate(AArch64CpuState *s, uint64_t pstate);

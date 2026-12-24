@@ -12,6 +12,7 @@
 #include "abi/guest_abi.h"
 #include "arch/ir/ir_jit.h"
 #include "core/guest.h"
+#include "core/task/darwin_syscall.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
@@ -72,6 +73,18 @@ void cross_aarch64_thread_set_tls(CrossAArch64Thread *t, uint64_t tls);
 
 void cross_aarch64_thread_save_regs(CrossAArch64Thread *t, void *opaque_regs, int for_syscall);
 void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_regs, uint64_t tls);
+
+// Darwin (arm64e Mach-O) mode & opaque-register helpers for non-AArch64 workers.
+void cross_aarch64_thread_set_darwin(CrossAArch64Thread *t, int darwin);
+void cross_aarch64_darwin_load_start(CrossAArch64Thread *t, const DarwinThreadStart *start);
+void cross_aarch64_darwin_recover_pc(KernelTask *task, void *opaque_regs);
+GuestSyscallResult cross_aarch64_darwin_syscall(KernelTask *task, const DarwinHost *host,
+                                                void *opaque_regs, uint64_t *tls_io,
+                                                int64_t *out_number, uint64_t *out_second,
+                                                DarwinThreadStart *out_cont, uint64_t *out_saved_pc);
+void cross_aarch64_darwin_apply_result(void *opaque_regs, uint64_t saved_pc, int64_t number,
+                                       GuestSyscallResult result, uint64_t second_result,
+                                       const DarwinThreadStart *cont, uint64_t *tls_io);
 
 // Runs up to `max_blocks` IR JIT blocks (caller holds `KSYS_LOCK_MM_READ`).
 // Returns 0 on normal slice exit (`*out_ex` populated; `*out_nr`/`out_args` filled on

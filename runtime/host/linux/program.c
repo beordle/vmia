@@ -3,9 +3,7 @@
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"
-#if defined(__aarch64__)
 #include "abi/darwin/macho.h"
-#endif
 
 #include <string.h>
 #include <sys/mman.h>
@@ -60,7 +58,6 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine)
     return address;
 }
 
-#if defined(__aarch64__)
 static void install_darwin_commpage(LinuxAddressSpace *space) {
     // XNU ARM64 user-readable commpages at 0x0000000fffff4000 (RO) and 0x0000000fffffc000 (16 KiB each).
     // Populated purely from portable constants — no macOS host required.
@@ -78,7 +75,6 @@ static void install_darwin_commpage(LinuxAddressSpace *space) {
         (void)mm_record_map(&space->memory, bases[i], COMMPAGE_SIZE, GUEST_READ);
     }
 }
-#endif
 
 int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
                           const GuestCpuAux *cpu, LinuxProgram *out) {
@@ -110,7 +106,6 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
-#if defined(__aarch64__)
     if (program->darwin_macho) {
         out->darwin_macho = 1;
         out->vdso = 0;
@@ -132,7 +127,6 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         kernel_program_loaded(program);
         return 0;
     }
-#endif
     int64_t vdso = install_vdso(space, program->image.machine);
     if (vdso < 0) return (int)vdso;
     out->vdso = (uint64_t)vdso;

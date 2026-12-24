@@ -5463,11 +5463,19 @@ int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
     if (opcode != 1 && opcode != 2) return -LINUX_EOPNOTSUPP;
     GuestSyscall call = {.number = 98, .args = {args[1], KERNEL_FUTEX_PRIVATE_FLAG}};
     if (number == 516) {
+        int count = (opcode == 2 || (operation & 0x300u)) ? INT32_MAX : 1;
         call.args[1] |= KERNEL_FUTEX_WAKE;
         // ulock_wait always returns 0 (no remaining-waiter count), so waking only one
         // waiter on UL_UNFAIR_LOCK can strand other waiters without the contended bit.
-        call.args[2] = (opcode == 2 || (operation & 0x300u)) ? INT32_MAX : 1;
+        call.args[2] = (uint64_t)count;
         int64_t result = kernel_darwin_linux_syscall(task, &call).value;
+        // Waiters in darwin_ulock may sleep via portable_futex_wait_until -> host_word_wait
+        // (shared FUTEX_WAIT_BITSET key), so also wake host futex_words.
+        if (task->process && task->process->futex_words && task->process->futex_words->wake) {
+            int hw = task->process->futex_words->wake(task->process->futex_words,
+                                                      task->process->memory, args[1], count);
+            if (hw > 0) result = result > 0 ? result + hw : hw;
+        }
         return result == 0 ? -LINUX_ENOENT : (result < 0 ? result : 0);
     }
     if (opcode == 2) {

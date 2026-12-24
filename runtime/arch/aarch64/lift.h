@@ -24,6 +24,7 @@ typedef struct AArch64LiftOptions {
     int no_optimize;
     int superblock;
     int stop_at_call;
+    int darwin;
 } AArch64LiftOptions;
 
 int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, const AArch64LiftOptions *options);

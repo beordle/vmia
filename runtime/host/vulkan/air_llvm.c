@@ -212,6 +212,8 @@ static int air_llvm_load(void) {
         "/usr/local/opt/llvm/lib/libLLVM.dylib",
         "libLLVM.dylib",
 #else
+        "libLLVM.so.20",
+        "libLLVM-20.so",
         "libLLVM.so.19.1",
         "/usr/lib/libLLVM.so.19.1",
         "libLLVM-19.so",
@@ -219,6 +221,9 @@ static int air_llvm_load(void) {
         "libLLVM.so.18.1",
         "libLLVM-18.so",
         "libLLVM.so.17",
+        "libLLVM-17.so",
+        "/lib64/libLLVM-17.so",
+        "libLLVM-16.so",
         "libLLVM.so",
 #endif
     };

@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-x86_64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target linux-aarch64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
@@ -571,6 +571,7 @@ arch/x86_64/x87_math.c
 [ir-aarch64]
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
+arch/aarch64/amx.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and

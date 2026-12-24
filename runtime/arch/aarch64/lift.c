@@ -661,12 +661,62 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
 }
 
 static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int stop_at_call,
-                     uint64_t *next_pc, FlagHint *fh, uint64_t *inline_lr) {
+                     int darwin, uint64_t *next_pc, FlagHint *fh, uint64_t *inline_lr) {
     unsigned rd = insn & 31u;
     unsigned rn = (insn >> 5) & 31u;
     unsigned rm = (insn >> 16) & 31u;
     unsigned ra = (insn >> 10) & 31u;
     unsigned sf = (insn >> 31) & 1u;
+
+    // 0. Apple Silicon / arm64e extensions (AMX, PAuth authenticated branches/loads/ops).
+    if (darwin && (insn & 0xfffffc00u) == 0x00201000u) {
+        return emit_checked_helper(b, pc, AARCH64_HELPER_AMX, insn);
+    }
+    if (darwin) {
+        int auth_ret = (insn & ~0x400u) == 0xd65f0bffu;
+        int auth_zero = (insn & 0xffdff81fu) == 0xd61f081fu;
+        int auth_reg = (insn & 0xffdff800u) == 0xd71f0800u;
+        if (auth_ret || auth_zero || auth_reg) {
+            unsigned target_r = auth_ret ? 30u : rn;
+            if (target_r != 31u) {
+                IrValue target = ir_bin(b, IR_AND, get_reg(b, target_r, 1, 0),
+                                        ir_const(b, IR_I64, UINT64_C(0x0000ffffffffffff)));
+                int is_call = !auth_ret && ((insn & 0x200000u) != 0);
+                if (is_call) put_reg(b, 30, 1, 0, ir_const(b, IR_I64, pc + 4u));
+                IrJumpHint hint = auth_ret ? IR_HINT_RETURN : (is_call ? IR_HINT_CALL : IR_HINT_NONE);
+                ir_term_jump_ind(b, target, hint);
+                if (is_call) b->term.pc_false = pc + 4u;
+                return 1;
+            }
+        }
+        if ((insn & 0xff200400u) == 0xf8200400u) { // LDRAA / LDRAB
+            int writeback = (insn & 0x800u) && rn != rd;
+            unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
+            int64_t offset = sext(immediate, 10) * 8;
+            IrValue base = ir_bin(b, IR_AND, get_reg(b, rn, 1, 1),
+                                  ir_const(b, IR_I64, UINT64_C(0xff00ffffffffffff)));
+            IrValue ea = offset ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)offset)) : base;
+            IrValue val = ir_load(b, IR_I64, ea, 0);
+            put_reg(b, rd, 1, 0, val);
+            if (writeback) put_reg(b, rn, 1, 1, ea);
+            return 0;
+        }
+        if ((insn & 0xffff8000u) == 0xdac10000u) { // PAC* / AUT* / XPAC*
+            unsigned op2 = (insn >> 10) & 0x7u;
+            int is_xpac = (insn & 0x4000u) != 0;
+            int is_pac = !is_xpac && op2 <= 3u;
+            int is_data = is_xpac ? (op2 == 1u) : (op2 >= 6u);
+            if (!is_pac && rd != 31u) {
+                uint64_t mask = is_data ? UINT64_C(0xff00ffffffffffff) : UINT64_C(0x0000ffffffffffff);
+                put_reg(b, rd, 1, 0, ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, mask)));
+            }
+            return 0;
+        }
+        if ((insn & 0xffe0fc00u) == 0x9ac03000u) { // PACGA
+            put_reg(b, rd, 1, 0, ir_const(b, IR_I64, 0));
+            return 0;
+        }
+    }
 
     // 1. Data Processing -- Immediate (bits [28:26] == 100)
     if (((insn >> 26) & 7u) == 4u) {
@@ -923,6 +973,20 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                 return 0;
             }
+            if (darwin && (insn & 0xfffffc1fu) == 0xd503201fu) {
+                // HINT-space PAuth strip for pre-signed pointers (e.g. dyld_shared_cache).
+                if (insn == 0xd503239fu || insn == 0xd50323bfu || insn == 0xd50323dfu ||
+                    insn == 0xd50323ffu || insn == 0xd50320ffu) {
+                    put_reg(b, 30, 1, 0, ir_bin(b, IR_AND, get_reg(b, 30, 1, 0),
+                                                ir_const(b, IR_I64, UINT64_C(0x0000ffffffffffff))));
+                    return 0;
+                }
+                if (insn == 0xd503219fu || insn == 0xd50321dfu) {
+                    put_reg(b, 17, 1, 0, ir_bin(b, IR_AND, get_reg(b, 17, 1, 0),
+                                                ir_const(b, IR_I64, UINT64_C(0x0000ffffffffffff))));
+                    return 0;
+                }
+            }
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
             // IC IVAU / DC CVAU / DC CIVAC -> NOP in IR interpreter
             if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||
@@ -940,6 +1004,32 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             if ((insn & 0xffc00000u) == 0xd5000000u && (insn & 0x00100000u)) {
                 unsigned is_read = (insn >> 21) & 1u;
                 unsigned sysreg = (insn >> 5) & 0xffffu;
+                if (darwin) {
+                    uint32_t sysop = insn & ~31u;
+                    if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
+                        put_reg(b, rd, 1, 0, ir_const(b, IR_I64, 0));
+                        return 0;
+                    }
+                    if (sysop == 0xd51bd040u) return 0; // MSR TPIDR_EL0, Xt -> NOP
+                    if (sysop == 0xd53bd060u) { // MRS Xt, TPIDRRO_EL0 -> TLS
+                        put_reg(b, rd, 1, 0, ir_get(b, IR_I64, AARCH64_SLOT_TPIDR));
+                        return 0;
+                    }
+                    if (sysop == 0xd53ef1a0u) { // MRS Xt, APRR_EL0
+                        put_reg(b, rd, 1, 0, ir_get(b, IR_I64, AARCH64_SLOT_GUEST_APRR));
+                        return 0;
+                    }
+                    if (sysop == 0xd51ef1a0u) { // MSR APRR_EL0, Xt
+                        ir_put(b, AARCH64_SLOT_GUEST_APRR, get_reg(b, rd, 1, 0));
+                        return 0;
+                    }
+                    if (sysop == 0xd53cfac0u) { // MRS Xt, S3_4_C15_C10_6 -> CNTVCT_EL0
+                        IrValue v = ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_MRS], IR_I64,
+                                            ir_const(b, IR_I64, 0xdf02u), IR_NONE, IR_NONE);
+                        put_reg(b, rd, 1, 0, v);
+                        return 0;
+                    }
+                }
                 if (sysreg == 0xde82u || sysreg == 0x5e82u) { // TPIDR_EL0
                     if (is_read) put_reg(b, rd, 1, 0, ir_get(b, IR_I64, AARCH64_SLOT_TPIDR));
                     else ir_put(b, AARCH64_SLOT_TPIDR, get_reg(b, rd, 1, 0));
@@ -979,12 +1069,43 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                     put_reg(b, rd, 1, 0, v);
                     return 0;
                 }
+                if (darwin) return 0; // Apple-private MSR writes are NOPs in portable mode
             }
         }
     }
 
     // 3. Loads and Stores (bit 27 == 1, bit 25 == 0)
     if ((insn & 0x0a000000u) == 0x08000000u) {
+        // 3a0. ARMv8.3-RCPC LDAPR{B,H,} (size 38bfc000) and ARMv8.4-RCPC2 LDAPUR/STLUR (size 19 opc 0 imm9 00)
+        if ((insn & 0x3ffffc00u) == 0x38bfc000u) {
+            unsigned size = (insn >> 30) & 3u;
+            IrType mty = size == 0 ? IR_I8 : size == 1 ? IR_I16 : size == 2 ? IR_I32 : IR_I64;
+            IrValue v = ir_load(b, mty, get_reg(b, rn, 1, 1), mem_flags(rn));
+            put_reg(b, rd, size == 3, 0, size < 2 ? ir_conv(b, IR_ZEXT, IR_I32, v) : v);
+            return 0;
+        }
+        if ((insn & 0x3f200c00u) == 0x19000000u) {
+            unsigned size = (insn >> 30) & 3u;
+            unsigned opc = (insn >> 22) & 3u;
+            int64_t imm9 = sext((insn >> 12) & 0x1ffu, 9);
+            IrValue base = get_reg(b, rn, 1, 1);
+            IrValue addr = imm9 ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)imm9)) : base;
+            IrType mty = size == 0 ? IR_I8 : size == 1 ? IR_I16 : size == 2 ? IR_I32 : IR_I64;
+            unsigned fl = mem_flags(rn);
+            if (opc == 0) { // STLUR{B,H,}
+                IrValue v = get_reg(b, rd, size == 3, 0);
+                if (size < 2) v = ir_conv(b, IR_TRUNC, mty, v);
+                ir_store(b, addr, v, fl);
+            } else { // LDAPUR{B,H,SB,SH,SW,}
+                IrValue v = ir_load(b, mty, addr, fl);
+                int is_signed = (opc >= 2);
+                int dst64 = (opc == 2) || (opc == 1 && size == 3);
+                IrType dty = gpr_ty(dst64);
+                if (mty != dty) v = ir_conv(b, is_signed ? IR_SEXT : IR_ZEXT, dty, v);
+                put_reg(b, rd, dst64, 0, v);
+            }
+            return 0;
+        }
         // 3a. Load/Store Exclusive & Load-Acquire/Store-Release (bits [29:24] == 001000)
         if ((insn & 0x3f000000u) == 0x08000000u) {
             unsigned size = (insn >> 30) & 3u;
@@ -1207,6 +1328,43 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             }
             IrValue old = ir_cmpxchg(b, addr, expected, repl, mem_flags(rn));
             put_reg(b, rm, size == 3, 0, size < 2 ? ir_conv(b, IR_ZEXT, IR_I32, old) : old);
+            return 0;
+        }
+        // CASP (32-bit/64-bit pair): (insn & 0xbfa07c00) == 0x08207c00
+        if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+            unsigned is64 = (insn >> 30) & 1u;
+            unsigned rs = rm;
+            unsigned rt = rd;
+            IrValue addr = get_reg(b, rn, 1, 1);
+            unsigned fl = mem_flags(rn);
+            if (!is64) {
+                IrValue elo = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rs, 0, 0));
+                IrValue ehi = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, (rs + 1u) & 31u, 0, 0));
+                IrValue exp64 = ir_bin(b, IR_OR, elo, ir_bin(b, IR_SHL, ehi, ir_const(b, IR_I64, 32)));
+                IrValue rlo = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rt, 0, 0));
+                IrValue rhi = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, (rt + 1u) & 31u, 0, 0));
+                IrValue rep64 = ir_bin(b, IR_OR, rlo, ir_bin(b, IR_SHL, rhi, ir_const(b, IR_I64, 32)));
+                IrValue old64 = ir_cmpxchg(b, addr, exp64, rep64, fl);
+                put_reg(b, rs, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, old64));
+                put_reg(b, (rs + 1u) & 31u, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, ir_bin(b, IR_SHR, old64, ir_const(b, IR_I64, 32))));
+            } else {
+                IrValue addr2 = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, 8));
+                IrValue elo = get_reg(b, rs, 1, 0);
+                IrValue ehi = get_reg(b, (rs + 1u) & 31u, 1, 0);
+                IrValue rlo = get_reg(b, rt, 1, 0);
+                IrValue rhi = get_reg(b, (rt + 1u) & 31u, 1, 0);
+                IrValue clo = ir_load(b, IR_I64, addr, fl);
+                IrValue chi = ir_load(b, IR_I64, addr2, fl);
+                IrValue eq_lo = ir_cmp(b, IR_EQ, clo, elo);
+                IrValue eq_hi = ir_cmp(b, IR_EQ, chi, ehi);
+                IrValue eq = ir_bin(b, IR_AND, eq_lo, eq_hi);
+                IrValue nlo = ir_select(b, eq, rlo, elo);
+                IrValue nhi = ir_select(b, eq, rhi, ehi);
+                (void)ir_cmpxchg(b, addr, elo, nlo, fl);
+                (void)ir_cmpxchg(b, addr2, ehi, nhi, fl);
+                put_reg(b, rs, 1, 0, clo);
+                put_reg(b, (rs + 1u) & 31u, 1, 0, chi);
+            }
             return 0;
         }
 
@@ -1693,7 +1851,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_vreg_scalar(b, rd, 8, ir_conv(b, IR_FCVT, IR_I64, vn));
                 return 0;
             }
-            if (opcode >= 8 && opcode <= 15) { // FRINT*
+            if (opcode == 7 || (opcode >= 8 && opcode <= 15)) { // FCVT Hd, Sn/Dn or FRINT*
                 return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
             }
         }
@@ -1803,8 +1961,16 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             }
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
+        // 5f2. Scalar FP <-> fixed-point integer: SCVTF/UCVTF/FCVTZS/FCVTZU #fbits
+        if ((insn & 0x5f200000u) == 0x1e000000u && ftype <= 1) {
+            return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
+        }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
         if ((insn & 0x5f000000u) == 0x1f000000u && ftype <= 1) {
+            return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
+        }
+        // 5g2. Scalar FP16 (ftype == 3): FMOV/FADD/FSUB/FMUL/FDIV/FCVT/FCMP/FCSEL/FMADD/int<->H
+        if ((insn & 0x5e000000u) == 0x1e000000u && ftype == 3) {
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP
@@ -1821,6 +1987,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
     int superblock = options ? options->superblock : 0;
     int stop_at_call = options ? options->stop_at_call : 0;
     int no_opt = options ? options->no_optimize : 0;
+    int darwin = options ? options->darwin : 0;
 
     ir_block_reset(b, pc);
     b->nranges = 1;
@@ -1868,7 +2035,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
         uint32_t op_start = b->nops;
         uint64_t prev_lr = inline_lr;
         int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, stop_at_call,
-                            &next_pc, &fh, &inline_lr);
+                            darwin, &next_pc, &fh, &inline_lr);
         // Invalidate inline_lr if any non-BL instruction wrote X30 or called a state-writing helper.
         if (prev_lr && inline_lr == prev_lr) {
             for (uint32_t oi = op_start; oi < b->nops; ++oi) {
