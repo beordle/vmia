@@ -590,6 +590,21 @@ static void advise_discarding(void) {
     guest_regions_dispose(&memory);
 }
 
+// mm_pages_touched: a page is untouched when no byte of it is, whichever of the two has larger pages.
+static void pages_touched(void) {
+    unsigned char map[4];
+    memset(map, 1, sizeof(map));
+    mm_pages_touched(map, 0x4000, 0x5000, 0x6000); // the second of page 1's four host pages
+    CHECK(map[0] && !map[1] && map[2] && map[3]);
+    mm_pages_touched(map, 0x4000, 0xf000, 0x10000); // the last of page 3's
+    CHECK(map[0] && !map[1] && map[2] && !map[3]);
+    mm_pages_touched(map, 0x4000, 0x4000, 0x4000); // none
+    CHECK(map[0] && map[2]);
+    memset(map, 1, sizeof(map));
+    mm_pages_touched(map, 0x1000, 0x1000, 0x3000); // host pages of several of the guest's
+    CHECK(map[0] && !map[1] && !map[2] && map[3]);
+}
+
 // mm_fork_copy: two memories at the same guest addresses, each on a buffer of its own
 // (GuestMemory.fixed_backing). Private memory is copied, MADV_WIPEONFORK memory is zero, DONTFORK
 // memory is left out, shared memory goes to MmHost.share, the stack and the region list come along.
@@ -1710,6 +1725,7 @@ int main(void) {
     layout();
     abi_page_sizes();
     large_guest_pages();
+    pages_touched();
     fork_copy();
     file_mappings();
     indexed_files();
