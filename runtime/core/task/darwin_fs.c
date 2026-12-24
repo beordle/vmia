@@ -61,7 +61,7 @@ static int64_t darwin_open_fsevents(KernelTask *task, uint64_t open_flags) {
 // The absolute paths this program last opened files by, for fsgetpath, which names a file by its
 // number alone: a host other than macOS has no way back from a number to a path. A ring: an old one
 // is forgotten.
-enum { OPENED_PATHS = 1024 };
+enum { OPENED_PATHS = 4096 };
 
 struct DarwinOpenedPaths {
     KernelMutex lock;
@@ -149,6 +149,19 @@ int64_t darwin_fsgetpath(KernelTask *task, const DarwinHost *darwin, const uint6
             break;
         }
         if (paths) kernel_mutex_unlock(&paths->lock);
+        if (size == -LINUX_ENOENT && task->process->files && task->process->files->table) {
+            KernelFiles *files = task->process->files;
+            for (int fd = 0; fd < 256; ++fd) {
+                const GuestFdResource *file = guest_fd_get(files->table, fd);
+                uint64_t number = 0;
+                if (!file || file_number(files->table, fd, &number) || number != args[3]) continue;
+                if (!kernel_files_describe_file(files, file, path, sizeof(path)) && path[0] == '/') {
+                    size_t length = strlen(path) + 1;
+                    size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
+                    break;
+                }
+            }
+        }
     }
     if (size > 0 && guest_copy_out(memory, args[0], path, (size_t)size)) return -LINUX_EFAULT;
     return size;
