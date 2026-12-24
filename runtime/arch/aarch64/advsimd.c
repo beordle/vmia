@@ -29,6 +29,7 @@ enum {
 // One instruction's view of FPCR and the FPSR bits it raises.
 typedef struct {
     uint32_t fpcr, fpsr;
+    unsigned features; // AARCH64_FEATURE_*
 } Fp;
 
 static unsigned bits(uint32_t insn, unsigned low, unsigned count) { return (insn >> low) & ((1u << count) - 1u); }
@@ -335,25 +336,64 @@ enum {
     F_RECPS,
     F_RSQRTS,
     F_NMUL,
+    F_SQRT, // half_op's
+    F_FMA,
 };
 
+// A half-precision result from `t`, the exact one or the exact one rounded to odd in double: rounded
+// once, with `mode`. Double's 53 bits are more than the 2 * 11 + 2 that makes that right for every
+// operation here, and FMA's and the reciprocal steps' sums are rounded to odd, which keeps what is
+// below in the last bit.
+static uint64_t half_round(float64_t t, uint_fast8_t mode) {
+    softfloat_roundingMode = softfloat_round_odd;
+    float32_t x = f64_to_f32(t);
+    softfloat_roundingMode = mode;
+    return f32_to_f16(x).v;
+}
+static float64_t half_wide(uint64_t v) { return f32_to_f64(f16_to_f32((float16_t){(uint16_t)v})); }
+// An operation on half-precision operands (never NaNs): in double rounded to odd, then to half. The
+// sign of an exact zero sum depends on the mode, so a zero is computed again in it (exactly).
+static uint64_t half_op(unsigned op, uint64_t a, uint64_t b, uint64_t c) {
+    uint_fast8_t mode = softfloat_roundingMode;
+    float64_t x = half_wide(a), y = half_wide(b), z = half_wide(c), t;
+    softfloat_roundingMode = softfloat_round_odd;
+    for (;;) {
+        switch (op) {
+        case F_ADD: t = f64_add(x, y); break;
+        case F_SUB: t = f64_sub(x, y); break;
+        case F_MUL: t = f64_mul(x, y); break;
+        case F_DIV: t = f64_div(x, y); break;
+        case F_SQRT: t = f64_sqrt(x); break;
+        default: t = f64_mulAdd(x, y, z); break; // F_FMA
+        }
+        if (!f_iszero(t.v, 8) || softfloat_roundingMode == mode) break;
+        softfloat_roundingMode = mode;
+    }
+    return half_round(t, mode);
+}
+
 static uint64_t sf_add(uint64_t a, uint64_t b, unsigned esz) {
+    if (esz == 2) return half_op(F_ADD, a, b, 0);
     return esz == 4 ? f32_add((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}).v
                     : f64_add((float64_t){a}, (float64_t){b}).v;
 }
 static uint64_t sf_sub(uint64_t a, uint64_t b, unsigned esz) {
+    if (esz == 2) return half_op(F_SUB, a, b, 0);
     return esz == 4 ? f32_sub((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}).v
                     : f64_sub((float64_t){a}, (float64_t){b}).v;
 }
 static uint64_t sf_mul(uint64_t a, uint64_t b, unsigned esz) {
+    if (esz == 2) return half_op(F_MUL, a, b, 0);
     return esz == 4 ? f32_mul((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}).v
                     : f64_mul((float64_t){a}, (float64_t){b}).v;
 }
 static uint64_t sf_div(uint64_t a, uint64_t b, unsigned esz) {
+    if (esz == 2) return half_op(F_DIV, a, b, 0);
     return esz == 4 ? f32_div((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}).v
                     : f64_div((float64_t){a}, (float64_t){b}).v;
 }
 static uint64_t sf_fma(uint64_t a, uint64_t b, uint64_t c, unsigned esz) { // a * b + c, one rounding
+    if (esz == 2) return half_op(F_FMA, a, b, c);
     return esz == 4 ? f32_mulAdd((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}, (float32_t){(uint32_t)c}).v
                     : f64_mulAdd((float64_t){a}, (float64_t){b}, (float64_t){c}).v;
 }
@@ -371,7 +411,7 @@ static uint64_t f_maxmin(uint64_t a, uint64_t b, unsigned esz, int is_max) {
 }
 
 // The two-operand arithmetic (FPAdd, FPSub, FPMul, FPDiv, FPMax, FPMin, FPMaxNum, FPMinNum,
-// FPMulX, FABD, FPRecipStepFused, FPRSqrtStepFused, FNMUL) of single or double operands.
+// FPMulX, FABD, FPRecipStepFused, FPRSqrtStepFused, FNMUL).
 static uint64_t f_op2(Fp *fp, unsigned op, uint64_t a, uint64_t b, unsigned esz) {
     uint64_t sign = f_sign(esz);
     a = f_flush(fp, a, esz);
@@ -410,7 +450,11 @@ static uint64_t f_op2(Fp *fp, unsigned op, uint64_t a, uint64_t b, unsigned esz)
     case F_DIV: r = sf_div(a, b, esz); break;
     case F_RECPS: r = sf_fma(a, b, f_const(esz, 0), esz); break;
     default: // F_RSQRTS: (3 - a * b) / 2 rounded once
-        if (esz == 4) {
+        if (esz == 2) { // in double, exactly, then halved
+            float64_t t = f64_mulAdd(half_wide(a), half_wide(b), (float64_t){f_const(8, 2)});
+            if (!f_isinf(t.v, 8) && !f_iszero(t.v, 8)) t.v -= UINT64_C(1) << 52;
+            r = half_round(t, softfloat_roundingMode);
+        } else if (esz == 4) {
             // In double, rounded to odd, then halved (exact) and rounded to single: one rounding.
             uint_fast8_t mode = softfloat_roundingMode;
             softfloat_roundingMode = softfloat_round_odd;
@@ -458,7 +502,9 @@ static uint64_t f_sqrt(Fp *fp, uint64_t a, unsigned esz) {
     a = f_flush(fp, a, esz);
     if (f_isnan(a, esz)) return f_procnan(fp, a, esz);
     sf_begin(sf_mode_of(fp->fpcr));
-    uint64_t r = esz == 4 ? f32_sqrt((float32_t){(uint32_t)a}).v : f64_sqrt((float64_t){a}).v;
+    uint64_t r = esz == 2   ? half_op(F_SQRT, a, 0, 0)
+                 : esz == 4 ? f32_sqrt((float32_t){(uint32_t)a}).v
+                            : f64_sqrt((float64_t){a}).v;
     return sf_end(fp, r, esz);
 }
 
@@ -481,8 +527,10 @@ static uint64_t f_roundint(Fp *fp, uint64_t a, unsigned esz, uint_fast8_t mode, 
     a = f_flush(fp, a, esz);
     if (f_isnan(a, esz)) return f_procnan(fp, a, esz);
     sf_begin(mode);
-    uint64_t r = esz == 4 ? f32_roundToInt((float32_t){(uint32_t)a}, mode, exact).v
-                          : f64_roundToInt((float64_t){a}, mode, exact).v;
+    uint64_t r;
+    if (esz == 2) r = f32_to_f16(f32_roundToInt(f16_to_f32((float16_t){(uint16_t)a}), mode, exact)).v; // exact
+    else if (esz == 4) r = f32_roundToInt((float32_t){(uint32_t)a}, mode, exact).v;
+    else r = f64_roundToInt((float64_t){a}, mode, exact).v;
     sf_flags(fp, softfloat_exceptionFlags);
     return r;
 }
@@ -558,7 +606,7 @@ static uint64_t f_convert(Fp *fp, uint64_t v, unsigned from, unsigned to, uint_f
     return sf_end(fp, r, to);
 }
 
-// FPToFixed: a single or double to a `obits`-bit integer with `fbits` fraction bits.
+// FPToFixed: a float to a `obits`-bit integer with `fbits` fraction bits.
 static uint64_t f_to_int(Fp *fp, uint64_t v, unsigned esz, unsigned fbits, uint_fast8_t mode, int is_unsigned,
                          unsigned obits) {
     v = f_flush(fp, v, esz);
@@ -598,7 +646,7 @@ static uint64_t f_to_int(Fp *fp, uint64_t v, unsigned esz, unsigned fbits, uint_
     return out;
 }
 
-// FixedToFP: a `ibits`-bit integer with `fbits` fraction bits to single or double.
+// FixedToFP: a `ibits`-bit integer with `fbits` fraction bits to a float.
 static uint64_t f_from_int(Fp *fp, uint64_t v, unsigned ibits, int is_unsigned, unsigned fbits, unsigned esz) {
     v &= emask(ibits / 8u);
     int neg = 0;
@@ -618,6 +666,14 @@ static uint64_t f_from_int(Fp *fp, uint64_t v, unsigned ibits, int is_unsigned, 
     // The magnitude is rounded as a positive number: a directed mode rounds it the other way.
     if (neg && mode == softfloat_round_max) mode = softfloat_round_min;
     else if (neg && mode == softfloat_round_min) mode = softfloat_round_max;
+    if (esz == 2) { // in double, rounded to odd and scaled exactly; then the one rounding
+        sf_begin(softfloat_round_odd);
+        float64_t t = i64_to_f64((int64_t)mag);
+        if (t.v) t.v += (uint64_t)(int64_t)((int)scale - (int)fbits) << 52;
+        uint64_t half = half_round(t, mode);
+        sf_flags(fp, softfloat_exceptionFlags);
+        return neg ? half | f_sign(2) : half;
+    }
     sf_begin(mode);
     uint64_t r = esz == 4 ? i64_to_f32((int64_t)mag).v : i64_to_f64((int64_t)mag).v;
     sf_flags(fp, softfloat_exceptionFlags);
@@ -665,14 +721,14 @@ static uint64_t f_recpe(Fp *fp, uint64_t v, unsigned esz) {
         return f_inf(esz, neg);
     }
     uint64_t mag = v & ~f_sign(esz);
-    if ((esz == 4 && mag < (UINT64_C(1) << 21)) || (esz == 8 && mag < (UINT64_C(1) << 50))) {
+    if ((esz == 2 && mag < (UINT64_C(1) << 8)) || (esz == 4 && mag < (UINT64_C(1) << 21)) || (esz == 8 && mag < (UINT64_C(1) << 50))) {
         fp->fpsr |= FPSR_OFC | FPSR_IXC;
         return round_to_inf(fp->fpcr, neg) ? f_inf(esz, neg) : f_maxnorm(esz, neg);
     }
-    unsigned ebits = esz == 4 ? 8u : 11u, fbits = esz == 4 ? 23u : 52u;
+    unsigned ebits = esz == 2 ? 5u : esz == 4 ? 8u : 11u, fbits = esz == 2 ? 10u : esz == 4 ? 23u : 52u;
     int exp = (int)((v >> fbits) & ((1u << ebits) - 1u));
-    int exp_off = esz == 4 ? 253 : 2045;
-    if (exp >= exp_off && (fp->fpcr & FPCR_FZ)) {
+    int exp_off = esz == 2 ? 29 : esz == 4 ? 253 : 2045;
+    if (exp >= exp_off && (fp->fpcr & FPCR_FZ) && esz != 2) {
         fp->fpsr |= FPSR_UFC;
         return neg ? f_sign(esz) : 0;
     }
@@ -711,9 +767,9 @@ static uint64_t f_rsqrte(Fp *fp, uint64_t v, unsigned esz) {
         return f_defnan(esz);
     }
     if (f_isinf(v, esz)) return 0;
-    unsigned ebits = esz == 4 ? 8u : 11u, fbits = esz == 4 ? 23u : 52u;
+    unsigned ebits = esz == 2 ? 5u : esz == 4 ? 8u : 11u, fbits = esz == 2 ? 10u : esz == 4 ? 23u : 52u;
     int exp = (int)((v >> fbits) & ((1u << ebits) - 1u));
-    int exp_off = esz == 4 ? 380 : 3068;
+    int exp_off = esz == 2 ? 44 : esz == 4 ? 380 : 3068;
     uint64_t frac = (v & f_fracmask(esz)) << (52u - fbits);
     if (exp == 0) {
         while (((frac >> 51) & 1u) == 0) {
@@ -731,7 +787,7 @@ static uint64_t f_rsqrte(Fp *fp, uint64_t v, unsigned esz) {
 static uint64_t f_recpx(Fp *fp, uint64_t v, unsigned esz) {
     if (f_isnan(v, esz)) return f_procnan(fp, v, esz);
     v = f_flush(fp, v, esz);
-    unsigned fbits = esz == 4 ? 23u : 52u;
+    unsigned fbits = esz == 2 ? 10u : esz == 4 ? 23u : 52u;
     uint64_t emax = f_expmask(esz) >> fbits;
     uint64_t exp = (v >> fbits) & emax;
     uint64_t s = v & f_sign(esz);
@@ -751,7 +807,7 @@ static uint32_t u_rsqrte(uint32_t a) {
 // VFPExpandImm: an 8-bit immediate as a half, single or double.
 static uint64_t f_expand_imm(unsigned imm8, unsigned esz) {
     uint64_t sign = (imm8 >> 7) & 1u, b6 = (imm8 >> 6) & 1u, lo = (imm8 >> 4) & 3u, frac = imm8 & 0xfu;
-    if (esz == 2) return (sign << 15) | ((b6 ^ 1u) << 14) | (b6 ? (UINT64_C(3) << 12) : 0) | (lo << 12) | (frac << 6);
+    if (esz == 2) return (sign << 15) | ((b6 ^ 1u) << 14) | (b6 ? (UINT64_C(3) << 12) : 0) | (lo << 10) | (frac << 6);
     if (esz == 4)
         return (sign << 31) | ((b6 ^ 1u) << 30) | (b6 ? (UINT64_C(0x1f) << 25) : 0) | (lo << 23) | (frac << 19);
     return (sign << 63) | ((b6 ^ 1u) << 62) | (b6 ? (UINT64_C(0xff) << 54) : 0) | (lo << 52) | (frac << 48);
@@ -1063,6 +1119,34 @@ static uint64_t fp_three_same(Fp *fp, unsigned key, uint64_t a, uint64_t b, uint
     }
 }
 
+// The floating-point three same: `key` as fp_three_same has it.
+static int simd_three_same_fp(State *s, Fp *fp, uint32_t insn, int scalar, unsigned key, unsigned esz) {
+    unsigned q = bits(insn, 30, 1), rd = bits(insn, 0, 5), rn = bits(insn, 5, 5), rm = bits(insn, 16, 5);
+    const unsigned char *n = s->vreg[rn], *m = s->vreg[rm], *dv = s->vreg[rd];
+    unsigned char out[16];
+    memset(out, 0, sizeof out);
+    unsigned bytes = scalar ? 0u : q ? 16u : 8u;
+    if (!fp_three_same_valid(key, scalar) || (!scalar && esz == 8u && !q)) return 1;
+    unsigned lanes = scalar ? 1u : bytes / esz;
+    int pairwise = key == K_FMAXNMP || key == K_FADDP || key == K_FMAXP || key == K_FMINNMP || key == K_FMINP;
+    for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a, b;
+        if (pairwise) {
+            unsigned j = 2u * i;
+            const unsigned char *src = j < lanes ? n : m;
+            a = lane(src, j % lanes, esz);
+            b = lane(src, j % lanes + 1u, esz);
+        } else {
+            a = lane(n, i, esz);
+            b = lane(m, i, esz);
+        }
+        set_lane(out, i, esz, fp_three_same(fp, key, a, b, lane(dv, i, esz), esz));
+    }
+    if (scalar) put_scalar(s, rd, lane(out, 0, esz), esz);
+    else put_vec(s, rd, out, q);
+    return 0;
+}
+
 // AdvSIMD three same, vector (scalar = 0) or scalar.
 static int simd_three_same(State *s, Fp *fp, uint32_t insn, int scalar) {
     unsigned q = bits(insn, 30, 1), u = bits(insn, 29, 1), size = bits(insn, 22, 2), opcode = bits(insn, 11, 5);
@@ -1072,26 +1156,7 @@ static int simd_three_same(State *s, Fp *fp, uint32_t insn, int scalar) {
     memset(out, 0, sizeof out);
     unsigned bytes = scalar ? 0u : q ? 16u : 8u;
     if (opcode >= 0x18) {
-        unsigned esz = (size & 1u) ? 8u : 4u, key = (u << 6) | ((size >> 1) << 5) | opcode;
-        if (!fp_three_same_valid(key, scalar) || (!scalar && esz == 8u && !q)) return 1;
-        unsigned lanes = scalar ? 1u : bytes / esz;
-        int pairwise = key == K_FMAXNMP || key == K_FADDP || key == K_FMAXP || key == K_FMINNMP || key == K_FMINP;
-        for (unsigned i = 0; i < lanes; ++i) {
-            uint64_t a, b;
-            if (pairwise) {
-                unsigned j = 2u * i;
-                const unsigned char *src = j < lanes ? n : m;
-                a = lane(src, j % lanes, esz);
-                b = lane(src, j % lanes + 1u, esz);
-            } else {
-                a = lane(n, i, esz);
-                b = lane(m, i, esz);
-            }
-            set_lane(out, i, esz, fp_three_same(fp, key, a, b, lane(dv, i, esz), esz));
-        }
-        if (scalar) put_scalar(s, rd, lane(out, 0, esz), esz);
-        else put_vec(s, rd, out, q);
-        return 0;
+        return simd_three_same_fp(s, fp, insn, scalar, (u << 6) | ((size >> 1) << 5) | opcode, (size & 1u) ? 8u : 4u);
     }
     if (opcode == 0x03) { // AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF
         if (scalar) return 1;
@@ -1289,6 +1354,37 @@ static uint64_t fp_misc_lane(Fp *fp, unsigned key, uint64_t v, unsigned esz) {
     }
 }
 
+// The floating-point two-register misc that work lane by lane: `key` as fp_misc_lane has it.
+static int simd_two_misc_fp(State *s, Fp *fp, uint32_t insn, int scalar, unsigned key, unsigned esz) {
+    unsigned q = bits(insn, 30, 1), rd = bits(insn, 0, 5), rn = bits(insn, 5, 5);
+    const unsigned char *n = s->vreg[rn];
+    unsigned char out[16];
+    memset(out, 0, sizeof out);
+    unsigned bytes = q ? 16u : 8u;
+    switch (key) {
+    case M_FRINTN: case M_FRINTM: case M_FRINTP: case M_FRINTZ: case M_FRINTA: case M_FRINTX: case M_FRINTI:
+    case M_FCVTNS: case M_FCVTMS: case M_FCVTAS: case M_SCVTF: case M_FCVTPS: case M_FCVTZS: case M_FCVTNU:
+    case M_FCVTMU: case M_FCVTAU: case M_UCVTF: case M_FCVTPU: case M_FCVTZU: case M_FCMGT0: case M_FCMEQ0:
+    case M_FCMLT0: case M_FCMGE0: case M_FCMLE0: case M_FABS: case M_FNEG: case M_FSQRT: case M_FRECPE:
+    case M_FRSQRTE: case M_FRECPX: case M_URECPE: case M_URSQRTE:
+        break;
+    default: return 1;
+    }
+    if (scalar && (key >= M_FRINTN && key <= M_FRINTM)) return 1;
+    if (scalar && (key == M_FRINTP || key == M_FRINTZ || key == M_FRINTA || key == M_FRINTX ||
+                   key == M_FRINTI || key == M_FABS || key == M_FNEG || key == M_FSQRT || key == M_URECPE ||
+                   key == M_URSQRTE))
+        return 1;
+    if (!scalar && key == M_FRECPX) return 1;
+    if ((key == M_URECPE || key == M_URSQRTE) && esz != 4u) return 1;
+    if (!scalar && esz == 8u && !q) return 1;
+    unsigned lanes = scalar ? 1u : bytes / esz;
+    for (unsigned i = 0; i < lanes; ++i) set_lane(out, i, esz, fp_misc_lane(fp, key, lane(n, i, esz), esz));
+    if (scalar) put_scalar(s, rd, lane(out, 0, esz), esz);
+    else put_vec(s, rd, out, q);
+    return 0;
+}
+
 // AdvSIMD two-register misc, vector or scalar.
 static int simd_two_misc(State *s, Fp *fp, uint32_t insn, int scalar) {
     unsigned q = bits(insn, 30, 1), u = bits(insn, 29, 1), size = bits(insn, 22, 2), opcode = bits(insn, 12, 5);
@@ -1329,27 +1425,8 @@ static int simd_two_misc(State *s, Fp *fp, uint32_t insn, int scalar) {
             else put_narrow(s, rd, half, q);
             return 0;
         }
-        case M_FRINTN: case M_FRINTM: case M_FRINTP: case M_FRINTZ: case M_FRINTA: case M_FRINTX: case M_FRINTI:
-        case M_FCVTNS: case M_FCVTMS: case M_FCVTAS: case M_SCVTF: case M_FCVTPS: case M_FCVTZS: case M_FCVTNU:
-        case M_FCVTMU: case M_FCVTAU: case M_UCVTF: case M_FCVTPU: case M_FCVTZU: case M_FCMGT0: case M_FCMEQ0:
-        case M_FCMLT0: case M_FCMGE0: case M_FCMLE0: case M_FABS: case M_FNEG: case M_FSQRT: case M_FRECPE:
-        case M_FRSQRTE: case M_FRECPX: case M_URECPE: case M_URSQRTE:
-            break;
-        default: return 1;
+        default: return simd_two_misc_fp(s, fp, insn, scalar, key, esz);
         }
-        if (scalar && (key >= M_FRINTN && key <= M_FRINTM)) return 1;
-        if (scalar && (key == M_FRINTP || key == M_FRINTZ || key == M_FRINTA || key == M_FRINTX ||
-                       key == M_FRINTI || key == M_FABS || key == M_FNEG || key == M_FSQRT || key == M_URECPE ||
-                       key == M_URSQRTE))
-            return 1;
-        if (!scalar && key == M_FRECPX) return 1;
-        if ((key == M_URECPE || key == M_URSQRTE) && sz) return 1;
-        if (!scalar && sz && !q) return 1;
-        unsigned lanes = scalar ? 1u : bytes / esz;
-        for (unsigned i = 0; i < lanes; ++i) set_lane(out, i, esz, fp_misc_lane(fp, key, lane(n, i, esz), esz));
-        if (scalar) put_scalar(s, rd, lane(out, 0, esz), esz);
-        else put_vec(s, rd, out, q);
-        return 0;
     }
     unsigned esz = 1u << size;
     if (scalar) {
@@ -1486,10 +1563,11 @@ static int simd_across(State *s, Fp *fp, uint32_t insn) {
     unsigned rd = bits(insn, 0, 5), rn = bits(insn, 5, 5);
     const unsigned char *n = s->vreg[rn];
     unsigned bytes = q ? 16u : 8u;
-    if (opcode == 0x0c || opcode == 0x0f) { // FMAXNMV, FMINNMV, FMAXV, FMINV (single, 4S)
-        if (!u || (size & 1u) || !q) return 1;
+    if (opcode == 0x0c || opcode == 0x0f) { // FMAXNMV, FMINNMV, FMAXV, FMINV (4S; 4H, 8H)
+        if ((size & 1u) || (u ? !q : !(fp->features & AARCH64_FEATURE_FP16))) return 1;
         unsigned op = opcode == 0x0c ? ((size >> 1) ? F_MINNM : F_MAXNM) : ((size >> 1) ? F_MIN : F_MAX);
-        put_scalar(s, rd, fp_reduce(fp, op, n, 0, 4, 4), 4);
+        unsigned esz = u ? 4u : 2u;
+        put_scalar(s, rd, fp_reduce(fp, op, n, 0, bytes / esz, esz), esz);
         return 0;
     }
     if (size == 3 || (size == 2 && !q)) return 1;
@@ -1530,12 +1608,14 @@ static int simd_scalar_pairwise(State *s, Fp *fp, uint32_t insn) {
     unsigned u = bits(insn, 29, 1), size = bits(insn, 22, 2), opcode = bits(insn, 12, 5);
     unsigned rd = bits(insn, 0, 5), rn = bits(insn, 5, 5);
     const unsigned char *n = s->vreg[rn];
-    if (!u) {
-        if (opcode != 0x1b || size != 3) return 1;
+    int half = !u && opcode != 0x1b; // of FEAT_FP16: ADDP alone has U 0 otherwise
+    if (half && ((size & 1u) || !(fp->features & AARCH64_FEATURE_FP16))) return 1;
+    if (!u && !half) {
+        if (size != 3) return 1;
         put_scalar(s, rd, lane(n, 0, 8) + lane(n, 1, 8), 8);
         return 0;
     }
-    unsigned esz = (size & 1u) ? 8u : 4u, a = size >> 1, op;
+    unsigned esz = half ? 2u : (size & 1u) ? 8u : 4u, a = size >> 1, op;
     if (opcode == 0x0c) op = a ? F_MINNM : F_MAXNM;
     else if (opcode == 0x0d && !a) op = F_ADD;
     else if (opcode == 0x0f) op = a ? F_MIN : F_MAX;
@@ -1593,7 +1673,7 @@ static int simd_shift_imm(State *s, Fp *fp, uint32_t insn, int scalar) {
         return 0;
     }
     if (opcode == 0x1c || opcode == 0x1f) { // SCVTF, UCVTF, FCVTZS, FCVTZU (fixed point)
-        if (hsb < 2u || (!scalar && hsb == 3u && !q)) return 1;
+        if (hsb < (fp->features & AARCH64_FEATURE_FP16 ? 1u : 2u) || (!scalar && hsb == 3u && !q)) return 1;
         unsigned fbits = rshift, lanes = scalar ? 1u : bytes / esz;
         for (unsigned i = 0; i < lanes; ++i) {
             uint64_t v = lane(n, i, esz);
@@ -1658,16 +1738,20 @@ static int simd_indexed(State *s, Fp *fp, uint32_t insn, int scalar) {
     unsigned bytes = q ? 16u : 8u;
     int fpop = !u ? (opcode == 1 || opcode == 5 || opcode == 9) : opcode == 9;
     if (fpop) { // FMLA, FMLS, FMUL, FMULX (by element)
-        if (size < 2) return 1; // half precision: not advertised
-        unsigned sz = size & 1u, esz = sz ? 8u : 4u, idx;
-        if (sz) {
+        int half = size == 0; // of FEAT_FP16
+        if (size == 1 || (half && !(fp->features & AARCH64_FEATURE_FP16))) return 1;
+        unsigned sz = size & 1u, esz = half ? 2u : sz ? 8u : 4u, idx, mreg = (mbit << 4) | rm;
+        if (half) {
+            idx = (h << 2) | (l << 1) | mbit;
+            mreg = rm;
+        } else if (sz) {
             if (l) return 1;
             idx = h;
         } else {
             idx = (h << 1) | l;
         }
         if (!scalar && sz && !q) return 1;
-        uint64_t e = lane(s->vreg[(mbit << 4) | rm], idx, esz);
+        uint64_t e = lane(s->vreg[mreg], idx, esz);
         unsigned lanes = scalar ? 1u : bytes / esz;
         for (unsigned i = 0; i < lanes; ++i) {
             uint64_t a = lane(n, i, esz), d = lane(dv, i, esz), r;
@@ -1798,14 +1882,16 @@ static int simd_copy(State *s, uint32_t insn, int scalar) {
 }
 
 // AdvSIMD modified immediate: MOVI, MVNI, ORR, BIC, FMOV (vector, immediate).
-static int simd_modimm(State *s, uint32_t insn) {
+static int simd_modimm(State *s, const Fp *fp, uint32_t insn) {
     unsigned q = bits(insn, 30, 1), op = bits(insn, 29, 1), cmode = bits(insn, 12, 4), o2 = bits(insn, 11, 1);
     unsigned rd = bits(insn, 0, 5);
     unsigned imm8 = (bits(insn, 16, 3) << 5) | bits(insn, 5, 5);
-    if (o2) return 1; // FMOV (half): not advertised
     uint64_t pat = 0;
     int logic = 0; // 1 ORR, 2 BIC
-    if (cmode < 8u) { // 32-bit shifted
+    if (o2) { // FMOV (half), of FEAT_FP16
+        if (op || cmode != 15u || !(fp->features & AARCH64_FEATURE_FP16)) return 1;
+        pat = f_expand_imm(imm8, 2) * UINT64_C(0x0001000100010001);
+    } else if (cmode < 8u) { // 32-bit shifted
         uint32_t v = (uint32_t)imm8 << (8u * (cmode >> 1));
         if (cmode & 1u) logic = op ? 2 : 1;
         else if (op) v = ~v;
@@ -1939,11 +2025,13 @@ static int cond_holds(const State *s, unsigned cond) {
 static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
     unsigned sf = bits(insn, 31, 1), ftype = bits(insn, 22, 2), rd = bits(insn, 0, 5), rn = bits(insn, 5, 5);
     unsigned rm = bits(insn, 16, 5), esz = ftype_size(ftype);
+    // The least size of an operand: half precision is FCVT's alone without FEAT_FP16.
+    const unsigned least = fp->features & AARCH64_FEATURE_FP16 ? 2u : 4u;
     if (bits(insn, 29, 1)) return 1; // S
     // M (bit 31) is 0 but in the conversions to and from general registers, where it is sf.
     if (sf && bits(insn, 21, 1) && !bits(insn, 24, 1) && bits(insn, 10, 6)) return 1;
     if (bits(insn, 24, 1)) { // data-processing (3 source)
-        if (sf || esz < 4u) return 1;
+        if (sf || esz < least) return 1;
         unsigned o1 = bits(insn, 21, 1), o0 = bits(insn, 15, 1), ra = bits(insn, 10, 5);
         uint64_t a = lane(s->vreg[ra], 0, esz), n = lane(s->vreg[rn], 0, esz), m = lane(s->vreg[rm], 0, esz);
         if (o1) a ^= f_sign(esz);  // FNMADD, FNMSUB
@@ -1954,7 +2042,7 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
     if (!bits(insn, 21, 1)) { // conversion between floating point and fixed point
         unsigned rmode = bits(insn, 19, 2), opcode = bits(insn, 16, 3), scale = bits(insn, 10, 6);
         unsigned fbits = 64u - scale, ibits = sf ? 64u : 32u;
-        if (esz < 4u || (!sf && scale < 32u)) return 1;
+        if (esz < least || (!sf && scale < 32u)) return 1;
         if (rmode == 3 && opcode <= 1) { // FCVTZS, FCVTZU
             uint64_t r = f_to_int(fp, lane(s->vreg[rn], 0, esz), esz, fbits, softfloat_round_minMag, opcode, ibits);
             if (rd != 31) s->x[rd] = r;
@@ -1968,7 +2056,7 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
     }
     unsigned op10 = bits(insn, 10, 2);
     if (op10 == 1) { // FCCMP, FCCMPE
-        if (esz < 4u) return 1;
+        if (esz < least) return 1;
         unsigned c = cond_holds(s, bits(insn, 12, 4))
                          ? cmp_nzcv(f_compare(fp, lane(s->vreg[rn], 0, esz), lane(s->vreg[rm], 0, esz), esz,
                                               bits(insn, 4, 1)))
@@ -1978,24 +2066,24 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
     }
     if (op10 == 2) { // data-processing (2 source)
         unsigned opcode = bits(insn, 12, 4);
-        if (esz < 4u || opcode > 8u) return 1;
+        if (esz < least || opcode > 8u) return 1;
         static const unsigned ops[9] = {F_MUL, F_DIV, F_ADD, F_SUB, F_MAX, F_MIN, F_MAXNM, F_MINNM, F_NMUL};
         put_scalar(s, rd, f_op2(fp, ops[opcode], lane(s->vreg[rn], 0, esz), lane(s->vreg[rm], 0, esz), esz), esz);
         return 0;
     }
     if (op10 == 3) { // FCSEL
-        if (esz < 4u) return 1;
+        if (esz < least) return 1;
         put_scalar(s, rd, lane(s->vreg[cond_holds(s, bits(insn, 12, 4)) ? rn : rm], 0, esz), esz);
         return 0;
     }
     unsigned b12 = bits(insn, 12, 4);
     if (b12 & 1u) { // FMOV (scalar, immediate): bits 12..10 = 100
-        if (esz < 4u || bits(insn, 10, 3) != 4u || bits(insn, 5, 5)) return 1;
+        if (esz < least || bits(insn, 10, 3) != 4u || bits(insn, 5, 5)) return 1;
         put_scalar(s, rd, f_expand_imm(bits(insn, 13, 8), esz), esz);
         return 0;
     }
     if ((b12 & 3u) == 2u) { // FCMP, FCMPE
-        if (esz < 4u || bits(insn, 14, 2) || (bits(insn, 0, 3))) return 1;
+        if (esz < least || bits(insn, 14, 2) || (bits(insn, 0, 3))) return 1;
         uint64_t b = bits(insn, 3, 1) ? 0 : lane(s->vreg[rm], 0, esz);
         set_nzcv(s, cmp_nzcv(f_compare(fp, lane(s->vreg[rn], 0, esz), b, esz, bits(insn, 4, 1))));
         return 0;
@@ -2010,7 +2098,7 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
             put_scalar(s, rd, f_convert(fp, v, esz, to, sf_mode_of(fp->fpcr)), to);
             return 0;
         }
-        if (esz < 4u) return 1; // the rest of half precision: not advertised
+        if (esz < least) return 1; // the rest of half precision: not advertised
         uint64_t r;
         uint_fast8_t mode = sf_mode_of(fp->fpcr);
         switch (opcode) {
@@ -2033,7 +2121,7 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
     if (b12 == 0 && op10 == 0) { // conversion between floating point and integer
         unsigned rmode = bits(insn, 19, 2), opcode = bits(insn, 16, 3), ibits = sf ? 64u : 32u;
         if (opcode == 6 || opcode == 7) { // FMOV (general)
-            if (rmode == 0 && ((ftype == 0 && !sf) || (ftype == 1 && sf))) {
+            if (rmode == 0 && ((ftype == 0 && !sf) || (ftype == 1 && sf) || (ftype == 3 && least == 2u))) {
                 if (opcode == 6) {
                     if (rd != 31) s->x[rd] = lane(s->vreg[rn], 0, esz);
                 } else {
@@ -2051,7 +2139,7 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
             }
             return 1;
         }
-        if (esz < 4u) return 1;
+        if (esz < least) return 1;
         if (opcode == 2 || opcode == 3) { // SCVTF, UCVTF
             if (rmode) return 1;
             put_scalar(s, rd, f_from_int(fp, xreg(s, rn), ibits, opcode == 3, 0, esz), esz);
@@ -2076,7 +2164,68 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
 
 // ---- Dispatch -----------------------------------------------------------------------------------
 
+// SDOT, UDOT (FEAT_DotProd): four products of bytes added to each word, vector or by element.
+static void dot_product(State *s, uint32_t insn, int indexed) {
+    unsigned q = bits(insn, 30, 1), u = bits(insn, 29, 1), rd = bits(insn, 0, 5), rn = bits(insn, 5, 5);
+    unsigned rm = bits(insn, 16, 5), idx = (bits(insn, 11, 1) << 1) | bits(insn, 21, 1);
+    unsigned char out[16];
+    memset(out, 0, sizeof out);
+    for (unsigned i = 0; i < (q ? 4u : 2u); ++i) {
+        uint32_t sum = (uint32_t)lane(s->vreg[rd], i, 4);
+        for (unsigned j = 0; j < 4u; ++j) {
+            uint64_t a = lane(s->vreg[rn], 4u * i + j, 1), b = lane(s->vreg[rm], 4u * (indexed ? idx : i) + j, 1);
+            sum += u ? (uint32_t)(a * b) : (uint32_t)(int32_t)(sx(a, 1) * sx(b, 1));
+        }
+        set_lane(out, i, 4, sum);
+    }
+    put_vec(s, rd, out, q);
+}
+
+// EOR3, BCAX, RAX1, XAR (FEAT_SHA3).
+static int crypto_sha3(State *s, uint32_t insn) {
+    unsigned rd = bits(insn, 0, 5), rn = bits(insn, 5, 5), ra = bits(insn, 10, 5), rm = bits(insn, 16, 5);
+    unsigned op = bits(insn, 21, 3), imm6 = bits(insn, 10, 6);
+    unsigned char out[16];
+    if (op == 3u ? imm6 != 0x23u : op != 4u && bits(insn, 15, 1)) return 1;
+    for (unsigned i = 0; i < 2u; ++i) {
+        uint64_t n = lane(s->vreg[rn], i, 8), m = lane(s->vreg[rm], i, 8), a = lane(s->vreg[ra], i, 8), r;
+        switch (op) {
+        case 0: r = n ^ m ^ a; break;                    // EOR3
+        case 1: r = n ^ (m & ~a); break;                 // BCAX
+        case 3: r = n ^ ((m << 1) | (m >> 63)); break;   // RAX1
+        case 4: // XAR
+            r = n ^ m;
+            if (imm6) r = (r >> imm6) | (r << (64u - imm6));
+            break;
+        default: return 1;
+        }
+        set_lane(out, i, 8, r);
+    }
+    put_vec(s, rd, out, 1);
+    return 0;
+}
+
+// What the features of Armv8.2 that `fp->features` has add: 0 done, 1 not one of these.
+static int dispatch_features(State *s, Fp *fp, uint32_t insn) {
+    int scalar = bits(insn, 28, 1);
+    unsigned u = bits(insn, 29, 1), a = bits(insn, 23, 1);
+    if ((fp->features & AARCH64_FEATURE_SHA3) && (insn & 0xff000000u) == 0xce000000u) return crypto_sha3(s, insn);
+    if ((fp->features & AARCH64_FEATURE_DOTPROD) && (insn & 0x9fe0fc00u) == 0x0e809400u)
+        return dot_product(s, insn, 0), 0;
+    if ((fp->features & AARCH64_FEATURE_DOTPROD) && (insn & 0x9fc0f400u) == 0x0f80e000u)
+        return dot_product(s, insn, 1), 0;
+    if (!(fp->features & AARCH64_FEATURE_FP16)) return 1;
+    // Three same and two-register misc of halves: the encodings of singles but for the bits that say
+    // the size, so the operation has the same key.
+    if ((insn & 0x9f60c400u) == 0x0e400400u || (insn & 0xdf60c400u) == 0x5e400400u)
+        return simd_three_same_fp(s, fp, insn, scalar, (u << 6) | (a << 5) | 0x18u | bits(insn, 11, 3), 2);
+    if ((insn & 0x9f7e0c00u) == 0x0e780800u || (insn & 0xdf7e0c00u) == 0x5e780800u)
+        return simd_two_misc_fp(s, fp, insn, scalar, (u << 6) | (a << 5) | bits(insn, 12, 5), 2);
+    return 1;
+}
+
 static int dispatch(State *s, Fp *fp, uint32_t insn) {
+    if (fp->features && !dispatch_features(s, fp, insn)) return 0;
     if ((insn & 0xff3e0c00u) == 0x4e280800u) return bits(insn, 22, 2) ? 1 : crypto_aes(s, insn);
     if ((insn & 0xff208c00u) == 0x5e000000u) return bits(insn, 22, 2) ? 1 : crypto_sha3reg(s, insn);
     if ((insn & 0xff3e0c00u) == 0x5e280800u) return bits(insn, 22, 2) ? 1 : crypto_sha2reg(s, insn);
@@ -2092,7 +2241,7 @@ static int dispatch(State *s, Fp *fp, uint32_t insn) {
         }
         if ((insn & 0x9fe08400u) == 0x0e000400u || (insn & 0xdfe08400u) == 0x5e000400u)
             return simd_copy(s, insn, scalar);
-        if (!scalar && (insn & 0x9ff80400u) == 0x0f000400u) return simd_modimm(s, insn);
+        if (!scalar && (insn & 0x9ff80400u) == 0x0f000400u) return simd_modimm(s, fp, insn);
         if ((insn & 0x9f800400u) == 0x0f000400u || (insn & 0xdf800400u) == 0x5f000400u)
             return simd_shift_imm(s, fp, insn, scalar);
         if ((insn & 0x9f000400u) == 0x0f000000u || (insn & 0xdf000400u) == 0x5f000000u)
@@ -2109,8 +2258,8 @@ static int dispatch(State *s, Fp *fp, uint32_t insn) {
     return 1;
 }
 
-int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn) {
-    Fp fp = {s->fpcr, 0};
+int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn, unsigned features) {
+    Fp fp = {s->fpcr, 0, features};
     int r = dispatch(s, &fp, insn);
     if (r == 0) s->fpsr |= fp.fpsr;
     return r;
@@ -2118,7 +2267,7 @@ int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn) {
 
 uint64_t aarch64_fp_to_fixed(AArch64CpuState *s, uint64_t v, unsigned esz, unsigned bits, unsigned fbits,
                              int is_unsigned, unsigned rounding) {
-    Fp fp = {s->fpcr, 0};
+    Fp fp = {s->fpcr, 0, 0};
     uint_fast8_t mode = rounding == AARCH64_ROUND_FPCR      ? sf_mode_of(s->fpcr)
                         : rounding == AARCH64_ROUND_TIEAWAY ? softfloat_round_near_maxMag
                                                             : sf_mode_of(rounding << 22);
@@ -2129,7 +2278,7 @@ uint64_t aarch64_fp_to_fixed(AArch64CpuState *s, uint64_t v, unsigned esz, unsig
 
 uint64_t aarch64_fixed_to_fp(AArch64CpuState *s, uint64_t v, unsigned bits, unsigned fbits, int is_unsigned,
                              unsigned esz, unsigned rounding) {
-    Fp fp = {s->fpcr, 0};
+    Fp fp = {s->fpcr, 0, 0};
     if (rounding < 4) fp.fpcr = (fp.fpcr & ~(3u << 22)) | rounding << 22;
     uint64_t r = f_from_int(&fp, v, bits, is_unsigned, fbits, esz);
     s->fpsr |= fp.fpsr;

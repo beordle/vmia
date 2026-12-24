@@ -44,123 +44,113 @@ enum {
     MACH_PORT_SEND_DISP = 17,          // MACH_MSG_TYPE_PORT_SEND
 };
 
-enum { WS_MAX_WINDOWS = 32, CA_MAX_CLIENTS = 32 };
+typedef DarwinWindowServerWindow WsWindow;
 
-typedef struct {
-    int active;
-    uint32_t wid;
-    uint32_t ca_client_id;
-    double x, y, w, h;
-    char title[256];
-} WsWindow;
+// What a program's window server starts with, made on first use: kernel_darwin_reset and
+// kernel_darwin_fork leave the process's state zeroed.
+static DarwinWindowServer *ws_state(DarwinAbiState *state) {
+    DarwinWindowServer *ws = &state->windowserver;
+    if (!ws->next_wid) darwin_windowserver_init(ws);
+    return ws;
+}
 
-typedef struct {
-    uint32_t port;
-    uint32_t client_id;
-} CaClientMap;
+void darwin_windowserver_init(DarwinWindowServer *ws) {
+    memset(ws, 0, sizeof(*ws));
+    ws->next_wid = 1000;
+    ws->active_wid = 1000;
+    ws->next_surface_id = 1;
+    ws->last_cs_id = 0xdf7d28d9u; // CGColorSpaceGetIdentifier(kCGColorSpaceSRGB)
+    ws->next_ca_client_id = 0x20ec1d97u;
+    ws->next_ca_context_id = 0x1001;
+    ws->mouse_event_number = 1;
+    ws->click_state = 1;
+}
 
-static WsWindow ws_windows[WS_MAX_WINDOWS];
-static CaClientMap ca_clients[CA_MAX_CLIENTS];
-static uint32_t ws_next_wid = 1000;
-static uint32_t ws_next_surface_id = 1;
-static uint32_t ws_last_cs_id = 0xdf7d28d9u; // CGColorSpaceGetIdentifier(kCGColorSpaceSRGB)
-typedef struct {
-    uint32_t id;
-    uint32_t len;
-    unsigned char *bytes;
-} WsColorSpaceEntry;
-enum { WS_MAX_COLOR_SPACES = 16 };
-static WsColorSpaceEntry ws_color_spaces[WS_MAX_COLOR_SPACES];
-static uint32_t ws_active_wid = 1000;
-static uint32_t ws_event_port = 0;
-static double ws_win_x = 0.0;
-static double ws_win_y = 0.0;
-static double ws_win_w = 0.0;
-static double ws_win_h = 0.0;
-static uint32_t ca_next_client_id = 0x20ec1d97u;
-static uint32_t ca_next_ctx_id = 0x1001;
-static int16_t ws_mouse_event_num = 1;
+void darwin_windowserver_release(DarwinWindowServer *ws) {
+    for (size_t i = 0; i < DARWIN_WS_COLOR_SPACES; ++i) free(ws->color_spaces[i].bytes);
+    memset(ws, 0, sizeof(*ws));
+}
 
-static WsWindow *ws_find_window(uint32_t wid) {
-    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i)
-        if (ws_windows[i].active && ws_windows[i].wid == wid) return &ws_windows[i];
+static WsWindow *ws_find_window(DarwinWindowServer *ws, uint32_t wid) {
+    for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i)
+        if (ws->windows[i].active && ws->windows[i].wid == wid) return &ws->windows[i];
     return NULL;
 }
 
-static WsWindow *ws_find_window_by_ca(uint32_t ca_client_id) {
+static WsWindow *ws_find_window_by_ca(DarwinWindowServer *ws, uint32_t ca_client_id) {
     if (!ca_client_id) return NULL;
-    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i)
-        if (ws_windows[i].active && ws_windows[i].ca_client_id == ca_client_id) return &ws_windows[i];
+    for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i)
+        if (ws->windows[i].active && ws->windows[i].ca_client_id == ca_client_id) return &ws->windows[i];
     return NULL;
 }
 
-static WsWindow *ws_register_window(uint32_t wid) {
-    WsWindow *w = ws_find_window(wid);
+static WsWindow *ws_register_window(DarwinWindowServer *ws, uint32_t wid) {
+    WsWindow *w = ws_find_window(ws, wid);
     if (w) return w;
-    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
-        if (!ws_windows[i].active) {
-            memset(&ws_windows[i], 0, sizeof(ws_windows[i]));
-            ws_windows[i].active = 1;
-            ws_windows[i].wid = wid;
-            return &ws_windows[i];
+    for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i) {
+        if (!ws->windows[i].active) {
+            memset(&ws->windows[i], 0, sizeof(ws->windows[i]));
+            ws->windows[i].active = 1;
+            ws->windows[i].wid = wid;
+            return &ws->windows[i];
         }
     }
     // Table full: evict the oldest non-primary slot (lowest wid > 1000 that isn't active)
     // so long-running sessions opening 32+ transient menus/tooltips never drop input.
-    size_t victim = WS_MAX_WINDOWS;
+    size_t victim = DARWIN_WS_WINDOWS;
     uint32_t min_wid = UINT32_MAX;
-    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
-        if (ws_windows[i].wid == 1000 || ws_windows[i].wid == ws_active_wid) continue;
-        if (ws_windows[i].wid < min_wid) {
-            min_wid = ws_windows[i].wid;
+    for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i) {
+        if (ws->windows[i].wid == 1000 || ws->windows[i].wid == ws->active_wid) continue;
+        if (ws->windows[i].wid < min_wid) {
+            min_wid = ws->windows[i].wid;
             victim = i;
         }
     }
-    if (victim < WS_MAX_WINDOWS) {
-        memset(&ws_windows[victim], 0, sizeof(ws_windows[victim]));
-        ws_windows[victim].active = 1;
-        ws_windows[victim].wid = wid;
-        return &ws_windows[victim];
+    if (victim < DARWIN_WS_WINDOWS) {
+        memset(&ws->windows[victim], 0, sizeof(ws->windows[victim]));
+        ws->windows[victim].active = 1;
+        ws->windows[victim].wid = wid;
+        return &ws->windows[victim];
     }
     return NULL;
 }
 
-void darwin_windowserver_unregister_window(uint32_t wid) {
+void darwin_windowserver_unregister_window(DarwinWindowServer *ws, uint32_t wid) {
     if (!wid) return;
-    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
-        if (ws_windows[i].active && ws_windows[i].wid == wid) {
-            memset(&ws_windows[i], 0, sizeof(ws_windows[i]));
+    for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i) {
+        if (ws->windows[i].active && ws->windows[i].wid == wid) {
+            memset(&ws->windows[i], 0, sizeof(ws->windows[i]));
             break;
         }
     }
-    if (ws_active_wid == wid) {
+    if (ws->active_wid == wid) {
         uint32_t fallback = 1000;
-        for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
-            if (ws_windows[i].active) {
-                fallback = ws_windows[i].wid;
+        for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i) {
+            if (ws->windows[i].active) {
+                fallback = ws->windows[i].wid;
                 break;
             }
         }
-        ws_active_wid = fallback;
+        ws->active_wid = fallback;
         kernel_darwin_windowserver_set_active_wid(fallback);
     }
 }
 
-static void ca_record_client(uint32_t port, uint32_t client_id) {
-    for (size_t i = 0; i < CA_MAX_CLIENTS; ++i) {
-        if (ca_clients[i].port == 0 || ca_clients[i].port == port) {
-            ca_clients[i].port = port;
-            ca_clients[i].client_id = client_id;
+static void ca_record_client(DarwinWindowServer *ws, uint32_t port, uint32_t client_id) {
+    for (size_t i = 0; i < DARWIN_WS_CA_CLIENTS; ++i) {
+        if (ws->ca_clients[i].port == 0 || ws->ca_clients[i].port == port) {
+            ws->ca_clients[i].port = port;
+            ws->ca_clients[i].client_id = client_id;
             return;
         }
     }
-    ca_clients[0].port = port;
-    ca_clients[0].client_id = client_id;
+    ws->ca_clients[0].port = port;
+    ws->ca_clients[0].client_id = client_id;
 }
 
-static uint32_t ca_lookup_client(uint32_t port) {
-    for (size_t i = 0; i < CA_MAX_CLIENTS; ++i)
-        if (ca_clients[i].port == port) return ca_clients[i].client_id;
+static uint32_t ca_lookup_client(DarwinWindowServer *ws, uint32_t port) {
+    for (size_t i = 0; i < DARWIN_WS_CA_CLIENTS; ++i)
+        if (ws->ca_clients[i].port == port) return ws->ca_clients[i].client_id;
     return 0;
 }
 
@@ -388,7 +378,7 @@ static size_t tlv_pt(unsigned char *out, size_t off, uint8_t field, float x, flo
     return off + 12;
 }
 
-size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32_t wid, uint32_t cid,
+size_t darwin_windowserver_encode_sls_event(DarwinWindowServer *ws, const DarwinVirtualEvent *ev, uint32_t wid, uint32_t cid,
                                             uint64_t time_ns, unsigned char out[248]) {
     if (!ev || !out) return 0;
     uint32_t sls_type = 0;
@@ -428,7 +418,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     if (eff_mods & (1u << 3)) flags |= 0x080000u; // Option/Alt
     if (eff_mods & (1u << 6)) flags |= 0x100000u; // Command/Meta
 
-    WsWindow *win = ws_find_window(wid);
+    WsWindow *win = ws_find_window(ws, wid);
     if (ev->kind == DARWIN_VEV_WINDOW_RESIZE && ev->x > 0.0 && ev->y > 0.0) {
         if (win) {
             win->w = ev->x;
@@ -475,39 +465,32 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
 
     if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP ||
         ev->kind == DARWIN_VEV_MOUSE_MOVE || ev->kind == DARWIN_VEV_MOUSE_DRAG) {
-        static uint64_t ws_last_click_ns = 0;
-        static double ws_last_click_x = 0.0, ws_last_click_y = 0.0;
-        static uint32_t ws_last_click_btn = 0, ws_last_click_wid = 0, ws_click_state = 1;
-        static int ws_last_ptr_valid = 0;
-        static double ws_last_ptr_x = 0.0, ws_last_ptr_y = 0.0;
-        static uint32_t ws_last_ptr_wid = 0;
-
-        uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ++ws_mouse_event_num : ws_mouse_event_num);
+        uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ++ws->mouse_event_number : ws->mouse_event_number);
         off = tlv_i32(out, off, 0x00, ev_num);
         if (ev->kind == DARWIN_VEV_MOUSE_DOWN) {
             if (ev->click_count > 0) {
-                ws_click_state = ev->click_count;
+                ws->click_state = ev->click_count;
             } else {
-                double dcx = ev->x - ws_last_click_x;
-                double dcy = ev->y - ws_last_click_y;
+                double dcx = ev->x - ws->last_click_x;
+                double dcy = ev->y - ws->last_click_y;
                 if (dcx < 0.0) dcx = -dcx;
                 if (dcy < 0.0) dcy = -dcy;
-                uint64_t dt = (time_ns >= ws_last_click_ns) ? (time_ns - ws_last_click_ns) : UINT64_MAX;
-                if (ws_last_click_wid == wid && ws_last_click_btn == ev->button &&
+                uint64_t dt = (time_ns >= ws->last_click_ns) ? (time_ns - ws->last_click_ns) : UINT64_MAX;
+                if (ws->last_click_wid == wid && ws->last_click_button == ev->button &&
                     dt <= UINT64_C(500000000) && dcx <= 4.0 && dcy <= 4.0) {
-                    ws_click_state = (ws_click_state < 3u) ? (ws_click_state + 1u) : 3u;
+                    ws->click_state = (ws->click_state < 3u) ? (ws->click_state + 1u) : 3u;
                 } else {
-                    ws_click_state = 1u;
+                    ws->click_state = 1u;
                 }
             }
-            ws_last_click_ns = time_ns;
-            ws_last_click_x = ev->x;
-            ws_last_click_y = ev->y;
-            ws_last_click_btn = ev->button;
-            ws_last_click_wid = wid;
-            off = tlv_i32(out, off, 0x01, ws_click_state);
+            ws->last_click_ns = time_ns;
+            ws->last_click_x = ev->x;
+            ws->last_click_y = ev->y;
+            ws->last_click_button = ev->button;
+            ws->last_click_wid = wid;
+            off = tlv_i32(out, off, 0x01, ws->click_state);
         } else if (ev->kind == DARWIN_VEV_MOUSE_UP) {
-            uint32_t cc = ev->click_count ? ev->click_count : (ws_click_state ? ws_click_state : 1u);
+            uint32_t cc = ev->click_count ? ev->click_count : (ws->click_state ? ws->click_state : 1u);
             off = tlv_i32(out, off, 0x01, cc);
         }
         if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_DRAG)
@@ -515,17 +498,17 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         off = tlv_i32(out, off, 0x03, ev->button);      // button number
         if (ev->kind == DARWIN_VEV_MOUSE_MOVE || ev->kind == DARWIN_VEV_MOUSE_DRAG) {
             double rdx = ev->dx, rdy = ev->dy;
-            if (rdx == 0.0 && rdy == 0.0 && ws_last_ptr_valid && ws_last_ptr_wid == wid) {
-                rdx = ev->x - ws_last_ptr_x;
-                rdy = ev->y - ws_last_ptr_y;
+            if (rdx == 0.0 && rdy == 0.0 && ws->last_pointer_valid && ws->last_pointer_wid == wid) {
+                rdx = ev->x - ws->last_pointer_x;
+                rdy = ev->y - ws->last_pointer_y;
             }
             off = tlv_i32(out, off, 0x04, (uint32_t)(int32_t)rdx); // deltaX
             off = tlv_i32(out, off, 0x05, (uint32_t)(int32_t)rdy); // deltaY
         }
-        ws_last_ptr_valid = 1;
-        ws_last_ptr_x = ev->x;
-        ws_last_ptr_y = ev->y;
-        ws_last_ptr_wid = wid;
+        ws->last_pointer_valid = 1;
+        ws->last_pointer_x = ev->x;
+        ws->last_pointer_y = ev->y;
+        ws->last_pointer_wid = wid;
         off = tlv_i32(out, off, 0x5b, wid);             // window under mouse pointer
     } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP ||
                ev->kind == DARWIN_VEV_WINDOW_CLOSE || ev->kind == DARWIN_VEV_TEXT_INPUT) {
@@ -708,6 +691,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
                             uint64_t receive_address, uint32_t local, uint32_t id,
                             uint32_t sent, uint32_t capacity) {
     DarwinAbiState *state = &task->process->darwin;
+    DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
     unsigned char reply[128];
     memset(reply, 0, sizeof(reply));
@@ -759,7 +743,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         if (sent >= 40) {
             uint32_t client_ev_port = 0;
             if (!guest_copy_in(memory, send_address + 28, &client_ev_port, sizeof(client_ev_port)) && client_ev_port)
-                ws_event_port = client_ev_port;
+                ws->event_port = client_ev_port;
         }
         uint32_t p0 = ws_alloc_port(state, DARWIN_PORT_WINDOWSERVER);
         uint32_t p1 = ws_alloc_shmem_port(task, 262144);
@@ -783,7 +767,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         msg_size = 64;
     } else if (id == WS_MIG_ADD_SURFACE) {
         // CGSAddSurface / SLSAddSurface (30090 -> 30190, 40 bytes): NDR + RetCode(0) + surfaceID.
-        uint32_t sid = ws_next_surface_id++;
+        uint32_t sid = ws->next_surface_id++;
         DarwinMachHeader hdr = {
             .bits = 18u << 8,
             .size = 40,
@@ -812,18 +796,18 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         // Return kCGColorSpaceSRGB's CoreGraphics identifier (0xdf7d28d9) so CGSColorSpaceRegistryCopyColorSpace's
         // CGColorSpaceGetIdentifier(cs) == cs_id check succeeds.
         uint32_t cs_id = 0xdf7d28d9u;
-        ws_last_cs_id = cs_id;
+        ws->last_cs_id = cs_id;
         if (sent >= 44) {
             DarwinMachOolDescriptor ool_in;
             if (!guest_copy_in(memory, send_address + 28, &ool_in, sizeof(ool_in)) &&
                 ool_in.address && ool_in.size > 0 && ool_in.size <= (1u << 20)) {
                 unsigned char *copy = malloc(ool_in.size);
                 if (copy && !guest_copy_in(memory, ool_in.address, copy, ool_in.size)) {
-                    size_t slot = cs_id % WS_MAX_COLOR_SPACES;
-                    free(ws_color_spaces[slot].bytes);
-                    ws_color_spaces[slot].id = cs_id;
-                    ws_color_spaces[slot].len = ool_in.size;
-                    ws_color_spaces[slot].bytes = copy;
+                    size_t slot = cs_id % DARWIN_WS_COLOR_SPACES;
+                    free(ws->color_spaces[slot].bytes);
+                    ws->color_spaces[slot].id = cs_id;
+                    ws->color_spaces[slot].len = ool_in.size;
+                    ws->color_spaces[slot].bytes = copy;
                 } else {
                     free(copy);
                 }
@@ -844,16 +828,16 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         // 1 OOL descriptor holding the serialized CGColorSpace plist + NDR + uint32_t byte_len.
         uint32_t req_id = 0;
         if (sent >= 36) (void)guest_copy_in(memory, send_address + 32, &req_id, sizeof(req_id));
-        const WsColorSpaceEntry *ent = NULL;
-        for (size_t i = 0; i < WS_MAX_COLOR_SPACES; ++i) {
-            if (ws_color_spaces[i].bytes && ws_color_spaces[i].id == req_id) {
-                ent = &ws_color_spaces[i];
+        const DarwinWindowServerColorSpace *ent = NULL;
+        for (size_t i = 0; i < DARWIN_WS_COLOR_SPACES; ++i) {
+            if (ws->color_spaces[i].bytes && ws->color_spaces[i].id == req_id) {
+                ent = &ws->color_spaces[i];
                 break;
             }
         }
         if (!ent) {
-            for (size_t i = 0; i < WS_MAX_COLOR_SPACES; ++i) {
-                if (ws_color_spaces[i].bytes) { ent = &ws_color_spaces[i]; break; }
+            for (size_t i = 0; i < DARWIN_WS_COLOR_SPACES; ++i) {
+                if (ws->color_spaces[i].bytes) { ent = &ws->color_spaces[i]; break; }
             }
         }
         static const unsigned char kDefaultSrgbPlist[61] = {
@@ -905,7 +889,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             .local_port = local,
             .id = (int32_t)(id + 100),
         };
-        uint32_t cs_id = ws_last_cs_id;
+        uint32_t cs_id = ws->last_cs_id;
         memcpy(reply, &hdr, sizeof(hdr));
         put_ndr(reply + 24);
         memcpy(reply + 36, &cs_id, sizeof(cs_id));
@@ -915,10 +899,10 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         // 1 window shmem port + NDR + wid + cid + flags(0x00030007, 1, token).
         uint32_t win_port = ws_alloc_shmem_port(task, 65536);
         if (!win_port) return DARWIN_KERN_NO_SPACE;
-        uint32_t wid = ws_next_wid++;
-        ws_active_wid = wid;
+        uint32_t wid = ws->next_wid++;
+        ws->active_wid = wid;
         kernel_darwin_windowserver_set_active_wid(wid);
-        (void)ws_register_window(wid);
+        (void)ws_register_window(ws, wid);
         DarwinMachHeader hdr = {
             .bits = 0x80000000u | (18u << 8),
             .size = 68,
@@ -1042,11 +1026,11 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
         DarwinVirtualEvent ev;
         while (total + MAX_DGRAM <= sizeof(batch) && kernel_darwin_windowserver_peek_event(&ev)) {
-            if (ws_next_wid == 1000) break; // wait until at least one NSWindow exists
-            uint32_t target_wid = ws_active_wid;
+            if (ws->next_wid == 1000) break; // wait until at least one NSWindow exists
+            uint32_t target_wid = ws->active_wid;
             if (ev.win_id > 0x40000001u) {
                 target_wid = ev.win_id - 0x40000000u;
-                if (!ws_find_window(target_wid)) {
+                if (!ws_find_window(ws, target_wid)) {
                     // Drop stale event for destroyed/unknown window to avoid head-of-line deadlock.
                     (void)kernel_darwin_windowserver_pop_event(&ev);
                     continue;
@@ -1054,7 +1038,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             }
             if (!kernel_darwin_windowserver_pop_event(&ev)) break;
             unsigned char rec[MAX_REC];
-            size_t rlen = darwin_windowserver_encode_sls_event(&ev, target_wid, WS_VIRTUAL_CID, now_ns, rec);
+            size_t rlen = darwin_windowserver_encode_sls_event(ws, &ev, target_wid, WS_VIRTUAL_CID, now_ns, rec);
             if (!rlen || rlen > MAX_REC) continue;
             uint32_t kind = 0;
             uint32_t len = (uint32_t)rlen;
@@ -1194,21 +1178,17 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             double rect[4] = {0};
             if (!guest_copy_in(memory, send_address + 32, rect, sizeof(rect)) &&
                 rect[2] > 0.0 && rect[3] > 0.0) {
-                ws_win_x = rect[0];
-                ws_win_y = rect[1];
-                ws_win_w = rect[2];
-                ws_win_h = rect[3];
                 // Match the window this rect belongs to: prefer the earliest uninitialized
                 // window (FIFO creation/orderFront order), then matching dimensions, else active.
                 WsWindow *win = NULL, *uninit = NULL, *sized = NULL;
-                for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
-                    if (!ws_windows[i].active) continue;
-                    if (ws_windows[i].w == 0.0 && !uninit) uninit = &ws_windows[i];
-                    if (ws_windows[i].w == rect[2] && ws_windows[i].h == rect[3]) sized = &ws_windows[i];
+                for (size_t i = 0; i < DARWIN_WS_WINDOWS; ++i) {
+                    if (!ws->windows[i].active) continue;
+                    if (ws->windows[i].w == 0.0 && !uninit) uninit = &ws->windows[i];
+                    if (ws->windows[i].w == rect[2] && ws->windows[i].h == rect[3]) sized = &ws->windows[i];
                 }
                 if (uninit) win = uninit;
                 else if (sized) win = sized;
-                else win = ws_find_window(ws_active_wid);
+                else win = ws_find_window(ws, ws->active_wid);
                 if (win) {
                     win->x = rect[0];
                     win->y = rect[1];
@@ -1276,6 +1256,7 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
     (void)send_address;
     (void)sent;
     DarwinAbiState *state = &task->process->darwin;
+    DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
     unsigned char reply[160];
     memset(reply, 0, sizeof(reply));
@@ -1296,8 +1277,8 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
         uint32_t desc_count = 2;
         DarwinMachPortDescriptor pd0 = {.name = p0, .disposition = MACH_PORT_SEND_DISP, .type = 0};
         DarwinMachPortDescriptor pd1 = {.name = p1, .disposition = MACH_PORT_SEND_DISP, .type = 0};
-        uint32_t client_id = ca_next_client_id++;
-        ca_record_client(p0, client_id);
+        uint32_t client_id = ws->next_ca_client_id++;
+        ca_record_client(ws, p0, client_id);
         uint32_t flags = 0x019du;
         uint32_t zero = 0;
         uint32_t uuid_len = 37;
@@ -1317,7 +1298,7 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
         // _XCreateContext (40208 -> 40308, 56 bytes): 1 context port + NDR + context_id + flags.
         uint32_t ctx_port = ws_alloc_port(state, DARWIN_PORT_CARENDERSERVER);
         if (!ctx_port) return DARWIN_KERN_NO_SPACE;
-        uint32_t ctx_id = ca_next_ctx_id++;
+        uint32_t ctx_id = ws->next_ca_context_id++;
         uint32_t flags = 0x019du;
         DarwinMachHeader hdr = {
             .bits = 0x80000000u | (18u << 8),
@@ -1440,12 +1421,13 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
 
 int darwin_windowserver_notify(KernelTask *task, uint64_t send_address,
                                uint32_t bits, uint32_t id, uint32_t sent) {
+    DarwinWindowServer *ws = ws_state(&task->process->darwin);
     const GuestMemory *memory = task->process->memory;
     if (id == 0x7638 && sent >= 40) {
         // SLSSetWindowContext (30264): bind window ID to CARenderServer client ID.
         uint32_t pair[2] = {0, 0};
         if (!guest_copy_in(memory, send_address + 32, pair, sizeof(pair))) {
-            WsWindow *w = ws_register_window(pair[0]);
+            WsWindow *w = ws_register_window(ws, pair[0]);
             if (w) w->ca_client_id = pair[1];
         }
     } else if (id == 0x7560 && (bits & 0x80000000u) && sent >= 80) {
@@ -1464,7 +1446,7 @@ int darwin_windowserver_notify(KernelTask *task, uint64_t send_address,
                 if (!guest_copy_in(memory, ool.address, plist, ool.size)) {
                     char title[256];
                     if (ws_decode_bplist_string(plist, ool.size, title, sizeof(title))) {
-                        WsWindow *w = ws_register_window(wid);
+                        WsWindow *w = ws_register_window(ws, wid);
                         if (w) snprintf(w->title, sizeof(w->title), "%s", title);
                         kernel_darwin_windowserver_notify_title(wid, title);
                     }
@@ -1480,10 +1462,11 @@ int darwin_carenderserver_notify(KernelTask *task, uint32_t server_port,
                                  uint32_t id, uint32_t sent) {
     (void)id;
     DarwinAbiState *state = &task->process->darwin;
+    DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
-    uint32_t target_wid = ws_active_wid;
-    uint32_t ca_cid = ca_lookup_client(server_port);
-    WsWindow *bound = ws_find_window_by_ca(ca_cid);
+    uint32_t target_wid = ws->active_wid;
+    uint32_t ca_cid = ca_lookup_client(ws, server_port);
+    WsWindow *bound = ws_find_window_by_ca(ws, ca_cid);
     if (bound) target_wid = bound->wid;
     int presented = 0;
     if ((bits & 0x80000000u) && sent >= 28) {
@@ -1534,23 +1517,25 @@ int darwin_carenderserver_notify(KernelTask *task, uint32_t server_port,
     return DARWIN_KERN_SUCCESS;
 }
 
-int darwin_windowserver_has_event_port(void) {
-    return ws_event_port != 0;
+int darwin_windowserver_has_event_port(DarwinAbiState *state) {
+    return state->windowserver.event_port != 0;
 }
 
 void darwin_windowserver_poll_events(KernelTask *task, const DarwinHost *darwin) {
-    if (!task || !task->process || !ws_event_port || ws_next_wid == 1000) return;
+    if (!task || !task->process) return;
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinWindowServer *ws = ws_state(state);
+    if (!ws->event_port || ws->next_wid == 1000) return;
     DarwinVirtualEvent next_ev;
     while (kernel_darwin_windowserver_peek_event(&next_ev)) {
-        if (next_ev.win_id > 0x40000001u && !ws_find_window(next_ev.win_id - 0x40000000u)) {
+        if (next_ev.win_id > 0x40000001u && !ws_find_window(ws, next_ev.win_id - 0x40000000u)) {
             (void)kernel_darwin_windowserver_pop_event(&next_ev);
             continue;
         }
         break;
     }
     if (!kernel_darwin_windowserver_peek_event(&next_ev)) return;
-    DarwinAbiState *state = &task->process->darwin;
-    DarwinPort *ep = darwin_port(state, ws_event_port);
+    DarwinPort *ep = darwin_port(state, ws->event_port);
     if (!ep || ep->kind != DARWIN_PORT_RECEIVE) return;
     // Only inject a wakeup notification when the client's event port is idle;
     // once SkyLight wakes up, CGSSnarfAndDispatchDatagrams drains all pending events via 0x75a5.

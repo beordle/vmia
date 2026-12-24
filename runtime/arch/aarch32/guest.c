@@ -159,7 +159,7 @@ static uint64_t helper_neon(void *state, uint64_t insn, uint64_t b, uint64_t c) 
     AArch64CpuState *s = state;
     uint32_t fpcr = s->fpcr;
     s->fpcr = (fpcr & (FPCR_AHP | FPCR_FZ16)) | FPCR_DN | FPCR_FZ;
-    int r = aarch64_advsimd_exec(s, (uint32_t)insn);
+    int r = aarch64_advsimd_exec(s, (uint32_t)insn, 0);
     s->fpcr = fpcr;
     return (uint64_t)r;
 }

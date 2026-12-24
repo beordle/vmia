@@ -125,15 +125,13 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
                                    KernelProcessTable *ptable, KernelWake *wake,
                                    int start_client) {
     if (!process) return -LINUX_EINVAL;
-    static GuestAbi darwin_arm64_abi;
-    static const GuestAbi *base_arm64_abi = NULL;
-    if (is_macho && process->abi && process->abi != &darwin_arm64_abi) {
-        base_arm64_abi = process->abi;
-        darwin_arm64_abi = *process->abi;
-        darwin_arm64_abi.signal_frame_push = kernel_darwin_signal_frame;
-        process->abi = &darwin_arm64_abi;
-    } else if (!is_macho && process->abi == &darwin_arm64_abi && base_arm64_abi) {
-        process->abi = base_arm64_abi;
+    if (is_macho && process->abi && process->abi != &process->darwin_abi) {
+        process->linux_abi = process->abi;
+        process->darwin_abi = *process->abi;
+        process->darwin_abi.signal_frame_push = kernel_darwin_signal_frame;
+        process->abi = &process->darwin_abi;
+    } else if (!is_macho && process->abi == &process->darwin_abi) {
+        process->abi = process->linux_abi;
     }
     kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
     if (main_task) {

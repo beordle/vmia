@@ -179,6 +179,9 @@ typedef struct IrJitFastCtx {
     // the TLB.
     uint64_t no_ext_lo, no_ext_hi;
     int no_ext_keep;
+    // The bits of a guest address that the guest's loads and stores ignore (ir_jit_set_data_tags),
+    // as bits of a TLB tag: a page may have an entry for each value of them.
+    uint64_t data_tags;
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
@@ -206,19 +209,19 @@ static inline void ir_jit_tlb_forget(IrJitFastCtx *fast, uint64_t lo, uint64_t h
         if (ext[i]->limit256 != 0 && ext[i]->base < hi && lo < ext[i]->end)
             *ext[i] = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
     }
-    uint64_t first = lo >> 12, last = (hi - 1u) >> 12;
+    uint64_t first = lo >> 12, last = (hi - 1u) >> 12, keep = ~fast->data_tags;
     if (last - first < IR_JIT_TLB_SIZE) {
         for (uint64_t tag = first; tag <= last; ++tag) {
             IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
-            if (e->rtag == tag) e->rtag = ~UINT64_C(0);
-            if (e->wtag == tag) e->wtag = ~UINT64_C(0);
+            if ((e->rtag & keep) == tag) e->rtag = ~UINT64_C(0);
+            if ((e->wtag & keep) == tag) e->wtag = ~UINT64_C(0);
         }
         return;
     }
     for (unsigned i = 0; i < IR_JIT_TLB_SIZE; ++i) {
         IrJitTlbEntry *e = &fast->tlb[i];
-        if (e->rtag >= first && e->rtag <= last) e->rtag = ~UINT64_C(0);
-        if (e->wtag >= first && e->wtag <= last) e->wtag = ~UINT64_C(0);
+        if ((e->rtag & keep) >= first && (e->rtag & keep) <= last) e->rtag = ~UINT64_C(0);
+        if ((e->wtag & keep) >= first && (e->wtag & keep) <= last) e->wtag = ~UINT64_C(0);
     }
 }
 

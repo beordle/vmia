@@ -83,27 +83,27 @@ void darwin_opened_paths_destroy(struct DarwinOpenedPaths *paths) {
     free(paths);
 }
 
-static int file_number(GuestFdTable *table, int fd, uint64_t *number) {
-    GuestFileDescription *file = guest_fd_acquire(table, fd);
-    if (!file) return -LINUX_EBADF;
+static int file_number(const GuestFileDescription *file, uint64_t *number) {
     KernelStat status = {0};
     int error = kernel_file_stat(file, &status);
-    guest_file_release(file);
     *number = (status.file_flags & KERNEL_FILE_BACKING_ID) ? status.backing_ino : status.ino;
     return error;
 }
 
-// Remembers the absolute path of `fd`, for fsgetpath (which maps inode number back to path).
+// Remembers the absolute path of `fd`, for fsgetpath (which maps an inode number back to a path): the
+// file's own, or the one at guest address `address` when the file has none.
 static void remember_opened(KernelTask *task, int fd, uint64_t address) {
     char path[KERNEL_PATH_MAX];
     uint64_t number;
-    KernelFiles *files = task->process->files;
-    const GuestFdResource *file = files && files->table ? guest_fd_get(files->table, fd) : NULL;
-    int have_path = file && !kernel_files_describe_file(files, file, path, sizeof(path)) && path[0] == '/';
-    if (!have_path &&
-        (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/'))
-        return;
-    if (file_number(kernel_process_fds(task->process), fd, &number) || !number) return;
+    // Held: another thread may close the descriptor meanwhile.
+    GuestFileDescription *file = guest_fd_acquire(kernel_process_fds(task->process), fd);
+    if (!file) return;
+    int known = !kernel_files_describe_file(task->process->files, guest_file_resource(file), path, sizeof(path)) &&
+                path[0] == '/';
+    int error = file_number(file, &number);
+    guest_file_release(file);
+    if (error || !number) return;
+    if (!known && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
     struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
     if (paths) kernel_ino_path_table_put(&paths->table, number, path);
 }

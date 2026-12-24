@@ -60,18 +60,25 @@ static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, 
     return IR_FAULT_MAPERR;
 }
 
+// The callbacks of the thread's memory (IrMemory, IrJitPageHostFn, IrJitExtentFn), whose context is
+// the thread: of the address without the bits its CPU ignores (CrossGuest.data_tags).
+static uint64_t data_address(const CrossThread *t, uint64_t addr) { return addr & ~t->guest->data_tags; }
+
 static int guest_ir_read(void *ctx, uint64_t addr, void *out, size_t size) {
-    const GuestMemory *mem = (const GuestMemory *)ctx;
+    const GuestMemory *mem = ((const CrossThread *)ctx)->memory;
+    addr = data_address(ctx, addr);
     return guest_copy_in(mem, addr, out, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_READ);
 }
 
 static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size) {
-    const GuestMemory *mem = (const GuestMemory *)ctx;
+    const GuestMemory *mem = ((const CrossThread *)ctx)->memory;
+    addr = data_address(ctx, addr);
     return guest_copy_out(mem, addr, in, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_WRITE);
 }
 
 static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
-    const GuestMemory *mem = (const GuestMemory *)ctx;
+    const GuestMemory *mem = ((const CrossThread *)ctx)->memory;
+    page_addr = data_address(ctx, page_addr);
     unsigned req = write ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
     if (write && mem->paged && cow_split) *cow_split = 1;
     if (guest_memory_ready(mem, page_addr, 4096u) != 0) return NULL;
@@ -84,7 +91,8 @@ static size_t clamp_size_t(uint64_t n) {
 }
 
 static int guest_extent_host(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stack) {
-    const GuestMemory *mem = (const GuestMemory *)ctx;
+    // Of an address without tags alone: one with some has its pages in the TLB.
+    const GuestMemory *mem = ((const CrossThread *)ctx)->memory;
     if (!mem || !out || !is_stack || mem->paged || mem->lazy || mem->swap) return 0;
 
     const GuestRegion *r = NULL;
@@ -390,7 +398,8 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
         .ctime_ns = hit->ctime_ns,
         .file_offset = r->mapping.offset + (pc - r->start.value), // with the bits above the address
         .pc = pc,
-        .flavor = ((uint64_t)t->guest->abi->machine << 32) | (uint64_t)baseline,
+        .flavor = ((uint64_t)t->guest->variant << 40) | ((uint64_t)t->guest->abi->machine << 32) |
+                  (uint64_t)baseline,
     };
     return 1;
 }
@@ -414,15 +423,23 @@ void cross_thread_attach_share(CrossThread *t, IrJitShare *jit_share) {
 }
 
 // The thread's CPU, of `guest`, reset. 0 or -1 without memory, with the thread as it was.
+static void drop_guest(CrossThread *t) {
+    if (t->guest && t->guest->destroy) t->guest->destroy(t->cpu);
+}
+
 static int take_guest(CrossThread *t, const CrossGuest *guest) {
     if (t->guest != guest) {
         void *cpu = aligned_new(guest->cpu_bytes);
         if (!cpu) return -1;
+        drop_guest(t);
         aligned_free(t->cpu);
         t->cpu = cpu;
         t->guest = guest;
+    } else {
+        drop_guest(t);
     }
     memset(t->cpu, 0, guest->cpu_bytes);
+    ir_jit_set_data_tags(&t->jit, guest->data_tags);
     guest->init(t->cpu, t->model, host_counter);
     return 0;
 }
@@ -454,13 +471,15 @@ CrossThread *cross_thread_new(const CrossGuest *guest, CrossSpace *space, const 
     t->memory = space->memory;
     t->space = space;
     t->model = model;
-    if (take_guest(t, guest) ||
-        ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 15) != 0) {
-        aligned_free(t->cpu);
+    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 15) != 0) {
         aligned_free(t);
         return NULL;
     }
-    ir_jit_enable_fast(&t->jit, t->memory, guest_page_host);
+    if (take_guest(t, guest)) {
+        cross_thread_free(t);
+        return NULL;
+    }
+    ir_jit_enable_fast(&t->jit, t, guest_page_host);
     ir_jit_set_extent_host(&t->jit, guest_extent_host);
     ir_jit_attach_space(&t->jit, &space->jit);
     return t;
@@ -484,6 +503,7 @@ CrossThread *cross_thread_clone(const CrossThread *parent, const void *regs, Cro
 void cross_thread_free(CrossThread *t) {
     if (!t) return;
     ir_jit_destroy(&t->jit);
+    drop_guest(t);
     aligned_free(t->cpu);
     aligned_free(t);
 }
@@ -516,7 +536,7 @@ void cross_thread_load_regs(CrossThread *t, const void *regs, uint64_t tls) {
 int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, uint64_t *out_nr,
                            uint64_t out_args[6], KernelGuestFault *out_fault) {
     const CrossGuest *guest = t->guest;
-    IrMemory ir_mem = {.ctx = t->memory, .read = guest_ir_read, .write = guest_ir_write};
+    IrMemory ir_mem = {.ctx = t, .read = guest_ir_read, .write = guest_ir_write};
     IrCacheHost host = {
         .ctx = t,
         .guest = guest->ir,

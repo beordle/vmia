@@ -3,10 +3,8 @@
 #include "core/linux_errno.h"
 #include "core/task/program_place.h"
 #include "core/task/vdso.h"
-#if defined(__aarch64__)
 #include "abi/darwin/macho.h"
 #include <sys/mman.h>
-#endif
 
 #include <sys/random.h>
 
@@ -27,7 +25,6 @@ static void attach_clock(LinuxAddressSpace *space, const KernelProgramPlaced *pl
     guest_vdso_clock_attach(&view, space->lock, placed->vdso, VDSO_VERSION);
 }
 
-#if defined(__aarch64__)
 // XNU's user-readable commpages, of 16 KiB each, from portable constants alone: no macOS host needed.
 static int install_darwin_commpage(LinuxAddressSpace *space, const MmSpace *view) {
     enum { COMMPAGE_SIZE = 16384 };
@@ -67,16 +64,13 @@ static int install_darwin(LinuxAddressSpace *space, Instance *instance, KernelPr
     *out = (LinuxProgram){.entry = placed.entry.value, .sp = placed.sp.value, .darwin_macho = 1, .machine = placed.machine};
     return 0;
 }
-#endif
 
 int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
                           const GuestCpuAux *cpu, LinuxProgram *out) {
     // A 32-bit program is all in its 4 GiB (refactor/57-ia32.md, 58-aarch32.md).
     GuestMachine machine = prepared->program.image.machine;
     linux_memory_set_compat32(space, guest_machine_is_32bit(machine) ? machine : GUEST_ANY);
-#if defined(__aarch64__)
     if (prepared->program.darwin_macho) return install_darwin(space, instance, &prepared->program, out);
-#endif
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     MmSpace view = linux_memory_view(space);

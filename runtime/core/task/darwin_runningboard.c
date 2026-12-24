@@ -36,8 +36,6 @@ static const unsigned char kRbsAuditTokenArchive[274] = {
     0x00, 0xd9,
 };
 
-static _Atomic uint64_t g_rbs_assertion_seq = 1u;
-
 static void rbs_write_process_handle(DarwinXpcWriter *xw, const char *key,
                                      int32_t pid, uint32_t uid, const char *comm,
                                      const char *bundle_id, uint32_t platform) {
@@ -340,7 +338,7 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         rbs_lookup_process_info(task, target_pid, bundle_id, sizeof(bundle_id), target_comm, sizeof(target_comm), &platform, &target_pidver);
         audit[5] = (uint32_t)target_pid;
         audit[7] = target_pidver;
-        uint64_t seq = atomic_fetch_add_explicit(&g_rbs_assertion_seq, 1u, memory_order_relaxed);
+        uint64_t seq = atomic_fetch_add_explicit(&task->process->darwin.assertion_sequence, 1u, memory_order_relaxed) + 1u;
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
         rbs_write_audit_archive(&xw, audit);
         rbs_write_process_handle(&xw, "return-value", target_pid, caller_uid, target_comm, bundle_id, platform);
@@ -353,7 +351,7 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         darwin_xpc_end_container(&xw, aid, 4u);
         darwin_xpc_end_container(&xw, root, 3u);
     } else if (strncmp(selector, "acquireAssertion", 16) == 0) {
-        uint64_t seq = atomic_fetch_add_explicit(&g_rbs_assertion_seq, 1u, memory_order_relaxed);
+        uint64_t seq = atomic_fetch_add_explicit(&task->process->darwin.assertion_sequence, 1u, memory_order_relaxed) + 1u;
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
         darwin_xpc_write_key(&xw, "return-value");
         size_t aid = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 4u);

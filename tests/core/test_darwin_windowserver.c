@@ -88,6 +88,8 @@ static int decode_sls_tlv(const unsigned char *buf, size_t len, DecodedSlsEvent 
     return off == len;
 }
 
+static DarwinWindowServer window_server;
+
 static void test_click_event_number_pairing(void) {
     unsigned char raw[248];
     DecodedSlsEvent d1 = {0}, g1 = {0}, u1 = {0}, d2 = {0}, u2 = {0};
@@ -96,7 +98,7 @@ static void test_click_event_number_pairing(void) {
     DarwinVirtualEvent ev_drag = {.kind = DARWIN_VEV_MOUSE_DRAG, .x = 44.0, .y = 216.0, .button = 0};
     DarwinVirtualEvent ev_up = {.kind = DARWIN_VEV_MOUSE_UP, .x = 44.0, .y = 216.0, .button = 0};
 
-    size_t n = darwin_windowserver_encode_sls_event(&ev_down, 1000, 0x564d, 1000, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev_down, 1000, 0x564d, 1000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &d1));
     CHECK_EQ(d1.sls_type, 1);
     CHECK_EQ(d1.wid, 1000);
@@ -104,23 +106,23 @@ static void test_click_event_number_pairing(void) {
     CHECK_EQ(d1.click_state, 1);
     CHECK(fabsf(d1.wx - 42.0f) < 0.01f && fabsf(d1.wy - 215.0f) < 0.01f);
 
-    n = darwin_windowserver_encode_sls_event(&ev_drag, 1000, 0x564d, 2000, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_drag, 1000, 0x564d, 2000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &g1));
     CHECK_EQ(g1.sls_type, 6);
     CHECK_EQ(g1.ev_num, d1.ev_num);
 
-    n = darwin_windowserver_encode_sls_event(&ev_up, 1000, 0x564d, 3000, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_up, 1000, 0x564d, 3000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &u1));
     CHECK_EQ(u1.sls_type, 2);
     // Regression: mouseDown / mouseDrag / mouseUp must share the exact same eventNumber.
     CHECK_EQ(u1.ev_num, d1.ev_num);
 
     // Next click must advance eventNumber by +1 and again match its mouseUp.
-    n = darwin_windowserver_encode_sls_event(&ev_down, 1000, 0x564d, 4000, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_down, 1000, 0x564d, 4000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &d2));
     CHECK_EQ(d2.ev_num, d1.ev_num + 1u);
 
-    n = darwin_windowserver_encode_sls_event(&ev_up, 1000, 0x564d, 5000, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_up, 1000, 0x564d, 5000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &u2));
     CHECK_EQ(u2.ev_num, d2.ev_num);
 }
@@ -168,7 +170,7 @@ static void test_focus_event_encoding(void) {
     DecodedSlsEvent f_on = {0}, f_off = {0};
 
     DarwinVirtualEvent gain = {.kind = DARWIN_VEV_FOCUS, .focused = 1};
-    size_t n = darwin_windowserver_encode_sls_event(&gain, 1000, 0x564d, 100, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &gain, 1000, 0x564d, 100, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &f_on));
     CHECK_EQ(f_on.sls_type, 15);
     CHECK(f_on.has_screen_pt && f_on.has_win_pt);
@@ -176,7 +178,7 @@ static void test_focus_event_encoding(void) {
     CHECK(fabsf(f_on.wx - (-1000.0f)) < 0.01f && fabsf(f_on.wy - 1.0f) < 0.01f);
 
     DarwinVirtualEvent loss = {.kind = DARWIN_VEV_FOCUS, .focused = 0};
-    n = darwin_windowserver_encode_sls_event(&loss, 1000, 0x564d, 200, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &loss, 1000, 0x564d, 200, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &f_off));
     CHECK_EQ(f_off.sls_type, 15);
     CHECK(fabsf(f_off.sx - (-1000.0f)) < 0.01f && fabsf(f_off.sy - 0.0f) < 0.01f);
@@ -319,22 +321,22 @@ static void test_drag_coalescing_and_button_types(void) {
     DecodedSlsEvent rd = {0}, ru = {0}, md = {0}, mu = {0};
     DarwinVirtualEvent rdown = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 20.0, .y = 30.0, .button = 1};
     DarwinVirtualEvent rup = {.kind = DARWIN_VEV_MOUSE_UP, .x = 20.0, .y = 30.0, .button = 1};
-    size_t n = darwin_windowserver_encode_sls_event(&rdown, 1000, 0x564d, 10, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &rdown, 1000, 0x564d, 10, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &rd));
     CHECK_EQ(rd.sls_type, 3);
     CHECK_EQ(rd.button, 1);
-    n = darwin_windowserver_encode_sls_event(&rup, 1000, 0x564d, 20, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &rup, 1000, 0x564d, 20, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &ru));
     CHECK_EQ(ru.sls_type, 4);
     CHECK_EQ(ru.ev_num, rd.ev_num);
 
     DarwinVirtualEvent mdown = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 20.0, .y = 30.0, .button = 2};
     DarwinVirtualEvent mup = {.kind = DARWIN_VEV_MOUSE_UP, .x = 20.0, .y = 30.0, .button = 2};
-    n = darwin_windowserver_encode_sls_event(&mdown, 1000, 0x564d, 30, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &mdown, 1000, 0x564d, 30, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &md));
     CHECK_EQ(md.sls_type, 25);
     CHECK_EQ(md.button, 2);
-    n = darwin_windowserver_encode_sls_event(&mup, 1000, 0x564d, 40, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &mup, 1000, 0x564d, 40, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &mu));
     CHECK_EQ(mu.sls_type, 26);
     CHECK_EQ(mu.ev_num, md.ev_num);
@@ -350,7 +352,7 @@ static void test_modifier_shortcuts_and_window_close(void) {
         .keycode = 0x13u, // kVK_ANSI_2
         .modifiers = (1u << 6),
     };
-    size_t n = darwin_windowserver_encode_sls_event(&ev_cmd2, 1000, 0x564d, 100, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev_cmd2, 1000, 0x564d, 100, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &cmd2));
     CHECK_EQ(cmd2.sls_type, 10);
     CHECK_EQ(cmd2.keycode, 0x13u);
@@ -358,7 +360,7 @@ static void test_modifier_shortcuts_and_window_close(void) {
 
     // DARWIN_VEV_WINDOW_CLOSE encodes Cmd+W (kVK_ANSI_W = 0x0d, Command flag 0x100000).
     DarwinVirtualEvent ev_close = {.kind = DARWIN_VEV_WINDOW_CLOSE};
-    n = darwin_windowserver_encode_sls_event(&ev_close, 1000, 0x564d, 200, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_close, 1000, 0x564d, 200, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &close_ev));
     CHECK_EQ(close_ev.sls_type, 10);
     CHECK_EQ(close_ev.keycode, 0x0du);
@@ -493,38 +495,38 @@ static void test_text_input_and_keypad_encoding(void) {
 
     // Text input '7', '+', '.', and non-ASCII '中' must NOT send keycode=0 (kVK_ANSI_A).
     DarwinVirtualEvent ev7 = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '7'};
-    size_t n = darwin_windowserver_encode_sls_event(&ev7, 1000, 0x564d, 100, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev7, 1000, 0x564d, 100, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 10);
     CHECK_EQ(dec.keycode, 0x1au);
     CHECK_EQ(dec.char_code, '7');
 
     DarwinVirtualEvent ev_plus = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '+'};
-    n = darwin_windowserver_encode_sls_event(&ev_plus, 1000, 0x564d, 110, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_plus, 1000, 0x564d, 110, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.keycode, 0x18u);
     CHECK_EQ(dec.char_code, '+');
 
     DarwinVirtualEvent ev_dot = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '.'};
-    n = darwin_windowserver_encode_sls_event(&ev_dot, 1000, 0x564d, 120, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_dot, 1000, 0x564d, 120, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.keycode, 0x2fu);
     CHECK_EQ(dec.char_code, '.');
 
     DarwinVirtualEvent ev_cjk = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = 0x4e2du};
-    n = darwin_windowserver_encode_sls_event(&ev_cjk, 1000, 0x564d, 130, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_cjk, 1000, 0x564d, 130, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.keycode, 0xffu);
     CHECK_EQ(dec.char_code, 0x4e2du);
 
     // Keypad keys map to ASCII characters cleanly.
     DarwinVirtualEvent kp7 = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x59u};
-    n = darwin_windowserver_encode_sls_event(&kp7, 1000, 0x564d, 140, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &kp7, 1000, 0x564d, 140, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.char_code, '7');
 
     DarwinVirtualEvent kp_plus = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x45u};
-    n = darwin_windowserver_encode_sls_event(&kp_plus, 1000, 0x564d, 150, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &kp_plus, 1000, 0x564d, 150, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.char_code, '+');
 }
@@ -538,7 +540,7 @@ static void test_window_resize_sentinel_encoding(void) {
         .y = 408.0,
         .focused = 1,
     };
-    size_t n = darwin_windowserver_encode_sls_event(&ev_res, 1000, 0x564d, 200, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev_res, 1000, 0x564d, 200, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 15);
     CHECK(dec.has_screen_pt && fabsf(dec.sx - (-2000.0f)) < 0.01f && fabsf(dec.sy - 1.0f) < 0.01f);
@@ -555,14 +557,14 @@ static void test_popup_click_screen_origin_and_unregister(void) {
     // Click at window-local (40, 60) inside popup wid=1001 at (140, 50):
     // screen location (0x38) must be (180, 110), window location (0x39) must be (40, 60).
     DarwinVirtualEvent ev_pop = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 40.0, .y = 60.0, .button = 0};
-    size_t n = darwin_windowserver_encode_sls_event(&ev_pop, 1001, 0x564d, 300, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev_pop, 1001, 0x564d, 300, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.wid, 1001);
     CHECK(dec.has_screen_pt && fabsf(dec.sx - 180.0f) < 0.01f && fabsf(dec.sy - 110.0f) < 0.01f);
     CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
 
     // Click at (40, 60) on normal window wid=1000: screen location equals (40, 60) with zero offset.
-    n = darwin_windowserver_encode_sls_event(&ev_pop, 1000, 0x564d, 310, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_pop, 1000, 0x564d, 310, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.wid, 1000);
     CHECK(dec.has_screen_pt && fabsf(dec.sx - 40.0f) < 0.01f && fabsf(dec.sy - 60.0f) < 0.01f);
@@ -571,18 +573,18 @@ static void test_popup_click_screen_origin_and_unregister(void) {
     // popup menu at (182, 82). Both encode exact virtual-screen top-left coordinates.
     kernel_darwin_windowserver_set_window_origin(1000, 0, 34);
     kernel_darwin_windowserver_set_window_origin(1001, 182, 82);
-    n = darwin_windowserver_encode_sls_event(&ev_pop, 1000, 0x564d, 320, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_pop, 1000, 0x564d, 320, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK(dec.has_screen_pt && fabsf(dec.sx - 40.0f) < 0.01f && fabsf(dec.sy - 94.0f) < 0.01f);
     CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
 
-    n = darwin_windowserver_encode_sls_event(&ev_pop, 1001, 0x564d, 330, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_pop, 1001, 0x564d, 330, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK(dec.has_screen_pt && fabsf(dec.sx - 222.0f) < 0.01f && fabsf(dec.sy - 142.0f) < 0.01f);
     CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
 
     // Unregistering popup 1001 restores active_wid fallback to 1000 and clears origin/popup entries.
-    darwin_windowserver_unregister_window(1001);
+    darwin_windowserver_unregister_window(&window_server, 1001);
     kernel_darwin_windowserver_notify_destroy(1001);
     CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, NULL, NULL, NULL), 0);
     CHECK_EQ(kernel_darwin_windowserver_get_window_origin(1001, NULL, NULL), 0);
@@ -597,26 +599,26 @@ static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
     DarwinVirtualEvent md = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 120.0, .y = 80.0, .button = 0};
     DarwinVirtualEvent mu = {.kind = DARWIN_VEV_MOUSE_UP, .x = 120.0, .y = 80.0, .button = 0};
     uint64_t t = UINT64_C(10000000000);
-    size_t n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &md, 1000, 0x564d, t, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
-    n = darwin_windowserver_encode_sls_event(&mu, 1000, 0x564d, t + 40000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &mu, 1000, 0x564d, t + 40000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
 
-    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 150000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &md, 1000, 0x564d, t + 150000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 2);
-    n = darwin_windowserver_encode_sls_event(&mu, 1000, 0x564d, t + 190000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &mu, 1000, 0x564d, t + 190000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 2);
 
-    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 320000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &md, 1000, 0x564d, t + 320000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 3);
 
     // >500ms gap resets click_state back to 1.
-    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 1200000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &md, 1000, 0x564d, t + 1200000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
 
     // 2. Relative pointer motion deltas (0x04 / 0x05) on drag.
     DarwinVirtualEvent drag = {.kind = DARWIN_VEV_MOUSE_DRAG, .x = 135.0, .y = 92.0, .button = 0};
-    n = darwin_windowserver_encode_sls_event(&drag, 1000, 0x564d, t + 1220000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &drag, 1000, 0x564d, t + 1220000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 6);
     CHECK_EQ(dec.delta_x, 15);
@@ -628,7 +630,7 @@ static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
         .scroll_x = -6.0, .scroll_y = 24.0,
         .scroll_phase = 4u, .momentum_phase = 1u,
     };
-    n = darwin_windowserver_encode_sls_event(&scr, 1000, 0x564d, t + 1300000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &scr, 1000, 0x564d, t + 1300000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 22);
     CHECK_EQ(dec.scroll_phase, 4u);
@@ -636,20 +638,20 @@ static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
 
     // 4. Trackpad gestures: Magnify (30), Rotate (18), SmartMagnify (32).
     DarwinVirtualEvent mag = {.kind = DARWIN_VEV_MAGNIFY, .x = 100.0, .y = 100.0, .dx = 0.25, .scroll_phase = 4u};
-    n = darwin_windowserver_encode_sls_event(&mag, 1000, 0x564d, t + 1400000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &mag, 1000, 0x564d, t + 1400000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 30);
     CHECK_EQ(dec.gesture_phase, 4u);
     CHECK(fabsf(dec.gesture_val - 0.25f) < 0.001f);
 
     DarwinVirtualEvent rot = {.kind = DARWIN_VEV_ROTATE, .x = 100.0, .y = 100.0, .dx = -15.0, .scroll_phase = 4u};
-    n = darwin_windowserver_encode_sls_event(&rot, 1000, 0x564d, t + 1450000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &rot, 1000, 0x564d, t + 1450000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 18);
     CHECK(fabsf(dec.gesture_val - (-15.0f)) < 0.01f);
 
     DarwinVirtualEvent sm = {.kind = DARWIN_VEV_SMART_MAGNIFY, .x = 100.0, .y = 100.0};
-    n = darwin_windowserver_encode_sls_event(&sm, 1000, 0x564d, t + 1500000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &sm, 1000, 0x564d, t + 1500000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 32);
 }
@@ -661,19 +663,19 @@ static void test_cross_window_multiclick_reset_and_slot_churn(void) {
 
     // Click in window 1000 then within 100ms click at same coords in window 1001 -> must reset to click_state=1.
     DarwinVirtualEvent md = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 60.0, .y = 60.0, .button = 0};
-    size_t n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &md, 1000, 0x564d, t, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
-    n = darwin_windowserver_encode_sls_event(&md, 1001, 0x564d, t + 100000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &md, 1001, 0x564d, t + 100000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
 
     // Same window, different button (left -> right) within 100ms -> must reset to click_state=1.
     DarwinVirtualEvent rmd = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 60.0, .y = 60.0, .button = 1};
-    n = darwin_windowserver_encode_sls_event(&rmd, 1001, 0x564d, t + 150000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &rmd, 1001, 0x564d, t + 150000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1 && dec.sls_type == 3);
 
     // Same window, >4px movement within 100ms -> must reset to click_state=1.
     DarwinVirtualEvent far_md = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 80.0, .y = 60.0, .button = 1};
-    n = darwin_windowserver_encode_sls_event(&far_md, 1001, 0x564d, t + 200000000ULL, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &far_md, 1001, 0x564d, t + 200000000ULL, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
 
     // Churn 40 transient popup windows (>32 capacity) and verify register/unregister never exhausts slots.
@@ -684,7 +686,7 @@ static void test_cross_window_multiclick_reset_and_slot_churn(void) {
         int32_t px = 0, py = 0;
         CHECK_EQ(kernel_darwin_windowserver_get_popup(wid, &p, &px, &py), 1);
         CHECK_EQ(p, 1000);
-        darwin_windowserver_unregister_window(wid);
+        darwin_windowserver_unregister_window(&window_server, wid);
         kernel_darwin_windowserver_notify_destroy(wid);
         CHECK_EQ(kernel_darwin_windowserver_get_popup(wid, &p, &px, &py), 0);
     }
@@ -724,7 +726,7 @@ static void test_all_modifier_combinations_and_special_keys(void) {
     // Shift (1<<0) + CapsLock (1<<1) + Ctrl (1<<2) + Opt (1<<3) + Cmd (1<<6)
     uint32_t all_mods = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 6);
     DarwinVirtualEvent kev = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x35u /* Escape */, .modifiers = all_mods};
-    size_t n = darwin_windowserver_encode_sls_event(&kev, 1000, 0x564d, 500, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &kev, 1000, 0x564d, 500, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 10);
     CHECK_EQ(dec.keycode, 0x35u);
@@ -734,7 +736,7 @@ static void test_all_modifier_combinations_and_special_keys(void) {
     const uint32_t special_kcs[3] = {0x33u, 0x24u, 0x30u};
     for (int i = 0; i < 3; ++i) {
         DarwinVirtualEvent sk = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = special_kcs[i]};
-        n = darwin_windowserver_encode_sls_event(&sk, 1000, 0x564d, (uint64_t)(600 + i), raw);
+        n = darwin_windowserver_encode_sls_event(&window_server, &sk, 1000, 0x564d, (uint64_t)(600 + i), raw);
         CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
         CHECK_EQ(dec.keycode, special_kcs[i]);
     }
@@ -752,25 +754,25 @@ static void test_multi_window_focus_switching_and_independent_clicks(void) {
     DarwinVirtualEvent ev_d2 = {.kind = DARWIN_VEV_MOUSE_DOWN, .win_id = 0x400007d2u, .x = 120.0, .y = 140.0, .button = 0};
     DarwinVirtualEvent ev_u2 = {.kind = DARWIN_VEV_MOUSE_UP, .win_id = 0x400007d2u, .x = 120.0, .y = 140.0, .button = 0};
 
-    size_t n = darwin_windowserver_encode_sls_event(&ev_f1, 2001, 0x564d, 1000, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &ev_f1, 2001, 0x564d, 1000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &f1));
     CHECK_EQ(f1.wid, 2001u);
 
-    n = darwin_windowserver_encode_sls_event(&ev_d1, 2001, 0x564d, 1010, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_d1, 2001, 0x564d, 1010, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &d1));
-    n = darwin_windowserver_encode_sls_event(&ev_u1, 2001, 0x564d, 1020, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_u1, 2001, 0x564d, 1020, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &u1));
     CHECK_EQ(d1.wid, 2001u);
     CHECK_EQ(u1.wid, 2001u);
     CHECK_EQ(d1.ev_num, u1.ev_num);
 
-    n = darwin_windowserver_encode_sls_event(&ev_f2, 2002, 0x564d, 1030, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_f2, 2002, 0x564d, 1030, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &f2));
     CHECK_EQ(f2.wid, 2002u);
 
-    n = darwin_windowserver_encode_sls_event(&ev_d2, 2002, 0x564d, 1040, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_d2, 2002, 0x564d, 1040, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &d2));
-    n = darwin_windowserver_encode_sls_event(&ev_u2, 2002, 0x564d, 1050, raw);
+    n = darwin_windowserver_encode_sls_event(&window_server, &ev_u2, 2002, 0x564d, 1050, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &u2));
     CHECK_EQ(d2.wid, 2002u);
     CHECK_EQ(u2.wid, 2002u);
@@ -792,7 +794,7 @@ static void test_slider_drag_smooth_coalescing_and_deltas(void) {
         .dy = 0.0,
         .button = 0,
     };
-    size_t n = darwin_windowserver_encode_sls_event(&dr, 1000, 0x564d, 2000, raw);
+    size_t n = darwin_windowserver_encode_sls_event(&window_server, &dr, 1000, 0x564d, 2000, raw);
     CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
     CHECK_EQ(dec.sls_type, 6); // kCGEventLeftMouseDragged
     CHECK_EQ(dec.delta_x, 12);
@@ -814,7 +816,7 @@ static void test_trackpad_momentum_scroll_and_cancel_phase(void) {
             .scroll_phase = phases[i],
             .momentum_phase = (i == 2) ? 1u : 0u,
         };
-        size_t n = darwin_windowserver_encode_sls_event(&sc, 1000, 0x564d, (uint64_t)(3000 + i), raw);
+        size_t n = darwin_windowserver_encode_sls_event(&window_server, &sc, 1000, 0x564d, (uint64_t)(3000 + i), raw);
         CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
         CHECK_EQ(dec.sls_type, 22);
         CHECK_EQ(dec.scroll_phase, phases[i]);
@@ -831,7 +833,7 @@ static void test_minimize_and_destroy_multi_window_isolation(void) {
 
     // Destroy 3002 and unregister 3001; 3003 + its popup 3004 must remain intact.
     kernel_darwin_windowserver_notify_destroy(3002);
-    darwin_windowserver_unregister_window(3001);
+    darwin_windowserver_unregister_window(&window_server, 3001);
 
     uint32_t parent = 0;
     int32_t px = 0, py = 0;
@@ -840,11 +842,12 @@ static void test_minimize_and_destroy_multi_window_isolation(void) {
     CHECK_EQ(px, 50);
     CHECK_EQ(py, 40);
 
-    darwin_windowserver_unregister_window(3004);
-    darwin_windowserver_unregister_window(3003);
+    darwin_windowserver_unregister_window(&window_server, 3004);
+    darwin_windowserver_unregister_window(&window_server, 3003);
 }
 
 int main(void) {
+    darwin_windowserver_init(&window_server);
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
     test_focus_event_encoding();
