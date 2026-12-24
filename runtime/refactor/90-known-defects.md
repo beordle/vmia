@@ -654,7 +654,7 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 
 ## Intel Mac 上的 AArch64 程序（`worker/darwin_cross_engine.c`，2026-12-24）
 
-- 已修（Intel Mac 上待 main 的托管 runner 确认）：shell 的子进程段错误（`busybox sh -c 'ls / | wc -l'`）。fork 在本宿主进程内
+- 已修（2026-12-24 在 `macos-15-intel` 和 `macos-26-intel` 上确认）：shell 的子进程段错误（`busybox sh -c 'ls / | wc -l'`）。fork 在本宿主进程内
   复制父进程碰过的页（`mm_fork_copy`、`MmHost.untouched`）；AArch64 guest 的一页是 16 KiB，Intel Mac 的是 4 KiB，
   `window_untouched` 只问每个 guest 页的第一个宿主页，只写过后三个的页就没有复制，子进程读到零。快照的保存问的是同一个
   回调，丢的是同样的页。现在一个 guest 页的每个宿主页都没碰过才算没碰过（`mm_pages_touched`，`tests/core/test_mm.c`）。
