@@ -1105,7 +1105,7 @@ static int linux_darwin_service(void *context) {
     KernelProcess *process = context;
     int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
     if (!process->darwin.active) return next_ms;
-    const int own_ms = kernel_darwin_needs_mach_poll(process) ? 1 : 250;
+    const int own_ms = process->darwin.abi_lock_ready ? 1 : 250;
     return next_ms >= 0 && next_ms < own_ms ? next_ms : own_ms;
 }
 
