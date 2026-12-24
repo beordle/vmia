@@ -268,9 +268,10 @@ static void shared_view(void *backend, uint64_t start, size_t size) {
     CrossSpace *space = backend;
     const GuestMemory *memory = space->memory;
     const GuestRegion *view = size ? guest_region_overlapping(memory, start, start + 1u, NULL) : NULL;
-    // Shared anonymous memory has no other view in this address space: code run from it is code a
-    // store can change by its own permissions.
-    if (view && (view->permissions & GUEST_ANONYMOUS)) return;
+    // Shared anonymous memory or kernel shared-object backings (IOSurface / Mach memory entry,
+    // which have no guest file and cannot alias a private file-backed executable mapping):
+    // code run from it is code a store can change by its own permissions.
+    if (view && ((view->permissions & GUEST_ANONYMOUS) || (view->object.generation && !view->mapping.file))) return;
     // A view that is not writable and that mprotect cannot make so (the file was not opened for
     // writing) writes nothing.
     if (view && !(view->permissions & GUEST_WRITE) &&

@@ -26,8 +26,8 @@ enum {
     IR_JIT_ENV_MAX_SPAN = 256,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
-    IR_JIT_CHAIN_BITS = 10,
-    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
+    IR_JIT_CHAIN_BITS = 12,
+    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 4096 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
     IR_JIT_LINK_BITS = 16,

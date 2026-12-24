@@ -649,23 +649,27 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     if ((insn & 0x9f200400u) == 0x0e200400u) {
         unsigned u = (insn >> 29) & 1u;
         unsigned opcode = (insn >> 11) & 0x1fu;
-        if (opcode == 3 && ((u == 0 && size <= 2) || (u == 1 && size <= 1))) {
+        if (opcode == 3 && ((u == 0 && size <= 3) || (u == 1 && size <= 3))) {
             // Note: IR_ANDN(a, b) computes (~a) & b; ARM BIC(vn, vm) is vn & (~vm) = IR_ANDN(vm, vn).
-            if (u == 1 && size == 1) { // BSL: (vd & vn) | (~vd & vm)
-                if (q) {
-                    IrValue vd = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd));
-                    IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
-                    IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
-                    IrValue res = ir_bin(b, IR_OR, ir_bin(b, IR_AND, vd, vn), ir_bin(b, IR_ANDN, vd, vm));
-                    ir_put(b, AARCH64_SLOT_VREG(rd), res);
-                } else {
-                    IrValue vd = ir_get(b, IR_I64, AARCH64_SLOT_VREG(rd));
-                    IrValue vn = ir_get(b, IR_I64, AARCH64_SLOT_VREG(rn));
-                    IrValue vm = ir_get(b, IR_I64, AARCH64_SLOT_VREG(rm));
-                    IrValue res = ir_bin(b, IR_OR, ir_bin(b, IR_AND, vd, vn), ir_bin(b, IR_ANDN, vd, vm));
-                    ir_put(b, AARCH64_SLOT_VREG(rd), res);
-                    ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
-                }
+            if (u == 1 && size >= 1) { // BSL (1): (vd&vn)|(~vd&vm), BIT (2): (vn&vm)|(~vm&vd), BIF (3): (vd&vm)|(~vm&vn)
+                IrType ty = q ? IR_V128 : IR_I64;
+                IrValue vd = ir_get(b, ty, AARCH64_SLOT_VREG(rd));
+                IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
+                IrValue vm = ir_get(b, ty, AARCH64_SLOT_VREG(rm));
+                IrValue mask = (size == 1) ? vd : vm;
+                IrValue on_1 = (size == 3) ? vd : vn;
+                IrValue on_0 = (size == 1) ? vm : (size == 2 ? vd : vn);
+                IrValue res = ir_bin(b, IR_OR, ir_bin(b, IR_AND, mask, on_1), ir_bin(b, IR_ANDN, mask, on_0));
+                ir_put(b, AARCH64_SLOT_VREG(rd), res);
+                if (!q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+                return 1;
+            }
+            if (u == 0 && size == 3) { // ORN: vn | ~vm
+                IrType ty = q ? IR_V128 : IR_I64;
+                IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
+                IrValue vm = ir_get(b, ty, AARCH64_SLOT_VREG(rm));
+                ir_put(b, AARCH64_SLOT_VREG(rd), ir_bin(b, IR_OR, vn, ir_un(b, IR_NOT, vm)));
+                if (!q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
                 return 1;
             }
             IrOpcode iop = (u == 1) ? IR_XOR : (size == 0 ? IR_AND : size == 1 ? IR_ANDN : IR_OR);
@@ -705,12 +709,16 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
             IrValue res = (opcode == 6) ? ir_vec(b, IR_VCMPGT, size, vn, vm)
                                         : ir_un(b, IR_NOT, ir_vec(b, IR_VCMPGT, size, vm, vn));
-            if (q) {
-                ir_put(b, AARCH64_SLOT_VREG(rd), res);
-            } else {
-                ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
-                ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
-            }
+            put_vreg_q(b, rd, q, res);
+            return 1;
+        }
+        if ((opcode == 6 || opcode == 7) && u && size <= 2) { // CMHI (6, u=1: a > b), CMHS (7, u=1: a >= b) unsigned
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue res = (opcode == 6)
+                              ? ir_un(b, IR_NOT, ir_vec(b, IR_VCMPEQ, size, ir_vec(b, IR_VMINU, size, vn, vm), vn))
+                              : ir_vec(b, IR_VCMPEQ, size, ir_vec(b, IR_VMAXU, size, vn, vm), vn);
+            put_vreg_q(b, rd, q, res);
             return 1;
         }
         if ((opcode == 12 || opcode == 13) && size <= 2) { // SMAX/UMAX (12), SMIN/UMIN (13)
@@ -935,6 +943,24 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
+    // 9a. SMINV/SMAXV/UMINV/UMAXV (across-lanes min/max): 8B/16B/4H/8H/4S via log2(lanes) tree reduction.
+    if ((insn & 0x9f3efc00u) == 0x0e30a800u && size <= 2 && (size < 2 || q)) {
+        unsigned u = (insn >> 29) & 1u;
+        unsigned is_min = (insn >> 16) & 1u;
+        unsigned bytes = q ? 16u : 8u;
+        unsigned esize = 1u << size;
+        IrOpcode vop = u ? (is_min ? IR_VMINU : IR_VMAXU) : (is_min ? IR_VMINS : IR_VMAXS);
+        IrValue acc = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+        for (unsigned step = bytes / 2u; step >= esize; step /= 2u) {
+            acc = ir_vec(b, vop, size, acc, ir_vec_imm(b, IR_VBSHR, acc, step));
+        }
+        IrValue lo = ir_conv(b, IR_TRUNC, IR_I64, acc);
+        lo = ir_bin(b, IR_AND, lo, ir_const(b, IR_I64, (UINT64_C(1) << (esize * 8u)) - 1u));
+        ir_put(b, AARCH64_SLOT_VREG(rd), lo);
+        ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+        return 1;
+    }
+
     // 9b. CMGT (U=0), CMGE (U=1) #0 (opcode 01000); CMEQ (U=0), CMLE (U=1) #0 (01001); CMLT #0 (U=0, 01010):
     //     signed comparisons of each element with zero, as masks.
     if ((insn & 0x9f3e0c00u) == 0x0e200800u && (size < 3 || q)) {
@@ -966,6 +992,15 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
             ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
         }
+        return 1;
+    }
+
+    // 10b. NOT / MVN Vd.{8B,16B}, Vn.{8B,16B} (size == 00; size == 01 is RBIT)
+    if ((insn & 0xbffffc00u) == 0x2e205800u) {
+        IrType ty = q ? IR_V128 : IR_I64;
+        IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
+        ir_put(b, AARCH64_SLOT_VREG(rd), ir_un(b, IR_NOT, vn));
+        if (!q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
         return 1;
     }
 
