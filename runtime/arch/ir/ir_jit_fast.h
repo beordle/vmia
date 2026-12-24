@@ -26,8 +26,8 @@ enum {
     IR_JIT_ENV_MAX_SPAN = 256,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
-    IR_JIT_CHAIN_BITS = 10,
-    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
+    IR_JIT_CHAIN_BITS = 12,
+    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 4096 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
     IR_JIT_LINK_BITS = 16,
@@ -182,10 +182,13 @@ typedef struct IrJitFastCtx {
     // The bits of a guest address that the guest's loads and stores ignore (ir_jit_set_data_tags),
     // as bits of a TLB tag: a page may have an entry for each value of them.
     uint64_t data_tags;
+    // Set by the host's SIGBUS handler for the access whose slow path runs next (IrBlock.direct):
+    // the page is the guest's, what is behind it is gone (IR_FAULT_BUS). That slow path clears it.
+    uint32_t host_bus;
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
-    return (uint32_t)((pc ^ (pc >> 10)) & (IR_JIT_CHAIN_SIZE - 1u));
+    return (uint32_t)((pc ^ (pc >> IR_JIT_CHAIN_BITS)) & (IR_JIT_CHAIN_SIZE - 1u));
 }
 
 static inline void ir_jit_tlb_flush(IrJitFastCtx *fast) {

@@ -261,6 +261,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- arm64 macOS programs on an x86-64 Linux host: loads and stores go straight to memory instead of
+  through a table of pages looked up in software. Code whose data is spread over many mappings, or
+  at fixed addresses, runs 1.1 to 1.4 times as fast; loops over a few arrays run as before.
+  `--debug no-direct-mmu` turns it off. Translations kept from earlier versions are made again
+  (`runtime/refactor/56-host-emit.md`).
 - AArch64 and AArch32 guests on an x86-64 host spend less time managing translations. The guest's
   kernel tells the translator which range of memory each mmap, mprotect, munmap or madvise changes:
   translated code outside it is kept without being read and compared again, and the threads of a
@@ -396,6 +401,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An arm64 macOS program on an x86-64 Linux host that returned from a signal handler found 0 in `x0`
+  where the interrupted code had its value. A read past the end of a mapped file is now `SIGBUS` there.
+- The `--debug` switches of the AArch64 translator (`ir-jit-exits` and others) are accepted on x86-64
+  Linux hosts, as documented.
 - `tee` and `splice` between two pipes, `splice` from a pipe and to one take the pipes' own locks: beside a
   reader or a writer in another process they could skip or repeat bytes. A read or a write of a pipe no
   longer takes the lock all pipes of the instance share to ask for the pipe's capacity, and a pipe keeps

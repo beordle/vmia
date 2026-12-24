@@ -30,4 +30,13 @@ int ir_x64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t
 int ir_x64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
                           IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
 
+// The code made here of a block whose guest memory is the host's (IrBlock.direct) loads and stores
+// at the guest's addresses, and the host's page tables are what checks them. When the host faults at
+// `pc`, in the code [code, code + bytes): where the thread goes on, with its registers as they are,
+// or 0 when `pc` is no such access. It is the access's own slow path, which does the access again
+// through IrMemory and, if the guest may not make it either, leaves the block with the state of
+// the instruction, exact. `fast` is what the thread's R15 held (its IrJitFastCtx); `bus`, that the
+// fault was a SIGBUS.
+uintptr_t ir_x64_direct_fault(uintptr_t pc, uintptr_t code, size_t bytes, uint64_t fast, int bus);
+
 #endif

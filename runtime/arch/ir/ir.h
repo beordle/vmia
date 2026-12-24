@@ -346,7 +346,7 @@ typedef struct IrGuest {
     uint32_t code_sync_offset;
 } IrGuest;
 
-enum { IR_BLOCK_RANGES = 8 };
+enum { IR_BLOCK_RANGES = 8, IR_DIRECT_BITS = 39 /* IrBlock.direct */ };
 
 enum { IR_BULK_NONE = 0, IR_BULK_FILL = 1, IR_BULK_COPY = 2 };
 
@@ -403,6 +403,13 @@ typedef struct IrBlock {
     // The front end sets it (the AArch64 one does); ir_optimize keeps it true. A tier that runs a
     // block only at pc may ignore it (refactor/37-ir.md, section 2).
     uint8_t relocatable;
+    // 1 when the guest's address space is the host's own below IR_DIRECT_BITS bits: guest memory at
+    // address a, less its top byte, which the guest ignores, is host memory at a, with the
+    // permissions the guest gave it, and the host has nothing of its own there. Code may then load
+    // and store at the guest's address itself, provided that whoever runs it sends a host fault
+    // there to the access's slow path (ir_x64_direct_fault). Whoever has the code made sets it; a
+    // back end may ignore it (refactor/56-host-emit.md, section 7).
+    uint8_t direct;
     // The first of the link slots the block's code uses on a host whose code links blocks through
     // data (arch/ir/ir_jit_fast.h, IrJitLink); whoever has the code made sets it.
     uint32_t link_base;
