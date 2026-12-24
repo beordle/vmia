@@ -1651,66 +1651,48 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
     GuestMemory *memory = task->process->memory;
     const uint64_t mask = memory->page_size - 1;
     const uint32_t flags = request->flags & ~(uint32_t)(DARWIN_VM_ALIAS_MASK | DARWIN_VM_FLAGS_MTE);
-    const int mask_pow2 = !request->mask || (request->mask <= mask) ||
-        (((request->mask & mask) == mask) && request->mask < (1ULL << 34) &&
-         ((request->mask & (request->mask + 1ULL)) == 0));
-    const int no_inherit_rw = (flags == DARWIN_VM_FLAGS_ANYWHERE ||
-                               flags == (DARWIN_VM_FLAGS_ANYWHERE | DARWIN_VM_FLAGS_PURGABLE)) &&
+    const int anywhere_flags = flags == DARWIN_VM_FLAGS_ANYWHERE ||
+                               flags == (DARWIN_VM_FLAGS_ANYWHERE | DARWIN_VM_FLAGS_PURGABLE);
+    const int no_inherit_rw = anywhere_flags &&
         request->protection == DARWIN_PROT_DEFAULT &&
         (request->maximum == DARWIN_PROT_DEFAULT || request->maximum == DARWIN_PROT_ALL) &&
         request->inheritance == VM_INHERIT_NONE;
-    const int anywhere_copy = (flags == DARWIN_VM_FLAGS_ANYWHERE ||
-                               flags == (DARWIN_VM_FLAGS_ANYWHERE | DARWIN_VM_FLAGS_PURGABLE)) &&
-        !(request->protection & ~DARWIN_PROT_DEFAULT) &&
-        !(request->maximum & ~DARWIN_PROT_ALL) &&
-        (request->protection & ~request->maximum) == 0 &&
-        request->inheritance == VM_INHERIT_COPY &&
-        mask_pow2;
+    const int valid_prot = !(request->protection & ~DARWIN_PROT_DEFAULT) &&
+        !(request->maximum & ~DARWIN_PROT_ALL) && (request->protection & ~request->maximum) == 0;
+    const int copy_anywhere = anywhere_flags && valid_prot && request->maximum &&
+        request->inheritance == VM_INHERIT_COPY;
+    // An alignment mask above the page size, up to 16 GiB: map more than asked and trim.
+    const int align_mask = copy_anywhere && (request->mask & ~mask) && (request->mask & mask) == mask &&
+        request->mask < (1ULL << 34) && (request->mask & (request->mask + 1ULL)) == 0;
     const int overwrite = (flags == DARWIN_VM_FLAGS_OVERWRITE ||
                            flags == (DARWIN_VM_FLAGS_OVERWRITE | DARWIN_VM_FLAGS_PURGABLE)) &&
-        !(request->protection & ~DARWIN_PROT_DEFAULT) &&
-        !(request->maximum & ~DARWIN_PROT_ALL) &&
-        (request->protection & ~request->maximum) == 0 &&
+        valid_prot &&
         (request->inheritance == VM_INHERIT_COPY || request->inheritance == VM_INHERIT_NONE);
     const int guard = (!flags || flags == DARWIN_VM_FLAGS_ANYWHERE) && !request->protection &&
         !request->maximum && request->inheritance == VM_INHERIT_COPY;
-    if ((!(anywhere_copy && mask_pow2) && (request->mask & ~mask)) ||
-        request->offset || request->copy || (!guard && !no_inherit_rw && !overwrite && !anywhere_copy))
+    if (((request->mask & ~mask) && !align_mask) || request->offset || request->copy ||
+        (!guard && !no_inherit_rw && !copy_anywhere && !overwrite))
         return DARWIN_KERN_NOT_SUPPORTED;
     if (!request->size || request->size > INT64_MAX - mask) return DARWIN_KERN_INVALID_ARGUMENT;
     const uint64_t size = (request->size + mask) & ~mask;
-    if (anywhere_copy && !guard) {
-        uint64_t align = (request->mask > mask) ? (request->mask + 1ULL) : (mask + 1ULL);
-        if (align > (mask + 1ULL)) {
-            if (size > (uint64_t)INT64_MAX - align) return DARWIN_KERN_NO_SPACE;
-            uint64_t total = size + align;
-            GuestSyscall map = {.number = 222, .args = {0, total, request->protection,
-                                        2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-            int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
-            if (mapped < 0) return DARWIN_KERN_NO_SPACE;
-            uint64_t base = (uint64_t)mapped;
-            uint64_t aligned = (base + align - 1ULL) & ~(align - 1ULL);
-            if (aligned > base) darwin_mach_unmap(task, base, aligned - base);
-            uint64_t tail = (base + total) - (aligned + size);
-            if (tail > 0) darwin_mach_unmap(task, aligned + size, tail);
-            reply->address = aligned;
-            return DARWIN_KERN_SUCCESS;
-        }
-        GuestSyscall map = {.number = 222, .args = {0, size, request->protection,
-                                    2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
-        if (mapped < 0) return DARWIN_KERN_NO_SPACE;
-        reply->address = (uint64_t)mapped;
-        return DARWIN_KERN_SUCCESS;
-    }
-    if (overwrite) {
-        if (!request->address || (request->address & mask) ||
-            !guest_user_range((GuestAddress){request->address}, size))
+    if (overwrite || copy_anywhere) {
+        if (overwrite && (!request->address || (request->address & mask) ||
+                          !guest_user_range((GuestAddress){request->address}, size)))
             return DARWIN_KERN_INVALID_ADDRESS;
-        GuestSyscall map = {.number = 222, .args = {request->address, size, request->protection,
-                                    2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+        uint64_t map_addr = overwrite ? request->address : 0;
+        uint64_t map_flags = 2 | LINUX_MAP_ANONYMOUS | (overwrite ? DARWIN_MAP_FIXED : 0);
+        const uint64_t slack = align_mask ? request->mask + 1ULL : 0;
+        if (size > (uint64_t)INT64_MAX - slack) return DARWIN_KERN_NO_SPACE;
+        GuestSyscall map = {.number = 222, .args = {map_addr, size + slack, request->protection,
+                                    map_flags, UINT64_MAX, 0}};
         int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
+        if (slack) {
+            const uint64_t base = (uint64_t)mapped, aligned = (base + slack - 1ULL) & ~(slack - 1ULL);
+            if (aligned > base) darwin_mach_unmap(task, base, aligned - base);
+            if (base + slack > aligned) darwin_mach_unmap(task, aligned + size, base + slack - aligned);
+            mapped = (int64_t)aligned;
+        }
         unsigned restrictions = (request->maximum & 4u) ? 0 : GUEST_NO_EXEC;
         if (!request->maximum) restrictions |= GUEST_NO_ACCESS;
         if (request->inheritance == VM_INHERIT_NONE) {
@@ -2293,8 +2275,64 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     if (!found) return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t offset = source - from.start.value;
     if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
-    if (!(from.permissions & GUEST_SHARED) || !(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
+    if (!(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
         return DARWIN_KERN_PROTECTION_FAILURE;
+    if (!(from.permissions & GUEST_SHARED)) {
+        Instance *instance = task->process->instance;
+        if (!instance || !darwin->map_shared_object) return DARWIN_KERN_PROTECTION_FAILURE;
+        int64_t handle = -1;
+        if (host_memory_create(size, &handle)) return DARWIN_KERN_NO_SPACE;
+        void *view = host_memory_map(handle, size);
+        int err = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
+        if (!err && guest_copy_in(memory, source, view, size)) err = -LINUX_EFAULT;
+        if (view) host_memory_unmap(view, size);
+        KernelObjectKey source_obj;
+        KernelObjectId entry_object = {0};
+        if (!err)
+            err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle, size,
+                                                          &source_obj, &entry_object);
+        uint64_t tmp_va = 0;
+        int promoted = 0;
+        if (!err) {
+            const MmSource src = {.host_file = handle, .writable = 1, .object = source_obj};
+            int64_t tmp = darwin->map_shared_object(&src, 0, size, mm_linux_prot_from_perms(from.permissions));
+            if (tmp >= 0) {
+                tmp_va = (uint64_t)tmp;
+                held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+                if (mm_find_region(memory, source, &index)) {
+                    const GuestRegion *cur = guest_region_at(memory, index);
+                    uint64_t cur_off = source - cur->start.value;
+                    if (!(cur->permissions & GUEST_SHARED) && (cur->permissions & GUEST_READ) &&
+                        !(cur->permissions & GUEST_EXEC) && size <= cur->size - cur_off) {
+                        DarwinSharedEntryMapping mapping = {darwin, memory, source, tmp_va, size};
+                        err = mm_replace_shared_object(memory, source, size, cur->permissions, entry_object,
+                                                       darwin_remap_entry_backing, &mapping);
+                        if (!err) promoted = 1;
+                    } else {
+                        err = -LINUX_EAGAIN;
+                    }
+                } else {
+                    err = -LINUX_EFAULT;
+                }
+                kernel_lock_narrow(task, held);
+            } else {
+                err = (int)tmp;
+            }
+        }
+        host_memory_close(handle);
+        if (tmp_va) darwin_mach_unmap(task, tmp_va, size);
+        if (err || !promoted) {
+            if (kernel_object_valid(entry_object)) kernel_object_put(instance->objects, entry_object);
+            return err == -LINUX_EFAULT ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_NO_SPACE;
+        }
+        held = kernel_lock_widen(task, KSYS_LOCK_MM_READ);
+        found = mm_find_region(memory, source, &index);
+        from = found ? *guest_region_at(memory, index) : (GuestRegion){0};
+        kernel_lock_narrow(task, held);
+        if (!found || !(from.permissions & GUEST_SHARED)) return DARWIN_KERN_INVALID_ADDRESS;
+        offset = source - from.start.value;
+        if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
+    }
     uint32_t protection = 1u | (from.permissions & GUEST_WRITE ? 2u : 0u);
 
     // Reserve an address through the VMIA allocator, then record the alias with the same object and offset.

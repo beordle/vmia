@@ -66,13 +66,15 @@ enum {
     IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
     IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
     IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER, IO_APPLE_KEYSTORE, IO_APPLE_CREDENTIAL_MANAGER,
+    IO_CHOSEN_ASMB, IO_PRODUCT, IO_BOOT_POLICY, IO_ENDPOINT_SECURITY,
     IO_REGISTRY_END, IO_CLOSED_CLIENT = IO_REGISTRY_END,
     IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
-    IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
+    IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT, IO_HID_EVENT_CONSUMER_CLIENT,
     IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
     IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR,
     IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT,
-    IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT,
+    IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT, IO_BOOT_POLICY_CLIENT,
+    IO_ENDPOINT_SECURITY_CLIENT,
 };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
@@ -133,6 +135,7 @@ int darwin_has_entitlement(KernelTask *task, const char *name);
 int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
 int darwin_iopolicy(KernelTask *task, const uint64_t args[6]);
 int64_t darwin_mk_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int is_mkdir);
+int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status, uint64_t dev);
 int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags);
 int64_t darwin_open_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]);
 int darwin_open_flags(uint64_t guest, uint64_t *common);
@@ -145,6 +148,7 @@ int64_t darwin_stat_extended(KernelTask *task, const GuestMemory *memory, const 
 int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t name, uint64_t output);
 int darwin_user_vault(KernelTask *task, const char *path, const KernelStat *status, const char *label);
 int64_t darwin_utimes(KernelTask *task, const GuestMemory *memory, uint64_t object, uint64_t address, int by_fd);
+void darwin_volume_identity(KernelStat *st, const KernelMount *mount);
 int darwin_validate_xsecurity(const GuestMemory *memory, uint64_t xsec_addr);
 
 // ---- Kqueue / Poll / Select (defined in darwin_kqueue.c) ----------------------------------------
@@ -220,6 +224,8 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
 // ---- Process / Audit Helpers (defined in darwin_syscall.c) --------------------------------------
 
 DarwinAuditInfo darwin_audit_info(const KernelTask *task);
+void darwin_audit_sync_initial_flag(DarwinAuditInfo *info);
+int darwin_translate_access_mode(KernelTask *task, uint64_t darwin_mode, int eaccess, uint64_t *out_mode);
 
 // ---- Mach Ports / IPC / VM Traps (defined in darwin_mach.c) -------------------------------------
 
