@@ -2,6 +2,7 @@
 // Split from core/task/darwin_syscall.c (shared internal helpers in core/task/darwin_internal.h).
 
 #include "core/task/darwin_internal.h"
+#include "core/fs/ino_path_table.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
@@ -58,18 +59,9 @@ static int64_t darwin_open_fsevents(KernelTask *task, uint64_t open_flags) {
     return fds[0];
 }
 
-// The absolute paths this program last opened files by, for fsgetpath, which names a file by its
-// number alone: a host other than macOS has no way back from a number to a path. A ring: an old one
-// is forgotten.
-enum { OPENED_PATHS = 1024 };
-
+// Auto-growing inode -> absolute path table for fsgetpath on hosts without a native kernel call.
 struct DarwinOpenedPaths {
-    KernelMutex lock;
-    size_t next;
-    struct {
-        uint64_t number;
-        char *path; // NULL: free
-    } entries[OPENED_PATHS];
+    KernelInoPathTable table;
 };
 
 static struct DarwinOpenedPaths *opened_paths(DarwinAbiState *state) {
@@ -77,18 +69,17 @@ static struct DarwinOpenedPaths *opened_paths(DarwinAbiState *state) {
     if (paths) return paths;
     struct DarwinOpenedPaths *made = calloc(1, sizeof(*made));
     if (!made) return NULL;
-    kernel_mutex_init(&made->lock);
+    kernel_ino_path_table_init(&made->table);
     if (__atomic_compare_exchange_n(&state->opened_paths, &paths, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return made;
-    kernel_mutex_destroy(&made->lock);
+    kernel_ino_path_table_destroy(&made->table);
     free(made);
     return paths;
 }
 
 void darwin_opened_paths_destroy(struct DarwinOpenedPaths *paths) {
     if (!paths) return;
-    for (size_t i = 0; i < OPENED_PATHS; ++i) free(paths->entries[i].path);
-    kernel_mutex_destroy(&paths->lock);
+    kernel_ino_path_table_destroy(&paths->table);
     free(paths);
 }
 
@@ -99,32 +90,29 @@ static int file_number(const GuestFileDescription *file, uint64_t *number) {
     return error;
 }
 
+// The number of the file at `fd`, and its absolute path ("" when it has none) in `path`
+// (KERNEL_PATH_MAX bytes). -1: no file there, or none with a number.
+static int describe_opened(KernelTask *task, int fd, uint64_t *number, char *path) {
+    // Held: another thread may close the descriptor meanwhile.
+    GuestFileDescription *file = guest_fd_acquire(kernel_process_fds(task->process), fd);
+    if (!file) return -1;
+    if (kernel_files_describe_file(task->process->files, guest_file_resource(file), path, KERNEL_PATH_MAX) ||
+        path[0] != '/')
+        path[0] = '\0';
+    int error = file_number(file, number);
+    guest_file_release(file);
+    return error || !*number ? -1 : 0;
+}
+
 // Remembers the absolute path of `fd`, for fsgetpath (which maps an inode number back to a path): the
 // file's own, or the one at guest address `address` when the file has none.
 static void remember_opened(KernelTask *task, int fd, uint64_t address) {
     char path[KERNEL_PATH_MAX];
     uint64_t number;
-    // Held: another thread may close the descriptor meanwhile.
-    GuestFileDescription *file = guest_fd_acquire(kernel_process_fds(task->process), fd);
-    if (!file) return;
-    int known = !kernel_files_describe_file(task->process->files, guest_file_resource(file), path, sizeof(path)) &&
-                path[0] == '/';
-    int error = file_number(file, &number);
-    guest_file_release(file);
-    if (error || !number) return;
-    if (!known && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
+    if (describe_opened(task, fd, &number, path)) return;
+    if (!path[0] && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
     struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
-    char *copy = paths ? strdup(path) : NULL;
-    if (!copy) return;
-    kernel_mutex_lock(&paths->lock);
-    size_t at = paths->next;
-    for (size_t i = 0; i < OPENED_PATHS; ++i)
-        if (paths->entries[i].path && paths->entries[i].number == number) at = i;
-    if (at == paths->next) paths->next = (at + 1) % OPENED_PATHS;
-    free(paths->entries[at].path);
-    paths->entries[at].number = number;
-    paths->entries[at].path = copy;
-    kernel_mutex_unlock(&paths->lock);
+    if (paths) kernel_ino_path_table_put(&paths->table, number, path);
 }
 
 // fsgetpath(buf, bufsize, fsid, objid): the bytes of the path, its NUL with them.
@@ -140,15 +128,19 @@ int64_t darwin_fsgetpath(KernelTask *task, const DarwinHost *darwin, const uint6
         size = darwin->fsgetpath(fsid[0], fsid[1], args[3], path, capacity);
     } else {
         struct DarwinOpenedPaths *paths = __atomic_load_n(&task->process->darwin.opened_paths, __ATOMIC_ACQUIRE);
-        if (paths) kernel_mutex_lock(&paths->lock);
-        for (size_t i = 0; paths && i < OPENED_PATHS; ++i) {
-            if (!paths->entries[i].path || paths->entries[i].number != args[3]) continue;
-            size_t length = strlen(paths->entries[i].path) + 1;
-            size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
-            if (size > 0) memcpy(path, paths->entries[i].path, length);
-            break;
+        if (paths) {
+            int64_t got = kernel_ino_path_table_get(&paths->table, args[3], path, capacity);
+            if (got > 0) size = got;
+            else if (got < 0) size = -LINUX_ERANGE;
         }
-        if (paths) kernel_mutex_unlock(&paths->lock);
+        // Not opened by a path here, but open: inherited, or received.
+        const GuestFdTable *table = kernel_process_fds(task->process);
+        for (int fd = guest_fd_next(table, 0); size == -LINUX_ENOENT && fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+            uint64_t number;
+            if (describe_opened(task, fd, &number, path) || number != args[3] || !path[0]) continue;
+            size_t length = strlen(path) + 1;
+            size = length > capacity ? -LINUX_ERANGE : (int64_t)length;
+        }
     }
     if (size > 0 && guest_copy_out(memory, args[0], path, (size_t)size)) return -LINUX_EFAULT;
     return size;
