@@ -248,6 +248,7 @@ runtime/refactor/*                  -
 runtime/tools/changelog.py          A
 tests/release/test_changelog.py     A
 tests/release/runner_policy.py      A
+tests/release/runner_clean.sh       A
 runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A

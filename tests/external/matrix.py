@@ -783,7 +783,9 @@ def summarize(results_dir, out_dir, top=20):
                           ('syscall family', summary['by_family']), ('errno', summary['by_errno'])):
         lines += ['', f'## Failures by {title}', '', f'| Suite | {title.capitalize()} | Cases | Failures (case × cell) |',
                   '| --- | --- | ---: | ---: |']
-        lines += [f'| {row["suite"]} | {row["key"][:140].replace("|", "\\|")} | {row["cases"]} | {row["failures"]} |' for row in totals[:top]]
+        for row in totals[:top]:
+            key = row['key'][:140].replace('|', '\\|')
+            lines.append(f'| {row["suite"]} | {key} | {row["cases"]} | {row["failures"]} |')
     (out_dir / 'summary.md').write_text('\n'.join(lines) + '\n')
     return summary
 
