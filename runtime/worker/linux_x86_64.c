@@ -1099,8 +1099,9 @@ static void linux_darwin_receive(void *context) {
     if (process->darwin.active) linux_darwin_relay(process);
 }
 
-// Host descriptors' readiness, and a Darwin process's events that no doorbell announces: looked at
-// each millisecond while there are any.
+// Host descriptors' readiness, and a Darwin process's events, which no doorbell announces: looked for
+// each millisecond, whatever the pass before this found, for another process's message may come at
+// any time. A pass with nothing to do reads a few words (kernel_darwin_needs_mach_poll).
 static int linux_darwin_service(void *context) {
     KernelProcess *process = context;
     int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
