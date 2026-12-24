@@ -400,6 +400,59 @@ _Static_assert(sizeof(Ia32Header) == 52 && sizeof(Ia32Program) == 32 && sizeof(I
 _Static_assert(sizeof(VdsoIa32) <= 4096, "the IA-32 vDSO fits a page");
 enum { IA32_VSYSCALL, IA32_SIGRETURN, IA32_RT_SIGRETURN };
 
+int guest_sigpage_build_arm32(void *page, size_t page_size) {
+    if (page_size < 6 * sizeof(uint32_t)) return -1;
+    memset(page, 0, page_size);
+    // ARM: mov r7, #119 (sigreturn); svc #0. Thumb: movs r7, #119; svc #0. Then the same with 173
+    // (rt_sigreturn). Little-endian words, a Thumb pair's first halfword in the low half.
+    static const uint32_t code[6] = {0xe3a07077u, 0xef000000u, 0xdf002777u,
+                                     0xe3a070adu, 0xef000000u, 0xdf0027adu};
+    memcpy(page, code, sizeof(code));
+    return 0;
+}
+
+int guest_kuser_page_build_arm32(void *page, size_t page_size) {
+    enum { HELPERS = 0xf60, END = 0x1000 };
+    if (page_size < END) return -1;
+    memset(page, 0, page_size);
+    // A32, each helper in its 32-byte slot (cmpxchg64 in two); the words of kuser32.S.
+    static const uint32_t cmpxchg64[] = {
+        0xe92d00f0u, // push {r4, r5, r6, r7}
+        0xe1c040d0u, // ldrd r4, r5, [r0]
+        0xe1c160d0u, // ldrd r6, r7, [r1]
+        0xe1b20f9fu, // 1: ldrexd r0, r1, [r2]
+        0xe0303004u, // eors r3, r0, r4
+        0x00313005u, // eorseq r3, r1, r5
+        0x01a23e96u, // stlexdeq r3, r6, r7, [r2]
+        0x03330001u, // teqeq r3, #1
+        0x0afffff9u, // beq 1b
+        0xf57ff05bu, // dmb ish
+        0xe2730000u, // rsbs r0, r3, #0
+        0xe8bd00f0u, // pop {r4, r5, r6, r7}
+        0xe12fff1eu, // bx lr
+    };
+    static const uint32_t barrier[] = {0xf57ff05bu, 0xe12fff1eu}; // dmb ish; bx lr
+    static const uint32_t cmpxchg[] = {
+        0xe1923f9fu, // 1: ldrex r3, [r2]
+        0xe0533000u, // subs r3, r3, r0
+        0x01823e91u, // stlexeq r3, r1, [r2]
+        0x03330001u, // teqeq r3, #1
+        0x0afffffau, // beq 1b
+        0xf57ff05bu, // dmb ish
+        0xe2730000u, // rsbs r0, r3, #0
+        0xe12fff1eu, // bx lr
+    };
+    static const uint32_t get_tls[] = {0xee1d0f70u, 0xe12fff1eu}; // mrc p15, 0, r0, c13, c0, 3; bx lr
+    unsigned char *at = page;
+    memcpy(at + 0xf60, cmpxchg64, sizeof(cmpxchg64));
+    memcpy(at + 0xfa0, barrier, sizeof(barrier));
+    memcpy(at + 0xfc0, cmpxchg, sizeof(cmpxchg));
+    memcpy(at + 0xfe0, get_tls, sizeof(get_tls));
+    uint32_t version = (END - HELPERS) >> 5;
+    memcpy(at + 0xffc, &version, sizeof(version));
+    return 0;
+}
+
 int guest_vdso_build_ia32(void *page, size_t page_size) {
     if (page_size < sizeof(VdsoIa32)) return -1;
     memset(page, 0, sizeof(VdsoIa32));

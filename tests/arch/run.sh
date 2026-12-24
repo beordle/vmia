@@ -16,6 +16,7 @@
 # engine_*.c whose source names ENGINE_THREADED (or engine_tier.h) is built and run a second time
 # with it 1, as NAME.threaded: its guests in the threaded tier (arch/aarch64/threaded.h) instead of
 # translated.
+# aarch32's test_a32_diff.c compares the AArch32 front end with qemu-arm (see the test).
 # Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS adds flags; ZIG
 # the zig executable (default: zig on PATH).
 set -eu
@@ -59,6 +60,24 @@ for object in $translator_objects; do [ -f "$object" ] || translator_built=0; do
 flaky_init "$(CDPATH= cd -- "$here/../../.." && pwd)" "arch-$arch" "$out" \
     "sh tests/arch/run.sh $arch OUT && OUT/{case}"
 arch_attempt() { "$out/$1" >"$out/$1.log" 2>&1; }
+
+# aarch32: test_a32_diff.c's oracle, an ARM Linux program built by zig and run under qemu-arm.
+# Without zig or qemu-arm the test says it skipped.
+if [ "$arch" = aarch32 ]; then
+    zig=${ZIG:-zig}
+    A32_QEMU=$(command -v qemu-arm-static || command -v qemu-arm || :)
+    A32_ORACLE=
+    if command -v "$zig" >/dev/null 2>&1 &&
+            "$zig" cc -target arm-linux-musleabihf -marm -O1 -Wall -Wextra -Werror \
+                "$here/a32_oracle.c" -o "$out/a32_oracle" 2>"$out/a32_oracle.build.log"; then
+        A32_ORACLE=$out/a32_oracle
+    else
+        sed 's/^/    /' "$out/a32_oracle.build.log" 2>/dev/null || :
+        printf 'a32_oracle: not built (zig: %s)\n' "$zig"
+    fi
+    A32_WORK=$out
+    export A32_QEMU A32_ORACLE A32_WORK
+fi
 
 passed=0
 failed=

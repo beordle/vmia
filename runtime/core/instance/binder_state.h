@@ -108,7 +108,10 @@ typedef struct {
 
 // A descriptor a transaction carries (BINDER_TYPE_FD, or one of a BINDER_TYPE_FDA): the file in
 // flight (core/net/file_right.h), held by the transaction from its send until it is installed in
-// the receiver or the transaction fails, and where in the payload its number goes.
+// the receiver or the transaction fails, and where in the payload its number goes. Taking,
+// installing and letting go of a file ask the broker, which nobody does under the Binder lock
+// (core/fs/binder.c, "Files in flight"): a transaction's files change hands under the lock and
+// are worked on outside it.
 typedef struct {
     KernelFileRight right;
     uint32_t offset;
@@ -145,6 +148,7 @@ typedef struct {
     uint32_t proc, looper;
     int32_t tid;
     uint8_t registered, waiting, parked, traced_wait;
+    uint8_t need_return;        // its process closed a descriptor of the endpoint: its next read returns
     uint32_t hash_next;         // the next slot plus one in its bucket, or in the free chain
     uint32_t outgoing;          // its synchronous requests queued or delivered (awaiting a reply)
     KernelBinderList todo;      // thread work, oldest first (Linux's thread->todo)
@@ -175,6 +179,10 @@ typedef struct {
     uint32_t thread_hash[KERNEL_BINDER_THREAD_BUCKETS];
     KernelBinderThread threads[KERNEL_BINDER_THREADS];
     uint64_t transaction_live[(KERNEL_BINDER_TRANSACTIONS + 63) / 64];
+    // Slots plus one of the transactions that ended with files still in flight, chained through
+    // link.next: all that is left of each is its files, which whoever lets go of the lock next
+    // lets go of (binder.c, drain_retired), and only then is the slot free.
+    uint32_t retired;
     KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];
     uint32_t payload_hint;
     uint8_t payload_used[HOST_BINDER_ARENA_BYTES / HOST_BINDER_ARENA_BLOCK];

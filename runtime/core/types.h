@@ -14,7 +14,9 @@ typedef struct { uint32_t value; } GuestGid;
 // A guest's ELF machine (e_machine). GUEST_I386 is the ABI of a 32-bit x86 program, which runs on the
 // x86-64 guest CPU as Linux's IA-32 emulation runs one (refactor/57-ia32.md): a process of it has
 // the x86-64 machine (KernelProcess.machine) and the IA-32 ABI (KernelProcess.abi, guest_abi_ia32).
-typedef enum { GUEST_ANY = 0, GUEST_I386 = 3, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
+// GUEST_ARM is the ABI of a 32-bit ARM EABI program, which runs in an AArch64 process as arm64's
+// CONFIG_COMPAT runs one (refactor/58-aarch32.md).
+typedef enum { GUEST_ANY = 0, GUEST_I386 = 3, GUEST_ARM = 40, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
 // A kernel object's number in its instance's object table (core/instance/object.h), the same in every
 // process: `index` names a record, `generation` the use of it. {0, 0}: no object.

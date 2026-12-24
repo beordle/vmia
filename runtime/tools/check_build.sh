@@ -38,6 +38,7 @@
 #    commands and its links, and its routes apart from the mirror's (tests/website/test_home.py:
 #    website/build.py; refactor/51-release.md, section 4.3), and the migration matrix the homepage
 #    draws names tests that exist (tests/migrate/test_migration_matrix.py: tests/migrate/MATRIX.json),
+#    and the native bridge's generated files are what tools/gen_bridge.py makes of its tables,
 #    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
@@ -63,7 +64,9 @@
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
 #    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
-#    other machines
+#    other machines. On x86-64 also the AArch32 front end (arch/aarch32/) against qemu-arm, through
+#    the IR interpreter and the x86-64 IR JIT (tests/arch/aarch32/test_a32_diff.c; it says SKIPPED
+#    without zig or qemu-arm)
 # J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
@@ -78,6 +81,10 @@
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
+#    AArch64 code on the threads of an x86-64 process through /dev/vmia-isa (vmia run --isa aarch64;
+#    tests/linux/isa_call.c, refactor/60-native-bridge.md), its functions' values against
+#    qemu-aarch64's when it is there; and the native bridge over it (runtime/guest/bridge/) under a
+#    program that plays Android's runtime (tests/linux/isa_bridge.c; with VMIA_TEST_ROOTFS).
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
 #    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
@@ -369,7 +376,8 @@ runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
 runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
-runtime/arch/aarch64/*              BDGIX
+runtime/arch/aarch64/*              BDGIJLX
+runtime/arch/aarch32/*              BDGIJLX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
@@ -397,6 +405,10 @@ runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/tools/wasm_sdk.py           VH
 runtime/tools/build_guest_wasm_sdk.sh V
+runtime/guest/bridge/*              AL
+runtime/tools/gen_bridge.py         A
+runtime/tools/build_guest_bridge.sh L
+runtime/tools/build_android_bridge.sh -
 runtime/tools/wasm_objects.py       V
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
@@ -479,6 +491,8 @@ tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/screen.c              LHS
+tests/android/run_bridge.sh         -
+tests/android/bridge_app/*          -
 tests/android/*                     L
 tests/cli/*.c                       EJ
 tests/cli/*                         E
@@ -495,6 +509,7 @@ tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/fork_after_write.c      V
+tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K
@@ -671,7 +686,7 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
+        printf '  %s\n' 'gen_bridge.py --check, tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
              python3 "$runtime/../tests/perf/test_matrix.py" &&
@@ -683,6 +698,12 @@ check_A() {
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
         sed 's/^/  /' "$out/A.release.log" | tail -n 40
         fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/tools/gen_bridge.py" --check >"$out/A.bridge.log" 2>&1; then
+        sed 's/^/  /' "$out/A.bridge.log" | tail -n 40
+        fail A "the native bridge's generated files (tools/gen_bridge.py)"
         return
     fi
     if command -v python3 >/dev/null 2>&1 &&
@@ -1007,6 +1028,7 @@ check_X() {
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch32 "$out/X/aarch32" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
@@ -1018,6 +1040,7 @@ check_X() {
         # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
         # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
+        echo "    aarch32 front end against qemu-arm: skipped (it runs the x86-64 IR JIT: needs an x86-64 Linux host)"
         if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X

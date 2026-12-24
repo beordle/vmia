@@ -743,8 +743,7 @@ static void resume(void *host, int end) { resume_snapshot(((const Channel *)host
 // answers the client.
 typedef struct {
     Channel *channel;
-    int client;
-    int streams[3];
+    PosixControlCommand command; // its own client connection, and the streams
     char *record;
     size_t size;
 } Exec;
@@ -755,12 +754,11 @@ static void *run_exec(void *opaque) {
     int32_t status = 0;
     // A process that cannot start its program says why on the client's standard error, as the
     // first one does; a worker that cannot start at all is said on the run's, and ends with 125.
-    if (instance_member(channel->supervisor, exec->record, exec->size, exec->streams, NULL, -1, &status))
+    if (instance_member(channel->supervisor, exec->record, exec->size, exec->command.streams, NULL, -1, &status))
         status = INSTANCE_FAILED << 8;
-    ControlStream stream = posix_control_stream(&exec->client);
+    ControlStream stream = posix_control_stream(&exec->command.client);
     (void)kernel_control_exited(&stream, status); // a client that went away leaves the process be
-    close(exec->client);
-    for (int fd = 0; fd < 3; ++fd) close(exec->streams[fd]);
+    posix_control_let_go(&exec->command);
     free(exec->record);
     free(exec);
     pthread_mutex_lock(&channel->lock);
@@ -776,12 +774,13 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     Channel *channel = host;
     Exec *exec = calloc(1, sizeof(*exec));
     if (!exec) return -LINUX_ENOMEM;
-    *exec = (Exec){.channel = channel, .client = -1, .streams = {-1, -1, -1}};
+    exec->channel = channel;
+    posix_control_hold(&exec->command);
     void *request = NULL;
     size_t size = 0;
     ControlExec asked = {0};
     int decoded = 0;
-    int error = posix_control_take_request(*(const int *)stream->stream, &request, &size, exec->streams);
+    int error = posix_control_take_request(*(const int *)stream->stream, &request, &size, &exec->command);
     if (error) {
         snprintf(message, capacity, "cannot read the request (%d)", error);
         goto fail;
@@ -799,7 +798,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
         error = error == E2BIG ? -LINUX_E2BIG : -LINUX_ENOMEM;
         goto fail;
     }
-    if ((exec->client = fcntl(*(const int *)stream->stream, F_DUPFD_CLOEXEC, 0)) < 0) {
+    if ((exec->command.client = fcntl(*(const int *)stream->stream, F_DUPFD_CLOEXEC, 0)) < 0) {
         snprintf(message, capacity, "cannot keep the client: %s", strerror(errno));
         error = -LINUX_EMFILE;
         goto fail;
@@ -824,9 +823,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
 fail:
     if (decoded) kernel_control_exec_free(&asked);
     free(request);
-    if (exec->client >= 0) close(exec->client);
-    for (int fd = 0; fd < 3; ++fd)
-        if (exec->streams[fd] >= 0) close(exec->streams[fd]);
+    posix_control_let_go(&exec->command);
     free(exec->record);
     free(exec);
     return error;
@@ -1206,7 +1203,7 @@ static void prune_ir_jit_cache_dir(const char *dir_path) {
     int directory = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) return;
     const char *budget = debug_option("translation-cache-limit");
-    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0);
+    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0, NULL);
     close(directory);
 }
 

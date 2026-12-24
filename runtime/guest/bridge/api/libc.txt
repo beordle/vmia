@@ -1,0 +1,42 @@
+# What the guest components take from the C library they run on, by shared library: the build links
+# against shells that hold these names and nothing else (tools/gen_bridge.py), and the image's own
+# linker finds the functions. "ARCH LIBRARY", then its names; "object NAME" is a variable.
+x86_64 libc.so
+__cxa_atexit
+calloc
+object environ
+exit
+free
+malloc
+memcmp
+memcpy
+memset
+pthread_getspecific
+pthread_key_create
+pthread_setspecific
+signal
+sigprocmask
+strcmp
+strlen
+vsnprintf
+
+x86_64 libdl.so
+dladdr
+dlopen
+dlsym
+
+aarch64 libc.so
+__libc_init
+
+aarch64 libdl.so
+android_dlopen_ext
+dlclose
+dlerror
+dlopen
+dlsym
+
+aarch64 libdl_android.so
+android_create_namespace
+android_get_exported_namespace
+android_init_anonymous_namespace
+android_link_namespaces

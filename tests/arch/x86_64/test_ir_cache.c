@@ -34,7 +34,7 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     return x86_lift_block(b, pc, &source, &options);
 }
 
-static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 0};
+static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 0, NULL};
 
 static int can_write(void *ctx, uint64_t pc, size_t len) {
     (void)ctx;
@@ -52,7 +52,7 @@ int main(void) {
     IrCache probe;
     CHECK_EQ(ir_cache_init(&probe, 8, 0), 0);
     _Atomic uint64_t generation = 1;
-    IrCacheHost h = {code, &x86_ir_guest, fetch, NULL, lift, &generation, can_write, 7};
+    IrCacheHost h = {code, &x86_ir_guest, fetch, NULL, lift, &generation, can_write, 7, NULL};
     CHECK(ir_cache_readonly(&probe, &h, BASE) == NULL);
     const IrInterpCode *original = ir_cache_block(&probe, &h, BASE);
     CHECK(original && ir_cache_readonly(&probe, &h, BASE) == original->block);
@@ -106,8 +106,8 @@ int main(void) {
     CHECK_EQ(ir_cache_init(&shared, 14, 0), 0);
     memcpy(other, code, sizeof other);
     other[5 * STRIDE] = 0x90; // NOP, then RET: another block at the sixth address
-    const IrCacheHost first = {code, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 1};
-    const IrCacheHost second = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 2};
+    const IrCacheHost first = {code, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 1, NULL};
+    const IrCacheHost second = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 2, NULL};
     for (unsigned i = 0; i < 8; ++i) CHECK(ir_cache_block(&shared, &first, block(i)) != NULL);
     lifted = 0;
     for (unsigned i = 0; i < 8; ++i) CHECK(ir_cache_block(&shared, &second, block(i)) != NULL);
@@ -164,7 +164,7 @@ int main(void) {
     uint64_t stamp = a->stamp;
     memcpy(other, code, sizeof other);
     other[STRIDE] = 0x90;
-    const IrCacheHost elsewhere = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 3};
+    const IrCacheHost elsewhere = {other, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 3, NULL};
     CHECK(ir_cache_block(&one, &elsewhere, block(1)) == a);
     CHECK(a->stamp != stamp);
     CHECK(!ir_interp_linked(&in, block(1), a));

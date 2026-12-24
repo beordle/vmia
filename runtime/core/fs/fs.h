@@ -231,7 +231,10 @@ typedef struct KernelFsOps {
     // default_permissions asks its daemon, procfs's sysctls answer by capability (proc_sys_permission).
     // access(2) and open ask it; 0 or a negative errno, or KERNEL_FS_ACCESS_BY_MODE to leave it to
     // core/, which decides from what stat says, as it does for every file system without this slot.
-    // A read-only mount was checked already.
+    // A read-only mount was checked already. The path walk asks it too, for search permission in
+    // each directory it passes (`mode` KERNEL_ACCESS_EXECUTE | KERNEL_ACCESS_LOOKUP, Linux's MAY_EXEC
+    // of a lookup, without MAY_ACCESS or MAY_CHDIR): procfs lets a process into its own fd directory
+    // (proc_fd_permission), FUSE without default_permissions checks nothing there (fuse_permission).
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
@@ -303,7 +306,8 @@ const char *kernel_path_below(const char *path, const char *prefix);
 // Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the calling
 // thread every access in `access` (KERNEL_ACCESS_*), as Linux's generic_permission decides with
 // the thread's file-system ids, groups and capabilities (core/task/cred.h). Returns 0 or -LINUX_EACCES.
-enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
+// KERNEL_ACCESS_LOOKUP marks KernelFsOps.access's question of the path walk; it is no access.
+enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4, KERNEL_ACCESS_LOOKUP = 8 };
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
 
 // generic_permission for core/: whether `status`, the stat of `path` under `dir` of the file system

@@ -147,12 +147,22 @@ void linux_broker_watch(void) {
     if (poll(&broker, 1, 0) > 0) _exit(137);
 }
 
+// Every request of a member waits for the broker's one thread, which between two requests reaps
+// the instance's dead, and waits there for the lock words of what they held. A thread that asked
+// with such a word held would wait for the broker while the broker waited for it: nobody asks
+// with one (core/instance/process_table.h, kernel_ptable_may_ask_broker; refactor/13-broker.md,
+// section 3.1). Asserted at every request, whether or not a process is ending just then, so that
+// a path that would hang once in a great while fails the first time a build that keeps its
+// assertions runs it (check K's workers; zig cc drops them from an optimized build).
+static void asking(void) { assert(kernel_ptable_may_ask_broker()); }
+
 // One request with at most one descriptor each way: 0, or a negative Linux errno.
 static int call(unsigned operation, int64_t handle, uint64_t reserved, int send_fd, int64_t *value, int *file) {
     KernelBrokerRequest request = kernel_broker_request(operation, getpid(), handle);
     request.reserved = reserved;
     KernelBrokerReply reply;
     *file = -1;
+    asking();
     if (channel < 0 ||
         ipc_call_fds(channel, &request, sizeof(request), &send_fd, send_fd >= 0 ? 1 : 0, &reply, sizeof(reply), file))
         return -LINUX_EIO;
@@ -172,6 +182,7 @@ int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t s
     kernel_dial_request(description, serial, command, family, destination, getpid(), message, &size);
     KernelBrokerReply reply;
     int file = -1;
+    asking();
     if (channel < 0 || ipc_call_fds(channel, message, size, NULL, 0, &reply, sizeof(reply), &file)) return -LINUX_EIO;
     if (file >= 0) close(file);
     return reply.error;
@@ -245,6 +256,7 @@ int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_
     KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source, handle);
     KernelBrokerReply reply;
     int file;
+    asking();
     if (channel < 0 || ipc_call_fds(channel, &request, sizeof(request), NULL, 0, &reply, sizeof(reply), &file))
         return -LINUX_EIO;
     if (reply.error) {
@@ -616,6 +628,7 @@ static int bio_exchange(const void *request, size_t size, const int *send_fds, s
                         size_t want, int *file) {
     *file = -1;
     int reply[2];
+    asking();
     if (n_fds >= IPC_FD_LIMIT || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, reply)) {
         errno = EIO;
         return -1;
@@ -1576,19 +1589,48 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 // once, before it runs anything, and then reads that file and writes a new one through descriptors
 // the broker gives it; the broker renames, touches, and holds the directory to its budget.
 
-enum { CACHE_NAME_BYTES = 16 };
+enum { CACHE_NAME_BYTES = 16, CACHE_ROOM_MARGIN = 64 };
+
+// One file of each LinuxBrokerCacheFile. In the directory a file's name starts with the build that
+// keeps it (cache_build): the files of other builds are known by their names and go
+// (posix_cache_directory_trim), as no build takes another's.
+typedef struct {
+    char name[CACHE_NAME_BYTES + 1];           // the file pid 1 named, "" before it did
+    char file[2 * CACHE_NAME_BYTES + 2];       // its name in the directory: the build's, "-", name
+    char temporary[2 * CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+    uint64_t room;                             // the budget its writer was told (ROOM), 0 before
+} BrokerCacheFile;
 
 static struct {
-    char directory[4096];                // "": nothing is kept
-    char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
-    char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
-    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
+    char directory[4096]; // "": nothing is kept
+    uint64_t budget;      // the directory's fixed budget; 0: from its disk
+    char build[CACHE_NAME_BYTES + 2]; // this executable's identity, 16 hexadecimal digits, and "-"
+    BrokerCacheFile files[LINUX_BROKER_CACHE_FILES];
 } cache;
 
 void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
     if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
     else cache.directory[0] = 0;
     cache.budget = budget;
+}
+
+// The build's part of a file's name: the identity of the executable this process runs, which is the
+// workers' too (a translation is of the build that made it: what the engines put in their files'
+// heads). 0, or -1 when the executable cannot be told.
+static int cache_build(void) {
+    if (cache.build[0]) return 0;
+    struct stat status;
+    if (stat("/proc/self/exe", &status)) return -1;
+    uint64_t words[5] = {(uint64_t)status.st_dev, (uint64_t)status.st_ino, (uint64_t)status.st_size,
+                         (uint64_t)status.st_mtim.tv_sec * UINT64_C(1000000000) + (uint64_t)status.st_mtim.tv_nsec,
+                         (uint64_t)status.st_ctim.tv_sec * UINT64_C(1000000000) + (uint64_t)status.st_ctim.tv_nsec};
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < sizeof(words); ++i) { // the words' bytes, lowest first
+        hash ^= (words[i / 8] >> (8 * (i % 8))) & 0xffu;
+        hash *= UINT64_C(0x100000001b3);
+    }
+    snprintf(cache.build, sizeof(cache.build), "%016llx-", (unsigned long long)hash);
+    return 0;
 }
 
 // Makes `path` a directory, with the ones it is in: 0, or -1.
@@ -1612,15 +1654,25 @@ static int cache_name_valid(const char *name, size_t length) {
 
 // One step of LinuxBrokerCache for the instance's first process: 0 (with a descriptor in *out for
 // OPEN and WRITE), or a negative errno.
-static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, int *out) {
+static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, size_t length, int *out,
+                       uint64_t *room) {
     *out = -1;
-    if (!cache.directory[0]) return -ENOENT;
+    *room = 0;
+    if (which >= LINUX_BROKER_CACHE_FILES) return -EINVAL;
+    if (!cache.directory[0] || cache_build()) return -ENOENT;
+    BrokerCacheFile *file = &cache.files[which];
     if (step == LINUX_BROKER_CACHE_OPEN) {
-        if (cache.name[0]) return -EPERM; // named once, before the guest ran
+        if (file->name[0]) return -EPERM; // named once, before the guest ran
         if (!name || !cache_name_valid(name, length)) return -EINVAL;
-        memcpy(cache.name, name, length);
-        cache.name[length] = 0;
-    } else if (!cache.name[0]) {
+        for (unsigned i = 0; i < LINUX_BROKER_CACHE_FILES; ++i)
+            if (!strncmp(cache.files[i].name, name, length) && !cache.files[i].name[length]) return -EEXIST;
+        memcpy(file->name, name, length);
+        file->name[length] = 0;
+        // Made aside, then copied: GCC's -Wrestrict cannot tell the parts of `cache` apart.
+        char named[sizeof(file->file)];
+        snprintf(named, sizeof(named), "%s%.*s", cache.build, (int)length, name);
+        memcpy(file->file, named, sizeof(named));
+    } else if (!file->name[0]) {
         return -EPERM;
     }
     char path[sizeof(cache.directory)];
@@ -1631,41 +1683,57 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
     int error = 0;
     switch (step) {
     case LINUX_BROKER_CACHE_OPEN:
-        *out = openat(directory, cache.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        *out = openat(directory, file->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
         // Taken now: the least recently taken go first (posix_cache_directory_trim).
-        if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
+        if (utimensat(directory, file->file, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
         // Not one this build can take: it never will.
-        if (unlinkat(directory, cache.name, 0)) error = -errno;
+        if (unlinkat(directory, file->file, 0)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_WRITE:
-        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        snprintf(cache.temporary, sizeof(cache.temporary), "%s.tmp.%ld", cache.name, (long)getpid());
-        unlinkat(directory, cache.temporary, 0); // one an instance of this pid left
-        *out = openat(directory, cache.temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        {
+            // Made aside, then copied: GCC's -Wrestrict cannot tell the two arrays of `file` apart.
+            char temporary[sizeof(file->temporary)];
+            snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", file->file, (long)getpid());
+            memcpy(file->temporary, temporary, sizeof(temporary));
+        }
+        unlinkat(directory, file->temporary, 0); // one an instance of this pid left
+        *out = openat(directory, file->temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (*out < 0) {
             error = -errno;
-            cache.temporary[0] = 0;
+            file->temporary[0] = 0;
         }
         break;
     case LINUX_BROKER_CACHE_KEEP:
         // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
-        if (!cache.temporary[0]) error = -EPERM;
-        else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
-        if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        cache.temporary[0] = 0;
+        if (!file->temporary[0]) error = -EPERM;
+        else if (renameat(directory, file->temporary, directory, file->file)) error = -errno;
+        if (error && file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        file->temporary[0] = 0;
         // The directory held to its budget, which this file alone may be over: then it goes too.
-        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
+        // The budget is the one the writer was told and wrote within: the disk's free room is not
+        // what it was then (the file this one replaces is still mapped, so still on the disk).
+        if (!error && posix_cache_directory_trim(directory, file->file, file->room ? file->room : cache.budget,
+                                                 cache.build))
+            error = -EFBIG;
+        break;
+    case LINUX_BROKER_CACHE_ROOM:
+        // What the directory may take once the file to be written has replaced this instance's.
+        // The writer is told a little less: a file takes more on the disk than its bytes (whole
+        // blocks, and the file system's own for where they are), and the budget is of the disk.
+        file->room = posix_cache_directory_budget(directory, cache.budget, file->file);
+        *room = file->room - file->room / CACHE_ROOM_MARGIN;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:
-        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        cache.temporary[0] = 0;
-        if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, cache.name, 0);
+        if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        file->temporary[0] = 0;
+        if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, file->file, 0);
         break;
     default:
         error = -EINVAL;
@@ -1677,23 +1745,43 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
 // A temporary file pid 1 did not finish (it ended without saying): it goes with the instance.
 static void cache_abandon(void) {
     int unused;
-    if (cache.temporary[0]) cache_serve(LINUX_BROKER_CACHE_DISCARD, NULL, 0, &unused);
+    uint64_t room;
+    for (uint32_t which = 0; which < LINUX_BROKER_CACHE_FILES; ++which)
+        if (cache.files[which].temporary[0]) cache_serve(LINUX_BROKER_CACHE_DISCARD, which, NULL, 0, &unused, &room);
 }
 
-int linux_broker_cache(LinuxBrokerCache step, const char *name) {
+// The step, with what LINUX_BROKER_CACHE_ROOM answers in *room.
+static int cache_step(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name, uint64_t *room) {
     int fd = -1;
     size_t length = name ? strlen(name) : 0;
+    *room = 0;
     if (channel < 0) {
         // No broker process (several guest processes in this host process): the worker's own.
-        int error = cache_serve(step, name, length, &fd);
+        int error = cache_serve(step, (uint32_t)which, name, length, &fd, room);
         if (error) {
             errno = -error;
             return -1;
         }
-    } else if (bio_call(BIO_CACHE, (int32_t)step, 0, 0, name, length, NULL, 0, NULL, 0, NULL, 0, &fd)) {
-        return -1;
+    } else {
+        // Only ROOM's reply has data: the budget.
+        BrokerIoReply reply;
+        int asks = step == LINUX_BROKER_CACHE_ROOM;
+        if (bio_call(BIO_CACHE, (int32_t)step, (uint32_t)which, 0, name, length, NULL, 0, NULL, 0,
+                     asks ? &reply : NULL, asks ? offsetof(BrokerIoReply, data) + sizeof(*room) : 0, &fd))
+            return -1;
+        if (asks && reply.data_len == sizeof(*room)) memcpy(room, reply.data, sizeof(*room));
     }
     return step == LINUX_BROKER_CACHE_OPEN || step == LINUX_BROKER_CACHE_WRITE ? fd : 0;
+}
+
+int linux_broker_cache(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name) {
+    uint64_t room;
+    return cache_step(step, which, name, &room);
+}
+
+uint64_t linux_broker_cache_room(LinuxBrokerCacheFile which) {
+    uint64_t room = 0;
+    return cache_step(LINUX_BROKER_CACHE_ROOM, which, NULL, &room) ? 0 : room;
 }
 
 // BIO_XATTR: a guest's extended attribute of the file `name` in the directory fds[1] the worker holds
@@ -1795,6 +1883,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
              req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
+    else if (req.subop == BIO_CACHE && req.arg1 == LINUX_BROKER_CACHE_ROOM)
+        rep_size = offsetof(BrokerIoReply, data) + sizeof(uint64_t);
     memset(&rep, 0, rep_size);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
@@ -2082,8 +2172,16 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     }
     case BIO_CACHE:
         // The instance's first process alone, and its own file alone (cache_serve).
-        if (sender != broker.first || req.len2) err = -LINUX_EPERM;
-        else err = cache_serve((LinuxBrokerCache)req.arg1, (const char *)d1, req.len1, &out_fd);
+        if (sender != broker.first || req.len2) {
+            err = -LINUX_EPERM;
+        } else {
+            uint64_t room = 0;
+            err = cache_serve((LinuxBrokerCache)req.arg1, req.arg2, (const char *)d1, req.len1, &out_fd, &room);
+            if (!err && req.arg1 == LINUX_BROKER_CACHE_ROOM) {
+                memcpy(rep.data, &room, sizeof(room));
+                rep.data_len = sizeof(room);
+            }
+        }
         break;
     case BIO_SERIAL: {
         // A port the instance was given (--serial), by its number: never another path.
@@ -2114,7 +2212,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_FCHMOD:
         if (count < 2) err = -LINUX_EBADF;
         else if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (fchmod(fds[1], (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) err = -errno;
+        else if (host_file_fchmod(fds[1], (unsigned)req.arg2 & HOST_FILE_PERMISSIONS)) err = -errno;
         break;
     default:
         err = -LINUX_ENOSYS;
@@ -2667,10 +2765,33 @@ static PosixControlClients control_clients;
 // When the broker ends the instance itself after a `stop` it handed the first process, should
 // that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
 static uint64_t stop_deadline;
+static uint64_t stop_latest;  // the deadline is never put off beyond this
+static uint64_t stop_written; // what the first process had written of its translations at the last deadline
 
-// How long the first process has to keep what the instance shared and end, after `stop`: the
-// translations it writes are tens of MiB at most (refactor/30-persistent-translations.md).
-enum { STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull };
+// How long the first process has to keep what the instance shared and end, after `stop`. A whole
+// system's translations are gigabytes, and the first process writes them while the rest of the
+// instance still runs (refactor/30-persistent-translations.md, section 14.5): as long as the file
+// it writes grows, it is given STOP_PATIENCE_MORE_NS more, up to STOP_PATIENCE_MOST_NS after the
+// stop. A process that writes nothing is stuck, and ends at the first deadline as before.
+enum {
+    STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull,
+    STOP_PATIENCE_MORE_NS = 2 * 1000 * 1000 * 1000ull,
+    STOP_PATIENCE_MOST_NS = 60 * 1000 * 1000 * 1000ull,
+};
+
+// The bytes of the files the first process is writing now (cache_serve, WRITE), 0 when none.
+static uint64_t cache_being_written(void) {
+    uint64_t bytes = 0;
+    int directory = cache.directory[0] ? open(cache.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    if (directory < 0) return 0;
+    for (unsigned i = 0; i < LINUX_BROKER_CACHE_FILES; ++i) {
+        struct stat status;
+        if (cache.files[i].temporary[0] && !fstatat(directory, cache.files[i].temporary, &status, AT_SYMLINK_NOFOLLOW))
+            bytes += (uint64_t)status.st_size;
+    }
+    close(directory);
+    return bytes;
+}
 
 static uint64_t monotonic_now(void) {
     struct timespec now;
@@ -2694,7 +2815,11 @@ static void carry_out_control(int client, const char *line) {
         kernel_control_answer(&stream, 0, "");
         kill_first();
     } else if (stop) {
-        if (!stop_deadline) stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+        if (!stop_deadline) {
+            stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+            stop_latest = stop_deadline - STOP_PATIENCE_NS + STOP_PATIENCE_MOST_NS;
+            stop_written = 0;
+        }
     } else if (error) {
         kernel_control_answer(&stream, error,
                               error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
@@ -2707,6 +2832,14 @@ static void carry_out_control(int client, const char *line) {
 static int stop_wait_ms(void) {
     if (!stop_deadline) return -1;
     uint64_t now = monotonic_now();
+    if (now >= stop_deadline && now < stop_latest) {
+        // Still writing what it keeps: not stuck.
+        uint64_t written = cache_being_written();
+        if (written > stop_written) {
+            stop_written = written;
+            stop_deadline = now + STOP_PATIENCE_MORE_NS < stop_latest ? now + STOP_PATIENCE_MORE_NS : stop_latest;
+        }
+    }
     if (now >= stop_deadline) {
         kill_first();
         stop_deadline = 0; // the reap ends the instance
@@ -2860,6 +2993,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     watch = watched[1];
     broker.first = first;
     role.first = first;
+    // From here this process only serves and reaps: it waits for no word a member asks under.
+    broker.instance.processes.broker = 1;
     start_shm_thread();
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).

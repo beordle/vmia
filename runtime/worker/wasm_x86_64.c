@@ -3346,6 +3346,7 @@ static const IrInterpCode *block_at(WasmProcess *self, IrCache *c, uint64_t pc, 
         self, a64 ? wasm_dual_a64_ir_guest() : &x86_ir_guest, fetch, NULL,
         a64 ? lift_a64 : (compat ? lift_compat : lift), &self->generation, writable,
         self->serial | (a64 ? (UINT64_C(1) << 62) : (compat ? (UINT64_C(1) << 63) : 0)),
+        NULL, // ir_cache compares writable code every time
     };
     uint64_t before = c->lifts;
     const IrInterpCode *code = ir_cache_block(c, &host, pc);

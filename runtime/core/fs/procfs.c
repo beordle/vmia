@@ -3503,11 +3503,24 @@ static int procfs_describe_file(void *mount_fs, const GuestFdResource *file, cha
 // Permission, Linux's proc_sys_permission: a user namespace's limits are writable by whoever has
 // CAP_SYS_RESOURCE in the namespace it is in (kernel/ucount.c, set_permissions), whatever its uid,
 // and readable by all; every other file is decided from its mode.
+// A process's own fd directory (/proc/PID/fd, /proc/PID/task/TID/fd, PID its own) is open to it
+// whatever its mode, as Linux's proc_fd_permission: one that changed uid and so is not dumpable
+// still reads its descriptors' links there.
 static int procfs_access(void *instance, KernelFsNode dir, const char *relative, int nofollow, unsigned mode) {
     (void)nofollow;
     KernelProcFs *fs = instance;
     char path[KERNEL_PATH_MAX];
     if (dir.aux || kernel_generated_path(dir, relative, path, sizeof(path))) return KERNEL_FS_ACCESS_BY_MODE;
+    size_t length = strlen(path);
+    if (length >= 3 && !strcmp(path + length - 3, "/fd")) {
+        Target target;
+        if (process_target(kernel_procfs_process(instance), kernel_procfs_options(instance), path, 1, &target) == 1 &&
+            target.own &&
+            !strcmp(target.sub, "fd"))
+            return 0;
+        return KERNEL_FS_ACCESS_BY_MODE;
+    }
+    mode &= ~(unsigned)KERNEL_ACCESS_LOOKUP;
     if (!user_namespace_limits(fs) || strcmp(path, MAX_USER_NAMESPACES)) return KERNEL_FS_ACCESS_BY_MODE;
     unsigned granted = KERNEL_ACCESS_READ;
     if (kernel_cred_effective_cap(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE)) granted |= KERNEL_ACCESS_WRITE;

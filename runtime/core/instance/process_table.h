@@ -638,6 +638,10 @@ typedef struct KernelProcessTable {
     // The instance's transfer blocks in this process (KernelRemoteRequest), NULL where the table is
     // not an instance's (requests then fail with ENOSYS).
     KernelTransferBlocks *transfers;
+    // This view is the instance's broker's, in a host process of its own that runs no guest: it
+    // waits for no member's word (kernel_ptable_lock_member_word). Not set by a broker that is a
+    // thread of the one host process: its requests are calls.
+    uint8_t broker;
 } KernelProcessTable;
 
 // ---- Setting up ---------------------------------------------------------------------------------
@@ -659,9 +663,31 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 // process is gone. For other instance state kept beside the table
 // in the memory its processes share (core/instance/instance.h, KernelInstanceShared); held only while that
 // state changes, never across a host call.
+//
+// Who may wait for a word decides what its holder may do (refactor/13-broker.md, section 3.1). The
+// broker's own process waits for these words: for each that the end of a process lets go of what
+// it held under (kernel_instance_process_gone), and for those a request is served under. So a
+// thread that holds one never asks the broker anything: the broker may be waiting for that very
+// word, in the reaping its one thread does between two requests, and each would wait for the
+// other for good. kernel_ptable_may_ask_broker says whether the calling thread may, and a host's
+// requests to a broker in another process assert it.
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);
+// The same for a member's word: one whose state is kept by asking the broker under it (a tmpfs
+// store's objects are the broker's holds, a socket's pin is the broker's copy of it). Its holder
+// may ask the broker, so the broker's process never waits for it: it may try it, and leave what
+// it would have done for the word's next holder, and kernel_ptable_lock_member_word asserts
+// that the view is not the broker's (KernelProcessTable.broker).
+void kernel_ptable_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word);
+int kernel_ptable_try_lock_member_word(KernelProcessTable *table, _Atomic uint32_t *word);
+void kernel_ptable_unlock_member_word(_Atomic uint32_t *word);
+// kernel_ptable_lock_member_word without that assertion, for the one wait the broker's process
+// still makes for a member's word (core/fs/tmpfs.c, lock_to_release; refactor/90-known-defects.md).
+void kernel_ptable_wait_member_word(KernelProcessTable *table, _Atomic uint32_t *word);
+// Whether the calling thread holds no word the broker's process may wait for (only members' words,
+// or none): the condition of a request to a broker that another host process runs.
+int kernel_ptable_may_ask_broker(void);
 // Drains every other thread in this host process out of any shared instance lock word before
 // terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions. A
 // change to the table is one critical section with the wake-ups it sends after its lock goes

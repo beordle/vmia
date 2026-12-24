@@ -1,0 +1,8 @@
+# The few Android classes BridgeTest.java names, as declarations for javac: the running image has the
+# real ones, and an SDK is not needed. One class a line: NAME [extends NAME] { MEMBERS }.
+android.os.Bundle { public void putString(String key, String value) {} }
+android.os.Build { public static final String CPU_ABI = String.valueOf(""); }
+android.util.Log { public static String getStackTraceString(Throwable error) { return null; } }
+android.content.pm.ApplicationInfo { public String nativeLibraryDir; }
+android.content.Context { public android.content.pm.ApplicationInfo getApplicationInfo() { return null; } }
+android.app.Instrumentation { public void onCreate(android.os.Bundle arguments) {} public void onStart() {} public void start() {} public void finish(int code, android.os.Bundle results) {} public android.content.Context getTargetContext() { return null; } }

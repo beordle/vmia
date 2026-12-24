@@ -19,6 +19,9 @@ Writes OUT_DIR/HARNESS/NAME for each harness (tests/fuzz/run.sh builds MAKE_SNAP
   fuzz_snapshot_restore,   the snapshots core's writer takes of the restore harness's world
   fuzz_snapshot_inventory  (tests/fuzz/make_snapshots.c): raw pages, LZ4 pages, a session of two
   fuzz_lz4                 blocks of snapshot_lz4_compress's format, written by this script
+  fuzz_ir_share            files of the IR JIT's kept translations (arch/ir/ir_jit_share_file.h),
+                           written by this script: three blobs with their table, index and tail,
+                           and one whose index has two keys in one slot's run
 
 Nothing here is committed: every run makes them again.
 """
@@ -234,6 +237,88 @@ def seeds_lz4(out):
     write(out, "fuzz_lz4", "run", b"\x00\x00" + bytes(block))
 
 
+M64 = (1 << 64) - 1
+
+
+def ir_share_check(seed, data):
+    """ir_jit_share_check (arch/ir/ir_jit_share_file.c)."""
+    h = seed ^ (len(data) * 0x9E3779B97F4A7C15 & M64)
+    for at in range(0, len(data), 8):
+        word = int.from_bytes(data[at:at + 8], "little")
+        h = ((h ^ word) * 0xBF58476D1CE4E5B9) & M64
+        h ^= h >> 32
+    h ^= h >> 29
+    h = (h * 0x94D049BB133111EB) & M64
+    return h ^ (h >> 32)
+
+
+def ir_share_pack(words):
+    """ir_jit_share_pack: a byte that names a word's bytes that are not zero, and those bytes; a
+    zero word's is followed by how many more zero words follow it."""
+    out = bytearray()
+    at = 0
+    while at < len(words):
+        word = words[at]
+        at += 1
+        if word == 0:
+            more = 0
+            while at < len(words) and more < 255 and words[at] == 0:
+                more += 1
+                at += 1
+            out += bytes([0, more])
+            continue
+        data = word.to_bytes(8, "little")
+        out.append(sum(1 << k for k in range(8) if data[k]))
+        out += bytes(b for b in data if b)
+    return bytes(out)
+
+
+def ir_share_file(blocks, slots):
+    """A file of `blocks`, each (key of eight words, ninsns, nops, nrelocs, guest code, host code),
+    for a reader whose block is 256 bytes and whose operation is 32."""
+    head = struct.pack("<QQII5Q", 0x31434A4961696D76, 0, 17, 2, 1, 2, 3, 4, 5)
+    blobs = bytearray()
+    table = []
+    for number, (key, ninsns, nops, nrelocs, orig, code) in enumerate(blocks):
+        words = [number + 1] * 3 + [0] * 29 + [4] * ninsns + [0, 7, 0, 1 << 40] * nops
+        packed = ir_share_pack(words) + ir_share_pack([0x100 + r for r in range(nrelocs)])
+        key_bytes = struct.pack("<8Q", *key)
+        body = packed + orig + code
+        body += bytes(-(104 + len(body)) % 8)
+        sizes = struct.pack("<8I", 104 + len(body), len(packed), ninsns, nops, len(orig), nrelocs, len(code), 0)
+        check = ir_share_check(ir_share_check(0, key_bytes), sizes + body)
+        table.append((ir_share_check(0x6B6579, key_bytes), len(blobs) // 8, 104 + len(body), 3 - number, number))
+        blobs += key_bytes + struct.pack("<Q", check) + sizes + body
+    index = [0] * slots
+    for number, entry in enumerate(table):
+        slot = entry[0] & 0xFFFFFFFF & (slots - 1)
+        while index[slot]:
+            slot = (slot + 1) & (slots - 1)
+        index[slot] = number + 1
+    table_bytes = b"".join(struct.pack("<QIIIHH", *entry, number & 1) for number, entry in enumerate(table))
+    index_bytes = struct.pack(f"<{slots}I", *index)
+    table_off = len(head) + len(blobs)
+    index_off = table_off + len(table_bytes)
+    total = index_off + len(index_bytes) + 128
+    tail = struct.pack("<6Q8I", 0x444E454A4961696D, total, len(blobs), len(blobs), table_off, index_off,
+                       len(table), len(table), slots, 384, 256, 32, 0, 0)
+    tail += struct.pack("<Q", ir_share_check(ir_share_check(0, head), tail)) + bytes(40)
+    return head + bytes(blobs) + table_bytes + index_bytes + tail
+
+
+def seeds_ir_share(out):
+    key = lambda offset, pc: (0x11, 0x2233, 0x70000, 123456789, 123456789, offset, pc, 0xB7 << 32)
+    blocks = [
+        (key(0x1000, 0), 2, 3, 1, bytes(range(8)), bytes(range(1, 40))),
+        (key(0x1040, 0), 1, 1, 0, b"\x1f\x20\x03\xd5", b"\xc3"),
+        (key(0x2000, 0x412000), 4, 9, 2, bytes(16), bytes(range(64))),
+    ]
+    write(out, "fuzz_ir_share", "three", ir_share_file(blocks, 16))
+    # One slot's run: an index of two slots holds two keys.
+    write(out, "fuzz_ir_share", "run", ir_share_file(blocks[:2], 2))
+    write(out, "fuzz_ir_share", "one", ir_share_file(blocks[2:], 16))
+
+
 def seeds_snapshots(out, make_snapshots):
     with tempfile.TemporaryDirectory() as scratch:
         subprocess.run([make_snapshots, scratch], check=True)
@@ -261,6 +346,7 @@ def main():
     seeds_elf(out, options.cc)
     seeds_http(out)
     seeds_lz4(out)
+    seeds_ir_share(out)
     seeds_snapshots(out, options.snapshots)
     for harness in sorted(os.listdir(out)):
         files = os.listdir(out / harness)

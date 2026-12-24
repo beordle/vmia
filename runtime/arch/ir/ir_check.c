@@ -99,6 +99,10 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             if (ty != IR_I32 || ta != sty || tb != sty || (!is_int(sty) && !(sty == IR_V128 && op->op <= IR_NE)))
                 bad = "i32 of two operands of type sty";
             break;
+        case IR_ADDV: case IR_SUBV:
+            if (ty != IR_I32 || ta != sty || tb != sty || (sty != IR_I32 && sty != IR_I64))
+                bad = "i32 of two i32 or two i64 operands";
+            break;
         case IR_SELECT: if (ta != IR_I32 || tb != ty || tc != ty || ty == IR_VOID) bad = "an i32 and two of the result's type"; break;
         case IR_ZEXT:
             if (ta != sty || !is_int(sty) || !((is_int(ty) && ir_type_bytes(ty) > ir_type_bytes(sty)) ||

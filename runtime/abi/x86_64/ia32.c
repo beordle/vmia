@@ -220,7 +220,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
         sigcontext(regs, fpstate, mask_low, &frame.uc.mcontext);
         LinuxSigInfo info;
         kernel_siginfo_encode(&delivery->info, &info);
-        kernel_siginfo_to_ia32(&info, &frame.info, delivery->info.child_event);
+        kernel_siginfo_to_compat(&info, &frame.info, delivery->info.child_event);
         if (guest_copy_out(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
         regs->rdx = (uint32_t)frame.pinfo;
         regs->rcx = (uint32_t)frame.puc;

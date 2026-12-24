@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The native bridge's test application: arm64 libraries only (../run_bridge.sh). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.vmia.bridgeapp"
+          android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="28"/>
+    <application android:hasCode="true" android:label="bridge app"/>
+    <instrumentation android:name=".BridgeTest" android:targetPackage="org.vmia.bridgeapp"/>
+</manifest>

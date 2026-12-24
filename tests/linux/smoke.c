@@ -1547,6 +1547,31 @@ static void *read_robust_head(void *head) {
     return (void *)(intptr_t)(!got && other == *(void **)head && size == 24);
 }
 
+static volatile sig_atomic_t futex_alarms;
+static void count_futex_alarm(int number) {
+    (void)number;
+    ++futex_alarms;
+}
+
+// FUTEX_WAKE and FUTEX_CMP_REQUEUE do not sleep, so a signal whose handler was set without
+// SA_RESTART never makes them fail with EINTR: who woke somebody would not know that nobody was.
+static void check_futex_wake_signalled(void) {
+    enum { ALARMS = 1000, CALLS = 20000000 };
+    struct sigaction action = {.sa_handler = count_futex_alarm}, old;
+    struct itimerval every = {{0, 100}, {0, 100}}, stop = {{0, 0}, {0, 0}};
+    static uint32_t words[2];
+    int interrupted = 0;
+    sigaction(SIGALRM, &action, &old);
+    setitimer(ITIMER_REAL, &every, NULL);
+    for (int i = 0; i < CALLS && futex_alarms < ALARMS; ++i) {
+        interrupted += futex_call(&words[0], FUTEX_WAKE_PRIVATE, 1) != 0;
+        interrupted += syscall(SYS_futex, &words[0], FUTEX_CMP_REQUEUE_PRIVATE, 1, 1L, &words[1], 0) != 0;
+    }
+    setitimer(ITIMER_REAL, &stop, NULL);
+    sigaction(SIGALRM, &old, NULL);
+    report("futex-wake-signalled", !interrupted && futex_alarms > 0, "a wake was interrupted");
+}
+
 static void check_futexes(void) {
     uint32_t self = (uint32_t)syscall(SYS_gettid);
     void *head;
@@ -4790,6 +4815,19 @@ static int run_child(const char *what) {
     return tid == pid && taken == SIGUSR1 ? 3 : 4;
 }
 
+// A process that starts long-lived children all the time, as Android's init starts its services:
+// what a `vmia exec` hands the instance meanwhile must not stay in one of them
+// (tests/linux/run.sh, exec-fork).
+static int run_fork_steadily(void) {
+    for (int children = 0; children < 300; ++children) {
+        pid_t pid = fork();
+        if (pid < 0) break;
+        if (!pid) return pause();
+        usleep(3000);
+    }
+    return pause();
+}
+
 // smoke sigchld N: N times, a child that exits at once and the parent's waitpid, after which the
 // child's SIGCHLD must have reached its handler. Prints how many arrived late (after the wait
 // returned) or never; exit status 0 when none did.
@@ -5391,6 +5429,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
+    if (argc == 2 && !strcmp(argv[1], "fork-steadily")) return run_fork_steadily();
     if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
     if (argc == 2 && !strcmp(argv[1], "mount-fork")) return run_mount_fork(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "remote-waiters")) return run_remote_waiters();
@@ -5464,6 +5503,7 @@ int main(int argc, char **argv) {
     check_async_io();
     check_errors();
     check_futexes();
+    check_futex_wake_signalled();
     check_terminal();
     check_kicks();
     check_exec_threads();
