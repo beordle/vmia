@@ -23,7 +23,7 @@ static Result call6(long number, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 #define CALL(number, a, b, c, d) call6(number, (u64)(a), (u64)(b), (u64)(c), (u64)(d), 0, 0)
 
 enum { EXIT = 1, FORK = 2, WRITE = 4, OPEN = 5, CLOSE = 6, WAIT4 = 7, UNLINK = 10, EXECVE = 59, FSTAT64 = 339,
-       BSDTHREAD_CREATE = 360, BSDTHREAD_REGISTER = 366, FSGETPATH = 427 };
+       BSDTHREAD_CREATE = 360, BSDTHREAD_REGISTER = 366, FSGETPATH = 427, OPENAT = 463 };
 enum { DARWIN_ENOENT = 2, DARWIN_O_CREAT_TRUNC_RDWR = 0x602 };
 
 static u64 length(const char *text) {
@@ -114,6 +114,18 @@ void run(long argc, char **argv) {
     check(!size.failed && size.value == sizeof(path) && same(found, path), "fsgetpath");
     CALL(CLOSE, file.value, 0, 0, 0);
     CALL(UNLINK, path, 0, 0, 0);
+
+    // By a path relative to a directory's descriptor: the answer is absolute all the same.
+    static const char relative[] = "/tmp/darwin-calls-at";
+    Result directory = CALL(OPEN, "/tmp", 0, 0, 0);
+    file = CALL(OPENAT, directory.value, relative + sizeof("/tmp"), DARWIN_O_CREAT_TRUNC_RDWR, 0600);
+    check(!directory.failed && !file.failed, "openat");
+    check(!CALL(FSTAT64, file.value, status_buffer, 0, 0).failed, "fstat64 after openat");
+    size = CALL(FSGETPATH, found, sizeof(found), fsid, *(u64 *)(status_buffer + 8));
+    check(!size.failed && size.value == sizeof(relative) && same(found, relative), "fsgetpath after openat");
+    CALL(CLOSE, file.value, 0, 0, 0);
+    CALL(CLOSE, directory.value, 0, 0, 0);
+    CALL(UNLINK, relative, 0, 0, 0);
 
     for (int i = 0; i < 3; ++i) {
         Result child = CALL(FORK, 0, 0, 0, 0);
