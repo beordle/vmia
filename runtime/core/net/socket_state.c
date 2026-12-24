@@ -241,6 +241,33 @@ void kernel_udp_reap(Instance *instance) {
     if (notified && notified != inline_notified) free(notified);
 }
 
+void kernel_socket_state_reap_one(Instance *instance, KernelObjectId id) {
+    KernelSharedSockets *table = instance ? instance->inet_sockets : NULL;
+    if (!table || !kernel_object_valid(id)) return;
+    kernel_ptable_lock_word(instance->processes, &table->udp_lock);
+    uint32_t slot = socket_slot_of(instance, id);
+    if (slot && !kernel_object_live(instance->objects, id)) {
+        if (table->dns_used) {
+            uint64_t dest = udp_destination(id);
+            int cleared = 0;
+            for (unsigned dns_slot = 0; dns_slot < table->dns_used; ++dns_slot) {
+                KernelUdpDatagram *packet = &table->dns[dns_slot];
+                if (atomic_load_explicit(&packet->destination, memory_order_acquire) == dest) {
+                    atomic_store(&packet->destination, 0);
+                    cleared = 1;
+                }
+            }
+            if (cleared) dns_trim(table);
+        }
+        KernelUdpIngress *ingress = &table->ingress[slot - 1u];
+        if (ingress->input_published) udp_publish_input(instance, slot, id, 0);
+        *ingress = (KernelUdpIngress){0};
+        KERNEL_SLOT_POOL_FREE(table, pool, slot);
+        kernel_object_set_slot(instance->objects, id, 0);
+    }
+    kernel_ptable_unlock_word(&table->udp_lock);
+}
+
 void kernel_listener_queued(Instance *instance, KernelObjectId listener) {
     KernelSharedSockets *table = instance->inet_sockets;
     kernel_ptable_lock_word(instance->processes, &table->udp_lock);

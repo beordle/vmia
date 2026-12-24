@@ -30,6 +30,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/fs/posix_acl.h"
 #include "core/task/sys_cred.h"
+#include "core/util/spare_pool.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -99,6 +100,8 @@ struct TmpFile {
     int released;    // its references went with the process (kernel_tmpfs_process_exit)
     TmpFile *previous, *next; // fs->files
 };
+
+KERNEL_SPARE_POOL(tmp_file_spare, TmpFile, 32, sizeof(TmpFile))
 
 static uint32_t next_device = 0x48; // st_dev minors of tmpfs stores of a process's own
 
@@ -942,15 +945,32 @@ static uint32_t entry_new(KernelTmpFs *fs, uint32_t dir, const char *name) {
     return index;
 }
 
+static inline uint32_t entry_name_hash(uint32_t dir, const char *name) {
+    uint32_t h = 2166136261u ^ (dir * 2654435761u);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
 // Puts a linked entry at the end of its directory, with the next cookie.
 static void entry_append(KernelTmpFs *fs, uint32_t index) {
     Entry *entry = entry_at(fs, index);
     Node *dir = node_at(fs, entry->dir);
     entry->next = 0;
+    entry->prev = dir->last;
     entry->cookie = dir->next_cookie++;
     if (dir->last) entry_at(fs, dir->last)->next = index;
     else dir->first = index;
     dir->last = index;
+    ++dir->entry_count;
+    ++dir->dir_version;
+    uint32_t h = entry_name_hash(entry->dir, entry->name);
+    uint32_t bucket = h & (KERNEL_TMPFS_HASH_BUCKETS - 1u);
+    entry->name_hash = h;
+    entry->hash_next = fs->store->entry_hash[bucket];
+    fs->store->entry_hash[bucket] = index;
     if (is_directory(node_at(fs, entry->node))) ++dir->subdirectories;
     changed(dir);
 }
@@ -958,15 +978,24 @@ static void entry_append(KernelTmpFs *fs, uint32_t index) {
 static void entry_remove(KernelTmpFs *fs, uint32_t index) {
     Entry *entry = entry_at(fs, index);
     Node *dir = node_at(fs, entry->dir);
-    uint32_t previous = 0;
-    for (uint32_t at = dir->first; at; previous = at, at = entry_at(fs, at)->next) {
-        if (at != index) continue;
-        if (previous) entry_at(fs, previous)->next = entry->next;
-        else dir->first = entry->next;
-        if (dir->last == index) dir->last = previous;
-        break;
-    }
+    if (entry->prev) entry_at(fs, entry->prev)->next = entry->next;
+    else dir->first = entry->next;
+    if (entry->next) entry_at(fs, entry->next)->prev = entry->prev;
+    else dir->last = entry->prev;
+    entry->prev = 0;
     entry->next = 0;
+    if (dir->entry_count) --dir->entry_count;
+    ++dir->dir_version;
+    uint32_t bucket = entry->name_hash & (KERNEL_TMPFS_HASH_BUCKETS - 1u);
+    uint32_t *link = &fs->store->entry_hash[bucket];
+    while (*link) {
+        if (*link == index) {
+            *link = entry->hash_next;
+            entry->hash_next = 0;
+            break;
+        }
+        link = &entry_at(fs, *link)->hash_next;
+    }
     if (is_directory(node_at(fs, entry->node))) --dir->subdirectories;
     changed(dir);
 }
@@ -1018,8 +1047,12 @@ static void move_entry(KernelTmpFs *fs, uint32_t index, uint32_t dir, const char
 }
 
 static uint32_t find(const KernelTmpFs *fs, uint32_t dir, const char *name) {
-    for (uint32_t at = node_at(fs, dir)->first; at; at = entry_at(fs, at)->next)
-        if (!strcmp(entry_at(fs, at)->name, name)) return at;
+    uint32_t h = entry_name_hash(dir, name);
+    uint32_t bucket = h & (KERNEL_TMPFS_HASH_BUCKETS - 1u);
+    for (uint32_t at = fs->store->entry_hash[bucket]; at; at = entry_at(fs, at)->hash_next) {
+        const Entry *e = entry_at(fs, at);
+        if (e->name_hash == h && e->dir == dir && !strcmp(e->name, name)) return at;
+    }
     return 0;
 }
 
@@ -1162,8 +1195,7 @@ static void fill_stat(KernelTmpFs *fs, uint32_t index, KernelStat *out) {
     if (is_directory(node)) {
         // "." and the entry in the parent, and each subdirectory's ".."; none once removed.
         out->nlink = attached(fs, index) ? 2 + node->subdirectories : 0;
-        int64_t entries = 2;
-        for (uint32_t at = node->first; at; at = entry_at(fs, at)->next) ++entries;
+        int64_t entries = 2 + (int64_t)node->entry_count;
         out->size = entries * DIRENT_SIZE;
     } else {
         out->nlink = node->links;
@@ -1480,13 +1512,30 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
                                  KERNEL_DT_DIR, "..");
         if (record) written += record, state->offset = 2;
     }
-    for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
+    uint32_t at = node->first;
+    if (state->offset >= 2 && state->dir_cursor &&
+        state->dir_version == node->dir_version &&
+        state->dir_cursor_offset == state->offset) {
+        at = state->dir_cursor == UINT32_MAX ? 0 : state->dir_cursor;
+    }
+    while (record && at) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < state->offset) continue;
+        if (entry->cookie < state->offset) {
+            at = entry->next;
+            continue;
+        }
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, state->offset = entry->cookie + 1;
+        if (!record) break;
+        written += record;
+        state->offset = entry->cookie + 1;
+        at = entry->next;
+    }
+    if (state->offset >= 2) {
+        state->dir_cursor = at ? at : UINT32_MAX;
+        state->dir_version = node->dir_version;
+        state->dir_cursor_offset = state->offset;
     }
     touch_atime(node);
     unlock(fs);
@@ -1964,7 +2013,7 @@ static void file_close(void *object) {
     forget_file_locked(file);
     unlock(fs);
     if (shared) kernel_instance_file_locks_reap(fs->instance, 0);
-    free(file);
+    tmp_file_spare_give(file);
 }
 
 static int file_reopen(void *object, uint64_t flags, GuestFdResource *out);
@@ -2188,7 +2237,7 @@ static const KernelFileOps file_ops = {
 
 // This worker's wrapper for an open file. The caller accounts for its backing references.
 static TmpFile *file_wrap(KernelTmpFs *fs, uint32_t node, uint32_t entry, unsigned flags) {
-    TmpFile *file = calloc(1, sizeof(*file));
+    TmpFile *file = tmp_file_spare_take();
     if (!file) return NULL;
     *file = (TmpFile){
         .fs = fs,
@@ -2223,7 +2272,7 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
         int error = promote_file(file);
         if (error) {
             forget_file_locked(file);
-            free(file);
+            tmp_file_spare_give(file);
             return error;
         }
     }

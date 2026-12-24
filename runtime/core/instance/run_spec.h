@@ -122,6 +122,12 @@ typedef struct {
     // hybrid execution on Linux x86-64). Default is false (safe by default).
     bool unsafe;
 
+    // Full Darwin system boot (PID 1 /sbin/launchd + WindowServer): set by --boot,
+    // `vmia boot-darwin`, or running `/sbin/launchd` in a root.
+    bool boot_darwin;
+    const char *control_socket; // explicit control socket path (--control SOCKET), or NULL
+    int vp_key_fd;              // optional Volume Protection key fd (--vp-key-fd FD), 0 when unset
+
     const char *record;
     unsigned record_full, record_tid;
     const char *trace; // system call trace categories, or NULL; "" for all
@@ -170,7 +176,7 @@ typedef struct {
     // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
-    bool gui, gui_host, gpu, audio, serial;
+    bool gui, gui_host, gpu, audio, serial, boot_darwin;
     bool gui_screen; // --gui=screen=WxH: a framebuffer and its touchscreen (core/instance/screen.h)
 } RunHost;
 

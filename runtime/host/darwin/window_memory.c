@@ -113,7 +113,7 @@ static void set_up(DarwinGuestSpace *space, DarwinSpaceKind kind, uint64_t start
 }
 
 void darwin_space_init(DarwinGuestSpace *space, size_t page_size) {
-    *space = (DarwinGuestSpace){.memory = {.page_size = page_size, .regions_index_disabled = 1}, .kind = DARWIN_SPACE_HOST};
+    *space = (DarwinGuestSpace){.memory = {.page_size = page_size, .regions_index_disabled = 0}, .kind = DARWIN_SPACE_HOST};
 }
 
 int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
@@ -420,7 +420,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
         space->size = 0;
         space->window = (GuestWindowTables){0};
         space->kind = DARWIN_SPACE_HOST;
-        space->memory.regions_index_disabled = 1;
+        space->memory.regions_index_disabled = 0;
         return;
     }
     if (space->kind != DARWIN_SPACE_LINEAR && space->kind != DARWIN_SPACE_CHUNKED) return;
@@ -433,7 +433,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     darwin_advice_release(&space->advice);
     guest_window_destroy(&space->window);
     space->kind = DARWIN_SPACE_HOST;
-    space->memory.regions_index_disabled = 1;
+    space->memory.regions_index_disabled = 0;
 }
 
 int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent) {

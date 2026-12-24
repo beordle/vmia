@@ -3,6 +3,9 @@
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"
+#if defined(__aarch64__)
+#include "abi/darwin/macho.h"
+#endif
 
 #include <string.h>
 #include <sys/mman.h>
@@ -57,6 +60,26 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine)
     return address;
 }
 
+#if defined(__aarch64__)
+static void install_darwin_commpage(LinuxAddressSpace *space) {
+    // XNU ARM64 user-readable commpages at 0x0000000fffff4000 (RO) and 0x0000000fffffc000 (16 KiB each).
+    // Populated purely from portable constants — no macOS host required.
+    enum { COMMPAGE_SIZE = 16384 };
+    static const uint64_t bases[2] = {
+        UINT64_C(0x0000000fffff4000),
+        UINT64_C(0x0000000fffffc000),
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        void *mapped = mmap((void *)(uintptr_t)bases[i], COMMPAGE_SIZE, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (mapped == MAP_FAILED) continue;
+        kernel_darwin_commpage_fill((uint8_t *)mapped, COMMPAGE_SIZE, space->memory.page_size);
+        mprotect(mapped, COMMPAGE_SIZE, PROT_READ);
+        (void)mm_record_map(&space->memory, bases[i], COMMPAGE_SIZE, GUEST_READ);
+    }
+}
+#endif
+
 int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
                           const GuestCpuAux *cpu, LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
@@ -87,6 +110,29 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
+#if defined(__aarch64__)
+    if (program->darwin_macho) {
+        out->darwin_macho = 1;
+        out->vdso = 0;
+        install_darwin_commpage(space);
+        uint64_t darwin_random[4];
+        if (getrandom(darwin_random, sizeof(darwin_random), 0) != sizeof(darwin_random))
+            return -LINUX_EIO;
+        uint64_t phdr = program->image.phdr.value
+                            ? program->image.phdr.value
+                            : program->image.regions[0].start.value;
+        uint64_t boot_salt[2] = {0, 0};
+        GuestAddress sp;
+        if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
+                               phdr, program->image.interpreter != NULL, exec->path,
+                               exec->argc, exec->argv, exec->envc, exec->envp,
+                               space->memory.page_size, darwin_random, &program->darwin_executable, boot_salt, &sp))
+            return -LINUX_E2BIG;
+        out->sp = sp.value;
+        kernel_program_loaded(program);
+        return 0;
+    }
+#endif
     int64_t vdso = install_vdso(space, program->image.machine);
     if (vdso < 0) return (int)vdso;
     out->vdso = (uint64_t)vdso;

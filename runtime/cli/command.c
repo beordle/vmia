@@ -49,6 +49,10 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
+    "  --boot                      boot a full Darwin rootfs (/sbin/launchd + WindowServer)\n"
+    "  --control SOCKET            explicit control socket path for a booted Darwin instance\n"
+    "  --vp-key-fd FD              file descriptor holding the 32-byte volume protection key\n"
+    "  --unsandboxed               skip OS sandboxing (alias for --unsafe)\n"
     "  --record /PATH              create a live, bounded VMIA recording (macOS and Linux)\n"
     "  --record-full               include all syscall and HV entry/exit events\n"
     "  --record-tid TID            record only this guest TID\n"
@@ -112,6 +116,11 @@ static const Option options[] = {
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--unsandboxed", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--boot", FOR_RUN, 0, false},
+    {"--control", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--vp-key-fd", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--restore", FOR_RUN, 1, false},
     {"--record", FOR_RUN | FOR_RESTORE, 1, false},
     {"--record-full", FOR_RUN | FOR_RESTORE, 0, false},
     {"--record-tid", FOR_RUN | FOR_RESTORE, 1, false},
@@ -120,7 +129,7 @@ static const Option options[] = {
     {"--remap", FOR_RESTORE, 1, false},
     {"--standby", FOR_RESTORE, 1, false},
     {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
-    {"--lazy", FOR_RESTORE, 0, false},
+    {"--lazy", FOR_RUN | FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
     {"--yes", FOR_RESTORE, 0, false},
 };
@@ -249,7 +258,16 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
-    else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
+    else if (!strcmp(name, "--unsafe") || !strcmp(name, "--unsandboxed")) spec->unsafe = true;
+    else if (!strcmp(name, "--boot")) spec->boot_darwin = true;
+    else if (!strcmp(name, "--control")) spec->control_socket = value;
+    else if (!strcmp(name, "--vp-key-fd")) {
+        char *end;
+        long fd = strtol(value, &end, 10);
+        if (spec->vp_key_fd || !*value || *end || fd < 3 || fd > 2147483647)
+            return wrong(report, "--vp-key-fd: expected a file descriptor >= 3");
+        spec->vp_key_fd = (int)fd;
+    } else if (!strcmp(name, "--restore")) spec->restore = value;
     else if (!strcmp(name, "--record")) {
         if (*value != '/') return wrong(report, "--record needs an absolute path");
         spec->record = value;
@@ -357,7 +375,56 @@ static int parse_run(const Report *report, bool shell, int argc, char **argv, in
     }
     if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY) return wrong(report, "--upper goes with --root");
     if (spec->tty && spec->detach) return wrong(report, "-t and -d do not go together");
-    return take_rest(report, argc, argv, at, &spec->argv);
+    if (take_rest(report, argc, argv, at, &spec->argv)) return -1;
+    if (spec->argv.count > 0 && !strcmp(spec->argv.items[0], "/sbin/launchd")) spec->boot_darwin = true;
+    if (spec->boot_darwin && !spec->restore && !spec->argv.count) {
+        if (run_strings_add(&spec->argv, "/sbin/launchd")) return no_memory(report);
+    }
+    return 0;
+}
+
+static int parse_boot_darwin(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
+    command->kind = VMIA_RUN;
+    RunSpec *spec = &command->spec;
+    spec->boot_darwin = true;
+    const char *rootfs = NULL;
+    for (int i = at; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            command->kind = VMIA_HELP;
+            return 0;
+        } else if (!strcmp(argv[i], "--control") && i + 1 < argc) {
+            spec->control_socket = argv[++i];
+        } else if (!strcmp(argv[i], "--vp-key-fd") && i + 1 < argc) {
+            char *end;
+            long fd = strtol(argv[++i], &end, 10);
+            if (spec->vp_key_fd || !*argv[i] || *end || fd < 3 || fd > 2147483647)
+                return wrong(report, "boot-darwin: --vp-key-fd needs a file descriptor >= 3");
+            spec->vp_key_fd = (int)fd;
+        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
+            spec->record = argv[++i];
+            if (spec->record[0] != '/') return wrong(report, "--record needs an absolute path");
+        } else if (!strcmp(argv[i], "--record-full")) {
+            spec->record_full = 1;
+        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
+            spec->upper = argv[++i];
+        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
+            spec->restore = argv[++i];
+        } else if (!strcmp(argv[i], "--lazy")) {
+            spec->restore_lazy = true;
+        } else if (!strcmp(argv[i], "--unsandboxed") || !strcmp(argv[i], "--unsafe")) {
+            spec->unsafe = true;
+        } else if (!rootfs && argv[i][0] != '-') {
+            rootfs = argv[i];
+        } else {
+            return wrong(report, "boot-darwin: unexpected argument '%s'", argv[i]);
+        }
+    }
+    if (!rootfs)
+        return wrong(report, "usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]");
+    if (take_mount(report, "--root", (char *)rootfs, false, &spec->root)) return -1;
+    spec->root_kind = RUN_ROOT_DIRECTORY;
+    if (!spec->restore && run_strings_add(&spec->argv, "/sbin/launchd")) return no_memory(report);
+    return 0;
 }
 
 static int parse_restore(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
@@ -430,6 +497,7 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
     if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);
+    if (!strcmp(word, "boot-darwin")) return parse_boot_darwin(&report, argc, argv, 2, command);
     if (!strcmp(word, "preflight")) {
         int at = 2;
         command->kind = VMIA_PREFLIGHT;
@@ -440,6 +508,28 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "restore")) return parse_restore(&report, argc, argv, 2, command);
     if (!strcmp(word, "exec")) return parse_exec(&report, argc, argv, 2, command);
+    if (!strcmp(word, "exec-darwin")) {
+        if (argc >= 3 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) {
+            command->kind = VMIA_HELP;
+            return 0;
+        }
+        if (argc < 4) return wrong(&report, "usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]");
+        command->kind = VMIA_EXEC;
+        if (run_strings_add(&command->names, argv[2])) return no_memory(&report);
+        int cmd_idx = 3;
+        command->spec.user = "0:0";
+        if (cmd_idx + 1 < argc && !strcmp(argv[cmd_idx], "--user")) {
+            command->spec.user = argv[cmd_idx + 1];
+            cmd_idx += 2;
+        }
+        if (cmd_idx >= argc) return wrong(&report, "usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]");
+        command->spec.interactive = true;
+        command->spec.allow_setuid = true;
+        command->spec.gpu = RUN_GPU_OFF;
+        command->spec.audio = true;
+        command->spec.boot_darwin = true;
+        return take_rest(&report, argc, argv, cmd_idx, &command->spec.argv);
+    }
     if (!strcmp(word, "compile")) return parse_compile(&report, argc, argv, 2, command);
     int at = 2;
     if (!strcmp(word, "ps")) {
@@ -448,19 +538,44 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         command->all = found & 1;
         return at == argc ? 0 : wrong(&report, "ps takes no names");
     }
-    if (!strcmp(word, "stop") || !strcmp(word, "rm")) {
+    if (!strcmp(word, "stop") || !strcmp(word, "stop-darwin") || !strcmp(word, "rm")) {
         command->kind = word[0] == 's' ? VMIA_STOP : VMIA_RM;
+        if (!strcmp(word, "stop-darwin")) {
+            if (argc != 3) return wrong(&report, "usage: vmia stop-darwin CONTROL_SOCKET");
+            return run_strings_add(&command->names, argv[2]) ? no_memory(&report) : 0;
+        }
         if (take_flags(&report, word, (const char *[]){word[0] == 'r' ? "-f" : NULL, NULL}, argc, argv, &at, &found))
             return -1;
         command->force = found & 1;
         if (at == argc) return wrong(&report, "%s needs an instance's name", word);
         return take_rest(&report, argc, argv, at, &command->names);
     }
+    if (!strcmp(word, "snapshot-darwin")) {
+        command->kind = VMIA_SNAPSHOT;
+        const char *control = NULL, *output = NULL;
+        for (int i = 2; i < argc; ++i) {
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                command->kind = VMIA_HELP;
+                return 0;
+            } else if (!strcmp(argv[i], "--stop") || !strcmp(argv[i], "--exit")) {
+                command->exit_after = true;
+            } else if (!control && argv[i][0] != '-') {
+                control = argv[i];
+            } else if (!output && argv[i][0] != '-') {
+                output = argv[i];
+            } else {
+                return wrong(&report, "snapshot-darwin: unexpected argument '%s'", argv[i]);
+            }
+        }
+        if (!control || !output) return wrong(&report, "usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]");
+        command->output = output;
+        return run_strings_add(&command->names, control) ? no_memory(&report) : 0;
+    }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", NULL};
+        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", NULL};
         if (take_flags(&report, word, flags, argc, argv, &at, &found)) return -1;
-        command->exit_after = found & 1;
+        command->exit_after = (found & 1) || (found & 16);
         command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
         command->hold = found & 4;
@@ -475,7 +590,9 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         const char *word;
         VmiaCommandKind kind;
     } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
-                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE},
+                  {"inspect", VMIA_INSPECT}, {"inspect-darwin", VMIA_INSPECT},
+                  {"trace-darwin", VMIA_TRACE_DARWIN}};
     for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
         if (!strcmp(word, passed[i].word)) {
             command->kind = passed[i].kind;

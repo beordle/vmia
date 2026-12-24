@@ -1027,6 +1027,31 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }
 
+int instance_control_request(const char *socket_path, const char *command, const char *file,
+                             char *message, size_t capacity) {
+    (void)socket_path;
+    (void)command;
+    (void)file;
+    if (message && capacity) snprintf(message, capacity, "direct control-socket requests are not available on this host yet");
+    return CONTROL_REJECTED;
+}
+
+int instance_control_exec(const char *socket_path, const RunSpec *spec) {
+    (void)socket_path;
+    (void)spec;
+    return fail("direct control-socket exec is not available on this host yet");
+}
+
+int instance_inspect(const RunStrings *args) {
+    (void)args;
+    return fail("inspect is not available on this host yet");
+}
+
+int instance_trace_darwin(const RunStrings *args) {
+    (void)args;
+    return fail("trace-darwin is not available on this host yet");
+}
+
 // The workers are this executable, which wmain dispatches before the command line's main.
 int instance_role(int argc, char **argv) {
     (void)argc;

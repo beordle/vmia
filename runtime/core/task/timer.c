@@ -36,6 +36,7 @@ enum {
     // The most expiries one pass of the timer thread posts before it looks again.
     FIRING_BATCH = 16,
     TIMER_OVERRUN_MAX = 0x7fffffff, // DELAYTIMER_MAX
+    TIMER_WORDS = KERNEL_TIMERS_MAX / 64,
 };
 
 typedef struct {
@@ -68,8 +69,26 @@ struct KernelTimers {
     KernelSched *sched;   // M:1: the scheduler whose time queue holds `due`; NULL: the thread
     KernelSchedTimer due; // M:1: at the earliest expiry
     Timer real;         // ITIMER_REAL: SIGALRM to the process, on the monotonic clock
+    uint64_t used_mask[TIMER_WORDS];
+    uint64_t armed_mask[TIMER_WORDS];
+    uint32_t armed_realtime;
     Timer posix[KERNEL_TIMERS_MAX];
 };
+
+static void timer_set_armed(KernelTimers *timers, int32_t id, int armed) {
+    if (id < 0) return;
+    unsigned word = (unsigned)id >> 6;
+    uint64_t bit = UINT64_C(1) << ((unsigned)id & 63u);
+    int was = (timers->armed_mask[word] & bit) != 0;
+    if (armed == was) return;
+    if (armed) {
+        timers->armed_mask[word] |= bit;
+        if (timers->posix[id].clock == KERNEL_CLOCK_REALTIME) ++timers->armed_realtime;
+    } else {
+        timers->armed_mask[word] &= ~bit;
+        if (timers->posix[id].clock == KERNEL_CLOCK_REALTIME && timers->armed_realtime) --timers->armed_realtime;
+    }
+}
 
 // An expiry the timer thread posts once it lets go of the lock.
 typedef struct {
@@ -157,12 +176,13 @@ static void count_overruns(Timer *timer, uint64_t count) {
 // Timer `timer` (id `id`, -1 for ITIMER_REAL) is due at `now`: the next expiry, and what to post
 // (*firing; 0 when nothing is to be posted). As Linux's hrtimer_forward, a periodic timer skips
 // the periods it missed and counts them as overruns.
-static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
+static int expire(KernelTimers *timers, Timer *timer, int32_t id, int64_t now, Firing *firing) {
     uint64_t missed = 0;
     if (timer->interval) {
         missed = forward(timer, now) - 1;
     } else {
         timer->expires = 0;
+        timer_set_armed(timers, id, 0);
     }
     if (timer->notify == SIGEV_NONE_) return 0;
     if (id < 0) {
@@ -185,24 +205,38 @@ static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
     return 1;
 }
 
+static void check_timer_locked(KernelTimers *timers, Timer *timer, int32_t id, int64_t monotonic, int64_t realtime,
+                               Firing *firings, size_t *count, int64_t *wait) {
+    int realtime_clock = timer->clock == KERNEL_CLOCK_REALTIME;
+    int64_t now = realtime_clock ? realtime : monotonic;
+    if (now >= timer->expires && expire(timers, timer, id, now, &firings[*count])) ++*count;
+    if (!timer->expires) return;
+    // The realtime clock may be set meanwhile: a deadline on it is looked at again, as
+    // clock_nanosleep looks (kernel_clock_recheck_deadline_ns).
+    int64_t left = now >= timer->expires ? 0 : timer->expires - now;
+    if (realtime_clock) left = kernel_clock_recheck_deadline_ns(timer->expires, now) - monotonic;
+    if (*wait < 0 || left < *wait) *wait = left;
+}
+
 // The expiries due now into `firings` (at most FIRING_BATCH, *count of them), and how long the
 // timer thread may sleep until the next one: nanoseconds, or -1 for no timer running. Under the
 // lock.
 static int64_t expire_locked(KernelTimers *timers, Firing *firings, size_t *count) {
-    int64_t monotonic = kernel_clock_monotonic_ns(), realtime = kernel_clock_realtime_ns(), wait = -1;
+    int64_t monotonic = kernel_clock_monotonic_ns();
+    int64_t realtime = timers->armed_realtime ? kernel_clock_realtime_ns() : 0;
+    int64_t wait = -1;
     *count = 0;
-    for (int32_t id = -1; id < KERNEL_TIMERS_MAX && *count < FIRING_BATCH; ++id) {
-        Timer *timer = id < 0 ? &timers->real : &timers->posix[id];
-        if ((id >= 0 && !timer->used) || !timer->expires) continue;
-        int realtime_clock = timer->clock == KERNEL_CLOCK_REALTIME;
-        int64_t now = realtime_clock ? realtime : monotonic;
-        if (now >= timer->expires && expire(timer, id, now, &firings[*count])) ++*count;
-        if (!timer->expires) continue;
-        // The realtime clock may be set meanwhile: a deadline on it is looked at again, as
-        // clock_nanosleep looks (kernel_clock_recheck_deadline_ns).
-        int64_t left = now >= timer->expires ? 0 : timer->expires - now;
-        if (realtime_clock) left = kernel_clock_recheck_deadline_ns(timer->expires, now) - monotonic;
-        if (wait < 0 || left < wait) wait = left;
+    if (timers->real.expires)
+        check_timer_locked(timers, &timers->real, -1, monotonic, realtime, firings, count, &wait);
+    for (unsigned w = 0; w < TIMER_WORDS && *count < FIRING_BATCH; ++w) {
+        uint64_t bits = timers->armed_mask[w];
+        while (bits && *count < FIRING_BATCH) {
+            int32_t id = (int32_t)((w << 6) + (unsigned)__builtin_ctzll(bits));
+            bits &= bits - 1;
+            Timer *timer = &timers->posix[id];
+            if (!timer->used || !timer->expires) continue;
+            check_timer_locked(timers, timer, id, monotonic, realtime, firings, count, &wait);
+        }
     }
     return *count == FIRING_BATCH ? 0 : wait;
 }
@@ -336,12 +370,12 @@ static GuestTimeval ns_timeval(int64_t ns) {
 // What is left of a running timer, as Linux reports it: a timer whose expiry passed and whose
 // signal the timer thread has not posted yet has 1 ns left (common_timer_get); 0 for one stopped.
 // A SIGEV_NONE timer posts nothing: its expiries are counted as it is looked at. Under the lock.
-static int64_t remaining_locked(Timer *timer) {
+static int64_t remaining_locked(KernelTimers *timers, Timer *timer, int32_t id) {
     if (!timer->expires) return 0;
     int64_t now = clock_now(timer->clock);
     if (timer->notify == SIGEV_NONE_ && now >= timer->expires) {
         Firing unused;
-        expire(timer, 0, now, &unused);
+        expire(timers, timer, id, now, &unused);
         if (!timer->expires) return 0;
     }
     return now >= timer->expires ? 1 : timer->expires - now;
@@ -350,7 +384,7 @@ static int64_t remaining_locked(Timer *timer) {
 // ---- ITIMER_REAL ---------------------------------------------------------------------------------
 
 static void itimer_get_locked(KernelTimers *timers, GuestItimerval *out) {
-    int64_t left = remaining_locked(&timers->real);
+    int64_t left = remaining_locked(timers, &timers->real, -1);
     // A running timer has a microsecond left at least (Linux's itimer_get_remtime).
     if (timers->real.expires && left < NS_PER_MICROSECOND) left = NS_PER_MICROSECOND;
     *out = (GuestItimerval){.interval = ns_timeval(timers->real.interval), .value = ns_timeval(left)};
@@ -399,7 +433,7 @@ int64_t kernel_sys_setitimer(KernelTask *task, uint64_t which, uint64_t value, u
     if (!timers) return -LINUX_ENOMEM;
     GuestItimerval previous;
     kernel_mutex_lock(&timers->lock);
-    itimer_get_locked(timers, &previous);
+    if (old) itimer_get_locked(timers, &previous);
     error = itimer_set_locked(timers, timeval_ns(next.value), timeval_ns(next.interval));
     kernel_mutex_unlock(&timers->lock);
     if (error) return error;
@@ -487,12 +521,19 @@ int64_t kernel_sys_timer_create(KernelTask *task, uint64_t clock, uint64_t event
     KernelTimers *timers = timers_of(process);
     if (!timers) return -LINUX_ENOMEM;
     kernel_mutex_lock(&timers->lock);
-    int32_t id = 0;
-    while (id < KERNEL_TIMERS_MAX && timers->posix[id].used) ++id;
+    int32_t id = KERNEL_TIMERS_MAX;
+    for (unsigned w = 0; w < TIMER_WORDS; ++w) {
+        uint64_t free_bits = ~timers->used_mask[w];
+        if (free_bits) {
+            id = (int32_t)((w << 6) + (unsigned)__builtin_ctzll(free_bits));
+            break;
+        }
+    }
     if (id == KERNEL_TIMERS_MAX) {
         kernel_mutex_unlock(&timers->lock);
         return -LINUX_EAGAIN;
     }
+    timers->used_mask[(unsigned)id >> 6] |= UINT64_C(1) << ((unsigned)id & 63u);
     // Without a sigevent: SIGALRM, its si_value the timer's id.
     timers->posix[id] = (Timer){.used = 1, .notify = (uint8_t)sigevent.notify, .clock = base, .signo = sigevent.signo,
                                 .tid = sigevent.tid, .value = given ? sigevent.value : (uint64_t)id,
@@ -506,8 +547,8 @@ int64_t kernel_sys_timer_create(KernelTask *task, uint64_t clock, uint64_t event
     return 0;
 }
 
-static void posix_get_locked(Timer *timer, GuestItimerspec *out) {
-    *out = (GuestItimerspec){.interval = ns_timespec(timer->interval), .value = ns_timespec(remaining_locked(timer))};
+static void posix_get_locked(KernelTimers *timers, Timer *timer, int32_t id, GuestItimerspec *out) {
+    *out = (GuestItimerspec){.interval = ns_timespec(timer->interval), .value = ns_timespec(remaining_locked(timers, timer, id))};
 }
 
 int64_t kernel_sys_timer_settime(KernelTask *task, uint64_t id, uint64_t flags, uint64_t value, uint64_t old) {
@@ -522,17 +563,19 @@ int64_t kernel_sys_timer_settime(KernelTask *task, uint64_t id, uint64_t flags, 
     Timer *timer = posix_locked(process, id, &timers);
     if (!timer) return -LINUX_EINVAL;
     GuestItimerspec previous;
-    posix_get_locked(timer, &previous);
+    if (old) posix_get_locked(timers, timer, (int32_t)id, &previous);
     int64_t expiry = timespec_ns(next.value), error = 0;
     // A signal of the old setting may still be pending: the new one counts afresh.
     timer->queued = 0;
     timer->overrun = 0;
     timer->expires = 0;
     timer->interval = 0;
+    timer_set_armed(timers, (int32_t)id, 0);
     ++timer->arming;
     if (expiry) {
         timer->interval = timespec_ns(next.interval);
         timer->expires = flags & TIMER_ABSTIME_ ? expiry : add_saturated(clock_now(timer->clock), expiry);
+        timer_set_armed(timers, (int32_t)id, 1);
         error = rearm_locked(timers);
     }
     kernel_mutex_unlock(&timers->lock);
@@ -545,7 +588,7 @@ int64_t kernel_sys_timer_gettime(KernelTask *task, uint64_t id, uint64_t value) 
     Timer *timer = posix_locked(task->process, id, &timers);
     if (!timer) return -LINUX_EINVAL;
     GuestItimerspec current;
-    posix_get_locked(timer, &current);
+    posix_get_locked(timers, timer, (int32_t)id, &current);
     kernel_mutex_unlock(&timers->lock);
     return guest_copy_out(task->process->memory, value, &current, sizeof(current)) ? -LINUX_EFAULT : 0;
 }
@@ -564,6 +607,8 @@ int64_t kernel_sys_timer_delete(KernelTask *task, uint64_t id) {
     Timer *timer = posix_locked(task->process, id, &timers);
     if (!timer) return -LINUX_EINVAL;
     // A signal it posted stays pending, and is dropped when taken (kernel_timer_taken), as Linux's.
+    timer_set_armed(timers, (int32_t)id, 0);
+    timers->used_mask[(unsigned)id >> 6] &= ~(UINT64_C(1) << ((unsigned)id & 63u));
     *timer = (Timer){.arming = timer->arming + 1};
     kernel_mutex_unlock(&timers->lock);
     return 0;
@@ -618,6 +663,9 @@ void kernel_timers_forked(KernelProcess *process) {
     if (!timers) return;
     unthreaded(timers, process);
     timers->real = (Timer){0};
+    memset(timers->used_mask, 0, sizeof(timers->used_mask));
+    memset(timers->armed_mask, 0, sizeof(timers->armed_mask));
+    timers->armed_realtime = 0;
     memset(timers->posix, 0, sizeof(timers->posix));
 }
 
@@ -631,7 +679,7 @@ void kernel_timers_move(KernelProcess *to, KernelProcess *from) {
     unthreaded(timers, to);
     // What runs needs a thread of this host process.
     int running = timers->real.expires != 0;
-    for (int id = 0; id < KERNEL_TIMERS_MAX && !running; ++id) running = timers->posix[id].expires != 0;
+    for (unsigned w = 0; w < TIMER_WORDS && !running; ++w) running = timers->armed_mask[w] != 0;
     if (running) {
         kernel_mutex_lock(&timers->lock);
         (void)rearm_locked(timers);
@@ -651,7 +699,17 @@ void kernel_timers_on_exec(KernelProcess *process) {
     KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
     if (!timers) return;
     kernel_mutex_lock(&timers->lock);
-    for (int id = 0; id < KERNEL_TIMERS_MAX; ++id) timers->posix[id] = (Timer){.arming = timers->posix[id].arming + 1};
+    for (unsigned w = 0; w < TIMER_WORDS; ++w) {
+        uint64_t bits = timers->used_mask[w];
+        while (bits) {
+            unsigned id = (w << 6) + (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            timers->posix[id] = (Timer){.arming = timers->posix[id].arming + 1};
+        }
+        timers->used_mask[w] = 0;
+        timers->armed_mask[w] = 0;
+    }
+    timers->armed_realtime = 0;
     kernel_mutex_unlock(&timers->lock);
 }
 
@@ -663,7 +721,16 @@ void kernel_timers_release(KernelProcess *process) {
     kernel_mutex_lock(&timers->lock);
     timers->stopping = 1;
     timers->real.expires = 0;
-    for (int id = 0; id < KERNEL_TIMERS_MAX; ++id) timers->posix[id].expires = 0;
+    for (unsigned w = 0; w < TIMER_WORDS; ++w) {
+        uint64_t bits = timers->armed_mask[w];
+        while (bits) {
+            unsigned id = (w << 6) + (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            timers->posix[id].expires = 0;
+        }
+        timers->armed_mask[w] = 0;
+    }
+    timers->armed_realtime = 0;
     if (timers->sched) kernel_sched_timer_cancel(timers->sched, &timers->due);
     kernel_cond_signal(&timers->changed);
     kernel_mutex_unlock(&timers->lock);
@@ -694,7 +761,7 @@ void kernel_timers_export_real(KernelProcess *process, KernelItimerState *out) {
     KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
     if (!timers) return;
     kernel_mutex_lock(&timers->lock);
-    if (timers->real.expires) *out = (KernelItimerState){remaining_locked(&timers->real), timers->real.interval};
+    if (timers->real.expires) *out = (KernelItimerState){remaining_locked(timers, &timers->real, -1), timers->real.interval};
     kernel_mutex_unlock(&timers->lock);
 }
 

@@ -257,10 +257,10 @@ static int visit_holes(const GuestMemory *memory, uint64_t start, uint64_t end, 
             continue;
         }
         uint64_t next = end;
-        for (size_t i = 0; i < memory->region_count; ++i) {
-            uint64_t region_start = guest_region_at(memory, i)->start.value;
-            if (region_start > start && region_start < next) next = region_start;
-        }
+        GuestRegion after;
+        if (mm_region_at_or_after(memory, start, &after) &&
+            after.start.value > start && after.start.value < next)
+            next = after.start.value;
         if (reserve) {
             if (darwin_x86_low_claim(start, next - start)) {
                 *stopped = start;

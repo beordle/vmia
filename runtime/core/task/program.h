@@ -57,6 +57,7 @@ struct KernelProcess;
 GuestMachine kernel_program_machine(const struct KernelProcess *process, const KernelExec *exec);
 struct Instance;
 int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
+void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size);
 void kernel_program_verify_darwin_signer(KernelProgram *program);
 void kernel_program_verify_darwin_signer_cached(KernelProgram *program, struct Instance *instance);
 int kernel_program_matches_darwin_code(const KernelProgram *program,

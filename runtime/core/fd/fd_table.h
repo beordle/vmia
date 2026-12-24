@@ -160,6 +160,9 @@ typedef struct KernelFileOps {
     // else 1 with the call's result in *result. Optional.
     int (*read_held)(void *obj, void *buf, size_t len, int64_t offset, int64_t *result);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
+    // Symmetric zero-copy write (offset < 0) or pwrite (offset >= 0) directly from guest memory
+    // while the caller holds its locks (regular files whose writes do not wait for long). Optional.
+    int (*write_held)(void *obj, const void *buf, size_t len, int64_t offset, int64_t *result);
     // Copies up to `len` bytes from this file to `out`, an open file of the same ops, in the host
     // (core/fd/sys_file.c, "Copies between open files"): from *in_offset and to *out_offset, moved
     // on by what was copied, or at the files' positions where they are NULL. The bytes copied, or
@@ -630,6 +633,15 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
                           int has_fdflags, int *fdflags);
 int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
+void guest_file_mark_epoll_watched(GuestFileDescription *file);
+int guest_file_epoll_watched(const GuestFileDescription *file);
+void guest_file_mark_locked(GuestFileDescription *file);
+enum {
+    GUEST_FILE_OBSERVER_OWNER = 1u << 0,  // descriptor owns event registrations (e.g. kqueue fd)
+    GUEST_FILE_OBSERVER_TARGET = 1u << 1, // descriptor is watched by an observer (e.g. kevent fd)
+};
+void guest_file_mark_observer(GuestFileDescription *file, unsigned bits);
+unsigned guest_file_observer_flags(const GuestFileDescription *file);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource);
 // The lowest free descriptor `first` or above, below RLIMIT_NOFILE, made to name what `fd` names:

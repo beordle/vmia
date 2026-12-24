@@ -8,7 +8,7 @@
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services darwin-codesign abi-darwin abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-vulkan-air gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
@@ -16,12 +16,12 @@ target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64
 # on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
 # the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
 # its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
-target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
-target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
+target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-vulkan-air gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
+target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-vulkan-air gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -243,6 +243,7 @@ core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c
+core/task/darwin_virtual_fb.c
 
 # The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
 # core has it.
@@ -474,22 +475,39 @@ abi/darwin/bootstrap.c
 abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
+abi/darwin/signal.c
 abi/darwin/trust.c
+core/gpu/air_mtlb.c
+core/gpu/air_spirv.c
 core/gpu/gpu.c
+core/gpu/gpu_soft.c
+core/task/darwin_bootstrap.c
 core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
 core/task/darwin_dnssd.c
 core/task/darwin_devices.c
+core/task/darwin_fs.c
+core/task/darwin_iokit.c
+core/task/darwin_kqueue.c
 core/task/darwin_libinfo.c
 core/task/darwin_lsd.c
 core/task/darwin_pasteboard.c
+core/task/darwin_portable_host.c
+core/task/darwin_psynch.c
+core/task/darwin_runningboard.c
 core/task/darwin_trustd.c
 core/task/darwin_xpc_launch.c
+core/task/darwin_mach.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_program.c
+core/task/darwin_snapshot.c
+core/task/darwin_socket.c
+core/task/darwin_spawn.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
+core/task/darwin_sysctl.c
+core/task/darwin_windowserver.c
 core/task/darwin_workqueue.c
 core/task/darwin_xpc.c
 
@@ -948,6 +966,10 @@ host/gles/gles_loader.c
 host/vulkan/host_vk.c
 host/vulkan/host_vk_native.c
 
+[gpu-vulkan-air]
+host/vulkan/gpu_vk.c
+host/vulkan/air_llvm.c
+
 [gpu-darwin]
 host/darwin/gles_cgl.c
 host/darwin/audio_aq.c
@@ -1266,6 +1288,7 @@ worker/wasm_aarch64.c
 # The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
 # whose guests' sockets are core's: vmia.wasm.
 [display-kernel]
+display/darwin_virtual_display.c
 display/wayland.c
 display/wayland_kernel.c
 display/x11.c
@@ -1299,6 +1322,9 @@ guest/darwin/VMIAAudio/VMIAAudio.c
 
 [guest-camera]
 guest/darwin/VMIACamera/VMIACamera.c
+
+[guest-compositor]
+guest/darwin/VMIACompositor/VMIACompositor.m
 
 [guest-sim-framebuffer]
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m
@@ -1375,7 +1401,17 @@ include host/posix
 include third_party/mbedtls/vmia
 include third_party/mbedtls/include
 ../tests/elf-runtime/fixtures/darwin_calendar.c
+core/task/darwin_bootstrap.c
+core/task/darwin_fs.c
+core/task/darwin_iokit.c
+core/task/darwin_kqueue.c
+core/task/darwin_mach.c
+core/task/darwin_psynch.c
+core/task/darwin_snapshot.c
+core/task/darwin_socket.c
+core/task/darwin_spawn.c
 core/task/darwin_syscall.c
+core/task/darwin_sysctl.c
 
 [test-darwin-vp-store]
 include third_party/mbedtls/vmia
@@ -1409,7 +1445,10 @@ third_party/mbedtls/library/platform_util.c
 [test-darwin-gpu-proxy]
 include host/posix
 ../tests/elf-runtime/fixtures/darwin_gpu_proxy.m
+core/gpu/air_mtlb.c
+core/gpu/air_spirv.c
 core/gpu/gpu.c
+core/gpu/gpu_soft.c
 host/darwin/gpu_server.c
 host/darwin/gpu_proxy.c
 

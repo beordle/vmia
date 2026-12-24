@@ -15,6 +15,7 @@ enum {
     DARWIN_LSD_OPEN = 1,
     DARWIN_LSD_MAPDB = 2,
     DARWIN_LSD_QRES = 3,
+    DARWIN_LSD_LAUNCHSERVICESD = 4,
 };
 
 typedef struct {

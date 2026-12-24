@@ -1,5 +1,6 @@
 #include "shared_cache.h"
 #include "abi/darwin/cache.h"
+#include "core/mm/mm.h"
 #include "darwin_guest.h"
 #include "darwin_vm.h"
 #include "window_memory.h"
@@ -9,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/vm_prot.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,14 +136,6 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
     return segments[0].fd < 0 ? -LINUX_EINVAL : 0;
 }
 
-static uint64_t sign_cache_pointer(uint64_t target, uint64_t modifier, int data_key) {
-    if (data_key)
-        __asm__ volatile(".arch armv8.3-a\n\tpacda %0, %1" : "+r"(target) : "r"(modifier));
-    else
-        __asm__ volatile(".arch armv8.3-a\n\tpacia %0, %1" : "+r"(target) : "r"(modifier));
-    return target;
-}
-
 static unsigned guest_permissions(uint32_t prot) {
     return (prot & VM_PROT_READ ? GUEST_READ : 0) |
            (prot & VM_PROT_WRITE ? GUEST_WRITE : 0) |
@@ -214,6 +209,94 @@ static DarwinCacheSeed *save_seed(const CacheSegment *segments, size_t count, ui
     return seed;
 }
 
+typedef struct {
+    unsigned char *target;
+    size_t size;
+    const unsigned char *info;
+    size_t info_size;
+    uint32_t page_begin;
+    uint32_t page_end;
+} RebaseSlice;
+
+typedef struct {
+    const RebaseSlice *slices;
+    size_t count;
+    uint64_t first;
+    uintptr_t mapped;
+    uint64_t span;
+    atomic_size_t next;
+    atomic_int error;
+} RebasePool;
+
+static void *rebase_pool_worker(void *arg) {
+    RebasePool *pool = arg;
+    for (;;) {
+        if (atomic_load_explicit(&pool->error, memory_order_relaxed)) break;
+        size_t idx = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
+        if (idx >= pool->count) break;
+        const RebaseSlice *s = &pool->slices[idx];
+        int err = darwin_cache_rebase_v5_range(s->target, s->size, s->info, s->info_size,
+                                               pool->first, pool->mapped, pool->span,
+                                               s->page_begin, s->page_end, NULL);
+        if (err) {
+            int expected = 0;
+            atomic_compare_exchange_strong(&pool->error, &expected, err);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int rebase_slices_parallel(const RebaseSlice *slices, size_t count,
+                                  uint64_t first, uintptr_t mapped, uint64_t span) {
+    if (!count) return 0;
+    if (count == 1) {
+        const RebaseSlice *s = &slices[0];
+        return darwin_cache_rebase_v5_range(s->target, s->size, s->info, s->info_size,
+                                            first, mapped, span, s->page_begin, s->page_end, NULL);
+    }
+    RebasePool pool = {
+        .slices = slices, .count = count, .first = first, .mapped = mapped, .span = span,
+        .next = 0, .error = 0,
+    };
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t helpers = ncpu > 1 ? (size_t)(ncpu - 1) : 0;
+    if (helpers > 7) helpers = 7;
+    if (helpers >= count) helpers = count - 1;
+    pthread_t threads[7];
+    size_t started = 0;
+    for (size_t i = 0; i < helpers; ++i) {
+        if (pthread_create(&threads[started], NULL, rebase_pool_worker, &pool) == 0) ++started;
+    }
+    rebase_pool_worker(&pool);
+    for (size_t i = 0; i < started; ++i) (void)pthread_join(threads[i], NULL);
+    return atomic_load_explicit(&pool.error, memory_order_relaxed);
+}
+
+static int push_rebase_slices(RebaseSlice **slices, size_t *count, size_t *cap,
+                              unsigned char *target, size_t size, const unsigned char *info, size_t info_size,
+                              uint64_t first, uint64_t span) {
+    uint32_t pages = 0;
+    int err = darwin_cache_v5_page_count(size, info, info_size, first, span, &pages);
+    if (err) return err;
+    enum { SLICE_PAGES = 64 };
+    for (uint32_t p = 0; p < pages; p += SLICE_PAGES) {
+        uint32_t end = p + SLICE_PAGES < pages ? p + SLICE_PAGES : pages;
+        if (*count == *cap) {
+            size_t next_cap = *cap ? *cap * 2 : 64;
+            RebaseSlice *grown = realloc(*slices, next_cap * sizeof(*grown));
+            if (!grown) return -LINUX_ENOMEM;
+            *slices = grown;
+            *cap = next_cap;
+        }
+        (*slices)[(*count)++] = (RebaseSlice){
+            .target = target, .size = size, .info = info, .info_size = info_size,
+            .page_begin = p, .page_end = end,
+        };
+    }
+    return 0;
+}
+
 static int map_segments(const GuestMemory *memory, const CacheSegment *segments, size_t count,
                         unsigned char *region, uint64_t first, uint64_t span, const DarwinCacheSeed *seed) {
     for (size_t i = 0; i < count; ++i) {
@@ -227,6 +310,9 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
         if (segments[i].fd < 0 && guest_copy_in(memory, map->file_offset, target, map->size))
             return -LINUX_EFAULT;
     }
+    RebaseSlice *slices = NULL;
+    size_t slice_count = 0, slice_cap = 0;
+    int error = 0;
     for (size_t i = 0; i < count; ++i) {
         const CacheMapping *map = &segments[i].mapping;
         unsigned char *target = region + (map->address - first);
@@ -241,18 +327,28 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
                     break;
                 }
             }
-            if (!info_mapped) return -LINUX_ENOEXEC;
+            if (!info_mapped) { error = -LINUX_ENOEXEC; break; }
             const void *pages = seed ? seed->images[i].pages : NULL;
             if (pages) {
-                if (mach_vm_copy(mach_task_self(), (uintptr_t)pages, map->size, (uintptr_t)target) != KERN_SUCCESS)
-                    return -LINUX_EIO;
+                if (mach_vm_copy(mach_task_self(), (uintptr_t)pages, map->size, (uintptr_t)target) != KERN_SUCCESS) {
+                    error = -LINUX_EIO;
+                    break;
+                }
             } else {
                 const unsigned char *info = region + (map->slide_address - first);
-                int error = darwin_cache_rebase_v5(target, map->size, info, map->slide_size,
-                                                   first, (uintptr_t)region, span, sign_cache_pointer);
-                if (error) return error;
+                error = push_rebase_slices(&slices, &slice_count, &slice_cap,
+                                           target, map->size, info, map->slide_size, first, span);
+                if (error) break;
             }
         }
+    }
+    if (!error && slice_count)
+        error = rebase_slices_parallel(slices, slice_count, first, (uintptr_t)region, span);
+    free(slices);
+    if (error) return error;
+    for (size_t i = 0; i < count; ++i) {
+        const CacheMapping *map = &segments[i].mapping;
+        unsigned char *target = region + (map->address - first);
         if ((map->slide_size || segments[i].fd < 0) &&
             mprotect(target, map->size, host_permissions(map->init_prot)))
             return -darwin_linux_errno(errno);
@@ -295,6 +391,9 @@ static int map_segments_window(DarwinGuestSpace *space, const GuestMemory *memor
         }
     }
     MmSpace mm = darwin_space_mm(space);
+    RebaseSlice *slices = NULL;
+    size_t slice_count = 0, slice_cap = 0;
+    int error = 0;
     for (size_t i = 0; i < count; ++i) {
         const CacheMapping *map = &segments[i].mapping;
         uint64_t seg_guest = guest_base + (map->address - first);
@@ -309,20 +408,30 @@ static int map_segments_window(DarwinGuestSpace *space, const GuestMemory *memor
                     break;
                 }
             }
-            if (!info_mapped) return -LINUX_ENOEXEC;
+            if (!info_mapped) { error = -LINUX_ENOEXEC; break; }
             uint64_t info_guest = guest_base + (map->slide_address - first);
             if (guest_window_piece(&space->window.view, seg_guest, map->size) < map->size ||
-                guest_window_piece(&space->window.view, info_guest, map->slide_size) < map->slide_size)
-                return -LINUX_ENOMEM;
+                guest_window_piece(&space->window.view, info_guest, map->slide_size) < map->slide_size) {
+                error = -LINUX_ENOMEM;
+                break;
+            }
             unsigned char *target = (unsigned char *)darwin_space_at(space, seg_guest);
             const unsigned char *info = (const unsigned char *)darwin_space_at(space, info_guest);
-            int error = darwin_cache_rebase_v5(target, map->size, info, map->slide_size,
-                                               first, guest_base, span, sign_cache_pointer);
-            if (error) return error;
+            error = push_rebase_slices(&slices, &slice_count, &slice_cap,
+                                       target, map->size, info, map->slide_size, first, span);
+            if (error) break;
         }
+    }
+    if (!error && slice_count)
+        error = rebase_slices_parallel(slices, slice_count, first, (uintptr_t)guest_base, span);
+    free(slices);
+    if (error) return error;
+    for (size_t i = 0; i < count; ++i) {
+        const CacheMapping *map = &segments[i].mapping;
+        uint64_t seg_guest = guest_base + (map->address - first);
         if ((map->slide_size || segments[i].fd < 0)) {
-            int error = mm.host->protect(&mm, seg_guest, map->size, guest_permissions(map->init_prot));
-            if (error) return error;
+            int err = mm.host->protect(&mm, seg_guest, map->size, guest_permissions(map->init_prot));
+            if (err) return err;
         }
     }
     return 0;
@@ -339,18 +448,11 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
     unsigned char *mapping = MAP_FAILED;
     uint64_t guest_base = 0;
     uint64_t first = 0, span = 0;
-    GuestRegion *regions = NULL;
     DarwinGuestSpace *window_space = memory->window ? (DarwinGuestSpace *)memory : NULL;
     if (!error) {
         first = segments[0].mapping.address;
         const CacheMapping *last = &segments[count - 1].mapping;
         span = last->address - first + last->size;
-        size_t max_count = SIZE_MAX / sizeof(GuestRegion);
-        if (memory->region_count > max_count - count * 2) error = -LINUX_ENOMEM;
-        else {
-            regions = malloc((memory->region_count + count * 2) * sizeof(*regions));
-            if (!regions) error = -LINUX_ENOMEM;
-        }
     }
     if (!error) {
         if (window_space) {
@@ -381,26 +483,23 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
             }
         }
     }
+    if (!error) {
+        uint64_t next = first;
+        for (size_t i = 0; i < count && !error; ++i) {
+            const CacheMapping *map = &segments[i].mapping;
+            if (map->address > next)
+                error = mm_record_map(memory, guest_base + next - first, map->address - next, 0);
+            if (!error)
+                error = mm_record_map(memory, guest_base + map->address - first, map->size,
+                                      guest_permissions(map->init_prot));
+            next = map->address + map->size;
+        }
+        if (error) (void)mm_record_unmap(memory, guest_base, span);
+    }
     if (error) {
         if (window_space && guest_base) darwin_space_unmap(window_space, (void *)(uintptr_t)guest_base, span);
         else if (mapping != MAP_FAILED) munmap(mapping, span);
-        free(regions);
     } else {
-        size_t used = memory->region_count;
-        if (used) guest_regions_copy(memory, regions);
-        uint64_t next = first;
-        for (size_t i = 0; i < count; ++i) {
-            const CacheMapping *map = &segments[i].mapping;
-            if (map->address > next)
-                regions[used++] = (GuestRegion){.start = {guest_base + next - first},
-                                               .size = map->address - next};
-            regions[used++] = (GuestRegion){.start = {guest_base + map->address - first},
-                                           .size = map->size, .permissions = guest_permissions(map->init_prot)};
-            next = map->address + map->size;
-        }
-        guest_regions_dispose(memory);
-        memory->regions = regions;
-        memory->region_count = used;
         KernelProcess *proc = darwin_guest_process();
         if (proc) proc->darwin.cache_backing_count = 0;
         for (size_t i = 0; i < count; ++i) {

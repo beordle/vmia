@@ -40,7 +40,7 @@ typedef struct {
     // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer), total
     // member count, and the member's recorded guest PID (for remote HTTP/COS restore).
     uint32_t restore_member, restore_member_count, restore_member_pid;
-    bool allow_setuid, restore, restore_lazy, standby, pinned_pack, audio, tty, unsafe;
+    bool allow_setuid, restore, restore_lazy, standby, pinned_pack, audio, tty, unsafe, boot_darwin;
     int gpu; // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF
     uint16_t tty_cols, tty_rows;
     // The worker says, once, that its program is about to run or its snapshot to resume

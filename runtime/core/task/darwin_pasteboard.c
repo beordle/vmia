@@ -1,4 +1,5 @@
 #include "core/task/darwin_pasteboard.h"
+#include "core/task/darwin_windowserver.h"
 
 #include "core/host_sync.h"
 #include "core/instance/instance.h"
@@ -158,47 +159,76 @@ static void pb_sync_from_shared(PbBoard *b, KernelTask *task) {
     if (!b || !pb_is_general(b->name)) return;
     KernelProcessTable *ptable = NULL;
     KernelDarwinClipboard *cb = pb_shared_clipboard(task, &ptable);
-    if (!cb) return;
+    if (cb) {
+        uint64_t serial = atomic_load(&cb->serial);
+        if (serial && serial != b->synced_serial) {
+            unsigned char *copy = NULL;
+            uint32_t len = 0;
+            kernel_ptable_lock_word(ptable, &cb->lock);
+            serial = atomic_load(&cb->serial);
+            if (serial && serial != b->synced_serial) {
+                len = cb->length;
+                if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
+                if (len) {
+                    copy = malloc(len);
+                    if (copy) memcpy(copy, cb->text, len);
+                }
+            }
+            kernel_ptable_unlock_word(&cb->lock);
 
-    uint64_t serial = atomic_load(&cb->serial);
-    if (!serial || serial == b->synced_serial) return;
-
-    unsigned char *copy = NULL;
-    uint32_t len = 0;
-    kernel_ptable_lock_word(ptable, &cb->lock);
-    serial = atomic_load(&cb->serial);
-    if (serial && serial != b->synced_serial) {
-        len = cb->length;
-        if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
-        if (len) {
-            copy = malloc(len);
-            if (copy) memcpy(copy, cb->text, len);
+            if (serial && serial != b->synced_serial) {
+                pb_clear_entries(b);
+                if (copy && len) {
+                    pb_put_entry(b, 1, PB_DEFAULT_DATAFLAGS, 0, "public.utf8-plain-text", copy, len);
+                }
+                free(copy);
+                b->synced_serial = serial;
+                if (b->generation <= serial) b->generation = serial + 1;
+                else ++b->generation;
+                ++b->change;
+                return;
+            }
+            free(copy);
         }
     }
-    kernel_ptable_unlock_word(&cb->lock);
 
-    if (!serial || serial == b->synced_serial) {
-        free(copy);
-        return;
+    // Also pull from the attached cross-platform HostDisplayHal clipboard (X11/Cocoa/Win32/Wasm).
+    size_t host_len = 0;
+    char *host_text = kernel_darwin_windowserver_clipboard_get(&host_len);
+    if (host_text) {
+        if (host_len > KERNEL_DARWIN_CLIPBOARD_MAX) host_len = KERNEL_DARWIN_CLIPBOARD_MAX;
+        const PbEntry *cur = NULL;
+        for (size_t i = 0; i < b->entry_count; ++i) {
+            if (!strcmp(b->entries[i].flavor, "public.utf8-plain-text")) {
+                cur = &b->entries[i];
+                break;
+            }
+        }
+        int differs = (!cur && host_len > 0) ||
+                      (cur && (cur->data_len != host_len ||
+                               (host_len && memcmp(cur->data, host_text, host_len) != 0)));
+        if (differs) {
+            pb_clear_entries(b);
+            if (host_len > 0) {
+                pb_put_entry(b, 1, PB_DEFAULT_DATAFLAGS, 0, "public.utf8-plain-text",
+                             (const unsigned char *)host_text, host_len);
+            }
+            ++b->generation;
+            ++b->change;
+        }
+        free(host_text);
     }
-    pb_clear_entries(b);
-    if (copy && len) {
-        pb_put_entry(b, 1, PB_DEFAULT_DATAFLAGS, 0, "public.utf8-plain-text", copy, len);
-    }
-    free(copy);
-    b->synced_serial = serial;
-    if (b->generation <= serial) b->generation = serial + 1;
-    else ++b->generation;
-    ++b->change;
 }
 
 static void pb_publish_to_shared(PbBoard *b, KernelTask *task, const unsigned char *utf8, size_t len) {
     if (!b || !pb_is_general(b->name)) return;
+    if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
+    // Push guest pasteboard updates to the cross-platform HostDisplayHal clipboard if attached.
+    kernel_darwin_windowserver_clipboard_set(utf8 ? (const char *)utf8 : "", len);
     KernelProcessTable *ptable = NULL;
     KernelDarwinClipboard *cb = pb_shared_clipboard(task, &ptable);
     if (!cb) return;
 
-    if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
     kernel_ptable_lock_word(ptable, &cb->lock);
     if (len && utf8) memcpy(cb->text, utf8, len);
     cb->length = (uint32_t)len;

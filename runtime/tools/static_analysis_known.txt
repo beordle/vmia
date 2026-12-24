@@ -11,6 +11,3 @@ runtime/engine/shadow/x86_64.c: Out of bound access to memory after the end of t
 runtime/engine/shadow/x86_64.c: Access to field 'rip' results in a dereference of a null pointer (loaded from variable 'regs') [core.NullDereference]
 runtime/engine/shadow/x86_64.c: Assigned value is garbage or undefined [core.uninitialized.Assign]
 runtime/engine/shadow/x86_64.c: Out of bound access to memory after the end of the field 'saved_r8' [alpha.security.ArrayBoundV2]
-
-# The walk back to the previous '/' in darwin_volume_parents: the analyzer does not follow strrchr.
-runtime/core/task/darwin_syscall.c: Out of bound access to memory after the end of the region [alpha.security.ArrayBoundV2]

@@ -131,6 +131,8 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, u
 // A directory at an already resolved entry, of permissions `mode` less `umask` as for mknod,
 // owned as mkdir(2) makes it.
 int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask);
+// Create a directory and any missing parent directories at host-string guest path `path`.
+int kernel_files_mkdir_path(KernelFiles *files, const char *path, uint32_t mode);
 
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.

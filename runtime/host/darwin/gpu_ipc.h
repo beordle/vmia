@@ -8,6 +8,8 @@
 enum {
     GPU_IPC_MAGIC = 0x47505531u, // "GPU1"
     GPU_IPC_MAX_PAYLOAD = 256u * 1024u * 1024u,
+    // Fire-and-forget request: server executes in FIFO stream order and omits GpuIpcResp.
+    GPU_IPC_FLAG_NOREPLY = 1u << 0,
 };
 
 enum GpuIpcOp {
@@ -41,7 +43,14 @@ enum GpuIpcOp {
     GPU_IPC_CREATE_ICB = 28,
     GPU_IPC_READ_BUFFER = 29,
     GPU_IPC_CREATE_STITCHED_LIBRARY = 30,
+    GPU_IPC_GET_FENCE_PIPE = 31,
 };
+
+typedef struct {
+    uint64_t completed_fence;
+    uint32_t waiters;
+    uint32_t reserved;
+} GpuFenceShm;
 
 typedef struct {
     uint32_t magic;

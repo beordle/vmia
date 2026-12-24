@@ -118,7 +118,7 @@ int kernel_owner_needed(const KernelOwner *owner, int full_mode) {
 
 // ---- The owner cache (owner.h) --------------------------------------------------------------------
 
-enum { OWNER_SETS = 2048, OWNER_WAYS = 4 }; // sets: a power of two
+enum { OWNER_SETS = 16384, OWNER_WAYS = 4 }; // sets: a power of two (65,536 slots, lazily allocated)
 
 typedef struct {
     uint64_t dev, ino;

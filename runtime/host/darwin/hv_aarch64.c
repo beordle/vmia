@@ -1202,7 +1202,7 @@ static void hv_thread_finish(HvThread *t) {
             uint32_t zero = 0;
             guest_copy_out(&proc->space->memory, t->clear_tid, &zero, sizeof(zero));
         }
-        kernel_rwlock_read_unlock(&proc->process->locks.mm);
+    kernel_rwlock_read_unlock(&proc->process->locks.mm);
         GuestSyscall fc = {.number = 98 /* futex */};
         fc.args[0] = t->clear_tid;
         fc.args[1] = 1 /* FUTEX_WAKE */;

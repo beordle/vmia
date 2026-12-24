@@ -17,14 +17,30 @@ typedef struct {
     size_t size;
 } ServerBacking;
 
-static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
-    const uint8_t *p = (const uint8_t *)buf;
+static int send_all_fd2(int sock, const void *buf1, size_t len1, const void *buf2, size_t len2, int fd) {
+    size_t total = len1 + len2;
     size_t sent = 0;
-    while (sent < len) {
-        struct iovec iov = {.iov_base = (void *)(p + sent), .iov_len = len - sent};
+    while (sent < total) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (sent < len1) {
+            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf1 + sent);
+            iov[iovcnt].iov_len = len1 - sent;
+            ++iovcnt;
+            if (len2 > 0) {
+                iov[iovcnt].iov_base = (void *)buf2;
+                iov[iovcnt].iov_len = len2;
+                ++iovcnt;
+            }
+        } else {
+            size_t off2 = sent - len1;
+            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf2 + off2);
+            iov[iovcnt].iov_len = len2 - off2;
+            ++iovcnt;
+        }
         struct msghdr msg = {0};
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovcnt;
         union {
             char buf[CMSG_SPACE(sizeof(int))];
             struct cmsghdr align;
@@ -93,29 +109,54 @@ static uint32_t server_alloc_handle(KernelGpuContext *gctx, uint32_t kind, uint6
         gctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
         if (!gctx->objects) return 0;
         gctx->capacity = VMIA_GPU_MAX_HANDLES;
+        gctx->next_handle = 1;
     }
-    for (uint32_t i = 1; i < gctx->capacity; ++i) {
+    uint32_t start = gctx->next_handle;
+    if (start == 0 || start >= gctx->capacity) start = 1;
+    for (uint32_t n = 0; n < gctx->capacity - 1; ++n) {
+        uint32_t i = start + n;
+        if (i >= gctx->capacity) i -= (gctx->capacity - 1);
         if (gctx->objects[i].kind == VMIA_GPU_OBJ_NONE) {
             gctx->objects[i] = (KernelGpuObject){
                 .kind = kind,
                 .size = size,
                 .backend_obj = bobj,
             };
+            gctx->next_handle = (i + 1 < gctx->capacity) ? (i + 1) : 1;
             return i;
         }
     }
     return 0;
 }
 
+static uint32_t gpu_shm_seq = 0;
+
 static int create_shared_backing(uint64_t length, int *out_fd, void **out_ptr, size_t *out_size) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     if (!page) page = 16384;
     size_t aligned = ((size_t)length + page - 1) & ~(page - 1);
     if (!aligned) aligned = page;
-    char tmpl[] = "/tmp/vmia-gpu-XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return -1;
-    unlink(tmpl);
+    // Prefer anonymous POSIX shm (pure Mach pshm, ~100x faster than APFS mkstemp+unlink).
+    // macOS PSHMNAMLEN is 31 chars including leading '/'.
+    int fd = -1;
+    unsigned pid = (unsigned)getpid() & 0xfffffu;
+    for (int attempt = 0; attempt < 4 && fd < 0; ++attempt) {
+        uint32_t seq = __atomic_add_fetch(&gpu_shm_seq, 1, __ATOMIC_RELAXED);
+        char name[32];
+        snprintf(name, sizeof(name), "/vg-%x-%x", pid, seq);
+        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            shm_unlink(name);
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        char tmpl[] = "/tmp/vmia-gpu-XXXXXX";
+        fd = mkstemp(tmpl);
+        if (fd < 0) return -1;
+        unlink(tmpl);
+    }
     if (ftruncate(fd, (off_t)aligned) != 0) {
         close(fd);
         return -1;
@@ -143,19 +184,68 @@ static void *gpu_server_thread(void *arg) {
         return NULL;
     }
 
+    int fence_shm_fd = -1;
+    size_t fence_shm_size = 0;
+    int fence_notify_rfd = -1;
+    {
+        void *fshm_ptr = NULL;
+        int fpipe[2] = {-1, -1};
+        if (create_shared_backing(sizeof(GpuFenceShm), &fence_shm_fd, &fshm_ptr, &fence_shm_size) == 0 &&
+            pipe(fpipe) == 0) {
+            fcntl(fpipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(fpipe[1], F_SETFD, FD_CLOEXEC);
+            fcntl(fpipe[0], F_SETFL, O_NONBLOCK);
+            fcntl(fpipe[1], F_SETFL, O_NONBLOCK);
+            darwin_host_metal_set_fence_shm(gctx.backend_ctx, fshm_ptr, fence_shm_size, fpipe[1]);
+            fence_notify_rfd = fpipe[0];
+        } else {
+            if (fpipe[0] >= 0) close(fpipe[0]);
+            if (fpipe[1] >= 0) close(fpipe[1]);
+            if (fshm_ptr && fence_shm_size) munmap(fshm_ptr, fence_shm_size);
+            if (fence_shm_fd >= 0) { close(fence_shm_fd); fence_shm_fd = -1; }
+            fence_shm_size = 0;
+        }
+    }
+
+    size_t scratch_cap = 65536u;
+    uint8_t *scratch_payload = malloc(scratch_cap);
+    if (!scratch_payload) scratch_cap = 0;
+
     for (;;) {
         GpuIpcReq req;
         int in_fd = -1;
+        // Read exact request framing so pipelined GPU_IPC_FLAG_NOREPLY messages never coalesce
+        // across request boundaries or misattribute SCM_RIGHTS descriptors.
         if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
         if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD) {
             if (in_fd >= 0) close(in_fd);
             break;
         }
         uint8_t *payload = NULL;
+        int payload_owned = 0;
         if (req.payload_len > 0) {
-            payload = malloc(req.payload_len);
-            if (!payload || recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
-                free(payload);
+            if (req.payload_len <= 1024u * 1024u) {
+                if (req.payload_len > scratch_cap) {
+                    size_t cap = req.payload_len < 65536u ? 65536u : req.payload_len;
+                    uint8_t *nb = realloc(scratch_payload, cap);
+                    if (!nb) {
+                        if (in_fd >= 0) close(in_fd);
+                        break;
+                    }
+                    scratch_payload = nb;
+                    scratch_cap = cap;
+                }
+                payload = scratch_payload;
+            } else {
+                payload = malloc(req.payload_len);
+                if (!payload) {
+                    if (in_fd >= 0) close(in_fd);
+                    break;
+                }
+                payload_owned = 1;
+            }
+            if (recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
+                if (payload_owned) free(payload);
                 if (in_fd >= 0) close(in_fd);
                 break;
             }
@@ -182,6 +272,19 @@ static void *gpu_server_thread(void *arg) {
             out_len = sizeof(caps);
             resp.status = 0;
             resp.payload_len = (uint32_t)out_len;
+            if (fence_shm_fd >= 0) {
+                resp.res0 = fence_shm_size;
+                out_fd = fence_shm_fd;
+                fence_shm_fd = -1;
+            }
+            break;
+        }
+        case GPU_IPC_GET_FENCE_PIPE: {
+            if (fence_notify_rfd >= 0) {
+                resp.status = 0;
+                out_fd = fence_notify_rfd;
+                fence_notify_rfd = -1;
+            }
             break;
         }
         case GPU_IPC_CREATE_BUFFER_SHARED: {
@@ -406,13 +509,18 @@ static void *gpu_server_thread(void *arg) {
             break;
         }
         case GPU_IPC_SUBMIT: {
-            uint64_t fence = gctx.next_fence++;
+            uint64_t fence = req.arg0 ? req.arg0 : gctx.next_fence++;
+            if (fence >= gctx.next_fence) gctx.next_fence = fence + 1;
             if (be && be->submit && bctx) {
                 resp.status = be->submit(bctx, &gctx, payload, req.payload_len, &fence);
+                if (resp.status != 0) darwin_host_metal_signal_fence(bctx, fence);
                 resp.res0 = fence;
+                resp.res1 = (resp.status == 0 && darwin_host_metal_is_idle(bctx)) ? 1 : 0;
             } else {
+                darwin_host_metal_signal_fence(bctx, fence);
                 resp.status = 0;
                 resp.res0 = fence;
+                resp.res1 = 1;
             }
             break;
         }
@@ -621,16 +729,23 @@ static void *gpu_server_thread(void *arg) {
         }
 
         if (in_fd >= 0) close(in_fd);
-        free(payload);
+        if (payload_owned) free(payload);
 
-        int send_err = send_all_fd(sock, &resp, sizeof(resp), out_fd);
+        if (req.flags & GPU_IPC_FLAG_NOREPLY) {
+            if (out_fd >= 0) close(out_fd);
+            free(dyn_out);
+            continue;
+        }
+        int send_err = send_all_fd2(sock, &resp, sizeof(resp),
+                                    out_len > 0 ? (dyn_out ? dyn_out : out_buf) : NULL, out_len, out_fd);
         if (out_fd >= 0) close(out_fd);
-        if (send_err == 0 && out_len > 0)
-            send_err = send_all_fd(sock, dyn_out ? dyn_out : out_buf, out_len, -1);
         free(dyn_out);
         if (send_err != 0) break;
     }
 
+    free(scratch_payload);
+    if (fence_shm_fd >= 0) close(fence_shm_fd);
+    if (fence_notify_rfd >= 0) close(fence_notify_rfd);
     kernel_gpu_context_destroy(&gctx);
     if (backings) {
         for (uint32_t i = 1; i < VMIA_GPU_MAX_HANDLES; ++i) {
@@ -646,6 +761,9 @@ int darwin_gpu_server_start(int sock_fd) {
     fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    int sockbuf = 1024 * 1024;
+    (void)setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+    (void)setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
     pthread_t th;
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return -1;

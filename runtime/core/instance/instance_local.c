@@ -247,9 +247,12 @@ void kernel_local_instance_forked(KernelLocalInstance *local) {
 enum { KEEPER_CHECKS = 256 }; // yields between two looks at whether a keeper is still there
 
 static KernelKeeper *keeper_entry(KernelKeepers *keepers, int64_t host) {
-    if (!keepers || host <= 0) return NULL;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index)
-        if (atomic_load(&keepers->entries[index].host) == host) return &keepers->entries[index];
+    if (!keepers || host <= 0 || !atomic_load_explicit(&keepers->active, memory_order_acquire)) return NULL;
+    uint32_t limit = atomic_load_explicit(&keepers->high_water, memory_order_acquire);
+    if (limit > KERNEL_PID_SLOTS) limit = KERNEL_PID_SLOTS;
+    for (uint32_t index = 0; index < limit; ++index)
+        if (atomic_load_explicit(&keepers->entries[index].host, memory_order_relaxed) == host)
+            return &keepers->entries[index];
     return NULL;
 }
 
@@ -258,11 +261,24 @@ int kernel_instance_keep(Instance *instance, int64_t host, int64_t keeper) {
     if (!keepers || host <= 0 || keeper <= 0) return -LINUX_EINVAL;
     // One left by a process whose host id this one has now, which nobody reported, is this one's.
     KernelKeeper *entry = keeper_entry(keepers, host);
-    for (unsigned index = 0; !entry && index < KERNEL_PID_SLOTS; ++index) {
-        int64_t free = 0;
-        if (atomic_compare_exchange_strong(&keepers->entries[index].host, &free, host)) entry = &keepers->entries[index];
+    if (!entry) {
+        atomic_fetch_add_explicit(&keepers->active, 1u, memory_order_acq_rel);
+        for (uint32_t index = 0; !entry && index < KERNEL_PID_SLOTS; ++index) {
+            int64_t free = 0;
+            if (atomic_load_explicit(&keepers->entries[index].host, memory_order_relaxed) == 0 &&
+                atomic_compare_exchange_strong(&keepers->entries[index].host, &free, host)) {
+                entry = &keepers->entries[index];
+                uint32_t hw = atomic_load_explicit(&keepers->high_water, memory_order_relaxed);
+                while (index + 1 > hw &&
+                       !atomic_compare_exchange_weak_explicit(&keepers->high_water, &hw, index + 1,
+                                                              memory_order_release, memory_order_relaxed)) {}
+            }
+        }
+        if (!entry) {
+            atomic_fetch_sub_explicit(&keepers->active, 1u, memory_order_relaxed);
+            return -LINUX_ENOSPC;
+        }
     }
-    if (!entry) return -LINUX_ENOSPC;
     atomic_store(&entry->keeper, keeper);
     return 0;
 }
@@ -297,15 +313,25 @@ void kernel_instance_process_ending(Instance *instance, int64_t host) {
 
 // The report of host process `host`'s death frees its entry, and empties those it kept.
 static void keepers_process_gone(KernelKeepers *keepers, int64_t host) {
-    if (!keepers || host <= 0) return;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    if (!keepers || host <= 0 || !atomic_load_explicit(&keepers->active, memory_order_acquire)) return;
+    uint32_t limit = atomic_load_explicit(&keepers->high_water, memory_order_acquire);
+    if (limit > KERNEL_PID_SLOTS) limit = KERNEL_PID_SLOTS;
+    for (uint32_t index = 0; index < limit; ++index) {
         KernelKeeper *entry = &keepers->entries[index];
-        int64_t kept = host, walking = -host;
-        if (!atomic_compare_exchange_strong(&entry->keeper, &kept, 0)) atomic_compare_exchange_strong(&entry->keeper, &walking, 0);
-        int64_t own = host;
-        if (atomic_load(&entry->host) == host) {
+        int64_t k = atomic_load_explicit(&entry->keeper, memory_order_relaxed);
+        if (k == host) {
+            int64_t kept = host;
+            if (!atomic_compare_exchange_strong(&entry->keeper, &kept, 0) && kept == -host)
+                atomic_compare_exchange_strong(&entry->keeper, &kept, 0);
+        } else if (k == -host) {
+            int64_t walking = -host;
+            atomic_compare_exchange_strong(&entry->keeper, &walking, 0);
+        }
+        if (atomic_load_explicit(&entry->host, memory_order_relaxed) == host) {
+            int64_t own = host;
             atomic_store(&entry->keeper, 0);
-            atomic_compare_exchange_strong(&entry->host, &own, 0);
+            if (atomic_compare_exchange_strong(&entry->host, &own, 0))
+                atomic_fetch_sub_explicit(&keepers->active, 1u, memory_order_release);
         }
     }
 }

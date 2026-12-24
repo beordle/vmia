@@ -303,6 +303,11 @@ static void tell_pidfds(Instance *instance) {
 }
 
 void kernel_task_exit(KernelTask *task) {
+    if (task->darwin.wait_blocker) {
+        kernel_blocker_destroy(task->darwin.wait_blocker);
+        free(task->darwin.wait_blocker);
+        task->darwin.wait_blocker = NULL;
+    }
     if (task->record.log) record_end(task);
     kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);

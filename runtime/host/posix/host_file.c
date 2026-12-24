@@ -233,6 +233,17 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
+static int file_write_held(void *object, const void *buffer, size_t length, int64_t offset, int64_t *result) {
+    HostFile *file = object;
+    if (offset >= 0) {
+        *result = file_pwrite(object, buffer, length, offset);
+        return 1;
+    }
+    if (file_kind(file) != FILE_REGULAR) return 0;
+    *result = result_of(write(file->fd, buffer, length));
+    return 1;
+}
+
 // ---- Directories: the host's side of core/fs/listing.h ------------------------------------------
 
 #ifdef __linux__
@@ -1827,6 +1838,7 @@ const KernelFileOps host_file_ops = {
 #endif
     .read_held = file_read_held,
     .pwrite = file_pwrite,
+    .write_held = file_write_held,
     .positioned_io = file_positioned_io,
     .atomic_position = file_atomic_position,
     .lseek = file_lseek,

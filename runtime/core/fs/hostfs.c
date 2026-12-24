@@ -210,6 +210,10 @@ static int open_marker(KernelHostfs *hostfs, uint64_t kflags, KernelOpened *open
     return kernel_host_fifo_open(hostfs->instance, &status, (unsigned)kflags, hostfs->block, &opened->resource);
 }
 
+int kernel_hostfs_open_marker(KernelHostfs *hostfs, uint64_t kflags, KernelOpened *opened) {
+    return open_marker(hostfs, kflags, opened);
+}
+
 // ---- The table ---------------------------------------------------------------------------------
 
 // An open that may make the file (KOPEN_CREAT) for an owner it needs a record for: made with it

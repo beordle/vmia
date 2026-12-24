@@ -5,6 +5,7 @@
 
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
+#include "darwin_virtual_display.h"
 #include "display_headless.h"
 #include "display_win32.h"
 #include "gui.h"
@@ -60,8 +61,10 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
         SetEvent(g->ready);
         return 1;
     }
-    HostDisplayCallbacks cb;
-    display_gui_callbacks(g->gui, &cb);
+    HostDisplayCallbacks wl_cb, cb;
+    display_gui_callbacks(g->gui, &wl_cb);
+    darwin_virtual_display_attach(&hal);
+    darwin_virtual_display_wrap_callbacks(&wl_cb, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->w32) win32_display_set_callbacks(g->w32, &cb);
 
@@ -127,6 +130,7 @@ Win32Gui *win32_gui_start(const char *gui, struct Instance *instance, struct Ker
 
 void win32_gui_stop(Win32Gui *g) {
     if (!g) return;
+    darwin_virtual_display_detach();
     atomic_store(&g->stop, 1);
     if (g->thread) {
         WaitForSingleObject(g->thread, INFINITE);

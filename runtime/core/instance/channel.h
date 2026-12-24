@@ -134,7 +134,10 @@ typedef struct {
     _Atomic uint64_t pid_activity_seq[KERNEL_CHANNEL_PID_BUCKETS]; // per-pid bucket queue/no-senders seq
     uint64_t sequence;
     uint32_t free_hint;
+    uint32_t in_transit_count; // number of channels with receive_in != 0
     uint64_t queued_bitmap[(KERNEL_CHANNEL_SLOTS + 63) / 64];
+    uint64_t used_bitmap[(KERNEL_CHANNEL_SLOTS + 63) / 64];
+    uint64_t channel_used_bitmap[(KERNEL_CHANNELS + 63) / 64];
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
     uint64_t users[KERNEL_CHANNEL_USER_SLOTS][KERNEL_CHANNEL_USER / 8];

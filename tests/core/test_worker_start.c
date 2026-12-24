@@ -17,7 +17,7 @@ static void test_round_trip(void) {
     const char *debug[] = {"window=linear", "shadow-stats"};
     const char *publish[] = {"8080:80", "127.0.0.1:5353:53/udp"};
     RunSpec spec = {.debug = {debug, 2}, .cpu = "x86-64-v3", .insn_policy = "strict", .egress = "deny",
-                    .dns = "example.test nxdomain", .allow_setuid = true};
+                    .dns = "example.test nxdomain", .allow_setuid = true, .boot_darwin = true};
     WorkerStart start = {.argv = {argv, 3}, .env = {env, 2}, .cwd = "/root", .user = "1000:1000",
                          .remap = "/data", .ready = true};
     worker_start_of_instance(&spec, &start);
@@ -39,7 +39,7 @@ static void test_round_trip(void) {
     CHECK(same(out.cwd, "/root") && same(out.user, "1000:1000") && same(out.cpu, "x86-64-v3"));
     CHECK(same(out.insn_policy, "strict") && same(out.egress, "deny") && same(out.dns, "example.test nxdomain"));
     CHECK(same(out.remap, "/data") && out.trace == NULL);
-    CHECK(out.allow_setuid && out.ready && !out.restore);
+    CHECK(out.allow_setuid && out.ready && out.boot_darwin && !out.restore);
     worker_start_free(&out);
     free(data);
 }

@@ -15,6 +15,14 @@ enum {
 // Locate the region covering `addr`. Returns 1 and writes *out_index if found.
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index);
 
+// First tracked region with r->start + r->size > addr (O(log N) when indexed), or the
+// first region in storage order when unindexed, or NULL if none.
+const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr);
+
+// Returns 1 and writes the lowest-address tracked region (including guest stack) whose end
+// lies strictly above `addr`, or 0 if none exists. O(log N) when indexed.
+int mm_region_at_or_after(const GuestMemory *memory, uint64_t addr, GuestRegion *out);
+
 // Returns 1 iff [start, start + size) does not overlap any tracked region or guest stack.
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size);
 
@@ -419,6 +427,10 @@ void mm_forked(GuestMemory *memory);
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
 // mincore(2): every mapped page counts as resident.
 int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t vector);
+// Sparse mincore (BSD/Darwin): accepts an unaligned start, reports holes as `anon_flag` alone,
+// and marks mapped pages with `incore_flag` (plus `anon_flag` for anonymous regions/stack).
+int mm_mincore_sparse(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector,
+                      uint8_t incore_flag, uint8_t anon_flag);
 
 // brk(2): the heap is [start, *brk), anonymous read-write memory that grows and shrinks at its
 // end; `start` is where the program's last segment ends, page aligned, and 0 when the process

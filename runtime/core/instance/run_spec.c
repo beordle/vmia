@@ -137,6 +137,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
+    if (spec->boot_darwin && !host->boot_darwin) return unavailable(message, capacity, "boot-darwin");
+    if (spec->vp_key_fd && !spec->boot_darwin)
+        return refuse(message, capacity, "--vp-key-fd", "requires --boot or boot-darwin");
     if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
         !host->relay_egress)
         return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
@@ -164,8 +167,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         return refuse(message, capacity, "--root", "cache= is for a directory: a rootfs pack's names never change");
     if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY && !pack)
         return refuse(message, capacity, "--upper", "it takes what the guest changes of the root --root names");
-    // A snapshot has its program; nothing else that can be a root has a command of its own yet.
-    if (!spec->restore && !spec->argv.count) return refuse(message, capacity, "", "name the program to run in the root");
+    // A snapshot has its program; boot-darwin defaults to /sbin/launchd.
+    if (!spec->restore && !spec->boot_darwin && !spec->argv.count)
+        return refuse(message, capacity, "", "name the program to run in the root");
     return 0;
 }
 

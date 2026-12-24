@@ -596,3 +596,12 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
 }
 
 void linux_shadow_share_keep(void) {}
+
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
+    ShadowThread *st = shadow_of(thread);
+    if (!st || !regs) return;
+    memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
+    st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
+    st->arch.tls = tls;
+    thread->guest_fs = tls;
+}

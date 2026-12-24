@@ -26,6 +26,8 @@ typedef enum {
     VMIA_OCI2HTML,
     VMIA_COMMIT,
     VMIA_DEVICE,
+    VMIA_INSPECT,
+    VMIA_TRACE_DARWIN,
 } VmiaCommandKind;
 
 typedef struct {

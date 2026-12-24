@@ -87,7 +87,8 @@ static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
                                .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gui_host = true, .gui_screen = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_host = true, .gui_screen = true, .gpu = true, .audio = true,
+                               .boot_darwin = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), used by default for fresh HV guests: the process's memory in one
@@ -154,6 +155,37 @@ static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *
 }
 
 static void say_ready(const void *start) { worker_start_ready(start); }
+
+typedef struct {
+    DarwinGui *gui;
+    DarwinGuestSpace *space;
+    GuestAddress sp;
+    GuestAddress entry;
+    const char *cpu;
+    int diagnostic_fd;
+    int trace;
+    int ir_jit_x86_64;
+    int hv_selected;
+    int snapshots;
+    int exit_code;
+} GuiGuestRunArgs;
+
+static void *gui_guest_thread_main(void *arg) {
+    GuiGuestRunArgs *a = arg;
+    main_thread.host = pthread_self();
+    darwin_guest_thread_enter(&main_thread);
+    if (a->ir_jit_x86_64)
+        a->exit_code = cross_x86_64_darwin_run(a->space, a->sp, a->entry, a->cpu,
+                                               a->diagnostic_fd, a->trace);
+    else if (a->hv_selected)
+        a->exit_code = hv_aarch64_run(a->space, a->sp, a->entry, a->cpu,
+                                      a->diagnostic_fd, a->trace, a->snapshots);
+    else
+        a->exit_code = fixed_native_run(a->space, a->sp, a->entry,
+                                        a->diagnostic_fd, a->trace, a->snapshots);
+    darwin_gui_quit_main_loop(a->gui);
+    return NULL;
+}
 
 int darwin_worker_main(const WorkerStart *start) {
     hv_aarch64_set_engine(start->engine);
@@ -254,7 +286,7 @@ int darwin_worker_main(const WorkerStart *start) {
         if (!ir_jit_x86_64)
             darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
     }
-    int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
+    int boot_darwin = start->boot_darwin || getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {
         KernelProcess *process = darwin_guest_process();
         KernelProcessTable *table = kernel_cred_table(process);
@@ -299,11 +331,12 @@ int darwin_worker_main(const WorkerStart *start) {
                 return report("cannot initialize /dev/dsp");
         }
     }
+    DarwinGui *gui = NULL;
     if (start->gui && !settings.gui_host) {
         char why[160] = "cannot initialize display";
-        if (!darwin_gui_start(start->gui, darwin_guest_process()->instance, darwin_guest_process()->files,
-                              debug_option("wayland") != NULL, why, sizeof(why)))
-            return report(why);
+        gui = darwin_gui_start(start->gui, darwin_guest_process()->instance, darwin_guest_process()->files,
+                               debug_option("wayland") != NULL, why, sizeof(why));
+        if (!gui) return report(why);
     }
     if (ir_jit_x86_64)
         cross_x86_64_darwin_start_inprocess(&execution.inprocess);
@@ -376,6 +409,32 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     &sp, &entry, message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
+    if (darwin_gui_needs_main_loop(gui)) {
+        GuiGuestRunArgs run_args = {
+            .gui = gui,
+            .space = &execution.space,
+            .sp = sp,
+            .entry = entry,
+            .cpu = start->cpu,
+            .diagnostic_fd = execution.diagnostic_fd,
+            .trace = execution.trace,
+            .ir_jit_x86_64 = ir_jit_x86_64,
+            .hv_selected = hv_aarch64_selected(),
+            .snapshots = snapshots,
+            .exit_code = 0,
+        };
+        pthread_t guest_tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+        int perr = pthread_create(&guest_tid, &attr, gui_guest_thread_main, &run_args);
+        pthread_attr_destroy(&attr);
+        if (perr != 0) return report("cannot start guest thread for Cocoa --gui");
+        darwin_gui_run_main_loop(gui);
+        pthread_join(guest_tid, NULL);
+        darwin_gui_stop(gui);
+        return run_args.exit_code;
+    }
     if (ir_jit_x86_64)
         return cross_x86_64_darwin_run(&execution.space, sp, entry, start->cpu,
                                        execution.diagnostic_fd, execution.trace);

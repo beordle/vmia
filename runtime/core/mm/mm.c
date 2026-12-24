@@ -39,6 +39,43 @@ int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) 
     return 0;
 }
 
+const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr) {
+    if (!memory) return NULL;
+    return region_indexed(memory) ? region_bound(memory, addr, NULL, NULL) : guest_region_next(memory, NULL);
+}
+
+int mm_region_at_or_after(const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+    if (!memory) return 0;
+    int found = 0;
+    GuestRegion best = {0};
+    if (region_indexed(memory)) {
+        const GuestRegion *r = region_bound(memory, addr, NULL, NULL);
+        while (r && !r->size) r = guest_region_next(memory, r);
+        if (r) {
+            best = *r;
+            found = 1;
+        }
+    } else {
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            const GuestRegion *r = guest_region_at(memory, i);
+            if (!r->size || r->start.value + r->size <= addr) continue;
+            if (found && r->start.value >= best.start.value) continue;
+            best = *r;
+            found = 1;
+        }
+    }
+    if (memory->stack.size && memory->stack.start.value + memory->stack.size > addr &&
+        (!found || memory->stack.start.value < best.start.value)) {
+        best = memory->stack;
+        best.permissions = GUEST_READ | GUEST_WRITE;
+        best.offset = 0;
+        found = 1;
+    }
+    if (!found) return 0;
+    if (out) *out = best;
+    return 1;
+}
+
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!size || size > UINT64_MAX - start) return 0;
     uint64_t end = start + size;
@@ -1402,6 +1439,42 @@ int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t v
     if (guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)pages, GUEST_WRITE) != pages)
         return -LINUX_EFAULT;
     guest_memory_fill(memory, vector, 1, (size_t)pages);
+    return 0;
+}
+
+int mm_mincore_sparse(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector,
+                      uint8_t incore_flag, uint8_t anon_flag) {
+    if (!length) return 0;
+    if (!guest_user_range((GuestAddress){address}, length)) return -LINUX_EINVAL;
+    uint64_t page = memory->page_size, mask = page - 1;
+    uint64_t start = address & ~mask, end = (address + length + mask) & ~mask;
+    uint64_t count = (end - start) / page;
+    if (count > SIZE_MAX || guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)count, GUEST_WRITE) != count)
+        return -LINUX_EFAULT;
+
+    guest_memory_fill(memory, vector, anon_flag, (size_t)count);
+    const GuestRegion *first_region = region_indexed(memory) ? region_bound(memory, start, NULL, NULL)
+                                                             : guest_region_next(memory, NULL);
+    for (const GuestRegion *region = first_region; region; region = guest_region_next(memory, region)) {
+        uint64_t lo = region->start.value, hi = lo + region->size;
+        if (lo >= end) {
+            if (region_indexed(memory)) break;
+            continue;
+        }
+        if (!region->size || hi <= start) continue;
+        uint64_t first = lo > start ? (lo - start) / page : 0;
+        uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+        int flags = incore_flag | ((region->permissions & GUEST_ANONYMOUS) ? anon_flag : 0);
+        guest_memory_fill(memory, vector + first, flags, (size_t)(limit - first));
+    }
+    if (memory->stack.size) {
+        uint64_t lo = memory->stack.start.value, hi = lo + memory->stack.size;
+        if (hi > start && lo < end) {
+            uint64_t first = lo > start ? (lo - start) / page : 0;
+            uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+            guest_memory_fill(memory, vector + first, incore_flag | anon_flag, (size_t)(limit - first));
+        }
+    }
     return 0;
 }
 
