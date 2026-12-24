@@ -2223,7 +2223,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         ap->watch_pid = asid;
         ap->send_refs = 1;
         if (guest_copy_out(memory, args[1], &name, sizeof(name))) {
-            *ap = (DarwinPort){0};
+            darwin_port_clear(state, ap);
             result.value = -LINUX_EFAULT;
         } else {
             result.value = 0;
@@ -2245,7 +2245,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         DarwinPort *reply = kernel_darwin_receive_port(state, thread->special_reply_port);
         if (reply) {
             darwin_mach_clear(state, darwin, reply);
-            *reply = (DarwinPort){0};
+            darwin_port_clear(state, reply);
         }
         kernel_darwin_workqueue_thread_exit(task, darwin);
         kernel_darwin_discard_thread_port(state, thread->self_port);

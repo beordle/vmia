@@ -828,8 +828,7 @@ int darwin_configd_rpc(KernelTask *task, uint64_t send_address, uint64_t receive
         if (!session) return DARWIN_KERN_NO_SPACE;
         reply_size = darwin_configd_open_reply(reply_buf, local, session, DARWIN_SC_STATUS_OK);
         if (capacity < reply_size || guest_copy_out(memory, receive_address, reply_buf, reply_size)) {
-            DarwinPort *sp = darwin_port(state, session);
-            if (sp) *sp = (DarwinPort){0};
+            darwin_port_clear(state, darwin_port(state, session));
             return capacity < reply_size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
         }
         return DARWIN_KERN_SUCCESS;
