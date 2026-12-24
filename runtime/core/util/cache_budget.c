@@ -16,7 +16,10 @@ uint64_t cache_budget_trim(CacheBudgetFile *files, size_t count, size_t keep, ui
     for (size_t i = 0; i < count; ++i) {
         CacheBudgetFile *file = &files[i];
         int64_t age = now - file->taken;
-        file->remove = i != keep && (age > (file->unfinished ? CACHE_BUDGET_UNFINISHED_SECONDS : CACHE_BUDGET_UNUSED_SECONDS));
+        int64_t most = file->foreign      ? CACHE_BUDGET_FOREIGN_SECONDS
+                       : file->unfinished ? CACHE_BUDGET_UNFINISHED_SECONDS
+                                          : CACHE_BUDGET_UNUSED_SECONDS;
+        file->remove = i != keep && age > most;
         if (!file->remove) left += file->bytes;
     }
     if (keep < count && files[keep].bytes > budget) {

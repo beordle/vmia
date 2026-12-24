@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -159,7 +160,63 @@ int posix_control_hand(int pair, int client, const char *line) {
     }
 }
 
-int posix_control_take(int pair, int *client, char *line) {
+// The commands held (posix_control_hold). A descriptor is received into its command under the lock,
+// and closed under it, and a fork takes the lock: the child's copy of the list has every one.
+static pthread_mutex_t held_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t held_once = PTHREAD_ONCE_INIT;
+static PosixControlCommand *held_commands;
+
+// Under the lock.
+static void close_command(PosixControlCommand *command) {
+    if (command->client >= 0) close(command->client);
+    for (int i = 0; i < 3; ++i)
+        if (command->streams[i] >= 0) close(command->streams[i]);
+    command->client = command->streams[0] = command->streams[1] = command->streams[2] = -1;
+}
+
+static void held_before_fork(void) { pthread_mutex_lock(&held_lock); }
+
+static void held_after_fork_parent(void) { pthread_mutex_unlock(&held_lock); }
+
+// The threads that carry the commands out are the parent's.
+static void held_after_fork_child(void) {
+    for (PosixControlCommand *command = held_commands; command; command = command->next) close_command(command);
+    held_commands = NULL;
+    pthread_mutex_unlock(&held_lock);
+}
+
+static void held_start(void) { pthread_atfork(held_before_fork, held_after_fork_parent, held_after_fork_child); }
+
+void posix_control_hold(PosixControlCommand *command) {
+    pthread_once(&held_once, held_start);
+    pthread_mutex_lock(&held_lock);
+    *command = (PosixControlCommand){-1, {-1, -1, -1}, held_commands, &held_commands};
+    if (held_commands) held_commands->link = &command->next;
+    held_commands = command;
+    pthread_mutex_unlock(&held_lock);
+}
+
+void posix_control_let_go(PosixControlCommand *command) {
+    pthread_mutex_lock(&held_lock);
+    close_command(command);
+    if (command->link) {
+        *command->link = command->next;
+        if (command->next) command->next->link = command->link;
+        command->link = NULL;
+    }
+    pthread_mutex_unlock(&held_lock);
+}
+
+// Waits until `fd` has something to receive, which the receiver then takes under held_lock without
+// waiting. 0, or -1 with errno.
+static int wait_readable(int fd) {
+    struct pollfd wait = {.fd = fd, .events = POLLIN};
+    while (poll(&wait, 1, -1) < 0)
+        if (errno != EINTR) return -1;
+    return 0;
+}
+
+int posix_control_take(int pair, PosixControlCommand *command, char *line) {
     for (;;) {
         union {
             struct cmsghdr header;
@@ -167,17 +224,22 @@ int posix_control_take(int pair, int *client, char *line) {
         } control;
         struct iovec text = {line, CONTROL_LINE_BYTES};
         struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
-        ssize_t size = recvmsg(pair, &message, 0);
-        if (size < 0 && errno == EINTR) continue;
-        if (size < 0) return -linux_errno_from_posix(errno);
-        if (!size) return -LINUX_EPIPE;
-        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        if (wait_readable(pair)) return -linux_errno_from_posix(errno);
+        pthread_mutex_lock(&held_lock);
+        ssize_t size = recvmsg(pair, &message, MSG_DONTWAIT);
+        int error = errno;
+        struct cmsghdr *header = size > 0 ? CMSG_FIRSTHDR(&message) : NULL;
         int whole = header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
                     header->cmsg_len == CMSG_LEN(sizeof(int));
-        if (whole) memcpy(client, CMSG_DATA(header), sizeof(*client));
+        if (whole) memcpy(&command->client, CMSG_DATA(header), sizeof(command->client));
         // A line is what the broker sent whole, ended by its zero.
-        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1] && !own_socket(*client)) return 0;
-        if (whole) close(*client);
+        int taken = whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1] &&
+                    !own_socket(command->client);
+        if (!taken) close_command(command);
+        pthread_mutex_unlock(&held_lock);
+        if (taken) return 0;
+        if (size < 0 && error != EINTR && error != EAGAIN) return -linux_errno_from_posix(error);
+        if (!size) return -LINUX_EPIPE;
     }
 }
 
@@ -386,41 +448,47 @@ int posix_control_request(const char *state_dir, const char *name, const char *c
     return result;
 }
 
-int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]) {
+int posix_control_take_request(int fd, void **data, size_t *size, PosixControlCommand *command) {
     unsigned char header[CONTROL_HEADER_BYTES];
     union {
         struct cmsghdr header;
         char space[CMSG_SPACE(3 * sizeof(int))];
     } control;
     struct iovec bytes = {header, sizeof(header)};
-    struct msghdr message = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+    struct msghdr message;
     ssize_t got;
-    do got = recvmsg(fd, &message, MSG_WAITALL);
-    while (got < 0 && errno == EINTR);
+    size_t count = 0;
+    do {
+        if (wait_readable(fd)) return -linux_errno_from_posix(errno);
+        message = (struct msghdr){.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+        pthread_mutex_lock(&held_lock);
+        got = recvmsg(fd, &message, MSG_DONTWAIT);
+        int error = errno;
+        // The streams came with the frame's first bytes, all three, or the request is no request.
+        struct cmsghdr *rights = got > 0 ? CMSG_FIRSTHDR(&message) : NULL;
+        if (rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS) {
+            count = (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            memcpy(command->streams, CMSG_DATA(rights), (count < 3 ? count : 3) * sizeof(int));
+            for (size_t i = 0; i < 3 && i < count; ++i) fcntl(command->streams[i], F_SETFD, FD_CLOEXEC);
+        }
+        pthread_mutex_unlock(&held_lock);
+        errno = error;
+    } while (got < 0 && (errno == EINTR || errno == EAGAIN));
     if (got < 0) return -linux_errno_from_posix(errno);
-    // The streams came with the frame's first bytes, all three, or the request is no request.
-    struct cmsghdr *rights = CMSG_FIRSTHDR(&message);
-    int whole = rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS;
-    size_t count = whole ? (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int) : 0;
-    int received[3] = {-1, -1, -1};
-    if (whole) memcpy(received, CMSG_DATA(rights), (count < 3 ? count : 3) * sizeof(int));
-    for (size_t i = 0; i < 3 && i < count; ++i) fcntl(received[i], F_SETFD, FD_CLOEXEC);
-    int error = got != (ssize_t)sizeof(header) ? -LINUX_EPIPE
-              : count != 3 || (message.msg_flags & MSG_CTRUNC) ? -LINUX_EPROTO
-              : kernel_control_request_size(header, size);
-    void *bytes_in = NULL;
-    if (!error && !(bytes_in = malloc(*size ? *size : 1))) error = -LINUX_ENOMEM;
-    if (!error) {
-        ControlStream stream = posix_control_stream(&fd);
-        error = stream.read(stream.stream, bytes_in, *size);
-    }
-    if (error) {
+    if (!got) return -LINUX_EPIPE;
+    if (count != 3 || (message.msg_flags & MSG_CTRUNC)) return -LINUX_EPROTO;
+    ControlStream stream = posix_control_stream(&fd);
+    int error = 0;
+    if ((size_t)got < sizeof(header)) error = stream.read(stream.stream, header + got, sizeof(header) - (size_t)got);
+    if (!error) error = kernel_control_request_size(header, size);
+    if (error) return error;
+    void *bytes_in = malloc(*size ? *size : 1);
+    if (!bytes_in) return -LINUX_ENOMEM;
+    if ((error = stream.read(stream.stream, bytes_in, *size))) {
         free(bytes_in);
-        for (size_t i = 0; i < 3 && i < count; ++i) close(received[i]);
         return error;
     }
     *data = bytes_in;
-    memcpy(streams, received, sizeof(received));
     return 0;
 }
 

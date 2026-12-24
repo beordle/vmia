@@ -18,6 +18,7 @@
 #include "../../abi/cpu_model.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/isa_policy.h"
+#include "core/instance/window_setting.h"
 #include "../../core/guest.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/task.h"
@@ -48,6 +49,10 @@ typedef struct WindowsThread {
     // The stack pointer at the system call the thread is in (WindowsGuestEngine.call_stack_pointer),
     // and the munmap of its own stack that waits for it to end (guest.c, mem_unmap).
     uint64_t call_sp, unmap_start, unmap_size;
+    // The thread's execve changed the process's engine (guest.c, change_engine): its call ends in
+    // `exec_regs`, a GuestContext of the new program's ABI, and it goes on in the new engine.
+    int engine_changed;
+    _Alignas(16) uint64_t exec_regs[128];
 } WindowsThread;
 
 // Whether a guest process shares translations with the instance's others (the x86-64 engine's
@@ -60,6 +65,15 @@ typedef struct {
     const char *name; // "x86-64", in messages
     GuestMachine machine;
     const GuestAbi *abi;
+    // Optional: the 32-bit ABI its processes run programs of too (KernelProcess.compat), and the
+    // ABI of a program of either machine (without it, `abi`).
+    GuestMachine compat32;
+    const GuestAbi *(*program_abi)(GuestMachine machine);
+    // The guest window its processes run in without --debug window; WINDOW_SETTING_NONE: none, at
+    // the guest's own addresses. With one every process has one, a 32-bit program's of its 4 GiB:
+    // an execve then builds its program in a window of its own (guest.c, exec_build), and a fork
+    // is always one in this host process.
+    WindowSetting window;
     // Its system calls (core/guest.h).
     GuestSyscallResult (*syscall)(KernelTask *task, const GuestSyscall *call);
     // How its programs load (host/win32/image.h, WindowsLoader): the vDSO's system call, and,
@@ -67,9 +81,6 @@ typedef struct {
     uint32_t vdso_trap;
     unsigned char *(*place_fixed)(GuestMemory *memory, uint64_t low, size_t size);
     void (*prepare_vdso)(void *page, size_t size);
-    // Optional: the signal return the program's vDSO has (KernelProcess.vdso_sigreturn), once it is
-    // loaded.
-    uint64_t (*vdso_sigreturn)(GuestAddress vdso);
     // Optional: the vDSO's clocks (core/task/vdso.h), set up before the first program runs.
     void (*vdso_clock)(void);
 
@@ -80,6 +91,8 @@ typedef struct {
     size_t settings_bytes;
     void (*save_settings)(void *out);
     void (*load_settings)(const void *in);
+    // An engine without thread_snapshot takes no snapshot, and one without thread_restore resumes
+    // none: it needs none of these three.
     const GuestIsaTranslator *translator;
     const GuestIsaPolicy *(*isa)(void);
     void (*set_cpu)(const GuestCpuModel *cpu, const GuestIsaPolicy *isa);
@@ -117,6 +130,9 @@ typedef struct {
                         const GuestContext *regs, uint64_t stack);
     // Its registers as they are, where it runs next: an execve's call ends in them (exec_replace).
     void (*thread_context)(WindowsEngineThread *thread, GuestContext *regs);
+    // Optional, of an engine a process may change to (guest.c, change_engine): the registers the
+    // thread runs next, once its execve's call ended in `regs`.
+    void (*thread_resume)(WindowsEngineThread *thread, const GuestContext *regs);
     int (*thread_restore)(WindowsEngineSpace *space, WindowsEngineThread *thread, const KernelSnapshotRestoredThread *record);
     uint64_t (*tls)(const WindowsEngineThread *thread);
     void (*set_tls)(WindowsEngineThread *thread, uint64_t tls);
@@ -142,8 +158,9 @@ typedef struct {
     // Optional, for a fork child beside its parent in this host process (with guest windows): the
     // child's engine from what its parent's has, and its thread from the calling one.
     void (*space_fork)(WindowsEngineSpace *child, WindowsEngineSpace *parent);
-    void (*thread_fork)(WindowsEngineSpace *space, WindowsEngineThread *child, WindowsEngineThread *parent,
-                        uint64_t stack, uint64_t tls);
+    // 0 or a negative errno.
+    int (*thread_fork)(WindowsEngineSpace *space, WindowsEngineThread *child, WindowsEngineThread *parent,
+                       uint64_t stack, uint64_t tls);
 
     // Optional: the engine's registers that a GuestContext does not hold (HostTask.arch_prctl and
     // .thread_bases, core/host.h); and the guest's stack pointer at system call `call`, which a
@@ -153,11 +170,13 @@ typedef struct {
     uint64_t (*call_stack_pointer)(const GuestSyscall *call);
 } WindowsGuestEngine;
 
-// The engines, one for each guest machine, each defined by its file in worker/: a build links those
-// its host's processor runs (x64: x86-64; ARM64: AArch64), and the worker takes the one of the
-// guest's machine (guest.c, choose_engine).
+// The engines, each defined by its file: a build links those its host runs (x64: x86-64, and through
+// the IR AArch64 with ARM; ARM64: AArch64 of its own, and the IR's for ARM), and the worker takes the
+// first one of the guest's machine (guest.c, choose_engine). An execve of a program that only another
+// of them runs changes the process to it (change_engine).
 extern const WindowsGuestEngine windows_guest_engine_x86_64;
 extern const WindowsGuestEngine windows_guest_engine_aarch64;
+extern const WindowsGuestEngine windows_guest_engine_cross; // worker/windows_cross_engine.c
 
 // The guest thread the calling host thread runs, or NULL.
 WindowsThread *windows_guest_active(void);

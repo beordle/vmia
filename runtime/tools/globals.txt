@@ -79,6 +79,8 @@ host/linux/broker.c posix_direct_once host  once-control for posix_direct_key
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
 host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations
+host/linux/broker.c stop_latest instance  the time that deadline is never put off beyond
+host/linux/broker.c stop_written instance  what the first process had written of its translations when the deadline was last put off
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
@@ -95,7 +97,7 @@ host/linux/shadow_x86_64.c linux_hybrid_native_live host  whether guest code of 
 host/linux/shadow_x86_64.c message host  why the engine of a guest process did not start, the message the caller reports
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
-host/linux/shadow_x86_64.c shared host  the shared translation banks, which one engine of the host process holds
+host/linux/shadow_share.c shared host  the shared translation banks, which one engine of the host process holds
 host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/signals.c host_system host  the host's tables (Host) the worker's processes share: one host process, one set of host primitives
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
@@ -103,6 +105,9 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
+host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
+host/posix/control.c held_once host  starts held_commands' fork handlers
 host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that forwards terminal resizes to the guest PTY
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
@@ -131,6 +136,11 @@ host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host proc
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
 host/posix/pty_bridge.c active_bridge host  core/tty console bridge thread and host stream descriptors
+host/vulkan/air_llvm.c g_llvm host  the host's libLLVM and its entry points, loaded once
+host/vulkan/air_llvm.c g_llvm_lock host  guards its loading
+host/vulkan/gpu_vk.c g_vk_cache_dir host  where this host process keeps compiled shaders, set once before any (kernel_gpu_vulkan_set_cache_dir)
+host/vulkan/gpu_vk.c g_vk_trace host  --debug darwin-gpu-trace, set once
+host/vulkan/gpu_vk.c warned_no_llvm host  that the host's lack of libLLVM was said, once
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
 third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once
@@ -145,11 +155,12 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
-worker/cross_aarch64_elf.c g_aarch64_abi_4k host  4 KiB-page variant of guest_abi_aarch64, initialized once
-worker/cross_aarch64_elf.c g_aarch64_abi_4k_ready host  whether g_aarch64_abi_4k was initialized
-worker/linux_x86_64.c a64_jit host  the AArch64 IR JIT engine's settings and shared translation cache
+worker/linux_cross_engine.c engine host  the cross engine's settings and shared translation cache
+worker/linux_x86_64.c darwin_relay host  whether the relay's thread may work for the Darwin guest process of this host process, and whether it does
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
+worker/linux_x86_64.c ready host  that the host primitives of Darwin programs were made (linux_darwin_host)
+worker/linux_x86_64.c resolved host  the host primitives of Darwin programs, made once (linux_darwin_host)
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
 worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has installed the SIGSEGV/SIGBUS handler that turns a wasm32 guest's out-of-bounds access into a trap

@@ -17,6 +17,7 @@
 #include "core/task/darwin_lsd.h"
 #include "core/task/darwin_pasteboard.h"
 #include "core/task/darwin_trustd.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_xpc_launch.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
@@ -231,6 +232,12 @@ static int64_t darwin_entropy(KernelTask *task, const DarwinHost *darwin, uint64
     return darwin_copy_out_mm_read(task, address, bytes, (size_t)count);
 }
 
+void darwin_audit_sync_initial_flag(DarwinAuditInfo *info) {
+    enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1 };
+    if (info->session == INITIAL_SESSION_ID) info->flags |= INITIAL_SESSION;
+    else info->flags &= ~(uint64_t)INITIAL_SESSION;
+}
+
 DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
     if (task->process->darwin_audit.session) return task->process->darwin_audit;
     enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1, TERMINAL_IPV4 = 4 };
@@ -249,6 +256,7 @@ void kernel_darwin_initial_session(KernelTask *task, int32_t session) {
     if (session <= 0 || task->process->darwin_audit.session) return;
     DarwinAuditInfo info = darwin_audit_info(task);
     info.session = session;
+    darwin_audit_sync_initial_flag(&info);
     task->process->darwin_audit = info;
 }
 
@@ -275,7 +283,149 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
             info.session = assigned;
         }
     }
+    darwin_audit_sync_initial_flag(&info);
     task->process->darwin_audit = info;
+    return 0;
+}
+
+int darwin_translate_access_mode(KernelTask *task, uint64_t darwin_mode, int eaccess, uint64_t *out_mode) {
+    enum {
+        DARWIN_READ_OK = 1u << 9, DARWIN_WRITE_OK = 1u << 10, DARWIN_EXECUTE_OK = 1u << 11,
+        DARWIN_DELETE_OK = 1u << 12, DARWIN_APPEND_OK = 1u << 13, DARWIN_RMFILE_OK = 1u << 14,
+        DARWIN_RATTR_OK = 1u << 15, DARWIN_WATTR_OK = 1u << 16,
+        DARWIN_REXT_OK = 1u << 17, DARWIN_WEXT_OK = 1u << 18,
+        DARWIN_RPERM_OK = 1u << 19, DARWIN_WPERM_OK = 1u << 20, DARWIN_CHOWN_OK = 1u << 21,
+        DARWIN_EXT_MASK = 0x003ffe00u,
+    };
+    if (darwin_mode & ~(uint64_t)(7u | DARWIN_EXT_MASK)) return -LINUX_EINVAL;
+    if (darwin_mode & DARWIN_CHOWN_OK) {
+        const KernelCredentials *cred = kernel_task_cred(task);
+        uint32_t uid = eaccess ? cred->euid : cred->uid;
+        if (uid != 0) return -LINUX_EACCES;
+    }
+    uint64_t mode = darwin_mode & 7u;
+    if (darwin_mode & DARWIN_READ_OK) mode |= 4u;
+    if (darwin_mode & (DARWIN_WRITE_OK | DARWIN_DELETE_OK | DARWIN_APPEND_OK | DARWIN_RMFILE_OK |
+                       DARWIN_WATTR_OK | DARWIN_WEXT_OK | DARWIN_WPERM_OK))
+        mode |= 2u;
+    if (darwin_mode & DARWIN_EXECUTE_OK) mode |= 1u;
+    // _RATTR_OK / _REXT_OK / _RPERM_OK succeed on any accessible existing path (F_OK).
+    *out_mode = mode;
+    return 0;
+}
+
+static int darwin_access_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
+    enum {
+        ACCESSX_MAX_DESCRIPTORS = 100,
+        ACCESSX_MAX_TABLESIZE = 16 * 1024,
+        DARWIN_R_OK = 4, DARWIN_W_OK = 2, DARWIN_X_OK = 1,
+        DARWIN_READ_OK = 1 << 9, DARWIN_WRITE_OK = 1 << 10, DARWIN_EXECUTE_OK = 1 << 11,
+        DARWIN_DELETE_OK = 1 << 12, DARWIN_APPEND_OK = 1 << 13, DARWIN_RMFILE_OK = 1 << 14,
+        DARWIN_WATTR_OK = 1 << 16, DARWIN_WEXT_OK = 1 << 18,
+        DARWIN_WPERM_OK = 1 << 20, DARWIN_CHOWN_OK = 1 << 21,
+    };
+    typedef struct {
+        uint32_t name_offset;
+        int32_t flags;
+        int32_t pad[2];
+    } DarwinAccessxDescriptor;
+
+    const uint64_t entries_va = args[0], results_va = args[2];
+    const size_t size = (size_t)args[1];
+    const uint32_t req_uid = (uint32_t)args[3];
+    if (!entries_va || !results_va || size < sizeof(DarwinAccessxDescriptor) || size > ACCESSX_MAX_TABLESIZE)
+        return -LINUX_EINVAL;
+    const KernelCredentials *cred = kernel_task_cred(task);
+    uint32_t check_uid = req_uid == UINT32_MAX ? cred->euid : req_uid;
+    if (check_uid != cred->euid && cred->euid != 0) return -LINUX_EPERM;
+
+    uint8_t *buf = malloc(size);
+    if (!buf) return -LINUX_ENOMEM;
+    if (guest_copy_in(memory, entries_va, buf, size)) {
+        free(buf);
+        return -LINUX_EFAULT;
+    }
+    DarwinAccessxDescriptor first;
+    memcpy(&first, buf, sizeof(first));
+    if (first.name_offset < sizeof(DarwinAccessxDescriptor) || first.name_offset >= size ||
+        (first.name_offset % sizeof(DarwinAccessxDescriptor)) != 0) {
+        free(buf);
+        return -LINUX_EINVAL;
+    }
+    size_t count = first.name_offset / sizeof(DarwinAccessxDescriptor);
+    if (!count || count > ACCESSX_MAX_DESCRIPTORS) {
+        free(buf);
+        return -LINUX_EINVAL;
+    }
+
+    int32_t results[ACCESSX_MAX_DESCRIPTORS];
+    const char *cur_path = NULL;
+    KernelFiles *files = task->process->files;
+    for (size_t i = 0; i < count; ++i) {
+        DarwinAccessxDescriptor desc;
+        memcpy(&desc, buf + i * sizeof(desc), sizeof(desc));
+        if (desc.name_offset != 0) {
+            if (desc.name_offset < count * sizeof(desc) || desc.name_offset >= size ||
+                !memchr(buf + desc.name_offset, 0, size - desc.name_offset)) {
+                free(buf);
+                return -LINUX_EINVAL;
+            }
+            cur_path = (const char *)(buf + desc.name_offset);
+        }
+        if (!cur_path || !*cur_path) {
+            results[i] = darwin_abi_errno(LINUX_ENOENT);
+            continue;
+        }
+        KernelPath path;
+        KernelStat st = {0};
+        int err = kernel_path_resolve_stat(files, KERNEL_AT_FDCWD, cur_path, KERNEL_PATH_FOLLOW, &path, &st);
+        if (err) {
+            results[i] = darwin_abi_errno(-err);
+            continue;
+        }
+        if (!st.mode && path.mount->ops->stat)
+            err = path.mount->ops->stat(path.mount->fs, path.node, path.rest, 0, &st);
+        int rofs = path.mount && (path.mount->flags & KERNEL_MOUNT_READ_ONLY);
+        char canonical[DARWIN_PATH_MAX] = "";
+        int have_canon = !kernel_path_guest_name(&path, canonical, sizeof(canonical));
+        const char *mnt_prefix = path.mount ? path.mount->prefix : "/";
+        kernel_path_release(&path);
+        if (err) {
+            results[i] = darwin_abi_errno(-err);
+            continue;
+        }
+        uint32_t mode = st.mode;
+        int is_dir = (mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+        uint32_t rwx;
+        if (check_uid == 0) {
+            rwx = 4u | 2u | ((is_dir || (mode & 0111u)) ? 1u : 0u);
+        } else {
+            uint32_t shift = (check_uid == st.uid) ? 6u : ((cred->egid == st.gid) ? 3u : 0u);
+            rwx = (mode >> shift) & 7u;
+        }
+        uint32_t f = (uint32_t)desc.flags;
+        int want_r = (f & (DARWIN_R_OK | DARWIN_READ_OK)) != 0;
+        int want_w = (f & (DARWIN_W_OK | DARWIN_WRITE_OK | DARWIN_APPEND_OK | DARWIN_RMFILE_OK |
+                           DARWIN_WATTR_OK | DARWIN_WEXT_OK | DARWIN_WPERM_OK | DARWIN_DELETE_OK)) != 0;
+        int want_x = (f & (DARWIN_X_OK | DARWIN_EXECUTE_OK)) != 0;
+        int want_chown = (f & DARWIN_CHOWN_OK) != 0;
+        int denied = 0;
+        if (want_w && rofs) denied = LINUX_EROFS;
+        else if (want_chown && check_uid != 0) denied = LINUX_EPERM;
+        else if ((want_r && !(rwx & 4u)) || (want_w && !(rwx & 2u)) || (want_x && !(rwx & 1u)))
+            denied = LINUX_EACCES;
+        if (!denied && have_canon && (want_r || want_w)) {
+            const DarwinSandboxFile sfile = {.path = canonical, .mount_path = mnt_prefix, .mode = st.mode};
+            uint32_t op = want_w ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
+            int sb = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid, op, &sfile);
+            if (sb > 0) denied = LINUX_EPERM;
+            else if (sb < 0) denied = -sb;
+        }
+        results[i] = denied ? darwin_abi_errno(denied) : 0;
+    }
+    free(buf);
+    if (guest_copy_out(memory, results_va, results, count * sizeof(int32_t)))
+        return -LINUX_EFAULT;
     return 0;
 }
 
@@ -340,6 +490,7 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
     enum { HEADLESS = 1, GRAPHICS = 2, HAS_GRAPHICS_ACCESS = 0x10 };
     DarwinAbiState *state = &task->process->darwin;
     DarwinAuditInfo info = darwin_audit_info(task);
+    darwin_audit_sync_initial_flag(&info);
     if (!state->audit_graphics) {
         state->audit_graphics = HEADLESS;
         if (kernel_ptable_darwin_external_root(kernel_cred_table(task->process)) &&
@@ -368,6 +519,7 @@ static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint
         if (error) return error;
         if (query.session < 100000) return -LINUX_EINVAL;
         info.session = query.session;
+        darwin_audit_sync_initial_flag(&info);
         return guest_copy_out(memory, args[1], &info, sizeof(info));
     }
     case GET_SESSION_FLAGS:
@@ -447,55 +599,73 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         return guest_copy_out(memory, args[2], &status, sizeof(status));
     }
 
-    KernelDarwinEntitlements entitlements;
+    KernelDarwinEntitlements *entitlements = malloc(sizeof(*entitlements));
+    if (!entitlements) return -LINUX_ENOMEM;
     int names = operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID;
-    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements,
+    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, entitlements,
                                             names || operation == CS_OPS_CDHASH || operation == CS_OPS_PIDOFFSET
                                                 ? KERNEL_DARWIN_SIGNING_METADATA
                                                 : KERNEL_DARWIN_SIGNING_BLOBS);
     if (operation == CS_OPS_CDHASH) {
-        if (result) return result;
-        if (!entitlements.has_cdhash) return -LINUX_ENOEXEC;
-        if (args[3] < sizeof(entitlements.cdhash)) return -LINUX_ERANGE;
-        return guest_copy_out(memory, args[2], entitlements.cdhash, sizeof(entitlements.cdhash));
+        if (!result) {
+            if (!entitlements->has_cdhash) result = -LINUX_ENOEXEC;
+            else if (args[3] < sizeof(entitlements->cdhash)) result = -LINUX_ERANGE;
+            else result = guest_copy_out(memory, args[2], entitlements->cdhash, sizeof(entitlements->cdhash));
+        }
+        free(entitlements);
+        return result;
     }
     if (operation == CS_OPS_PIDOFFSET) {
-        if (result) return result;
-        uint64_t offset = 0;
-        if (args[3] < sizeof(offset)) return -LINUX_ERANGE;
-        return guest_copy_out(memory, args[2], &offset, sizeof(offset));
+        if (!result) {
+            uint64_t offset = 0;
+            if (args[3] < sizeof(offset)) result = -LINUX_ERANGE;
+            else result = guest_copy_out(memory, args[2], &offset, sizeof(offset));
+        }
+        free(entitlements);
+        return result;
     }
     if (names) {
-        if (result) return result;
-        const char *str = operation == CS_OPS_IDENTITY ? entitlements.identity : entitlements.team_id;
-        if (!str[0]) return operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
-        size_t id_len = strlen(str) + 1;
-        uint32_t total = (uint32_t)(8 + id_len);
-        uint32_t header[2] = {0, __builtin_bswap32(total)};
-        if (args[3] < sizeof(header)) return -LINUX_ERANGE;
-        if (args[3] < total) {
-            result = guest_copy_out(memory, args[2], header, sizeof(header));
-            return result ? result : -LINUX_ERANGE;
+        if (!result) {
+            const char *str = operation == CS_OPS_IDENTITY ? entitlements->identity : entitlements->team_id;
+            if (!str[0]) result = operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
+            else {
+                size_t id_len = strlen(str) + 1;
+                uint32_t total = (uint32_t)(8 + id_len);
+                uint32_t header[2] = {0, __builtin_bswap32(total)};
+                if (args[3] < sizeof(header)) result = -LINUX_ERANGE;
+                else if (args[3] < total) {
+                    result = guest_copy_out(memory, args[2], header, sizeof(header));
+                    if (!result) result = -LINUX_ERANGE;
+                } else {
+                    uint8_t buf[8 + sizeof(entitlements->identity)];
+                    memcpy(buf, header, sizeof(header));
+                    memcpy(buf + 8, str, id_len);
+                    result = guest_copy_out(memory, args[2], buf, total);
+                }
+            }
         }
-        uint8_t buf[8 + sizeof(entitlements.identity)];
-        memcpy(buf, header, sizeof(header));
-        memcpy(buf + 8, str, id_len);
-        return guest_copy_out(memory, args[2], buf, total);
+        free(entitlements);
+        return result;
     }
     if (result == -LINUX_EINVAL) {
         uint32_t empty[2] = {0, 0};
+        free(entitlements);
         if (args[3] < sizeof(empty)) return -LINUX_ERANGE;
         return guest_copy_out(memory, args[2], empty, sizeof(empty));
     }
-    if (result) return result;
-    const uint8_t *blob = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_bytes : entitlements.bytes;
-    uint32_t blob_size = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_size : entitlements.size;
-    uint32_t header[2] = {0, __builtin_bswap32(blob_size)};
-    if (args[3] < sizeof(header)) return -LINUX_ERANGE;
-    if (blob_size && args[3] >= blob_size)
-        return guest_copy_out(memory, args[2], blob, blob_size);
-    result = guest_copy_out(memory, args[2], header, sizeof(header));
-    return !result && blob_size ? -LINUX_ERANGE : result;
+    if (!result) {
+        const uint8_t *blob = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements->xml_bytes : entitlements->bytes;
+        uint32_t blob_size = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements->xml_size : entitlements->size;
+        uint32_t header[2] = {0, __builtin_bswap32(blob_size)};
+        if (args[3] < sizeof(header)) result = -LINUX_ERANGE;
+        else if (blob_size && args[3] >= blob_size) result = guest_copy_out(memory, args[2], blob, blob_size);
+        else {
+            result = guest_copy_out(memory, args[2], header, sizeof(header));
+            if (!result && blob_size) result = -LINUX_ERANGE;
+        }
+    }
+    free(entitlements);
+    return result;
 }
 
 static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
@@ -782,17 +952,31 @@ void kernel_darwin_abi_lock(KernelProcess *process) {
     if (kernel_current && kernel_current->process == process) kernel_current->darwin.abi_lock_held = 1;
 }
 
+static inline void darwin_abi_unlock_raw(KernelProcess *process, DarwinAbiState *state) {
+    if (state->workqueue.opened &&
+        atomic_load_explicit(&state->workqueue.signal_pending_bits, memory_order_relaxed))
+        kernel_darwin_workqueue_flush_signals(process);
+    kernel_mutex_unlock(&state->abi_lock);
+    if (state->workqueue.opened) {
+        if (atomic_load_explicit(&state->workqueue.signal_pending_bits, memory_order_seq_cst) &&
+            kernel_mutex_trylock(&state->abi_lock)) {
+            kernel_darwin_workqueue_flush_signals(process);
+            kernel_mutex_unlock(&state->abi_lock);
+        }
+    }
+}
+
 void kernel_darwin_abi_unlock(KernelProcess *process) {
     DarwinAbiState *state = &process->darwin;
     if (kernel_current && kernel_current->process == process) kernel_current->darwin.abi_lock_held = 0;
-    if (state->abi_lock_ready) kernel_mutex_unlock(&state->abi_lock);
+    if (state->abi_lock_ready) darwin_abi_unlock_raw(process, state);
 }
 
 void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
     if (task->record.log) record_step(task, REC_BLOCK, 0);
     DarwinAbiState *state = &task->process->darwin;
     if (task->darwin.abi_lock_held && state->abi_lock_ready) {
-        kernel_mutex_unlock(&state->abi_lock);
+        darwin_abi_unlock_raw(task->process, state);
     }
     if (darwin && darwin->unlock_before_wait) darwin->unlock_before_wait();
 }
@@ -811,7 +995,7 @@ GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSysc
     int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
     if (relock) {
         task->darwin.abi_lock_held = 0;
-        kernel_mutex_unlock(&state->abi_lock);
+        darwin_abi_unlock_raw(task->process, state);
     }
     void *saved_regs = task->regs;
     GuestSyscall forwarded = *call;
@@ -1144,14 +1328,14 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         kernel_lock_release(task);
         break;
     case 277: // open_extended
-        result.value = darwin_open_extended(task, memory, args);
+        result.value = darwin_open_extended(task, darwin, memory, args);
         break;
     case 5: case 398:                          // open, open_nocancel
         call.args[3] = call.args[2];
         call.args[2] = call.args[1];
         call.args[1] = call.args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     case 441: // guarded_open_np
@@ -1171,7 +1355,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[0];
         call.args[2] = args[3];
         call.args[3] = number == 484 ? args[6] : args[4];
-        result.value = darwin_open(task, &call, guard, (unsigned)args[2]);
+        result.value = darwin_open(task, darwin, &call, guard, (unsigned)args[2]);
         break;
     }
     case 442: { // guarded_close_np
@@ -1262,7 +1446,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 463: case 464:                        // openat, openat_nocancel
         if ((int)call.args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     case 2: // fork
@@ -1387,12 +1571,19 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 20: call.number = 172; break;         // getpid
     case 24: call.number = 174; break;         // getuid
     case 25: call.number = 175; break;         // geteuid
-    case 33: // access
-        call.args[2] = call.args[1];
-        call.args[1] = call.args[0];
+    case 33: { // access
+        uint64_t mode = 0;
+        int mode_err = darwin_translate_access_mode(task, args[1], 0, &mode);
+        if (mode_err) {
+            result.value = mode_err;
+            break;
+        }
+        call.args[2] = mode;
+        call.args[1] = args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 48;
         break;
+    }
     case 34: result.value = darwin_chflags_at(task, KERNEL_AT_FDCWD, args[0], (uint32_t)args[1], 0); break;
     case 35: result.value = darwin_fchflags(task, (int)args[0], (uint32_t)args[1]); break;
     case 37: { // kill
@@ -1511,6 +1702,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 82: call.number = 154; break;         // setpgid
     case 151: call.number = 155; break;        // getpgid
     case 117: call.number = 165; break;        // getrusage
+    case 284: result.value = darwin_access_extended(task, memory, args); break;
     case 285: case 286: result.value = darwin_thread_ids(task, number == 285, args); break;
     case 310: call.number = 156; break;        // getsid
     case 187: call.number = 83; break;         // fdatasync
@@ -1527,7 +1719,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         uint64_t lflags = 0;
         if (args[3] & 0x10) lflags |= 0x200; // AT_EACCESS
         if (args[3] & 0x20) lflags |= 0x100; // AT_SYMLINK_NOFOLLOW
-        call = (GuestSyscall){.number = 439, .args = {(uint64_t)(int64_t)fd, args[1], args[2], lflags}};
+        uint64_t mode = 0;
+        int mode_err = darwin_translate_access_mode(task, args[2], (args[3] & 0x10) != 0, &mode);
+        if (mode_err) {
+            result.value = mode_err;
+            break;
+        }
+        call = (GuestSyscall){.number = 439, .args = {(uint64_t)(int64_t)fd, args[1], mode, lflags}};
         break;
     }
     case 473: { // readlinkat
@@ -1582,7 +1780,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             GuestFdTable *files = kernel_process_fds(task->process);
             const GuestFileDescription *source = guest_fd_file(files, (int)args[0]);
             if (source && !(guest_file_guard_flags(source) & GUEST_FD_GUARD_DUP) &&
-                (!files->soft_limit || args[1] < (uint64_t)files->soft_limit))
+                args[1] < (uint64_t)guest_fd_soft_limit(files))
                 darwin_kevent_detach(task, (int)args[1], NULL);
             call.args[2] = 0;
             call.number = 24;                // dup3
@@ -1774,7 +1972,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[0];
         call.args[2] = args[1];
         call.args[3] = args[4];
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     }
@@ -1786,7 +1984,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[1];
         call.args[2] = args[2];
         call.args[3] = args[5];
-        result.value = darwin_open(task, &call, 0, 0);
+        result.value = darwin_open(task, darwin, &call, 0, 0);
         call.number = 0;
         break;
     }
@@ -1987,26 +2185,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 358: result.value = darwin_set_audit_info(task, args[0], args[1]); break;
     case 331: result.value = 0; break; // __disable_threadsignal
     case 334: case 423: result.value = darwin_semwait_signal(darwin, state, args); break;
-    case 427: { // fsgetpath(buf, bufsize, fsid, objid)
-        if (!darwin->fsgetpath) {
-            result.value = -LINUX_ENOSYS;
-        } else if (!args[0] || !args[1] || !args[2]) {
-            result.value = -LINUX_EINVAL;
-        } else {
-            int32_t fsid[2] = {0, 0};
-            if (guest_copy_in(memory, args[2], fsid, sizeof(fsid))) {
-                result.value = -LINUX_EFAULT;
-            } else {
-                size_t cap = args[1] > 4096 ? 4096 : (size_t)args[1];
-                char path_buf[4096];
-                int64_t n = darwin->fsgetpath(fsid[0], fsid[1], args[3], path_buf, cap);
-                if (n < 0) result.value = n;
-                else if (guest_copy_out(memory, args[0], path_buf, (size_t)n)) result.value = -LINUX_EFAULT;
-                else result.value = n;
-            }
-        }
-        break;
-    }
+    case 427: result.value = darwin_fsgetpath(task, darwin, args); break;
     case 428: // audit_session_self
         result.value = DARWIN_MACH_PORT_NULL;
         if (state->audit_refs < UINT16_MAX) {
@@ -2025,6 +2204,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             } else {
                 DarwinAuditInfo info = darwin_audit_info(task);
                 info.session = ap->watch_pid;
+                darwin_audit_sync_initial_flag(&info);
                 task->process->darwin_audit = info;
                 result.value = info.session;
             }
@@ -2260,7 +2440,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     if (psynch_locked) kernel_mutex_unlock(&state->psynch_lock);
     if (locked) {
         task->darwin.abi_lock_held = 0;
-        kernel_mutex_unlock(&state->abi_lock);
+        darwin_abi_unlock_raw(task->process, state);
     }
     return result;
 }
@@ -2390,6 +2570,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->cfprefsd = NULL;
     state->pasteboard = NULL;
     state->trustd = NULL;
+    state->opened_paths = NULL;
     darwin_restore_registered(state, state->channels, handles, reused_page0);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
@@ -2407,6 +2588,40 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->gpu_lock_ready = 1;
     kernel_mutex_init(&state->psynch_lock);
     state->psynch_lock_ready = 1;
+}
+
+void kernel_darwin_thread_forked(DarwinAbiThread *thread) {
+    // XNU's fork_create_child: no inherited workqueue or workloop binding, thread port (so that
+    // thread_self_trap yields DARWIN_THREAD_SELF), special reply port, voucher or credentials.
+    thread->stack_bottom = 0;
+    thread->pthread = 0;
+    thread->workloop = 0;
+    thread->self_port = 0;
+    thread->special_reply_port = 0;
+    thread->priority = 0;
+    thread->voucher = 0;
+    thread->restart_pending = 0;
+    thread->event_manager = 0;
+    thread->abi_lock_held = 0;
+    thread->has_thread_ids = 0;
+    memset(&thread->thread_cred, 0, sizeof(thread->thread_cred));
+    thread->cancel_state = 0;
+    thread->suspend_count = 0;
+    thread->suspend_blocker = NULL;
+    thread->receipt_pos = 0;
+    thread->kevent_fault_pos = 0;
+}
+
+void kernel_darwin_relay_task(KernelTask *holder, KernelProcess *process) {
+    *holder = (KernelTask){.process = process, .darwin.abi_lock_held = 1};
+    holder->work = &holder->own_work;
+    for (KernelTask *t = process->tasks; t; t = t->next_task) {
+        if (!t->has_cred) continue;
+        holder->cred = t->cred;
+        holder->has_cred = 1;
+        holder->secure_exec = t->secure_exec;
+        break;
+    }
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
@@ -2470,6 +2685,9 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
     state->pasteboard = NULL;
     darwin_trustd_destroy(state->trustd);
     state->trustd = NULL;
+    darwin_windowserver_release(&state->windowserver);
+    darwin_opened_paths_destroy(state->opened_paths);
+    state->opened_paths = NULL;
 }
 
 // A dedicated worker is about to _exit. Finish cross-process notifications and release

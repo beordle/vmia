@@ -1,5 +1,6 @@
 #include "core/task/program.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
@@ -69,10 +70,10 @@ static void darwin_ensure_default_ca_env(KernelFiles *files, KernelExec *exec) {
     exec->envc += 1;
 }
 
-int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
+int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     const KernelFileBytes *bytes = &program->exec.contents;
     if (!darwin_macho_candidate(bytes->data, bytes->size))
-        return kernel_program_prepare(files, GUEST_AARCH64, program);
+        return kernel_program_prepare(files, machine, program);
 
     int error = darwin_macho_plan(bytes->data, bytes->size, DARWIN_MH_EXECUTE, &program->image,
                                  &program->darwin_executable);
@@ -82,6 +83,7 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
         if (!error) error = darwin_macho_plan(loader->data, loader->size, DARWIN_MH_DYLINKER, &program->interpreter, NULL);
     }
     if (!error) {
+        program->machine = program->image.machine = GUEST_AARCH64;
         program->darwin_macho = 1;
         darwin_ensure_default_ca_env(files, &program->exec);
     }
@@ -97,7 +99,8 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     uint16_t version = 3;
     uint16_t cache_line = 64;
     uint8_t page_shift = (uint8_t)(page_size == 16384 ? 14 : 12);
-    uint64_t mem_size = UINT64_C(4) * 1024 * 1024 * 1024;
+    uint64_t mem_size = (uint64_t)KERNEL_RAM_KB * 1024;
+    const uint8_t cpus = (uint8_t)kernel_online_cpus(); // 64 at most
     uint32_t cpufamily = 0x1b588bb3u; // CPUFAMILY_ARM_FIRESTORM_ICESTORM
     memcpy(page + 0x010, &caps64, sizeof(caps64));         // _COMM_PAGE_CPU_CAPABILITIES64
     memcpy(page + 0x01e, &version, sizeof(version));       // _COMM_PAGE_VERSION
@@ -105,9 +108,9 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     page[0x024] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_32
     page[0x025] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_64
     memcpy(page + 0x026, &cache_line, sizeof(cache_line)); // _COMM_PAGE_CACHE_LINESIZE
-    page[0x034] = 4;                                       // _COMM_PAGE_ACTIVE_CPUS
-    page[0x035] = 4;                                       // _COMM_PAGE_PHYSICAL_CPUS
-    page[0x036] = 4;                                       // _COMM_PAGE_LOGICAL_CPUS
+    page[0x034] = cpus;                                    // _COMM_PAGE_ACTIVE_CPUS
+    page[0x035] = cpus;                                    // _COMM_PAGE_PHYSICAL_CPUS
+    page[0x036] = cpus;                                    // _COMM_PAGE_LOGICAL_CPUS
     page[0x037] = page_shift;                              // _COMM_PAGE_KERNEL_PAGE_SHIFT
     memcpy(page + 0x038, &mem_size, sizeof(mem_size));     // _COMM_PAGE_MEMORY_SIZE
     memcpy(page + 0x080, &cpufamily, sizeof(cpufamily));   // _COMM_PAGE_CPUFAMILY
@@ -122,15 +125,13 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
                                    KernelProcessTable *ptable, KernelWake *wake,
                                    int start_client) {
     if (!process) return -LINUX_EINVAL;
-    static GuestAbi darwin_arm64_abi;
-    static const GuestAbi *base_arm64_abi = NULL;
-    if (is_macho && process->abi && process->abi != &darwin_arm64_abi) {
-        base_arm64_abi = process->abi;
-        darwin_arm64_abi = *process->abi;
-        darwin_arm64_abi.signal_frame_push = kernel_darwin_signal_frame;
-        process->abi = &darwin_arm64_abi;
-    } else if (!is_macho && process->abi == &darwin_arm64_abi && base_arm64_abi) {
-        process->abi = base_arm64_abi;
+    if (is_macho && process->abi && process->abi != &process->darwin_abi) {
+        process->linux_abi = process->abi;
+        process->darwin_abi = *process->abi;
+        process->darwin_abi.signal_frame_push = kernel_darwin_signal_frame;
+        process->abi = &process->darwin_abi;
+    } else if (!is_macho && process->abi == &process->darwin_abi) {
+        process->abi = process->linux_abi;
     }
     kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
     if (main_task) {

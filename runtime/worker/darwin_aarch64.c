@@ -24,6 +24,7 @@
 #include "../abi/guest_abi.h"
 #include "arch/ir/emit_aarch64.h"
 #include "worker/cross_x86_64_elf.h"
+#include "worker/darwin_cross_engine.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
@@ -338,6 +339,8 @@ int darwin_worker_main(const WorkerStart *start) {
                                debug_option("wayland") != NULL, why, sizeof(why));
         if (!gui) return report(why);
     }
+    // An ARM program's engine, after an AArch64 one or from the start (refactor/58-aarch32.md, section 8).
+    if (!ir_jit_x86_64 && !hv_aarch64_selected()) fixed_native_set_successor(&darwin_cross_successor);
     if (ir_jit_x86_64)
         cross_x86_64_darwin_start_inprocess(&execution.inprocess);
     else if (hv_aarch64_selected())

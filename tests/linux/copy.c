@@ -138,7 +138,7 @@ static void pipe_read_whole(void) {
 // bytes from the source meanwhile (Linux's link_pipe holds both pipes). A writer and a reader of
 // the source are other processes.
 static void tee_beside_reader(void) {
-    enum { TOTAL = 4 << 20, WAY = 251 };
+    enum { TOTAL = 16 << 20, WAY = 251 };
     int a[2], b[2];
     if (pipe(a) || pipe(b)) return;
     fcntl(a[0], F_SETPIPE_SZ, 1 << 20);

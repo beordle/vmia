@@ -107,6 +107,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `--user UID[:GID]`、`--allow-setuid` | guest 的身份 | `ELFRUN_USER`、`ELFRUN_ALLOW_SETUID`、`ELFRUN_FAKEROOT` |
 | `--platform linux/amd64\|linux/arm64` | guest 的架构，宿主支持两种时选择 | macOS `--platform` |
 | `--cpu BASELINE`、`--insn-policy POLICY` | guest 看到的 CPU | `ELFRUN_CPU`、`ELFRUN_INSN_POLICY`、Windows 同名选项 |
+| `--isa aarch64` | x86-64 进程可以经 `/dev/vmia-isa` 在自己的线程上执行 AArch64 代码（60-native-bridge.md）；只有 `vmia run` 收，只有 x86-64 Linux 宿主有（`RunHost.isa_aarch64`），别的宿主拒绝；默认没有这个设备 | 新增 |
 | `--egress SETTING`、`--dns RULES` | 网络出口和 DNS（WebAssembly 上还有 `wss://` 的 Wisp 中继，40-wisp.md） | `ELFRUN_EGRESS`、`ELFRUN_DNS`、`VMIA_PROXY` |
 | `-p [ADDR:]HOST:GUEST[/tcp\|/udp]` | 发布端口 | `ELFRUN_PUBLISH` |
 | `--gui`、`--audio`、`--serial HOST GUEST` | 显示、音频、串口 | macOS `--gui`，Windows `--audio`、`--serial`；`--serial` 三个宿主都有，各宿主的做法见 `runtime/README.md` 的 "Host serial ports" |
@@ -226,6 +227,8 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 | macOS | `vmia run` 进程的控制线程收下请求和三个标准流，写一条新的启动记录（`launch.c` 的 `exec_command`、`member_record`），经 supervisor 的 `START` 起一个成员，一条线程等它结束后写 `CONTROL_EXITED`（第 7 节"进度"第 4 步） | 只编译过 |
 | Windows ARM64 | 与 x64 是同一个 worker（`host/win32/guest.c`，06-hosts.md 6.5），走同一条路：第一个 worker 预留 pid、起干净 worker（`spawn_outside`）。低地址窗口下 fork 拒绝，exec 起的新 worker 不受此限 | 只链接过（检查 D），没有运行过 |
 | 单进程宿主（iOS、wasm） | 实例自己的调度器里多一个任务 | 还没有 |
+
+**标准流只属于这条命令。** 第一个进程的控制线程办命令时，手里有客户端的连接和三个标准流，都是宿主描述符；guest 的 fork 是宿主的 fork，那一刻别的线程 fork 出的子进程会连它们一起继承，而且 worker 的 fork 不经过 exec，close-on-exec 管不到。子进程活多久，调用者的管道就多久读不到结尾（安卓的 init 起服务时就会这样）。所以这些描述符登记在 `PosixControlCommand` 里（`host/posix/control.h`）：在一把锁下收进来、在同一把锁下关掉，fork 前后也拿这把锁，子进程关掉登记着的全部描述符。check L 的 `exec-fork`：第一个进程不停 fork 出长寿的子进程，同时跑 40 次 `vmia exec`，每次的输出管道都要读到结尾。macOS 用同一个结构，只编译过。
 
 **为什么不是 broker 来 fork。** Linux 上 worker 的状态（挂载表、引擎、翻译缓存的映射）靠 fork 继承，broker 没有这些；zygote 本来就是为 `vfork`+`execve` 从第一个进程的状态里 fork 新成员的，exec 只是它的第二种请求，不需要新的进程角色。
 

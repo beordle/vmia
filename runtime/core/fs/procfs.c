@@ -1359,10 +1359,18 @@ static int process_entry(const Target *target, const char *name) {
     return -1;
 }
 
+// Whether the thread ended and is not reaped: its process did, or it is a group's first thread
+// that exited before the others, a zombie on Linux until they have.
+static int thread_ended(const Target *target) {
+    const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
+    return task->state == KERNEL_PID_ZOMBIE || process->state == KERNEL_PID_ZOMBIE ||
+           (process->leader_exited && task->id == process->id);
+}
+
 static char state_of(const Target *target, const char **name) {
+    if (thread_ended(target)) return *name = "zombie", 'Z';
     uint8_t state = target->view.process.state == KERNEL_PID_RUNNING ? target->view.task.state
                                                                      : target->view.process.state;
-    if (state == KERNEL_PID_ZOMBIE) return *name = "zombie", 'Z';
     if (state == KERNEL_PID_STOPPED) return *name = "stopped", 'T';
     // As the thread published it (kernel_task_sleeping): /proc/PID shows the process's first
     // thread, as Linux shows its group leader's.
@@ -1713,12 +1721,9 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     case FILE_SYSCALL: {
         // As Linux's proc_pid_syscall: "running" for a thread that runs; for one that sleeps, the
         // call it published (kernel_task_sleeping), "-1 SP PC" outside a call; "-1 0x0 0x0" for a
-        // zombie, whose stack Linux has let go of (collect_syscall): a group's first thread that
-        // exited before the others is one.
+        // zombie, whose stack Linux has let go of (collect_syscall).
         const KernelPidSleepCall *call = &target->view.call;
-        int ended_first = target->view.process.leader_exited && target->view.task.id == target->view.process.id;
-        if (target->view.task.state == KERNEL_PID_ZOMBIE || target->view.process.state == KERNEL_PID_ZOMBIE ||
-            ended_first)
+        if (thread_ended(target))
             snprintf(line, sizeof(line), "-1 0x0 0x0\n");
         else if (!atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire))
             snprintf(line, sizeof(line), "running\n");
@@ -3503,11 +3508,24 @@ static int procfs_describe_file(void *mount_fs, const GuestFdResource *file, cha
 // Permission, Linux's proc_sys_permission: a user namespace's limits are writable by whoever has
 // CAP_SYS_RESOURCE in the namespace it is in (kernel/ucount.c, set_permissions), whatever its uid,
 // and readable by all; every other file is decided from its mode.
+// A process's own fd directory (/proc/PID/fd, /proc/PID/task/TID/fd, PID its own) is open to it
+// whatever its mode, as Linux's proc_fd_permission: one that changed uid and so is not dumpable
+// still reads its descriptors' links there.
 static int procfs_access(void *instance, KernelFsNode dir, const char *relative, int nofollow, unsigned mode) {
     (void)nofollow;
     KernelProcFs *fs = instance;
     char path[KERNEL_PATH_MAX];
     if (dir.aux || kernel_generated_path(dir, relative, path, sizeof(path))) return KERNEL_FS_ACCESS_BY_MODE;
+    size_t length = strlen(path);
+    if (length >= 3 && !strcmp(path + length - 3, "/fd")) {
+        Target target;
+        if (process_target(kernel_procfs_process(instance), kernel_procfs_options(instance), path, 1, &target) == 1 &&
+            target.own &&
+            !strcmp(target.sub, "fd"))
+            return 0;
+        return KERNEL_FS_ACCESS_BY_MODE;
+    }
+    mode &= ~(unsigned)KERNEL_ACCESS_LOOKUP;
     if (!user_namespace_limits(fs) || strcmp(path, MAX_USER_NAMESPACES)) return KERNEL_FS_ACCESS_BY_MODE;
     unsigned granted = KERNEL_ACCESS_READ;
     if (kernel_cred_effective_cap(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE)) granted |= KERNEL_ACCESS_WRITE;

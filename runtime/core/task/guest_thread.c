@@ -47,6 +47,22 @@ static void end_killed_vfork(const KernelThreadHost *host, KernelTask *task, Gue
     kernel_signal_park(task, regs); // stopped for, as any of its signals
 }
 
+// A call ended the thread or the process (`result`.exited), and its locks are let go of: the host
+// ends what it ended. Returns when it ended nothing.
+static void end_exited(const KernelThreadHost *host, KernelTask *task, GuestSyscallResult result) {
+    if (result.exited == GUEST_EXIT_PROCESS && kernel_thread_ends_alone(host, task->process)) {
+        // exit_group of a guest process that ends alone: its other threads end as they reach the
+        // kernel, and this one now.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        kernel_process_end_request(task->process, (int32_t)(((uint32_t)result.value & 0xff) << 8));
+        kernel_process_end_apply(task->process);
+        kernel_lock_release(task);
+        host->thread_exit(task, (int)result.value);
+    }
+    if (result.exited == GUEST_EXIT_PROCESS) host->process_exit(task, (int)result.value);
+    if (result.exited == GUEST_EXIT_THREAD) host->thread_exit(task, (int)result.value);
+}
+
 void kernel_thread_syscall_end(const KernelThreadHost *host, KernelTask *task, const GuestSyscall *call,
                                GuestSyscallResult result) {
     // A vfork child's exit: it ends under every lock, and the thread is the parent's again, its
@@ -74,17 +90,13 @@ void kernel_thread_syscall_end(const KernelThreadHost *host, KernelTask *task, c
         if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS && kernel_thread_ends_alone(host, task->process)) {
-        // exit_group of a guest process that ends alone: its other threads end as they reach the
-        // kernel, and this one now.
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        kernel_process_end_request(task->process, (int32_t)(((uint32_t)result.value & 0xff) << 8));
-        kernel_process_end_apply(task->process);
-        kernel_lock_release(task);
-        host->thread_exit(task, (int)result.value);
-    }
-    if (result.exited == GUEST_EXIT_PROCESS) host->process_exit(task, (int)result.value);
-    if (result.exited == GUEST_EXIT_THREAD) host->thread_exit(task, (int)result.value);
+    end_exited(host, task, result);
+}
+
+void kernel_thread_syscall_end_bare(const KernelThreadHost *host, KernelTask *task, GuestSyscallResult result) {
+    if (!result.exited && task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+    kernel_lock_release(task);
+    end_exited(host, task, result);
 }
 
 void kernel_thread_safe_point(const KernelThreadHost *host, KernelTask *task, GuestContext *regs,

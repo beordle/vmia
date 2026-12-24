@@ -42,6 +42,16 @@ static inline int a64_host_has_crypto(void) {
 #endif
 }
 
+static inline int a64_host_has_sha2(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 1;
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static inline int a64_host_has_crc32(void) {
 #if defined(__APPLE__) && defined(__aarch64__)
     return 1;
@@ -53,10 +63,6 @@ static inline int a64_host_has_crc32(void) {
 }
 
 // ---- Runtime C helpers (called from JIT code via BLR) ---------------------------------------
-
-static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
-    memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
-}
 
 static uint32_t g_a64_unaligned_atomic_lock;
 
@@ -160,31 +166,11 @@ static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_o
 
 static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values,
                        int fault, uint64_t addr, int write, IrExit *exit) {
-    uint32_t op_idx = (uint32_t)(op - b->ops);
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_FAULT;
-    exit->fault = (uint8_t)fault;
-    exit->write = (uint8_t)(write != 0);
-    exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = addr;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_fault(b, op, state, values, fault, addr, write, exit);
 }
 
 static void ir_a64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
-    const IrOp *op = &b->ops[op_idx];
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_TRAP;
-    exit->trap = op->aux;
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = op->imm;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_trap(b, op_idx, state, exit, values);
 }
 
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in x0..x5).
@@ -253,37 +239,7 @@ static int ir_a64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMe
 }
 
 static void ir_a64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
-    const IrTerm *t = &b->term;
-    memset(exit, 0, sizeof(*exit));
-    exit->insn = t->insn;
-    switch (t->kind) {
-    case IR_TERM_JUMP:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_BRANCH:
-        exit->kind = IR_EXIT_JUMP;
-        exit->pc = aux_val ? t->pc : t->pc_false;
-        break;
-    case IR_TERM_JUMP_IND:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = aux_val;
-        break;
-    case IR_TERM_SYSCALL:
-        exit->kind = IR_EXIT_SYSCALL;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_TRAP:
-    default:
-        exit->kind = IR_EXIT_TRAP;
-        exit->trap = t->trap;
-        exit->pc = t->pc;
-        exit->info = t->info;
-        break;
-    }
-    set_state_pc(b, state, exit->pc);
+    ir_jit_exit_term(b, state, exit, aux_val);
 }
 
 static IrV128 val_get_v128(const uint64_t *values, IrValue v) {
@@ -627,7 +583,7 @@ static int a64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_UDIV: case IR_UREM: case IR_SDIV: case IR_SREM:
     case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
     case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN: case IR_NOT:
-    case IR_EQ: case IR_NE:
+    case IR_EQ: case IR_NE: case IR_ADDV: case IR_SUBV:
     case IR_SELECT:
     case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT:
     case IR_FEQ: case IR_FLT: case IR_FLE:
@@ -692,6 +648,20 @@ static int a64_call_is_pure_inline_simd(const IrBlock *block, const IrOp *op,
     IrSimdCall sc;
     if (!block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    if (sc.op == IR_SIMD_SHA256) {
+        if (!a64_host_has_sha2() || sc.sha_kind > IR_SHA256_SU1) return 0;
+        const uint32_t slots[3] = {sc.dst, sc.lhs, sc.src};
+        for (unsigned k = 0; k < 3u; ++k) {
+            if ((slots[k] & 15u) != 0 || (slots[k] >> 4) > 0xfffu) return 0;
+            for (unsigned p = 0; p < npinned; ++p)
+                if (slots[k] < pin_off[p] + 8u && slots[k] + 16u > pin_off[p]) return 0;
+            for (unsigned p = 0; p < nvpinned; ++p)
+                if (slots[k] < vpin_off[p] + 16u && slots[k] + 16u > vpin_off[p] && slots[k] != vpin_off[p])
+                    return 0;
+        }
+        return 1;
+    }
+    if (ir_simd_call_extended(&sc)) return 0;
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
     for (unsigned p = 0; p < npinned; ++p) {
@@ -1520,14 +1490,41 @@ static int emit_a64_try_simd_call(EmitState *st, const IrBlock *block, uint32_t 
         block->ops[op->a].op != IR_CONST || block->ops[op->b].op != IR_CONST || block->ops[op->c].op != IR_CONST ||
         !block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    A64Buf *b = &st->buf;
+    IrType ty = (IrType)op->ty;
+
+    // SHA-256 (IR_SIMD_SHA256): the host's own instruction, which is the guest's; v0..v2 only.
+    if (sc.op == IR_SIMD_SHA256) {
+        const uint32_t slots[3] = {sc.dst, sc.lhs, sc.src};
+        if (!a64_host_has_sha2() || sc.sha_kind > IR_SHA256_SU1) return 0;
+        for (unsigned k = 0; k < 3u; ++k)
+            if ((slots[k] & 15u) != 0 || (slots[k] >> 4) > 0xfffu || has_partial_pin_overlap(st, slots[k], 16u) ||
+                has_partial_vpin_overlap(st, slots[k], 16u))
+                return 0;
+        emit_a64_simd_load_q(st, b, 0, sc.dst);
+        emit_a64_simd_load_q(st, b, 1, sc.lhs);
+        if (sc.sha_kind == IR_SHA256_SU0) {
+            a64_vsha256su0(b, 0, 1);
+        } else {
+            emit_a64_simd_load_q(st, b, 2, sc.src);
+            if (sc.sha_kind == IR_SHA256_HASH) a64_vsha256h(b, 0, 1, 2);
+            else if (sc.sha_kind == IR_SHA256_HASH2) a64_vsha256h2(b, 0, 1, 2);
+            else a64_vsha256su1(b, 0, 1, 2);
+        }
+        emit_a64_simd_store_q(st, b, 0, sc.dst);
+        if (ty != IR_VOID) {
+            a64_mov_imm64(b, 9, 0);
+            emit_store_val_st(st, 9, op_idx);
+        }
+        return 1;
+    }
+
+    if (ir_simd_call_extended(&sc)) return 0; // the AArch64 front end's forms: not here yet
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
     if (has_partial_pin_overlap(st, sc.dst, 16u) || has_partial_pin_overlap(st, sc.src, 16u) ||
         has_partial_vpin_overlap(st, sc.dst, 16u) || has_partial_vpin_overlap(st, sc.src, 16u))
         return 0;
-
-    A64Buf *b = &st->buf;
-    IrType ty = (IrType)op->ty;
 
     if (sc.op == IR_SIMD_CRC32) {
         if (!a64_host_has_crc32() || sc.blend_shift > 3u || ((sc.src + 8u) >> 2) > 0xfffu ||
@@ -2812,6 +2809,18 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 else cond = A64_LS;
             }
             a64_cset(b, 0, dst, cond);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_ADDV:
+        case IR_SUBV: { // the host's own V of CMN or CMP at the operands' width
+            unsigned dst = a64_dst_gpr(&st, i, 9u);
+            unsigned ra = a64_src_gpr(&st, op->a, 9u);
+            unsigned rb = a64_src_gpr(&st, op->b, 10u);
+            if (op->op == IR_ADDV) a64_adds_reg(b, sty == IR_I64, A64_ZR, ra, rb);
+            else a64_subs_reg(b, sty == IR_I64, A64_ZR, ra, rb);
+            a64_cset(b, 0, dst, A64_VS);
             emit_store_val(b, dst, i);
             break;
         }

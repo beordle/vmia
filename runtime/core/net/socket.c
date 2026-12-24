@@ -123,12 +123,15 @@ uintptr_t guest_socket_handle(GuestFdResource resource) {
     return tcp_sync_transport(socket) ? (uintptr_t)BAD_SOCKET : (uintptr_t)socket->handle;
 }
 
+// A description's lock is a member's word (core/instance/process_table.h): its holder pins and exports
+// the socket, which asks the broker, and only a process that has the socket open takes it, which the
+// broker's never has.
 static void socket_state_lock(const SocketObject *socket) {
-    if (socket->status) kernel_ptable_lock_word(socket->description_objects->processes, &socket->status->lock);
+    if (socket->status) kernel_ptable_lock_member_word(socket->description_objects->processes, &socket->status->lock);
 }
 
 static void socket_state_unlock(const SocketObject *socket) {
-    if (socket->status) kernel_ptable_unlock_word(&socket->status->lock);
+    if (socket->status) kernel_ptable_unlock_member_word(&socket->status->lock);
 }
 
 int64_t guest_socket_export_native(GuestFdResource resource) {
@@ -487,7 +490,7 @@ static uint32_t udp_readiness(SocketObject *socket, uintptr_t native, uint32_t r
         // The relay already holds its source list lock. Try the description lock without
         // waiting because an I/O holder may be refreshing readiness from inside that lock.
         int acquired = !locked && socket->status &&
-                       kernel_ptable_try_lock_word(socket->description_objects->processes, &socket->status->lock);
+                       kernel_ptable_try_lock_member_word(socket->description_objects->processes, &socket->status->lock);
         int take_error = (locked || acquired) && !atomic_load(&socket->state->udp_error);
         int error = kernel_host_net.udp_poll(native, &ready, take_error);
         if (error) udp_latch_error(socket, error);

@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <dispatch/dispatch.h>
+#import <fcntl.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <stddef.h>
@@ -84,9 +85,25 @@ static void vmia_sfb_log(const char *fmt, ...) {
     fclose(f);
 }
 
+static void vmia_uncaught_exception(NSException *e) {
+    vmia_sfb_log("VMIASimFramebuffer: UNCAUGHT NSException: %s: %s\n%s\n",
+                 e.name ? e.name.UTF8String : "(null)",
+                 e.reason ? e.reason.UTF8String : "(null)",
+                 e.callStackSymbols ? e.callStackSymbols.description.UTF8String : "(no stack)");
+}
+
 __attribute__((constructor))
 static void vmia_sfb_ctor(void) {
+    const char *log_root = getenv("SIMULATOR_LOG_ROOT");
+    char errpath[512];
+    snprintf(errpath, sizeof(errpath), "%s/bb_stderr.log", (log_root && *log_root) ? log_root : "/tmp");
+    int efd = open(errpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (efd >= 0) {
+        dup2(efd, 2);
+        if (efd > 2) close(efd);
+    }
     vmia_sfb_log("VMIASimFramebuffer: loaded in pid=%d\n", (int)getpid());
+    NSSetUncaughtExceptionHandler(vmia_uncaught_exception);
 }
 
 static io_connect_t vmia_fb_connect(void) {
@@ -190,6 +207,42 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
             }
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
             present_sid = ks;
+            static size_t s_last_nonblack = (size_t)-1;
+            size_t nonblack = 0;
+            for (uint32_t yy = 0; yy < g_scanout_h; ++yy) {
+                const uint8_t *sr = g_scanout_pixels + (size_t)yy * g_scanout_bpr;
+                for (uint32_t xx = 0; xx < g_scanout_w; ++xx) {
+                    if (sr[xx * 4u + 0u] || sr[xx * 4u + 1u] || sr[xx * 4u + 2u]) ++nonblack;
+                }
+            }
+            if (g_presented_frames < 5 || nonblack != s_last_nonblack || (g_presented_frames % 30) == 0) {
+                s_last_nonblack = nonblack;
+                const char *log_root = getenv("SIMULATOR_LOG_ROOT");
+                char fpath[512], ftmppath[520];
+                snprintf(fpath, sizeof(fpath), "%s/frame.ppm", (log_root && *log_root) ? log_root : "/tmp");
+                snprintf(ftmppath, sizeof(ftmppath), "%s.tmp", fpath);
+                FILE *pf = fopen(ftmppath, "wb");
+                if (pf) {
+                    fprintf(pf, "P6\n%u %u\n255\n", g_scanout_w, g_scanout_h);
+                    uint8_t *row = (uint8_t *)malloc((size_t)g_scanout_w * 3u);
+                    if (row) {
+                        for (uint32_t yy = 0; yy < g_scanout_h; ++yy) {
+                            const uint8_t *sr = g_scanout_pixels + (size_t)yy * g_scanout_bpr;
+                            for (uint32_t xx = 0; xx < g_scanout_w; ++xx) {
+                                row[xx * 3u + 0u] = sr[xx * 4u + 2u];
+                                row[xx * 3u + 1u] = sr[xx * 4u + 1u];
+                                row[xx * 3u + 2u] = sr[xx * 4u + 0u];
+                            }
+                            fwrite(row, 1, (size_t)g_scanout_w * 3u, pf);
+                        }
+                        free(row);
+                    }
+                    fclose(pf);
+                    rename(ftmppath, fpath);
+                    vmia_sfb_log("VMIASimFramebuffer: dumped %s (frame=%llu %ux%u nonblack=%zu)\n",
+                                 fpath, (unsigned long long)(g_presented_frames + 1), g_scanout_w, g_scanout_h, nonblack);
+                }
+            }
         }
     }
     kern_return_t kr_begin = -1, kr_end = -1;

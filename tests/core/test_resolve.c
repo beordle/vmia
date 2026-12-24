@@ -606,6 +606,8 @@ static int deny_access(void *fs, KernelFsNode dir, const char *name, int nofollo
     (void)fs;
     (void)dir;
     (void)nofollow;
+    // The walk asks for search permission in each directory too (KERNEL_ACCESS_LOOKUP): the mode decides.
+    if (mode & KERNEL_ACCESS_LOOKUP) return KERNEL_FS_ACCESS_BY_MODE;
     CHECK_EQ(mode, R_OK_);
     CHECK(!strcmp(name, "conf"));
     return -LINUX_EACCES;

@@ -1,0 +1,22 @@
+# How the AArch64 dynamic linker finds libraries in an x86-64 Android process that the native bridge
+# started it in (runtime/refactor/60-native-bridge.md, section 5.8). It reads this file by its own
+# name for its instruction set, before the image's ld.config, whose libraries are x86-64.
+dir.bridge = /system/lib64/arm64
+
+[bridge]
+additional.namespaces = runtime
+
+# The bridge asks for it by name for libnativeloader, which links an app's namespace to it.
+namespace.default.isolated = false
+namespace.default.visible = true
+namespace.default.search.paths = /system/lib64/arm64
+namespace.default.links = runtime
+namespace.default.link.runtime.shared_libs = libicuuc.so:libicui18n.so:libandroidicu.so
+
+# libnativeloader links an app's namespace to this one for libicuuc.so and libicui18n.so, and to no
+# other for them.
+namespace.runtime.isolated = true
+namespace.runtime.visible = true
+namespace.runtime.search.paths = /system/lib64/arm64/runtime
+namespace.runtime.links = default
+namespace.runtime.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:libstdc++.so:libc++.so:liblog.so:libz.so

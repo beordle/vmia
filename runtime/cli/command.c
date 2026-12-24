@@ -42,6 +42,7 @@ const char vmia_usage[] =
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
     "  --engine auto|hv|shadow|ir-jit  execution engine (default: auto)\n"
+    "  --isa aarch64               x86-64 processes may run AArch64 code through /dev/vmia-isa\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -105,6 +106,7 @@ static const Option options[] = {
     {"--platform", FOR_RUN, 1, false},
     {"--cpu", FOR_RUN, 1, false},
     {"--engine", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--isa", FOR_RUN, 1, false},
     {"--insn-policy", FOR_RUN | FOR_RESTORE, 1, false},
     {"--egress", FOR_RUN | FOR_RESTORE, 1, false},
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
@@ -247,6 +249,9 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow") && strcmp(value, "ir-jit"))
             return wrong(report, "--engine must be auto, hv, shadow, or ir-jit");
         spec->engine = value;
+    } else if (!strcmp(name, "--isa")) {
+        if (strcmp(value, "aarch64")) return wrong(report, "--isa must be aarch64");
+        spec->isa = value;
     }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
     else if (!strcmp(name, "--egress")) spec->egress = value;

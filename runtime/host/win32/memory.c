@@ -262,9 +262,13 @@ static int reserve_window_runs(const MmSpace *space, uint64_t start, uint64_t en
         if (next_run(window, at, end, &run, &to)) return -LINUX_ENOMEM;
         if (listed(window, *allocations, at)) continue;
         if (run.State != MEM_RESERVE || run.Type != MEM_PRIVATE) return -LINUX_EEXIST;
+        // VirtualQuery describes the run from `at`'s page on, wherever it starts: the placeholder is
+        // to hold the granule `at` is in from its start.
         uint64_t low = granule_down(at), high = granule_up(to);
-        uint64_t run_end = (uintptr_t)run.BaseAddress + run.RegionSize;
-        if (low < (uintptr_t)run.BaseAddress || high > run_end) return -LINUX_EEXIST;
+        if (low < at && (next_run(window, low, high, &run, &to) || run.State != MEM_RESERVE ||
+                         run.Type != MEM_PRIVATE || to < high))
+            return -LINUX_EEXIST;
+        if (high > (uintptr_t)run.BaseAddress + run.RegionSize) return -LINUX_EEXIST;
         WindowsAllocation *allocation = calloc(1, sizeof(*allocation));
         if (!allocation) return -LINUX_ENOMEM;
         if (carve(window, low, high) ||
@@ -1337,9 +1341,11 @@ static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
     if (window) {
         // A guest window is the guest's alone, and what the kernel places goes in it as core's layout
         // has it in a window (MmSpace.use_window_arena): a linear one's own size, a chunked one's arena.
-        const GuestWindowTables *tables = &windows_window_of(window)->tables;
+        const WindowsWindow *own = windows_window_of(window);
+        const GuestWindowTables *tables = &own->tables;
         uint64_t page = memory->page_size ? memory->page_size : 4096;
-        uint64_t high = guest_window_chunked(window) ? (UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - page : window->size;
+        uint64_t high = guest_window_chunked(window) ? (UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - page
+                        : own->high ? own->high : window->size;
         return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = high, .use_window_arena = 1,
                          .arena_end = guest_window_chunked(window) ? tables->arena_end : 0,
                          .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};

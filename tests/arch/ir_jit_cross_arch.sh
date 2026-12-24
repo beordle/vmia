@@ -1506,7 +1506,7 @@ static int test_smc_and_fault(void) {
                 rex.kind != IR_EXIT_SYSCALL || cst.gpr[X86_RAX] != 0x7770u) { rc = -30; break; }
 #endif
         }
-        // 1) Mid-call 2-way IrJitSlot eviction (`slot_unlink_chain` WITHOUT gen bump or arena flush!)
+        // 1) Mid-call IrJitSlot eviction (`slot_unlink_chain` WITHOUT gen bump or arena flush!)
         //    must scrub `ret_pc` from `fast->ras` before `s->block` is recycled:
         if (rc == 0) {
             IrExit rex = {0}; uint64_t ran = 0;
@@ -1523,7 +1523,7 @@ static int test_smc_and_fault(void) {
             if (rc == 0 && (jit.fast.ras[top_slot].pc != ret_pc || jit.fast.ras[top_slot].body == 0)) {
                 rc = -32;
             }
-            // Evict `ret_pc` from the 64-slot (32-set x 2-way) cache by stepping 160 distinct blocks (zero arena flushes):
+            // Evict `ret_pc` from the 64-slot (16 sets of IR_JIT_WAYS) cache by stepping 160 distinct blocks (zero arena flushes):
             uint64_t flushes_before = jit.stats.arena_flushes;
             for (uint32_t e = 0; rc == 0 && e < 160u && jit.fast.ras[top_slot].body != 0; ++e) {
                 uint64_t epc = 0x8000u + (uint64_t)e * 16u;
@@ -1571,6 +1571,144 @@ static int test_smc_and_fault(void) {
 #endif
         }
     }
+#if defined(IRJIT_GUEST_AARCH64)
+    // Blocks linked through link slots (refactor/56-host-emit.md, section 7, "块出口"; the x86-64 emitter
+    // makes them, and where no emitter does the same answers are still the right ones): a link
+    // must not outlive what it leads to, the budget must bound a loop of links exactly, and a step
+    // must stop at each block.
+    if (rc == 0) {
+        IrCacheHost lk_host = host;
+        lk_host.writable = NULL; // code that cannot change without the generation: blocks may chain
+        const uint64_t a_pc = 0x7800u, b_pc = 0x7900u, p_pc = 0x7a00u, q_pc = 0x7b00u;
+        const uint64_t r_pc = 0x7c00u, t1_pc = 0x7d00u, t2_pc = 0x7e00u;
+        // Conditional branches on x3, which is 0: a block does not end at an unconditional one.
+        const uint32_t code_a[3] = {0xb4000803u, 0xd28eeee0u, 0xd4000001u}; // cbz x3,B; movz x0,#0x7777; svc #0
+        const uint32_t code_v1[2] = {0xd2822220u, 0xd4000001u}; // movz x0,#0x1111; svc #0
+        const uint32_t code_v2[2] = {0xd2844440u, 0xd4000001u}; // movz x0,#0x2222; svc #0
+        const uint32_t code_v3[2] = {0xd2866660u, 0xd4000001u}; // movz x0,#0x3333; svc #0
+        const uint32_t code_p[2] = {0x91000421u, 0xb40007e3u};  // add x1,x1,#1; cbz x3,Q
+        const uint32_t code_q[1] = {0xb4fff803u};               // cbz x3,P
+        const uint32_t code_r[1] = {0xd61f0040u};               // br x2
+        memcpy(img.mem + a_pc, code_a, sizeof(code_a));
+        memcpy(img.mem + b_pc, code_v1, sizeof(code_v1));
+        memcpy(img.mem + p_pc, code_p, sizeof(code_p));
+        memcpy(img.mem + q_pc, code_q, sizeof(code_q));
+        memcpy(img.mem + r_pc, code_r, sizeof(code_r));
+        memcpy(img.mem + t1_pc, code_v1, sizeof(code_v1));
+        memcpy(img.mem + t2_pc, code_v2, sizeof(code_v2));
+        atomic_fetch_add(&gen, 1u);
+        ir_jit_flush(&jit);
+        AArch64CpuState lst;
+        IrExit lex = {0};
+        uint64_t lran = 0;
+#define LK_RUN(start, max) \
+    (aarch64_cpu_state_init(&lst, NULL), lst.sp = 0xe000u, lst.pc = (start), lst.x[2] = lk_x2, \
+     ir_jit_run(&jit, &lk_host, &lst, &mem, (max), &lran, &lex))
+        uint64_t lk_x2 = 0;
+        // Steps other blocks until the slot of the block at `target` is taken (its entry of the
+        // chain table goes then), without a change of generation or a flush of the arena.
+        uint32_t lk_fill = 0;
+#define LK_EVICT(target) \
+    do { \
+        uint32_t cidx_ = ir_jit_chain_index(target); \
+        uint64_t flushes_ = jit.stats.arena_flushes; \
+        if (jit.fast.chain[cidx_].pc != (target)) rc = -44; \
+        for (uint32_t e_ = 0; rc == 0 && e_ < 400u && jit.fast.chain[cidx_].pc == (target); ++e_, ++lk_fill) { \
+            uint64_t epc_ = 0x9000u + (uint64_t)(lk_fill % 800u) * 16u; \
+            IrExit eex_ = {0}; \
+            AArch64CpuState est_; \
+            memcpy(img.mem + epc_, code_v1, sizeof(code_v1)); \
+            aarch64_cpu_state_init(&est_, NULL); \
+            est_.pc = epc_; \
+            if (ir_jit_step(&jit, &lk_host, &est_, &mem, &eex_) != 0) rc = -33; \
+        } \
+        if (rc == 0 && (jit.fast.chain[cidx_].pc == (target) || jit.stats.arena_flushes != flushes_)) rc = -45; \
+    } while (0)
+        // a) A's jump to B links; the third run goes through both blocks in one entry.
+        uint64_t links0 = jit.stats.links_made;
+        for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+            if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u) rc = -40;
+        }
+        if (rc == 0 && lran != 2) rc = -41;
+        if (rc == 0 && jit.link_exits && jit.stats.links_made == links0) rc = -42;
+        // B changes and the generation says so (mprotect, munmap, exec): A must reach the new B.
+        if (rc == 0) {
+            memcpy(img.mem + b_pc, code_v2, sizeof(code_v2));
+            atomic_fetch_add(&gen, 1u);
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x2222u) rc = -43;
+            }
+        }
+        // b) B's slot is taken for other blocks with no change of generation: the link A holds to
+        //    its code must go with it, or A would run what the slot held (B is rewritten here only
+        //    so that the two can be told apart).
+        if (rc == 0) {
+            LK_EVICT(b_pc);
+            if (rc == 0) {
+                memcpy(img.mem + b_pc, code_v3, sizeof(code_v3));
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x3333u) rc = -46;
+            }
+        }
+        // c) Every block of the JIT is dropped: nothing linked before is used after.
+        if (rc == 0) {
+            ir_jit_flush(&jit);
+            memcpy(img.mem + b_pc, code_v1, sizeof(code_v1));
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(a_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u) rc = -47;
+            }
+        }
+        // d) A loop of two linked blocks: the budget stops it after exactly as many blocks as
+        //    asked, with the state of that point, and a step runs one block.
+        if (rc == 0) {
+            for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                if (LK_RUN(p_pc, 64) != 0 || lran != 64 || lex.kind != IR_EXIT_JUMP || lst.x[1] != 32u ||
+                    lst.pc != p_pc) rc = -48;
+            }
+            if (rc == 0 && (LK_RUN(p_pc, 101) != 0 || lran != 101 || lex.kind != IR_EXIT_JUMP ||
+                            lst.x[1] != 51u || lst.pc != q_pc)) rc = -49;
+            if (rc == 0 && (ir_jit_run(&jit, &lk_host, &lst, &mem, 1, &lran, &lex) != 0 || lran != 1 ||
+                            lst.x[1] != 51u || lst.pc != p_pc)) rc = -50;
+            if (rc == 0 && (ir_jit_step(&jit, &lk_host, &lst, &mem, &lex) != 0 || lex.kind != IR_EXIT_JUMP ||
+                            lst.x[1] != 52u || lst.pc != q_pc)) rc = -51;
+            if (rc == 0 && (ir_jit_step(&jit, &lk_host, &lst, &mem, &lex) != 0 || lst.x[1] != 52u ||
+                            lst.pc != p_pc)) rc = -52;
+            if (rc == 0 && (ir_jit_run(&jit, &lk_host, &lst, &mem, 4, &lran, &lex) != 0 || lran != 4 ||
+                            lst.x[1] != 54u || lst.pc != p_pc)) rc = -53;
+        }
+        // e) One indirect jump, its target alternating: the site remembers one target and must
+        //    not take it for the other; then a remembered target changes.
+        if (rc == 0) {
+            for (int pass = 0; pass < 8 && rc == 0; ++pass) {
+                int second = (pass >> 1) & 1; // T1 T1 T2 T2 T1 T1 T2 T2
+                lk_x2 = second ? t2_pc : t1_pc;
+                if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL ||
+                    lst.x[0] != (second ? 0x2222u : 0x1111u)) rc = -54;
+            }
+            if (rc == 0) {
+                memcpy(img.mem + t2_pc, code_v3, sizeof(code_v3));
+                atomic_fetch_add(&gen, 1u);
+                lk_x2 = t2_pc;
+                if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x3333u) rc = -55;
+                lk_x2 = t1_pc;
+                if (rc == 0 && (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x1111u)) rc = -56;
+            }
+            // The remembered target's slot taken with no change of generation, as in b).
+            if (rc == 0) {
+                lk_x2 = t1_pc;
+                for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+                    if (LK_RUN(r_pc, 16) != 0 || lst.x[0] != 0x1111u) rc = -57;
+                }
+                if (rc == 0) LK_EVICT(t1_pc);
+                if (rc == 0) {
+                    memcpy(img.mem + t1_pc, code_v2, sizeof(code_v2));
+                    if (LK_RUN(r_pc, 16) != 0 || lex.kind != IR_EXIT_SYSCALL || lst.x[0] != 0x2222u) rc = -59;
+                }
+            }
+        }
+#undef LK_EVICT
+#undef LK_RUN
+    }
+#endif
     ir_jit_destroy(&jit);
     // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
     if (rc == 0) {
@@ -1662,6 +1800,13 @@ static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
     if (ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0) {
         munmap(code_buf, code_cap); free(meta_buf); return -3;
     }
+    // Publishing records the code's relocations, as the workers do; the x86-64 emitter makes the
+    // AArch64 front end's blocks movable, kept by file and offset (ir_jit_share.h).
+#if defined(IRJIT_GUEST_AARCH64) && defined(__x86_64__)
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 1);
+#else
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 0);
+#endif
     IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
 
     uint64_t p1_shared_compiled = 0;
@@ -1795,9 +1940,135 @@ static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
     return 0;
 }
 
+// What the threads of one address space share (IrJitSpace): a second thread takes the blocks the
+// first found without asking the pool; a change of code elsewhere costs a kept block nothing; a
+// change where a block lies ends what was found there, and the new bytes run.
+static int space_run_image(const char *elf_path, const char *want_msg, IrJitShare *share, IrJitSpace *space,
+                           TestShareRegion *reg, IrJit *jit, uint8_t *priv, size_t priv_cap, uint64_t owner,
+                           int twice, uint64_t *entry_pc) {
+    GuestImage img;
+    if (load_elf(elf_path, &img) != 0) return -1;
+    if (entry_pc) *entry_pc = img.entry;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (ir_jit_init(jit, host_ir_emit, priv, priv_cap, &eops, 14) != 0) { free(img.mem); return -2; }
+    ir_jit_enable_fast(jit, NULL, NULL);
+    ir_jit_attach_share(jit, share, test_share_key_cb, reg);
+    ir_jit_attach_space(jit, space);
+    int rc = 0;
+    for (int round = 0; rc == 0 && round < (twice ? 2 : 1); ++round) {
+        if (round == 1) {
+            // Code changed where this program has none: nothing kept is read again.
+            ir_jit_space_code_changed(space, 0x7000000u, 0x7001000u);
+            GuestImage again;
+            if (load_elf(elf_path, &again) != 0) { rc = -3; break; }
+            free(img.mem);
+            img = again;
+        }
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+        st.pc = img.entry; st.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st; x86_cpu_state_init(&st, NULL);
+        st.rip = img.entry; st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host = {.ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space->code.count, .owner = owner};
+        uint64_t made = jit->stats.revalidations + jit->stats.shared_hits + jit->stats.space_hits + jit->stats.jit_compiled;
+        while (!img.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(jit, &host, &st, &mem, 100000, &ran, &ex) != 0) { rc = -4; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img, &st)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -5; break; }
+        }
+        if (rc == 0 && (img.exit_code != 42 || strcmp(img.out_buf, want_msg) != 0)) rc = -6;
+        if (rc == 0 && round == 1 &&
+            made != jit->stats.revalidations + jit->stats.shared_hits + jit->stats.space_hits + jit->stats.jit_compiled)
+            rc = -7;
+    }
+    free(img.mem);
+    return rc;
+}
+
+static int test_ir_jit_space(const char *elf_path, const char *want_msg) {
+    size_t meta_cap = 2u * 1024u * 1024u, code_cap = 512u * 1024u, priv_cap = 65536u;
+    void *meta_buf = NULL;
+    if (posix_memalign(&meta_buf, 16, meta_cap) != 0 || !meta_buf) return -20;
+    uint8_t *code_buf = alloc_exec(code_cap), *priv = alloc_exec(priv_cap);
+    IrJitShareExecOps sops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    IrJitShare share;
+    IrJitSpace space;
+    if (!code_buf || !priv || ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0 ||
+        ir_jit_space_init(&space, 12) != 0)
+        return -21;
+#if defined(IRJIT_GUEST_AARCH64) && defined(__x86_64__)
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 1);
+#else
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 0);
+#endif
+    TestShareRegion reg = {.code_lo = 0, .code_hi = 0x800000u, .ino = 0x554433u};
+    uint64_t entry_pc = 0;
+    int rc = 0;
+    IrJit first, second, third;
+    // The first thread makes the blocks, and runs them again after a change elsewhere.
+    rc = space_run_image(elf_path, want_msg, &share, &space, &reg, &first, priv, priv_cap, 11, 1, &entry_pc);
+    uint64_t made = rc == 0 ? first.stats.shared_compiled : 0;
+    if (rc == 0 && (made == 0 || first.stats.revalidations != 0)) rc = -22;
+    if (rc > -2) ir_jit_destroy(&first);
+    // The second takes them from what the first found: the pool is not asked.
+    if (rc == 0) {
+        rc = space_run_image(elf_path, want_msg, &share, &space, &reg, &second, priv, priv_cap, 12, 0, NULL);
+        if (rc == 0 && (second.stats.space_hits != made || second.stats.shared_hits != 0 || second.stats.jit_compiled != 0))
+            rc = -23;
+        if (rc > -2) ir_jit_destroy(&second);
+    }
+    // Other code at the entry, and the change told: the new code runs, nothing found is taken.
+    if (rc == 0) {
+        GuestImage img = {0};
+        img.size = GUEST_ARENA_SIZE;
+        img.mem = (uint8_t *)calloc(1, img.size);
+        IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+        if (!img.mem || ir_jit_init(&third, host_ir_emit, priv, priv_cap, &eops, 6) != 0) return -24;
+        ir_jit_enable_fast(&third, NULL, NULL);
+        ir_jit_attach_share(&third, &share, test_share_key_cb, &reg);
+        ir_jit_attach_space(&third, &space);
+        IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+        IrExit ex = {0};
+        ir_jit_space_code_changed(&space, entry_pc, entry_pc + 8u);
+#if defined(IRJIT_GUEST_AARCH64)
+        uint32_t mut[2] = {0xd2866660u, 0xd4000001u}; // movz x0, #0x3333; svc #0
+        memcpy(img.mem + entry_pc, mut, sizeof(mut));
+        AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+        st.pc = entry_pc;
+        IrCacheHost host = {.ctx = &img, .guest = &aarch64_ir_guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space.code.count, .owner = 13};
+        if (ir_jit_step(&third, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x3333u ||
+            third.stats.space_hits != 0 || third.stats.shared_hits != 0) rc = -25;
+#elif defined(IRJIT_GUEST_X86_64)
+        uint8_t mut[7] = {0xb8, 0x33, 0x33, 0x00, 0x00, 0x0f, 0x05}; // mov eax, 0x3333; syscall
+        memcpy(img.mem + entry_pc, mut, sizeof(mut));
+        X86CpuState st; x86_cpu_state_init(&st, NULL);
+        st.rip = entry_pc;
+        IrCacheHost host = {.ctx = &img, .guest = &x86_ir_guest, .read_code = guest_read_code, .lift = guest_lift,
+                            .generation = &space.code.count, .owner = 13};
+        if (ir_jit_step(&third, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.gpr[X86_RAX] != 0x3333u ||
+            third.stats.space_hits != 0 || third.stats.shared_hits != 0) rc = -25;
+#endif
+        ir_jit_destroy(&third);
+        free(img.mem);
+    }
+    ir_jit_space_destroy(&space);
+    munmap(priv, priv_cap);
+    munmap(code_buf, code_cap);
+    free(meta_buf);
+    return rc;
+}
+
 typedef struct {
     uint8_t *buf;
-    size_t len, cap, pos;
+    size_t len, cap;
 } MemStream;
 
 static int share_ro_writable(void *c, uint64_t pc, size_t l) {
@@ -1829,14 +2100,6 @@ static int ms_write(void *ctx, const void *src, size_t len) {
     }
     memcpy(ms->buf + ms->len, src, len);
     ms->len += len;
-    return 0;
-}
-
-static int ms_read(void *ctx, void *dst, size_t len) {
-    MemStream *ms = (MemStream *)ctx;
-    if (len > ms->len - ms->pos) return -1;
-    memcpy(dst, ms->buf + ms->pos, len);
-    ms->pos += len;
     return 0;
 }
 
@@ -2164,6 +2427,7 @@ static int test_envelope_and_superpages(void) {
     IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
     uint64_t *vals = (uint64_t *)calloc(256u, sizeof(uint64_t));
     if (!jmem || !rmem || !code || !fctx || !vals) return -1;
+    if (ir_jit_links_alloc(fctx) != 0) return -1; // the blocks run with a budget: their exits read their link slots
     for (size_t k = 0; k < mem_sz; ++k) {
         jmem[k] = (uint8_t)(k * 131u + 17u);
         rmem[k] = jmem[k];
@@ -2402,6 +2666,7 @@ static int test_envelope_and_superpages(void) {
 
     ir_interp_destroy(&inp);
     free(vals);
+    ir_jit_links_free(fctx);
     free(fctx);
     munmap(code, 65536u);
     free(rmem);
@@ -2446,6 +2711,11 @@ int main(int argc, char **argv) {
     int share_rc = test_ir_jit_share(elf_o2, msg2);
     if (share_rc != 0) {
         fprintf(stderr, "%s: IrJitShare cross-process cache test failed (%d)\n", label, share_rc);
+        return 6;
+    }
+    int space_rc = test_ir_jit_space(elf_o2, msg2);
+    if (space_rc != 0) {
+        fprintf(stderr, "%s: IrJitSpace address-space test failed (%d)\n", label, space_rc);
         return 6;
     }
 
@@ -2760,7 +3030,7 @@ int main(int argc, char **argv) {
         IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
         IrJitShare sh1, sh2;
         if (ir_jit_share_init(&sh1, mb1, mcap, cb1, ccap, &sops) != 0) return 21;
-        ir_jit_share_set_reloc_emitter(&sh1, host_ir_emit_reloc);
+        ir_jit_share_set_reloc_emitter(&sh1, host_ir_emit_reloc, 0);
 
         // Cold run into sh1:
         GuestImage img1;
@@ -2796,7 +3066,14 @@ int main(int argc, char **argv) {
 
         IrJitShareBuildId bid = {.words = {0x101, 0x202, 0x303, 0x404, 0x505}};
         MemStream stream = {0};
-        if (ir_jit_share_save(&sh1, &bid, ms_write, &stream) != 0 || stream.len <= 128) return 27;
+        IrJitShareSaved saved1 = {0};
+        if (ir_jit_share_save(&sh1, &bid, 0, ms_write, &stream, &saved1) != 0 || stream.len <= 192) return 27;
+        if (saved1.bytes != stream.len || saved1.blocks != pub1 || saved1.used != pub1 || saved1.kept ||
+            saved1.over || saved1.old) return 127;
+        // What a block's record takes in the file, against what it takes in the pool.
+        size_t meta1 = 0, code1 = 0;
+        ir_jit_share_stats(&sh1, NULL, NULL, &meta1, &code1);
+        if (stream.len >= meta1 + code1) return 128;
 
         // Poison & PROT_NONE the cold slabs so ANY unrelocated pointer into mb1/cb1 crashes immediately!
         ir_jit_destroy(&pjit1);
@@ -2804,28 +3081,166 @@ int main(int argc, char **argv) {
         mprotect(cb1, ccap, PROT_NONE);
 
         if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
-        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc);
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
 
         // 1) Wrong build_id must fail cleanly:
         IrJitShareBuildId bad_bid = bid;
         bad_bid.words[3] ^= 1u;
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bad_bid, ms_read, &stream) == 0) return 29;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bad_bid, stream.buf, stream.len) == 0) return 29;
 
-        // 2) Truncated stream must fail cleanly:
-        MemStream trunc_s = {.buf = stream.buf, .len = stream.len - 17u, .cap = stream.cap, .pos = 0};
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &trunc_s) == 0) return 30;
+        // 2) A file cut short has no tail and is no file, wherever it is cut:
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len - 17u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len - 128u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, 64u) == 0) return 30;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, 0) == 0) return 30;
 
-        // 3) 1-bit tampered payload byte must fail FNV-1a verification cleanly:
-        stream.buf[stream.len - 8u] ^= 0x40u;
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) == 0) return 31;
-        stream.buf[stream.len - 8u] ^= 0x40u;
+        // 3) A file of the format before this one (its version is at byte 16), and one whose tail
+        //    was changed (the number of its blocks), are not taken:
+        stream.buf[16] ^= 1u;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) == 0) return 31;
+        stream.buf[16] ^= 1u;
+        stream.buf[stream.len - 128u + offsetof(IrJitShareFileTail, count)] ^= 0x40u;
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) == 0) return 31;
+        stream.buf[stream.len - 128u + offsetof(IrJitShareFileTail, count)] ^= 0x40u;
+        if (ir_jit_share_file_blocks(&sh2) != 0 || ir_jit_share_take_all(&sh2) != 0) return 31;
 
-        // 4) Valid load into distinct ASLR addresses (mb2, cb2):
-        stream.pos = 0;
-        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) != 0) return 32;
-        if (ir_jit_share_loaded_count(&sh2) != pub1) return 33;
+        // 4) One changed byte in a block (its code, its packed record, its sizes) costs that block
+        //    alone: its checksum fails when it is taken, and the others are taken.
+        {
+            static const size_t in_first_blob[] = {64u + 104u + 40u, 64u + 104u + 3u, 64u + 80u,
+                                                   64u + offsetof(IrJitShareBlobHead, check),
+                                                   64u + offsetof(IrJitShareKey, pc)};
+            for (size_t t = 0; t < sizeof(in_first_blob) / sizeof(in_first_blob[0]); ++t) {
+                stream.buf[in_first_blob[t]] ^= 0x04u;
+                if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+                ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+                if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 131;
+                if (ir_jit_share_take_all(&sh2) != pub1 - 1u) return 132;
+                stream.buf[in_first_blob[t]] ^= 0x04u;
+            }
+        }
+
+        // 5) The file whole: every block of it can be taken (into another pool, at other addresses).
+        if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 32;
+        if (ir_jit_share_file_blocks(&sh2) != pub1 || ir_jit_share_take_all(&sh2) != pub1 ||
+            ir_jit_share_loaded_count(&sh2) != pub1) return 33;
+
+        // 6) A save over its limit keeps the blocks found most often, wherever they are in the pool,
+        //    in a file no larger than the limit. The last fifth of the file's blocks (the last the
+        //    cold run came to) are looked up three times each; a save of the pool under half the
+        //    file's size keeps every one of them and leaves out earlier ones.
+        {
+            IrJitShareFile whole;
+            IrJitShareFileShape shape = {.host_arch = 0, .entry_bytes = (uint32_t)sizeof(IrJitSharedEntry),
+                                         .block_bytes = (uint32_t)sizeof(IrBlock), .op_bytes = (uint32_t)sizeof(IrOp)};
+#if defined(__x86_64__)
+            shape.host_arch = IR_JIT_SHARE_HOST_X86_64;
+#else
+            shape.host_arch = IR_JIT_SHARE_HOST_AARCH64;
+#endif
+            if (ir_jit_share_file_open(&whole, stream.buf, stream.len, &bid, &shape) != 0) return 140;
+            uint32_t hot_from = whole.count - whole.count / 5u;
+            GuestImage himg;
+            if (load_elf(argv[2], &himg) != 0) return 141;
+            _Atomic uint64_t hgen = 1;
+            IrCacheHost hhost = {.ctx = &himg, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                                 .generation = &hgen, .writable = share_ro_writable, .owner = 30};
+            for (uint32_t i = hot_from; i < whole.count; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!bh) return 142;
+                for (int k = 0; k < 3; ++k)
+                    if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 143;
+            }
+            MemStream part = {0};
+            IrJitShareSaved saved2 = {0};
+            uint64_t limit = stream.len / 2u;
+            if (ir_jit_share_save(&sh2, &bid, limit, ms_write, &part, &saved2) != 0) return 144;
+            if (part.len > limit || saved2.bytes != part.len || saved2.blocks >= pub1 || saved2.over == 0 ||
+                saved2.blocks < whole.count / 5u) return 145;
+            IrJitShareFile some;
+            if (ir_jit_share_file_open(&some, part.buf, part.len, &bid, &shape) != 0) return 146;
+            uint32_t early_missing = 0;
+            for (uint32_t i = 0; i < whole.count; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                uint32_t at = ir_jit_share_file_find(&some, ir_jit_share_key_hash(&bh->key), &bh->key);
+                if (i >= hot_from && at == UINT32_MAX) return 147; // a hot block was left out
+                if (i < hot_from && at == UINT32_MAX) early_missing++;
+            }
+            if (early_missing != saved2.over || early_missing == 0) return 148;
+            // The part is a file as any: a pool that attaches it takes every block it has, and one
+            // that attached the whole file keeps what it did not take, an age older, for later.
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, part.buf, part.len) != 0) return 149;
+            if (ir_jit_share_take_all(&sh2) != saved2.blocks) return 150;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 151;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 152;
+            }
+            // Ages. A block only its maker used is kept for one save more (IR_JIT_SHARE_KEEP_NEW)
+            // and then goes; the five the pool took stay.
+            MemStream aged = {0}, next = {0};
+            IrJitShareSaved saved3 = {0};
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &aged, &saved3) != 0) return 153;
+            if (saved3.used != 5u || saved3.kept != pub1 - 5u || saved3.blocks != pub1 || saved3.old) return 154;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, aged.buf, aged.len) != 0) return 155;
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&whole, i, 1);
+                if (!ir_jit_share_lookup(&sh2, &hhost, &bh->key, bh->key.pc)) return 156;
+            }
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &next, &saved3) != 0) return 157;
+            if (saved3.used != 5u || saved3.kept != 0 || saved3.old != pub1 - 5u || saved3.blocks != 5u) return 158;
+            free(aged.buf);
+            free(next.buf);
+            // One that another instance took from a file is kept through IR_JIT_SHARE_KEEP_SAVES
+            // saves in which no instance uses it, each save from the file before it, and then goes.
+            aged = (MemStream){0};
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 170;
+            if (ir_jit_share_take_all(&sh2) != pub1) return 171;
+            if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &aged, &saved3) != 0) return 172;
+            if (saved3.used != pub1 || saved3.kept || saved3.old) return 173;
+            IrJitShareFile taken;
+            if (ir_jit_share_file_open(&taken, aged.buf, aged.len, &bid, &shape) != 0) return 174;
+            IrJitShareKey five[5];
+            for (uint32_t i = 0; i < 5u; ++i) {
+                const IrJitShareBlobHead *bh = ir_jit_share_file_blob(&taken, i, 1);
+                if (!bh) return 175;
+                five[i] = bh->key;
+            }
+            for (unsigned round = 1; round <= IR_JIT_SHARE_KEEP_SAVES + 1u; ++round) {
+                if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+                ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+                if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, aged.buf, aged.len) != 0) return 176;
+                for (uint32_t i = 0; i < 5u; ++i)
+                    if (!ir_jit_share_lookup(&sh2, &hhost, &five[i], five[i].pc)) return 177;
+                next = (MemStream){0};
+                if (ir_jit_share_save(&sh2, &bid, 0, ms_write, &next, &saved3) != 0) return 178;
+                int last = round == IR_JIT_SHARE_KEEP_SAVES + 1u;
+                if (saved3.used != 5u || saved3.kept != (last ? 0u : pub1 - 5u) ||
+                    saved3.old != (last ? pub1 - 5u : 0u)) return 179;
+                free(aged.buf);
+                aged = next;
+            }
+            free(aged.buf);
+            free(part.buf);
+            free(himg.mem);
+        }
+
+        // 7) Valid attach into distinct ASLR addresses (mb2, cb2): the warm run takes its blocks
+        //    from the file as it comes to them.
+        if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+        if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 32;
+        if (ir_jit_share_loaded_count(&sh2) != 0) return 33;
 
         // Execute warm run with delta=0, limit=0 so EVERY memory op exercises relocated META+EXE slow-path helpers!
         GuestImage img2;
@@ -2853,17 +3268,80 @@ int main(int argc, char **argv) {
             if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img2, &st_warm)) break; }
             else if (pex.kind != IR_EXIT_JUMP) return 37;
         }
-        uint64_t pub2 = 0, hits2 = 0;
+        uint64_t pub2 = 0, hits2 = 0, took2 = ir_jit_share_loaded_count(&sh2);
         ir_jit_share_stats(&sh2, &pub2, &hits2, NULL, NULL);
         if (img2.exit_code != 42 || strcmp(img1.out_buf, img2.out_buf) != 0 ||
-            pjit2.stats.jit_compiled != 0 || pub2 != pub1 || hits2 != pub1) {
-            fprintf(stderr, "ASLR persistence warm run failed: rc=%d compiled=%llu pub=%llu/%llu hits=%llu\n",
+            pjit2.stats.jit_compiled != 0 || pub2 != 0 || took2 != pub1 || hits2 != pub1) {
+            fprintf(stderr, "ASLR persistence warm run failed: rc=%d compiled=%llu pub=%llu/%llu took=%llu hits=%llu\n",
                     img2.exit_code, (unsigned long long)pjit2.stats.jit_compiled,
-                    (unsigned long long)pub2, (unsigned long long)pub1, (unsigned long long)hits2);
+                    (unsigned long long)pub2, (unsigned long long)pub1, (unsigned long long)took2,
+                    (unsigned long long)hits2);
             return 38;
         }
 
         ir_jit_destroy(&pjit2);
+
+        // 8) The same file of the same identity (the key share_ro_key gives says nothing changed)
+        //    with other code in it: the program's exit status, 42, made 43 where it is loaded. A
+        //    block is taken only when the guest code it was made from is the code that is there
+        //    now, so the changed block is translated again and the others are taken; a pool that
+        //    believed the key would exit with 42.
+        {
+            GuestImage img3;
+            if (load_elf(argv[2], &img3) != 0) return 160;
+#if defined(IRJIT_GUEST_AARCH64)
+            static const uint8_t was[2][4] = {{0x40, 0x05, 0x80, 0x52}, {0x40, 0x05, 0x80, 0xd2}}; // mov w0/x0, #42
+            static const uint8_t now[2][4] = {{0x60, 0x05, 0x80, 0x52}, {0x60, 0x05, 0x80, 0xd2}}; // #43
+            const size_t step = 4, len = 4;
+            AArch64CpuState st3;
+            aarch64_cpu_state_init(&st3, NULL);
+            st3.pc = img3.entry; st3.sp = GUEST_ARENA_SIZE - 4096u;
+#elif defined(IRJIT_GUEST_X86_64)
+            static const uint8_t was[2][5] = {{0xbf, 0x2a, 0, 0, 0}, {0xbf, 0x2a, 0, 0, 0}}; // mov edi, 42
+            static const uint8_t now[2][5] = {{0xbf, 0x2b, 0, 0, 0}, {0xbf, 0x2b, 0, 0, 0}};
+            const size_t step = 1, len = 5;
+            X86CpuState st3;
+            x86_cpu_state_init(&st3, NULL);
+            st3.rip = img3.entry; st3.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+#endif
+            unsigned changed = 0;
+            for (size_t at = 0x10000u; at + len <= 0x80000u; at += step)
+                for (unsigned v = 0; v < 2u; ++v)
+                    if (memcmp(img3.mem + at, was[v], len) == 0) {
+                        memcpy(img3.mem + at, now[v], len);
+                        changed++;
+                        break;
+                    }
+            if (changed == 0) return 161;
+            if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+            ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
+            if (ir_jit_share_attach(&sh2, &pguest, 1, &bid, stream.buf, stream.len) != 0) return 162;
+            _Atomic uint64_t pgen3 = 1;
+            IrMemory pmem3 = {.ctx = &img3, .delta = 0, .limit = 0, .read = mem_read, .write = mem_write};
+            IrCacheHost phost3 = {.ctx = &img3, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                                  .generation = &pgen3, .writable = share_ro_writable, .owner = 40};
+            IrJit pjit3;
+            if (ir_jit_init(&pjit3, host_ir_emit, pa2, 262144, &eops, 10) != 0) return 163;
+            ir_jit_enable_fast(&pjit3, NULL, NULL);
+            ir_jit_attach_share(&pjit3, &sh2, share_ro_key, NULL);
+            while (!img3.exited) {
+                IrExit pex = {0}; uint64_t pran = 0;
+                if (ir_jit_run(&pjit3, &phost3, &st3, &pmem3, 512, &pran, &pex) != 0) return 164;
+                if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img3, &st3)) break; }
+                else if (pex.kind != IR_EXIT_JUMP) return 165;
+            }
+            uint64_t took3 = ir_jit_share_loaded_count(&sh2);
+            if (img3.exit_code != 43 || strcmp(img1.out_buf, img3.out_buf) != 0 || pjit3.stats.jit_compiled == 0 ||
+                took3 == 0 || took3 > pub1) {
+                fprintf(stderr, "changed code under an unchanged key: rc=%d compiled=%llu took=%llu of %llu\n",
+                        img3.exit_code, (unsigned long long)pjit3.stats.jit_compiled, (unsigned long long)took3,
+                        (unsigned long long)pub1);
+                return 166;
+            }
+            ir_jit_destroy(&pjit3);
+            free(img3.mem);
+        }
+
         free(img1.mem); free(img2.mem); free(stream.buf);
         munmap(mb1, mcap); munmap(cb1, ccap);
         munmap(mb2, mcap); munmap(cb2, ccap);
@@ -2892,7 +3370,7 @@ if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/tru
     ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         $x64_flags -DIRJIT_GUEST_AARCH64 -Iruntime -Iruntime/host/posix \
         "$out/runner.c" \
-        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
+        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64 softfloat3) \
         -lm -o "$out/x64_runs_a64"
     # shellcheck disable=SC2086
     $x64_run "$out/x64_runs_a64" "$out/guest_aarch64_O0.elf" "$out/guest_aarch64_O2.elf" "x86-64 host -> AArch64 ELF"

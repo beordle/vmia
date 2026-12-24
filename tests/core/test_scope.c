@@ -30,6 +30,8 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
+    {"core/fs/isa_dev.c:isa_ops", "the calls a bridge forwards, set once before anything forks: a fork's child "
+                                  "has a copy (Linux would share them); a thread's state is the task's, not the file's"},
     {"core/fs/cgroup.c:cgroup_file_ops", "the cgroups belong to the instance; only the read position and text are copied"},
     {"core/fs/trace.c:trace_file_ops", "the ring belongs to the instance; only the read position and text are copied"},
     {"core/fs/procfs.c:proc_sysctl_ops", "the setting belongs to the instance; only the read position is copied"},

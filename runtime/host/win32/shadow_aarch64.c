@@ -256,7 +256,8 @@ static void kick_thread(WindowsThread *thread) {
 
 static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
     DWORD code = info->ExceptionRecord->ExceptionCode;
-    const GuestWindow *window = arm.space.process ? arm.space.process->memory->window : NULL;
+    if (!arm.space.process) return EXCEPTION_CONTINUE_SEARCH; // no guest process is in this engine
+    const GuestWindow *window = arm.space.process->memory->window;
     if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         uintptr_t raw = info->ExceptionRecord->ExceptionInformation[1];
         // A page of a chunked guest window's tables that translated code read first: made, and the
@@ -266,7 +267,7 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
         // access is SIGBUS (windows_memory_touch). The read side of `mm`, unless the thread holds
         // it (the engine reading code it translates, a system call's copy).
         int touched = 0;
-        if (arm.space.process && windows_view_reserved(raw)) {
+        if (windows_view_reserved(raw)) {
             ULONG_PTR operation = info->ExceptionRecord->ExceptionInformation[0];
             unsigned access = operation == 1 ? GUEST_WRITE : operation == 8 ? GUEST_EXEC : GUEST_READ;
             KernelRwLock *mm = held_mm ? NULL : engine_mm();
@@ -348,8 +349,6 @@ static void calibrate_vdso(void *page, size_t size) {
                          (uint64_t)monotonic[0] * UINT64_C(1000000000) + (uint64_t)monotonic[1],
                          (uint64_t)realtime[0] * UINT64_C(1000000000) + (uint64_t)realtime[1]);
 }
-
-static uint64_t vdso_sigreturn(GuestAddress vdso) { return guest_vdso_arm64_sigreturn(vdso).value; }
 
 // ---- System calls -------------------------------------------------------------------------------
 
@@ -449,6 +448,9 @@ static void space_close(WindowsEngineSpace *space) {
     exec_hooks_set(space->process->memory, NULL, NULL);
     lock_engine_state();
     aarch64_shadow_close(space->shadow);
+    // The host process may go on in another engine (guest.c, change_engine): the fault handler, which
+    // stays registered, has nothing to look at.
+    *space = (WindowsEngineSpace){0};
     unlock_engine_state();
 }
 
@@ -597,7 +599,7 @@ static int fork_thread_load(WindowsEngineSpace *space, WindowsEngineThread *thre
 const WindowsGuestEngine windows_guest_engine_aarch64 = {
     .name = "AArch64", .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64,
     .syscall = linux_aarch64_syscall, .vdso_trap = 0xd4000001u, // svc #0
-    .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso, .vdso_sigreturn = vdso_sigreturn,
+    .place_fixed = place_fixed, .prepare_vdso = calibrate_vdso,
     .configure = configure, .settings_bytes = sizeof(Settings), .save_settings = save_settings,
     .load_settings = load_settings, .translator = &aarch64_isa_translator, .isa = engine_isa, .set_cpu = set_cpu,
     .space_open = space_open, .space_close = space_close, .start = start, .space_exec = space_exec,

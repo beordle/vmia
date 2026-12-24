@@ -112,6 +112,50 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - Linux 宿主上回归套件的失败名单写进 `BASELINE.md`，并且与 macOS 的失败名单逐项对比，差异都有解释。
 - 加 Linux 宿主的过程中，`core/` 和 `abi/` 的改动只有缺陷修复。如果为了适配 Linux 宿主改了这两层的接口，在提交说明里写明改了什么、为什么原来的接口不够。
 
+### 6.3.1 Darwin 程序在 Linux worker 上（AArch64 和 x86-64 宿主）
+
+core 的 Darwin personality（[48-personality.md](48-personality.md)）在 Linux worker 上由同一份代码运行，不按宿主架构分开：
+`host/linux/program.c` 的 `install_darwin`（commpage、Darwin 初始栈）和 `worker/linux_x86_64.c` 的 `linux_darwin_host`、
+`linux_activate_program`、`darwin_arena`；commpage、线程、Mach 中继和它的暂停见 48-personality.md 第 8 节。`/dev/console` 只在进程
+成为 Darwin 进程后才有。Mach-O 只给 machine 是 AArch64 的进程（`prepare_program`）；x86-64 进程 `execve` 一个
+Mach-O 得到 `ENOEXEC`。两种宿主只差执行它的引擎：
+
+- AArch64 宿主：shadow 引擎。
+- x86-64 宿主：`linux_cross_engine` 上的 `cross_guest_aarch64_darwin`（`worker/cross_guest.h`）。寄存器经
+  `abi/aarch64/registers.h` 按地址交给 core，因为该 worker 包含的 `GuestContext` 是 x86-64 的。
+
+`cross_guest_aarch64_darwin` 与 Linux 程序的 `cross_guest_aarch64` 的差别都在这张表里，Linux AArch64 guest 的语义不变：
+
+- **指令**（`AArch64LiftOptions.darwin`）：PAC 指令只剥去签名、不验证；AMX（`arch/aarch64/amx.h`）的内存访问经 IR 的
+  load 和 store，所以缺页是精确的，寄存器由 helper 改；半精度、DotProd、SHA3 与其余 AdvSIMD 由 `advsimd.c` 同一份代码
+  按 `features` 计算。Linux 程序看见的 CPU 模型没有这些特性，得到 SIGILL。
+- **数据地址的最高字节被忽略**（`CrossGuest.data_tags`）：回调和按页解析先去掉它。带标记的页在软件 TLB 里各有一项，
+  所以带标记的访问同样走快路径、原子操作仍是宿主的原子操作；地址空间改变时按去掉标记的页号一并忘记
+  （`ir_jit_set_data_tags`）。
+- **翻译共享**：键里多一位 `CrossGuest.variant`，同一个文件被两种程序翻译时互不混用。第一个程序是 Darwin 的实例，
+  同一个根下共用一个缓存文件（`linux_cross_engine_name_darwin`），因为代码几乎都来自 dyld 共享缓存。
+
+**GPU。** Darwin guest 的 GPU 经宿主 Vulkan。驱动要在进 Landlock 之前打开，而那时还不知道程序是什么，所以只在
+`--debug darwin-gpu`，或有 `--gui` 且根里有 `System/Library`（根是包时无从查看，也算）时打开（`darwin_gpu_wanted`），
+并放行 Vulkan 驱动的只读路径和 `$VMIA_HOME/cache/vk`。后者是 worker 在状态目录里唯一可写的目录：编译好的着色器。
+同一用户的实例共用它，一个被攻破的 worker 能写坏别的实例的着色器缓存；`--debug no-translation-cache` 不用它。
+宿主只有软件渲染器时，驱动在这个进程里编译和运行着色器：`start_darwin_gpu` 给它两个默认值，`GALLIVM_PERF=nopt,no_quad_lod`
+（少做优化，细节层次按像素组算）和，处理器多于 8 个时，`LP_NUM_THREADS=8`。它们是那个库的设置，不是 vmia 的：vmia 不读，
+调用者环境里已有的值不动。效果没有在这里量过。
+
+**验证。** `tests/linux/darwin_bare.c`（检查 L 的 `irjit-darwin-bare`，x86-64 宿主）是一个不需要任何 macOS 文件的 Mach-O：
+系统调用与进位标志、fork 与 execve、信号帧、带标记地址、签名指针、`bsdthread_create`、AMX、半精度、点积和 `EOR3`。
+同一检查的 `irjit-darwin-calls` 在这里跑 AArch64 宿主也跑的 `darwin_calls.c`。
+半精度、DotProd 和 SHA3 另用 `tests/linux/cross_aarch64_simd.c` 的全部指令字核对过一次（让 Linux 程序也按 `darwin` 翻译的临时
+构建，对照 `qemu-aarch64 -cpu neoverse-n1` 和 `-cpu max`，8.2 版）：两边都执行的指令字中只差标量半精度定点 `FCVTZS` 的
+16 条，那里 qemu 把负结果符号扩展到了 32 位，架构要求高位为 0。`max` 有而这里没有的（RDM、FCMA、FHM、BF16、I8MM 等）得到
+SIGILL。
+没有 macOS 系统文件，动态链接的 macOS 程序、GUI 和 Vulkan 不在自动检查里。
+
+**没有做的。** AMX 只有 load/store、extract 和部分乘加，未实现的操作码（MAC16、VECINT、VECFP、MATINT、MATFP、GENLUT）
+是空操作；64 位 `CASP` 是两次 64 位比较交换，不是一次 128 位原子操作；在原进程里从 Linux 程序 `execve` 成 Darwin 程序
+时，地址空间沿用 Linux 程序的 arena。
+
 ## 6.4 Darwin 宿主：macOS 和 iOS 共用一个（布局、清单、iOS worker）
 
 **为什么写在这里而不是 22 号文档。** 22-single-process.md 讲"一个宿主进程里跑多个 guest 进程"的机制（窗口、进程内 fork 和 execve），iOS 只是用它；这一节讲宿主层怎样分：哪些代码是 Darwin 的、哪些只因为 macOS 能建进程才存在、iOS worker 由什么拼成。这是本阶段"宿主层"的事。

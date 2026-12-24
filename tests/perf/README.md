@@ -706,3 +706,20 @@ The nested ABI estimate starts at the later of the two matching
 Using `--kind mach` omits these markers. Counts vary by stage. Compare
 percentiles separately and check overwrites and gaps before drawing
 conclusions. This trace does not isolate time spent inside a shared queue.
+
+### Loads and stores of a Darwin program on Linux
+
+`darwin_memory.c` is a static arm64 Mach-O program that needs no file of macOS. Its nine kernels
+print the nanoseconds their best round took. Built as `tests/linux/run.sh` builds its Darwin programs:
+
+```sh
+zig cc -target aarch64-linux-musl -O2 -ffreestanding -fno-stack-protector -fno-sanitize=all -fno-pie \
+    -nostdlib -static -Wl,--image-base=0x100010000 -Wl,-z,max-page-size=16384 \
+    tests/perf/darwin_memory.c -o /tmp/darwin_memory.elf
+python3 tests/linux/macho_static.py /tmp/darwin_memory.elf /tmp/darwin_memory && chmod +x /tmp/darwin_memory
+taskset -c 2 vmia run --root / /tmp/darwin_memory
+taskset -c 2 vmia run --debug no-direct-mmu --root / /tmp/darwin_memory   # through the software TLB
+```
+
+Run the two builds or settings in turns and keep each kernel's minimum: on a shared machine one
+run differs from the next by more than most of the differences looked for.

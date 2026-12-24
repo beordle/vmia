@@ -133,12 +133,22 @@ typedef struct WasmAotJumps {
     uint32_t mask;
     uint32_t count;
     uint32_t alloc_gen;
+    uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
     uint64_t max_pc;
     // The live code whose table slots it holds (wasm_aot_jumps_attach), and the other jump tables
     // that hold them: what the live JIT looks through before it lets go of a module.
     struct WasmAotGlobalCache *owner;
     struct WasmAotJumps *owner_prev, *owner_next;
+#ifdef __wasm_atomics__
+    // Helper-safe mirror of `entries`: only contains slots whose `gen <= min_ack` across all
+    // helper workers so helpers stay in Live JIT while Worker 0 compiles newer modules.
+    IrWasmJump *mt_entries;
+    uint32_t mt_mask;
+    uint32_t mt_synced_gen;
+    uint32_t mt_synced_count;
+    uint32_t mt_synced_alloc;
+#endif
 } WasmAotJumps;
 
 // Worker-local, like the hotness scores. Serial includes the process, ISA and
@@ -174,7 +184,8 @@ typedef struct WasmAotLiftOps {
     int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
-    uint32_t align_mask; // 3 for AArch64, 0 for x86-64
+    uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
+    uint64_t pc_tags;    // as WasmAotJumps.pc_tags
 } WasmAotLiftOps;
 
 typedef struct WasmAotCachedMod {
@@ -184,6 +195,7 @@ typedef struct WasmAotCachedMod {
     uint64_t first_pc;
     uint64_t first_bytes;
     uint64_t full_hash;
+    uint32_t mt_gen;
     uint8_t is_super;
 } WasmAotCachedMod;
 
@@ -215,6 +227,9 @@ typedef struct WasmAotLiveCode {
     // it is out of it (refactor/39-aot.md, section 10.14).
     _Atomic int reading;
     IrWasmJump *_Atomic retired;
+    _Atomic uint32_t mt_gen;
+    void (*mt_quiesce_begin)(void);
+    void (*mt_quiesce_end)(void);
 #endif
 } WasmAotLiveCode;
 
@@ -235,6 +250,15 @@ static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc)
     uint32_t s = ir_wasm_jump_slot(pc, j->mask);
     return j->entries[s].pc == pc ? j->entries[s].function : 0;
 }
+
+#ifdef __wasm_atomics__
+static inline uint32_t wasm_aot_jumps_lookup_mt(const WasmAotJumps *j, uint64_t pc) {
+    if (!j->mt_entries) return 0;
+    uint32_t s = ir_wasm_jump_slot(pc, j->mt_mask);
+    return j->mt_entries[s].pc == pc ? j->mt_entries[s].function : 0;
+}
+void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
+#endif
 
 static inline uint32_t wasm_aot_edge_slot(uint64_t from, uint64_t to) {
     uint32_t key = (uint32_t)(from ^ (from >> 17)) * 0x9e3779b9u ^ (uint32_t)(to ^ (to >> 15));

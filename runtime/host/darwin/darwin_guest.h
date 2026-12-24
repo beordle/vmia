@@ -27,13 +27,15 @@ void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
 void darwin_guest_receive_child_signals(void);
 void darwin_guest_after_fork_ready(void);
-typedef void (*DarwinMappedFileHook)(void *backend, uint64_t start, uint64_t size, uint64_t offset, int fd);
+typedef void (*DarwinMappedFileHook)(const GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd);
 void darwin_guest_set_mapped_file_hook(DarwinMappedFileHook hook);
 void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd);
 // The engine that runs the process's guest code (fixed_native.c for AArch64 guests, x86_engine.c for
 // x86-64 ones): the guest's architecture, and what the process asks of the engine.
 typedef struct {
     GuestMachine machine;
+    // The 32-bit ABI whose programs it runs too (KernelProcess.compat), or 0.
+    GuestMachine compat32;
     const struct GuestAbi *abi;
     // NULL, or why the engine cannot load `program`, prepared (core/task/program.h): execve fails
     // with ENOEXEC before anything changes.
@@ -83,6 +85,7 @@ typedef struct DarwinGuestThread {
     pthread_t host;
     _Atomic int kicked; // the next SIGURG this thread gets is the worker's (darwin_guest_kick)
     struct DarwinGuestThread *next;
+    void *engine_state; // the thread's in an engine whose own threads do not hold this one, or NULL
 } DarwinGuestThread;
 
 // What the engine running guest code does about host signals (darwin_guest_set_signal_engine).
@@ -196,6 +199,10 @@ int darwin_guest_chdir(const char *path);
 // The engine that runs guest code from now on (at start, or execve into another); `engine` must
 // stay valid.
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
+// `process`, of one thread, goes on in `engine` (execve of a program its own does not run, or the
+// worker's choice before the first one), its interruptions as `signals` says; its children start there.
+void darwin_guest_process_set_engine(KernelProcess *process, const DarwinGuestEngine *engine,
+                                     const DarwinSignalEngine *signals);
 void darwin_guest_set_engine(const DarwinGuestEngine *engine);
 
 // `thread` (its task and tid set) is one of its process's, run by host thread `host`, from now

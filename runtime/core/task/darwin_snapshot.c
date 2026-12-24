@@ -61,7 +61,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_put_u32(out, st->last_activity_id);
     snapshot_put_u32(out, (uint32_t)st->storage_folders);
     snapshot_put_bytes(out, st->executable_uuid, sizeof(st->executable_uuid));
-    for (int hi = 0; hi < 2; ++hi) {
+    for (int hi = 0; hi < 3; ++hi) {
         snapshot_put_u32(out, st->hid_queues[hi].wake_port);
         snapshot_put_u32(out, st->hid_queues[hi].queue_size);
         snapshot_put_u64(out, st->hid_queues[hi].queue_addr);
@@ -214,7 +214,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
     st->last_activity_id = snapshot_get_u32(in);
     st->storage_folders = (int)snapshot_get_u32(in);
     snapshot_get_bytes(in, st->executable_uuid, sizeof(st->executable_uuid));
-    for (int hi = 0; hi < 2; ++hi) {
+    for (int hi = 0; hi < 3; ++hi) {
         st->hid_queues[hi].wake_port = snapshot_get_u32(in);
         st->hid_queues[hi].queue_size = snapshot_get_u32(in);
         st->hid_queues[hi].queue_addr = snapshot_get_u64(in);

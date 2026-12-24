@@ -117,7 +117,8 @@ typedef struct HostGlesApi {
     void (*copy_buffer_sub_data)(void *ctx, uint32_t read_target, uint32_t write_target,
                                  uint64_t read_off, uint64_t write_off, uint64_t size);
     // Optional: backend-native live state snapshot (e.g. WebGPUGl async readback + live object table).
-    // When both are non-NULL, host_gles skips the runtime command journal (0 runtime overhead).
+    // Both callbacks are required for host_gles_snapshot_save/restore once a GLES context
+    // is live (-LINUX_ENOTSUP otherwise); without one there is no state of the backend's to save.
     int (*snapshot_save)(void *ctx, uint8_t **out_buf, size_t *out_len);
     int (*snapshot_restore)(void *ctx, const uint8_t *buf, size_t len);
 } HostGlesApi;
@@ -129,7 +130,7 @@ typedef struct HostGles HostGles;
 HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback);
 void host_gles_free(HostGles *gles);
 const HostGpu *host_gles_gpu(HostGles *gles);
-// Self-serializes / restores persistent GLES 3.0 state (contexts + state-mutating journal) into a
+// Serializes / restores live GLES 3.0 state (context name maps + backend state blob) into a
 // caller-freed byte buffer so any host worker can wrap it as a `display.gpu` KernelSnapshotDevice.
 int host_gles_snapshot_save(HostGles *gles, uint8_t **out_buf, size_t *out_len);
 int host_gles_snapshot_restore(HostGles *gles, const uint8_t *buf, size_t len);

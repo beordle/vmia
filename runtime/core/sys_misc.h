@@ -5,12 +5,12 @@
 // (syscall.c) call.
 
 #include "guest.h"
+#include "core/fs/kernfs.h"
 #include "core/task/task.h"
 
 int64_t uname_guest(struct KernelTask *task, GuestAddress address, const char *machine);
-// Guest RAM budget. Charge mapped guest pages once per address space.
+// Guest RAM budget (KERNEL_RAM_KB, core/fs/kernfs.h). Charge mapped guest pages once per address space.
 // Shared pages can occur in several resident sets. This is not host PSS.
-enum { KERNEL_RAM_KB = 8 * 1024 * 1024 };
 static inline uint64_t kernel_free_kb(uint64_t resident) {
     return resident / 1024 < KERNEL_RAM_KB ? KERNEL_RAM_KB - resident / 1024 : 0;
 }

@@ -4,6 +4,7 @@
 
 #include "abi/guest_abi.h"
 #include "core/linux_errno.h"
+#include "core/syscall_compat.h"
 #include "core/instance/process_table.h"
 #include "core/task/observe.h"
 #include "core/task/remote.h"
@@ -383,6 +384,7 @@ void kernel_ptrace_apply_step(KernelTask *task, struct GuestContext *regs) {
 static int ends_thread(GuestMachine machine, uint64_t number) {
     if (machine == GUEST_AARCH64) return number == 93 || number == 94;
     if (machine == GUEST_I386) return number == 1 || number == 252;
+    if (machine == GUEST_AARCH32) return number == 1 || number == 248;
     return number == 60 || number == 231;
 }
 
@@ -844,7 +846,7 @@ static int write_regs(KernelTask *task, int32_t target, uint64_t set, uint32_t v
 // reads 0 and cannot be written.
 static int user_word(KernelTask *task, int32_t target, uint64_t offset, uint64_t *word, int write) {
     const GuestAbi *abi = task->process->abi;
-    unsigned width = abi->machine == GUEST_I386 ? 4 : 8;
+    unsigned width = guest_machine_is_32bit(abi->machine) ? 4 : 8;
     if (!abi->ptrace_user_bytes || (offset & (width - 1)) || offset >= abi->ptrace_user_bytes) return -LINUX_EIO;
     if (!write) *word = 0;
     if (offset >= abi->ptrace_regs_bytes) {
@@ -1001,7 +1003,7 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
             LinuxSigInfo32 narrow;
             if (compat ? guest_copy_in(memory, data, &narrow, sizeof(narrow)) : guest_copy_in(memory, data, &given, sizeof(given)))
                 return -LINUX_EFAULT;
-            if (compat) kernel_siginfo_from_ia32(&narrow, &given, 0);
+            if (compat) kernel_siginfo_from_compat(&narrow, &given, 0);
         }
         KernelPtraceRecord *trace;
         int error = kernel_ptable_ptrace_get(table, task->tid, target, 1, &trace);
@@ -1019,7 +1021,7 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
             kernel_siginfo_encode(&siginfo, &out);
             if (!compat) return guest_copy_out(memory, data, &out, sizeof(out)) ? -LINUX_EFAULT : 0;
             LinuxSigInfo32 narrow;
-            kernel_siginfo_to_ia32(&out, &narrow, 0);
+            kernel_siginfo_to_compat(&out, &narrow, 0);
             return guest_copy_out(memory, data, &narrow, sizeof(narrow)) ? -LINUX_EFAULT : 0;
         }
         return 0;

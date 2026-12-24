@@ -1280,6 +1280,8 @@ static int fuse_access(void *instance, KernelFsNode dir, const char *path, int n
     FuseFs *fs = instance;
     // With default_permissions the kernel decides from the mode, and never asks.
     if (fs->options.default_permissions) return KERNEL_FS_ACCESS_BY_MODE;
+    // Without it, a lookup's search of a directory is not checked: the daemon's lookup answers.
+    if (mode & KERNEL_ACCESS_LOOKUP) return 0;
     Found found;
     int error = walk(fs, dir, path, !nofollow, 0, &found);
     if (error) return error;

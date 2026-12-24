@@ -8,7 +8,7 @@
 //
 // The record is the bytes "VMIAWS1" and a NUL, then pairs of NUL-ended strings, a key and its
 // value: `arg`, `env`, `debug` and `publish` once per item, in order; `cwd`, `user`, `trace`,
-// `cpu`, `insn-policy`, `egress`, `dns` and `remap` at most once; `allow-setuid`, `restore` and
+// `cpu`, `platform`, `insn-policy`, `egress`, `dns` and `remap` at most once; `allow-setuid`, `restore` and
 // `ready` with the value "1". A key a worker does not know makes the record not one: launcher and
 // worker are one build.
 #include "run_spec.h"
@@ -28,6 +28,9 @@ typedef struct {
     RunStrings publish;
     const char *cwd; // the guest's working directory (-w); NULL: /
     const char *user, *trace, *cpu, *insn_policy, *engine, *egress, *dns; // NULL when not given
+    // The guest platform of its program where the worker runs more than one and must know before it
+    // starts (macOS's x86_64 slice: linux/arm64), as RunSpec.platform; NULL: the host's.
+    const char *platform;
     // A restore's guest mount points taken from the command line whatever the snapshot recorded
     // (run_spec_remap); NULL: none.
     const char *remap;

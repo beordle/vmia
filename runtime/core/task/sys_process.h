@@ -122,6 +122,11 @@ void kernel_task_name_after(KernelTask *task, const KernelExec *program);
 // execve went past the point of no return in `task`: the process runs `program` now
 // (kernel_process_show), and the thread is its first one, whose tid is the pid.
 void kernel_process_exec(KernelTask *task, const KernelExec *program);
+// The program the process runs, just loaded with its vDSO at `vdso` (0: none), is one of `abi`: its own
+// machine's, or a 32-bit ABI's beside it (KernelProcess.compat). Sets KernelProcess.abi and where its
+// handlers return without SA_RESTORER (vdso_sigreturn): AArch64's trampoline in the vDSO; IA-32's two,
+// the rt frame's and the old one's (vdso_sigreturn_legacy); AArch32's code in the vectors page.
+void kernel_process_program_installed(KernelProcess *process, const struct GuestAbi *abi, GuestAddress vdso);
 
 // A thread ends, its process's last one too: the futexes its robust list holds are released
 // (kernel_futex_exit_robust_list), and a thread other than the first leaves the table. The host

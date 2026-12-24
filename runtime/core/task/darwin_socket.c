@@ -137,6 +137,16 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
             case 0x1006: opt = 20; break; // SO_RCVTIMEO
             case 0x1007: opt = 4; break;  // SO_ERROR
             case 0x1008: opt = 3; break;  // SO_TYPE
+            case 0x1100: case 0x1101: { // SO_DEFUNCTOK, SO_ISDEFUNCT
+                if (number == 105) return 0; // setsockopt
+                uint32_t len = 0;
+                if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
+                int32_t val = opt == 0x1100 ? 1 : 0;
+                uint32_t out_len = len < sizeof(val) ? len : (uint32_t)sizeof(val);
+                if (out_len && guest_copy_out(memory, args[3], &val, out_len)) return -LINUX_EFAULT;
+                if (guest_copy_out(memory, args[4], &out_len, sizeof(out_len))) return -LINUX_EFAULT;
+                return 0;
+            }
             case 0x1022: { // SO_NOSIGPIPE
                 GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
                 GuestFileDescription *fd_desc = table ? guest_fd_file(table, (int)args[0]) : NULL;
@@ -358,9 +368,10 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
         LinuxMsghdr lm = {
             .name = dm.name, .namelen = dm.namelen,
             .iov = dm.iov, .iovlen = (uint64_t)(uint32_t)dm.iovlen,
-            .control = dm.control, .controllen = dm.controllen,
+            .control = 0, .controllen = 0,
             .flags = (uint32_t)darwin_sock_flags(dm.flags),
         };
+        enum { SCRATCH_CMSG_OFF = 320, SCRATCH_CMSG_CAP = 4096 - SCRATCH_CMSG_OFF };
         int64_t ret = 0;
         uint32_t orig_dcontrollen = dm.controllen;
         if (is_send && dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
@@ -372,47 +383,50 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
                 if (guest_copy_out(memory, lm.name, sbuf, dm.namelen)) ret = -LINUX_EFAULT;
             }
         }
-        // Translate Darwin 12-byte cmsghdr (4-byte aligned, SOL_SOCKET=0xffff) <-> Linux 16-byte cmsghdr (8-byte aligned, SOL_SOCKET=1).
-        if (!ret && dm.control && dm.controllen) {
-            if (is_send) {
-                if (dm.controllen > 1024) ret = -LINUX_EINVAL;
-                else {
-                    uint8_t dctrl[1024], lctrl[1536];
-                    if (guest_copy_in(memory, dm.control, dctrl, dm.controllen)) ret = -LINUX_EFAULT;
-                    else {
-                        size_t doff = 0, loff = 0;
-                        while (doff + 12 <= dm.controllen) {
-                            uint32_t dlen = 0; int32_t dlevel = 0, dtype = 0;
-                            memcpy(&dlen, dctrl + doff, 4);
-                            memcpy(&dlevel, dctrl + doff + 4, 4);
-                            memcpy(&dtype, dctrl + doff + 8, 4);
-                            if (dlen < 12 || doff + dlen > dm.controllen) { ret = -LINUX_EINVAL; break; }
-                            size_t payload = dlen - 12;
-                            size_t lrec = (16 + payload + 7) & ~(size_t)7;
-                            if (loff + lrec > sizeof(lctrl)) { ret = -LINUX_EINVAL; break; }
-                            memset(lctrl + loff, 0, lrec);
-                            uint64_t llen = 16 + payload;
-                            int32_t llevel = dlevel == 0xffff ? 1 : dlevel;
-                            memcpy(lctrl + loff, &llen, 8);
-                            memcpy(lctrl + loff + 8, &llevel, 4);
-                            memcpy(lctrl + loff + 12, &dtype, 4);
-                            if (payload) memcpy(lctrl + loff + 16, dctrl + doff + 12, payload);
-                            loff += lrec;
-                            doff += (dlen + 3) & ~(size_t)3;
-                        }
-                        if (!ret) {
-                            lm.control = (uint64_t)scratch + 512;
-                            lm.controllen = loff;
-                            if (loff && guest_copy_out(memory, lm.control, lctrl, loff)) ret = -LINUX_EFAULT;
-                        }
+        if (!ret && is_send && dm.control && dm.controllen) {
+            if (dm.controllen > SCRATCH_CMSG_CAP) {
+                ret = -LINUX_EINVAL;
+            } else {
+                uint8_t dbuf[SCRATCH_CMSG_CAP], lbuf[SCRATCH_CMSG_CAP];
+                if (guest_copy_in(memory, dm.control, dbuf, dm.controllen)) {
+                    ret = -LINUX_EFAULT;
+                } else {
+                    size_t dpos = 0, lpos = 0;
+                    while (dpos + 12 <= dm.controllen) {
+                        uint32_t dlen;
+                        int32_t dlevel, dtype;
+                        memcpy(&dlen, dbuf + dpos, 4);
+                        memcpy(&dlevel, dbuf + dpos + 4, 4);
+                        memcpy(&dtype, dbuf + dpos + 8, 4);
+                        if (dlen < 12 || dlen > dm.controllen - dpos) { ret = -LINUX_EINVAL; break; }
+                        size_t payload = (size_t)dlen - 12;
+                        size_t lentry = 16 + payload;
+                        size_t laligned = (lentry + 7u) & ~(size_t)7u;
+                        if (lpos + laligned > sizeof(lbuf)) { ret = -LINUX_EINVAL; break; }
+                        uint64_t llen = (uint64_t)lentry;
+                        int32_t llevel = dlevel == 0xffff ? 1 : dlevel;
+                        memset(lbuf + lpos, 0, laligned);
+                        memcpy(lbuf + lpos, &llen, 8);
+                        memcpy(lbuf + lpos + 8, &llevel, 4);
+                        memcpy(lbuf + lpos + 12, &dtype, 4);
+                        if (payload) memcpy(lbuf + lpos + 16, dbuf + dpos + 12, payload);
+                        lpos += laligned;
+                        size_t daligned = ((size_t)dlen + 3u) & ~(size_t)3u;
+                        if (daligned > dm.controllen - dpos) break;
+                        dpos += daligned;
+                    }
+                    if (!ret && lpos) {
+                        lm.control = (uint64_t)scratch + SCRATCH_CMSG_OFF;
+                        lm.controllen = lpos;
+                        if (guest_copy_out(memory, lm.control, lbuf, lpos)) ret = -LINUX_EFAULT;
                     }
                 }
-            } else {
-                lm.control = (uint64_t)scratch + 512;
-                size_t lcap = (size_t)dm.controllen + 256;
-                if (lcap > 1536) lcap = 1536;
-                lm.controllen = lcap;
             }
+        } else if (!ret && !is_send && dm.control && dm.controllen) {
+            lm.control = (uint64_t)scratch + SCRATCH_CMSG_OFF;
+            size_t lcap = (size_t)dm.controllen + 64;
+            if (lcap > SCRATCH_CMSG_CAP) lcap = SCRATCH_CMSG_CAP;
+            lm.controllen = lcap;
         }
         if (!ret && guest_copy_out(memory, (uint64_t)scratch, &lm, sizeof(lm))) ret = -LINUX_EFAULT;
         if (!ret) {
@@ -422,42 +436,46 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
             if (nosigpipe) call.args[2] |= 0x4000u; // LINUX_MSG_NOSIGNAL
             ret = kernel_darwin_linux_syscall(task, &call).value;
             if (!is_send && ret >= 0 && !guest_copy_in(memory, (uint64_t)scratch, &lm, sizeof(lm))) {
+                uint32_t dcap = dm.controllen;
                 dm.namelen = lm.namelen;
+                dm.controllen = 0;
                 dm.flags = 0;
                 if (lm.flags & 0x0020) dm.flags |= 0x0010; // MSG_TRUNC
                 if (lm.flags & 0x0008) dm.flags |= 0x0020; // MSG_CTRUNC
                 if (dm.control && orig_dcontrollen && lm.controllen) {
-                    size_t lgot = lm.controllen > 1536 ? 1536 : (size_t)lm.controllen;
-                    uint8_t lctrl[1536], dctrl[1536];
-                    size_t loff = 0, doff = 0;
-                    if (!guest_copy_in(memory, lm.control, lctrl, lgot)) {
-                        while (loff + 16 <= lgot) {
-                            uint64_t llen = 0; int32_t llevel = 0, ltype = 0;
-                            memcpy(&llen, lctrl + loff, 8);
-                            memcpy(&llevel, lctrl + loff + 8, 4);
-                            memcpy(&ltype, lctrl + loff + 12, 4);
-                            if (llen < 16 || loff + llen > lgot) break;
+                    size_t lbytes = lm.controllen > SCRATCH_CMSG_CAP ? SCRATCH_CMSG_CAP : (size_t)lm.controllen;
+                    uint8_t lbuf[SCRATCH_CMSG_CAP], dbuf[SCRATCH_CMSG_CAP];
+                    if (!guest_copy_in(memory, lm.control, lbuf, lbytes)) {
+                        size_t lpos = 0, dpos = 0;
+                        size_t dlimit = orig_dcontrollen > sizeof(dbuf) ? sizeof(dbuf) : (size_t)orig_dcontrollen;
+                        while (lpos + 16 <= lbytes) {
+                            uint64_t llen;
+                            int32_t llevel, ltype;
+                            memcpy(&llen, lbuf + lpos, 8);
+                            memcpy(&llevel, lbuf + lpos + 8, 4);
+                            memcpy(&ltype, lbuf + lpos + 12, 4);
+                            if (llen < 16 || llen > lbytes - lpos) break;
                             size_t payload = (size_t)llen - 16;
-                            size_t drec = (12 + payload + 3) & ~(size_t)3;
-                            if (doff + drec > orig_dcontrollen || doff + drec > sizeof(dctrl)) {
-                                dm.flags |= 0x0020; // MSG_CTRUNC
-                                break;
-                            }
-                            memset(dctrl + doff, 0, drec);
-                            uint32_t dlen = (uint32_t)(12 + payload);
+                            size_t dentry = 12 + payload;
+                            size_t daligned = (dentry + 3u) & ~(size_t)3u;
+                            if (dpos + dentry > dlimit) { dm.flags |= 0x0020; break; } // MSG_CTRUNC
+                            uint32_t dlen = (uint32_t)dentry;
                             int32_t dlevel = llevel == 1 ? 0xffff : llevel;
-                            memcpy(dctrl + doff, &dlen, 4);
-                            memcpy(dctrl + doff + 4, &dlevel, 4);
-                            memcpy(dctrl + doff + 8, &ltype, 4);
-                            if (payload) memcpy(dctrl + doff + 12, lctrl + loff + 16, payload);
-                            doff += drec;
-                            loff += ((size_t)llen + 7) & ~(size_t)7;
+                            size_t clear_len = dpos + daligned <= dlimit ? daligned : dentry;
+                            memset(dbuf + dpos, 0, clear_len);
+                            memcpy(dbuf + dpos, &dlen, 4);
+                            memcpy(dbuf + dpos + 4, &dlevel, 4);
+                            memcpy(dbuf + dpos + 8, &ltype, 4);
+                            if (payload) memcpy(dbuf + dpos + 12, lbuf + lpos + 16, payload);
+                            dpos += clear_len;
+                            size_t laligned = ((size_t)llen + 7u) & ~(size_t)7u;
+                            if (laligned > lbytes - lpos) break;
+                            lpos += laligned;
                         }
-                        if (doff) (void)guest_copy_out(memory, dm.control, dctrl, doff);
+                        if (dpos && !guest_copy_out(memory, dm.control, dbuf, dpos))
+                            dm.controllen = (uint32_t)dpos;
                     }
-                    dm.controllen = (uint32_t)doff;
-                } else {
-                    dm.controllen = 0;
+                    (void)dcap;
                 }
                 if (dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
                     uint8_t sbuf[256];
