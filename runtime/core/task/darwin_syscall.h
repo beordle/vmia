@@ -465,7 +465,7 @@ typedef struct {
     unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
     uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
     uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
-    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport slots (0 = empty)
+    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport/semaphore slots (0 = empty)
     uint16_t service_port_head; // 1-based head of active DARWIN_PORT_SERVICE slots (0 = empty)
     uint16_t iokit_port_head;   // 1-based head of active DARWIN_PORT_IOKIT slots (0 = empty)
     uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)

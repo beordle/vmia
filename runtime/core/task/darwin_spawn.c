@@ -89,7 +89,10 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         if (request->set_exec) {
             GuestFdTable *staged = calloc(1, sizeof(*staged));
             if (!staged) return -LINUX_ENOMEM;
-            guest_fd_table_copy((task->process->files ? task->process->files->table : NULL), staged);
+            if (guest_fd_table_copy((task->process->files ? task->process->files->table : NULL), staged)) {
+                free(staged);
+                return -LINUX_ENOMEM;
+            }
             // SETEXEC runs in the caller. A later failed action must not
             // leave it in a different directory or with altered descriptors.
             KernelFiles *current = task->process->files;
@@ -99,7 +102,8 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
                     change_dir = 1;
             KernelFiles files = {0};
             error = kernel_files_inherit(current, &files, staged, !change_dir);
-            uint64_t replaced[GUEST_FD_BITMAP_WORDS] = {0};
+            uint64_t *replaced = calloc(GUEST_FD_BITMAP_WORDS, sizeof(*replaced));
+            if (!error && !replaced) error = -LINUX_ENOMEM;
             if (!error) error = darwin_spawn_files(&files, request, replaced);
             if (!error && !current) error = -LINUX_EBADF; // no table to commit the actions to
             if (error) guest_fd_table_close_all(staged);
@@ -112,6 +116,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
                 }
             }
             kernel_files_release(&files);
+            free(replaced);
             free(staged);
         } else {
             error = darwin_spawn_files(task->process->files, request, NULL);
@@ -146,6 +151,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
     if (request->audit_session >= 100000) {
         DarwinAuditInfo info = darwin_audit_info(task);
         info.session = request->audit_session;
+        darwin_audit_sync_initial_flag(&info);
         task->process->darwin_audit = info;
     }
     if (request->flags & 0x0400 /* POSIX_SPAWN_SETSID */) {
@@ -303,8 +309,11 @@ static int darwin_check_storage_scope(void *context, const char *path, const cha
     if (!relative || !*relative) return -LINUX_EPERM;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) {
         if (!darwin_user_vault(task, path, status, request->label)) return -LINUX_EPERM;
+        size_t path_len = strlen(path);
+        if (path_len >= sizeof(request->pending.root_path)) return -LINUX_ENAMETOOLONG;
         request->pending = (DarwinVaultLabel){.dev = status->dev, .ino = status->ino, .owner = status->uid};
         strcpy(request->pending.name, request->label);
+        memcpy(request->pending.root_path, path, path_len + 1);
     }
     const KernelProcess *process = task->process;
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path, .mode = 0040000};
@@ -313,8 +322,75 @@ static int darwin_check_storage_scope(void *context, const char *path, const cha
     return access > 0 ? -LINUX_EPERM : access;
 }
 
-// Only the process-bound container class from 25A362. The opaque text is
-// generated inside this instance and is never passed to the host sandbox.
+static void darwin_hex_encode(const uint8_t *bytes, size_t nbytes, char *out) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < nbytes; ++i) {
+        out[i * 2] = digits[bytes[i] >> 4];
+        out[i * 2 + 1] = digits[bytes[i] & 15];
+    }
+    out[nbytes * 2] = 0;
+}
+
+static int darwin_canonicalize_extension_path(KernelFiles *files, const char *path, int follow,
+                                              int prefix_match, char out[DARWIN_PATH_MAX],
+                                              const char **mount_path) {
+    *mount_path = NULL;
+    if (!files) {
+        size_t len = strlen(path);
+        if (len >= DARWIN_PATH_MAX) return -LINUX_ENAMETOOLONG;
+        memcpy(out, path, len + 1);
+        return 0;
+    }
+    KernelPath resolved;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path,
+                                    follow ? KERNEL_PATH_FOLLOW : 0, &resolved);
+    if (!error) {
+        error = kernel_path_guest_name(&resolved, out, DARWIN_PATH_MAX);
+        if (!error) *mount_path = kernel_mount_relative_path(resolved.mount, out);
+        kernel_path_release(&resolved);
+        return error;
+    }
+    if (!prefix_match || error != -LINUX_ENOENT) return error;
+    // SANDBOX_EXTENSION_PREFIXMATCH allows issuing an extension for a path whose leaf
+    // does not yet exist; resolve the longest existing ancestor so symlinks like /var -> /private/var
+    // match canonicalized sandbox rules.
+    char prefix[DARWIN_PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof(prefix)) return -LINUX_ENAMETOOLONG;
+    memcpy(prefix, path, len + 1);
+    while (len > 1 && prefix[len - 1] == '/') prefix[--len] = 0;
+    size_t cut = len;
+    while (cut > 0) {
+        while (cut > 0 && prefix[cut - 1] != '/') --cut;
+        size_t ancestor_len = cut > 1 ? cut - 1 : 1;
+        char saved = prefix[ancestor_len];
+        prefix[ancestor_len] = 0;
+        error = kernel_path_resolve(files, KERNEL_AT_FDCWD, prefix, KERNEL_PATH_FOLLOW, &resolved);
+        prefix[ancestor_len] = saved;
+        if (!error) {
+            char base[DARWIN_PATH_MAX];
+            error = kernel_path_guest_name(&resolved, base, sizeof(base));
+            const KernelMount *mount = resolved.mount;
+            kernel_path_release(&resolved);
+            if (error) return error;
+            const char *suffix = path + (cut > 1 ? cut - 1 : 0);
+            size_t base_len = strlen(base), suffix_len = strlen(suffix);
+            if (base_len == 1 && base[0] == '/' && suffix[0] == '/') base_len = 0;
+            if (base_len + suffix_len >= DARWIN_PATH_MAX) return -LINUX_ENAMETOOLONG;
+            memcpy(out, base, base_len);
+            memcpy(out + base_len, suffix, suffix_len + 1);
+            *mount_path = kernel_mount_relative_path(mount, out);
+            return 0;
+        }
+        if (error != -LINUX_ENOENT) return error;
+        if (cut <= 1) break;
+        --cut;
+    }
+    return -LINUX_ENOENT;
+}
+
+// Handles container extensions (25A362) and app-sandbox file extensions issued by system agents.
+// The opaque text is generated inside this instance and is never passed to the host sandbox.
 static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin, unsigned op, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     KernelProcessTable *table = kernel_cred_table(task->process);
@@ -324,38 +400,35 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         struct { uint64_t handle, reserved[2]; } request;
         if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
         if (request.reserved[0] || request.reserved[1]) return -LINUX_ENOSYS;
-        if (request.handle & (UINT64_C(1) << 62)) return 0; // app-sandbox file extension handle
-        return kernel_ptable_release_darwin_container(table, pid, request.handle);
+        int result = kernel_ptable_release_darwin_container(table, pid, request.handle);
+        if (result == -LINUX_EINVAL) result = kernel_ptable_release_darwin_extension(table, pid, request.handle);
+        return result;
     }
     if (!darwin->entropy) return -LINUX_ENOSYS;
     if (op == DARWIN_SANDBOX_EXTENSION_CONSUME) {
         struct { uint64_t text, length, output; } request;
         if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-        if (request.length != sizeof(token)) {
-            if (request.length > 0 && request.length <= 2048) {
-                char ext_buf[2048];
-                if (guest_copy_in(memory, request.text, ext_buf, (size_t)request.length)) return -LINUX_EFAULT;
-                ext_buf[request.length - 1] = 0;
-                if (strstr(ext_buf, ";com.apple.app-sandbox.read")) {
-                    uint64_t handle;
-                    if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(handle), GUEST_WRITE) != sizeof(handle))
-                        return -LINUX_EFAULT;
-                    darwin->entropy(&handle, sizeof(handle));
-                    handle = (handle & INT64_MAX) | (UINT64_C(1) << 62) | 1u;
-                    return guest_copy_out(memory, request.output, &handle, sizeof(handle));
-                }
-            }
+        char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
+        int is_container = request.length == sizeof(token);
+        if (!is_container && request.length != sizeof(ext)) {
+            if (darwin->diag_log) darwin->diag_log("sandbox_ext_consume_len", request.length, pid, 0);
             return -LINUX_ENOSYS;
         }
-        if (guest_copy_in(memory, request.text, token, sizeof(token))) return -LINUX_EFAULT;
-        if (token[sizeof(token) - 1]) return -LINUX_EINVAL;
+        if (is_container) {
+            if (guest_copy_in(memory, request.text, token, sizeof(token))) return -LINUX_EFAULT;
+            if (token[sizeof(token) - 1]) return -LINUX_EINVAL;
+        } else {
+            if (guest_copy_in(memory, request.text, ext, sizeof(ext))) return -LINUX_EFAULT;
+            if (ext[sizeof(ext) - 1]) return -LINUX_EINVAL;
+        }
         uint64_t handle;
         // Check output before consuming. A rejected token must leave the result untouched.
         if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(handle), GUEST_WRITE) != sizeof(handle))
             return -LINUX_EFAULT;
         darwin->entropy(&handle, sizeof(handle));
         handle = (handle & INT64_MAX) | 1;
-        int result = kernel_ptable_consume_darwin_container(table, pid, token, handle);
+        int result = is_container ? kernel_ptable_consume_darwin_container(table, pid, token, handle)
+                                  : kernel_ptable_consume_darwin_extension(table, pid, ext, handle);
         if (result) return result;
         return guest_copy_out(memory, request.output, &handle, sizeof(handle));
     }
@@ -364,48 +437,78 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     char name[128], path[DARWIN_PATH_MAX];
     int error = guest_copy_string(memory, request.name, name, sizeof(name));
     if (error) return error;
-    if (request.kind == 0 &&
-        (!strcmp(name, "com.apple.app-sandbox.read") || !strcmp(name, "com.apple.app-sandbox.read-write"))) {
+    if (!strcmp(name, "com.apple.sandbox.container")) {
+        if (request.kind || (request.flags & ~0x3c076u)) return -LINUX_ENOSYS;
+        if (!request.pid || request.pid > INT32_MAX || !request.version || request.version > INT32_MAX)
+            return -LINUX_EINVAL;
+        if (!darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority")) return -LINUX_EPERM;
         error = guest_copy_string(memory, request.path, path, sizeof(path));
         if (error) return error;
-        const char *digits = "0123456789abcdef";
-        uint8_t bytes[32];
-        char hex[65];
-        darwin->entropy(bytes, sizeof(bytes));
-        for (size_t i = 0; i < sizeof(bytes); ++i) {
-            hex[i * 2] = digits[bytes[i] >> 4];
-            hex[i * 2 + 1] = digits[bytes[i] & 15];
+        char canonical[DARWIN_PATH_MAX];
+        const char *mount_path = NULL;
+        int follow = (request.flags & 0x0020u) == 0; // SANDBOX_EXTENSION_NOFOLLOW
+        error = darwin_canonicalize_extension_path(task->process->files, path, follow, 0, canonical, &mount_path);
+        if (error) return error;
+        if (kernel_ptable_darwin_container_registered(table, canonical)) {
+            if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(token), GUEST_WRITE) != sizeof(token))
+                return -LINUX_EFAULT;
+            uint8_t bytes[(sizeof(token) - 1) / 2];
+            darwin->entropy(bytes, sizeof(bytes));
+            darwin_hex_encode(bytes, sizeof(bytes), token);
+            error = kernel_ptable_issue_darwin_container(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, token);
+            if (!error) return guest_copy_out(memory, request.output, token, sizeof(token));
+            return error;
         }
-        hex[64] = 0;
-        char ext_tok[DARWIN_PATH_MAX + 192];
-        int n = snprintf(ext_tok, sizeof(ext_tok),
-                         "%s;00;00000000;00000000;00000000;000000000000001a;%s;01;00000000;0000000000000000;03;%s",
-                         hex, name, path);
-        if (n < 0 || (size_t)n >= sizeof(ext_tok)) return -LINUX_ENAMETOOLONG;
-        size_t out_len = (size_t)n + 1u;
-        if (guest_memory_prefix(memory, (GuestAddress){request.output}, out_len, GUEST_WRITE) != out_len)
+        // Unregistered container classes (e.g. DaemonData in /Library/Daemon Containers/<UUID>/Data)
+        // are issued by containermanagerd as scoped read-write file extensions.
+        char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
+        if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(ext), GUEST_WRITE) != sizeof(ext))
             return -LINUX_EFAULT;
-        return guest_copy_out(memory, request.output, ext_tok, out_len);
+        uint8_t ext_bytes[(sizeof(ext) - 1) / 2];
+        darwin->entropy(ext_bytes, sizeof(ext_bytes));
+        darwin_hex_encode(ext_bytes, sizeof(ext_bytes), ext);
+        error = kernel_ptable_issue_darwin_extension(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, 1, ext);
+        if (error) return error;
+        return guest_copy_out(memory, request.output, ext, sizeof(ext));
     }
-    if (request.kind || request.flags != 0x30020) return -LINUX_ENOSYS;
-    if (!request.pid || request.pid > INT32_MAX || !request.version || request.version > INT32_MAX) return -LINUX_EINVAL;
-    if (strcmp(name, "com.apple.sandbox.container")) return -LINUX_ENOSYS;
-    if (!darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority")) return -LINUX_EPERM;
+    // Accept macOS SANDBOX_EXTENSION_{CANONICAL,PREFIXMATCH,NO_REPORT,NOFOLLOW,NO_STORAGE_CLASS,USER_INTENT,MACL_LEARNING}
+    // plus internal target flags (_to_self 0x10000, _to_process 0x20000) for file extension classes.
+    if (request.kind || (request.flags & ~0x3c076u)) {
+        if (darwin->diag_log) darwin->diag_log("sbx_ext_flags", request.flags, request.kind, 0);
+        return -LINUX_ENOSYS;
+    }
+    if (((request.flags & 0x10000u) && (!request.pid || request.pid > INT32_MAX)) ||
+        ((request.flags & 0x20000u) && (!request.version || request.version > INT32_MAX)))
+        return -LINUX_EINVAL;
     error = guest_copy_string(memory, request.path, path, sizeof(path));
     if (error) return error;
-    if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(token), GUEST_WRITE) != sizeof(token))
-        return -LINUX_EFAULT;
-    const char *digits = "0123456789abcdef";
-    uint8_t bytes[(sizeof(token) - 1) / 2];
-    darwin->entropy(bytes, sizeof(bytes));
-    for (size_t i = 0; i < sizeof(bytes); ++i) {
-        token[i * 2] = digits[bytes[i] >> 4];
-        token[i * 2 + 1] = digits[bytes[i] & 15];
-    }
-    token[sizeof(token) - 1] = 0;
-    error = kernel_ptable_issue_darwin_container(table, pid, (int32_t)request.pid, (uint32_t)request.version, path, token);
+    if (*path != '/') return -LINUX_EINVAL;
+    char canonical[DARWIN_PATH_MAX];
+    const char *mount_path = NULL;
+    int follow = (request.flags & 0x0020u) == 0;       // SANDBOX_EXTENSION_NOFOLLOW
+    int prefix_match = (request.flags & 0x0004u) != 0; // SANDBOX_EXTENSION_PREFIXMATCH
+    error = darwin_canonicalize_extension_path(task->process->files, path, follow, prefix_match, canonical, &mount_path);
     if (error) return error;
-    return guest_copy_out(memory, request.output, token, sizeof(token));
+    int read_only = !strcmp(name, "com.apple.app-sandbox.read");
+    int writable = !strcmp(name, "com.apple.app-sandbox.read-write");
+    int is_app_group = !strcmp(name, "com.apple.sandbox.application-group");
+    if (!(is_app_group && darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority"))) {
+        const DarwinSandboxFile file = {.path = canonical, .mount_path = mount_path, .mode = 0040000};
+        unsigned sbx_op = writable ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
+        int access = kernel_ptable_darwin_sandbox_file(table, pid, sbx_op, &file);
+        if (access) return access < 0 ? access : -LINUX_EPERM;
+    }
+    char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
+    if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(ext), GUEST_WRITE) != sizeof(ext))
+        return -LINUX_EFAULT;
+    uint8_t bytes[(sizeof(ext) - 1) / 2];
+    darwin->entropy(bytes, sizeof(bytes));
+    darwin_hex_encode(bytes, sizeof(bytes), ext);
+    int32_t target_pid = (request.flags & (0x10000u | 0x20000u)) ? (int32_t)request.pid : 0;
+    uint32_t target_version = (request.flags & 0x20000u) ? (uint32_t)request.version : 0;
+    error = kernel_ptable_issue_darwin_extension(table, pid, target_pid, target_version, canonical, !read_only, ext);
+    if (error) return error;
+    return guest_copy_out(memory, request.output, ext, sizeof(ext));
 }
 
 static int darwin_register_app_container(KernelTask *task, uint64_t address) {
@@ -418,9 +521,23 @@ static int darwin_register_app_container(KernelTask *task, uint64_t address) {
     char path[DARWIN_PATH_MAX];
     int error = kernel_files_directory_info(task->process->files, (int)fd, path, sizeof(path), &status);
     if (error) return error;
-    if (status.uid != kernel_task_cred(task)->euid) return -LINUX_EPERM;
+    uint32_t euid = kernel_task_cred(task)->euid;
+    if (status.uid != euid && euid != 0) return -LINUX_EPERM;
     return kernel_ptable_register_darwin_container(kernel_cred_table(task->process), task->process->pid,
                                                    status.uid, path);
+}
+
+static int darwin_check_app_container(KernelTask *task, uint64_t address) {
+    struct { uint64_t fd, out_ptr, reserved; } req;
+    if (guest_copy_in(task->process->memory, address, &req, sizeof(req))) return -LINUX_EFAULT;
+    if (req.fd > INT32_MAX) return -LINUX_EBADF;
+    if (!req.out_ptr) return -LINUX_EINVAL;
+    KernelStat status;
+    char path[DARWIN_PATH_MAX];
+    int error = kernel_files_directory_info(task->process->files, (int)req.fd, path, sizeof(path), &status);
+    if (error) return error;
+    uint8_t flags = kernel_ptable_darwin_container_registered(kernel_cred_table(task->process), path) ? 1u : 0u;
+    return guest_copy_out(task->process->memory, req.out_ptr, &flags, sizeof(flags)) ? -LINUX_EFAULT : 0;
 }
 
 static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
@@ -437,33 +554,42 @@ static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
             !task->process->darwin.storage_folders) return -LINUX_EPERM;
         kind = KERNEL_STORAGE_LABEL_FOLDERS;
     } else if (*label) {
+        if (strchr(label, '/')) return -LINUX_EINVAL;
         kind = KERNEL_STORAGE_LABEL_DATAVAULT;
     } else {
         return -LINUX_EOPNOTSUPP;
     }
     DarwinStorageRequest scope = {.task = task, .label = label};
-    error = kernel_files_set_dir_attribute(task->process->files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
-                                           kind, label, darwin_check_storage_scope, &scope);
+    error = kernel_files_set_dir_attribute(task->process->files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL, kind,
+                                           label, darwin_check_storage_scope, &scope);
     if (!error) task->process->darwin.pending_vault = scope.pending;
     return error;
 }
 
-static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
+static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     DarwinSandboxApply request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    if (!request.size || request.size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
-    if (!!request.container != !!request.container_size || request.container_size > DARWIN_PATH_MAX)
+    if (!request.size || request.size > DARWIN_SANDBOX_PROFILE_MAX) {
+        if (darwin && darwin->diag_log) darwin->diag_log("sandbox_apply_size", request.size, 0, 0);
         return -LINUX_EINVAL;
+    }
+    if (!!request.container != !!request.container_size || request.container_size > DARWIN_PATH_MAX) {
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("sandbox_apply_cont", request.container, request.container_size, 0);
+        return -LINUX_EINVAL;
+    }
     if (request.container) {
         char container_path[DARWIN_PATH_MAX];
         if (guest_copy_in(memory, request.container, container_path, (size_t)request.container_size))
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (request.size > KERNEL_DARWIN_SANDBOX_POOL_BYTES) {
+    if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("sandbox_apply_e2big", request.size, task->process->pid, 0);
         return -LINUX_E2BIG;
     }
     uint8_t *bytes = malloc((size_t)request.size);
@@ -472,6 +598,22 @@ static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
     if (!result)
         result = kernel_ptable_install_darwin_sandbox(table, task->process->pid,
                                                      bytes, (size_t)request.size);
+    if (result < 0 && darwin && darwin->diag_log) {
+        darwin->diag_log("sandbox_apply_err", request.size, result,
+                         table ? (int64_t)table->records->flags : -1);
+        if (result == -LINUX_EOPNOTSUPP) {
+            DarwinSandboxProfile p;
+            int d = darwin_sandbox_profile_decode(bytes, (size_t)request.size, &p);
+            if (d < 0) {
+                darwin->diag_log("sandbox_decode_err", d, bytes[0] | ((int64_t)bytes[1] << 8),
+                                 (int64_t)bytes[6] | ((int64_t)bytes[7] << 8) | ((int64_t)bytes[8] << 16));
+            } else {
+                uint32_t bop = 0, bflt = 0, barg = 0;
+                (void)darwin_sandbox_check_guest_profile_diag(&p, DARWIN_SANDBOX_MACOS_25A362, &bop, &bflt, &barg);
+                darwin->diag_log("sandbox_why", bop, bflt, barg);
+            }
+        }
+    }
     free(bytes);
     return result;
 }
@@ -671,10 +813,39 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
             if (error) return error;
             KernelPath resolved;
             error = kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
-            if (error) return error;
-            error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
-            if (!error) mount_path = kernel_mount_relative_path(resolved.mount, argument);
-            kernel_path_release(&resolved);
+            if (!error) {
+                error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
+                if (!error) mount_path = kernel_mount_relative_path(resolved.mount, argument);
+                kernel_path_release(&resolved);
+            } else if (error == -LINUX_ENOENT) {
+                // Allow sandbox_check on a not-yet-created leaf by resolving its parent directory.
+                const char *slash = strrchr(path, '/');
+                if (slash && slash[1]) {
+                    char parent[DARWIN_PATH_MAX];
+                    size_t plen = (slash == path) ? 1 : (size_t)(slash - path);
+                    if (plen < sizeof(parent)) {
+                        memcpy(parent, path, plen);
+                        parent[plen] = 0;
+                        if (!kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, parent,
+                                                 KERNEL_PATH_FOLLOW, &resolved)) {
+                            char pcanon[DARWIN_PATH_MAX];
+                            if (!kernel_path_guest_name(&resolved, pcanon, sizeof(pcanon))) {
+                                size_t clen = strlen(pcanon);
+                                size_t llen = strlen(slash + 1);
+                                int need_slash = !(clen == 1 && pcanon[0] == '/');
+                                if (clen + (size_t)need_slash + llen < sizeof(argument)) {
+                                    memcpy(argument, pcanon, clen);
+                                    if (need_slash) argument[clen++] = '/';
+                                    memcpy(argument + clen, slash + 1, llen + 1);
+                                    mount_path = kernel_mount_relative_path(resolved.mount, argument);
+                                    error = 0;
+                                }
+                            }
+                            kernel_path_release(&resolved);
+                        }
+                    }
+                }
+            }
             if (error) return error;
         } else if (!operation) {
             if (!strncmp(operation_name, "iokit-", 6)) {
@@ -715,6 +886,49 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
 }
 
+static int darwin_sandbox_passthrough_access(KernelTask *task, uint64_t address) {
+    enum { PASSTHROUGH_OWNED = 0x100u };
+    const GuestMemory *memory = task->process->memory;
+    KernelFiles *files = task->process->files;
+    if (!files) return -LINUX_ENOSYS;
+    struct { int64_t fd; uint64_t mode; } req;
+    if (guest_copy_in(memory, address, &req, sizeof(req))) return -LINUX_EFAULT;
+    if (req.fd < 0 || req.fd > INT32_MAX) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)req.fd);
+    if (!resource || !resource->ops || !resource->ops->stat) return -LINUX_EBADF;
+    int require_owner = (req.mode & PASSTHROUGH_OWNED) != 0;
+    uint64_t posix_mode = 0;
+    int mode_err = darwin_translate_access_mode(task, req.mode & ~(uint64_t)PASSTHROUGH_OWNED, 1, &posix_mode);
+    if (mode_err) return mode_err;
+    KernelStat st = {0};
+    int err = resource->ops->stat(resource->metadata, &st);
+    if (err) return err;
+    if (posix_mode & 2u) {
+        char path[DARWIN_PATH_MAX];
+        if (!kernel_files_describe_file(files, resource, path, sizeof(path))) {
+            const char *rest = NULL;
+            const KernelMount *mount = kernel_files_find_mount(files, path, &rest);
+            if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
+        }
+    }
+    const KernelCredentials *cred = kernel_task_cred(task);
+    if (require_owner && cred->euid != 0 && cred->euid != st.uid) return -LINUX_EACCES;
+    int is_dir = (st.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    uint32_t rwx;
+    if (cred->euid == 0) {
+        rwx = 4u | 2u | ((is_dir || (st.mode & 0111u)) ? 1u : 0u);
+    } else {
+        uint32_t shift = (cred->euid == st.uid) ? 6u : ((cred->egid == st.gid) ? 3u : 0u);
+        rwx = (st.mode >> shift) & 7u;
+    }
+    if (((posix_mode & 4u) && !(rwx & 4u)) ||
+        ((posix_mode & 2u) && !(rwx & 2u)) ||
+        ((posix_mode & 1u) && !(rwx & 1u))) {
+        return -LINUX_EACCES;
+    }
+    return 0;
+}
+
 int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
                               const uint64_t args[8]) {
     enum { RESPONSIBILITY_GET = 180 };
@@ -725,15 +939,25 @@ int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
     if (!strcmp(policy, "Sandbox")) {
         int sres;
         switch (args[1]) {
-        case DARWIN_SANDBOX_APPLY_PROFILE: sres = darwin_sandbox_apply(task, args[2]); break;
+        case DARWIN_SANDBOX_APPLY_PROFILE: sres = darwin_sandbox_apply(task, darwin, args[2]); break;
         case DARWIN_SANDBOX_APPLY_BUILTIN: case DARWIN_SANDBOX_QUERY_BUILTIN:
             sres = darwin_sandbox_builtin(task, darwin, args[2], args[1] == DARWIN_SANDBOX_APPLY_BUILTIN); break;
         case DARWIN_SANDBOX_CHECK: sres = darwin_sandbox_check(task, args[2]); break;
         case DARWIN_SANDBOX_REFERENCE_RETAIN: sres = darwin_sandbox_reference_retain(task, args[2]); break;
         case DARWIN_SANDBOX_REFERENCE_RELEASE: sres = darwin_sandbox_reference_release(task, args[2]); break;
+        case DARWIN_SANDBOX_SANDCASTLE_PATTERN_SET: {
+            struct { uint64_t kind, address, size; } req;
+            if (guest_copy_in(memory, args[2], &req, sizeof(req)) ||
+                (req.size && guest_memory_prefix(memory, (GuestAddress){req.address}, req.size, GUEST_READ) != req.size))
+                sres = -LINUX_EFAULT;
+            else sres = 0;
+            break;
+        }
         case DARWIN_SANDBOX_EXTENSION_ISSUE: case DARWIN_SANDBOX_EXTENSION_CONSUME:
         case DARWIN_SANDBOX_EXTENSION_RELEASE: sres = darwin_container_extension(task, darwin, args[1], args[2]); break;
+        case DARWIN_SANDBOX_PASSTHROUGH_ACCESS: sres = darwin_sandbox_passthrough_access(task, args[2]); break;
         case DARWIN_SANDBOX_REGISTER_APP_CONTAINER: sres = darwin_register_app_container(task, args[2]); break;
+        case DARWIN_SANDBOX_CHECK_APP_CONTAINER: sres = darwin_check_app_container(task, args[2]); break;
         case DARWIN_SANDBOX_SET_STORAGE_LABEL: sres = darwin_rootless_storage(task, args[2]); break;
         default: sres = -LINUX_ENOSYS; break;
         }
@@ -868,7 +1092,10 @@ int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const uint64_t 
         uint64_t address = descriptor[FILE_ACTIONS].address;
         if (descriptor[FILE_ACTIONS].size < sizeof(header)) return -LINUX_EINVAL;
         if (guest_copy_in(memory, address, &header, sizeof(header))) return -LINUX_EFAULT;
-        if (header.count > header.allocated || header.count > GUEST_FD_LIMIT ||
+        /* Each action holds a path: the bound is the Darwin guest's descriptor limit (4096,
+           host/darwin/darwin_guest.c), not the table's, which would let a request allocate a
+           gigabyte. */
+        if (header.count > header.allocated || header.count > 4096 ||
             descriptor[FILE_ACTIONS].size != sizeof(header) + (uint64_t)header.count * sizeof(*request.files))
             return -LINUX_EINVAL;
         if (header.count) {
@@ -1113,7 +1340,7 @@ int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]) {
     }
     if (err) {
         if (kernel_object_valid(id)) kernel_object_put(instance->objects, id);
-        if ((key.key[1] & 0xffffffffu) == 2u && instance->release_handle)
+        if (((key.key[1] & 0xffffffffu) == 2u || (key.key[1] & 0xffffffffu) == 3u) && instance->release_handle)
             instance->release_handle(instance, (int64_t)key.key[0]);
         if (relock) kernel_darwin_abi_lock(task->process);
         return err;

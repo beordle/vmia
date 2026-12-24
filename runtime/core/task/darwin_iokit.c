@@ -73,6 +73,17 @@ static const DarwinIOProperty darwin_vp_credential_properties[] = {
      sizeof("com.apple.driver.AppleVPCredentialManager") - 1},
 };
 
+static const DarwinIOProperty darwin_endpoint_security_properties[] = {
+    {"IOClass", "EndpointSecurityDriver", DARWIN_IO_PROPERTY_STRING, sizeof("EndpointSecurityDriver") - 1},
+    {"IOProviderClass", "IOResources", DARWIN_IO_PROPERTY_STRING, sizeof("IOResources") - 1},
+    {"IOResourceMatch", "IOKit", DARWIN_IO_PROPERTY_STRING, sizeof("IOKit") - 1},
+    {"IOMatchCategory", "EndpointSecurityDriver", DARWIN_IO_PROPERTY_STRING, sizeof("EndpointSecurityDriver") - 1},
+    {"IOUserClientClass", "EndpointSecurityDriverClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("EndpointSecurityDriverClient") - 1},
+    {"CFBundleIdentifier", "com.apple.iokit.EndpointSecurity", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.iokit.EndpointSecurity") - 1},
+};
+
 static const uint32_t darwin_io_canvas_width = DARWIN_FRAMEBUFFER_WIDTH;
 static const uint32_t darwin_io_canvas_height = DARWIN_FRAMEBUFFER_HEIGHT;
 static const DarwinIOProperty darwin_io_display_properties[] = {
@@ -145,6 +156,12 @@ static const DarwinIOProperty darwin_io_pointer_properties[] = {
     {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
     {"LocationID", &darwin_io_ptr_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_location_id)},
     {"HIDPointerAccelerationType", "HIDMouseAcceleration", DARWIN_IO_PROPERTY_STRING, sizeof("HIDMouseAcceleration") - 1},
+    {"HIDScrollAccelerationType", "HIDTrackpadScrollAcceleration", DARWIN_IO_PROPERTY_STRING, sizeof("HIDTrackpadScrollAcceleration") - 1},
+    {"SupportsGestureScrolling", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"TrackpadScroll", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"TrackpadMomentumScroll", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"TrackpadPinch", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"TrackpadRotate", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
     {"ReportDescriptor", darwin_io_pointer_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_pointer_descriptor)},
     {"PrimaryUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
     {"PrimaryUsage", &darwin_io_ptr_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_usage)},
@@ -216,21 +233,22 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_REGISTRY_ROOT] = {.name = "Root", .class = "IORegistryEntry",
                           .planes = {{.children = IO_ENTRY_BIT(IO_PLATFORM)}, {.children = IO_ENTRY_BIT(IO_PLATFORM)}}},
     [IO_PLATFORM] = {
-        .name = "VMIA", .class = "IOPlatformExpertDevice",
+        .name = DARWIN_PLATFORM_TARGET, .class = "IOPlatformExpertDevice",
         .planes = {{"IOService:/",
                     IO_ENTRY_BIT(IO_RESOURCES) | IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_POINTER) | IO_ENTRY_BIT(IO_KEYBOARD) |
                     IO_ENTRY_BIT(IO_ACCELERATOR) | IO_ENTRY_BIT(IO_PM_ROOT_DOMAIN) | IO_ENTRY_BIT(IO_NVRAM) |
                     IO_ENTRY_BIT(IO_SMC) | IO_ENTRY_BIT(IO_NET_CONTROLLER) | IO_ENTRY_BIT(IO_ALS) | IO_ENTRY_BIT(IO_VIRTIO_SOUND) |
                     IO_ENTRY_BIT(IO_STORAGE_DEVICE) | IO_ENTRY_BIT(IO_USB_CONTROLLER) | IO_ENTRY_BIT(IO_BLUETOOTH) | IO_ENTRY_BIT(IO_MEDIA_KEYS) | IO_ENTRY_BIT(IO_WATCHDOG),
                     IO_ENTRY_BIT(IO_REGISTRY_ROOT)},
-                   {"IODeviceTree:/", IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_NVRAM) | IO_ENTRY_BIT(IO_CHOSEN), IO_ENTRY_BIT(IO_REGISTRY_ROOT)}},
+                   {"IODeviceTree:/", IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_NVRAM) | IO_ENTRY_BIT(IO_CHOSEN) | IO_ENTRY_BIT(IO_PRODUCT), IO_ENTRY_BIT(IO_REGISTRY_ROOT)}},
         .properties_fn = darwin_device_platform_properties,
     },
     [IO_RESOURCES] = {
         .name = "IOResources", .class = "IOResources",
         .planes = {{"IOService:/IOResources", IO_ENTRY_BIT(IO_SURFACE_ROOT) | IO_ENTRY_BIT(IO_HID_SYSTEM) |
                     IO_ENTRY_BIT(IO_LIFS) | IO_ENTRY_BIT(IO_APPLE_KEYSTORE) |
-                    IO_ENTRY_BIT(IO_APPLE_CREDENTIAL_MANAGER), IO_ENTRY_BIT(IO_PLATFORM)}},
+                    IO_ENTRY_BIT(IO_APPLE_CREDENTIAL_MANAGER) | IO_ENTRY_BIT(IO_BOOT_POLICY) |
+                    IO_ENTRY_BIT(IO_ENDPOINT_SECURITY), IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_resources_properties,
         .property_count = sizeof(darwin_io_resources_properties) / sizeof(DarwinIOProperty),
     },
@@ -251,6 +269,12 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .planes = {{"IOService:/IOResources/AppleCredentialManager", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
         .properties = darwin_vp_credential_properties,
         .property_count = sizeof(darwin_vp_credential_properties) / sizeof(darwin_vp_credential_properties[0]),
+    },
+    [IO_ENDPOINT_SECURITY] = {
+        .name = "EndpointSecurityDriver", .class = "EndpointSecurityDriver", .superclass = "IOService",
+        .planes = {{"IOService:/IOResources/EndpointSecurityDriver", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
+        .properties = darwin_endpoint_security_properties,
+        .property_count = sizeof(darwin_endpoint_security_properties) / sizeof(darwin_endpoint_security_properties[0]),
     },
     [IO_SURFACE_ROOT] = {
         .name = "IOSurfaceRoot", .class = "IOSurfaceRoot",
@@ -389,7 +413,9 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_CHOSEN] = {
         .name = "chosen", .class = "IOService", .superclass = "IORegistryEntry",
         .planes = {
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen", IO_ENTRY_BIT(IO_MANIFEST_PROPS), IO_ENTRY_BIT(IO_PLATFORM)},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen",
+                                      IO_ENTRY_BIT(IO_MANIFEST_PROPS) | IO_ENTRY_BIT(IO_CHOSEN_ASMB),
+                                      IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_chosen_properties,
         .conforms_fn = darwin_device_chosen_conforms,
@@ -400,6 +426,22 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen/manifest-properties", 0, IO_ENTRY_BIT(IO_CHOSEN)},
         },
         .properties_fn = darwin_device_manifest_properties,
+        .conforms_fn = darwin_device_chosen_conforms,
+    },
+    [IO_CHOSEN_ASMB] = {
+        .name = "asmb", .class = "IOService", .superclass = "IORegistryEntry",
+        .planes = {
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen/asmb", 0, IO_ENTRY_BIT(IO_CHOSEN)},
+        },
+        .properties_fn = darwin_device_asmb_properties,
+        .conforms_fn = darwin_device_chosen_conforms,
+    },
+    [IO_PRODUCT] = {
+        .name = "product", .class = "IOPlatformDevice", .superclass = "IOService",
+        .planes = {
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/product", 0, IO_ENTRY_BIT(IO_PLATFORM)},
+        },
+        .properties_fn = darwin_device_product_properties,
         .conforms_fn = darwin_device_chosen_conforms,
     },
     [IO_STORAGE_DEVICE] = {
@@ -417,9 +459,9 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         },
     },
     [IO_MEDIA] = {
-        .name = "disk1s1", .class = "AppleAPFSVolume", .superclass = "IOMedia",
+        .name = "Macintosh HD", .class = "AppleAPFSVolume", .superclass = "IOMedia",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer/disk1s1", 0, IO_ENTRY_BIT(IO_APFS_CONTAINER)},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer/Macintosh HD", 0, IO_ENTRY_BIT(IO_APFS_CONTAINER)},
         },
         .properties_fn = darwin_device_media_properties,
         .conforms_fn = darwin_device_media_conforms,
@@ -447,6 +489,14 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         },
         .properties_fn = darwin_device_consumer_hid_properties,
         .conforms_fn = darwin_device_consumer_hid_conforms,
+    },
+    [IO_BOOT_POLICY] = {
+        .name = "BootPolicy", .class = "BootPolicy", .superclass = "IOService",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/IOResources/BootPolicy", 0, IO_ENTRY_BIT(IO_RESOURCES)},
+        },
+        .properties_fn = darwin_device_boot_policy_properties,
+        .conforms_fn = darwin_device_boot_policy_conforms,
     },
 };
 
@@ -533,6 +583,66 @@ static int darwin_iokit_conforms(unsigned object, const char *class) {
     return !strcmp(class, entry->class) || (entry->superclass && !strcmp(class, entry->superclass)) ||
            !strcmp(class, "IORegistryEntry") ||
            (object != IO_REGISTRY_ROOT && !strcmp(class, "IOService"));
+}
+
+static const char *darwin_iokit_superclass(const char *class) {
+    if (!class || !*class || !strcmp(class, "OSObject")) return NULL;
+    if (!strcmp(class, "IORegistryEntry")) return "OSObject";
+    if (!strcmp(class, "IOService")) return "IORegistryEntry";
+    if (!strcmp(class, "IOUserClient")) return "IOService";
+    for (unsigned entry = IO_REGISTRY_ROOT; entry < IO_REGISTRY_END; ++entry) {
+        const DarwinRegistryEntry *e = &darwin_io_registry[entry];
+        if (e->class && !strcmp(class, e->class)) {
+            if (e->superclass && strcmp(class, e->superclass)) return e->superclass;
+            return strcmp(class, "IORegistryEntry") ? "IOService" : "OSObject";
+        }
+    }
+    static const struct { const char *sub, *super; } base_classes[] = {
+        {"IOAccelerator", "IOService"},
+        {"IOGraphicsAccelerator2", "IOService"},
+        {"IOAcceleratorFamily2", "IOGraphicsAccelerator2"},
+        {"IOGPU", "IOAccelerator"},
+        {"IOGPUFamily", "IOGraphicsAccelerator2"},
+        {"IOMobileFramebuffer", "IOService"},
+        {"IOHIDDevice", "IOService"},
+        {"IOHIDEventService", "IOService"},
+        {"IONVRAMController", "IOService"},
+        {"IOPMPowerSource", "IOService"},
+        {"AppleSMCKeys", "IOService"},
+        {"IOEthernetController", "IONetworkController"},
+        {"IONetworkController", "IOService"},
+        {"IONetworkInterface", "IOService"},
+        {"IODisplayParameterHandler", "IOService"},
+        {"IOBlockStorageDevice", "IOService"},
+        {"IOMedia", "IOStorage"},
+        {"IOStorage", "IOService"},
+        {"IOUSBHostController", "IOService"},
+        {"IOBluetoothHCIController", "IOService"},
+        {"IOPlatformDevice", "IOService"},
+        {"IOPlatformExpertDevice", "IOPlatformDevice"},
+        {"IOResources", "IOService"},
+        {"IOHIDLibUserClient", "IOUserClient"},
+        {"IOHIDEventServiceUserClient", "IOUserClient"},
+        {"IOHIDUserClient", "IOUserClient"},
+        {"IOHIDParamUserClient", "IOUserClient"},
+        {"IOAccelSharedUserClient", "IOUserClient"},
+        {"VMIAAcceleratorUserClient", "IOUserClient"},
+        {"IOMobileFramebufferUserClient", "IOUserClient"},
+        {"IOSurfaceRootUserClient", "IOUserClient"},
+        {"RootDomainUserClient", "IOUserClient"},
+        {"AppleSMCClient", "IOUserClient"},
+        {"AppleARMBacklightUserClient", "IOUserClient"},
+        {"AppleVirtIOSoundUserClient", "IOUserClient"},
+        {"IOWatchdogUserClient", "IOUserClient"},
+        {"AppleLIFSUserClient", "IOUserClient"},
+        {"AppleAPFSUserClient", "IOUserClient"},
+        {"AppleKeyStoreUserClient", "IOUserClient"},
+        {"AppleCredentialManagerUserClient", "IOUserClient"},
+    };
+    for (size_t i = 0; i < sizeof(base_classes) / sizeof(base_classes[0]); ++i) {
+        if (!strcmp(class, base_classes[i].sub)) return base_classes[i].super;
+    }
+    return NULL;
 }
 
 static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint32_t capacity,
@@ -696,7 +806,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         memcmp(request.ndr, darwin_iokit_ndr, sizeof(request.ndr)) ||
         memcmp(request.property_ndr, darwin_iokit_ndr, sizeof(request.property_ndr))) {
         status = DARWIN_IO_RETURN_BAD_ARGUMENT;
-    } else if ((object == IO_POINTER || object == IO_KEYBOARD) ?
+    } else if ((object == IO_POINTER || object == IO_KEYBOARD || object == IO_MEDIA_KEYS) ?
                (request.type != DARWIN_HID_CONNECT_MANAGER &&
                 request.type != DARWIN_HID_CONNECT_EVENT_SERVICE && request.type != 0) :
                (object == IO_HID_SYSTEM || object == IO_WATCHDOG) ? request.type > 1 :
@@ -704,9 +814,10 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                  object != IO_ACCELERATOR && object != IO_SMC &&
                  object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_LIFS &&
                  object != IO_APFS_CONTAINER && object != IO_APPLE_KEYSTORE &&
-                 object != IO_APPLE_CREDENTIAL_MANAGER) || request.type)) {
+                 object != IO_APPLE_CREDENTIAL_MANAGER && object != IO_BOOT_POLICY &&
+                 object != IO_ENDPOINT_SECURITY) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
-    } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
+    } else if ((object == IO_POINTER || object == IO_KEYBOARD || object == IO_MEDIA_KEYS) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 88 &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 261) {
@@ -725,6 +836,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         };
         static const char *const hid_services[] = {"VMIAAbsolutePointer", "IOHIDDevice", "IOHIDEventService", NULL};
         static const char *const hid_kbd_services[] = {"VMIAKeyboard", "IOHIDDevice", "IOHIDEventService", NULL};
+        static const char *const hid_consumer_services[] = {"VMIAConsumerHID", "IOHIDDevice", "IOHIDEventService", NULL};
         static const char *const hid_system_classes[] = {
             "IOHIDUserClient", "IOHIDParamUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
@@ -769,12 +881,21 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "AppleCredentialManagerUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const acm_services[] = {"AppleCredentialManager", "IOService", NULL};
+        static const char *const bp_classes[] = {
+            "BootPolicyUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const bp_services[] = {"BootPolicy", "IOService", NULL};
+        static const char *const es_classes[] = {
+            "EndpointSecurityDriverClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const es_services[] = {"EndpointSecurityDriver", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_APFS_CONTAINER) client = (DarwinSandboxIOClient){apfs_classes, apfs_services};
         if (object == IO_LIFS) client = (DarwinSandboxIOClient){lifs_classes, lifs_services};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
         if (object == IO_KEYBOARD) client = (DarwinSandboxIOClient){hid_classes, hid_kbd_services};
+        if (object == IO_MEDIA_KEYS) client = (DarwinSandboxIOClient){hid_classes, hid_consumer_services};
         if (object == IO_HID_SYSTEM) client = (DarwinSandboxIOClient){hid_system_classes, hid_system_services};
         if (object == IO_PM_ROOT_DOMAIN) client = (DarwinSandboxIOClient){pm_classes, pm_services};
         if (object == IO_ACCELERATOR) client = (DarwinSandboxIOClient){accel_classes, accel_services};
@@ -784,6 +905,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         if (object == IO_WATCHDOG) client = (DarwinSandboxIOClient){wdt_classes, wdt_services};
         if (object == IO_APPLE_KEYSTORE) client = (DarwinSandboxIOClient){aks_classes, aks_services};
         if (object == IO_APPLE_CREDENTIAL_MANAGER) client = (DarwinSandboxIOClient){acm_classes, acm_services};
+        if (object == IO_BOOT_POLICY) client = (DarwinSandboxIOClient){bp_classes, bp_services};
+        if (object == IO_ENDPOINT_SECURITY) client = (DarwinSandboxIOClient){es_classes, es_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
             status = DARWIN_IO_RETURN_NOT_PERMITTED;
     }
@@ -808,6 +931,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         port->iokit_object = request.type == DARWIN_HID_CONNECT_MANAGER ? IO_HID_CLIENT : IO_HID_EVENT_POINTER_CLIENT;
     if (object == IO_KEYBOARD)
         port->iokit_object = request.type == DARWIN_HID_CONNECT_MANAGER ? IO_HID_KBD_CLIENT : IO_HID_EVENT_KBD_CLIENT;
+    if (object == IO_MEDIA_KEYS)
+        port->iokit_object = IO_HID_EVENT_CONSUMER_CLIENT;
     if (object == IO_HID_SYSTEM) port->iokit_object = IO_HID_SYSTEM_CLIENT;
     if (object == IO_PM_ROOT_DOMAIN) port->iokit_object = IO_PM_ROOT_DOMAIN_CLIENT;
     if (object == IO_SMC) port->iokit_object = IO_SMC_CLIENT;
@@ -818,6 +943,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_APPLE_KEYSTORE) port->iokit_object = IO_APPLE_KEYSTORE_CLIENT;
     if (object == IO_APPLE_CREDENTIAL_MANAGER) port->iokit_object = IO_APPLE_CREDENTIAL_MANAGER_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
+    if (object == IO_BOOT_POLICY) port->iokit_object = IO_BOOT_POLICY_CLIENT;
+    if (object == IO_ENDPOINT_SECURITY) port->iokit_object = IO_ENDPOINT_SECURITY_CLIENT;
     if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
     header.bits |= 0x80000000u;
@@ -1183,7 +1310,10 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
         uint32_t out_sz = request.output_size;
         memcpy(out_body + off, &out_sz, 4);
         if (request.selector == 29 && out_sz >= 8) {
-            uint32_t area[2] = {340, 190};
+            /* IOMobileFramebufferGetDisplayArea returns panel_physical_size as float[2]
+             * in portrait/panel-native {height_in, width_in} order; SkyLight's
+             * internal_panel path swaps panelPhysicalSize x/y back to landscape. */
+            float area[2] = {(float)DARWIN_FRAMEBUFFER_HEIGHT / 96.0f, (float)DARWIN_FRAMEBUFFER_WIDTH / 96.0f};
             memcpy(out_body + 4, area, sizeof(area));
         }
         off += 4 + ((out_sz + 3u) & ~3u);
@@ -1243,7 +1373,19 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
     case DARWIN_FRAMEBUFFER_SWAP_END: {
         uint32_t surface = 0;
         status = darwin_iokit_framebuffer_swap(request.input, request.input_size, port->framebuffer_pending_swap, &surface);
-        if (!status && surface) status = kernel_darwin_scanout_present(task, surface);
+        if (!status && surface) {
+            status = kernel_darwin_scanout_present(task, surface);
+            if (status && darwin && darwin->diag_log) {
+                DarwinSurfaceLayout layout = {0};
+                if (!kernel_darwin_surface_layout(task, surface, &layout))
+                    darwin->diag_log("scanout_reject",
+                                     ((int64_t)layout.width << 32) | layout.height,
+                                     layout.pixel_format,
+                                     ((int64_t)layout.bytes_per_element << 32) | layout.bytes_per_row);
+                else
+                    darwin->diag_log("scanout_reject", surface, status, 0);
+            }
+        }
         if (!status) {
             port->framebuffer_completed_swap = port->framebuffer_pending_swap;
             port->framebuffer_pending_swap = 0;
@@ -1447,6 +1589,26 @@ typedef struct {
     uint32_t ool_size;
     uint32_t trailer_type, trailer_size;
 } DarwinIOPropertyReply;
+
+static int darwin_iokit_method_struct_reply(const GuestMemory *memory, uint64_t address, uint32_t capacity,
+                                          DarwinMachHeader header, const uint8_t *out_struct, size_t out_struct_size,
+                                          const uint64_t *out_scalars, uint32_t out_scalar_count, uint64_t ool_written) {
+    uint8_t body[1280] = {0};
+    if (out_struct_size > 1024 || out_scalar_count > 16) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint32_t sz = (uint32_t)out_struct_size;
+    memcpy(body, &sz, 4);
+    if (sz) memcpy(body + 4, out_struct, sz);
+    size_t off = 4 + ((sz + 3u) & ~3u);
+    memcpy(body + off, &out_scalar_count, 4);
+    off += 4;
+    if (out_scalar_count) {
+        memcpy(body + off, out_scalars, out_scalar_count * sizeof(uint64_t));
+        off += out_scalar_count * sizeof(uint64_t);
+    }
+    memcpy(body + off, &ool_written, sizeof(ool_written));
+    off += sizeof(ool_written);
+    return darwin_iokit_reply(memory, address, capacity, header, 0, body, off);
+}
 #pragma pack(pop)
 
 _Static_assert(sizeof(DarwinIOPropertyReply) == 72, "Darwin IOKit property reply");
@@ -1471,19 +1633,77 @@ static int darwin_watchdog_client_rpc(KernelTask *task, DarwinPort *port, uint64
     uint32_t status = darwin_device_watchdog_call_method(&request, out_struct, sizeof(out_struct), &out_struct_size,
                                                          out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
-    uint8_t body[1280] = {0};
-    uint32_t sz = (uint32_t)out_struct_size;
-    memcpy(body, &sz, 4);
-    if (sz) memcpy(body + 4, out_struct, sz);
-    size_t off = 4 + ((sz + 3u) & ~3u);
-    memcpy(body + off, &out_scalar_count, 4);
-    off += 4;
-    if (out_scalar_count) {
-        memcpy(body + off, out_scalars, out_scalar_count * sizeof(uint64_t));
-        off += out_scalar_count * sizeof(uint64_t);
+    return darwin_iokit_method_struct_reply(memory, address, capacity, header,
+                                            out_struct, out_struct_size, out_scalars, out_scalar_count, 0);
+}
+
+static int darwin_boot_policy_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+                                        DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
     }
-    off += 8;
-    return darwin_iokit_reply(memory, address, capacity, header, 0, body, off);
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod request;
+    uint64_t output_address = 0, output_capacity = 0;
+    if (!darwin_iokit_method_output(args, size, &request, &output_address, &output_capacity) ||
+        request.output_scalars > 16 || request.output_size > 1024 ||
+        output_capacity > 65536 || (output_capacity && output_address > UINT64_MAX - output_capacity))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    uint8_t out_struct[1024] = {0};
+    size_t out_struct_size = 0;
+    uint32_t status = darwin_device_boot_policy_call_method(&request, (size_t)output_capacity,
+                                                           out_struct, sizeof(out_struct), &out_struct_size);
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    uint64_t ool_written = 0;
+    if (output_capacity) {
+        if (out_struct_size > output_capacity ||
+            (out_struct_size && guest_copy_out(memory, output_address, out_struct, out_struct_size)))
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        ool_written = out_struct_size;
+        out_struct_size = 0;
+    }
+    return darwin_iokit_method_struct_reply(memory, address, capacity, header,
+                                            out_struct, out_struct_size, NULL, 0, ool_written);
+}
+
+static int darwin_endpoint_security_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address,
+                                               uint32_t capacity, DarwinMachHeader header, uint32_t id,
+                                               const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod request;
+    uint64_t output_address = 0, output_capacity = 0;
+    if (!darwin_iokit_method_output(args, size, &request, &output_address, &output_capacity) ||
+        request.output_scalars > 16 || request.output_size > 1024 ||
+        output_capacity > 65536 || (output_capacity && output_address > UINT64_MAX - output_capacity))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    uint64_t out_scalars[16] = {0};
+    uint8_t out_struct[1024] = {0};
+    size_t out_struct_size = request.output_size;
+    uint64_t ool_written = 0;
+    if (output_capacity) {
+        size_t chunk = output_capacity > sizeof(out_struct) ? sizeof(out_struct) : (size_t)output_capacity;
+        for (uint64_t off = 0; off < output_capacity; off += chunk) {
+            size_t n = output_capacity - off < chunk ? (size_t)(output_capacity - off) : chunk;
+            if (guest_copy_out(memory, output_address + off, out_struct, n))
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        }
+        ool_written = output_capacity;
+        out_struct_size = 0;
+    }
+    return darwin_iokit_method_struct_reply(memory, address, capacity, header,
+                                            out_struct, out_struct_size, out_scalars, request.output_scalars,
+                                            ool_written);
 }
 
 static int darwin_smc_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
@@ -1914,6 +2134,126 @@ static void darwin_hid_emit_keyboard(KernelTask *task, const DarwinHost *darwin,
     darwin_hid_queue_push(task, darwin, 1, ev, sizeof(ev));
 }
 
+static void darwin_hid_emit_consumer_key(KernelTask *task, const DarwinHost *darwin,
+                                         uint64_t ts, uint16_t page, uint16_t usage, uint32_t down) {
+    DarwinAbiState *state = &task->process->darwin;
+    int idx = state->hid_queues[2].queue_addr ? 2 : 1;
+    if (!state->hid_queues[idx].queue_addr) return;
+    uint8_t ev[60];
+    memset(ev, 0, sizeof(ev));
+    uint32_t opts = 1, count = 1, sz = 0x20, type = 3, press = down ? 1u : 0u;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)(idx == 2 ? IO_MEDIA_KEYS : IO_KEYBOARD);
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x10, &opts, 4);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &type, 4);
+    memcpy(ev + 0x24, &opts, 4);
+    memcpy(ev + 0x2c, &page, 2);
+    memcpy(ev + 0x2e, &usage, 2);
+    memcpy(ev + 0x30, &down, 4);
+    memcpy(ev + 0x38, &press, 4);
+    darwin_hid_queue_push(task, darwin, idx, ev, sizeof(ev));
+}
+
+static void darwin_hid_emit_scroll_precise(KernelTask *task, const DarwinHost *darwin,
+                                           uint64_t ts, int32_t sx, int32_t sy, uint32_t flags) {
+    if (!task->process->darwin.hid_queues[0].queue_addr) return;
+    uint8_t ev[56];
+    memset(ev, 0, sizeof(ev));
+    uint32_t phase = flags & 0xffu;
+    uint32_t momentum = (flags >> 8) & 0xffu;
+    int is_pixel = (flags & (1u << 16)) != 0;
+    uint32_t ev_opts = is_pixel ? 0x00010000u : 0x00000001u;
+    uint32_t data_opts = (is_pixel ? 0x00010004u : 0x00000001u) | (phase << 24);
+    if (momentum == 1u) data_opts |= 0x00020000u;      // momentum begin
+    else if (momentum == 2u) data_opts |= 0x00040000u; // momentum continue
+    else if (momentum == 3u) data_opts |= 0x00080000u; // momentum end
+    uint32_t count = 1, sz = 0x1c, stype = 6;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x10, &ev_opts, 4);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &stype, 4);
+    memcpy(ev + 0x24, &data_opts, 4);
+    memcpy(ev + 0x2c, &sx, 4);
+    memcpy(ev + 0x30, &sy, 4);
+    darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+}
+
+static void darwin_hid_emit_scale(KernelTask *task, const DarwinHost *darwin,
+                                  uint64_t ts, int32_t scale_x, uint32_t phase) {
+    if (!task->process->darwin.hid_queues[0].queue_addr) return;
+    uint8_t ev[56];
+    memset(ev, 0, sizeof(ev));
+    uint32_t count = 1, sz = 0x1c, stype = 7, data_opts = (phase & 0xffu) << 24;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &stype, 4);
+    memcpy(ev + 0x24, &data_opts, 4);
+    memcpy(ev + 0x2c, &scale_x, 4);
+    darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+}
+
+static void darwin_hid_emit_rotation(KernelTask *task, const DarwinHost *darwin,
+                                     uint64_t ts, int32_t rot_z, uint32_t phase) {
+    if (!task->process->darwin.hid_queues[0].queue_addr) return;
+    uint8_t ev[56];
+    memset(ev, 0, sizeof(ev));
+    uint32_t count = 1, sz = 0x1c, stype = 5, data_opts = (phase & 0xffu) << 24;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &stype, 4);
+    memcpy(ev + 0x24, &data_opts, 4);
+    memcpy(ev + 0x34, &rot_z, 4);
+    darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+}
+
+static void darwin_hid_emit_swipe(KernelTask *task, const DarwinHost *darwin,
+                                  uint64_t ts, uint32_t mask, int32_t progress, uint32_t flags) {
+    if (!task->process->darwin.hid_queues[0].queue_addr) return;
+    uint8_t ev[68];
+    memset(ev, 0, sizeof(ev));
+    int is_dock = (flags & (1u << 16)) != 0;
+    uint32_t count = 1, sz = 0x28, stype = is_dock ? 23u : 16u;
+    uint32_t data_opts = (flags & 0xffu) << 24;
+    uint32_t flavor = is_dock ? 0x00030000u : 0x00050000u;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &stype, 4);
+    memcpy(ev + 0x24, &data_opts, 4);
+    memcpy(ev + 0x38, &mask, 4);
+    memcpy(ev + 0x3c, &flavor, 4);
+    memcpy(ev + 0x40, &progress, 4);
+    darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+}
+
+static void darwin_hid_emit_zoom_toggle(KernelTask *task, const DarwinHost *darwin, uint64_t ts) {
+    if (!task->process->darwin.hid_queues[0].queue_addr) return;
+    uint8_t ev[44];
+    memset(ev, 0, sizeof(ev));
+    uint32_t count = 1, sz = 0x10, stype = 22;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
+    memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
+    memcpy(ev + 0x18, &count, 4);
+    memcpy(ev + 0x1c, &sz, 4);
+    memcpy(ev + 0x20, &stype, 4);
+    darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+}
+
 void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
     DarwinAbiState *state = &task->process->darwin;
     Instance *instance = task->process->instance;
@@ -2015,6 +2355,43 @@ void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             }
         }
     }
+    KernelDarwinDevices *devices = instance->darwin_devices;
+    if (devices && (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr || state->hid_queues[2].queue_addr)) {
+        uint64_t seq = atomic_load_explicit(&devices->hid_event_seq, memory_order_acquire);
+        if (!state->hid_event_cursor_init) {
+            state->hid_event_cursor = seq;
+            state->hid_event_cursor_init = 1;
+        } else if (seq > state->hid_event_cursor) {
+            if (seq - state->hid_event_cursor > KERNEL_DARWIN_HID_RING_SIZE)
+                state->hid_event_cursor = seq - KERNEL_DARWIN_HID_RING_SIZE;
+            while (state->hid_event_cursor < seq) {
+                uint64_t next = ++state->hid_event_cursor;
+                KernelDarwinHidEvent ev = devices->hid_events[next % KERNEL_DARWIN_HID_RING_SIZE];
+                switch (ev.kind) {
+                case KERNEL_DARWIN_HID_EV_SCROLL:
+                    darwin_hid_emit_scroll_precise(task, darwin, ts, ev.x, ev.y, ev.flags);
+                    break;
+                case KERNEL_DARWIN_HID_EV_SCALE:
+                    darwin_hid_emit_scale(task, darwin, ts, ev.x, ev.flags & 0xffu);
+                    break;
+                case KERNEL_DARWIN_HID_EV_ROTATION:
+                    darwin_hid_emit_rotation(task, darwin, ts, ev.y, ev.flags & 0xffu);
+                    break;
+                case KERNEL_DARWIN_HID_EV_SWIPE:
+                    darwin_hid_emit_swipe(task, darwin, ts, (uint32_t)ev.z, ev.x, ev.flags);
+                    break;
+                case KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE:
+                    darwin_hid_emit_zoom_toggle(task, darwin, ts);
+                    break;
+                case KERNEL_DARWIN_HID_EV_CONSUMER_KEY:
+                    darwin_hid_emit_consumer_key(task, darwin, ts, (uint16_t)ev.x, (uint16_t)ev.y, ev.flags ? 1u : 0u);
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static int darwin_hid_system_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
@@ -2030,7 +2407,8 @@ static int darwin_hid_system_client_rpc(KernelTask *task, DarwinPort *port, uint
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    if ((port->iokit_object == IO_HID_EVENT_POINTER_CLIENT || port->iokit_object == IO_HID_EVENT_KBD_CLIENT) &&
+    if ((port->iokit_object == IO_HID_EVENT_POINTER_CLIENT || port->iokit_object == IO_HID_EVENT_KBD_CLIENT ||
+         port->iokit_object == IO_HID_EVENT_CONSUMER_CLIENT) &&
         request.output_size > 0)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     if (request.output_scalars > 16 || request.output_size > 4096)
@@ -2266,15 +2644,56 @@ static int darwin_vp_client_rpc(KernelTask *task, DarwinPort *port, uint64_t add
     }
     if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 7 &&
         method.scalar_count == 1 && !method.input_size && method.output_scalars == 1 && !method.output_size) {
-        if ((int32_t)call->first_scalar < -3) {
-            call->status = DARWIN_IO_RETURN_NOT_FOUND;
+        int32_t handle = (int32_t)call->first_scalar;
+        if (handle != -6 && handle != -3 && handle != 0) {
+            call->status = handle < -3 ? DARWIN_IO_RETURN_NOT_FOUND : DARWIN_IO_RETURN_UNSUPPORTED;
             return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
         }
-        if (call->first_scalar != (uint64_t)-3 && call->first_scalar != 0)
-            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
         const struct { uint32_t bytes, scalars; uint64_t state, ool_bytes; } reply = {0, 1, 4, 0};
         call->status = 0;
         return darwin_iokit_reply(memory, address, capacity, header, 0, &reply, sizeof(reply));
+    }
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && (method.selector == 17 || method.selector == 35) &&
+        method.scalar_count <= 1 && !method.input_size && !method.output_scalars && method.output_size >= 117) {
+        int32_t handle = method.scalar_count ? (int32_t)call->first_scalar : -3;
+        if (handle != -6 && handle != -3 && handle != 0) {
+            call->status = DARWIN_IO_RETURN_NOT_FOUND;
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        }
+        // ASN.1 DER SET returned by AppleKeyStore::get_device_state (lock_state=4 unlocked since boot).
+        uint8_t der[117] = {
+            0x31, 0x73,
+            0x30, 0x07, 0x0c, 0x02, 'b', 'h',           0x02, 0x01, (uint8_t)(int8_t)handle,
+            0x30, 0x08, 0x0c, 0x03, 'm', 'u', 'a',      0x02, 0x01, 0x0a,
+            0x30, 0x07, 0x0c, 0x02, 's', 'b',           0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'f', 'a',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'g', 's',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'l', 's',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'm', 's',      0x02, 0x01, 0x00,
+            0x30, 0x09, 0x0c, 0x04, 's', 'r', 'c', 'd', 0x02, 0x01, 0x00,
+            0x30, 0x07, 0x0c, 0x02, 's', 's',           0x02, 0x01, 0x04,
+            0x30, 0x19, 0x0c, 0x05, 'u', 'u', 'u', 'i', 'd',
+            0x04, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        };
+        uint8_t reply[4 + 120 + 4 + 8] = {0};
+        uint32_t out_sz = sizeof(der);
+        memcpy(reply, &out_sz, sizeof(out_sz));
+        memcpy(reply + 4, der, sizeof(der));
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, reply, sizeof(reply));
+    }
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 30 &&
+        method.scalar_count == 3 && !method.input_size && !method.output_scalars && !method.output_size) {
+        uint64_t s[3] = {0};
+        memcpy(s, method.scalars, sizeof(s));
+        int32_t handle = (int32_t)s[0];
+        if ((handle != -3 && handle != 0) || !s[1] || !s[2]) {
+            call->status = DARWIN_IO_RETURN_BAD_ARGUMENT;
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        }
+        const uint32_t empty[4] = {0};
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, empty, sizeof(empty));
     }
     if (port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT && method.selector == 0 &&
         !method.scalar_count && method.input_size == 9 && !method.output_scalars && method.output_size >= 1 &&
@@ -2372,6 +2791,7 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
         (object == IO_SURFACE_CLIENT || object == IO_FRAMEBUFFER_CLIENT || object == IO_HID_CLIENT ||
          object == IO_HID_OPEN_CLIENT || object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
          object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+         object == IO_HID_EVENT_CONSUMER_CLIENT ||
          object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT ||
          object == IO_VIRTIO_SOUND_CLIENT)) {
         enum { ASYNC_PREFIX = HEADER + 16 }; // msgh_body(4) + wake_port descriptor(12)
@@ -2457,20 +2877,25 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
          object == IO_HID_CLIENT || object == IO_HID_OPEN_CLIENT ||
          object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
          object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+         object == IO_HID_EVENT_CONSUMER_CLIENT ||
          object == IO_SURFACE_CLIENT ||
          object == IO_PM_ROOT_DOMAIN_CLIENT || object == IO_SMC_CLIENT ||
-         object == IO_BACKLIGHT_CLIENT || object == IO_VIRTIO_SOUND_CLIENT || object == IO_WATCHDOG_CLIENT)) {
-        if ((object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT) && sent >= 40) {
+         object == IO_BACKLIGHT_CLIENT || object == IO_VIRTIO_SOUND_CLIENT ||
+         object == IO_WATCHDOG_CLIENT || object == IO_BOOT_POLICY_CLIENT ||
+         object == IO_ENDPOINT_SECURITY_CLIENT)) {
+        if ((object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+             object == IO_HID_EVENT_CONSUMER_CLIENT) && sent >= 40) {
             DarwinMachPortDescriptor wake;
             memcpy(&wake, request + HEADER + 4, sizeof(wake));
-            int idx = object == IO_HID_EVENT_KBD_CLIENT ? 1 : 0;
+            int idx = object == IO_HID_EVENT_CONSUMER_CLIENT ? 2 : (object == IO_HID_EVENT_KBD_CLIENT ? 1 : 0);
             task->process->darwin.hid_queues[idx].wake_port = wake.name;
         }
         return darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
     }
     if (id == DARWIN_IO_CONNECT_MAP_MEMORY_INTO_TASK &&
-        (object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT)) {
-        int idx = object == IO_HID_EVENT_KBD_CLIENT ? 1 : 0;
+        (object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+         object == IO_HID_EVENT_CONSUMER_CLIENT)) {
+        int idx = object == IO_HID_EVENT_CONSUMER_CLIENT ? 2 : (object == IO_HID_EVENT_KBD_CLIENT ? 1 : 0);
         DarwinAbiState *st = &task->process->darwin;
         if (!st->hid_queues[idx].queue_addr) {
             GuestSyscall map_call = {.number = 222, .args = {0, 16384, 3, 0x22, (uint64_t)-1, 0}};
@@ -2487,7 +2912,8 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
         return darwin_iokit_reply(memory, address, capacity, header, 0, &out, sizeof(out));
     }
     if (id == DARWIN_IO_CONNECT_UNMAP_MEMORY_FROM_TASK &&
-        (object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT))
+        (object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+         object == IO_HID_EVENT_CONSUMER_CLIENT))
         return darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
     const uint8_t *args = request + HEADER + NDR;
     size_t arg_size = sent >= HEADER + NDR ? sent - HEADER - NDR : 0;
@@ -2505,7 +2931,8 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
         object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT)
         return darwin_hid_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT ||
-        object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT)
+        object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
+        object == IO_HID_EVENT_CONSUMER_CLIENT)
         return darwin_hid_system_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_ACCELERATOR_CLIENT)
         return darwin_gpu_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
@@ -2517,6 +2944,10 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
         return darwin_virtio_sound_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_WATCHDOG_CLIENT)
         return darwin_watchdog_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_BOOT_POLICY_CLIENT)
+        return darwin_boot_policy_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_ENDPOINT_SECURITY_CLIENT)
+        return darwin_endpoint_security_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (id == DARWIN_IO_ENTRY_CREATE_ITERATOR && object >= IO_REGISTRY_ROOT && object < IO_REGISTRY_END) {
         const char *plane = darwin_iokit_read_string(&args, &arg_size, DARWIN_IO_NAME_MAX);
@@ -2530,6 +2961,12 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
             }
         }
     } else if (object == IO_MAIN) {
+        if (id == DARWIN_IO_OBJECT_GET_SUPERCLASS) {
+            const char *class = darwin_iokit_string(args, arg_size, DARWIN_IO_NAME_MAX);
+            const char *super = darwin_iokit_superclass(class);
+            if (super) return darwin_iokit_string_reply(memory, address, capacity, header, super);
+            status = class ? DARWIN_IO_RETURN_NOT_FOUND : DARWIN_IO_RETURN_BAD_ARGUMENT;
+        }
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
             return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_REGISTRY_ROOT, 0);
         if (id == DARWIN_IO_SERVER_VERSION && sent == HEADER) {
