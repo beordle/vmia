@@ -508,9 +508,9 @@ Linux worker 装 Mach-O 程序，AArch64 和 x86-64 宿主用同一份代码；x
 - **commpage**：`host/linux/program.c` 的 `install_darwin_commpage` 经 `mm_map` 放在客体的 `0xfffff4000`、`0xfffff8000`、`0xfffffc000`，在放程序和栈之前：64 GiB 的窗口里栈在最顶上，后放会盖掉它。
 - **CPU 数和内存**用给 Linux 客体看的同一组（`kernel_online_cpus`、`KERNEL_RAM_KB`），`hw.pagesize` 是客体的页大小。
 - **线程**（`linux_darwin_thread_start`）：bsdthread、workqueue 和 Mach 建的线程走同一条路；Mach 消息的中继自己没有客体线程，用 `kernel_darwin_relay_task` 代表进程。
-- **Mach 中继**在等信号的宿主线程里：只有进程在等 Mach 消息（`kernel_darwin_needs_mach_poll`）时才 1 ms 看一次，否则 250 ms；execve 和快照之前让它停下（`linux_darwin_quiesce`）。
+- **Mach 中继**在等信号的宿主线程里：Darwin 进程每 1 ms 看一次，没有事时只读几个字（`kernel_darwin_needs_mach_poll`）；别的进程发来的消息没有门铃，刚看完时"没有事"不能说明下一刻也没有，按它放慢到 250 ms 会让每次跨进程的 Mach 调用多等这么久。发送方按门铃、不再轮询，还没有做；execve 和快照之前让它停下（`linux_darwin_quiesce`）。
 - **指针认证**由软件做，不用宿主 CPU 的：共享缓存在这里重定位成不带签名的指针（`arch/aarch64/shadow_emit.c` 的 `hardware_pauth`）。
-- **`fsgetpath`**：macOS 问内核，这里没有那个调用，进程记住最近打开的 1024 个文件的号和路径（`DarwinOpenedPaths`），不在其中的回答 `ENOENT`。
+- **`fsgetpath`**：macOS 问内核，这里没有那个调用，进程通过自动扩容哈希表（`KernelInoPathTable`，`core/fs/ino_path_table.h`，初始 64 槽，按需倍增至 65536 槽，未命中时再回退扫描当前打开的 fd）记住打开过的文件号与绝对路径，不在其中的回答 `ENOENT`。
 - **39 位地址空间的内核**上 arena 放不下，自动用客体窗口（`core/instance/window_setting.h`）。
 
 **测试**：`tests/linux/darwin_calls.c`（检查 L：AArch64 宿主是 `tests/linux/aarch64.sh`，x86-64 宿主是 `run.sh` 的 `irjit-darwin-calls`，后者只跑直接的地址空间）：不带 libSystem 和 dyld 的 Mach-O 程序，由 `tests/linux/macho_static.py` 从 ELF 转成。它查 commpage、指针认证、出错的返回、`fsgetpath`、fork 加 execve、bsdthread，在直接的地址空间和 64 GiB 的窗口里各跑一次。
