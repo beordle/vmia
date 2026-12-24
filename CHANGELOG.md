@@ -383,6 +383,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `tee` and `splice` between two pipes, `splice` from a pipe and to one take the pipes' own locks: beside a
+  reader or a writer in another process they could skip or repeat bytes. A read or a write of a pipe no
+  longer takes the lock all pipes of the instance share to ask for the pipe's capacity, and a pipe keeps
+  a page for its next message: four processes with pipes of their own at once take about 1.5 times as
+  long as one alone, where it was 2.2 (4 vCPUs).
 - A signal no longer makes `futex` wakes and requeues fail with `EINTR` on Linux x86-64: the wake was
   not made, and its caller took it for done. An Android instance's zygote waited for good for one of
   its own threads when a process of its ended just then, and no application started any more.

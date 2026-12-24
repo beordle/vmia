@@ -129,6 +129,28 @@ static void release_pipe_page(const KernelPipeStorage *storage, unsigned page) {
     __atomic_fetch_and(&storage->occupied[page / 64], ~(UINT64_C(1) << (page % 64)), __ATOMIC_RELEASE);
 }
 
+// A page for the queue's next buffer, and one back from its last. The queue keeps one page it gave
+// back, as Linux's pipe does (tmp_page): a pipe written and read a message at a time then never
+// touches the pool's map, which every process with a pipe of its own would otherwise write at once
+// (tests/linux/pipe_parallel.c). A page is kept only by a queue that is not full, so a queue never
+// holds more pages than the capacity it has reserved.
+static int take_pipe_page(KernelPipeData *data, const KernelPipeStorage *storage) {
+    if (!data->spare) return claim_pipe_page(storage);
+    int page = data->spare - 1;
+    data->spare = 0;
+    return page;
+}
+
+static void give_pipe_page(KernelPipeData *data, const KernelPipeStorage *storage, unsigned page) {
+    if (data->spare) release_pipe_page(storage, page);
+    else data->spare = (uint16_t)(page + 1);
+}
+
+void kernel_pipe_trim(KernelPipeData *data, const KernelPipeStorage *storage) {
+    if (data->spare) release_pipe_page(storage, data->spare - 1u);
+    data->spare = 0;
+}
+
 // Commits the pool up to the end of `page`. Two pipes may commit the same bytes at once: a commit
 // of committed memory changes nothing, and the mark only grows.
 static int pipe_commit_page(const KernelPipeStorage *storage, unsigned page) {
@@ -158,7 +180,7 @@ static int pipe_commit_page(const KernelPipeStorage *storage, unsigned page) {
 
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes) {
-    int page = claim_pipe_page(storage);
+    int page = take_pipe_page(data, storage);
     if (page < 0) return page;
     int error = pipe_commit_page(storage, (unsigned)page);
     if (error) {
@@ -264,7 +286,7 @@ int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage,
             break;
         }
         left -= chunk;
-        release_pipe_page(storage, buf->page);
+        give_pipe_page(data, storage, buf->page);
         data->first = pipe_buffer_at(data, 1);
         --data->count;
     }
