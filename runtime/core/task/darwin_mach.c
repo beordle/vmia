@@ -1993,7 +1993,17 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                                       port->send_possible_notify || port->send_possible_armed ||
                                       port->no_senders_notify);
             if (!still_active) {
-                darwin_untrack_channel_port(state, port);
+                if (port->active_channel_pos == (uint16_t)(idx + 1u)) {
+                    darwin_untrack_channel_port(state, port);
+                } else {
+                    size_t last = --state->active_channel_count;
+                    if (idx != last) {
+                        uint32_t moved = state->active_channel_ports[last];
+                        state->active_channel_ports[idx] = moved;
+                        if (moved < state->port_slots)
+                            darwin_port_at(state, moved)->active_channel_pos = (uint16_t)(idx + 1u);
+                    }
+                }
                 continue;
             }
             ++idx;
