@@ -6,6 +6,7 @@
 #include "core/instance/instance.h"
 #include "core/instance/object.h"
 #include "core/mm/mm.h"
+#include "core/task/vdso.h"
 
 #include <string.h>
 
@@ -561,4 +562,21 @@ int64_t kernel_image_load(const MmSpace *space, Instance *instance, const Kernel
 failure:
     mm_unmap(space, (uint64_t)base, high - low);
     return error;
+}
+
+MmSpace kernel_image_space(MmSpace view, GuestMachine machine) {
+    if (machine == GUEST_AARCH32) view.high = GUEST_AARCH32_VECTORS_BASE + view.memory->page_size;
+    return view;
+}
+
+int kernel_image_map_vectors(MmSpace view) {
+    const uint64_t page = view.memory->page_size;
+    MmSpace space = kernel_image_space(view, GUEST_AARCH32);
+    int64_t address = mm_place(&space, GUEST_AARCH32_VECTORS_BASE, page, GUEST_READ | GUEST_WRITE, 1);
+    if (address < 0) return (int)address;
+    unsigned char contents[4096];
+    if (page != sizeof(contents) || guest_aarch32_vectors_build(contents, sizeof(contents)) ||
+        guest_copy_out(view.memory, GUEST_AARCH32_VECTORS_BASE, contents, sizeof(contents)))
+        return -LINUX_ENOMEM;
+    return mm_protect(&space, GUEST_AARCH32_VECTORS_BASE, page, 1 | 4); // PROT_READ | PROT_EXEC
 }

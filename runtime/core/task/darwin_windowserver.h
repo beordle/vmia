@@ -10,6 +10,9 @@ struct KernelTask;
 // Built-in virtual WindowServer (com.apple.windowserver.active) and CARenderServer
 // (com.apple.CARenderServer) for hosts without a macOS host graphics bridge
 // (Linux, Windows, Wasm, and macOS --debug darwin-portable).
+void darwin_windowserver_init(DarwinWindowServer *ws);
+void darwin_windowserver_release(DarwinWindowServer *ws);
+
 uint32_t darwin_windowserver_port(DarwinAbiState *state);
 uint32_t darwin_carenderserver_port(DarwinAbiState *state);
 
@@ -124,9 +127,9 @@ const char *kernel_darwin_windowserver_e2e_dir(void);
 // Poll virtual input queue and inject a wakeup Mach message onto the guest's
 // SkyLight event receive port (recorded from SLSNewConnection) when events are pending.
 void darwin_windowserver_poll_events(struct KernelTask *task, const DarwinHost *darwin);
-void darwin_windowserver_unregister_window(uint32_t wid);
-int darwin_windowserver_has_event_port(void);
-size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32_t wid, uint32_t cid,
+void darwin_windowserver_unregister_window(DarwinWindowServer *ws, uint32_t wid);
+int darwin_windowserver_has_event_port(DarwinAbiState *state);
+size_t darwin_windowserver_encode_sls_event(DarwinWindowServer *ws, const DarwinVirtualEvent *ev, uint32_t wid, uint32_t cid,
                                             uint64_t time_ns, unsigned char out[248]);
 
 #endif

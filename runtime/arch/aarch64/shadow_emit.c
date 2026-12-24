@@ -463,6 +463,18 @@ static inline uint32_t strip_pac_insn(unsigned reg) {
     return 0xd340bc00u | ((reg & 31u) << 5) | (reg & 31u);
 }
 
+// Whether this translation signs and authenticates with the CPU's keys. Away from Apple's hosts a
+// Darwin guest never does: its shared cache is rebased with unsigned pointers there, which the
+// hardware would refuse.
+static int hardware_pauth(const EmitCtx *c) {
+#if !defined(__APPLE__)
+    if (c->darwin_syscalls) return 0;
+#else
+    (void)c;
+#endif
+    return host_has_pauth();
+}
+
 static inline uint32_t strip_pac_data(unsigned reg) {
     return 0x9248dc00u | ((reg & 31u) << 5) | (reg & 31u);
 }
@@ -470,7 +482,7 @@ static inline uint32_t strip_pac_data(unsigned reg) {
 static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsigned rt) {
     // When writeback overlaps the destination, ARM permits suppressing writeback.
     int writeback = (insn & 0x800u) && rn != rt;
-    int hw_pauth = host_has_pauth();
+    int hw_pauth = hardware_pauth(c);
     RegPlan plan = {0};
     plan_add(&plan, 5, rn, writeback ? RU_RW : RU_READ);
     plan_add(&plan, 0, rt, RU_WRITE);
@@ -872,7 +884,7 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
     if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
     else emit(c, mov_reg64(26, target));
 
-    if (host_has_pauth()) {
+    if (hardware_pauth(c)) {
         if (zero) {
             emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
         } else {
@@ -1653,7 +1665,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_authenticated_load(c, insn, raw_rn, raw_rd);
             return;
         }
-        if (!host_has_pauth() && (insn & 0xffe0fc00u) == 0x9ac03000u) {
+        if (!hardware_pauth(c) && (insn & 0xffe0fc00u) == 0x9ac03000u) {
             // PACGA Xd, Xn, Xm|SP: zero Xd on ARMv8.0 fallback (passthrough on FEAT_PAuth hosts).
             if (raw_rd != 31) {
                 int slot = vreg_slot(raw_rd);
@@ -1666,7 +1678,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
             return;
         }
-        if (!host_has_pauth() && (insn & 0xfffffc1fu) == 0xd503201fu) {
+        if (!hardware_pauth(c) && (insn & 0xfffffc1fu) == 0xd503201fu) {
             // HINT-space PAuth instructions: prevent hardware signing when running in soft PAuth mode.
             switch (insn) {
             case 0xd503231fu: // PACIAZ
@@ -1711,7 +1723,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if ((insn & 0xffff8000u) == 0xdac10000u) {
             // PAC, AUT and XPAC modify their destination's existing pointer.
-            if (host_has_pauth()) {
+            if (hardware_pauth(c)) {
                 RegPlan plan = {0};
                 plan_add(&plan, 0, raw_rd, RU_RW);
                 plan_add(&plan, 5, raw_rn, RU_READ);

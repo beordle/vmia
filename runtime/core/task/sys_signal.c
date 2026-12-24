@@ -1,6 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/clock.h"
-#include "core/syscall_ia32.h"
+#include "core/syscall_compat.h"
 #include "core/sched/sched.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
@@ -16,6 +16,7 @@
 #include "core/task/vfork.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
+#include "core/fs/isa_dev.h"
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
@@ -841,6 +842,9 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     task->call_pc = 0; // the registers are the handler's now, what /proc/ID/syscall shows
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
+    // A call of another instruction set that the signal interrupted returns into this handler's
+    // return as the handler's flags say (core/fs/isa_dev.h): the frame is on the thread's own registers.
+    if (task->isa) kernel_isa_handler(task, action->flags);
     uint64_t blocked = task->signal_mask | action->mask;
     if (!(action->flags & LINUX_SA_NODEFER)) blocked |= signal_bit(signal);
     kernel_signal_swap_mask(task, blocked);
@@ -958,6 +962,22 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
         forward(task, parent);
 }
 
+void kernel_signal_recalc(KernelTask *task) {
+    KernelProcess *process = task->process;
+    const Host *host = process->host;
+    // The interrupt first: one sent for what comes after this is not taken back.
+    if (host && host->thread && host->thread->interrupt_seen) host->thread->interrupt_seen(task);
+    int passing = atomic_load_explicit(&process->forward_signals, memory_order_acquire) != 0;
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent && !passing; parent = kernel_vfork_parent(parent))
+        passing = atomic_load_explicit(&parent->forward_signals, memory_order_acquire) != 0;
+    if (!passing) return;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    forward(task, process);
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        forward(task, parent);
+    kernel_lock_release(task);
+}
+
 static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
     if (task->exiting || kernel_vfork_killed(task->process)) return;
     deliver_after(task, regs, number, interrupted, restart, 0, NULL);
@@ -1036,9 +1056,9 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         if (!kernel_ptrace_before_call(task, regs, number)) deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
         return;
     }
-    // An IA-32 call restarts as the x86-64 call it runs as (core/syscall_ia32.c); its sigreturn is
-    // rt_sigreturn there, which never does.
-    uint64_t restart_number = abi->machine == GUEST_I386 ? kernel_ia32_x86_number(number) : number;
+    // A 32-bit ABI's call restarts as the native call it runs as (core/syscall_compat.h); IA-32's
+    // sigreturn is rt_sigreturn there, which never does.
+    uint64_t restart_number = kernel_compat_native_number(abi->machine, number);
     GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(restart_number);
     if (result == -LINUX_ERESTARTNOINTR) {
         // Started again in any case: with a handler after it, or at once (deliver).

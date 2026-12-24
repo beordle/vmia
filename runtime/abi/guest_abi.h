@@ -141,6 +141,10 @@ typedef struct GuestAbi {
 
 enum { GUEST_CONTEXT_RECORD_MAX = 4096 };
 
+// Where an AArch32 program's address space ends for what the kernel places: the vectors page, which holds
+// the kernel's helpers (core/task/vdso.h, guest_aarch32_vectors_build), lies there.
+#define GUEST_AARCH32_TASK_SIZE UINT64_C(0xffff0000)
+
 // Whether a host whose pages are `host_page` bytes can run guests of `abi`: its pages must divide
 // the guest's, so that each guest page is whole host pages that map, unmap and change protection
 // together. NULL when it can; otherwise why not, for the worker to report before the guest starts.
@@ -153,5 +157,8 @@ static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t 
 extern const GuestAbi guest_abi_x86_64;
 extern const GuestAbi guest_abi_ia32; // abi/x86_64/ia32.c, refactor/57-ia32.md
 extern const GuestAbi guest_abi_aarch64;
+extern const GuestAbi guest_abi_aarch32; // abi/aarch64/aarch32.c, refactor/58-aarch32.md
+// The same with 4 KiB pages, for a host of 4 KiB pages that runs its programs through the IR's JIT.
+extern const GuestAbi guest_abi_aarch64_4k;
 
 #endif

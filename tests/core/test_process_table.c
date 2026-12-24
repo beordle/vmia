@@ -8,9 +8,12 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1523,9 +1526,17 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
     CHECK_EQ(old[0], 100u);
+    // And its nice value, but no I/O priority: ioprio_set succeeds and leaves none.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), 20);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &other, 0, ended, 4), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, ended, 4), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), 16);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, ended, 2 << 13 | 3), 0);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, ended, -1), 0);
     KernelWaitResult got;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, ended, KERNEL_WEXITED, &got, NULL), ended);
     CHECK_EQ(kernel_ptable_thread_group(&table, ended), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_ESRCH);
 
     // Cross-process setpriority / getpriority (priority-other).
@@ -1651,7 +1662,67 @@ static void check_ptrace_step3_fixes(void) {
     free(records);
 }
 
+// Who may ask the broker (process_table.h): a thread that holds none of the words the broker's
+// process waits for. A member's word does not count against it, an ordinary one inside or outside
+// a member's does, and the broker's process itself never waits for a member's word.
+static void check_broker_words(void) {
+    KernelPidTable *records = calloc(1, sizeof(*records));
+    CHECK(records != NULL);
+    kernel_ptable_format(records);
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    table.self = 1;
+    _Atomic uint32_t ordinary = 0, member = 0;
+
+    CHECK(kernel_ptable_may_ask_broker());
+    kernel_ptable_lock_word(&table, &ordinary);
+    CHECK(!kernel_ptable_may_ask_broker());
+    kernel_ptable_lock_member_word(&table, &member); // a member's word inside does not excuse the outer one
+    CHECK(!kernel_ptable_may_ask_broker());
+    kernel_ptable_unlock_member_word(&member);
+    kernel_ptable_unlock_word(&ordinary);
+    CHECK(kernel_ptable_may_ask_broker());
+
+    kernel_ptable_lock_member_word(&table, &member);
+    CHECK(kernel_ptable_may_ask_broker());
+    CHECK(!kernel_ptable_try_lock_member_word(&table, &member)); // held
+    CHECK(kernel_ptable_may_ask_broker());
+    kernel_ptable_lock_word(&table, &ordinary);
+    CHECK(!kernel_ptable_may_ask_broker());
+    kernel_ptable_unlock_word(&ordinary);
+    CHECK(kernel_ptable_may_ask_broker());
+    kernel_ptable_unlock_member_word(&member);
+    CHECK_EQ(atomic_load(&member), 0);
+    CHECK(kernel_ptable_try_lock_member_word(&table, &member));
+    CHECK(kernel_ptable_may_ask_broker());
+    kernel_ptable_unlock_member_word(&member);
+    CHECK(kernel_ptable_may_ask_broker());
+
+    // The broker's process: it may try a member's word and leave what it would do for the word's
+    // next holder, and it stops rather than wait for one.
+    fflush(NULL);
+    pid_t broker = fork();
+    CHECK(broker >= 0);
+    if (!broker) {
+        struct rlimit none = {0, 0};
+        setrlimit(RLIMIT_CORE, &none);
+        table.broker = 1;
+        if (!kernel_ptable_try_lock_member_word(&table, &member)) _exit(1);
+        kernel_ptable_unlock_member_word(&member);
+        kernel_ptable_lock_word(&table, &ordinary);
+        kernel_ptable_unlock_word(&ordinary);
+        (void)!freopen("/dev/null", "w", stderr); // the assertion's message
+        kernel_ptable_lock_member_word(&table, &member);
+        _exit(2);
+    }
+    int status = 0;
+    CHECK_EQ(waitpid(broker, &status, 0), broker);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    free(records);
+}
+
 int main(void) {
+    check_broker_words();
     check_watch_ready();
     check_allocation();
     check_reaped_status();

@@ -1,6 +1,8 @@
 #include "host/nommu/paged_space.h"
+#include "abi/guest_abi.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/task/image.h"
 #include "host/nommu/map_file.h"
 #include "host/nommu/memory_object.h"
 
@@ -575,7 +577,15 @@ int nommu_space_init(NommuSpace *space, const NommuSpaceConfig *config, size_t p
 
 void nommu_space_enable_64bit(NommuSpace *space) {
     space->full_64bit = 1;
-    space->high = UINT64_C(1) << 47;
+    if (!space->compat32) space->high = UINT64_C(1) << 47;
+}
+
+enum { COMPAT32_STACK_GAP = 128u << 20 }; // the stack's, above what the kernel places, as Linux's mmap_base
+
+void nommu_space_set_compat32(NommuSpace *space, GuestMachine compat32) {
+    space->compat32 = compat32;
+    uint64_t wide = space->full_64bit ? UINT64_C(1) << 47 : space->config->low_bytes;
+    space->high = compat32 == GUEST_AARCH32 && wide > GUEST_AARCH32_TASK_SIZE ? GUEST_AARCH32_TASK_SIZE : wide;
 }
 
 int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t *base,
@@ -609,7 +619,7 @@ GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t 
 }
 
 MmSpace nommu_space_view(NommuSpace *space) {
-    if (space->full_64bit) {
+    if (space->full_64bit && !space->compat32) {
         return (MmSpace){
             .memory = &space->memory,
             .low = space->low,
@@ -628,13 +638,14 @@ MmSpace nommu_space_view(NommuSpace *space) {
         .high = space->high,
         .shared_low = space->high,
         .use_window_arena = 1,
+        .arena_end = space->compat32 ? space->high - COMPAT32_STACK_GAP : 0,
         .host = &nommu_mm_host,
         .context = space,
     };
 }
 
 void nommu_space_reset(NommuSpace *space) {
-    MmSpace view = nommu_space_view(space);
+    MmSpace view = kernel_image_space(nommu_space_view(space), space->compat32);
     mm_reset(&view);
     guest_paged_clear(&space->paged);
     clear_high_bands(space);
@@ -675,7 +686,8 @@ void nommu_space_destroy(NommuSpace *space) {
 int64_t nommu_space_map_stack(NommuSpace *space, uint64_t size) {
     MmSpace view = nommu_space_view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t address = mm_place(&view, 0, size, permissions, 0);
+    const int top = space->compat32 && size <= COMPAT32_STACK_GAP;
+    int64_t address = mm_place(&view, top ? view.high - size : 0, size, permissions, top);
     if (address < 0) return address;
     int error = mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) return error;

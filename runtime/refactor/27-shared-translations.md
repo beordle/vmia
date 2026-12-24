@@ -345,7 +345,18 @@ arm64 引擎（macOS、Windows ARM64）按 1 KiB 的单元翻译。它经第 14 
 **没有做的**：
 
 - iOS 的签名和打包：映像作为 app 包里签名的代码（`.framework` 的代码段；iOS 上只有签名的 Mach-O 页能执行，签名的独立文件不行，见 39 第 7 节）、bank 头作为签名的代码（跳板地址放数据页，第 13 节 2（b））；没有 iOS 宿主。
-- 真正的 worker 没有接：没有能跑 arm64 引擎的 Linux worker；macOS worker 的共享 bank 还没给别的进程（第 15 节），映像的映射和 `--debug` 的 profile 开关都没有接到 `host/darwin`。现在的验证是引擎级的（qemu-aarch64）。
+- 预先翻译的映像没有接到 worker：Linux AArch64 的 worker 只接了实例共享和存盘（第 17 节）；macOS worker 的共享 bank 还没给别的进程（第 15 节），映像的映射和 `--debug` 的 profile 开关都没有接到 `host/darwin`。现在的验证是引擎级的（qemu-aarch64）。
 - 文件的内容身份由宿主给：imagefs 的每文件摘要还没有（30 号文档第 3.2 节），Linux、macOS 的宿主文件不报告内容身份（要读整个文件取摘要）。
 - 程序映像（`SHADOW_SHARE_IMAGE`）的区域没有内容身份，映像里只有私有文件映射的区域。
 - x86-64 的 AOT：需要另一个翻译器的 `ahead_of_time` 和不写代码的 bank 头，没有计划。
+
+## 17. Linux 宿主上两种引擎的共享 bank（`host/linux/shadow_share.{h,c}`）
+
+bank 的预留、两个视图（可写的、只读可执行的）、每个进程私有的头、启动/领取/放手、fork 和 exec 之后重新接上、给 perf 的导出、存盘文件的读和写，与客体架构无关，从 `shadow_x86_64.c` 里拿出来成了一层；`shadow_x86_64.c` 和 `shadow_aarch64.c` 各给一个 `LinuxShadowShareLayout`（bank 数、头、单元格、预先映射的长度、引擎的共享表），只留引擎自己的事。
+
+- **AArch64 的布局**：第 15 节的：没有单元格，头是引擎启动时写的跳板桩。bank 最多 `SHADOW_SHARED_MAX_BANKS`（16）个，x86-64 仍是 8 个。
+- **写共享代码**经可写的视图（`linux_shadow_share_writable`）；写完在**执行**的那个地址上做指令缓存维护，不是在写的地址上。
+- **位置**：先 `MM_ARENA_END` 起；39 位地址空间的内核上那里不存在（`ENOMEM`），才由内核选地方。别的失败不退到别处，否则可能落进 guest 的地址。
+- **每个宿主进程只启动一次**（`linux_shadow_share_start`）：AArch64 的进程 exec 一个 ARM 程序会换到 IR JIT，再 exec 回 AArch64 时引擎又 `init` 一次，而关掉的空间被重新打开，不再写头。那时若重新映射头，跳板就成了全零，第一次离开共享代码就是 SIGILL（检查 L 的 `arm32-exec`）。x86-64 的 worker 不换回 shadow 引擎，走不到这里，同一处判断也管它。
+- **存盘**（30-persistent-translations.md）：broker 每个实例收两个文件：shadow 引擎的（`LINUX_BROKER_CACHE_SHADOW`，本机架构的客体，不论 x86-64 还是 AArch64）和 IR JIT 的（`LINUX_BROKER_CACHE_CROSS`，别的架构的客体）。文件名的哈希里有 worker 这次构建的身份，x86-64 和 AArch64 的 worker 是两个文件，不会相互读到；同一份文件里的单元各带自己的指纹。
+- **Darwin 客体**（48-personality.md 第 8 节）与 Linux 客体在同一个引擎里，系统调用号在 x16 而不是 x8，指针认证总由软件做；两者的指纹不同，不互相采用。

@@ -742,9 +742,16 @@ static int go_up(Resolve *at) {
 }
 
 // What component `name` of the directory the walk is in is.
-// Search permission in directory `name` of the walk's directory, whose stat is `status`, its
-// access ACL included (kernel_fs_permission).
+// Search permission in directory `name` of the walk's directory, whose stat is `status`: the file
+// system's own rule where it has one (KernelFsOps.access, Linux's inode_operations.permission),
+// otherwise its mode, its access ACL included (kernel_fs_permission).
 static int search_permission(Resolve *at, const char *name, const KernelStat *status) {
+    if (at->mount->ops->access) {
+        if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
+        int decided = at->mount->ops->access(at->mount->fs, at->here.node, at->scratch, 0,
+                                             KERNEL_ACCESS_EXECUTE | KERNEL_ACCESS_LOOKUP);
+        if (decided != KERNEL_FS_ACCESS_BY_MODE) return decided;
+    }
     if (!(status->file_flags & KERNEL_FILE_ACL))
         return kernel_cred_permission(kernel_cred_current(), status->mode, status->uid, status->gid, KERNEL_MAY_EXECUTE);
     if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
@@ -1713,7 +1720,22 @@ static void forget_in_child(KernelFiles *files, GuestFileDescription *file) {
     }
 }
 
+// A forked child's copy of a context of its parent's (cwd, root, mounts) is the parent's memory, and
+// what that holds of the instance's shared state, the mount namespace and the roots of the tmpfs
+// binds it attached, the parent holds. The child takes its own holds, so that what it lets go of
+// later (kernel_task_files_become_process, an unmount, the context's end) is its own.
+static void hold_inherited(KernelFsContext *context) {
+    if (!context) return;
+    kernel_mount_space_retain(context);
+    for (unsigned i = 0; i < context->mount_count; ++i) {
+        KernelMount *mount = &context->mounts[i];
+        if (mount->runtime_id && mount->type && mount->type->root_reference)
+            mount->type->root_reference(mount->fs, mount->root, 1);
+    }
+}
+
 void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child) {
+    assert(files); // the forking task's own; only `also` may be absent
     if (also == files) also = NULL;
     KernelFiles *sets[2] = {files, also};
     if (in_child) {
@@ -1721,6 +1743,8 @@ void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_
             guest_fd_table_forked(sets[set]->table); // position locks another thread of the parent held
         }
         kernel_file_locks_forked(); // table.lock & stack waiters from parent threads
+        hold_inherited(files->fs);
+        if (also && also->fs != files->fs) hold_inherited(also->fs);
     }
     // The child is told of every description the parent prepared (kernel_files_fork_prepare_with),
     // once each: those of the forking thread's own files, which become the process's

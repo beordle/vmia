@@ -5,6 +5,7 @@
 #include "abi/darwin/cache.h"
 #include "core/event/futex.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/host.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
@@ -75,17 +76,18 @@ static void portable_entropy(void *data, size_t size) {
 static int portable_read_host_info(int32_t flavor, int32_t result[12]) {
     memset(result, 0, 12 * sizeof(int32_t));
     if (flavor == 1) { // HOST_BASIC_INFO
-        result[0] = 4;                   // max_cpus
-        result[1] = 4;                   // avail_cpus
+        const int32_t cpus = kernel_online_cpus();
+        result[0] = cpus;                // max_cpus
+        result[1] = cpus;                // avail_cpus
         result[2] = (int32_t)(1u << 31); // memory_size (capped 32-bit)
         result[3] = 0x0100000c;          // CPU_TYPE_ARM64
         result[4] = 1;                   // CPU_SUBTYPE_ARM64_V8
         result[5] = 0;                   // cpu_threadtype
-        result[6] = 4;                   // physical_cpu
-        result[7] = 4;                   // physical_cpu_max
-        result[8] = 4;                   // logical_cpu
-        result[9] = 4;                   // logical_cpu_max
-        uint64_t max_mem = UINT64_C(4) * 1024 * 1024 * 1024;
+        result[6] = cpus;                // physical_cpu
+        result[7] = cpus;                // physical_cpu_max
+        result[8] = cpus;                // logical_cpu
+        result[9] = cpus;                // logical_cpu_max
+        uint64_t max_mem = (uint64_t)KERNEL_RAM_KB * 1024;
         memcpy(&result[10], &max_mem, sizeof(max_mem));
         return 0;
     }
@@ -230,7 +232,7 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||
         !strcmp(name, "hw.logicalcpu") || !strcmp(name, "hw.logicalcpu_max") ||
         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.physicalcpu_max")) {
-        int32_t v = 4;
+        int32_t v = kernel_online_cpus();
         return copy_sysctl_val(&v, sizeof(v), data, size);
     }
     if (!strcmp(name, "hw.pagesize") || !strcmp(name, "vm.pagesize")) {
@@ -240,7 +242,7 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
         return copy_sysctl_val(&v, sizeof(v), data, size);
     }
     if (!strcmp(name, "hw.memsize")) {
-        uint64_t v = UINT64_C(4) * 1024 * 1024 * 1024;
+        uint64_t v = (uint64_t)KERNEL_RAM_KB * 1024;
         return copy_sysctl_val(&v, sizeof(v), data, size);
     }
     if (!strcmp(name, "hw.cputype")) {
@@ -379,6 +381,17 @@ static uint64_t dsc_fnv1a(uint64_t h, const void *data, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         h ^= p[i];
         h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+// The numbers of a key, each as its little-endian bytes.
+static uint64_t dsc_fnv1a_u64(uint64_t h, const uint64_t *values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            h ^= values[i] >> shift & 0xffu;
+            h *= UINT64_C(1099511628211);
+        }
     }
     return h;
 }
@@ -673,7 +686,7 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
     int template_hit = 0;
     if (!err && slid_count > 0) {
         uint64_t meta[4] = {(uint64_t)chosen, first, span, (uint64_t)mapping_count};
-        cache_key = dsc_fnv1a(cache_key, meta, sizeof(meta));
+        cache_key = dsc_fnv1a_u64(cache_key, meta, sizeof(meta) / sizeof(*meta));
         unsigned char dsc_hdr[64] = {0};
         if (guest_copy_in(memory, (uint64_t)chosen, dsc_hdr, sizeof(dsc_hdr)) == 0)
             cache_key = dsc_fnv1a(cache_key, dsc_hdr, sizeof(dsc_hdr));
@@ -687,7 +700,7 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
                 segs[i].mapping.slide_address,
                 ((uint64_t)segs[i].mapping.max_prot << 32) | segs[i].mapping.init_prot,
             };
-            cache_key = dsc_fnv1a(cache_key, mvals, sizeof(mvals));
+            cache_key = dsc_fnv1a_u64(cache_key, mvals, sizeof(mvals) / sizeof(*mvals));
         }
         snprintf(template_path, sizeof(template_path), "/tmp/.vmia-dsc-%016llx.slide",
                  (unsigned long long)cache_key);

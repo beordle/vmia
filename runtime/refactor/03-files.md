@@ -638,7 +638,7 @@ Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 
 tmpfs 让对象长到的地方，过了它所在的页对象什么也不持有，不必问宿主（追加写不额外问宿主）；`charged` 是挂载
 （`statfs`、`size=` 限额）为它记的字节，即 tmpfs 让对象持有的页；`holes` 为 0 时文件大小以内的页全被持有，
 读写不问宿主（普通文件的读写没有额外的系统调用），文件变大而中间有页没写（`ftruncate`、写到末尾之后、快照
-恢复）时置 1。宿主不知道的那一面：guest 经 `MAP_SHARED` 映射写进 POSIX 对象的空洞，宿主知道（`st_blocks`、
+恢复）时置 1；一次写（`pwrite` 或共享映射缺页时的持有）让 `charged` 够到文件大小时，tmpfs 走一遍宿主的区段，确实没有空洞就置回 0（`settle_holes`），所以先 `ftruncate` 到全长再写满的文件（安装器写 APK、dex 就这样）此后读写也不再问宿主的 `lseek`。宿主不知道的那一面：guest 经 `MAP_SHARED` 映射写进 POSIX 对象的空洞，宿主知道（`st_blocks`、
 `SEEK_DATA` 看得到），但挂载的计数不知道，`size=` 限额不拦它（Linux 会在缺页时计入并 `SIGBUS`）；缩小时
 还给宿主的字节从 `charged` 里减，不超过它。
 

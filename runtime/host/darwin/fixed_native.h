@@ -7,6 +7,7 @@
 #include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
+#include "darwin_guest.h"
 #include "snapshot_gate.h"
 #include "window_memory.h"
 #include <pthread.h>
@@ -23,11 +24,45 @@ const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);
-const char *fixed_native_install_program(DarwinGuestSpace *space, const KernelProgram *image,
+const char *fixed_native_install_program(DarwinGuestSpace *space, KernelProgram *image,
                                          GuestAddress *sp, GuestAddress *entry);
 
 // The CPU the guest is shown (abi/cpu_model.h): the baseline `name` names (--cpu), or NULL for the
 // default one. Once, before the first program is installed. NULL, or why not.
+// ---- Programs this engine does not run ---------------------------------------------------------------
+//
+// An execve of a 32-bit ARM program moves the process, for good, to the engine that runs both
+// architectures' programs (worker/darwin_cross_engine.h; refactor/58-aarch32.md, section 8): its space
+// becomes one of independent pages, which that engine loads the program into and later forks from. The
+// process's part here (its first thread's storage, its descriptors) stays until it ends.
+typedef struct {
+    DarwinGuestThread *thread; // the process's one thread, which the calling host thread is
+    KernelInprocessChild self; // the process, as kernel_inprocess_end takes one that ends alone
+    GuestAddress sp, entry;
+    // The execve it comes from, whose end (kernel_thread_syscall_end) is the new engine's, with the
+    // call's locks held; NULL where the program is a process's first.
+    const GuestSyscall *call;
+    GuestSyscallResult result;
+} FixedNativeMove;
+
+typedef struct {
+    // `program` into `space`, emptied and of independent pages, for `process`. NULL with the entry
+    // state in *sp and *entry, or why not. The program's files are released.
+    const char *(*install)(DarwinGuestSpace *space, KernelProcess *process, KernelProgram *program, GuestAddress *sp,
+                           GuestAddress *entry);
+    // Runs the thread there. Returns once it ended, with nothing of it left but its storage; the last
+    // thread of the root ends the host process instead.
+    void (*run)(const FixedNativeMove *move);
+    // The operations for the guest processes of both engines, over this one's (aarch64_guest.h), and
+    // where they are kept once they start.
+    const KernelInprocessOps *(*inprocess_ops)(const KernelInprocessOps *native);
+    void (*set_inprocess)(KernelInprocess *inprocess);
+} FixedNativeSuccessor;
+
+// Before the first program.
+void fixed_native_set_successor(const FixedNativeSuccessor *successor);
+const FixedNativeSuccessor *fixed_native_successor(void);
+
 const char *fixed_native_choose_cpu(const char *name);
 // Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h). With `snapshots`
 // (the worker has the gate, snapshot_gate.h), the process can be snapshotted.

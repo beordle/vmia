@@ -24,7 +24,7 @@ drives it.
 `tests/fuzz/run.sh [OUT_DIR [HARNESS...]]` builds every harness, makes the seeds, replays the
 seeds and the regression inputs, and fuzzes each harness `FUZZ_SECONDS` (default 30). Check F
 runs it. Each harness links `libfuzzcore.a`, which is core/ and abi/ with the sources sections
-`host-linux`, `archive`, `fetch` and `fetch-linux` (sources.txt), compiled with
+`host-linux`, `archive`, `fetch`, `fetch-linux` and `ir-share-file` (sources.txt), compiled with
 `-fsanitize=address,undefined -fno-sanitize-recover=all -fsanitize=fuzzer-no-link` and the
 project's `-Wall -Wextra -Werror`. The linker takes only the objects a harness reaches.
 
@@ -41,6 +41,7 @@ sizes the input's length chooses (`fuzz.h`, `FuzzStream`), so the seeds stay rea
 | `fuzz_archive` | `archive_read`, `archive_decompress`, `gzip_decode` (core/util/archive.c, inflate.c) | tar (ustar, GNU, pax, V7; long names, links), plain or gzip or zstd framed (the vendored zstd decoder itself is upstream's), into a sink capped at 64 MiB | every path is relative, without `..` or an empty part; a file's data is its size; a mode has only 07777 |
 | `fuzz_elf` | `elf_machine`, `elf_plan`, `elf_plan_executable`, `elf_plan_library` (core/task/elf.c), `kernel_exec_shebang` | program headers, PT_INTERP, PT_NOTE, PT_GNU_STACK, for x86-64, IA-32 and AArch64; `kernel_image_copy` into a guest memory of exactly the planned span | the plan lies in the file; segments in the span |
 | `fuzz_http` | `http_reader` (core/fetch/http.c), `http_parse_content_range`, `url_parse`, `url_resolve` (url.c) | a response to a GET and to a CONNECT, in pieces; its fields; a 206's Content-Range; a redirection's Location resolved against a base; the input as a URL | a feed takes no more than given; a complete 2xx body is its Content-Length; resolved URLs are well formed |
+| `fuzz_ir_share` | `ir_jit_share_file_open`, `ir_jit_share_file_blob`, `ir_jit_share_file_find`, `ir_jit_share_unpack` (arch/ir/ir_jit_share_file.c) | the file of the IR JIT's kept translations (30-persistent-translations.md, section 14), which a later instance maps: its tail, table, index and each blob's sizes, as it is and with the tail's size and check made right so that the fuzzer gets past them | every blob lies in the file with all its parts; a packed record unpacks within its bytes and packs again to the same words; a key the index leads to is the key asked for |
 
 Not fuzzed:
 
@@ -48,6 +49,12 @@ Not fuzzed:
 - **The engine's translated code**, and the instruction decoders (arch/): the input there is the
   guest's own program, which runs with the user's rights anyway. The decoders have their unit
   tests (check X).
+- **What the IR JIT does with a kept block after the file's layer.** `fuzz_ir_share` stops where
+  `ir_jit_share.c` makes a blob a block again (the operations' operands, the relocations in the
+  host code): that needs a translator and an emitter, which the fuzzing library does not link.
+  Check X changes single bytes of a file there (tests/arch/ir_jit_cross_arch.sh). The host code of
+  a kept block is run as it is: the file is the user's own, in a directory only they can write,
+  and whoever can write it can run code as them already (30-persistent-translations.md, section 6).
 - **Hosts other than Linux.** The harnesses link core with host-linux; the Windows, Darwin and
   WebAssembly workers run the same core parsers, but their host halves (mapping restored
   memory, opening packs) are not fuzzed.
@@ -65,7 +72,8 @@ No binary is committed. `tests/fuzz/seeds.py` makes the seeds with the project's
 every run: the archive vectors of the unit tests (tests/core/archive_vectors.h, .py) and a tree
 in each tar format, plain and gzip; that tree packed by `tools/pack_rootfs.py` and converted to
 both pack formats; ELF files built by the host's compiler (a static PIE, a PIE with libc, a
-shared library) and two scripts; HTTP responses as text; LZ4 blocks; and three snapshots that
+shared library) and two scripts; HTTP responses as text; LZ4 blocks; files of kept translations
+written by the script itself (three blobs, an index with two keys in one run); and three snapshots that
 `make_snapshots.c` takes of the same small world the restore harness restores into (plain, with
 LZ4 page runs, and a session of two members), which it restores itself before it writes them.
 

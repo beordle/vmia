@@ -118,6 +118,43 @@ expect threads 0 $run --root / "$out/threads_test"
 same threads
 has threads 'THREADS_AND_MM_OK sum=400000 threads=4'
 
+# A Darwin program (darwin_calls.c; refactor/48-personality.md, section 8), which no Linux host runs
+# natively: it checks itself. In the plain address space, then in a window, where the commpages and
+# the stack are both at the top.
+"$zig" cc -target aarch64-freestanding-none -mcpu=generic+pauth -O1 -ffreestanding -fno-stack-protector -nostdlib \
+    -static -Wall -Wextra -Werror -Wl,--image-base=0x100004000 -Wl,-z,max-page-size=16384 -Wl,-e,_start \
+    "$here/darwin_calls.c" -o "$out/darwin_calls.elf"
+python3 "$here/macho_static.py" "$out/darwin_calls.elf" "$out/darwin_calls"
+chmod +x "$out/darwin_calls"
+expect darwin-calls 0 $run --root / "$out/darwin_calls"
+expect darwin-calls-window 0 $run --debug window=chunked --debug window-fork=host --root / "$out/darwin_calls"
+
+# 32-bit ARM programs (arm32.c; refactor/58-aarch32.md), A32 and Thumb-2: they run in the cross engine,
+# an AArch64 program in the shadow engine, and each execs the other. Natively too, where the host's
+# CPU and kernel run 32-bit programs; many AArch64 servers' CPUs do not.
+if [ "$(getconf PAGESIZE)" = 4096 ]; then
+    for arch in arm thumb; do
+        "$zig" cc -target $arch-linux-musleabihf -mcpu=cortex_a15 -O1 -static -Wall -Wextra -Werror -pthread \
+            "$here/arm32.c" -o "$out/arm32_$arch"
+    done
+    "$zig" cc -target aarch64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/arm32.c" -o "$out/arm32_from64"
+    native=0
+    "$out/arm32_arm" >/dev/null 2>&1 || native=$?
+    if [ "$native" = 126 ]; then
+        printf '%s\n' 'arm32-native: skipped (the host runs no 32-bit programs)'
+    else
+        expect arm32-a32-native 0 "$out/arm32_arm"
+        expect arm32-t32-native 0 "$out/arm32_thumb"
+    fi
+    expect arm32-a32 0 $run --root / "$out/arm32_arm"
+    expect arm32-t32 0 $run --root / "$out/arm32_thumb"
+    # arm32_from64 only execs what it is given, so an ARM program ends the line: 64 -> A32 -> 64 -> T32 -> 64 -> A32.
+    expect arm32-exec 0 $run --root / "$out/arm32_from64" "$out/arm32_arm" "$out/arm32_from64" "$out/arm32_thumb" \
+        "$out/arm32_from64" "$out/arm32_arm"
+else
+    printf '%s\n' 'arm32: skipped (ARM programs need a host with 4 KiB pages)'
+fi
+
 # A snapshot taken while the counter runs, restored in a new worker: it counts on to the end.
 if selected snapshot; then
     rm -f "$out/snapshot.snap"

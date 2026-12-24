@@ -1,5 +1,6 @@
 #include "host/vulkan/air_llvm.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -365,6 +366,9 @@ typedef struct {
 static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
     if (!ty) return 0;
     AirBcModule *m = lc->mod;
+    unsigned tk = g_llvm.type_kind(ty);
+    // A vector's element comes first: adding it may move m->types.
+    uint32_t elem_idx = tk == LLVM_TK_VEC ? lower_add_type(lc, g_llvm.elem_type(ty)) : 0;
     if (m->type_count == lc->type_cap) {
         size_t ncap = lc->type_cap ? lc->type_cap * 2 : 64;
         AirType *nt = realloc(m->types, ncap * sizeof(*nt));
@@ -375,7 +379,6 @@ static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
     uint32_t idx = (uint32_t)m->type_count++;
     AirType *at = &m->types[idx];
     memset(at, 0, sizeof(*at));
-    unsigned tk = g_llvm.type_kind(ty);
     switch (tk) {
     case LLVM_TK_VOID: at->kind = AIR_TY_VOID; break;
     case LLVM_TK_HALF:
@@ -390,14 +393,11 @@ static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
         at->kind = AIR_TY_PTR;
         at->bits = g_llvm.ptr_addrspace(ty);
         break;
-    case LLVM_TK_VEC: {
-        uint32_t et_idx = lower_add_type(lc, g_llvm.elem_type(ty));
-        at = &m->types[idx];
+    case LLVM_TK_VEC:
         at->kind = AIR_TY_VEC;
         at->count = g_llvm.vec_size(ty);
-        at->elem_type = et_idx;
+        at->elem_type = elem_idx;
         break;
-    }
     case LLVM_TK_ARRAY:
         at->kind = AIR_TY_ARRAY;
         break;
@@ -777,9 +777,10 @@ static int parse_fc_global_info(LLVMValueRef g, uint32_t *out_id, char *out_name
     if (!tag) return 0;
     *out_id = (uint32_t)strtoul(tag + 12, NULL, 10);
     if (out_name && out_cap > 1) {
-        const char *dot = (tag > gn && tag[-1] == '.') ? (tag - 1) : tag;
+        size_t nlen = (size_t)(tag - gn);
+        if (nlen > 0 && gn[nlen - 1] == '.') --nlen;
+        const char *dot = gn + nlen;
         const char *ns = gn;
-        size_t nlen = (size_t)(dot - gn);
         // Demangle simple Itanium C++ prefix: _Z<len><name> or _ZL<len><name>
         if (nlen >= 3 && gn[0] == '_' && gn[1] == 'Z') {
             const char *p = gn + 2;
@@ -835,8 +836,10 @@ static LLVMValueRef make_fc_const_val(LLVMTypeRef ty, uint32_t raw_val) {
             unsigned eb = g_llvm.int_width(et);
             LLVMValueRef elems[4];
             for (unsigned k = 0; k < vn; ++k) {
-                uint32_t lane = (eb <= 8u) ? ((raw_val >> (k * 8u)) & 0xFFu)
-                                           : ((eb <= 16u) ? ((raw_val >> (k * 16u)) & 0xFFFFu) : raw_val);
+                // raw_val holds a constant's first 32 bits: 16-bit lanes past the second are not in it.
+                uint32_t lane = raw_val;
+                if (eb <= 8u) lane = (raw_val >> (k * 8u)) & 0xFFu;
+                else if (eb <= 16u) lane = k < 2u ? (raw_val >> (k * 16u)) & 0xFFFFu : 0u;
                 elems[k] = g_llvm.const_int(et, (unsigned long long)lane, 0);
             }
             return g_llvm.const_vec(elems, vn);
@@ -937,13 +940,15 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
         if (out->func_count == lc.func_cap) {
             size_t ncap = lc.func_cap ? lc.func_cap * 2 : 64;
             AirBcFuncDecl *nf = realloc(out->funcs, ncap * sizeof(*nf));
+            if (nf) out->funcs = nf; // the old block is gone, whatever the next one does
             LLVMValueRef *nr = realloc(lc.fn_refs, ncap * sizeof(*nr));
-            if (!nf || !nr) { free(nf); free(nr); break; }
-            out->funcs = nf;
-            lc.fn_refs = nr;
+            if (nr) lc.fn_refs = nr;
+            if (!nf || !nr) break;
+            memset(nr + lc.func_cap, 0, (ncap - lc.func_cap) * sizeof(*nr));
             lc.func_cap = ncap;
             lc.fn_ref_cap = ncap;
         }
+        assert(lc.fn_refs && out->func_count < lc.func_cap);
         size_t nlen = 0;
         const char *fname = g_llvm.val_name2(fn, &nlen);
         int decl = g_llvm.is_decl(fn) ? 1 : 0;

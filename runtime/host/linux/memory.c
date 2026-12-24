@@ -1,6 +1,8 @@
 #include "memory.h"
 #include "broker.h"
 #include "host/posix/errno_map.h"
+#include "abi/guest_abi.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 
 #include <errno.h>
@@ -26,26 +28,31 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
-void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
-    if (!ia32 == !space->ia32) return;
-    if (ia32) {
+void linux_memory_set_compat32(LinuxAddressSpace *space, GuestMachine compat32) {
+    if (compat32 == space->compat32) return;
+    if (compat32 && !space->compat32) {
+        space->wide.page_size = space->memory.page_size;
         space->wide.high = space->high;
         space->wide.arena_low = space->arena_low;
         space->wide.arena_end = space->arena_end;
         space->wide.lib_hint_low = space->lib_hint_low;
         space->wide.lib_hint_high = space->lib_hint_high;
-        space->high = LINUX_IA32_TASK_SIZE;
-        space->arena_end = LINUX_IA32_TASK_SIZE - LINUX_IA32_STACK_GAP;
         space->arena_low = space->low;
         space->lib_hint_low = space->lib_hint_high = 0;
-    } else {
+    } else if (!compat32) {
+        space->memory.page_size = space->wide.page_size;
         space->high = space->wide.high;
         space->arena_low = space->wide.arena_low;
         space->arena_end = space->wide.arena_end;
         space->lib_hint_low = space->wide.lib_hint_low;
         space->lib_hint_high = space->wide.lib_hint_high;
     }
-    space->ia32 = ia32;
+    if (compat32) {
+        space->memory.page_size = LINUX_COMPAT32_PAGE; // an AArch64 process's are 16 KiB
+        space->high = compat32 == GUEST_AARCH32 ? GUEST_AARCH32_TASK_SIZE : LINUX_IA32_TASK_SIZE;
+        space->arena_end = space->high - LINUX_COMPAT32_STACK_GAP;
+    }
+    space->compat32 = compat32;
 }
 
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
@@ -282,8 +289,8 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) 
 
 void linux_memory_reset(LinuxAddressSpace *space) {
     change_begin(space);
-    MmSpace memory = view(space);
-    mm_unmap(&memory, space->low, space->high - space->low);
+    MmSpace memory = kernel_image_space(view(space), space->compat32);
+    mm_unmap(&memory, memory.low, memory.high - memory.low);
     space->brk_start = space->brk = 0;
     change_end(space);
 }
@@ -334,29 +341,4 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
     uint64_t result = mm_brk(&memory, space->brk_start, &space->brk, request);
     change_end(space);
     return result;
-}
-
-int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
-    change_begin(space);
-    MmSpace memory = view(space);
-    // Recorded like a file mapping: the loader fills it with ELF segments.
-    int64_t result = mm_place(&memory, start, size, GUEST_READ | GUEST_WRITE, fixed);
-    change_end(space);
-    return result;
-}
-
-int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
-    change_begin(space);
-    MmSpace memory = view(space);
-    const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    // An IA-32 program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_ia32),
-    // as Linux's STACK_TOP; others' at the top of the arena.
-    int ia32 = space->ia32 && space->high - space->arena_end >= size;
-    int64_t address = mm_place(&memory, ia32 ? space->high - size : 0, size, permissions, ia32);
-    // GuestMemory keeps the stack apart from the region list.
-    int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
-    if (error) address = error;
-    else if (address >= 0) space->memory.stack = (GuestRegion){.start = {(uint64_t)address}, .size = size, .permissions = permissions};
-    change_end(space);
-    return address;
 }

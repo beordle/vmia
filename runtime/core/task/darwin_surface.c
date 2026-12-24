@@ -530,7 +530,7 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint3
                 }
             }
             if (!still_referenced) {
-                darwin_windowserver_unregister_window(dropped_wid);
+                darwin_windowserver_unregister_window(&task->process->darwin.windowserver, dropped_wid);
                 kernel_darwin_windowserver_notify_destroy(dropped_wid);
             }
         }

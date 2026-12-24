@@ -104,9 +104,10 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
            MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_LOGICALCPU, HW_PHYSICALCPU,
-           HW_MODEL, HW_MACHINE, HW_TARGET, HW_PRODUCT, HW_TARGETTYPE, HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPU64BIT, HW_CPUFAMILY,
+           HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE,
+           HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPU64BIT, HW_CPUFAMILY,
            HW_OPT_ARM64, HW_OPT_ATOMICS, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
-           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
+           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT, WILLSHUTDOWN, SAFEBOOT, VFS_VFSIDLIST };
     static const struct { int mib[3]; uint8_t len; } guest_mibs[] = {
         [OSTYPE] = {{1, 1}, 2},   // CTL_KERN, KERN_OSTYPE
         [VERSION] = {{1, 4}, 2},  // CTL_KERN, KERN_VERSION
@@ -123,6 +124,9 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [PRNG_SCHED_RESEED] = {{1, 0x10005}, 2}, // VMIA's number for kern.prng.scheduled_reseed_count
         [PRNG_SCHED_MAX_SAMPLES] = {{1, 0x10006}, 2}, // VMIA's number for kern.prng.scheduled_reseed_max_sample_count
         [HV_VMM_PRESENT] = {{1, 0x10007}, 2}, // VMIA's number for kern.hv_vmm_present
+        [WILLSHUTDOWN] = {{1, 0x10008}, 2},   // VMIA's number for kern.willshutdown
+        [SAFEBOOT] = {{1, 0x10009}, 2},       // VMIA's number for kern.safeboot
+        [VFS_VFSIDLIST] = {{14, 0x10001}, 2}, // VMIA's number for vfs.generic.vfsidlist
         [NETBOOT] = {{1, 40}, 2},  // CTL_KERN, KERN_NETBOOT
         [MEMPATH] = {{6, 0x10000}, 2}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {{6, 24}, 2},  // CTL_HW, HW_MEMSIZE
@@ -130,9 +134,9 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_AVAILCPU] = {{6, 25}, 2}, // CTL_HW, HW_AVAILCPU
         [HW_MODEL] = {{6, 2}, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {{6, 1}, 2}, // CTL_HW, HW_MACHINE
+        [HW_PRODUCT] = {{6, 0x10007}, 2}, // hw.product
         [HW_TARGET] = {{6, 26}, 2}, // CTL_HW, HW_TARGET
-        [HW_PRODUCT] = {{6, 127}, 2}, // CTL_HW, hw.product (MobileGestalt ProductType)
-        [HW_TARGETTYPE] = {{6, 128}, 2}, // CTL_HW, hw.targettype (MobileGestalt HWModelStr)
+        [HW_TARGETTYPE] = {{6, 0x10008}, 2}, // hw.targettype
         [HW_CPUTYPE] = {{6, 108}, 2},
         [HW_CPUSUBTYPE] = {{6, 109}, 2},
         [HW_CPU64BIT] = {{6, 110}, 2},
@@ -158,8 +162,8 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_PHYSICALCPU] = "hw.physicalcpu",
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
-        [HW_TARGET] = "hw.target",
         [HW_PRODUCT] = "hw.product",
+        [HW_TARGET] = "hw.target",
         [HW_TARGETTYPE] = "hw.targettype",
         [HW_CPUTYPE] = "hw.cputype",
         [HW_CPUSUBTYPE] = "hw.cpusubtype",
@@ -172,6 +176,9 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
         [PRNG_SCHED_MAX_SAMPLES] = "kern.prng.scheduled_reseed_max_sample_count",
         [HV_VMM_PRESENT] = "kern.hv_vmm_present",
+        [WILLSHUTDOWN] = "kern.willshutdown",
+        [SAFEBOOT] = "kern.safeboot",
+        [VFS_VFSIDLIST] = "vfs.generic.vfsidlist",
     };
     enum {
         DARWIN_CTLTYPE_INT = 2u,
@@ -348,17 +355,15 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
             };
             length = sizeof(boottime);
             memcpy(output, &boottime, length);
-        } else if (i == HW_TARGET) {
+        } else if (i == HW_MODEL || i == HW_PRODUCT) {
             length = sizeof(DARWIN_PLATFORM_MODEL);
             memcpy(output, DARWIN_PLATFORM_MODEL, length);
-        } else if (i == HW_PRODUCT) {
-            static const char product[] = "VirtualMac2,1";
-            length = sizeof(product);
-            memcpy(output, product, length);
+        } else if (i == HW_TARGET) {
+            length = sizeof(DARWIN_PLATFORM_TARGET);
+            memcpy(output, DARWIN_PLATFORM_TARGET, length);
         } else if (i == HW_TARGETTYPE) {
-            static const char targettype[] = "J314c";
-            length = sizeof(targettype);
-            memcpy(output, targettype, length);
+            length = sizeof(DARWIN_PLATFORM_TARGET_TYPE);
+            memcpy(output, DARWIN_PLATFORM_TARGET_TYPE, length);
         } else if (i == BOOTSESSIONUUID) {
             const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
             const KernelDarwinIdentity *id = darwin_device_identity(dev);
@@ -378,15 +383,41 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
             uint64_t page_size = memory->page_size;
             length = sizeof(page_size);
             memcpy(output, &page_size, length);
+        } else if (i == VFS_VFSIDLIST) {
+            KernelFiles *files = task->process->files;
+            size_t max_entries = sizeof(output) / (2 * sizeof(int32_t));
+            int32_t fsids[KERNEL_MOUNT_MAX * 2][2];
+            size_t n = 0;
+            for (unsigned m = 0; m < files->fs->mount_count && n < max_entries &&
+                                 n < sizeof(fsids) / sizeof(fsids[0]); ++m) {
+                const KernelMount *mount = &files->fs->mounts[m];
+                if (mount->detached || !mount->ops->stat) continue;
+                KernelStat st = {0};
+                if (mount->ops->stat(mount->fs, mount->root, "", 1, &st) ||
+                    (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) continue;
+                darwin_volume_identity(&st, mount);
+                KernelStatfs status = {0};
+                if (mount->ops->statfs && !mount->ops->statfs_needs_server)
+                    (void)mount->ops->statfs(mount->fs, mount->root, "", &status);
+                int is_devfs = !strcmp(mount->prefix, "/dev");
+                int is_apfs = !is_devfs && mount->ops != &kernel_tmpfs_ops;
+                uint32_t ftype = is_apfs ? 25u : (is_devfs ? 19u : 20u);
+                fsids[n][0] = darwin_mount_fsid0(mount, mount->prefix, &status, st.dev);
+                fsids[n][1] = status.f_fsid[1] ? status.f_fsid[1] : (int32_t)ftype;
+                ++n;
+            }
+            length = n * sizeof(fsids[0]);
+            if (length) memcpy(output, fsids, length);
         } else if (i == PAGE_SIZE_COMPAT || i == MAXPROC || i == HOSTID || i == WQ_MAX_THREADS || i == NETBOOT ||
                    i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
-                   i == HV_VMM_PRESENT || i == HW_CPUTYPE || i == HW_CPUSUBTYPE ||
+                   i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == SAFEBOOT ||
+                   i == HW_CPUTYPE || i == HW_CPUSUBTYPE ||
                    i == HW_CPU64BIT || i == HW_CPUFAMILY || i == HW_OPT_ARM64 || i == HW_OPT_ATOMICS) {
             int value = i == PAGE_SIZE_COMPAT ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
                 (i == PRNG_RESEED || i == PRNG_SCHED_RESEED) ? 1 :
-                (i == HV_VMM_PRESENT || i == HOSTID) ? 0 :
+                (i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == SAFEBOOT || i == HOSTID) ? 0 :
                 i == HW_CPUTYPE ? 0x0100000c :
                 i == HW_CPUSUBTYPE ? 2 :
                 (i == HW_CPU64BIT || i == HW_OPT_ARM64 || i == HW_OPT_ATOMICS) ? 1 :

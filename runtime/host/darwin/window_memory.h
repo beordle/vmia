@@ -44,7 +44,7 @@ typedef enum {
     DARWIN_SPACE_RESERVED, // the checkpoint reservation
     DARWIN_SPACE_LINEAR,   // a linear guest window
     DARWIN_SPACE_CHUNKED,  // a chunked guest window
-    DARWIN_SPACE_SUBPAGES, // independent 4 KiB pages backed by host mappings for HV
+    DARWIN_SPACE_SUBPAGES, // independent 4 KiB pages backed by host mappings (HV, the IR JIT)
 } DarwinSpaceKind;
 
 // Reserve the final 16 KiB of the hardware VA range for the shared EL1 vectors.
@@ -79,6 +79,13 @@ void darwin_space_init(DarwinGuestSpace *space, size_t page_size);
 // of its own there, or another space of the host process has it).
 int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size);
 int darwin_space_init_subpages(DarwinGuestSpace *space);
+// The space, which holds nothing of the guest's, made one of independent pages in place, for an engine
+// that reaches guest memory through GuestMemory alone (worker/darwin_cross_engine.h): its owner and its
+// instance's objects stay. 0, or a negative Linux errno.
+int darwin_space_become_subpages(DarwinGuestSpace *space);
+// The bounds and the page size of a space of independent pages, empty, for a program of `machine`:
+// GUEST_AARCH64, or GUEST_AARCH32, whose program is all in its 4 GiB (refactor/58-aarch32.md).
+void darwin_space_set_machine(DarwinGuestSpace *space, GuestMachine machine);
 void darwin_space_randomize(DarwinGuestSpace *space, const struct Instance *instance);
 // A linear window of `size` bytes (a multiple of 4 GiB; one of exactly 4 GiB is translated so that
 // it holds every access: AARCH64_WINDOW_LINEAR_4G), or a chunked one of chunks of 2^shift bytes with

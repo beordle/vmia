@@ -59,6 +59,9 @@ void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->bulk = (IrBulkRep){0};
     b->native_fn = IR_NATIVE_NONE;
     b->spin_hint = 0;
+    b->relocatable = 0;
+    b->direct = 0;
+    b->link_base = 0;
     b->oom = 0;
     memset(&b->term, 0, sizeof b->term);
 }
@@ -106,6 +109,41 @@ static IrValue emit(IrBlock *b, IrOpcode opcode, IrType ty, IrType sty, unsigned
 IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm) {
     uint64_t mask = ir_type_bytes(ty) >= 8 ? UINT64_MAX : (UINT64_C(1) << (8 * ir_type_bytes(ty))) - 1;
     return emit(b, IR_CONST, ty, IR_VOID, 0, IR_NONE, IR_NONE, IR_NONE, imm & mask);
+}
+
+IrValue ir_const_pc(IrBlock *b, IrType ty, uint64_t address) {
+    if (ty == IR_I32) address = (uint32_t)address;
+    return emit(b, IR_CONST, ty, IR_VOID, IR_CONST_PC, IR_NONE, IR_NONE, IR_NONE, address);
+}
+
+static int near_pc(const IrBlock *b, uint64_t address) {
+    int64_t d = (int64_t)(address - b->pc);
+    return d >= INT32_MIN && d <= INT32_MAX;
+}
+
+// As near_pc, of where the block goes on. A compat block's pc may be a key: the address in the low
+// 32 bits and what else selects the code above them (AArch32's ITSTATE), which does not move.
+static int near_target(const IrBlock *b, uint64_t pc) {
+    if (!b->compat) return near_pc(b, pc);
+    int64_t d = (int64_t)(uint32_t)pc - (int64_t)(uint32_t)b->pc;
+    return d >= INT32_MIN && d <= INT32_MAX;
+}
+
+int ir_block_movable(const IrBlock *b) {
+    if (!b->relocatable) return 0;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *op = &b->ops[i];
+        if (ir_is_const_pc(op) && !near_pc(b, op->imm)) return 0;
+        if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && !near_target(b, op->imm)) return 0;
+        // A fetch trap's info is the address that could not be read: absolute.
+        if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_FETCH) return 0;
+    }
+    const IrTerm *t = &b->term;
+    if (t->kind == IR_TERM_TRAP && t->trap == IR_TRAP_FETCH) return 0;
+    if (t->kind != IR_TERM_JUMP_IND && !near_target(b, t->pc)) return 0;
+    if ((t->kind == IR_TERM_BRANCH || t->hint == IR_HINT_CALL) && !near_target(b, t->pc_false)) return 0;
+    if (t->ic_target) return 0;
+    return 1;
 }
 
 IrValue ir_get(IrBlock *b, IrType ty, uint32_t offset) {

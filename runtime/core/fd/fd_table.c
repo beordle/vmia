@@ -225,6 +225,10 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 uint64_t guest_file_end(const GuestFileDescription *file) {
     KernelStat status;
     const GuestFdResource *resource = guest_file_resource(file);
+    if (resource && resource->ops && resource->ops->size) {
+        int64_t size = resource->ops->size(resource->metadata);
+        if (size >= 0) return (uint64_t)size;
+    }
     if (!resource || !resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
         status.size < 0)
         return UINT64_MAX;

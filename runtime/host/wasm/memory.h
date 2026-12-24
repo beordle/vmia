@@ -31,6 +31,17 @@ typedef struct WasmMemoryStats {
 
 void wasm_memory_stats(WasmMemoryStats *out);
 
+// Monotonic counter bumped whenever RO chunk deduplication replaces a live chunk, so MT workers
+// refresh their per-thread MRU TLB caches on the next slice.
+uint64_t wasm_memory_dedup_gen(void);
+
+// Number of dedup-replaced chunks currently awaiting a safe point in quarantine.
+size_t wasm_memory_quarantine_count(void);
+
+// Moves quarantined dedup-replaced chunks into the free chunk pool once no worker thread is inside
+// guest code (safe point where mt_active_helpers == 0 on Worker 0).
+void wasm_memory_drain_quarantine(void);
+
 int wasm_space_init(WasmSpace *space, size_t page_size);
 static inline void wasm_space_enable_64bit(WasmSpace *space) { nommu_space_enable_64bit(space); }
 static inline void wasm_space_reset(WasmSpace *space) { nommu_space_reset(space); }

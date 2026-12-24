@@ -11,6 +11,7 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -217,6 +218,30 @@ static void test_sparse(KernelTmpFs *fs, KernelTmpFs *restored) {
     guest_resource_close(file);
 }
 
+// A file made at its full size and then written whole (an installer's ftruncate, then the bytes)
+// has no hole left, and lseek says so; growing it again leaves one past the old end
+// (tmpfs.c, settle_holes).
+static void test_filled(KernelTmpFs *fs) {
+    GuestFdResource file = open_file(fs, "filled", KOPEN_RDWR | KOPEN_CREAT, 0600);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 3 * 4096), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 0);
+    static char page[4096];
+    for (int i = 0; i < 3; ++i) {
+        memset(page, 'a' + i, sizeof(page));
+        CHECK_EQ(file.ops->pwrite(file.metadata, page, sizeof(page), (int64_t)(2 - i) * 4096), 4096);
+    }
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_DATA), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 3 * 4096);
+    CHECK(same(&file, "a", 2 * 4096) && same(&file, "c", 0));
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 5 * 4096), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 3 * 4096);
+    CHECK_EQ(file.ops->lseek(file.metadata, 3 * 4096, KERNEL_SEEK_DATA), -LINUX_ENXIO);
+    char zero[8] = {0}, got[8];
+    CHECK_EQ(file.ops->pread(file.metadata, got, sizeof(got), 4 * 4096), 8);
+    CHECK(!memcmp(got, zero, sizeof(zero)));
+    guest_resource_close(file);
+}
+
 static int hold_memory(Instance *instance, int64_t handle, int64_t *hold) {
     (void)instance;
     int copy = dup((int)handle);
@@ -391,6 +416,133 @@ static void test_description_handoff(void) {
     test_instance_unmap(shared);
 }
 
+// A bind mount's hold on its root is let go of by the broker as a process's mount namespace goes,
+// while processes that hold the store's lock may be calling the broker: the release does not wait
+// for the lock but is left in the store, and the lock's next holder does it (kernel_tmpfs_bind_reference).
+static void test_bind_release_while_locked(void) {
+    KernelInstanceShared *shared = test_instance_map();
+    if (!shared) return;
+    static KernelLocalInstance local;
+    static KernelTmpFs view;
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    local.instance.hold_handle = hold_memory;
+    local.instance.fetch_handle = fetch_memory;
+    local.instance.release_handle = release_memory;
+    CHECK_EQ(kernel_tmpfs_attach(&view, &local.instance, "/binds"), 0);
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&view, (KernelFsNode){0}, "held", 0755, NULL), 0);
+    uint32_t slot = 0;
+    uint64_t handle = 0;
+    CHECK_EQ(kernel_tmpfs_bind(&view, (KernelFsNode){0}, "held", &slot, &handle), 0);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&view, (KernelFsNode){0}, "held", 1), 0);
+    KernelTmpStore *store = view.store;
+    // Another holder has the lock: the release returns at once, and waits in the store.
+    kernel_ptable_lock_word(&local.processes, &store->lock);
+    kernel_tmpfs_release_bind(&local.instance, slot, handle);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 1);
+    kernel_ptable_unlock_word(&store->lock);
+    // The next to take the lock lets go of it.
+    KernelStat root;
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    int left = 0;
+    for (unsigned i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) left += atomic_load(&store->deferred[i]) != 0;
+    CHECK_EQ(left, 0);
+    // With the lock free, the release is done there and then.
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&view, (KernelFsNode){0}, "free", 0755, NULL), 0);
+    CHECK_EQ(kernel_tmpfs_bind(&view, (KernelFsNode){0}, "free", &slot, &handle), 0);
+    kernel_tmpfs_release_bind(&local.instance, slot, handle);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&view, (KernelFsNode){0}, "free", 1), 0);
+    CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
+    kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
+}
+
+// Mounts go under the mount space's lock, a word the broker waits for as it reaps: a process that
+// holds it neither takes the store's lock nor asks the broker (refactor/13-broker.md, section
+// 3.1). The mount, or the bind's hold, is left in the store for the lock's next holder; the
+// broker, whose requests are calls, does it at once when the lock is free.
+static void test_release_under_a_broker_word(void) {
+    KernelInstanceShared *shared = test_instance_map();
+    if (!shared) return;
+    static KernelLocalInstance local;
+    static KernelTmpFs view;
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    local.instance.hold_handle = hold_memory;
+    local.instance.fetch_handle = fetch_memory;
+    local.instance.release_handle = release_memory;
+    CHECK_EQ(kernel_tmpfs_attach(&view, &local.instance, "/words"), 0);
+    KernelTmpStore *store = view.store;
+    _Atomic uint32_t mounts_word = 0; // the mount space's lock, for one
+    KernelStat root;
+
+    KernelMountRecord record = {0};
+    CHECK_EQ(kernel_tmpfs_type.mount(&local.instance, NULL, "tmpfs", "", &record), 0);
+    assert(record.key < KERNEL_TMPFS_MOUNTS);
+    CHECK(!strcmp(store->mounts[record.key].name, (const char *)record.options));
+    kernel_ptable_lock_word(&local.processes, &mounts_word);
+    CHECK(!kernel_ptable_may_ask_broker());
+    kernel_tmpfs_type.unmount(&local.instance, &record, 0);
+    kernel_ptable_unlock_word(&mounts_word);
+    // Not done, and not forgotten.
+    CHECK(!strcmp(store->mounts[record.key].name, (const char *)record.options));
+    CHECK_EQ(store->mounts[record.key].retired, 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 1);
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    CHECK_EQ(store->mounts[record.key].name[0], 0);
+    for (unsigned i = 0; i < KERNEL_TMPFS_UNMOUNTS; ++i) CHECK_EQ(atomic_load(&store->unmounts[i].state), 0);
+    // A record whose mount is gone, and its slot another mount's, retires nothing.
+    KernelMountRecord stale = record, next = {0};
+    CHECK_EQ(kernel_tmpfs_type.mount(&local.instance, NULL, "tmpfs", "", &next), 0);
+    CHECK_EQ(next.key, stale.key);
+    assert(next.key < KERNEL_TMPFS_MOUNTS);
+    kernel_ptable_lock_word(&local.processes, &mounts_word);
+    kernel_tmpfs_type.unmount(&local.instance, &stale, 0);
+    kernel_ptable_unlock_word(&mounts_word);
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK(!strcmp(store->mounts[next.key].name, (const char *)next.options));
+
+    // A bind's hold, the same.
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&view, (KernelFsNode){0}, "held", 0755, NULL), 0);
+    uint32_t slot = 0;
+    uint64_t handle = 0;
+    CHECK_EQ(kernel_tmpfs_bind(&view, (KernelFsNode){0}, "held", &slot, &handle), 0);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&view, (KernelFsNode){0}, "held", 1), 0);
+    kernel_ptable_lock_word(&local.processes, &mounts_word);
+    kernel_tmpfs_release_bind(&local.instance, slot, handle);
+    kernel_ptable_unlock_word(&mounts_word);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 1);
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+
+    // The broker's process, under the same word: at once with the lock free, left in the store
+    // with the lock taken (by a process that may be waiting for the broker's answer).
+    CHECK_EQ(kernel_tmpfs_type.mount(&local.instance, NULL, "tmpfs", "", &record), 0);
+    assert(record.key < KERNEL_TMPFS_MOUNTS && record.key != next.key);
+    local.processes.broker = 1;
+    kernel_ptable_lock_word(&local.processes, &mounts_word);
+    kernel_tmpfs_type.unmount(&local.instance, &next, 0);
+    CHECK_EQ(store->mounts[next.key].name[0], 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    _Atomic uint32_t *taken = &store->lock;
+    atomic_store(taken, 77); // another process's
+    kernel_tmpfs_type.unmount(&local.instance, &record, 0);
+    atomic_store(taken, 0);
+    kernel_ptable_unlock_word(&mounts_word);
+    CHECK(!strcmp(store->mounts[record.key].name, (const char *)record.options));
+    CHECK_EQ(atomic_load(&store->deferred_pending), 1);
+    local.processes.broker = 0;
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK_EQ(store->mounts[record.key].name[0], 0);
+
+    CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
+    kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
+}
+
 int main(void) {
     static KernelTmpFs fs, restored;
     CHECK_EQ(kernel_tmpfs_attach(&fs, NULL, "/dev/shm"), 0);
@@ -401,7 +553,10 @@ int main(void) {
     CHECK_EQ(kernel_tmpfs_attach(&sparse, NULL, "/sparse"), 0);
     CHECK_EQ(kernel_tmpfs_attach(&sparse_restored, NULL, "/sparse"), 0);
     test_sparse(&sparse, &sparse_restored);
+    test_filled(&sparse);
     test_description_handoff();
     test_memfd_snapshot();
+    test_bind_release_while_locked();
+    test_release_under_a_broker_word();
     return check_result();
 }
