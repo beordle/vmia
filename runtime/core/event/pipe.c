@@ -132,6 +132,18 @@ static void release_pipe_page(const KernelPipeStorage *storage, unsigned page) {
 // Commits the pool up to the end of `page`. Two pipes may commit the same bytes at once: a commit
 // of committed memory changes nothing, and the mark only grows.
 static int pipe_commit_page(const KernelPipeStorage *storage, unsigned page) {
+    if (storage->chunks) {
+        unsigned idx = page / KERNEL_PIPE_CHUNK_PAGES;
+        if (__atomic_load_n(&storage->chunks[idx], __ATOMIC_ACQUIRE)) return 0;
+        uint8_t *fresh = malloc((size_t)KERNEL_PIPE_CHUNK_PAGES * KERNEL_PIPE_BUF);
+        if (!fresh) return -LINUX_ENOMEM;
+        uint8_t *expected = NULL;
+        if (!__atomic_compare_exchange_n(&storage->chunks[idx], &expected, fresh, 0,
+                                         __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            free(fresh);
+        }
+        return 0;
+    }
     uint32_t end = (page + 1) * KERNEL_PIPE_BUF;
     if (!storage->commit) return 0;
     uint32_t committed = __atomic_load_n(storage->committed_bytes, __ATOMIC_ACQUIRE);
@@ -153,7 +165,7 @@ int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *sto
         release_pipe_page(storage, (unsigned)page);
         return error;
     }
-    memcpy(storage->bytes + (size_t)page * KERNEL_PIPE_BUF + begin, bytes, end - begin);
+    memcpy(kernel_pipe_page_ptr(storage, (unsigned)page) + begin, bytes, end - begin);
     unsigned tail = pipe_buffer_at(data, data->count++);
     data->buffers[tail] = (KernelPipeBuffer){.page = (uint16_t)page, .begin = begin, .end = end};
     data->used += end - begin;
@@ -163,7 +175,6 @@ int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *sto
 int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *src, size_t size) {
     if (!size) return 0;
     if (!readers) return -LINUX_EPIPE;
-    uint8_t *bytes = storage->bytes;
     const uint8_t *input = src;
     size_t moved = 0;
     // Merge the leading partial page of a write into the last buffer when it fits.
@@ -171,7 +182,7 @@ int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, 
     if (partial && data->count) {
         KernelPipeBuffer *last = &data->buffers[pipe_buffer_at(data, data->count - 1)];
         if (last->end + partial <= KERNEL_PIPE_BUF) {
-            memcpy(bytes + last->page * KERNEL_PIPE_BUF + last->end, input, partial);
+            memcpy(kernel_pipe_page_ptr(storage, last->page) + last->end, input, partial);
             last->end += (uint16_t)partial;
             moved = partial;
             data->used += (uint32_t)partial;
@@ -189,7 +200,7 @@ int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, 
 }
 
 // Copies `count` bytes of the queue, from `skip` bytes into it.
-static void pipe_copy(const KernelPipeData *data, const uint8_t *bytes, void *dst, size_t count, size_t skip) {
+static void pipe_copy(const KernelPipeData *data, const KernelPipeStorage *storage, void *dst, size_t count, size_t skip) {
     uint8_t *out = dst;
     for (unsigned i = 0; count; ++i) {
         const KernelPipeBuffer *buf = &data->buffers[pipe_buffer_at(data, i)];
@@ -200,7 +211,7 @@ static void pipe_copy(const KernelPipeData *data, const uint8_t *bytes, void *ds
         }
         chunk -= skip;
         if (chunk > count) chunk = count;
-        memcpy(out, bytes + buf->page * KERNEL_PIPE_BUF + buf->begin + skip, chunk);
+        memcpy(out, kernel_pipe_page_ptr(storage, buf->page) + buf->begin + skip, chunk);
         skip = 0;
         out += chunk;
         count -= chunk;
@@ -211,7 +222,7 @@ int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *st
                          size_t size, size_t skip) {
     if (data->used <= skip) return writers ? -LINUX_EAGAIN : 0;
     size_t count = data->used - skip < size ? data->used - skip : size;
-    pipe_copy(data, storage->bytes, dst, count, skip);
+    pipe_copy(data, storage, dst, count, skip);
     return (int64_t)count;
 }
 
@@ -232,7 +243,7 @@ int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_sto
         size_t chunk = buf->end - buf->begin;
         if (chunk > size - linked) chunk = size - linked;
         error = kernel_pipe_append_buffer(to, to_storage, buf->begin, (uint16_t)(buf->begin + chunk),
-                                          from_storage->bytes + (size_t)buf->page * KERNEL_PIPE_BUF + buf->begin);
+                                          kernel_pipe_page_ptr(from_storage, buf->page) + buf->begin);
         if (error) break;
         linked += chunk;
     }
@@ -243,7 +254,7 @@ int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_sto
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *dst, size_t size) {
     if (!data->used) return writers ? -LINUX_EAGAIN : 0;
     size_t count = data->used < size ? data->used : size;
-    if (dst) pipe_copy(data, storage->bytes, dst, count, 0);
+    if (dst) pipe_copy(data, storage, dst, count, 0);
     size_t left = count;
     while (left) {
         KernelPipeBuffer *buf = &data->buffers[data->first];

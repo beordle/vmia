@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the standardized wasm32-vmia-musl zero-WASI C/C++17+EH Guest SDK.
 
-Uses upstream musl, LLVM libc++, LLVM libc++abi, and libunwind bundled inside Zig 0.15.2
-with VMIA's thin runtime/guest/wasm32/musl-arch/ port layer. Zero WASI headers or imports.
+Uses the upstream musl release in runtime/third_party/musl and the LLVM libc++, libc++abi and libunwind bundled
+with Zig (0.15.2 and 0.17.1 are tested), with VMIA's thin runtime/guest/wasm32/musl-arch/ port layer. Zero WASI headers or imports.
 
 Output layout (standard cross-compilation toolchain):
   <out>/
@@ -24,11 +24,13 @@ Output layout (standard cross-compilation toolchain):
 """
 
 import concurrent.futures
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -42,6 +44,7 @@ CXX_CONFIG_DEFS = [
     "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=1",
     "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS=1",
     "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+    "-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_HARDENING_DEPENDENT",
     "-D_LIBCPP_HAS_FILESYSTEM=1",
     "-D_LIBCPP_HAS_LOCALIZATION=1",
     "-D_LIBCPP_HAS_MONOTONIC_CLOCK=1",
@@ -112,6 +115,31 @@ def symlink_force(target, link_path):
     os.symlink(target, link_path)
 
 
+MUSL_VERSION = "1.2.5"
+MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+
+
+def unpack_musl(directory):
+    """The musl source: the release archive in runtime/third_party/musl, unpacked into directory.
+
+    Zig's bundled musl/src is not complete: each release moves more of it into Zig's own lib/c (0.15 has no
+    strcasecmp.c or abs.c, 0.17 no unistd/), and a libc.a built from it lacks those functions.
+    """
+    archive_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "third_party", "musl",
+                                f"musl-{MUSL_VERSION}.tar.gz")
+    with open(archive_path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    if digest != MUSL_SHA256:
+        sys.exit(f"error: {archive_path}: SHA-256 is {digest}, not {MUSL_SHA256}")
+    with tarfile.open(archive_path, "r:gz") as tf:
+        tf.extractall(directory)
+    source = os.path.join(directory, f"musl-{MUSL_VERSION}")
+    # musl's own Makefile generates this one.
+    with open(os.path.join(source, "src", "internal", "version.h"), "w", encoding="utf-8") as f:
+        f.write(f'#define VERSION "{MUSL_VERSION}"\n')
+    return source
+
+
 def main():
     t0 = time.monotonic()
     out_dir = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "/tmp/vmia-musl-sdk")
@@ -119,10 +147,14 @@ def main():
     if not zig_bin:
         sys.exit("error: zig not found")
 
+    wasm_ld_help = subprocess.check_output([zig_bin, "wasm-ld", "--help"], text=True)
+    no_stack_first_flag = "--no-stack-first" if "--no-stack-first" in wasm_ld_help else ""
+
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     musl_arch_dir = os.path.join(repo_root, "runtime", "guest", "wasm32", "musl-arch")
     zig_lib = find_zig_lib(zig_bin)
-    musl_dir = os.path.join(zig_lib, "libc", "musl")
+    work = tempfile.mkdtemp(prefix="vmia-musl-sdk.")
+    musl_dir = unpack_musl(work)
     libcxx_dir = os.path.join(zig_lib, "libcxx")
     libcxxabi_dir = os.path.join(zig_lib, "libcxxabi")
     libunwind_dir = os.path.join(zig_lib, "libunwind")
@@ -216,7 +248,6 @@ def main():
         with open(asm_types, "w", encoding="utf-8") as f:
             f.write("#include <asm-generic/types.h>\n")
 
-    work = tempfile.mkdtemp(prefix="vmia-musl-sdk.")
     try:
         # 2. Compile upstream musl libc.a
         src_root = os.path.join(musl_dir, "src")
@@ -224,7 +255,7 @@ def main():
             "ldso/dlopen.c", "ldso/dlsym.c", "ldso/dlclose.c", "ldso/dlerror.c",
             "ldso/dladdr.c", "ldso/dlinfo.c", "ldso/dl_iterate_phdr.c", "ldso/tlsdesc.c",
             "ldso/__dlsym.c",
-            "thread/__set_thread_area.c", "thread/clone.c",
+            "thread/__set_thread_area.c", "thread/clone.c", "thread/pthread_getattr_np.c",
             "signal/restore.c", "signal/siglongjmp.c", "signal/sigsetjmp_tail.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
             "unistd/lseek.c",
@@ -247,6 +278,7 @@ def main():
                 if fn.endswith(".c") and f"{sub}/{fn}" not in skip_rel:
                     c_files.append(os.path.join(subdir, fn))
         c_files.append(os.path.join(musl_arch_dir, "vmia_musl_bridge.c"))
+        c_files.append(os.path.join(musl_arch_dir, "pthread_getattr_np.c"))
 
         lib_mt_dir = os.path.join(lib_dir, "mt")
         os.makedirs(lib_mt_dir, exist_ok=True)
@@ -393,13 +425,19 @@ def main():
             archive(zig_bin, os.path.join(target_lib_dir, "libc++.a"), cxx_objs)
 
             # 5. Extract libcompiler_rt.a + build static __cpp_exception tag object
-            eh_tag_c = os.path.join(work, f"eh_tags_static_{pass_tag}.c")
-            with open(eh_tag_c, "w", encoding="utf-8") as f:
-                f.write("void __vmia_cpp_eh_tag_anchor(void *p) { __builtin_wasm_throw(0, p); }\n")
+            eh_tag_s = os.path.join(work, f"eh_tags_static_{pass_tag}.S")
+            with open(eh_tag_s, "w", encoding="utf-8") as f:
+                f.write(
+                    ".globl __cpp_exception\n"
+                    ".tagtype __cpp_exception i32\n"
+                    "__cpp_exception:\n\n"
+                    ".globl __c_longjmp\n"
+                    ".tagtype __c_longjmp i32\n"
+                    "__c_longjmp:\n"
+                )
             subprocess.run(
                 [zig_bin, "cc", "-target", "wasm32-freestanding", cpu_flag,
-                 "-mno-tail-call", "-fwasm-exceptions", "-O2", "-c", eh_tag_c,
-                 "-o", os.path.join(target_lib_dir, "eh_tags_static.o")],
+                 "-c", eh_tag_s, "-o", os.path.join(target_lib_dir, "eh_tags_static.o")],
                 check=True,
             )
             probe_c = os.path.join(work, f"probe_{pass_tag}.c")
@@ -537,13 +575,13 @@ if [ "$IS_MT" = 1 ]; then
         --shared-memory --import-memory --max-memory=268435456 \\
         --export-if-defined=__wasm_init_tls --export-if-defined=__tls_base --export-if-defined=__tls_size --export-if-defined=__tls_align \\
         --export-if-defined=__vmia_thread_entry --export-if-defined=__stack_pointer \\
-        --global-base=65536 --table-base=16 -z stack-size=262144 \\
-        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/mt/libc.a" "$SYSROOT/usr/lib/mt/libcompiler_rt.a" -o "$OUT_FILE"
+        --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/mt/eh_tags_static.o" "$SYSROOT/usr/lib/mt/libc.a" "$SYSROOT/usr/lib/mt/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
-    --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
@@ -673,13 +711,13 @@ if [ "$IS_MT" = 1 ]; then
         --shared-memory --import-memory --max-memory=268435456 \\
         --export-if-defined=__wasm_init_tls --export-if-defined=__tls_base --export-if-defined=__tls_size --export-if-defined=__tls_align \\
         --export-if-defined=__vmia_thread_entry --export-if-defined=__stack_pointer \\
-        --global-base=65536 --table-base=16 -z stack-size=262144 \\
+        --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
         "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/mt/libc++.a" "$SYSROOT/usr/lib/mt/libc++abi.a" \\
         "$SYSROOT/usr/lib/mt/eh_tags_static.o" "$SYSROOT/usr/lib/mt/libc.a" "$SYSROOT/usr/lib/mt/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
-    --global-base=65536 --table-base=16 -z stack-size=262144 \\
+    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
     "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?

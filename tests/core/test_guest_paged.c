@@ -43,9 +43,41 @@ static void hold(void *context, uintptr_t chunk) {
     if (!lent(chunk)) ++holders[number(chunk)];
 }
 
+static uintptr_t ro_indexed[POOL];
+
+static void ro_evict(uintptr_t chunk) {
+    if (lent(chunk)) return;
+    int n = number(chunk);
+    for (int i = 0; i < POOL; ++i)
+        if (ro_indexed[i] == (uintptr_t)(pool + (size_t)n * CHUNK)) ro_indexed[i] = 0;
+}
+
+static uintptr_t mock_dedup_ro(void *context, uintptr_t chunk) {
+    (void)context;
+    if (lent(chunk)) return 0;
+    for (int i = 0; i < POOL; ++i) {
+        uintptr_t peer = ro_indexed[i];
+        if (peer && peer != chunk && holders[number(peer)] > 0 &&
+            memcmp((const void *)peer, (const void *)chunk, CHUNK) == 0) {
+            ++holders[number(peer)];
+            return peer;
+        }
+    }
+    for (int i = 0; i < POOL; ++i) {
+        if (!ro_indexed[i] || ro_indexed[i] == chunk) {
+            ro_indexed[i] = chunk;
+            break;
+        }
+    }
+    return 0;
+}
+
 static void give(void *context, uintptr_t chunk) {
     (void)context;
-    if (!lent(chunk) && !--holders[number(chunk)]) ++gives;
+    if (!lent(chunk) && !--holders[number(chunk)]) {
+        ro_evict(chunk);
+        ++gives;
+    }
 }
 
 static int shared(void *context, uintptr_t chunk) {
@@ -55,12 +87,16 @@ static int shared(void *context, uintptr_t chunk) {
 
 static void clear(void *context, uintptr_t at, size_t size) {
     (void)context;
+    ro_evict(at & ~(uintptr_t)(CHUNK - 1));
     memset((void *)at, 0, size);
 }
 
-static void dirty(void *context, uintptr_t at, size_t size) { (void)context, (void)at, (void)size; }
+static void dirty(void *context, uintptr_t at, size_t size) {
+    (void)context, (void)size;
+    ro_evict(at & ~(uintptr_t)(CHUNK - 1));
+}
 
-static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL};
+static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL, NULL};
 
 static int all_zero(const unsigned char *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i)
@@ -392,6 +428,45 @@ int main(void) {
     guest_paged_destroy(&b.paged);
     free(b.tables);
     free(file);
+
+    // Event-driven read-only chunk deduplication on mprotect(RW -> RO) + COW split on re-write.
+    host.dedup_ro = mock_dedup_ro;
+    memset(ro_indexed, 0, sizeof ro_indexed);
+    CHECK_EQ(guest_paged_map(paged, 2 * CHUNK, CHUNK, RW), 0);
+    space_init(&b, 4 * CHUNK, CHUNK);
+    CHECK_EQ(guest_paged_map(&b.paged, 4 * CHUNK, CHUNK, RW), 0);
+    a.region = (GuestRegion){.start = {2 * CHUNK}, .size = CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
+    unsigned char pat[128];
+    for (int i = 0; i < 128; ++i) pat[i] = (unsigned char)(0xA5 ^ (i * 3));
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 64, pat, sizeof pat), 0);
+    CHECK_EQ(guest_copy_out(&b.memory, 4 * CHUNK + 64, pat, sizeof pat), 0);
+    CHECK(paged->slot[2] != b.paged.slot[4]);
+    uintptr_t first_chunk = paged->slot[2];
+    given = gives;
+    guest_paged_protect(paged, 2 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
+    CHECK_EQ(paged->slot[2], first_chunk);
+    guest_paged_protect(&b.paged, 4 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
+    // Identical RO chunk in b deduplicated onto a's chunk, and b's duplicate immediately freed.
+    CHECK_EQ(b.paged.slot[4], first_chunk);
+    CHECK_EQ(holders[number(first_chunk)], 2);
+    CHECK_EQ(gives, given + 1);
+    CHECK(copy_bits(&b.paged, 4));
+    // Re-protecting a to RW and writing triggers COW without corrupting b.
+    guest_paged_protect(paged, 2 * CHUNK, CHUNK, RW);
+    CHECK(copy_bits(paged, 2));
+    CHECK_EQ(paged->store[2], 0);
+    unsigned char mod = 0x42;
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 64, &mod, 1), 0);
+    CHECK(paged->slot[2] != first_chunk);
+    CHECK_EQ(b.paged.slot[4], first_chunk);
+    CHECK_EQ(((unsigned char *)b.paged.slot[4])[64], pat[0]);
+    CHECK_EQ(((unsigned char *)paged->slot[2])[64], mod);
+    guest_paged_clear(&b.paged);
+    guest_paged_clear(paged);
+    CHECK_EQ(takes, gives);
+    guest_paged_destroy(&b.paged);
+    free(b.tables);
+    host.dedup_ro = NULL;
 
     guest_paged_destroy(&a.paged);
     free(a.tables);

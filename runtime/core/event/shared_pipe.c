@@ -60,9 +60,15 @@ static KernelObjectId pipe_source(const KernelSharedFifos *store, const KernelSh
 }
 
 static KernelPipeStorage pipe_storage(Instance *instance) {
+#ifdef HOST_PIPE_POOL_DYNAMIC
+    return (KernelPipeStorage){.chunks = instance->pipe_payloads->chunks, .occupied = instance->fifos->occupied,
+                               .pages = KERNEL_PIPE_POOL_PAGES, .committed_bytes = &instance->fifos->committed_bytes,
+                               .commit = NULL};
+#else
     return (KernelPipeStorage){.bytes = instance->pipe_payloads->bytes, .occupied = instance->fifos->occupied,
                                .pages = KERNEL_PIPE_POOL_PAGES, .committed_bytes = &instance->fifos->committed_bytes,
                                .commit = instance->commit_reserved};
+#endif
 }
 
 static int reserve_pages(KernelSharedFifos *store, uint32_t old_capacity, uint32_t new_capacity) {
@@ -595,12 +601,12 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
         snapshot_put_bytes(out, record, sizeof(record));
     }
     snapshot_put_u16(out, count);
-    const uint8_t *bytes = file->instance->pipe_payloads->bytes;
+    KernelPipeStorage storage = pipe_storage(file->instance);
     for (unsigned i = 0; i < count; ++i) {
         const KernelPipeBuffer *buffer = &pipe->data.buffers[(pipe->data.first + i) % KERNEL_PIPE_PAGES];
         snapshot_put_u16(out, buffer->begin);
         snapshot_put_u16(out, buffer->end);
-        snapshot_put_bytes(out, bytes + (size_t)buffer->page * KERNEL_PIPE_BUF + buffer->begin,
+        snapshot_put_bytes(out, kernel_pipe_page_ptr(&storage, buffer->page) + buffer->begin,
                            buffer->end - buffer->begin);
     }
     pipe_unlock(pipe);

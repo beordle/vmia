@@ -230,11 +230,11 @@ function withoutShadowed(entries) {
 }
 
 export class VmiaJitCache {
-  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false} = {}) {
+  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false, incremental = false} = {}) {
     for (const n of [maxBytes, maxHotBytes, maxHotModules]) {
       if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('invalid JIT cache budget');
     }
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand});
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental: !!incremental});
   }
 
   // A persistent cache needs the exact worker bytes. Compile and fingerprint
@@ -320,9 +320,33 @@ export class VmiaJitCache {
     return true;
   }
 
+  // Compiles opened L2 modules asynchronously on the host's background compiler threads
+  // so subsequent on-demand replays do not stall the worker on synchronous compilation.
+  precompile(concurrency = 6) {
+    const cache = jitCaches.get(this);
+    const entries = cache?.entries;
+    if (!entries || !entries.length) return Promise.resolve(0);
+    let next = 0, done = 0;
+    const n = Math.min(Math.max(1, concurrency), entries.length);
+    const workers = [];
+    for (let w = 0; w < n; ++w) {
+      workers.push((async () => {
+        while (next < entries.length) {
+          const entry = entries[next++];
+          if (entry.compiled || entry.precompiled) continue;
+          try {
+            entry.precompiled = await WebAssembly.compile(entry.encoded);
+            ++done;
+          } catch {}
+        }
+      })());
+    }
+    return Promise.all(workers).then(() => done);
+  }
+
   clear() {
-    const {maxBytes, maxHotBytes, maxHotModules, onDemand, worker, identity} = jitCaches.get(this);
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, identity, worker: identity && worker});
+    const {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, worker, identity} = jitCaches.get(this);
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, identity, worker: identity && worker});
   }
 }
 
@@ -350,10 +374,8 @@ export class Vmia {
       const cache = jitCaches.get(output.jitCache);
       if (!cache || module !== compiled) throw new TypeError('jitCache requires VmiaJitCache and a compiled worker');
       if (cache.worker && cache.worker !== compiled) throw new TypeError('jitCache belongs to a different worker');
-      if (!needsSharedMem) {
-        cache.worker = compiled;
-        vmia.#jitCache = cache;
-      }
+      cache.worker = compiled;
+      vmia.#jitCache = cache;
     }
     if (needsSharedMem) {
       const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
@@ -432,6 +454,8 @@ export class Vmia {
   #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
   #aotBatchTimer = null;
   #aotBatchSeq = 1;
+  #jitBroadcastGen = 0;
+  #jitBroadcastQueue = [];
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
@@ -2821,6 +2845,36 @@ export class Vmia {
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
+  // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
+  // GuestPaged tables, and remaining host/malloc/stack overhead.
+  memoryStats() {
+    const linear = this.memoryBytes();
+    if (!this.#exports?.vmia_memory_stats) {
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+    }
+    const at = this.#alloc(48);
+    if (!at) return null;
+    this.#exports.vmia_memory_stats(at);
+    const v = this.#view();
+    const totalChunks = Number(v.getBigUint64(at, true));
+    const liveChunks = Number(v.getBigUint64(at + 8, true));
+    const freeChunks = Number(v.getBigUint64(at + 16, true));
+    const dedupHits = Number(v.getBigUint64(at + 24, true));
+    const dedupIndexed = Number(v.getBigUint64(at + 32, true));
+    const tableBytes = Number(v.getBigUint64(at + 40, true));
+    this.#exports.vmia_free(at);
+    const totalChunkBytes = totalChunks * 65536;
+    return {
+      linearBytes: linear,
+      liveChunksBytes: liveChunks * 65536,
+      freeChunksBytes: freeChunks * 65536,
+      dedupSavedBytes: dedupHits * 65536,
+      dedupIndexedBytes: dedupIndexed * 65536,
+      tableBytes,
+      hostOtherBytes: Math.max(0, linear - totalChunkBytes - tableBytes),
+    };
+  }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     this.#vmiaModule = compiled;
@@ -3929,6 +3983,8 @@ export class Vmia {
 
   #jitCache;
   #jitRecording;
+  #jitRecordedBytes = 0;
+  #jitRunCompiled;
   #jitBinding;
   #jitStats;
   #jitWatch = 0;
@@ -3938,6 +3994,15 @@ export class Vmia {
   // Bytes count original Wasm encodings plus validation metadata, not engine RSS.
   jitCacheStats() { return this.#jitStats ? {...this.#jitStats} : null; }
 
+  // Snapshots all recorded Live JIT entries into `output.jitCache` so long-running
+  // interactive guests can persist the cache via `jitCache.seal()` without exiting.
+  flushJitCache() {
+    const cache = this.#jitCache;
+    if (!cache || !this.#jitRecording || !this.#jitRecording.length) return 0;
+    cache.entries = this.#jitRecording.slice();
+    return cache.entries.length;
+  }
+
   #startJitCache() {
     const cache = this.#jitCache;
     if (!cache || this.#asyncSnapshot) return;
@@ -3946,13 +4011,22 @@ export class Vmia {
       l1Hits: 0, l2Hits: 0, hotModules: 0, hotBytes: 0, hotBudget: 0, repeatBytes: 0,
       queued: 0, requested: 0, pendingBytes: 0,
     };
+    this.#jitRunCompiled = new WeakMap();
     if (cache.maxHotBytes && cache.maxHotModules && cache.maxBytes) {
       this.#jitWatch = this.#exports.vmia_jit_watch?.(jitSlots) >>> 0;
       if (this.#jitWatch) this.#jitCandidates = [];
     }
     if (!cache.entries) {
       this.#jitRecording = [];
+      this.#jitRecordedBytes = 0;
       return;
+    }
+    if (cache.incremental) {
+      this.#jitRecording = cache.entries.slice();
+      this.#jitRecordedBytes = this.#jitRecording.reduce((n, e) => n + e.size, 0);
+    } else {
+      this.#jitRecording = undefined;
+      this.#jitRecordedBytes = 0;
     }
     if (cache.onDemand && this.#exports.vmia_jit_plan) {
       const functions = cache.entries.reduce((n, e) => n + (e.compiled ? 0 : e.functions), 0);
@@ -4001,8 +4075,11 @@ export class Vmia {
     const cache = this.#jitCache;
     if (!cache || !this.#jitStats) return;
     if (this.#jitRecording) {
-      if (cache.entries || !this.#jitRecording.length) return;
-      cache.entries = this.#jitRecording;
+      if ((!cache.entries || cache.incremental) && this.#jitRecording.length) {
+        cache.entries = this.#jitRecording.slice();
+      } else if (!cache.entries) {
+        return;
+      }
     }
     if (!this.#jitCandidates || !cache.entries) return;
     const stats = this.#jitStats;
@@ -4041,8 +4118,8 @@ export class Vmia {
   #recordJit(encoded, functions) {
     const length = encoded.length;
     const stats = this.#jitStats;
-    const left = this.#jitCache.maxBytes - stats.bytes;
-    const ptr = length <= left && stats.recorded < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
+    const left = this.#jitCache.maxBytes - this.#jitRecordedBytes;
+    const ptr = length <= left && this.#jitRecording.length < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
     if (!ptr) {
       ++stats.skipped;
       return;
@@ -4057,6 +4134,7 @@ export class Vmia {
       const receipt = this.#bytes().slice(ptr, end);
       const entry = {encoded, receipt, functions, size};
       this.#jitRecording.push(entry);
+      this.#jitRecordedBytes += size;
       ++stats.recorded;
       stats.blocks += functions;
       stats.bytes += size;
@@ -4090,7 +4168,8 @@ export class Vmia {
     let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
-      const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
+      const compiled = binding?.compiled ?? binding?.precompiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
+      if (binding && !binding.compiled && this.#jitRunCompiled) this.#jitRunCompiled.set(binding, compiled);
       base = this.#jitPlace(functions);
       const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
       // A detached module's blocks into the table; one that imports the table put them there.
@@ -4098,7 +4177,15 @@ export class Vmia {
         if (own.length !== functions) throw new RangeError('module of another size');
         for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
       }
-      const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
+      if (this.#workers.length > 0) {
+        if (!this.#jitBroadcastQueue.length) {
+          const gen = ++this.#jitBroadcastGen;
+          if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
+        }
+        this.#jitBroadcastQueue.push({compiled, base, functions});
+        if (this.#jitBroadcastQueue.length >= 32) this.#flushJitBroadcast();
+      }
+      const entry = !binding && this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
@@ -4122,11 +4209,25 @@ export class Vmia {
     return this.#table.grow(functions);
   }
 
+  #flushJitBroadcast() {
+    if (!this.#jitBroadcastQueue.length || !this.#workers.length) return;
+    const items = this.#jitBroadcastQueue;
+    this.#jitBroadcastQueue = [];
+    const gen = this.#jitBroadcastGen;
+    for (const w of this.#workers) {
+      w.postMessage({type: 'jit_batch', items, gen});
+    }
+  }
+
   // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
   #aotJitFree(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
+    this.#flushJitBroadcast();
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
+    }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
     const free = this.#jitFree;
     let at = 0;
@@ -4700,6 +4801,7 @@ export class Vmia {
         while (this.#capture) await this.#capture;
         this.#feedInput();
         const next = this.#exports.vmia_step(SLICE_NS, status);
+        this.#flushJitBroadcast();
         if (next === STEP_DONE) {
           const result = this.#view().getInt32(status, true);
           if (!result) {

@@ -1214,10 +1214,12 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut buf_img_types: HashMap<u32, u32> = HashMap::new(); // img_ty -> sampled_ty
+    let mut buf_img_types: HashMap<u32, (u32, bool, u32)> = HashMap::new(); // img_ty -> (sampled_ty, is_storage, comps)
+    let mut dead_arr_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
-    let mut tbo_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new(); // var_id -> (ptr_ty, img_ty, sampled_ty)
+    let mut tbo_vars: HashMap<u32, (u32, u32, u32, bool, u32)> = HashMap::new(); // var_id -> (ptr_ty, img_ty, sampled_ty, is_storage, comps)
     let mut existing_u32_ty: Option<u32> = None;
+    let mut val_types: HashMap<u32, u32> = HashMap::new();
 
     let mut pc = 5usize;
     while pc < words.len() {
@@ -1227,6 +1229,9 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         if len == 0 || pc + len > words.len() {
             return None;
         }
+        if len >= 3 && !matches!(op, 1..=39 | 55..=58 | 62 | 71..=74 | 99 | 245..=253) {
+            val_types.insert(words[pc + 2], words[pc + 1]);
+        }
         match op {
             21 if len >= 4 && words[pc + 2] == 32 && words[pc + 3] == 0 => {
                 // OpTypeInt res 32 0 (u32)
@@ -1235,8 +1240,20 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             25 if len >= 9 && words[pc + 3] == 5 => {
-                // OpTypeImage [res, sampled_ty, Dim=Buffer(5), ...]
-                buf_img_types.insert(words[pc + 1], words[pc + 2]);
+                // OpTypeImage [res, sampled_ty, Dim=Buffer(5), ..., Sampled(words[pc+7]), Format(words[pc+8])]
+                let is_storage = words[pc + 7] == 2;
+                let fmt = words[pc + 8];
+                let comps = if is_storage && matches!(fmt, 3 | 24 | 33) {
+                    1u32 // R32f(3), R32i(24), R32ui(33)
+                } else if is_storage && matches!(fmt, 6 | 25 | 34) {
+                    2u32 // Rg32f(6), Rg32i(25), Rg32ui(34)
+                } else {
+                    4u32
+                };
+                buf_img_types.insert(words[pc + 1], (words[pc + 2], is_storage, comps));
+            }
+            28 if len >= 4 && buf_img_types.contains_key(&words[pc + 2]) => {
+                dead_arr_types.insert(words[pc + 1]);
             }
             32 if len >= 4 => {
                 ptr_to_pointee.insert(words[pc + 1], (words[pc + 2], words[pc + 3]));
@@ -1247,8 +1264,8 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 let sc = words[pc + 3];
                 if sc == 0 {
                     if let Some(&(0, img_ty)) = ptr_to_pointee.get(&ptr_ty) {
-                        if let Some(&sampled_ty) = buf_img_types.get(&img_ty) {
-                            tbo_vars.insert(var_id, (ptr_ty, img_ty, sampled_ty));
+                        if let Some(&(sampled_ty, is_storage, comps)) = buf_img_types.get(&img_ty) {
+                            tbo_vars.insert(var_id, (ptr_ty, img_ty, sampled_ty, is_storage, comps));
                         }
                     }
                 }
@@ -1275,24 +1292,25 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     };
     let const_0 = alloc();
 
-    // Per TBO variable: (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty)
-    let mut tbo_plan: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new();
+    // Per TBO variable: (elem_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, is_storage, comps, zero_id)
+    let mut tbo_plan: HashMap<u32, (u32, u32, u32, u32, u32, u32, bool, u32, u32)> = HashMap::new();
     let mut sorted_vars: Vec<u32> = tbo_vars.keys().copied().collect();
     sorted_vars.sort_unstable();
     for var_id in sorted_vars {
-        let &(_, _, sampled_ty) = &tbo_vars[&var_id];
-        let vec4_ty = alloc();
+        let &(_, _, sampled_ty, is_storage, comps) = &tbo_vars[&var_id];
+        let elem_ty = if comps == 1 { sampled_ty } else { alloc() };
         let rta_ty = alloc();
         let struct_ty = alloc();
         let struct_ptr_ty = alloc();
         let elem_ptr_ty = alloc();
-        tbo_plan.insert(var_id, (vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty));
+        let zero_id = if comps < 4 { alloc() } else { 0 };
+        tbo_plan.insert(var_id, (elem_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, is_storage, comps, zero_id));
     }
 
     let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64 * tbo_plan.len());
     out.extend_from_slice(&words[0..5]);
     let mut emitted_decs = false;
-    let mut emitted_types = false;
+    let mut emitted_const0 = false;
     let mut loaded_tbo: HashMap<u32, u32> = HashMap::new(); // load_res_id -> var_id
 
     let mut pc = 5usize;
@@ -1308,7 +1326,8 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         if (op == 25 && len >= 2 && buf_img_types.contains_key(&inst[1]))
-            || (op == 32 && len >= 4 && buf_img_types.contains_key(&inst[3]))
+            || (op == 28 && len >= 2 && dead_arr_types.contains(&inst[1]))
+            || (op == 32 && len >= 4 && (buf_img_types.contains_key(&inst[3]) || dead_arr_types.contains(&inst[3])))
         {
             pc += len;
             continue;
@@ -1320,46 +1339,92 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let mut ks: Vec<u32> = tbo_plan.keys().copied().collect();
             ks.sort_unstable();
             for var_id in ks {
-                let &(_, rta_ty, struct_ty, _, _, _) = &tbo_plan[&var_id];
-                out.extend_from_slice(&[(4 << 16) | 71, rta_ty, 6, 16]);       // OpDecorate ArrayStride 16
-                out.extend_from_slice(&[(3 << 16) | 71, struct_ty, 3]);        // OpDecorate BufferBlock
-                out.extend_from_slice(&[(5 << 16) | 72, struct_ty, 0, 35, 0]); // OpMemberDecorate 0 Offset 0
-                out.extend_from_slice(&[(4 << 16) | 72, struct_ty, 0, 24]);    // OpMemberDecorate 0 NonWritable
+                let &(_, rta_ty, struct_ty, _, _, _, is_storage, comps, _) = &tbo_plan[&var_id];
+                out.extend_from_slice(&[(4 << 16) | 71, rta_ty, 6, comps * 4]); // OpDecorate ArrayStride 4/8/16
+                out.extend_from_slice(&[(3 << 16) | 71, struct_ty, 3]);         // OpDecorate BufferBlock
+                out.extend_from_slice(&[(5 << 16) | 72, struct_ty, 0, 35, 0]);  // OpMemberDecorate 0 Offset 0
+                if !is_storage {
+                    out.extend_from_slice(&[(4 << 16) | 72, struct_ty, 0, 24]); // OpMemberDecorate 0 NonWritable
+                }
             }
         }
 
-        // Emit u32_ty / const_0 once and each TBO's storage buffer types right before that TBO's
-        // own OpVariable, where `sampled_ty` (from OpTypeImage) is guaranteed already defined
-        // (Mesa Zink often places vertex-input OpVariables before OpTypeFloat).
-        if op == 59 && len >= 4 && tbo_plan.contains_key(&inst[2]) {
-            if !emitted_types {
-                emitted_types = true;
-                if need_u32_ty {
-                    out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
-                }
-                out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
+        // Emit u32_ty (if needed) and const_0 right before the first OpFunction, where any
+        // existing OpTypeInt 32 0 in the module is guaranteed to have already been emitted.
+        if !emitted_const0 && op == 54 {
+            emitted_const0 = true;
+            if need_u32_ty {
+                out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
             }
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
+        }
+
+        // Emit each TBO's storage buffer types right before that TBO's own OpVariable,
+        // where `sampled_ty` (from OpTypeImage) is guaranteed already defined.
+        if op == 59 && len >= 4 && tbo_plan.contains_key(&inst[2]) {
             let var_id = inst[2];
-            let &(vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty) = &tbo_plan[&var_id];
-            out.extend_from_slice(&[(4 << 16) | 23, vec4_ty, sampled_ty, 4]);       // OpTypeVector
-            out.extend_from_slice(&[(3 << 16) | 29, rta_ty, vec4_ty]);              // OpTypeRuntimeArray
-            out.extend_from_slice(&[(3 << 16) | 30, struct_ty, rta_ty]);            // OpTypeStruct
-            out.extend_from_slice(&[(4 << 16) | 32, struct_ptr_ty, 2, struct_ty]);  // OpTypePointer Uniform
-            out.extend_from_slice(&[(4 << 16) | 32, elem_ptr_ty, 2, vec4_ty]);      // OpTypePointer Uniform
-            out.extend_from_slice(&[(4 << 16) | 59, struct_ptr_ty, var_id, 2]); // Uniform (BufferBlock -> storage read)
+            let &(elem_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty, _, comps, zero_id) = &tbo_plan[&var_id];
+            if comps > 1 {
+                out.extend_from_slice(&[(4 << 16) | 23, elem_ty, sampled_ty, comps]); // OpTypeVector
+            }
+            if zero_id != 0 {
+                out.extend_from_slice(&[(3 << 16) | 46, sampled_ty, zero_id]);        // OpConstantNull sampled_ty
+            }
+            out.extend_from_slice(&[(3 << 16) | 29, rta_ty, elem_ty]);                // OpTypeRuntimeArray
+            out.extend_from_slice(&[(3 << 16) | 30, struct_ty, rta_ty]);              // OpTypeStruct
+            out.extend_from_slice(&[(4 << 16) | 32, struct_ptr_ty, 2, struct_ty]);    // OpTypePointer Uniform
+            out.extend_from_slice(&[(4 << 16) | 32, elem_ptr_ty, 2, elem_ty]);        // OpTypePointer Uniform
+            out.extend_from_slice(&[(4 << 16) | 59, struct_ptr_ty, var_id, 2]);       // Uniform (BufferBlock -> storage)
         } else if op == 61 && len >= 4 && tbo_plan.contains_key(&inst[3]) {
             // OpLoad of TBO variable -> record alias and omit
             loaded_tbo.insert(inst[2], inst[3]);
-        } else if op == 95 && len >= 5 && loaded_tbo.contains_key(&inst[3]) {
-            // OpImageFetch [res_ty, res_id, img_val, coord, ...] -> OpAccessChain + OpLoad
+        } else if (op == 95 || op == 98) && len >= 5 && loaded_tbo.contains_key(&inst[3]) {
+            // OpImageFetch(95) / OpImageRead(98) [res_ty, res_id, img_val, coord, ...] -> OpAccessChain + OpLoad
             let res_ty = inst[1];
             let res_id = inst[2];
             let var_id = loaded_tbo[&inst[3]];
             let coord = inst[4];
-            let &(_, _, _, _, elem_ptr_ty, _) = &tbo_plan[&var_id];
+            let &(elem_ty, _, _, _, elem_ptr_ty, sampled_ty, _, comps, zero_id) = &tbo_plan[&var_id];
             let ptr_id = alloc();
             out.extend_from_slice(&[(6 << 16) | 65, elem_ptr_ty, ptr_id, var_id, const_0, coord]); // OpAccessChain
-            out.extend_from_slice(&[(4 << 16) | 61, res_ty, res_id, ptr_id]);                       // OpLoad
+            if comps == 4 || res_ty == elem_ty {
+                out.extend_from_slice(&[(4 << 16) | 61, res_ty, res_id, ptr_id]); // OpLoad
+            } else if comps == 1 {
+                let raw_v = alloc();
+                out.extend_from_slice(&[(4 << 16) | 61, elem_ty, raw_v, ptr_id]); // OpLoad scalar
+                out.extend_from_slice(&[(7 << 16) | 80, res_ty, res_id, raw_v, zero_id, zero_id, zero_id]); // OpCompositeConstruct vec4
+            } else {
+                let raw_v = alloc();
+                let c0 = alloc();
+                let c1 = alloc();
+                out.extend_from_slice(&[(4 << 16) | 61, elem_ty, raw_v, ptr_id]); // OpLoad vec2
+                out.extend_from_slice(&[(5 << 16) | 81, sampled_ty, c0, raw_v, 0]);
+                out.extend_from_slice(&[(5 << 16) | 81, sampled_ty, c1, raw_v, 1]);
+                out.extend_from_slice(&[(7 << 16) | 80, res_ty, res_id, c0, c1, zero_id, zero_id]); // OpCompositeConstruct vec4
+            }
+        } else if op == 99 && len >= 4 && loaded_tbo.contains_key(&inst[1]) {
+            // OpImageWrite(99) [img_val, coord, texel, ...] -> OpAccessChain + OpStore
+            let var_id = loaded_tbo[&inst[1]];
+            let coord = inst[2];
+            let texel = inst[3];
+            let &(elem_ty, _, _, _, elem_ptr_ty, sampled_ty, _, comps, _) = &tbo_plan[&var_id];
+            let ptr_id = alloc();
+            out.extend_from_slice(&[(6 << 16) | 65, elem_ptr_ty, ptr_id, var_id, const_0, coord]); // OpAccessChain
+            if comps == 4 || val_types.get(&texel) == Some(&elem_ty) {
+                out.extend_from_slice(&[(3 << 16) | 62, ptr_id, texel]); // OpStore
+            } else if comps == 1 {
+                let x = alloc();
+                out.extend_from_slice(&[(5 << 16) | 81, sampled_ty, x, texel, 0]); // OpCompositeExtract 0
+                out.extend_from_slice(&[(3 << 16) | 62, ptr_id, x]); // OpStore
+            } else {
+                let c0 = alloc();
+                let c1 = alloc();
+                let v2 = alloc();
+                out.extend_from_slice(&[(5 << 16) | 81, sampled_ty, c0, texel, 0]);
+                out.extend_from_slice(&[(5 << 16) | 81, sampled_ty, c1, texel, 1]);
+                out.extend_from_slice(&[(5 << 16) | 80, elem_ty, v2, c0, c1]); // OpCompositeConstruct vec2
+                out.extend_from_slice(&[(3 << 16) | 62, ptr_id, v2]); // OpStore
+            }
         } else if op == 104 && len >= 4 && loaded_tbo.contains_key(&inst[3]) {
             // OpImageQuerySize [res_ty, res_id, img_val] -> OpArrayLength (u32) + OpBitcast to res_ty if needed
             let res_ty = inst[1];
@@ -1880,7 +1945,7 @@ fn collect_atomic_minmax_signedness(spv_bytes: &[u8]) -> (Vec<bool>, Vec<bool>) 
 /// `texture_storage_cube`. Returns the patched SPIR-V plus the `(set, binding)` pairs
 /// of converted image variables so `imageSize(imageCube)` keeps returning `vec2` instead
 /// of being expanded to `vec3` by the 2D-array size pass.
-fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32)>) {
+fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32, bool)>) {
     let mut converted_bindings = Vec::new();
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return (None, converted_bindings);
@@ -1892,7 +1957,7 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
     if words[0] != 0x0723_0203 {
         return (None, converted_bindings);
     }
-    let mut cube_img_tys: Vec<u32> = Vec::new();
+    let mut cube_img_tys: HashMap<u32, bool> = HashMap::new(); // img_ty -> was_arrayed
     let mut ptr_to_img: HashMap<u32, u32> = HashMap::new();
     let mut var_to_ty: HashMap<u32, u32> = HashMap::new();
     let mut var_set: HashMap<u32, u32> = HashMap::new();
@@ -1906,9 +1971,10 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
         }
         // OpTypeImage(25): [hdr, id, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
         if op == 25 && wc >= 9 && words[pc + 3] == 3 && words[pc + 7] == 2 {
+            let was_arrayed = words[pc + 5] != 0;
             words[pc + 3] = 1; // Dim = 2D
             words[pc + 5] = 1; // Arrayed = 1
-            cube_img_tys.push(words[pc + 1]);
+            cube_img_tys.insert(words[pc + 1], was_arrayed);
         } else if op == 32 && wc >= 4 {
             // OpTypePointer: [hdr, id, storage_class, pointee]
             ptr_to_img.insert(words[pc + 1], words[pc + 3]);
@@ -1930,10 +1996,10 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
     }
     for (vid, pty) in var_to_ty {
         if let Some(&img_ty) = ptr_to_img.get(&pty) {
-            if cube_img_tys.contains(&img_ty) {
+            if let Some(&was_arrayed) = cube_img_tys.get(&img_ty) {
                 let s = var_set.get(&vid).copied().unwrap_or(0);
                 let b = var_bind.get(&vid).copied().unwrap_or(0);
-                converted_bindings.push((s, b));
+                converted_bindings.push((s, b, was_arrayed));
             }
         }
     }
@@ -2406,7 +2472,7 @@ fn lower_storage_image_arrays_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         }
         if op == 21 && wc >= 4 && words[pc0 + 2] == 32 {
             int_tys.push(words[pc0 + 1]);
-        } else if op == 25 && wc >= 9 && words[pc0 + 7] == 2 {
+        } else if op == 25 && wc >= 9 && (words[pc0 + 7] == 2 || words[pc0 + 3] == 5) {
             img_tys.push(words[pc0 + 1]);
         } else if op == 43 && wc >= 4 && int_tys.contains(&words[pc0 + 1]) {
             const_u32.insert(words[pc0 + 2], words[pc0 + 3]);
@@ -5012,8 +5078,10 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let after0 = step0.as_deref().unwrap_or(after_msb);
     let step1 = split_combined_image_samplers(after0);
     let after1 = step1.as_deref().unwrap_or(after0);
-    let step2 = lower_texel_buffers(after1);
-    let after2 = step2.as_deref().unwrap_or(after1);
+    let step1b = lower_storage_image_arrays_spirv(after1);
+    let after1b = step1b.as_deref().unwrap_or(after1);
+    let step2 = lower_texel_buffers(after1b);
+    let after2 = step2.as_deref().unwrap_or(after1b);
     let step3 = lower_image_query_lod(after2);
     let after3 = step3.as_deref().unwrap_or(after2);
     let step4 = lower_image_gather(after3);
@@ -5025,8 +5093,7 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let after6 = step6.as_deref().unwrap_or(after5);
     let step7 = ensure_array_image_coord_types(after6);
     let after7 = step7.as_deref().unwrap_or(after6);
-    let step8 = lower_storage_image_arrays_spirv(after7);
-    let after8 = step8.as_deref().unwrap_or(after7);
+    let after8 = after7;
     // Strip SPIR-V OpNop (opcode 0), OpLine (8), and OpNoLine (317), which Naga 24.0.0 rejects
     // (UnsupportedInstruction(Function, Nop) / UnsupportedInstruction(Type, Line)),
     // and simplify OpBranchConditional %cond %L %L (true_label == false_label) -> OpBranch %L
@@ -6224,23 +6291,48 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
-    // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
-    // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
-    for (_, gv) in module.global_variables.iter_mut() {
-        if gv.space == AddressSpace::Uniform {
-            let mut needs_storage = false;
-            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
-                for m in members {
-                    if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
-                        if stride % 16 != 0 {
-                            needs_storage = true;
-                            break;
+    // WebGPU var<uniform> requires array stride and nested-struct offsets/spans to be multiples of
+    // 16 bytes, whereas Mesa Zink and VK_EXT_scalar_block_layout / std430 UBOs pack tighter strides
+    // (including inside nested structs and multi-dimensional arrays). Recursively check the UBO type
+    // tree and promote any non-16B-aligned UBO to var<storage, read> (WebGPUVk creates all VkBuffers
+    // with GPUBufferUsage.STORAGE | UNIFORM).
+    fn uniform_type_needs_storage(
+        types: &naga::UniqueArena<naga::Type>,
+        ty_h: Handle<naga::Type>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match types[ty_h].inner {
+            TypeInner::Array { base, stride, .. } => {
+                (stride % 16 != 0) || uniform_type_needs_storage(types, base, depth + 1)
+            }
+            TypeInner::Struct { ref members, .. } => {
+                for (mi, m) in members.iter().enumerate() {
+                    if let TypeInner::Struct { span, .. } = types[m.ty].inner {
+                        if m.offset % 16 != 0 || span % 16 != 0 {
+                            return true;
+                        }
+                        if mi + 1 < members.len() {
+                            let next_off = members[mi + 1].offset;
+                            if next_off < m.offset + ((span + 15) & !15) {
+                                return true;
+                            }
                         }
                     }
+                    if uniform_type_needs_storage(types, m.ty, depth + 1) {
+                        return true;
+                    }
                 }
+                false
             }
-            if needs_storage {
+            _ => false,
+        }
+    }
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::Uniform {
+            if uniform_type_needs_storage(&module.types, gv.ty, 0) {
                 gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
             }
         }
@@ -7692,7 +7784,7 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         vec2_u32_ty: Handle<naga::Type>,
         vec2_f32_ty: Handle<naga::Type>,
         vec2_i32_ty: Handle<naga::Type>,
-        cube_storage_bindings: &[(u32, u32)],
+        cube_storage_bindings: &[(u32, u32, bool)],
         int_cube_gvs: &[Handle<naga::GlobalVariable>],
         int_cube_arr_gvs: &[Handle<naga::GlobalVariable>],
         d1_bias_gvs: &[Handle<naga::GlobalVariable>],
@@ -7737,11 +7829,18 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                     } else if int_cube_arr_gvs.contains(gv) {
                         int_cube_arr_size_targets.push(h);
                     } else {
-                        let is_cube_storage = globals[*gv]
+                        let cube_st_arr = globals[*gv]
                             .binding
                             .as_ref()
-                            .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
-                        if !is_cube_storage && !int_cube_gvs.contains(gv) {
+                            .and_then(|rb| {
+                                cube_storage_bindings
+                                    .iter()
+                                    .find(|&&(s, b, _)| s == rb.group && b == rb.binding)
+                                    .map(|&(_, _, arr)| arr)
+                            });
+                        if cube_st_arr == Some(true) {
+                            int_cube_arr_size_targets.push(h);
+                        } else if cube_st_arr.is_none() && !int_cube_gvs.contains(gv) {
                             match types[globals[*gv].ty].inner {
                                 TypeInner::Image { dim: naga::ImageDimension::D2 | naga::ImageDimension::Cube, arrayed: true, .. } => {
                                     arr_size_targets.push(h);
@@ -10010,6 +10109,303 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         let mut body = std::mem::take(&mut ep.function.body);
         lower_switch_fallthrough(&mut body, &mut ep.function.expressions);
         ep.function.body = body;
+        // Vulkan allows vertex shaders (e.g. rasterizerDiscardEnable or SSBO-only VS) to have
+        // no Position output; WebGPU/Naga requires every Vertex entry point to output @builtin(position).
+        if ep.stage == ShaderStage::Vertex {
+            let has_pos = match &ep.function.result {
+                None => false,
+                Some(res) => match &res.binding {
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. })) => true,
+                    Some(_) => false,
+                    None => match &module.types[res.ty].inner {
+                        TypeInner::Struct { members, .. } => members.iter().any(|m| {
+                            matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. })))
+                        }),
+                        _ => false,
+                    },
+                },
+            };
+            if !has_pos {
+                let v4_ty = module.types.insert(
+                    naga::Type {
+                        name: None,
+                        inner: TypeInner::Vector {
+                            size: naga::VectorSize::Quad,
+                            scalar: naga::Scalar::F32,
+                        },
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let zpos = ep.function.expressions.append(
+                    naga::Expression::ZeroValue(v4_ty),
+                    naga::Span::UNDEFINED,
+                );
+                match ep.function.result.clone() {
+                    None => {
+                        ep.function.result = Some(naga::FunctionResult {
+                            ty: v4_ty,
+                            binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                        });
+                        fn patch_void_returns(block: &mut naga::Block, val: Handle<naga::Expression>) {
+                            for stmt in block.iter_mut() {
+                                match stmt {
+                                    naga::Statement::Return { value } if value.is_none() => {
+                                        *value = Some(val);
+                                    }
+                                    naga::Statement::Block(b) => patch_void_returns(b, val),
+                                    naga::Statement::If { accept, reject, .. } => {
+                                        patch_void_returns(accept, val);
+                                        patch_void_returns(reject, val);
+                                    }
+                                    naga::Statement::Switch { cases, .. } => {
+                                        for c in cases.iter_mut() {
+                                            patch_void_returns(&mut c.body, val);
+                                        }
+                                    }
+                                    naga::Statement::Loop { body, continuing, .. } => {
+                                        patch_void_returns(body, val);
+                                        patch_void_returns(continuing, val);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        patch_void_returns(&mut ep.function.body, zpos);
+                        if !matches!(ep.function.body.last(), Some(naga::Statement::Return { .. })) {
+                            ep.function.body.push(
+                                naga::Statement::Return { value: Some(zpos) },
+                                naga::Span::UNDEFINED,
+                            );
+                        }
+                    }
+                    Some(res) => {
+                        let old_struct = match &module.types[res.ty].inner {
+                            TypeInner::Struct { members, span } => Some((members.clone(), *span)),
+                            _ => None,
+                        };
+                        let (new_struct_ty, n_orig) = if let Some((mut members, span)) = old_struct {
+                            let n = members.len();
+                            let pos_off = (span + 15) & !15;
+                            members.push(naga::StructMember {
+                                name: Some("_vmia_pos".to_string()),
+                                ty: v4_ty,
+                                binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                                offset: pos_off,
+                            });
+                            let sty = module.types.insert(
+                                naga::Type {
+                                    name: Some("_VmiaVsOutPos".to_string()),
+                                    inner: TypeInner::Struct { members, span: pos_off + 16 },
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                            (sty, Some(n))
+                        } else {
+                            let out0_binding = if matches!(res.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))) {
+                                Some(naga::Binding::Location {
+                                    location: 14,
+                                    interpolation: Some(naga::Interpolation::Flat),
+                                    sampling: None,
+                                    second_blend_source: false,
+                                })
+                            } else {
+                                res.binding.clone()
+                            };
+                            let members = vec![
+                                naga::StructMember {
+                                    name: Some("_vmia_out0".to_string()),
+                                    ty: res.ty,
+                                    binding: out0_binding,
+                                    offset: 0,
+                                },
+                                naga::StructMember {
+                                    name: Some("_vmia_pos".to_string()),
+                                    ty: v4_ty,
+                                    binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                                    offset: 16,
+                                },
+                            ];
+                            let sty = module.types.insert(
+                                naga::Type {
+                                    name: Some("_VmiaVsOutPos".to_string()),
+                                    inner: TypeInner::Struct { members, span: 32 },
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                            (sty, None)
+                        };
+                        ep.function.result = Some(naga::FunctionResult {
+                            ty: new_struct_ty,
+                            binding: None,
+                        });
+                        fn patch_val_returns(
+                            block: &mut naga::Block,
+                            exprs: &mut naga::Arena<naga::Expression>,
+                            new_struct_ty: Handle<naga::Type>,
+                            n_orig: Option<usize>,
+                            zpos: Handle<naga::Expression>,
+                        ) {
+                            let stmts = std::mem::take(block);
+                            let mut out = naga::Block::new();
+                            for (stmt, span) in stmts.span_into_iter() {
+                                match stmt {
+                                    naga::Statement::Return { value: Some(v) } => {
+                                        let range_start = exprs.len();
+                                        let mut comps = Vec::new();
+                                        if let Some(n) = n_orig {
+                                            if let naga::Expression::Compose { components, .. } = &exprs[v] {
+                                                comps.extend(components.iter().copied());
+                                            } else {
+                                                for idx in 0..n {
+                                                    let ai = exprs.append(
+                                                        naga::Expression::AccessIndex { base: v, index: idx as u32 },
+                                                        naga::Span::UNDEFINED,
+                                                    );
+                                                    comps.push(ai);
+                                                }
+                                            }
+                                        } else {
+                                            comps.push(v);
+                                        }
+                                        comps.push(zpos);
+                                        let comp = exprs.append(
+                                            naga::Expression::Compose { ty: new_struct_ty, components: comps },
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        let r = exprs.range_from(range_start);
+                                        out.push(naga::Statement::Emit(r), naga::Span::UNDEFINED);
+                                        out.push(naga::Statement::Return { value: Some(comp) }, span);
+                                    }
+                                    naga::Statement::Block(mut b) => {
+                                        patch_val_returns(&mut b, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::Block(b), span);
+                                    }
+                                    naga::Statement::If { condition, mut accept, mut reject } => {
+                                        patch_val_returns(&mut accept, exprs, new_struct_ty, n_orig, zpos);
+                                        patch_val_returns(&mut reject, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::If { condition, accept, reject }, span);
+                                    }
+                                    naga::Statement::Switch { selector, mut cases } => {
+                                        for c in cases.iter_mut() {
+                                            patch_val_returns(&mut c.body, exprs, new_struct_ty, n_orig, zpos);
+                                        }
+                                        out.push(naga::Statement::Switch { selector, cases }, span);
+                                    }
+                                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                        patch_val_returns(&mut body, exprs, new_struct_ty, n_orig, zpos);
+                                        patch_val_returns(&mut continuing, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                                    }
+                                    other => out.push(other, span),
+                                }
+                            }
+                            *block = out;
+                        }
+                        patch_val_returns(
+                            &mut ep.function.body,
+                            &mut ep.function.expressions,
+                            new_struct_ty,
+                            n_orig,
+                            zpos,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // WebGPU/WGSL forbids empty structs (`struct S {}`); populate any empty struct with a dummy u32
+    // member and update matching empty Compose expressions so SPIR-V empty_struct tests compile cleanly.
+    let empty_structs: Vec<Handle<naga::Type>> = module
+        .types
+        .iter()
+        .filter_map(|(h, t)| match &t.inner {
+            TypeInner::Struct { members, .. } if members.is_empty() => Some(h),
+            _ => None,
+        })
+        .collect();
+    if !empty_structs.is_empty() {
+        let u32_ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: TypeInner::Scalar(naga::Scalar::U32),
+            },
+            naga::Span::UNDEFINED,
+        );
+        for &th in &empty_structs {
+            let old = &module.types[th];
+            let new_span = match old.inner {
+                TypeInner::Struct { span, .. } => span.max(4),
+                _ => 4,
+            };
+            let new_ty = naga::Type {
+                name: old.name.clone(),
+                inner: TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("_vmia_empty".to_string()),
+                        ty: u32_ty,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: new_span,
+                },
+            };
+            module.types.replace(th, new_ty);
+        }
+        // Fix outer struct spans if an empty struct member grew from 0 to 4 bytes at the end.
+        let outer_fixes: Vec<(Handle<naga::Type>, naga::Type)> = module
+            .types
+            .iter()
+            .filter_map(|(h, t)| {
+                if let TypeInner::Struct { members, span } = &t.inner {
+                    if let Some(last) = members.last() {
+                        if empty_structs.contains(&last.ty) && *span < last.offset + 4 {
+                            return Some((
+                                h,
+                                naga::Type {
+                                    name: t.name.clone(),
+                                    inner: TypeInner::Struct {
+                                        members: members.clone(),
+                                        span: last.offset + 4,
+                                    },
+                                },
+                            ));
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        for (h, new_ty) in outer_fixes {
+            module.types.replace(h, new_ty);
+        }
+        let patch_empty_compose = |exprs: &mut naga::Arena<naga::Expression>| {
+            let needs: Vec<Handle<naga::Expression>> = exprs
+                .iter()
+                .filter_map(|(h, e)| match e {
+                    naga::Expression::Compose { ty, components }
+                        if components.is_empty() && empty_structs.contains(ty) =>
+                    {
+                        Some(h)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !needs.is_empty() {
+                let z = exprs.append(naga::Expression::ZeroValue(u32_ty), naga::Span::UNDEFINED);
+                for h in needs {
+                    if let naga::Expression::Compose { components, .. } = &mut exprs[h] {
+                        components.push(z);
+                    }
+                }
+            }
+        };
+        patch_empty_compose(&mut module.global_expressions);
+        for (_, f) in module.functions.iter_mut() {
+            patch_empty_compose(&mut f.expressions);
+        }
+        for ep in module.entry_points.iter_mut() {
+            patch_empty_compose(&mut ep.function.expressions);
+        }
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
