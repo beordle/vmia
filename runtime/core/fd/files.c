@@ -1,7 +1,6 @@
 // A process's file state, mount view and path resolution (core/fd/files.h).
 
 #include "files.h"
-#include "core/util/spare_pool.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/dcache.h"
 #include "core/linux_errno.h"
@@ -120,10 +119,9 @@ static const KernelMount *find_mount(const KernelFsContext *context, const char 
     size_t found_length = 0;
     for (unsigned i = 0; i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        size_t length = mount->prefix_length;
-        if (mount->detached || (found && length < found_length)) continue;
-        const char *remainder = kernel_path_below(path, mount->prefix);
-        if (remainder) { // a later mount covers an earlier one
+        const char *remainder = mount->detached ? NULL : kernel_path_below(path, mount->prefix);
+        size_t length = strlen(mount->prefix);
+        if (remainder && (!found || length >= found_length)) { // a later mount covers an earlier one
             *rest = remainder;
             found = mount;
             found_length = length;
@@ -1056,27 +1054,12 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         int by_node = walks_nodes(at) && !at->sub[0];
         // For stat, a fresh probe for a final symlink also answers the
         // caller's question for regular files and directories. Never hand
-        // out a cached stat here on TRUST/REVALIDATE: revalidation may not
-        // check access time and writes do not invalidate TRUST entries.
-        // IMMUTABLE entries never change, so their cached stat is exact.
+        // out a cached stat here: revalidation may not check access time.
         int probe = leaf && last && by_node && at->policy <= KERNEL_FS_CACHE_REVALIDATE;
         error = by_node && !probe ? lookup_entry(at, name, &status, last ? NULL : &child)
                                   : ask_stat(at, name, 1, &status);
         uint32_t type = error ? 0 : status.mode & 0170000;
-        if ((probe || (leaf && last && by_node && at->policy == KERNEL_FS_CACHE_IMMUTABLE)) &&
-            (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG))
-            *leaf = status;
-        // On TRUST/IMMUTABLE mounts (when the path does not fall under the mount's
-        // fallback prefix, e.g. /etc), a negative dcache lookup on the final component
-        // of a non-creating call (stat, access, non-O_CREAT open) is authoritative:
-        // skip the redundant host stat/open.
-        if (last && by_node && error == -LINUX_ENOENT &&
-            at->policy >= KERNEL_FS_CACHE_TRUST && (leaf || (flags & KERNEL_PATH_WHOLE)) &&
-            (!at->mount->fallback || !kernel_path_below(at->absolute, at->mount->fallback->prefix))) {
-            commit(at);
-            at->tree_miss = 1;
-            return 0;
-        }
+        if (probe && (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG)) *leaf = status;
         if (by_node && !error && !last && type == 0040000) {
             // Search permission in the directory the walk goes on in.
             if ((error = search_permission(at, name, &status))) {
@@ -1117,8 +1100,43 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
 }
 
 // A walk's state is large (tens of KiB: a stack of levels, several paths), too large for the
-// stacks it runs on, and resolving a path is frequent: keep a cache-line-isolated spare pool.
-KERNEL_SPARE_POOL(resolve, Resolve, 8, sizeof(Resolve))
+// stacks it runs on, and resolving a path is frequent: a few are kept for reuse, in slots any
+// thread takes one from with an exchange, instead of a malloc and free per resolution. Each slot
+// is a cache line of its own, and each thread starts at a slot of its own, so that the threads of
+// a process that resolve paths beside each other (KSYS_LOCK_PATH) do not pass one line around.
+enum { RESOLVE_SPARES = 8 };
+static struct {
+    _Atomic(Resolve *) spare;
+} __attribute__((aligned(64))) resolve_spares[RESOLVE_SPARES];
+
+static unsigned resolve_first(void) {
+    static _Atomic unsigned threads;
+    static _Thread_local unsigned first; // 1 + the slot, 0 until the thread's first walk
+    if (!first) first = 1 + atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed) % RESOLVE_SPARES;
+    return first - 1;
+}
+
+static Resolve *resolve_take(void) {
+    unsigned first = resolve_first();
+    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
+        _Atomic(Resolve *) *slot = &resolve_spares[(first + n) % RESOLVE_SPARES].spare;
+        if (!atomic_load_explicit(slot, memory_order_relaxed)) continue;
+        Resolve *spare = atomic_exchange_explicit(slot, NULL, memory_order_acquire);
+        if (spare) return spare;
+    }
+    return malloc(sizeof(Resolve));
+}
+
+static void resolve_give(Resolve *at) {
+    unsigned first = resolve_first();
+    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
+        Resolve *empty = NULL;
+        if (atomic_compare_exchange_strong_explicit(&resolve_spares[(first + n) % RESOLVE_SPARES].spare, &empty, at,
+                                                    memory_order_release, memory_order_relaxed))
+            return;
+    }
+    free(at);
+}
 
 // Optional results of a path walk. The link budget is also an input on a retry.
 typedef struct {
@@ -1205,8 +1223,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     KernelDcacheJournal *journal = kernel_dcache_current_journal();
     kernel_dcache_sync(journal);
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
-    size_t path_len = strlen(path);
-    if (path_len >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    if (strlen(path) >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
     // Not zeroed: it is large, and every field is set before it is read.
     Resolve *at = resolve_take();
     if (!at) return -LINUX_ENOMEM;
@@ -1233,7 +1250,8 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         if (!error && path[0] == '/') error = enter_root(at);
     }
     if (!error) {
-        out->trailing_slash = path_len && path[path_len - 1] == '/';
+        size_t length = strlen(path);
+        out->trailing_slash = length && path[length - 1] == '/';
         error = walk_path(at, path, flags, &out->trailing_slash, results.leaf,
                           results.links ? *results.links : 0, results.target);
         if (!error && results.links) *results.links = at->walk.links;
@@ -1271,9 +1289,8 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         leave_node(at); // the directories the walk came down through
         if (at->whole) {
             // The whole guest path, of which the rest is the end (take_whole).
-            size_t abs_len = strlen(at->absolute);
-            memcpy(out->buffer, at->absolute, abs_len + 1);
-            out->rest = out->buffer + abs_len - strlen(at->sub);
+            strcpy(out->buffer, at->absolute);
+            out->rest = out->buffer + strlen(at->absolute) - strlen(at->sub);
         } else {
             strcpy(out->buffer, at->sub);
             out->rest = out->buffer;

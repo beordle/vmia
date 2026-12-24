@@ -1653,15 +1653,9 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_authenticated_load(c, insn, raw_rn, raw_rd);
             return;
         }
-        if ((insn & 0xffe0fc00u) == 0x9ac03000u) {
-            // PACGA Xd, Xn, Xm|SP: passthrough on FEAT_PAuth hosts; zero Xd on ARMv8.0 fallback.
-            if (host_has_pauth()) {
-                RegPlan plan = {0};
-                plan_add(&plan, 0, raw_rd, RU_WRITE);
-                plan_add(&plan, 5, raw_rn, RU_READ);
-                plan_add(&plan, 16, (insn >> 16) & 31u, RU_READ);
-                emit_wrapped_plain(c, insn, &plan);
-            } else if (raw_rd != 31) {
+        if (!host_has_pauth() && (insn & 0xffe0fc00u) == 0x9ac03000u) {
+            // PACGA Xd, Xn, Xm|SP: zero Xd on ARMv8.0 fallback (passthrough on FEAT_PAuth hosts).
+            if (raw_rd != 31) {
                 int slot = vreg_slot(raw_rd);
                 if (slot >= 0) {
                     emit(c, 0xd280001au); // movz x26, #0
