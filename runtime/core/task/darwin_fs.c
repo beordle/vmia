@@ -368,6 +368,12 @@ int64_t darwin_fsctl(KernelTask *task, const DarwinHost *darwin,
     }
     int access = kernel_ptable_darwin_sandbox_fsctl(kernel_cred_table(process), process->pid, (uint32_t)args[1]);
     if (access) return access > 0 ? -LINUX_EPERM : access;
+    if (args[1] == DARWIN_FSCTL_APFS_GET_GRAFT_INFO) {
+        struct { uint16_t count, flags; uint32_t reserved; uint64_t records; } info;
+        if (guest_copy_in(memory, args[2], &info, sizeof(info))) return -LINUX_EFAULT;
+        memset(&info, 0, sizeof(info));
+        return guest_copy_out(memory, args[2], &info, sizeof(info));
+    }
     if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || !darwin->root_device_status) return -LINUX_ENOSYS;
     if (strcmp(path, "/")) return -LINUX_EOPNOTSUPP;
     uint64_t status;
@@ -418,19 +424,16 @@ int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     if (guest_copy_in(process->memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.type != IO_POLICY_DISK) {
-        int32_t *slots = (request.scope == DARWIN_DISK_PROCESS)
-                             ? process->darwin_iopolicy_types
-                             : task->darwin_iopolicy_types;
-        if (request.type > 0 && request.type < (int32_t)(sizeof(task->darwin_iopolicy_types) / sizeof(task->darwin_iopolicy_types[0]))) {
-            if (command == IO_POLICY_SET) {
-                slots[request.type] = request.policy;
-                return 0;
-            }
-            request.policy = slots[request.type];
-        } else {
-            if (command == IO_POLICY_SET) return 0;
-            request.policy = 0;
+        if (request.type > 0 && request.type < 16 &&
+            (request.scope == DARWIN_DISK_PROCESS || request.scope == DARWIN_DISK_THREAD)) {
+            int error = kernel_ptable_darwin_vfs_policy(kernel_cred_table(process), process->pid, task->tid,
+                                                        request.scope, request.type, command == IO_POLICY_SET,
+                                                        &request.policy);
+            if (error || command == IO_POLICY_SET) return error;
+            return guest_copy_out(process->memory, args[1], &request, sizeof(request));
         }
+        if (command == IO_POLICY_SET) return 0;
+        request.policy = 0;
         return guest_copy_out(process->memory, args[1], &request, sizeof(request));
     }
     if (request.scope < DARWIN_DISK_PROCESS || request.scope > DARWIN_DISK_BACKGROUND) return -LINUX_EINVAL;
@@ -454,8 +457,33 @@ static uint32_t darwin_directory_flags(uint32_t flags) {
            (flags & KERNEL_FILE_DATAVAULT ? DARWIN_UF_DATAVAULT : 0);
 }
 
-static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
+static int darwin_is_system_volume_path(const char *path) {
+    return path && !strncmp(path, "/System/Volumes/", 16) && path[16] != '\0';
+}
+
+static int darwin_is_data_volume_path(const char *path) {
+    return path && (!strcmp(path, "/System/Volumes/Data") || !strncmp(path, "/System/Volumes/Data/", 21));
+}
+
+static const char *darwin_apfs_device_name(const char *mounted_on, char out[32]) {
+    if (!mounted_on || !strcmp(mounted_on, "/")) return "/dev/disk1s1";
+    uint32_t h = 2166136261u;
+    for (const char *s = mounted_on; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
+    uint32_t slice = 2u + (h % 240u);
+    static const char prefix[] = "/dev/disk1s";
+    memcpy(out, prefix, sizeof(prefix) - 1);
+    char *p = out + sizeof(prefix) - 1;
+    if (slice >= 100u) *p++ = (char)('0' + slice / 100u);
+    if (slice >= 10u) *p++ = (char)('0' + (slice / 10u) % 10u);
+    *p++ = (char)('0' + slice % 10u);
+    *p = '\0';
+    return out;
+}
+
+int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
                                   uint64_t dev) {
+    // The data volume shares its host device with the root, and must not share its volume id.
+    if (mounted_on && !strcmp(mounted_on, "/System/Volumes/Data") && dev) return (int32_t)(dev ^ 1u);
     // On Darwin, CarbonCore/FSNode_VolumeMounted matches stat/getattrlist st_dev
     // against statfs/getfsstat f_fsid.val[0]. Always prefer dev when available
     // (on Linux/Windows hosts statfs.f_fsid[0] is unrelated to st_dev).
@@ -475,7 +503,7 @@ static const KernelMount *darwin_file_mount(const KernelFiles *files, const Gues
 }
 
 // Volume clients key both directories and files by their backing device.
-static void darwin_volume_identity(KernelStat *st, const KernelMount *mount) {
+void darwin_volume_identity(KernelStat *st, const KernelMount *mount) {
     if (st->file_flags & KERNEL_FILE_BACKING_ID) {
         st->dev = st->backing_dev;
         st->ino = st->backing_ino;
@@ -657,10 +685,13 @@ int64_t darwin_mk_extended(KernelTask *task, const GuestMemory *memory,
 
 // The process table exposes DER entitlements only for verified platform code.
 int darwin_has_entitlement(KernelTask *task, const char *name) {
-    KernelDarwinEntitlements entitlements;
+    KernelDarwinEntitlements *entitlements = malloc(sizeof(*entitlements));
+    if (!entitlements) return 0;
     int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
-                                                kernel_getpid(task), 0, NULL, &entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
-    return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, name);
+                                                kernel_getpid(task), 0, NULL, entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
+    int enabled = !result && darwin_der_entitlement_enabled(entitlements->bytes, entitlements->size, name);
+    free(entitlements);
+    return enabled;
 }
 
 // A per-user data vault is a direct child of the user's Darwin data directory.
@@ -669,8 +700,19 @@ int darwin_user_vault(KernelTask *task, const char *path, const KernelStat *stat
     if (status->uid != kernel_task_cred(task)->euid || (status->file_flags & KERNEL_FILE_NOUNLINK))
         return 0;
     const DarwinVaultLabel *pending = &task->process->darwin.pending_vault;
-    if (!label && pending->name[0] && pending->owner == status->uid &&
-        pending->dev == status->dev && pending->ino == status->ino) label = pending->name;
+    if (!label && pending->name[0] && pending->owner == status->uid) {
+        if (pending->dev == status->dev && pending->ino == status->ino) {
+            label = pending->name;
+        } else if (pending->root_path[0] && darwin_sandbox_path_contains(pending->root_path, path)) {
+            static const char prefix[] = "com.apple.rootless.storage.";
+            char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE];
+            size_t len = strlen(pending->name);
+            if (sizeof(prefix) - 1 + len >= sizeof(key)) return 0;
+            memcpy(key, prefix, sizeof(prefix) - 1);
+            memcpy(key + sizeof(prefix) - 1, pending->name, len + 1);
+            return darwin_has_entitlement(task, key);
+        }
+    }
     char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE];
     return darwin_sandbox_vault_key(path, label, key) && darwin_has_entitlement(task, key);
 }
@@ -679,13 +721,14 @@ static int darwin_check_file_flags(void *context, const char *path, const char *
     KernelTask *task = context;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
         !darwin_user_vault(task, path, status, NULL)) return -LINUX_EPERM;
-    const DarwinSandboxFile file = {.path = path, .mount_path = mount_path, .mode = 0040000};
+    const DarwinSandboxFile file = {.path = path, .mount_path = mount_path,
+                                    .mode = status->mode ? status->mode : 0040000};
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
                                                   KERNEL_DARWIN_SANDBOX_FLAGS, &file);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
-int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
+static int darwin_apply_file_flags(KernelTask *task, int dirfd, const char *path, uint32_t flags, int nofollow) {
     if (flags & ~(DARWIN_SF_NOUNLINK | DARWIN_UF_DATAVAULT)) return -LINUX_EOPNOTSUPP;
     int user = kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0;
     if (user && flags != DARWIN_UF_DATAVAULT) return -LINUX_EPERM;
@@ -694,10 +737,12 @@ int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
     if (access < 0) return access;
     uint32_t kflags = (flags & DARWIN_SF_NOUNLINK ? KERNEL_FILE_NOUNLINK : 0) |
                       (flags & DARWIN_UF_DATAVAULT ? KERNEL_FILE_DATAVAULT : 0);
-    int error = kernel_files_set_dir_attribute(task->process->files, fd, KERNEL_DIR_FILE_FLAGS, kflags, NULL,
-                                               (user || access) ? darwin_check_file_flags : NULL, task);
-    if (!error) task->process->darwin.pending_vault = (DarwinVaultLabel){0};
-    return error;
+    return kernel_files_set_file_flags(task->process->files, dirfd, path, kflags, nofollow,
+                                       (user || access) ? darwin_check_file_flags : NULL, task);
+}
+
+int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
+    return darwin_apply_file_flags(task, fd, NULL, flags, 0);
 }
 
 // A host tree can contain more than one volume. Only walk parents for a
@@ -724,13 +769,13 @@ static int darwin_volume_parents(KernelFiles *files, const KernelMount *mount, c
     int eligible = strchr(path + 1, '/') && kernel_files_find_mount(files, path, NULL) == mount &&
                    (!mount->fallback || !kernel_path_below(path, mount->fallback->prefix));
     // A single broker walk must not skip a guest container boundary.
-    for (char *end = slash; eligible && task && task->process && end > path;) {
-        char saved = *end;
-        *end = 0;
+    for (size_t end = parent; eligible && task && task->process && end > 0;) {
+        char saved = path[end];
+        path[end] = 0;
         eligible = !kernel_ptable_darwin_container_access(kernel_cred_table(task->process), task->process->pid,
                                                           kernel_task_cred(task)->euid, path);
-        *end = saved;
-        do { --end; } while (*end != '/');
+        path[end] = saved;
+        do { --end; } while (path[end] != '/');
     }
     int ok = eligible && !mount->volume_tree(mount->fs, path + 1, &device, &prefix);
     *slash = '/';
@@ -748,7 +793,10 @@ static int darwin_volume_parents(KernelFiles *files, const KernelMount *mount, c
 static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mount, const char *path,
                                       uint64_t dev, char storage[DARWIN_PATH_MAX]) {
     if (!mount) return "/";
-    if (!path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
+    if (!strcmp(mount->prefix, "/") && darwin_is_data_volume_path(path)) return "/System/Volumes/Data";
+    // Without the process's file table (a descriptor that names only its owner mount) there is no
+    // tree to walk: the mount point is the answer.
+    if (!files || !path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
     size_t length = strnlen(path, DARWIN_PATH_MAX);
     if (length == DARWIN_PATH_MAX) return mount->prefix;
     memcpy(storage, path, length + 1);
@@ -815,10 +863,12 @@ static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const K
     };
     if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) result.flags |= MNT_RDONLY;
     if (is_root) result.flags |= MNT_ROOTFS;
+    if (darwin_is_system_volume_path(mounted_on)) result.flags |= MNT_DONTBROWSE;
     const char *tname = is_apfs ? "apfs" : (is_devfs ? "devfs" : "vmia");
     strcpy(result.type_name, tname);
     if (mounted_on) strcpy(result.mounted_on, mounted_on);
-    if (mount) strcpy(result.mounted_from, is_apfs ? "/dev/disk1s1" : tname);
+    char dev_buf[32];
+    if (mount) strcpy(result.mounted_from, is_apfs ? darwin_apfs_device_name(mounted_on, dev_buf) : tname);
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
@@ -847,7 +897,8 @@ int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t name, ui
         char storage[DARWIN_PATH_MAX];
         const char *on = mount->prefix;
         uint64_t dev = st.dev;
-        if (darwin_may_be_nested(mount, st.dev) && !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
+        if ((darwin_may_be_nested(mount, st.dev) || (!strcmp(mount->prefix, "/") && darwin_is_data_volume_path(pathname))) &&
+            !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
             on = darwin_volume_root(task->process->files, mount, pathname, st.dev, storage);
         // CarbonCore's FSNodeServer_PreWarmVolumeCache unconditionally mounts both "/" and
         // "/System/Volumes/Preboot/" and aborts if they report the same device id. On a
@@ -906,8 +957,9 @@ static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, 
     if (!mount->ops->stat || mount->ops->stat(mount->fs, node, rest, 1, &st) ||
         (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) return 0;
     darwin_volume_identity(&st, mount);
+    uint64_t dev_key = (name && !strcmp(name, "/System/Volumes/Data")) ? (st.dev ^ 1u) : st.dev;
     for (size_t i = 0; i < list->count; ++i)
-        if (list->devices[i] == st.dev) return 0;
+        if (list->devices[i] == dev_key) return 0;
     if (list->output) {
         KernelStatfs status = {0};
         // NOWAIT must still enumerate a mount when its server cannot supply statistics.
@@ -924,7 +976,7 @@ static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, 
                                       mount, name, &status, st.dev);
         if (error) return error;
     }
-    list->devices[list->count++] = st.dev;
+    list->devices[list->count++] = dev_key;
     DarwinVolumeCache *cache = list->collect;
     if (cache) {
         if (cache->count == sizeof(cache->entries) / sizeof(cache->entries[0]) ||
@@ -1157,50 +1209,166 @@ int64_t darwin_utimes(KernelTask *task, const GuestMemory *memory, uint64_t obje
                                   by_fd ? 0 : object, 0, address ? times : NULL);
 }
 
-int64_t darwin_chflags_at(KernelTask *task, int dirfd, uint64_t path, uint32_t flags, int nofollow) {
-    uint64_t mode = KOPEN_NONBLOCK | (nofollow ? KOPEN_NOFOLLOW : 0);
-    GuestSyscall open_call = {.number = 56, .args = {(uint64_t)(int64_t)dirfd, path, mode, 0}};
-    int64_t fd = kernel_darwin_linux_syscall(task, &open_call).value;
-    if (fd < 0) return fd;
-    int result = darwin_fchflags(task, (int)fd, flags);
-    GuestSyscall close_call = {.number = 57, .args = {(uint64_t)fd}};
-    (void)kernel_darwin_linux_syscall(task, &close_call);
-    return result;
+int64_t darwin_chflags_at(KernelTask *task, int dirfd, uint64_t path_addr, uint32_t flags, int nofollow) {
+    char path[DARWIN_PATH_MAX];
+    int error = guest_copy_string(task->process->memory, path_addr, path, sizeof(path));
+    if (error) return error;
+    if (dirfd == DARWIN_AT_FDCWD) dirfd = KERNEL_AT_FDCWD;
+    return darwin_apply_file_flags(task, dirfd, path, flags, nofollow);
 }
 
-enum { DARWIN_CMN_FLAGS = 0x00040000u };
+enum {
+    DARWIN_CMN_FLAGS = 0x00040000u,
+    DARWIN_CMN_BKUPTIME = 0x00002000u,
+    DARWIN_CMN_FNDRINFO = 0x00004000u,
+    DARWIN_CMN_EXTENDED_SECURITY = 0x00400000u,
+    DARWIN_CMN_UUID = 0x00800000u,
+    DARWIN_CMN_GRPUUID = 0x01000000u,
+    DARWIN_CMN_ADDEDTIME = 0x10000000u,
+    DARWIN_CMN_DATA_PROTECT_FLAGS = 0x40000000u,
+    DARWIN_CMN_SETMASK = 0x51c7ff00u,
+    DARWIN_FSOPT_NOINMEMUPDATE = 0x00000002u,
+    DARWIN_FSOPT_NOFOLLOW_ANY = 0x00000800u,
+};
 
 int64_t darwin_setattrlist(KernelTask *task, const GuestMemory *memory, int fd,
                                  uint64_t path, const uint64_t attributes[4]) {
-    enum { SET_TIMES = DARWIN_ATTR_CMN_MODTIME | DARWIN_ATTR_CMN_ACCTIME };
     DarwinAttrList request;
     if (guest_copy_in(memory, attributes[0], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != 5) return -LINUX_EINVAL;
+    uint64_t options = attributes[3];
     if (request.volume || request.directory || request.file || request.fork ||
-        (attributes[3] & ~(uint64_t)DARWIN_FSOPT_NOFOLLOW)) return -LINUX_EOPNOTSUPP;
-    if (request.common == DARWIN_CMN_FLAGS) {
-        uint32_t flags;
-        if (attributes[2] < sizeof(flags)) return -LINUX_EINVAL;
-        if (guest_copy_in(memory, attributes[1], &flags, sizeof(flags))) return -LINUX_EFAULT;
-        if (!path) return darwin_fchflags(task, fd, flags);
-        return darwin_chflags_at(task, fd, path, flags, !!(attributes[3] & DARWIN_FSOPT_NOFOLLOW));
+        (request.common & ~DARWIN_CMN_SETMASK) ||
+        (options & ~(uint64_t)(DARWIN_FSOPT_NOFOLLOW | DARWIN_FSOPT_NOINMEMUPDATE |
+                               DARWIN_FSOPT_NOFOLLOW_ANY))) {
+        return -LINUX_EOPNOTSUPP;
     }
-    if (!(request.common & SET_TIMES) || (request.common & ~SET_TIMES)) return -LINUX_EOPNOTSUPP;
 
-    DarwinTimespec packed[2];
-    unsigned count = (request.common == SET_TIMES) ? 2 : 1;
-    size_t size = count * sizeof(packed[0]);
-    if (attributes[2] < size) return -LINUX_EINVAL;
-    if (guest_copy_in(memory, attributes[1], packed, size)) return -LINUX_EFAULT;
-    for (unsigned i = 0; i < count; ++i)
-        if (packed[i].nsec < 0 || packed[i].nsec >= 1000000000) return -LINUX_EINVAL;
+    uint64_t buf_addr = attributes[1];
+    uint64_t buf_size = attributes[2];
+    uint64_t cursor = 0;
+    int nofollow = !!(options & (DARWIN_FSOPT_NOFOLLOW | DARWIN_FSOPT_NOFOLLOW_ANY));
+    uint64_t at_flags = nofollow ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+
+    int has_times = 0;
     KernelTimespec times[2] = {{0, KERNEL_UTIME_OMIT}, {0, KERNEL_UTIME_OMIT}};
-    // The attribute list stores modification before access, in order of the bitmap bits.
-    if (request.common & DARWIN_ATTR_CMN_MODTIME) times[1] = (KernelTimespec){packed[0].sec, packed[0].nsec};
-    if (request.common & DARWIN_ATTR_CMN_ACCTIME)
-        times[0] = (KernelTimespec){packed[count - 1].sec, packed[count - 1].nsec};
-    uint64_t flags = attributes[3] & DARWIN_FSOPT_NOFOLLOW ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
-    return kernel_files_set_times(task->process->files, memory, fd, path, flags, times);
+    int has_owner = 0, has_group = 0, has_mode = 0, has_flags = 0;
+    uint32_t owner_id = UINT32_MAX, group_id = UINT32_MAX, access_mask = 0, file_flags = 0;
+
+    // XNU packs attributes in ascending bit order with no padding between fields.
+    if (request.common & 0x00000100u) { // ATTR_CMN_SCRIPT
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+        cursor += 4;
+    }
+    static const uint32_t time_bits[5] = {
+        0x00000200u, // ATTR_CMN_CRTIME
+        0x00000400u, // ATTR_CMN_MODTIME
+        0x00000800u, // ATTR_CMN_CHGTIME
+        0x00001000u, // ATTR_CMN_ACCTIME
+        DARWIN_CMN_BKUPTIME,
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        if (!(request.common & time_bits[i])) continue;
+        if (buf_size - cursor < sizeof(DarwinTimespec)) return -LINUX_EINVAL;
+        DarwinTimespec ts;
+        if (guest_copy_in(memory, buf_addr + cursor, &ts, sizeof(ts))) return -LINUX_EFAULT;
+        if (ts.nsec < 0 || ts.nsec >= 1000000000) return -LINUX_EINVAL;
+        cursor += sizeof(ts);
+        if (time_bits[i] == DARWIN_ATTR_CMN_MODTIME) {
+            times[1] = (KernelTimespec){ts.sec, ts.nsec};
+            has_times = 1;
+        } else if (time_bits[i] == DARWIN_ATTR_CMN_ACCTIME) {
+            times[0] = (KernelTimespec){ts.sec, ts.nsec};
+            has_times = 1;
+        }
+    }
+    if (request.common & DARWIN_CMN_FNDRINFO) {
+        if (buf_size - cursor < 32) return -LINUX_EINVAL;
+        cursor += 32;
+    }
+    if (request.common & 0x00008000u) { // ATTR_CMN_OWNERID
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, buf_addr + cursor, &owner_id, sizeof(owner_id))) return -LINUX_EFAULT;
+        cursor += 4;
+        has_owner = 1;
+    }
+    if (request.common & 0x00010000u) { // ATTR_CMN_GRPID
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, buf_addr + cursor, &group_id, sizeof(group_id))) return -LINUX_EFAULT;
+        cursor += 4;
+        has_group = 1;
+    }
+    if (request.common & 0x00020000u) { // ATTR_CMN_ACCESSMASK
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, buf_addr + cursor, &access_mask, sizeof(access_mask))) return -LINUX_EFAULT;
+        cursor += 4;
+        has_mode = 1;
+    }
+    if (request.common & DARWIN_CMN_FLAGS) {
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, buf_addr + cursor, &file_flags, sizeof(file_flags))) return -LINUX_EFAULT;
+        cursor += 4;
+        has_flags = 1;
+    }
+    if (request.common & DARWIN_CMN_EXTENDED_SECURITY) {
+        struct { int32_t offset; uint32_t length; } ref;
+        if (buf_size - cursor < sizeof(ref)) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, buf_addr + cursor, &ref, sizeof(ref))) return -LINUX_EFAULT;
+        if (ref.length > 0 &&
+            (ref.offset < 0 || (uint64_t)ref.offset > buf_size - cursor ||
+             ref.length > buf_size - cursor - (uint64_t)ref.offset)) {
+            return -LINUX_EINVAL;
+        }
+        cursor += sizeof(ref);
+    }
+    if (request.common & DARWIN_CMN_UUID) {
+        if (buf_size - cursor < 16) return -LINUX_EINVAL;
+        cursor += 16;
+    }
+    if (request.common & DARWIN_CMN_GRPUUID) {
+        if (buf_size - cursor < 16) return -LINUX_EINVAL;
+        cursor += 16;
+    }
+    if (request.common & DARWIN_CMN_ADDEDTIME) {
+        if (buf_size - cursor < sizeof(DarwinTimespec)) return -LINUX_EINVAL;
+        DarwinTimespec ts;
+        if (guest_copy_in(memory, buf_addr + cursor, &ts, sizeof(ts))) return -LINUX_EFAULT;
+        if (ts.nsec < 0 || ts.nsec >= 1000000000) return -LINUX_EINVAL;
+        cursor += sizeof(ts);
+    }
+    if (request.common & DARWIN_CMN_DATA_PROTECT_FLAGS) {
+        if (buf_size - cursor < 4) return -LINUX_EINVAL;
+    }
+
+    int applied = 0;
+    if (has_owner || has_group) {
+        int64_t error = path
+            ? kernel_files_operation(task->process->files, memory, KFILE_FCHOWNAT,
+                                     (const uint64_t[6]){(uint64_t)(int64_t)fd, path, owner_id, group_id, at_flags})
+            : kernel_files_operation(task->process->files, memory, KFILE_FCHOWN,
+                                     (const uint64_t[6]){(uint64_t)(int64_t)fd, owner_id, group_id});
+        if (error) return error;
+        applied = 1;
+    }
+    if (has_mode) {
+        int64_t error = path
+            ? kernel_files_operation(task->process->files, memory, KFILE_FCHMODAT,
+                                     (const uint64_t[6]){(uint64_t)(int64_t)fd, path, access_mask & 07777u, at_flags})
+            : kernel_files_operation(task->process->files, memory, KFILE_FCHMOD,
+                                     (const uint64_t[6]){(uint64_t)(int64_t)fd, access_mask & 07777u});
+        if (error) return error;
+        applied = 1;
+    }
+    if (has_flags) {
+        int64_t error = path ? darwin_chflags_at(task, fd, path, file_flags, nofollow)
+                             : darwin_fchflags(task, fd, file_flags);
+        if (error) return error;
+        applied = 1;
+    }
+    if (has_times || !applied) {
+        return kernel_files_set_times(task->process->files, memory, fd, path, at_flags, times);
+    }
+    return 0;
 }
 
 enum {
@@ -1208,7 +1376,9 @@ enum {
     DARWIN_CMN_DEVID = 0x00000002u,
     DARWIN_CMN_FSID = 0x00000004u,
     DARWIN_CMN_OBJTYPE = 0x00000008u,
+    DARWIN_CMN_OBJTAG = 0x00000010u,
     DARWIN_CMN_OBJID = 0x00000020u,
+    DARWIN_CMN_OBJPERMANENTID = 0x00000040u,
     DARWIN_CMN_PAROBJID = 0x00000080u,
     DARWIN_CMN_SCRIPT = 0x00000100u,
     DARWIN_CMN_CRTIME = 0x00000200u,
@@ -1218,23 +1388,36 @@ enum {
     DARWIN_CMN_OWNERID = 0x00008000u,
     DARWIN_CMN_GRPID = 0x00010000u,
     DARWIN_CMN_ACCESSMASK = 0x00020000u,
+    DARWIN_CMN_USERACCESS = 0x00200000u,
     DARWIN_CMN_FILEID = 0x02000000u,
     DARWIN_CMN_FULLPATH = 0x08000000u,
+    DARWIN_CMN_ERROR = 0x20000000u,
     DARWIN_CMN_RETURNED_ATTRS = 0x80000000u,
     DARWIN_CMN_SUPPORTED = DARWIN_CMN_NAME | DARWIN_CMN_DEVID | DARWIN_CMN_FSID | DARWIN_CMN_OBJTYPE |
                            DARWIN_CMN_OBJID | DARWIN_CMN_CRTIME | DARWIN_CMN_MODTIME | DARWIN_CMN_CHGTIME |
                            DARWIN_CMN_ACCTIME | DARWIN_CMN_OWNERID | DARWIN_CMN_GRPID | DARWIN_CMN_ACCESSMASK |
-                           DARWIN_CMN_FLAGS | DARWIN_CMN_FILEID | DARWIN_CMN_FULLPATH | DARWIN_CMN_RETURNED_ATTRS,
+                           DARWIN_CMN_FLAGS | DARWIN_CMN_USERACCESS | DARWIN_CMN_FILEID | DARWIN_CMN_FULLPATH |
+                           DARWIN_CMN_RETURNED_ATTRS,
 
+    DARWIN_DIR_LINKCOUNT = 0x00000001u,
     DARWIN_DIR_MOUNTSTATUS = 0x00000004u,
+    DARWIN_DIR_ALLOCSIZE = 0x00000008u,
+    DARWIN_DIR_IOBLOCKSIZE = 0x00000010u,
+    DARWIN_DIR_DATALENGTH = 0x00000020u,
+    DARWIN_DIR_SUPPORTED = DARWIN_DIR_LINKCOUNT | DARWIN_DIR_MOUNTSTATUS | DARWIN_DIR_ALLOCSIZE |
+                           DARWIN_DIR_IOBLOCKSIZE | DARWIN_DIR_DATALENGTH,
     DARWIN_FILE_LINKCOUNT = 0x00000001u,
     DARWIN_FILE_TOTALSIZE = 0x00000002u,
     DARWIN_FILE_ALLOCSIZE = 0x00000004u,
     DARWIN_FILE_IOBLOCKSIZE = 0x00000008u,
     DARWIN_FILE_DEVTYPE = 0x00000020u,
     DARWIN_FILE_DATALENGTH = 0x00000200u,
+    DARWIN_FILE_DATAALLOCSIZE = 0x00000400u,
+    DARWIN_FILE_RSRCLENGTH = 0x00001000u,
+    DARWIN_FILE_RSRCALLOCSIZE = 0x00002000u,
     DARWIN_FILE_SUPPORTED = DARWIN_FILE_LINKCOUNT | DARWIN_FILE_TOTALSIZE | DARWIN_FILE_ALLOCSIZE |
-                            DARWIN_FILE_IOBLOCKSIZE | DARWIN_FILE_DEVTYPE | DARWIN_FILE_DATALENGTH,
+                            DARWIN_FILE_IOBLOCKSIZE | DARWIN_FILE_DEVTYPE | DARWIN_FILE_DATALENGTH |
+                            DARWIN_FILE_DATAALLOCSIZE | DARWIN_FILE_RSRCLENGTH | DARWIN_FILE_RSRCALLOCSIZE,
     DARWIN_VOL_FSTYPE = 0x00000001u,
     DARWIN_VOL_SIGNATURE = 0x00000002u,
     DARWIN_VOL_SIZE = 0x00000004u,
@@ -1340,50 +1523,6 @@ static void darwin_pack_cmn_times_owners(uint8_t *out, size_t *pos, uint32_t cmn
     if (cmn & DARWIN_CMN_GRPID) { uint32_t gid = st->gid; memcpy(out + *pos, &gid, 4); *pos += 4; }
 }
 
-static void darwin_pack_cmn_access_fileid(uint8_t *out, size_t *pos, uint32_t cmn,
-                                          const KernelStat *st, const KernelStat *access) {
-    if (cmn & DARWIN_CMN_ACCESSMASK) { uint32_t mode = access->mode; memcpy(out + *pos, &mode, 4); *pos += 4; }
-    if (cmn & DARWIN_CMN_FLAGS) {
-        uint32_t flags = darwin_directory_flags(access->file_flags);
-        memcpy(out + *pos, &flags, 4);
-        *pos += 4;
-    }
-    if (cmn & DARWIN_CMN_FILEID) { uint64_t ino = st->ino; memcpy(out + *pos, &ino, 8); *pos += 8; }
-}
-
-static void darwin_pack_file_fields(uint8_t *out, size_t *pos, uint32_t file_attrs, const KernelStat *st) {
-    if (file_attrs & DARWIN_FILE_LINKCOUNT) {
-        uint32_t links = (uint32_t)st->nlink;
-        memcpy(out + *pos, &links, sizeof(links));
-        *pos += sizeof(links);
-    }
-    if (file_attrs & DARWIN_FILE_TOTALSIZE) {
-        uint64_t sz = (uint64_t)st->size;
-        memcpy(out + *pos, &sz, sizeof(sz));
-        *pos += sizeof(sz);
-    }
-    if (file_attrs & DARWIN_FILE_ALLOCSIZE) {
-        uint64_t alloc = st->blocks > 0 ? (uint64_t)st->blocks * 512u : 0;
-        memcpy(out + *pos, &alloc, sizeof(alloc));
-        *pos += sizeof(alloc);
-    }
-    if (file_attrs & DARWIN_FILE_IOBLOCKSIZE) {
-        uint32_t bsz = st->blksize > 0 ? (uint32_t)st->blksize : 4096u;
-        memcpy(out + *pos, &bsz, sizeof(bsz));
-        *pos += sizeof(bsz);
-    }
-    if (file_attrs & DARWIN_FILE_DEVTYPE) {
-        uint32_t rdev = (uint32_t)st->rdev;
-        memcpy(out + *pos, &rdev, sizeof(rdev));
-        *pos += sizeof(rdev);
-    }
-    if (file_attrs & DARWIN_FILE_DATALENGTH) {
-        uint64_t len = (uint64_t)st->size;
-        memcpy(out + *pos, &len, sizeof(len));
-        *pos += sizeof(len);
-    }
-}
-
 static size_t darwin_pack_device(uint8_t *out, uint32_t cmn, uint32_t dev, const KernelMount *owner) {
     size_t pos = 0;
     if (cmn & DARWIN_CMN_DEVID) {
@@ -1399,7 +1538,19 @@ static size_t darwin_pack_device(uint8_t *out, uint32_t cmn, uint32_t dev, const
     return pos;
 }
 
-static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, const GuestMemory *memory,
+static uint32_t darwin_user_access(const KernelTask *task, const KernelStat *st) {
+    const KernelCredentials *cred = kernel_task_cred(task);
+    uint32_t mode = st->mode;
+    int is_dir = (mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    if (cred->euid == 0) {
+        return 4u | 2u | ((is_dir || (mode & 0111u)) ? 1u : 0u);
+    }
+    uint32_t shift = (cred->euid == st->uid) ? 6u : ((cred->egid == st->gid) ? 3u : 0u);
+    return (mode >> shift) & 7u;
+}
+
+static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, const DarwinHost *darwin,
+                                const GuestMemory *memory,
                                 const GuestFileDescription *file, const char *path_hint,
                                 const KernelStat *st, const char *fullpath, const KernelMount *owner,
                                 uint32_t cmn, uint32_t vol, uint32_t dir, uint32_t file_attrs,
@@ -1441,6 +1592,7 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
     char volume_root[DARWIN_PATH_MAX];
     const char *mounted_on = "/";
     const char *vol_name = "Macintosh HD";
+    char mdev_buf[32];
     const char *mounted_from = "/dev/disk1s1";
     const char *fstype_name = "apfs";
 
@@ -1460,7 +1612,7 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
             rest = "";
         }
         mounted_on = darwin_volume_root(files, mount, lookup_path, st->dev, volume_root);
-        if ((cmn & (DARWIN_CMN_ACCESSMASK | DARWIN_CMN_FLAGS)) && strcmp(mounted_on, lookup_path)) {
+        if ((cmn & (DARWIN_CMN_ACCESSMASK | DARWIN_CMN_FLAGS | DARWIN_CMN_USERACCESS)) && strcmp(mounted_on, lookup_path)) {
             // Volume mode and flags belong to the mount point, even for a
             // query issued on a regular file below it.
             char path[KERNEL_PATH_MAX];
@@ -1472,14 +1624,26 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
             access = &root;
         }
     }
-    darwin_pack_cmn_access_fileid(out, &pos, cmn, st, access);
+    if (cmn & DARWIN_CMN_ACCESSMASK) { uint32_t mode = access->mode; memcpy(out + pos, &mode, 4); pos += 4; }
+    if (cmn & DARWIN_CMN_FLAGS) {
+        uint32_t flags = darwin_directory_flags(access->file_flags);
+        memcpy(out + pos, &flags, 4);
+        pos += 4;
+    }
+    if (cmn & DARWIN_CMN_USERACCESS) {
+        uint32_t ua = task ? darwin_user_access(task, access) : 0;
+        if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) ua &= ~2u;
+        memcpy(out + pos, &ua, 4);
+        pos += 4;
+    }
+    if (cmn & DARWIN_CMN_FILEID) { uint64_t ino = st->ino; memcpy(out + pos, &ino, 8); pos += 8; }
     if (cmn & DARWIN_CMN_FULLPATH) { full_ref_pos = pos; pos += 8; }
 
     if (vol) {
         const GuestFdResource *resource = file ? guest_file_resource(file) : NULL;
         const int is_apfs = darwin_mount_type(mount, mounted_on) == 22u;
         fstype_name = is_apfs ? "apfs" : "vmia";
-        mounted_from = is_apfs ? "/dev/disk1s1" : fstype_name;
+        mounted_from = is_apfs ? darwin_apfs_device_name(mounted_on, mdev_buf) : fstype_name;
         if (strcmp(mounted_on, "/") != 0) {
             const char *s = strrchr(mounted_on, '/');
             vol_name = (s && s[1]) ? s + 1 : mounted_on;
@@ -1508,15 +1672,19 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
                             ? darwin->file_volume(resource, &volume)
                             : -LINUX_EOPNOTSUPP;
             if (error == -LINUX_EOPNOTSUPP) {
-                volume.mount_flags = 0x1000u | (is_apfs ? 0x8000u : 0x100000u); // MNT_LOCAL | MNT_DOVOLFS / MNT_DONTBROWSE
-                if (!strcmp(mounted_on, "/")) volume.mount_flags |= DARWIN_MNT_ROOTFS;
                 if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) volume.mount_flags |= DARWIN_MNT_RDONLY;
-                if (lookup_path && !strncmp(lookup_path, "/System/", 8)) {
+                if (lookup_path && !strncmp(lookup_path, "/System/", 8) && !darwin_is_system_volume_path(lookup_path)) {
                     volume.mount_flags |= DARWIN_MNT_RDONLY | DARWIN_MNT_ROOTFS;
                     volume.volume_format = volume.volume_format_valid = DARWIN_VOL_CAP_FMT_SEALED;
                 }
             } else if (error) {
                 return error;
+            }
+            volume.mount_flags |= DARWIN_MNT_LOCAL | (is_apfs ? DARWIN_MNT_DOVOLFS : DARWIN_MNT_DONTBROWSE);
+            if (!strcmp(mounted_on, "/")) volume.mount_flags |= DARWIN_MNT_ROOTFS;
+            if (darwin_is_system_volume_path(mounted_on)) {
+                volume.mount_flags |= DARWIN_MNT_DONTBROWSE;
+                volume.mount_flags &= ~DARWIN_MNT_ROOTFS;
             }
         }
 
@@ -1568,13 +1736,18 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         if (vol & DARWIN_VOL_RESERVED_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_ATTRIBUTES) {
             const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED,
-                                             DARWIN_DIR_MOUNTSTATUS, DARWIN_FILE_SUPPORTED};
+                                             DARWIN_DIR_SUPPORTED, DARWIN_FILE_SUPPORTED};
             memcpy(out + pos, attributes, sizeof(attributes));
             pos += sizeof(attributes);
         }
     }
 
     // Fixed object-specific fields precede the payload of every attrreference_t.
+    if (dir & DARWIN_DIR_LINKCOUNT) {
+        uint32_t links = (uint32_t)st->nlink;
+        memcpy(out + pos, &links, sizeof(links));
+        pos += sizeof(links);
+    }
     if (dir & DARWIN_DIR_MOUNTSTATUS) {
         const KernelMount *mount = files && fullpath && *fullpath ? kernel_files_find_mount(files, fullpath, NULL) : NULL;
         const char *on = darwin_volume_root(files, mount, fullpath, st->dev, volume_root);
@@ -1582,7 +1755,66 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         memcpy(out + pos, &status, sizeof(status));
         pos += sizeof(status);
     }
-    darwin_pack_file_fields(out, &pos, file_attrs, st);
+    if (dir & DARWIN_DIR_ALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (dir & DARWIN_DIR_IOBLOCKSIZE) {
+        uint32_t v = st->blksize > 0 ? (uint32_t)st->blksize : 4096u;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (dir & DARWIN_DIR_DATALENGTH) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_LINKCOUNT) {
+        uint32_t links = (uint32_t)st->nlink;
+        memcpy(out + pos, &links, sizeof(links));
+        pos += sizeof(links);
+    }
+    if (file_attrs & DARWIN_FILE_TOTALSIZE) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_ALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_IOBLOCKSIZE) {
+        uint32_t v = st->blksize > 0 ? (uint32_t)st->blksize : 4096u;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DEVTYPE) {
+        uint32_t v = (uint32_t)st->rdev;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DATALENGTH) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DATAALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_RSRCLENGTH) {
+        int64_t v = 0;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_RSRCALLOCSIZE) {
+        int64_t v = 0;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
     if (cmn & DARWIN_CMN_NAME) {
         const char *p = (fullpath && *fullpath) ? fullpath : "/";
         const char *slash = strrchr(p, '/');
@@ -1616,12 +1848,12 @@ static int darwin_select_attributes(DarwinAttrList *request, uint64_t options) {
     if (!partial && ((!request->common && !request->volume && !request->directory && !request->file) ||
                      (request->common & ~common) ||
                      (request->volume & ~DARWIN_VOL_SUPPORTED) ||
-                     (request->directory & ~DARWIN_DIR_MOUNTSTATUS) ||
+                     (request->directory & ~DARWIN_DIR_SUPPORTED) ||
                      (request->file & ~DARWIN_FILE_SUPPORTED) || request->fork))
         return -LINUX_EOPNOTSUPP;
     request->common &= common;
     request->volume &= DARWIN_VOL_SUPPORTED;
-    request->directory &= DARWIN_DIR_MOUNTSTATUS;
+    request->directory &= DARWIN_DIR_SUPPORTED;
     request->file &= DARWIN_FILE_SUPPORTED;
     return 0;
 }
@@ -1634,6 +1866,8 @@ int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
         REPORT_FULLSIZE = 4,
         PACK_INVAL_ATTRS = 8,
         ATTR_CMN_EXTENDED = 0x20,
+        RETURN_REALDEV = 0x200,
+        NOFOLLOW_ANY = 0x800,
     };
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
@@ -1641,7 +1875,8 @@ int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
     int error = darwin_select_attributes(&request, args[4]);
     if (error) return error;
     const uint32_t cmn = request.common, vol = request.volume, dir = request.directory;
-    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS | ATTR_CMN_EXTENDED))
+    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS |
+                              ATTR_CMN_EXTENDED | RETURN_REALDEV | NOFOLLOW_ANY))
         return -LINUX_EOPNOTSUPP;
     if (args[3] < sizeof(uint32_t)) return -LINUX_ERANGE;
     char pathname[KERNEL_PATH_MAX];
@@ -1673,63 +1908,77 @@ int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
     }
     if (!error) {
         darwin_volume_identity(&st, mount);
-        error = darwin_pack_attrlist(files, darwin, memory, file, pathname, &st, fullpath, mount,
+        error = darwin_pack_attrlist(task, files, darwin, memory, file, pathname, &st, fullpath, mount,
                                      cmn, vol, dir, request.file, args[2], (size_t)args[3], args[4]);
     }
     if (file) guest_file_release(file);
     return error;
 }
 
-static uint32_t darwin_mode_from_dtype(uint8_t d_type) {
-    switch (d_type) {
-    case 8: return 0100000u;  // DT_REG
-    case 4: return 0040000u;  // DT_DIR
-    case 6: return 0060000u;  // DT_BLK
-    case 2: return 0020000u;  // DT_CHR
-    case 10: return 0120000u; // DT_LNK
-    case 12: return 0140000u; // DT_SOCK
-    case 1: return 0010000u;  // DT_FIFO
-    default: return 0;
-    }
-}
-
 int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
-    enum { BITMAP_COUNT = 5 };
+    enum { BITMAP_COUNT = 5, PACK_INVAL_ATTRS = 8, ATTR_CMN_EXTENDED = 0x20 };
     const uint32_t fast_cmn = DARWIN_CMN_NAME | DARWIN_CMN_DEVID | DARWIN_CMN_FSID |
                               DARWIN_CMN_OBJTYPE | DARWIN_CMN_FILEID | DARWIN_CMN_RETURNED_ATTRS;
-    const uint32_t supported_cmn = fast_cmn | DARWIN_CMN_CRTIME | DARWIN_CMN_MODTIME |
-                                   DARWIN_CMN_CHGTIME | DARWIN_CMN_ACCTIME | DARWIN_CMN_OWNERID |
-                                   DARWIN_CMN_GRPID | DARWIN_CMN_ACCESSMASK | DARWIN_CMN_FLAGS;
+    const uint32_t stat_cmn = DARWIN_CMN_OBJTAG | DARWIN_CMN_OBJID | DARWIN_CMN_OBJPERMANENTID |
+                              DARWIN_CMN_CRTIME | DARWIN_CMN_MODTIME | DARWIN_CMN_CHGTIME |
+                              DARWIN_CMN_ACCTIME | DARWIN_CMN_OWNERID | DARWIN_CMN_GRPID |
+                              DARWIN_CMN_ACCESSMASK | DARWIN_CMN_FLAGS | DARWIN_CMN_USERACCESS;
+    const uint32_t supported_cmn = fast_cmn | stat_cmn;
+    const uint32_t supported_dir = DARWIN_DIR_LINKCOUNT | DARWIN_DIR_MOUNTSTATUS |
+                                   DARWIN_DIR_ALLOCSIZE | DARWIN_DIR_IOBLOCKSIZE | DARWIN_DIR_DATALENGTH;
+    const uint32_t supported_file = DARWIN_FILE_LINKCOUNT | DARWIN_FILE_TOTALSIZE |
+                                    DARWIN_FILE_ALLOCSIZE | DARWIN_FILE_IOBLOCKSIZE |
+                                    DARWIN_FILE_DEVTYPE | DARWIN_FILE_DATALENGTH |
+                                    DARWIN_FILE_DATAALLOCSIZE | DARWIN_FILE_RSRCLENGTH |
+                                    DARWIN_FILE_RSRCALLOCSIZE;
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != BITMAP_COUNT || request.reserved || !(request.common & DARWIN_CMN_RETURNED_ATTRS))
         return -LINUX_EINVAL;
+    if (request.volume) return -LINUX_EINVAL;
+    int pack_inval = (args[4] & PACK_INVAL_ATTRS) != 0;
+    int ext_cmn = (args[4] & ATTR_CMN_EXTENDED) != 0;
+    if (!ext_cmn && request.fork) return -LINUX_EINVAL;
+    if (pack_inval && ((request.common & ~(supported_cmn | DARWIN_CMN_ERROR)) ||
+                       (request.directory & ~supported_dir) ||
+                       (request.file & ~supported_file) ||
+                       request.fork))
+        return -LINUX_EOPNOTSUPP;
     size_t capacity = (size_t)args[3];
     if (!capacity || args[2] > UINT64_MAX - capacity) return -LINUX_EINVAL;
-    GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
+    int dirfd = (int)args[0];
+    GuestFileDescription *file = guest_fd_acquire(task->process->files->table, dirfd);
     if (!file) return -LINUX_EBADF;
     const GuestFdResource *resource = guest_file_resource(file);
     int64_t result = -LINUX_ENOTDIR;
     if (resource->ops && resource->ops->getdents && resource->ops->lseek) {
         uint32_t cmn = request.common & supported_cmn;
-        uint32_t file_req = request.file & DARWIN_FILE_SUPPORTED;
-        int need_child_stat = (cmn & ~fast_cmn) != 0 || file_req != 0;
+        uint32_t dir_req = request.directory & supported_dir;
+        uint32_t file_req = request.file & supported_file;
+        int want_error = (request.common & DARWIN_CMN_ERROR) != 0;
+        int need_stat = ((cmn & stat_cmn) || dir_req || file_req) != 0;
+        // Even a mount point describes the directory entry on this volume.
+        // Resolve the open directory once, before taking the position lock.
         uint8_t device[12];
         size_t device_size = 0;
-        if (cmn & (DARWIN_CMN_DEVID | DARWIN_CMN_FSID)) {
+        const KernelMount *dir_mount = NULL;
+        uint32_t objtag_val = 26u; // VT_APFS
+        if (cmn & (DARWIN_CMN_DEVID | DARWIN_CMN_FSID | DARWIN_CMN_OBJTAG)) {
             KernelStat st = {0};
             KernelNodeId id;
             if (kernel_overlayfs_directory_id(resource, &id)) st.dev = id.dev;
             else if (kernel_file_stat(file, &st)) cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
-            const KernelMount *mount = darwin_file_mount(task->process->files, resource);
-            if (!mount && (!st.dev || (cmn & DARWIN_CMN_FSID))) {
+            dir_mount = darwin_file_mount(task->process->files, resource);
+            if (!dir_mount && (!st.dev || (cmn & (DARWIN_CMN_FSID | DARWIN_CMN_OBJTAG)))) {
                 char path[DARWIN_PATH_MAX];
-                if (kernel_files_describe_file_mount(task->process->files, resource, path, sizeof(path), &mount))
+                if (kernel_files_describe_file_mount(task->process->files, resource, path, sizeof(path), &dir_mount))
                     cmn &= ~DARWIN_CMN_FSID;
             }
-            darwin_volume_identity(&st, mount);
+            darwin_volume_identity(&st, dir_mount);
             if (!st.dev) cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
-            device_size = darwin_pack_device(device, cmn, (uint32_t)st.dev, mount);
+            device_size = darwin_pack_device(device, cmn, (uint32_t)st.dev, dir_mount);
+            const char *on = dir_mount ? dir_mount->prefix : "/";
+            objtag_val = darwin_mount_type(dir_mount, on) == 22u ? 26u : 0u;
         }
         guest_file_position_lock(file);
         int64_t last_off = resource->ops->lseek(resource->metadata, 0, 1);
@@ -1764,52 +2013,227 @@ int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, cons
                         last_off = d_off;
                         continue;
                     }
-                    KernelStat child_st = {.ino = d_ino, .mode = darwin_mode_from_dtype(d_type)};
-                    uint32_t entry_cmn = cmn;
-                    uint32_t entry_file = 0;
-                    if (need_child_stat) {
-                        char child_name[KERNEL_PATH_MAX];
-                        size_t nlen = strlen(name);
-                        if (nlen < sizeof(child_name)) {
-                            memcpy(child_name, name, nlen + 1);
-                            const KernelMount *cmnt = NULL;
-                            if (!kernel_files_stat_named(task->process->files, (int)args[0], child_name,
-                                                         KERNEL_AT_SYMLINK_NOFOLLOW, &child_st, &cmnt, NULL, 0)) {
-                                darwin_volume_identity(&child_st, cmnt);
-                                if ((child_st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) entry_file = file_req;
-                            } else {
-                                entry_cmn &= fast_cmn;
-                            }
+                    KernelStat st = {0};
+                    int have_stat = 0;
+                    int stat_err = 0;
+                    if (need_stat) {
+                        size_t namelen = strlen(name);
+                        if (namelen < KERNEL_PATH_MAX) {
+                            char child[KERNEL_PATH_MAX];
+                            memcpy(child, name, namelen + 1);
+                            stat_err = kernel_files_stat_named(task->process->files, dirfd, child,
+                                                               KERNEL_AT_SYMLINK_NOFOLLOW, &st, NULL, NULL, 0);
+                            if (!stat_err) have_stat = 1;
                         } else {
-                            entry_cmn &= fast_cmn;
+                            stat_err = -LINUX_ENAMETOOLONG;
+                        }
+                        if (!have_stat && !want_error) {
+                            last_off = d_off;
+                            continue;
                         }
                     }
-                    uint8_t entry[256 + DARWIN_PATH_MAX];
-                    memset(entry, 0, 256);
+                    int is_dir = have_stat ? ((st.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) : (d_type == 4);
+                    uint32_t entry_cmn = have_stat || !need_stat
+                                             ? cmn
+                                             : ((cmn & (DARWIN_CMN_NAME | DARWIN_CMN_RETURNED_ATTRS)) | DARWIN_CMN_ERROR);
+                    uint32_t entry_dir = (have_stat && is_dir) ? dir_req : 0;
+                    uint32_t entry_file = (have_stat && !is_dir) ? file_req : 0;
+                    uint32_t pack_cmn = pack_inval ? cmn : entry_cmn;
+                    uint32_t pack_dir = pack_inval ? dir_req : entry_dir;
+                    uint32_t pack_file = pack_inval ? file_req : entry_file;
+
+                    uint8_t entry[768] = {0};
                     size_t pos = 4;
-                    uint32_t ret_attrs[5] = {entry_cmn, 0, 0, entry_file, 0};
+                    uint32_t ret_attrs[5] = {entry_cmn, 0, entry_dir, entry_file, 0};
                     memcpy(entry + pos, ret_attrs, sizeof(ret_attrs));
                     pos += sizeof(ret_attrs);
+                    if ((entry_cmn & DARWIN_CMN_ERROR) || (pack_inval && want_error)) {
+                        uint32_t ecode = stat_err ? (uint32_t)(-stat_err) : 0u;
+                        memcpy(entry + pos, &ecode, sizeof(ecode));
+                        pos += sizeof(ecode);
+                    }
                     size_t name_ref_pos = 0;
-                    if (entry_cmn & DARWIN_CMN_NAME) {
+                    if (pack_cmn & DARWIN_CMN_NAME) {
                         name_ref_pos = pos;
                         pos += 8;
                     }
-                    memcpy(entry + pos, device, device_size);
-                    pos += device_size;
-                    darwin_pack_cmn_times_owners(entry, &pos, entry_cmn, &child_st, 0);
-                    darwin_pack_cmn_access_fileid(entry, &pos, entry_cmn, &child_st, &child_st);
-                    darwin_pack_file_fields(entry, &pos, entry_file, &child_st);
-                    if (entry_cmn & DARWIN_CMN_NAME) {
-                        size_t str_start = pos;
-                        darwin_attrlist_pack_str(entry, &pos, sizeof(entry), name_ref_pos, name);
-                        size_t str_len = strlen(name) + 1;
-                        if (str_start + str_len < pos)
-                            memset(entry + str_start + str_len, 0, pos - (str_start + str_len));
+                    if (pack_cmn & (DARWIN_CMN_DEVID | DARWIN_CMN_FSID)) {
+                        memcpy(entry + pos, device, device_size);
+                        pos += device_size;
                     }
-                    size_t aligned = (pos + 7u) & ~7u;
-                    if (aligned > pos) memset(entry + pos, 0, aligned - pos);
-                    pos = aligned;
+                    if (pack_cmn & DARWIN_CMN_OBJTYPE) {
+                        uint32_t objtype = 0;
+                        if (have_stat) {
+                            static const uint8_t vtypes[16] = {
+                                [010] = 1, [004] = 2, [006] = 3, [002] = 4, [012] = 5, [014] = 6, [001] = 7,
+                            };
+                            objtype = vtypes[(st.mode >> 12) & 017];
+                        } else {
+                            switch (d_type) {
+                            case 8: objtype = 1; break;  // DT_REG -> VREG
+                            case 4: objtype = 2; break;  // DT_DIR -> VDIR
+                            case 6: objtype = 3; break;  // DT_BLK -> VBLK
+                            case 2: objtype = 4; break;  // DT_CHR -> VCHR
+                            case 10: objtype = 5; break; // DT_LNK -> VLNK
+                            case 12: objtype = 6; break; // DT_SOCK -> VSOCK
+                            case 1: objtype = 7; break;  // DT_FIFO -> VFIFO
+                            default: break;
+                            }
+                        }
+                        memcpy(entry + pos, &objtype, sizeof(objtype));
+                        pos += sizeof(objtype);
+                    }
+                    if (pack_cmn & DARWIN_CMN_OBJTAG) {
+                        memcpy(entry + pos, &objtag_val, sizeof(objtag_val));
+                        pos += sizeof(objtag_val);
+                    }
+                    uint64_t ino_val = have_stat ? st.ino : d_ino;
+                    if (pack_cmn & DARWIN_CMN_OBJID) {
+                        uint32_t objid[2] = {(uint32_t)ino_val, (uint32_t)(ino_val >> 32)};
+                        memcpy(entry + pos, objid, sizeof(objid));
+                        pos += sizeof(objid);
+                    }
+                    if (pack_cmn & DARWIN_CMN_OBJPERMANENTID) {
+                        uint32_t objid[2] = {(uint32_t)ino_val, (uint32_t)(ino_val >> 32)};
+                        memcpy(entry + pos, objid, sizeof(objid));
+                        pos += sizeof(objid);
+                    }
+                    if (pack_cmn & DARWIN_CMN_CRTIME) {
+                        DarwinTimespec ts = {st.btime.sec, st.btime.nsec};
+                        memcpy(entry + pos, &ts, sizeof(ts));
+                        pos += sizeof(ts);
+                    }
+                    if (pack_cmn & DARWIN_CMN_MODTIME) {
+                        DarwinTimespec ts = {st.mtime.sec, st.mtime.nsec};
+                        memcpy(entry + pos, &ts, sizeof(ts));
+                        pos += sizeof(ts);
+                    }
+                    if (pack_cmn & DARWIN_CMN_CHGTIME) {
+                        DarwinTimespec ts = {st.ctime.sec, st.ctime.nsec};
+                        memcpy(entry + pos, &ts, sizeof(ts));
+                        pos += sizeof(ts);
+                    }
+                    if (pack_cmn & DARWIN_CMN_ACCTIME) {
+                        DarwinTimespec ts = {st.atime.sec, st.atime.nsec};
+                        memcpy(entry + pos, &ts, sizeof(ts));
+                        pos += sizeof(ts);
+                    }
+                    if (pack_cmn & DARWIN_CMN_OWNERID) {
+                        uint32_t uid = st.uid;
+                        memcpy(entry + pos, &uid, sizeof(uid));
+                        pos += sizeof(uid);
+                    }
+                    if (pack_cmn & DARWIN_CMN_GRPID) {
+                        uint32_t gid = st.gid;
+                        memcpy(entry + pos, &gid, sizeof(gid));
+                        pos += sizeof(gid);
+                    }
+                    if (pack_cmn & DARWIN_CMN_ACCESSMASK) {
+                        uint32_t mode = st.mode;
+                        memcpy(entry + pos, &mode, sizeof(mode));
+                        pos += sizeof(mode);
+                    }
+                    if (pack_cmn & DARWIN_CMN_FLAGS) {
+                        uint32_t flags = darwin_directory_flags(st.file_flags);
+                        memcpy(entry + pos, &flags, sizeof(flags));
+                        pos += sizeof(flags);
+                    }
+                    if (pack_cmn & DARWIN_CMN_USERACCESS) {
+                        uint32_t ua = have_stat ? darwin_user_access(task, &st) : 0u;
+                        memcpy(entry + pos, &ua, sizeof(ua));
+                        pos += sizeof(ua);
+                    }
+                    if (pack_cmn & DARWIN_CMN_FILEID) {
+                        memcpy(entry + pos, &ino_val, sizeof(ino_val));
+                        pos += sizeof(ino_val);
+                    }
+                    if (pack_dir) {
+                        if (pack_dir & DARWIN_DIR_LINKCOUNT) {
+                            uint32_t v = is_dir ? (uint32_t)st.nlink : 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_dir & DARWIN_DIR_MOUNTSTATUS) {
+                            uint32_t v = 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_dir & DARWIN_DIR_ALLOCSIZE) {
+                            int64_t v = is_dir ? (int64_t)st.blocks * 512 : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_dir & DARWIN_DIR_IOBLOCKSIZE) {
+                            uint32_t v = is_dir ? (st.blksize > 0 ? (uint32_t)st.blksize : 4096u) : 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_dir & DARWIN_DIR_DATALENGTH) {
+                            int64_t v = is_dir ? st.size : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                    }
+                    if (pack_file) {
+                        if (pack_file & DARWIN_FILE_LINKCOUNT) {
+                            uint32_t v = !is_dir ? (uint32_t)st.nlink : 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_TOTALSIZE) {
+                            int64_t v = !is_dir ? st.size : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_ALLOCSIZE) {
+                            int64_t v = !is_dir ? (int64_t)st.blocks * 512 : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_IOBLOCKSIZE) {
+                            uint32_t v = !is_dir ? (st.blksize > 0 ? (uint32_t)st.blksize : 4096u) : 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_DEVTYPE) {
+                            uint32_t v = !is_dir ? (uint32_t)st.rdev : 0u;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_DATALENGTH) {
+                            int64_t v = !is_dir ? st.size : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_DATAALLOCSIZE) {
+                            int64_t v = !is_dir ? (int64_t)st.blocks * 512 : 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_RSRCLENGTH) {
+                            int64_t v = 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                        if (pack_file & DARWIN_FILE_RSRCALLOCSIZE) {
+                            int64_t v = 0;
+                            memcpy(entry + pos, &v, sizeof(v));
+                            pos += sizeof(v);
+                        }
+                    }
+                    if (pack_cmn & DARWIN_CMN_NAME) {
+                        uint32_t nlen = (uint32_t)strlen(name) + 1;
+                        if (pos + nlen + 8 > sizeof(entry)) {
+                            last_off = d_off;
+                            continue;
+                        }
+                        int32_t off = (int32_t)(pos - name_ref_pos);
+                        memcpy(entry + name_ref_pos, &off, sizeof(off));
+                        memcpy(entry + name_ref_pos + 4, &nlen, sizeof(nlen));
+                        memcpy(entry + pos, name, nlen);
+                        pos += (nlen + 3u) & ~3u;
+                    }
+                    pos = (pos + 7u) & ~7u;
                     if (written + pos > capacity) {
                         if (count == 0) err = -LINUX_ERANGE;
                         resource->ops->lseek(resource->metadata, last_off, 0);
@@ -1847,11 +2271,13 @@ int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, cons
 
 int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory,
                               const uint64_t args[8]) {
-    enum { BITMAP_COUNT = 5, NOFOLLOW = 1, REPORT_FULLSIZE = 4, PACK_INVAL_ATTRS = 8 };
+    enum { BITMAP_COUNT = 5, NOFOLLOW = 1, REPORT_FULLSIZE = 4, PACK_INVAL_ATTRS = 8,
+           RETURN_REALDEV = 0x200, NOFOLLOW_ANY = 0x800 };
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != BITMAP_COUNT || request.reserved) return -LINUX_EINVAL;
-    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS | DARWIN_FSOPT_ATTR_CMN_EXTENDED))
+    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS |
+                              DARWIN_FSOPT_ATTR_CMN_EXTENDED | RETURN_REALDEV | NOFOLLOW_ANY))
         return -LINUX_EOPNOTSUPP;
     if (args[3] < sizeof(uint32_t)) return -LINUX_ERANGE;
     GuestFileDescription *file = guest_fd_acquire((task->process->files ? task->process->files->table : NULL), (int)args[0]);
@@ -1910,7 +2336,7 @@ int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const GuestM
     }
     if (!error) {
         darwin_volume_identity(&st, mount);
-        error = darwin_pack_attrlist(task->process->files, darwin, memory, file, NULL, &st, fullpath, mount,
+        error = darwin_pack_attrlist(task, task->process->files, darwin, memory, file, NULL, &st, fullpath, mount,
                                      cmn, vol, dir, request.file, args[2], (size_t)args[3], args[4]);
     }
     guest_file_release(file);
