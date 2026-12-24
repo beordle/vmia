@@ -1526,9 +1526,17 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
     CHECK_EQ(old[0], 100u);
+    // And its nice value, but no I/O priority: ioprio_set succeeds and leaves none.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), 20);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &other, 0, ended, 4), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, ended, 4), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), 16);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, ended, 2 << 13 | 3), 0);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, ended, -1), 0);
     KernelWaitResult got;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, ended, KERNEL_WEXITED, &got, NULL), ended);
     CHECK_EQ(kernel_ptable_thread_group(&table, ended), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, ended), -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_ESRCH);
 
     // Cross-process setpriority / getpriority (priority-other).
