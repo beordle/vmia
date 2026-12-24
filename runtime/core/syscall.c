@@ -1942,7 +1942,12 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
             record_enter(task, machine == GUEST_AARCH64 ? REC_LINUX_ARM : REC_LINUX_X86,
                          (int)call->number, task->record.current.pc);
         if (counted) kernel_perf_syscall_enter(task, call);
+        int64_t began = (work & KERNEL_WORK_TRACE) && linux_syscall_stats_period() ? kernel_clock_monotonic_ns() : -1;
         result = run_call(task, call, machine, dispatch);
+        if (began >= 0 && result.value != KERNEL_PARK) {
+            linux_syscall_stats_note(task, machine, call->number, kernel_clock_monotonic_ns() - began);
+            if (result.exited) linux_syscall_stats_release(task); // its last line
+        }
         if (task->record.log) record_return(task, result.value, result.exited);
         // A call parked through the scheduler (M:1) has not returned: its run again does.
         if (counted && !result.exited && result.value != KERNEL_PARK) kernel_perf_syscall_exit(task, call, result.value);
@@ -1955,8 +1960,12 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
 static inline __attribute__((always_inline)) GuestSyscallResult run_any(KernelTask *task,
                                                                         const GuestSyscall *call,
                                                                         GuestMachine machine, Dispatch dispatch) {
-    if (__builtin_expect(kernel_observe_work(task) != 0, 0)) return run_observed(task, call, machine, dispatch);
-    return run_syscall(task, call, machine, dispatch);
+    task->call = call; // for a sleep it begins (kernel_task_sleeping)
+    GuestSyscallResult result = __builtin_expect(kernel_observe_work(task) != 0, 0)
+                                    ? run_observed(task, call, machine, dispatch)
+                                    : run_syscall(task, call, machine, dispatch);
+    task->call = NULL;
+    return result;
 }
 
 GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestSyscall *call) {

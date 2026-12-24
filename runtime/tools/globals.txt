@@ -52,14 +52,17 @@ core/task/cred.c group_lists instance  the instance's group lists, which credent
 core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the run (vmia run --trace)
+core/trace.c syscall_stats_period_ns host  how often threads report their system calls, from the run (--debug syscall-stats)
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
 engine/shadow/gdb_rsp.c g_rsp host  the one debugger session of this host process (--debug gdb=PORT), on the guest process that opened it and its engine (gdb_rsp_set_engine)
 engine/shadow/gdb_rsp.c gdb_rsp_enabled host  whether that session is open, read inline in the no-vector zone
+engine/shadow/x86_64.c tsc_hz_cached host  --debug tsc-hz: the guest's TSC rate, parsed once from the switch and the same on every thread
 engine/shadow/x86_64_gdb.c description host  the debugger's target description, made once from the register table
 engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
+host/linux/broker.c broker_no_openat2 host  whether the host lacks openat2, latched once
 host/linux/broker.c cancel_installed host  once per host process: the FIFO open cancel handler is installed
 host/linux/broker.c cache instance  the instance's file of kept translations, which the broker names and its first process reads and writes (refactor/30-persistent-translations.md)
 host/linux/broker.c channel host  this process's connection to the instance's broker
@@ -67,7 +70,12 @@ host/linux/broker.c control_clients host  the broker's connections to the instan
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
 host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
+host/linux/broker.c member_cache host  pidfd-backed member() lookup cache in the broker
+host/linux/broker.c member_cache_next host  next replacement slot in member_cache
 host/linux/broker.c pollers host  the broker's poll set
+host/linux/broker.c posix_direct_key host  TLS key for this host process's direct broker channel
+host/linux/broker.c posix_direct_key_error host  error creating posix_direct_key, latched once
+host/linux/broker.c posix_direct_once host  once-control for posix_direct_key
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
 host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations

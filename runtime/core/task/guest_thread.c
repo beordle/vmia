@@ -74,10 +74,16 @@ void kernel_thread_syscall_end(const KernelThreadHost *host, KernelTask *task, c
     }
     if (!result.exited) {
         task->regs = call->regs; // whoever answered the call: the dispatcher, or the engine itself
+        // Still the call's thread, as Linux's until it returns to user mode: a stop its signals
+        // begin shows the call in /proc/ID/syscall (kernel_task_sleeping).
+        task->call = call;
+        if (call->regs) task->call_pc = task->process->abi->program_counter(call->regs);
         if (kernel_syscall_exit(task, call->number, result.value)) {
             kernel_signal_park(task, call->regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
             if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, call->regs);
         }
+        task->call = NULL;
+        task->call_pc = 0;
         task->regs = NULL;
         // A signal's default action ended this guest process alone (kernel_process_end_apply), or
         // another thread's execve ends the thread (kernel_exec_end_threads).

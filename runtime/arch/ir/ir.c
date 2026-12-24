@@ -110,8 +110,9 @@ IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm) {
     return emit(b, IR_CONST, ty, IR_VOID, 0, IR_NONE, IR_NONE, IR_NONE, imm & mask);
 }
 
-IrValue ir_const_pc(IrBlock *b, uint64_t address) {
-    return emit(b, IR_CONST, IR_I64, IR_VOID, IR_CONST_PC, IR_NONE, IR_NONE, IR_NONE, address);
+IrValue ir_const_pc(IrBlock *b, IrType ty, uint64_t address) {
+    if (ty == IR_I32) address = (uint32_t)address;
+    return emit(b, IR_CONST, ty, IR_VOID, IR_CONST_PC, IR_NONE, IR_NONE, IR_NONE, address);
 }
 
 static int near_pc(const IrBlock *b, uint64_t address) {

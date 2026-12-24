@@ -27,7 +27,7 @@ static uint32_t pc_read(const A32Lift *L) { return L->addr + (L->thumb ? 4u : 8u
 // The constant keeps the block's key's upper half, so that it lies near the key also where the block
 // starts inside an IT block (ir_block_movable); the truncation takes it off.
 IrValue a32_code_address(A32Lift *L, uint32_t address) {
-    return tr32(L, ir_const_pc(B, (B->pc & ~(uint64_t)UINT32_MAX) | address));
+    return tr32(L, ir_const_pc(B, IR_I64, (B->pc & ~(uint64_t)UINT32_MAX) | address));
 }
 IrValue a32_pc_value(A32Lift *L) { return a32_code_address(L, pc_read(L)); }
 IrValue a32_pc_align(A32Lift *L) { return a32_code_address(L, pc_read(L) & ~3u); }

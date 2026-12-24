@@ -1806,6 +1806,13 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
     if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
     if (route->action == KERNEL_EGRESS_DIRECT)
         return send_host_packet(sockets, socket, data, size, native, native_size, mode, deadline);
+    if (route->proxy->kind == KERNEL_PROXY_WISP) {
+        // Wisp v1 carries outbound UDP datagrams natively on stream type 0x02 (no SOCKS5 header).
+        if (!kernel_host_net.connect_relay) return -LINUX_ENETUNREACH;
+        int error = kernel_host_net.connect_relay(socket->handle, route->proxy, destination);
+        if (error && error != -LINUX_EINPROGRESS) return error;
+        return send_host_packet(sockets, socket, data, size, native, native_size, mode, deadline);
+    }
     // First-use association has always finished before a nonblocking datagram can be sent.
     int64_t setup_deadline = deadline ? deadline : guest_socket_timeout_deadline(socket->state->send_timeout);
     int error = associate(sockets, socket, route->proxy, setup_deadline);
@@ -2668,9 +2675,17 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
         }
         egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
         if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
-        int error = route.action == KERNEL_EGRESS_PROXY
-                  ? associate(sockets, socket, route.proxy, guest_socket_timeout_deadline(socket->state->send_timeout))
-                  : kernel_host_net.connect(socket->handle, address, size);
+        int error;
+        if (route.action == KERNEL_EGRESS_PROXY && route.proxy->kind == KERNEL_PROXY_WISP) {
+            error = kernel_host_net.connect_relay
+                        ? kernel_host_net.connect_relay(socket->handle, route.proxy, &destination)
+                        : -LINUX_ENETUNREACH;
+            if (error == -LINUX_EINPROGRESS) error = 0;
+        } else if (route.action == KERNEL_EGRESS_PROXY) {
+            error = associate(sockets, socket, route.proxy, guest_socket_timeout_deadline(socket->state->send_timeout));
+        } else {
+            error = kernel_host_net.connect(socket->handle, address, size);
+        }
         if (error) return error;
         if (route.action == KERNEL_EGRESS_DIRECT) socket->state->udp_native_connected = 1;
         else if (socket->state->udp_native_connected) disconnect_udp_host(socket);

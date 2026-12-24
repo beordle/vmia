@@ -261,6 +261,15 @@ typedef struct KernelTask {
     char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
+    // The system call the thread is in, NULL outside one: what a sleep that begins publishes
+    // (kernel_task_sleeping, /proc/ID/syscall). Only the thread itself reads or writes it.
+    const GuestSyscall *call;
+    // Where that call returns to, kept while its signals are delivered after it until a handler's
+    // frame replaces the registers (0 otherwise): a restart moves the PC back before a stop parks
+    // the thread, Linux's only after it.
+    uint64_t call_pc;
+    // --debug syscall-stats: what the thread's calls were since its last line (core/trace.c), or NULL.
+    struct KernelSyscallStats *syscall_stats;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // The machine whose layouts and encodings the system call the thread is in uses, when it is not
     // its process's: a call of another instruction set (core/fs/isa_dev.h, GUEST_AARCH64 in an x86-64

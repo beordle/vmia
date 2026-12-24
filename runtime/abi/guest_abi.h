@@ -66,6 +66,11 @@ typedef struct GuestAbi {
     // The system call's result register.
     int64_t (*syscall_value)(const GuestContext *regs);
     void (*syscall_return)(GuestContext *regs, int64_t value);
+    // The six arguments of a system call as Linux's syscall_get_arguments reads them from the
+    // registers now (after a signal's frame, the handler's), over `args`, which holds the call's
+    // own: x86-64's rdi, rsi, rdx, r10, r8, r9; AArch64's x1 to x5, its first being orig_x0, the
+    // call's first argument still. NULL where the registers are not the guest's.
+    void (*syscall_arguments)(const GuestContext *regs, uint64_t args[6]);
     // Makes `regs` execute system call `number` again: back to the instruction, the number restored.
     void (*syscall_restart)(GuestContext *regs, uint64_t number);
     GuestRestart (*restart_kind)(uint64_t number);

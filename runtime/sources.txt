@@ -95,6 +95,8 @@ core/snapshot/snapshot.c
 core/snapshot/preflight.c
 core/snapshot/device.c
 core/snapshot/lazy.c
+core/util/zstd_decompress.c
+third_party/zstd/zstd_decoder.c
 core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
@@ -299,6 +301,8 @@ core/mm/gap_tree.c
 core/mm/region_read.c
 core/mm/region_refs.c
 core/snapshot/lazy.c
+core/util/zstd_decompress.c
+third_party/zstd/zstd_decoder.c
 core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
@@ -385,6 +389,7 @@ host/nommu/paged_space.c
 include host/wasm
 host/wasm/memory.c
 host/wasm/host_net.c
+host/wasm/hostfs.c
 host/common/offline_net.c
 host/wasm/audio.c
 
@@ -912,6 +917,7 @@ guest/ctl/vmia.c
 # Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md), built by tools/build_guest_wasm_sdk.sh.
 [guest-wasm32]
 guest/wasm32/libc.c
+guest/wasm32/musl-arch/pthread_getattr_np.c
 guest/wasm32/musl-arch/vmia_musl_bridge.c
 
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
@@ -982,12 +988,16 @@ host/win32/audio_winmm.c
 
 target guest-glesv2: guest-glesv2
 target guest-egl: guest-egl
+target guest-gl: guest-gl
 
 [guest-glesv2]
 guest/gles/gles2.c
 
 [guest-egl]
 guest/gles/egl.c
+
+[guest-gl]
+guest/gles/glx.c
 
 [virglrenderer]
 include third_party/virglrenderer
@@ -1255,6 +1265,10 @@ include host/posix
 core/util/sha256.c
 tools/aot_build.c
 
+# Standalone session snapshot slimmer (pack-page back-references + Zstd cold pool).
+[snapshot-slim]
+tools/snapshot_slim.c
+
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
 host/win32/shadow_aarch64.c
@@ -1276,6 +1290,8 @@ worker/wasm_aarch64.c
 [display-kernel]
 display/wayland.c
 display/wayland_kernel.c
+display/x11.c
+display/x11_kernel.c
 display/screen.c
 display/gui.c
 

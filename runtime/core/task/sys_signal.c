@@ -839,6 +839,7 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
                     delivery.stack || on_stack ? ", on it" : "");
         return error;
     }
+    task->call_pc = 0; // the registers are the handler's now, what /proc/ID/syscall shows
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
     // A call of another instruction set that the signal interrupted returns into this handler's

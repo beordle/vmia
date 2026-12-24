@@ -48,6 +48,8 @@
 
 enum {
     SHADOW_AOT_FORMAT = 1,
+    SHADOW_AOT_FORMAT_CHUNKS = 2, // format 1 + per-64 KiB chunk SHA-256 table for lazy verification
+    SHADOW_AOT_CHUNK_BYTES = 64 << 10,
     // Where the code starts in the file: a multiple of every host's page (iOS and macOS: 16 KiB).
     SHADOW_AOT_ALIGN = 64 << 10,
     // The most code an image holds: its bank is in reach of a B from its header.
@@ -82,6 +84,9 @@ typedef struct ShadowAotImage {
     const ShadowShareRegionKey *regions;
     const ShadowShareEntry *entries;
     const ShadowAotModule *modules; // an image of modules', else NULL
+    const uint32_t *chunk_offsets;  // format 2: [region_count] starting index into chunk_digests, else NULL
+    const unsigned char *chunk_digests; // format 2: [total_chunks * 32] per-64 KiB SHA-256 digests, else NULL
+    uint32_t total_chunks;
     const unsigned char *code; // the file's code, as read (code_bytes from code_offset)
 } ShadowAotImage;
 
@@ -94,10 +99,22 @@ size_t shadow_aot_bank_bytes(const ShadowAotImage *image);
 uint32_t shadow_aot_fingerprint(const ShadowAotImage *image, const ShadowShareFingerprint *fingerprint);
 // The number of the region `key` in the image (its flags aside), 0 when it has none.
 uint32_t shadow_aot_region(const ShadowAotImage *image, const ShadowShareRegionKey *key);
+// Content-addressed region lookup (ignores virtual start/end/origin for PIC modules).
+uint32_t shadow_aot_region_content(const ShadowAotImage *image, const ShadowShareRegionKey *key);
+// Number of 64 KiB chunks covering `region` (numbered from 1), or 0.
+uint32_t shadow_aot_region_chunks(const ShadowAotImage *image, uint32_t region);
+// 32-byte SHA-256 digest of 64 KiB chunk `chunk` in `region` (numbered from 1), or NULL in format 1.
+const unsigned char *shadow_aot_chunk_digest(const ShadowAotImage *image, uint32_t region, uint32_t chunk);
+// Finds a region (numbered from 1) whose size is `region_size`, compat flag is `compat`, and whose
+// 64 KiB chunk `chunk` has SHA-256 `digest`; returns 0 if none matches or image lacks chunk digests.
+uint32_t shadow_aot_find_region_by_chunk(const ShadowAotImage *image, uint64_t region_size, uint32_t chunk,
+                                         const unsigned char digest[32], uint32_t compat);
 // The translation of the code at `rip` of region `region` by fingerprint `fingerprint`, NULL when
 // the image has none.
 const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t region, uint64_t rip,
                                         uint32_t fingerprint);
+const ShadowShareEntry *shadow_aot_find_offset(const ShadowAotImage *image, uint32_t region, uint32_t offset,
+                                               uint32_t fingerprint);
 // The translation whose code holds `offset` (from the bank's start), NULL when none does (and in an
 // image of modules).
 const ShadowShareEntry *shadow_aot_entry_at(const ShadowAotImage *image, uint64_t offset);
@@ -114,6 +131,7 @@ typedef struct {
     ShadowShareEntry *entries;
     ShadowAotModule *modules;
     size_t fingerprint_count, region_count, entry_count, entry_capacity, module_count;
+    unsigned char **region_chunks; // optional [region_count] arrays of per-64 KiB SHA-256 digests
     unsigned char *code; // the bank from its start: its header's bytes are not written
     size_t code_end, code_capacity;
     int failed; // out of memory, or an entry out of order
@@ -124,6 +142,9 @@ void shadow_aot_writer_init(ShadowAotWriter *writer, uint32_t translator_id, con
 // without memory.
 uint32_t shadow_aot_writer_fingerprint(ShadowAotWriter *writer, const ShadowShareFingerprint *fingerprint);
 uint32_t shadow_aot_writer_region(ShadowAotWriter *writer, const ShadowShareRegionKey *key);
+// Records per-64 KiB chunk SHA-256 digests for `region` (numbered from 1) from its `bytes` (`size`).
+// When provided for all regions, shadow_aot_writer_finish emits SHADOW_AOT_FORMAT_CHUNKS (format 2).
+int shadow_aot_writer_region_chunks(ShadowAotWriter *writer, uint32_t region, const unsigned char *bytes, size_t size);
 // Where the next translation's code goes, from the bank's start: what it is to be translated for.
 size_t shadow_aot_writer_next(const ShadowAotWriter *writer);
 // Adds the translation of the code at `rip` of region `region` by fingerprint `fingerprint`,

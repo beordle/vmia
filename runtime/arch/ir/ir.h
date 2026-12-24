@@ -431,8 +431,9 @@ uint32_t ir_begin_insn(IrBlock *b, uint64_t pc);
 IrValue ir_emit(IrBlock *b, const IrOp *op);
 
 IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm);
-// An i64 address of the block's own code or data, computed from where the block runs (IR_CONST_PC).
-IrValue ir_const_pc(IrBlock *b, uint64_t address);
+// An address (i64, or i32 in a compat block) of the block's own code or data, computed from where
+// the block runs (IR_CONST_PC).
+IrValue ir_const_pc(IrBlock *b, IrType ty, uint64_t address);
 static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && (op->aux & IR_CONST_PC); }
 // A constant whose value does not depend on where the block runs.
 static inline int ir_is_plain_const(const IrOp *op) { return op->op == IR_CONST && !(op->aux & IR_CONST_PC); }

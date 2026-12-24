@@ -38,13 +38,13 @@ uintptr_t __vmia_get_tp(void) {
 
 /* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
  * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
-void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+__attribute__((__weak__)) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-void *memmove(void *dst, const void *src, size_t n) {
+__attribute__((__weak__)) void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     if (d < s) {
@@ -54,16 +54,16 @@ void *memmove(void *dst, const void *src, size_t n) {
     }
     return dst;
 }
-size_t strlen(const char *s) {
+__attribute__((__weak__)) size_t strlen(const char *s) {
     size_t n = 0;
     while (s[n]) ++n;
     return n;
 }
-int strcmp(const char *a, const char *b) {
+__attribute__((__weak__)) int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return (unsigned char)*a - (unsigned char)*b;
 }
-int strncmp(const char *a, const char *b, size_t n) {
+__attribute__((__weak__)) int strncmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (a[i] != b[i] || !a[i]) return (unsigned char)a[i] - (unsigned char)b[i];
     }
@@ -282,17 +282,81 @@ static long vmia_sys_brk(uintptr_t req) {
     return r;
 }
 
+/* Recycled munmap regions + 4MB slab bump pool to avoid per-allocation Wasm memory.grow()
+ * (each SharedArrayBuffer memory.grow triggers OS mprotect + cross-core TLB shootdown). */
+typedef struct {
+    uintptr_t addr;
+    size_t    size;
+} vmia_mmap_free_t;
+
+#define VMIA_MMAP_FREE_CAP 256
+static vmia_mmap_free_t g_mmap_free[VMIA_MMAP_FREE_CAP];
+static size_t           g_mmap_free_count = 0;
+static uintptr_t        g_mmap_slab_cur = 0;
+static uintptr_t        g_mmap_slab_end = 0;
+
+static void *vmia_mmap_alloc_locked(size_t need, int *out_need_zero) {
+    /* 1. Reuse a recycled munmap region (first-fit, split remainder if >= 4KB). */
+    for (size_t i = 0; i < g_mmap_free_count; ++i) {
+        if (g_mmap_free[i].size >= need) {
+            uintptr_t base = g_mmap_free[i].addr;
+            if (g_mmap_free[i].size == need) {
+                g_mmap_free[i] = g_mmap_free[--g_mmap_free_count];
+            } else {
+                g_mmap_free[i].addr += need;
+                g_mmap_free[i].size -= need;
+            }
+            *out_need_zero = 1;
+            return (void *)base;
+        }
+    }
+    /* 2. Bump-allocate from the current fresh (already zeroed) 4MB slab. */
+    if (g_mmap_slab_end - g_mmap_slab_cur >= need) {
+        uintptr_t base = g_mmap_slab_cur;
+        g_mmap_slab_cur += need;
+        *out_need_zero = 0;
+        return (void *)base;
+    }
+    /* 3. Grow linear memory in >= 4MB (64-page) slabs to amortize memory.grow(). */
+    size_t pages = (need + 65535u) >> 16;
+    size_t slab_pages = pages < 64u ? 64u : pages;
+    long prev = __builtin_wasm_memory_grow(0, slab_pages);
+    if (prev < 0 && slab_pages > pages) {
+        slab_pages = pages;
+        prev = __builtin_wasm_memory_grow(0, slab_pages);
+    }
+    if (prev < 0) return NULL;
+    uintptr_t base = (uintptr_t)prev << 16;
+    size_t got_bytes = slab_pages << 16;
+    /* Park leftover bytes of old slab into freelist if any, then switch to new slab. */
+    size_t old_rem = g_mmap_slab_end - g_mmap_slab_cur;
+    if (old_rem >= 4096u && g_mmap_free_count < VMIA_MMAP_FREE_CAP) {
+        g_mmap_free[g_mmap_free_count].addr = g_mmap_slab_cur;
+        g_mmap_free[g_mmap_free_count].size = old_rem;
+        g_mmap_free_count++;
+    }
+    g_mmap_slab_cur = base + need;
+    g_mmap_slab_end = base + got_bytes;
+    *out_need_zero = 0;
+    return (void *)base;
+}
+
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
     if (!(flags & MAP_ANONYMOUS) && fd < 0) return -EBADF;
     if (flags & MAP_FIXED) return -ENOMEM;
     if (length > 0x7fff0000u) return -ENOMEM;
-    size_t pages = (length + 65535u) >> 16;
-    long prev = __builtin_wasm_memory_grow(0, pages);
-    if (prev < 0) return -ENOMEM;
-    void *buf = (void *)((uintptr_t)prev << 16);
+    size_t need = (length + 4095u) & ~(size_t)4095u;
+    int need_zero = 0;
+    vmia_mm_lock();
+    void *buf = vmia_mmap_alloc_locked(need, &need_zero);
+    vmia_mm_unlock();
+    if (!buf) return -ENOMEM;
     if (flags & MAP_ANONYMOUS) {
-        /* Fresh wasm pages are guaranteed zero-initialized. */
+        if (need_zero) {
+            unsigned char *p = (unsigned char *)buf;
+            for (size_t i = 0; i < need; ++i) p[i] = 0;
+        }
         return (long)(uintptr_t)buf;
     }
     size_t got = 0;
@@ -327,6 +391,7 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
 static long vmia_sys_munmap(void *addr, size_t length) {
     if (length == 0 || ((uintptr_t)addr & 4095u) != 0) return -EINVAL;
     if (!addr) return 0;
+    int was_shm = 0;
     for (size_t i = 0; i < 32; ++i) {
         if (g_shm[i].addr == addr) {
             vmia_flush_one_shm(&g_shm[i]);
@@ -335,9 +400,34 @@ static long vmia_sys_munmap(void *addr, size_t length) {
             }
             g_shm[i].addr = NULL;
             g_shm[i].fd = -1;
+            was_shm = 1;
             break;
         }
     }
+    (void)was_shm;
+    size_t sz = (length + 4095u) & ~(size_t)4095u;
+    uintptr_t a = (uintptr_t)addr;
+    vmia_mm_lock();
+    /* Coalesce with adjacent freed regions when possible. */
+    for (size_t i = 0; i < g_mmap_free_count; ++i) {
+        if (g_mmap_free[i].addr + g_mmap_free[i].size == a) {
+            g_mmap_free[i].size += sz;
+            vmia_mm_unlock();
+            return 0;
+        }
+        if (a + sz == g_mmap_free[i].addr) {
+            g_mmap_free[i].addr = a;
+            g_mmap_free[i].size += sz;
+            vmia_mm_unlock();
+            return 0;
+        }
+    }
+    if (g_mmap_free_count < VMIA_MMAP_FREE_CAP) {
+        g_mmap_free[g_mmap_free_count].addr = a;
+        g_mmap_free[g_mmap_free_count].size = sz;
+        g_mmap_free_count++;
+    }
+    vmia_mm_unlock();
     return 0;
 }
 
@@ -585,6 +675,11 @@ off_t __lseek(int fd, off_t offset, int whence) {
     return (off_t)r;
 }
 __attribute__((__weak__, __alias__("__lseek"))) off_t lseek(int fd, off_t offset, int whence);
+
+long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5);
+long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return __vmia_musl_syscall(n, a0, a1, a2, a3, a4, a5);
+}
 
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {

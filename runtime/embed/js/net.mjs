@@ -15,11 +15,15 @@ const decoder = new TextDecoder();
 // `wake` steps the module.
 export function netImports(network, memory, wake) {
   if (network) network.wake = wake;
-  const bytes = (at, size) => new Uint8Array(memory(), at, size);
+  const bytes = (at, size) => new Uint8Array(memory(), at >>> 0, size >>> 0);
   const text = (at, size) => decoder.decode(bytes(at, size).slice());
   return {
     net_open: (id, url, urlSize, host, hostSize, port) =>
       network ? network.open(id, text(url, urlSize), text(host, hostSize), port) : -ENETUNREACH,
+    net_open_udp: (id, url, urlSize, host, hostSize, port) =>
+      network && typeof network.openUdp === 'function'
+        ? network.openUdp(id, text(url, urlSize), text(host, hostSize), port)
+        : -ENETUNREACH,
     net_send: (id, at, size) => (network ? network.send(id, bytes(at, size)) : -EPIPE),
     net_receive: (id, at, size, peek) => (network ? network.receive(id, bytes(at, size), peek !== 0) : 0),
     net_state: id => (network ? network.state(id) : 0),

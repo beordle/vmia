@@ -12,6 +12,7 @@
 #include "arch/aarch64/lift.h"
 #include "arch/ir/ir_cache.h"
 #include "arch/ir/wasm.h"
+#include "core/event/epoll.h"
 #include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
@@ -44,6 +45,8 @@
 #include "display/display_wasm.h"
 #include "display/gui.h"
 #include "display/wayland_kernel.h"
+#include "display/x11_kernel.h"
+#include "host/nommu/events.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/host_system.h"
 #include "host/nommu/mem_ops.h"
@@ -115,6 +118,7 @@ struct WasmA64Process {
     WasmSpace space;
     GuestFdTable files;
     KernelFiles kernel_files;
+    KernelEpollRegistry epolls;
     GuestSockets sockets;
     KernelFutexTable futexes;
     KernelProgram program;
@@ -146,6 +150,9 @@ static struct {
     int image_lazy;
     WasmStdio stdio;
     DisplayGui *display;
+    X11Kernel *x11;
+    HostDisplayCallbacks wl_cb;
+    HostDisplayCallbacks x11_cb;
     KernelSched sched;
     KernelInprocess inprocess;
     IrCache cache;
@@ -839,6 +846,8 @@ static MmSpace process_space(void *context, KernelProcess *process) {
 static void space_forked(void *context, KernelInprocessChild *child, KernelProcess *parent) {
     (void)context;
     WasmA64Process *self = child->host, *from = process_of(parent);
+    if (self->kernel_files.table == &self->files)
+        wasm_events_registry_init(&self->epolls, &self->files);
     self->space.brk_start = from->space.brk_start;
     self->space.brk = from->space.brk;
 }
@@ -1303,6 +1312,7 @@ static int wasm_a64_prepare_member_cb(void *host, unsigned index, uint32_t pid, 
         }
     }
     wasm_space_enable_64bit(&proc->space);
+    wasm_events_registry_init(&proc->epolls, &proc->files);
     h->procs[index] = proc;
     h->spaces[index] = wasm_space_view(&proc->space);
     h->ctxs[index] = (WasmA64RestoreCtx){.process = proc};
@@ -1310,6 +1320,7 @@ static int wasm_a64_prepare_member_cb(void *host, unsigned index, uint32_t pid, 
         .process = &proc->process,
         .memory = &h->spaces[index],
         .files = &proc->kernel_files,
+        .epolls = &proc->epolls,
         .host_cpu = &worker.cpu,
         .translator = &a64_isa_translator,
         .host_kinds = wasm_a64_host_kinds,
@@ -1462,6 +1473,48 @@ static const char *configure_egress(void) {
     return NULL;
 }
 
+static void a64_mux_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t t) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_pointer_motion) cb->on_pointer_motion(cb->ctx, win_id, x, y, t);
+}
+static void a64_mux_button(void *ctx, uint32_t win_id, uint32_t btn, uint32_t pressed, uint32_t t) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_pointer_button) cb->on_pointer_button(cb->ctx, win_id, btn, pressed, t);
+}
+static void a64_mux_axis(void *ctx, uint32_t win_id, uint32_t axis, double val, uint32_t t) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_pointer_axis) cb->on_pointer_axis(cb->ctx, win_id, axis, val, t);
+}
+static void a64_mux_leave(void *ctx, uint32_t win_id) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_pointer_leave) cb->on_pointer_leave(cb->ctx, win_id);
+}
+static void a64_mux_key(void *ctx, uint32_t win_id, uint32_t key, uint32_t pressed,
+                        uint32_t dep, uint32_t lat, uint32_t lck, uint32_t t) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_key) cb->on_key(cb->ctx, win_id, key, pressed, dep, lat, lck, t);
+}
+static void a64_mux_focus(void *ctx, uint32_t win_id, int focused) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_focus) cb->on_focus(cb->ctx, win_id, focused);
+}
+static void a64_mux_configure(void *ctx, uint32_t win_id, int32_t w, int32_t h, int max, int res) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_configure) cb->on_configure(cb->ctx, win_id, w, h, max, res);
+}
+static void a64_mux_close(void *ctx, uint32_t win_id) {
+    (void)ctx;
+    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
+    if (cb->on_close) cb->on_close(cb->ctx, win_id);
+}
+
 static const char *start_display(WasmA64Process *self, const char *gui) {
     static char why[160];
     RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
@@ -1471,19 +1524,52 @@ static const char *start_display(WasmA64Process *self, const char *gui) {
     worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
                                         debug_option("wayland") != NULL, why, sizeof(why));
     if (!worker.display) return why;
-    HostDisplayCallbacks callbacks;
-    display_gui_callbacks(worker.display, &callbacks);
-    wasm_display_attach(&callbacks);
+    display_gui_callbacks(worker.display, &worker.wl_cb);
+    KernelFiles *names = &self->kernel_files;
+    KernelPath path;
+    if (!kernel_path_resolve(names, KERNEL_AT_FDCWD, "/tmp/.X11-unix", KERNEL_PATH_ENTRY, &path)) {
+        (void)kernel_files_mkdir(&path, 01777, 0);
+        kernel_path_release(&path);
+    }
+    int xerr = 0;
+    X11Options xopt = {.debug = debug_option("x11") != NULL};
+    worker.x11 = x11_kernel_create(&worker.instance.instance, names, "/tmp/.X11-unix/X0", &hal, &xopt, &xerr);
+    if (worker.x11) x11_server_callbacks(x11_kernel_server(worker.x11), &worker.x11_cb);
+    HostDisplayCallbacks mux = {
+        .on_pointer_motion = a64_mux_motion,
+        .on_pointer_button = a64_mux_button,
+        .on_pointer_axis = a64_mux_axis,
+        .on_pointer_leave = a64_mux_leave,
+        .on_key = a64_mux_key,
+        .on_focus = a64_mux_focus,
+        .on_configure = a64_mux_configure,
+        .on_close = a64_mux_close,
+        .on_touch = worker.wl_cb.on_touch,
+        .ctx = worker.wl_cb.ctx,
+    };
+    wasm_display_attach(&mux);
     return NULL;
 }
 
 static int dispatch_display(int64_t *deadline) {
-    if (!worker.display) return 0;
-    int moved;
-    int wait_ms = display_gui_dispatch(worker.display, &moved);
-    if (wait_ms >= 0) {
-        int64_t due = kernel_clock_monotonic_ns() + (int64_t)wait_ms * 1000000;
-        if (*deadline < 0 || due < *deadline) *deadline = due;
+    int moved = 0;
+    if (worker.display) {
+        int wl_moved = 0;
+        int wait_ms = display_gui_dispatch(worker.display, &wl_moved);
+        if (wait_ms >= 0) {
+            int64_t due = kernel_clock_monotonic_ns() + (int64_t)wait_ms * 1000000;
+            if (*deadline < 0 || due < *deadline) *deadline = due;
+        }
+        moved |= wl_moved;
+    }
+    if (worker.x11) {
+        int x_moved = 0;
+        int xwait = x11_kernel_dispatch(worker.x11, &x_moved);
+        if (xwait >= 0) {
+            int64_t due = kernel_clock_monotonic_ns() + (int64_t)xwait * 1000000;
+            if (*deadline < 0 || due < *deadline) *deadline = due;
+        }
+        moved |= x_moved;
     }
     return moved;
 }
@@ -1539,6 +1625,7 @@ int instance_start(const RunSpec *spec) {
     kernel_wake_set_receiver(&worker.instance.wake, kernel_process_set_relay, &worker.inprocess.set);
 
     guest_fd_table_init(&self->files);
+    wasm_events_registry_init(&self->epolls, &self->files);
     const char *mount_err = mount_file_systems(self);
     if (mount_err) return fail(mount_err);
     if (spec->restore) {

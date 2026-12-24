@@ -100,10 +100,18 @@ int kernel_file_right_take(const KernelFilePlace *place, GuestFileDescription *d
     if (resource->kind == GUEST_FILE_SOCKET) {
         KernelObjectId id;
         int error = guest_socket_right_export(resource, &id);
-        if (error) return error;
-        *right = (KernelFileRight){.kind = KERNEL_FILE_RIGHT_SOCKET, .description = id};
-        *keep = 1;
-        return 0;
+        if (!error) {
+            *right = (KernelFileRight){.kind = KERNEL_FILE_RIGHT_SOCKET, .description = id};
+            *keep = 1;
+            return 0;
+        }
+        if (error == -LINUX_EOPNOTSUPP && instance && !instance->open_handle) {
+            guest_file_retain(description);
+            *right = (KernelFileRight){.kind = KERNEL_FILE_RIGHT_LOCAL_DESC, .hold = (int64_t)(uintptr_t)description};
+            *keep = 1;
+            return 0;
+        }
+        return error;
     }
     uint32_t dmabuf = kernel_gpu_dmabuf_resource(resource);
     if (dmabuf) {

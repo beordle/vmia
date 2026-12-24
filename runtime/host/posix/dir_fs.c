@@ -582,7 +582,10 @@ static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) 
     if (waits) block_begin(fs);
 #ifdef __linux__
     int fd = -1;
-    if (no_openat2 || dir_fs_broker) {
+    if (dir_fs_broker) {
+        if (dir_fs_broker->open_no_links) fd = dir_fs_broker->open_no_links(dir, path, flags);
+        else errno = ENOSYS;
+    } else if (no_openat2) {
         errno = ENOSYS;
     } else {
         struct {
@@ -651,6 +654,18 @@ static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint6
     int error = errno;
     if (error != ELOOP || (flags & O_NOFOLLOW)) return whole_failure(error);
     // A link: the last component, which the open follows, or one before it (core/ walks).
+    if (dir_fs_broker && dir_fs_broker->stat_whole && link) {
+        struct stat ignored;
+        size_t link_len = 0;
+        int rc = dir_fs_broker->stat_whole((int)dir.handle, path, 0, &ignored, sizeof(ignored), NULL, 0, NULL,
+                                           link->target, sizeof(link->target), &link_len);
+        if (rc == 1 && link_len < sizeof(link->target)) {
+            link->target[link_len] = 0;
+            link->length = link_len;
+            return KERNEL_FS_LINK;
+        }
+        return KERNEL_FS_WALK;
+    }
     int parent;
     const char *last;
     if (open_parent(fs, dir, path, &parent, &last)) return KERNEL_FS_WALK;
@@ -663,6 +678,30 @@ static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint6
 // a failure first.
 static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
                          KernelFsLink *link) {
+    if (dir_fs_broker && dir_fs_broker->stat_whole) {
+        struct stat status;
+        unsigned char owner_buf[KERNEL_OWNER_MAX];
+        size_t owner_len = 0, link_len = 0;
+        int rc = dir_fs_broker->stat_whole((int)dir.handle, path, nofollow, &status, sizeof(status),
+                                           owner_buf, sizeof(owner_buf), &owner_len,
+                                           link ? link->target : NULL, link ? sizeof(link->target) : 0, &link_len);
+        if (rc < 0) return whole_failure(errno);
+        if (rc == 1) {
+            if (!link || link_len >= sizeof(link->target)) return KERNEL_FS_WALK;
+            link->target[link_len] = 0;
+            link->length = link_len;
+            return KERNEL_FS_LINK;
+        }
+        host_stat_to_kernel(&status, out);
+        if (status.st_uid == getuid() && (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))) {
+            KernelOwner owner;
+            if (owner_len > 0 && !kernel_owner_decode(owner_buf, owner_len, &owner))
+                kernel_owner_apply(out, &owner);
+            else
+                kernel_owner_apply(out, NULL);
+        }
+        return 0;
+    }
     int parent;
     const char *last;
     int error = open_parent(opaque, dir, path, &parent, &last);

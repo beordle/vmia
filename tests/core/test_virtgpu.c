@@ -395,9 +395,9 @@ static void test_hotplug_and_snapshot(void) {
     CHECK_EQ(snapshot_get_u32(&reader), 1);
     CHECK_EQ(snapshot_get_u64(&reader), 0);
     uint32_t kind = snapshot_get_u32(&reader);
-    CHECK_EQ(kind, (uint32_t)KERNEL_SNAPSHOT_FILE_GPU);
+    CHECK_EQ(kind, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_GPU, 1));
     GuestFdResource retired = {0};
-    CHECK_EQ(kernel_gpu_snapshot_kind.restore(NULL, 0, &reader, &retired), 0);
+    CHECK_EQ(kernel_gpu_snapshot_kind.restore(NULL, 1, &reader, &retired), 0);
     free(buf.data);
     int rfd = guest_fd_add(&table, retired, 0);
     CHECK(rfd >= 0);

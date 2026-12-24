@@ -2309,7 +2309,8 @@ int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set) {
     return result;
 }
 
-void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping) {
+void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping,
+                                const KernelPidSleepCall *call) {
     KernelPidRecord *records = table->records->records;
     // The record stays in its slot while its thread lives: only the first look searches, and a
     // thread without one (KERNEL_PID_SLOTS) looks once.
@@ -2324,6 +2325,15 @@ void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t
         }
         *slot = index == used ? KERNEL_PID_SLOTS : probe((int32_t)tid, index, used);
         if (*slot == KERNEL_PID_SLOTS) return;
+    }
+    if (sleeping) {
+        KernelPidSleepCall *to = &table->records->sleep_call[*slot];
+        const KernelPidSleepCall none = {.number = -1};
+        if (!call) call = &none;
+        __atomic_store_n(&to->number, call->number, __ATOMIC_RELAXED);
+        for (int i = 0; i < 6; ++i) __atomic_store_n(&to->args[i], call->args[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&to->sp, call->sp, __ATOMIC_RELAXED);
+        __atomic_store_n(&to->pc, call->pc, __ATOMIC_RELAXED);
     }
     atomic_store_explicit(&records[*slot].sleeping, (uint32_t)sleeping, memory_order_release);
 }
@@ -4323,6 +4333,11 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
                                    atomic_load(&records->resident[process - records->records]),
                                .program = *program_of(records, process),
                                .threads = 1, .foreground = -1};
+        const KernelPidSleepCall *call = &records->sleep_call[task - records->records];
+        out->call.number = __atomic_load_n(&call->number, __ATOMIC_RELAXED);
+        for (int i = 0; i < 6; ++i) out->call.args[i] = __atomic_load_n(&call->args[i], __ATOMIC_RELAXED);
+        out->call.sp = __atomic_load_n(&call->sp, __ATOMIC_RELAXED);
+        out->call.pc = __atomic_load_n(&call->pc, __ATOMIC_RELAXED);
         for (unsigned index = 0; index < used_slots(records); ++index) {
             const KernelPidRecord *record = &records->records[index];
             if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == process->id)

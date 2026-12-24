@@ -149,12 +149,20 @@ void snapshot_close_record(SnapshotWriter *writer, size_t opened) {
     put_le(writer->buffer + opened - 4, writer->used - opened, 4);
 }
 
-void snapshot_section(SnapshotWriter *writer, uint32_t type, uint32_t flags, const void *data, size_t size) {
+void snapshot_section_header(SnapshotWriter *writer, uint32_t type, uint32_t flags, uint64_t size) {
     unsigned char header[16];
     put_le(header, type, 4);
     put_le(header + 4, flags, 4);
     put_le(header + 8, size, 8);
     emit(writer, header, sizeof(header));
+}
+
+void snapshot_section_chunk(SnapshotWriter *writer, const void *data, size_t size) {
+    emit(writer, data, size);
+}
+
+void snapshot_section(SnapshotWriter *writer, uint32_t type, uint32_t flags, const void *data, size_t size) {
+    snapshot_section_header(writer, type, flags, (uint64_t)size);
     emit(writer, data, size);
 }
 
@@ -846,7 +854,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
     const GuestFdResource *rw_file = NULL;
     unsigned char *clean_buf = NULL, *slide_buf = NULL;
     int rw_init_done = 0;
-    int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
+    int unreadable = !(access & GUEST_READ) && !memory->paged, opened = 0, error = 0;
     unsigned char *run_buf = NULL, *comp_buf = NULL;
     size_t run_cap_pages = save->compress_blocks ? (65536u / page) : 0;
     if (run_cap_pages) {
@@ -922,68 +930,73 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
             }
             uint64_t offset = !zero && origins ? origins[i] : 0;
             if (offset && (offset > image->size || page > image->size - offset)) offset = 0;
-            const void *contents = zero || offset ? NULL : guest_memory_data(memory, address);
+            const void *contents = NULL;
             if (!zero && !offset) {
                 if (unreadable && !opened) {
                     if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
                     opened = 1;
                 }
-                if (staging) {
-                    error = save->read_file_page(save->host, contents, staging, page);
-                    if (error) break;
-                    contents = staging;
-                }
-                if (rw_cache && !rw_init_done) {
-                    rw_init_done = 1;
-                    clean_buf = malloc(page);
-                    if (clean_buf && save->files &&
-                        !kernel_files_open(save->files, rw_cache->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &rw_desc)) {
-                        rw_file = guest_file_resource(rw_desc);
-                        if (rw_cache->slide_info_size && rw_cache->slide_info_size <= (64u << 20)) {
-                            GuestFileDescription *sdesc = NULL;
-                            if (!kernel_files_open(save->files, rw_cache->slide_info_path,
-                                                   KOPEN_RDONLY | KOPEN_NONBLOCK, &sdesc)) {
-                                const GuestFdResource *sf = guest_file_resource(sdesc);
-                                slide_buf = malloc((size_t)rw_cache->slide_info_size);
-                                size_t sdone = 0;
-                                while (slide_buf && sdone < (size_t)rw_cache->slide_info_size) {
-                                    int64_t g = sf->ops && sf->ops->pread
-                                                    ? sf->ops->pread(sf->metadata, slide_buf + sdone,
-                                                                     (size_t)rw_cache->slide_info_size - sdone,
-                                                                     (int64_t)(rw_cache->slide_info_offset + sdone))
-                                                    : -LINUX_EIO;
-                                    if (g <= 0) { free(slide_buf); slide_buf = NULL; break; }
-                                    sdone += (size_t)g;
+                contents = guest_memory_data(memory, address);
+                if (!contents) {
+                    zero = 1;
+                } else {
+                    if (staging) {
+                        error = save->read_file_page(save->host, contents, staging, page);
+                        if (error) break;
+                        contents = staging;
+                    }
+                    if (rw_cache && !rw_init_done) {
+                        rw_init_done = 1;
+                        clean_buf = malloc(page);
+                        if (clean_buf && save->files &&
+                            !kernel_files_open(save->files, rw_cache->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &rw_desc)) {
+                            rw_file = guest_file_resource(rw_desc);
+                            if (rw_cache->slide_info_size && rw_cache->slide_info_size <= (64u << 20)) {
+                                GuestFileDescription *sdesc = NULL;
+                                if (!kernel_files_open(save->files, rw_cache->slide_info_path,
+                                                       KOPEN_RDONLY | KOPEN_NONBLOCK, &sdesc)) {
+                                    const GuestFdResource *sf = guest_file_resource(sdesc);
+                                    slide_buf = malloc((size_t)rw_cache->slide_info_size);
+                                    size_t sdone = 0;
+                                    while (slide_buf && sdone < (size_t)rw_cache->slide_info_size) {
+                                        int64_t g = sf->ops && sf->ops->pread
+                                                        ? sf->ops->pread(sf->metadata, slide_buf + sdone,
+                                                                         (size_t)rw_cache->slide_info_size - sdone,
+                                                                         (int64_t)(rw_cache->slide_info_offset + sdone))
+                                                        : -LINUX_EIO;
+                                        if (g <= 0) { free(slide_buf); slide_buf = NULL; break; }
+                                        sdone += (size_t)g;
+                                    }
+                                    guest_file_release(sdesc);
                                 }
-                                guest_file_release(sdesc);
                             }
                         }
                     }
-                }
-                if (rw_cache && rw_file && clean_buf && (!rw_cache->slide_info_size || slide_buf)) {
-                    uint64_t pidx = (address - rw_cache->guest_start) / page;
-                    uint64_t foff = rw_cache->file_offset + pidx * page;
-                    size_t gdone = 0;
-                    while (gdone < page) {
-                        int64_t g = rw_file->ops && rw_file->ops->pread
-                                        ? rw_file->ops->pread(rw_file->metadata, clean_buf + gdone,
-                                                              page - gdone, (int64_t)(foff + gdone))
-                                        : -LINUX_EIO;
-                        if (g <= 0) break;
-                        gdone += (size_t)g;
-                    }
-                    if (gdone == page &&
-                        (!slide_buf ||
-                         save->darwin->rebase_page(clean_buf, page, (uint32_t)pidx, slide_buf,
-                                                     (size_t)rw_cache->slide_info_size, rw_cache->cache_first,
-                                                     (uintptr_t)rw_cache->cache_guest_base, rw_cache->cache_span,
-                                                     snapshot_identity_sign) == 0)) {
-                        zero = (memcmp(contents, clean_buf, page) == 0);
+                    if (rw_cache && rw_file && clean_buf && (!rw_cache->slide_info_size || slide_buf)) {
+                        uint64_t pidx = (address - rw_cache->guest_start) / page;
+                        uint64_t foff = rw_cache->file_offset + pidx * page;
+                        size_t gdone = 0;
+                        while (gdone < page) {
+                            int64_t g = rw_file->ops && rw_file->ops->pread
+                                            ? rw_file->ops->pread(rw_file->metadata, clean_buf + gdone,
+                                                                  page - gdone, (int64_t)(foff + gdone))
+                                            : -LINUX_EIO;
+                            if (g <= 0) break;
+                            gdone += (size_t)g;
+                        }
+                        if (gdone == page &&
+                            (!slide_buf ||
+                             save->darwin->rebase_page(clean_buf, page, (uint32_t)pidx, slide_buf,
+                                                         (size_t)rw_cache->slide_info_size, rw_cache->cache_first,
+                                                         (uintptr_t)rw_cache->cache_guest_base, rw_cache->cache_span,
+                                                         snapshot_identity_sign) == 0)) {
+                            zero = (memcmp(contents, clean_buf, page) == 0);
+                        } else {
+                            zero = 0;
+                        }
                     } else {
-                        zero = 0;
+                        zero = all_zero(contents, page);
                     }
-                } else {
-                    zero = all_zero(contents, page);
                 }
             }
             // Keep pack runs outside the optional cold blob. Lazy readers skip that blob
@@ -1295,7 +1308,7 @@ static void memory_plan_destroy(MemoryPlan *plan) {
 static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
     memset(plan, 0, sizeof(*plan));
     plan->tier_save = *save;
-    if (save->compress_blocks && !save->heat) {
+    if (save->compress_blocks && !save->heat && !save->stream_direct) {
         snapshot_heat_static_init(&plan->default_heat, save, &plan->default_policy);
         plan->tier_save.heat = &plan->default_policy;
     }
@@ -1352,11 +1365,41 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;
         }
-        if (tmpfs && kernel_tmpfs_supplied(tmpfs))
+        if (!stack && !tmpfs && (region.permissions & GUEST_SHARED) &&
+            kernel_object_valid(region.object) && memory->objects &&
+            !kernel_object_key(memory->objects, region.object, &obj_key) &&
+            obj_key.kind == KERNEL_OBJECT_TMPFS_NODE && (obj_key.key[0] >> 48) == 0xfffeU) {
+            // Virtio-GPU GEM/dma-buf backing (core/gpu/virtgpu.c BACKING_IDENTITY):
+            // preserve res_id + offset so restore can live-rebind it to the target GPU's resource
+            // backing (or gracefully fall back to private memory on headless hosts).
+            PlannedRegion item = {
+                .region = region,
+                .kind = REGION_GPU_BACKING,
+                .stack = 0,
+                .has_pages = 1,
+                .ino = obj_key.key[0] & 0xffffffffULL,
+            };
+            int err = memory_plan_push(plan, &item);
+            if (err) return FAIL(save, err, "out of memory planning snapshot regions");
+            continue;
+        }
+        if (tmpfs && kernel_tmpfs_supplied(tmpfs)) {
+            if (!(region.permissions & GUEST_SHARED)) {
+                // Private mapping of a runtime-supplied library (e.g. /usr/lib/vmia/libGLESv2.so):
+                // save its pages as private memory so GPU-accelerated processes can snapshot cleanly.
+                region.permissions |= GUEST_ANONYMOUS;
+                region.object = (KernelObjectId){0};
+                PlannedRegion item = {.region = region, .kind = REGION_MEMORY, .stack = (uint8_t)stack,
+                                      .has_pages = 1};
+                int err = memory_plan_push(plan, &item);
+                if (err) return FAIL(save, err, "out of memory planning snapshot regions");
+                continue;
+            }
             return FAIL(save, -LINUX_ENOTSUP,
                         "a mapping at 0x%llx is of a file of %s, which the runtime supplies with the GPU and a "
                         "snapshot does not hold",
                         (unsigned long long)region.start.value, kernel_tmpfs_name(tmpfs));
+        }
         if (tmpfs) {
             PlannedRegion item = {.region = region, .kind = REGION_TMPFS_FILE, .stack = (uint8_t)stack,
                                   .tmpfs = tmpfs, .ino = ino};
@@ -1507,6 +1550,40 @@ static int put_darwin_backings(KernelSnapshotSave *save, SnapshotWriter *out) {
     return error;
 }
 
+
+static int put_private_tmpfs_dirty_pages(KernelSnapshotSave *save, SnapshotWriter *out, const PlannedRegion *item) {
+    GuestRegion region = item->region;
+    unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    if (!access) return 0;
+    const MmSpace *space = save->memory;
+    const GuestMemory *memory = space->memory;
+    size_t page = memory->page_size;
+    unsigned char *file_buf = malloc(page);
+    if (!file_buf) return -LINUX_ENOMEM;
+    int unreadable = !(access & GUEST_READ) && !memory->paged, opened = 0, error = 0;
+    if (unreadable && space->host->protect) {
+        error = space->host->protect(space, region.start.value, region.size, access | GUEST_READ);
+        if (!error) opened = 1;
+    }
+    for (uint64_t off = 0; off < region.size && !error; off += page) {
+        uint64_t addr = region.start.value + off;
+        const void *contents = guest_memory_data(memory, addr);
+        if (!contents) continue;
+        error = kernel_tmpfs_node_read(item->tmpfs, item->ino, region.offset + off, file_buf, page);
+        if (error) break;
+        if (memcmp(contents, file_buf, page) != 0) {
+            snapshot_begin(out, SNAPSHOT_PAGES, 0);
+            snapshot_put_u64(out, addr);
+            snapshot_put_bytes(out, contents, page);
+            snapshot_end(out);
+            if (out->error) error = out->error;
+        }
+    }
+    if (opened) space->host->protect(space, region.start.value, region.size, access);
+    free(file_buf);
+    return error;
+}
+
 static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, const MemoryPlan *plan,
                               SaveBaseRefTable *base_refs_ptr) {
     const KernelSnapshotSave *tier_save = &plan->tier_save;
@@ -1542,6 +1619,11 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
             snapshot_put_u32(out, region.object.generation);
             snapshot_put_u64(out, region.offset);
             break;
+        case REGION_GPU_BACKING:
+            snapshot_put_u8(out, REGION_GPU_BACKING);
+            snapshot_put_u32(out, (uint32_t)item->ino);
+            snapshot_put_u64(out, region.offset);
+            break;
         case REGION_TMPFS_FILE:
             snapshot_put_u8(out, REGION_TMPFS_FILE);
             snapshot_put_string(out, kernel_tmpfs_name(item->tmpfs));
@@ -1562,11 +1644,17 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
             break;
         }
         snapshot_end(out);
+        if (item->kind == REGION_TMPFS_FILE && !(region.permissions & GUEST_SHARED)) {
+            int error = put_private_tmpfs_dirty_pages(save, out, item);
+            if (error) return FAIL(save, error, "cannot read private tmpfs mapping at 0x%llx",
+                                   (unsigned long long)region.start.value);
+        }
         if (item->has_pages && !tier_save->heat) {
             int error = put_pages_tier_delta(save, out, out, region, -1, NULL, base_refs_ptr,
                                              item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
-            if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx",
-                                   (unsigned long long)region.start.value);
+            if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx (size=0x%llx perm=0x%x err=%d out=%d)",
+                                   (unsigned long long)region.start.value, (unsigned long long)region.size,
+                                   region.permissions, error, out->error);
         }
     }
     return 0;
@@ -1583,13 +1671,116 @@ static int overlaps_hot_range(const SnapshotStaticHeat *heat, GuestRegion region
     return 0;
 }
 
+typedef struct {
+    const GuestMemory *memory;
+    SnapshotColdPoolInternFn intern;
+    void *intern_ctx;
+    LazyTocEntry *entries;
+    size_t count, cap;
+    unsigned char *sec;
+    size_t sec_used, sec_cap;
+    uint64_t sec_need;
+    size_t skip_header;
+} StreamingColdCollector;
+
+static int streaming_cold_emit(void *ctx, const void *data, size_t size) {
+    StreamingColdCollector *c = ctx;
+    const unsigned char *p = data;
+    if (c->skip_header > 0 && size > 0) {
+        size_t take = size < c->skip_header ? size : c->skip_header;
+        p += take;
+        size -= take;
+        c->skip_header -= take;
+    }
+    while (size > 0) {
+        if (c->sec_need == 0) {
+            size_t want = 16 - c->sec_used;
+            size_t take = size < want ? size : want;
+            if (c->sec_cap < 16) {
+                unsigned char *ns = realloc(c->sec, 65536 + 64);
+                if (!ns) return -LINUX_ENOMEM;
+                c->sec = ns;
+                c->sec_cap = 65536 + 64;
+            }
+            memcpy(c->sec + c->sec_used, p, take);
+            c->sec_used += take;
+            p += take;
+            size -= take;
+            if (c->sec_used == 16) {
+                uint64_t len = read_le64(c->sec + 8);
+                if (len > (UINT64_C(64) << 20)) return -LINUX_EINVAL;
+                c->sec_need = 16 + len;
+                if (c->sec_need > c->sec_cap) {
+                    size_t ncap = (size_t)c->sec_need;
+                    unsigned char *ns = realloc(c->sec, ncap);
+                    if (!ns) return -LINUX_ENOMEM;
+                    c->sec = ns;
+                    c->sec_cap = ncap;
+                }
+            }
+            continue;
+        }
+        size_t want = (size_t)(c->sec_need - c->sec_used);
+        size_t take = size < want ? size : want;
+        memcpy(c->sec + c->sec_used, p, take);
+        c->sec_used += take;
+        p += take;
+        size -= take;
+        if (c->sec_used == c->sec_need) {
+            uint32_t type = read_le32(c->sec);
+            uint64_t len = c->sec_need - 16;
+            const unsigned char *body = c->sec + 16;
+            if ((type == SNAPSHOT_PAGES_COMPRESSED && len >= 16) || (type == SNAPSHOT_PAGES && len >= 8)) {
+                if (c->count == c->cap) {
+                    size_t ncap = c->cap ? c->cap * 2 : 64;
+                    LazyTocEntry *grown = realloc(c->entries, ncap * sizeof(*grown));
+                    if (!grown) return -LINUX_ENOMEM;
+                    c->entries = grown;
+                    c->cap = ncap;
+                }
+                LazyTocEntry e = {0};
+                e.start = read_le64(body);
+                e.shared = (uint8_t)region_is_shared_for_addr(c->memory, e.start);
+                const unsigned char *payload;
+                if (type == SNAPSHOT_PAGES_COMPRESSED) {
+                    e.raw_len = read_le32(body + 8);
+                    e.codec = body[12];
+                    e.comp_len = (uint32_t)(len - 16);
+                    payload = body + 16;
+                } else {
+                    e.raw_len = (uint32_t)(len - 8);
+                    e.comp_len = e.raw_len;
+                    e.codec = SNAPSHOT_LAZY_CODEC_RAW;
+                    payload = body + 8;
+                }
+                uint64_t pool_off = 0;
+                int err = c->intern(c->intern_ctx, payload, e.comp_len, &pool_off);
+                if (err) return err;
+                e.rel_off = pool_off;
+                c->entries[c->count++] = e;
+            }
+            c->sec_used = 0;
+            c->sec_need = 0;
+        }
+    }
+    return 0;
+}
+
 static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, MemoryPlan *plan,
                             SaveBaseRefTable *base_refs_ptr) {
     KernelSnapshotSave *tier_save = &plan->tier_save;
     if (!tier_save->heat) return 0;
+    int direct_pool = (save->cold_pool_intern != NULL && !base_refs_ptr);
     SnapshotBuffer cold_buf = {0};
+    StreamingColdCollector stream_cold = {
+        .memory = save->memory->memory,
+        .intern = save->cold_pool_intern,
+        .intern_ctx = save->cold_pool_context,
+        .skip_header = 16,
+    };
     SnapshotWriter cold_writer;
-    snapshot_writer_init(&cold_writer, snapshot_collect, &cold_buf);
+    if (direct_pool) snapshot_writer_init(&cold_writer, streaming_cold_emit, &stream_cold);
+    else snapshot_writer_init(&cold_writer, snapshot_collect, &cold_buf);
     int error = 0;
     // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle) at head, Tier 1 & 2 in SNAPSHOT_COLD_BLOB at tail.
     for (int tier = 0; tier <= 2; ++tier) {
@@ -1614,8 +1805,9 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
             error = put_pages_tier_delta(tier_save, dst, out, item->region, filter, &tier_pages, base_refs_ptr,
                                          item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) {
-                FAIL(save, error, "cannot read guest memory at 0x%llx",
-                     (unsigned long long)item->region.start.value);
+                FAIL(save, error, "cannot read guest memory at 0x%llx (size=0x%llx perm=0x%x tier=%d err=%d out=%d cold=%d)",
+                     (unsigned long long)item->region.start.value, (unsigned long long)item->region.size,
+                     item->region.permissions, tier, error, out->error, cold_writer.error);
                 goto done;
             }
         }
@@ -1626,10 +1818,31 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
             snapshot_end(out);
         }
     }
-    if (!error && cold_buf.size) error = emit_lazy_toc_and_cold(save, out, &cold_buf);
+    if (!error) {
+        if (direct_pool) {
+            if (stream_cold.count > 0) {
+                snapshot_begin(out, SNAPSHOT_LAZY_TOC, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+                snapshot_put_u32(out, (uint32_t)stream_cold.count);
+                for (size_t i = 0; i < stream_cold.count; ++i) {
+                    snapshot_put_u64(out, stream_cold.entries[i].start);
+                    snapshot_put_u32(out, stream_cold.entries[i].raw_len);
+                    snapshot_put_u32(out, stream_cold.entries[i].comp_len);
+                    snapshot_put_u64(out, stream_cold.entries[i].rel_off);
+                    snapshot_put_u8(out, stream_cold.entries[i].codec);
+                    snapshot_put_u8(out, stream_cold.entries[i].shared);
+                }
+                snapshot_end(out);
+                error = out->error;
+            }
+        } else if (cold_buf.size) {
+            error = emit_lazy_toc_and_cold(save, out, &cold_buf);
+        }
+    }
 done:
     snapshot_writer_release(&cold_writer);
     free(cold_buf.data);
+    free(stream_cold.entries);
+    free(stream_cold.sec);
     return error;
 }
 
@@ -1906,6 +2119,9 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     // Reopening a core pipe or PTY by path cannot reconstruct its queue/termios, even when devfs/tmpfs names it.
     int of_tmpfs = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags);
     const KernelTmpFs *named = of_tmpfs ? kernel_snapshot_tmpfs_named(save->files, tmpfs) : NULL;
+    // A descriptor of the GPU's drivers is refused: reopening it by its path on restore did not
+    // give the restored process its descriptor back (check H), so a snapshot does not hold one.
+    // dlopen keeps only the mapping, which the memory plan holds as private memory.
     if (named && kernel_tmpfs_supplied(named)) {
         snapshot_cancel(out);
         return FAIL(save, -LINUX_ENOTSUP,
@@ -2441,8 +2657,9 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     char name[KERNEL_TMPFS_MOUNT_NAME];
     snapshot_get_string(in, name, sizeof(name));
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
-    if (in->error || kind != REGION_TMPFS_FILE || !(region.permissions & GUEST_SHARED) || offset > UINT64_MAX - region.size)
+    if (in->error || kind != REGION_TMPFS_FILE || offset > UINT64_MAX - region.size)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot is damaged");
+    int shared = (region.permissions & GUEST_SHARED) != 0;
     KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot maps a file of the tmpfs %s, which is not mounted here", name);
     MmSource source = {.writable = 1};
@@ -2455,7 +2672,8 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     region.offset = offset;
     if (memory->objects && (error = kernel_object_get(memory->objects, &source.object, &region.object)))
         return FAIL(restore, error, "cannot keep the tmpfs file the snapshot maps");
-    error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, MM_SHARED, &source, offset);
+    error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE,
+                             shared ? MM_SHARED : 0, &source, offset);
     if (!error) error = mm_record_map_object(memory, region.start.value, region.size, region.permissions, region.object,
                                              region.offset);
     if (error) {
@@ -2732,6 +2950,47 @@ static int restore_darwin_backing_region(KernelSnapshotRestore *restore, Restore
     return 0;
 }
 
+static int restore_gpu_backing_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
+                                      GuestRegion region) {
+    uint32_t res_id = snapshot_get_u32(in);
+    uint64_t offset = snapshot_get_u64(in);
+    const MmSpace *space = restore->memory;
+    GuestMemory *memory = space->memory;
+    if (in->error || !res_id || offset % memory->page_size || offset > UINT64_MAX - region.size)
+        return FAIL(restore, -LINUX_EINVAL, "a GPU backing mapping in the snapshot is damaged");
+    int error = 0;
+    KernelGpu *gpu = (restore->process && restore->process->instance &&
+                      kernel_gpu_online(restore->process->instance->gpu))
+                         ? restore->process->instance->gpu : NULL;
+    int64_t handle = -1;
+    if (gpu && kernel_gpu_restore_backing(gpu, res_id, offset + region.size, &handle) == 0 && handle >= 0) {
+        MmSource source = {
+            .host_file = handle,
+            .writable = 1,
+            .length = offset + region.size,
+            .object = kernel_object_tmpfs_key((UINT64_C(0xfffe) << 48) | res_id),
+        };
+        region.offset = offset;
+        if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
+        if (!error)
+            error = space->host->map(space, region.start.value, region.size,
+                                     mm_host_access(region.permissions), MM_SHARED, &source, offset);
+        if (!error)
+            error = mm_record_map_object(memory, region.start.value, region.size, region.permissions,
+                                         region.object, offset);
+    } else {
+        region.permissions = (region.permissions & ~GUEST_SHARED) | GUEST_ANONYMOUS;
+        region.object = (KernelObjectId){0, 0};
+        error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, 0, NULL, 0);
+        if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
+    }
+    if (error) return FAIL(restore, error, "cannot restore GPU backing mapping at 0x%llx", (unsigned long long)region.start.value);
+    if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
+        return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
 static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     GuestRegion region = {0};
@@ -2764,6 +3023,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
     if (!stack && kind == REGION_RW_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 1);
     if (!stack && kind == REGION_DARWIN_BACKING) return restore_darwin_backing_region(restore, state, in, region);
+    if (!stack && kind == REGION_GPU_BACKING) return restore_gpu_backing_region(restore, state, in, region);
     if (!stack && kind == REGION_SYSV_SHM) return restore_sysv_region(restore, state, region);
     if (!stack && kind != REGION_MEMORY) return restore_object_region(restore, state, in, region, kind);
     // Filled read-write first (unless PROT_NONE guard reservation, which stays unbacked);
@@ -2939,7 +3199,9 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
             if (!buf) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
             int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
                           ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
-                          : -LINUX_ENOTSUP;
+                          : (codec == SNAPSHOT_LAZY_CODEC_ZSTD)
+                                ? snapshot_zstd_decompress(comp, comp_len, buf, raw_len)
+                                : -LINUX_ENOTSUP;
             if (!err && (err = open_inaccessible(restore, region, start, raw_len))) {
                 free(buf);
                 return err;
@@ -3780,6 +4042,8 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     if (!err && codec != SNAPSHOT_LAZY_CODEC_RAW) {
         if (codec == SNAPSHOT_LAZY_CODEC_LZ4)
             err = snapshot_lz4_decompress(raw, (size_t)stored_length, buf, (size_t)length);
+        else if (codec == SNAPSHOT_LAZY_CODEC_ZSTD)
+            err = snapshot_zstd_decompress(raw, (size_t)stored_length, buf, (size_t)length);
         else
             err = -LINUX_ENOTSUP;
     }
@@ -3796,6 +4060,17 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     if (buf != raw) free(buf);
     free(raw);
     return err ? FAIL(restore, err, "cannot materialize referenced page at 0x%llx", (unsigned long long)start) : 0;
+}
+
+static int root_image_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    const KernelImageFs *image = ctx;
+    if (!image || offset > image->source.size || length > image->source.size - offset) return -LINUX_EINVAL;
+    if (!length) return 0;
+    if (image->source.bytes) {
+        memcpy(out, image->source.bytes + offset, length);
+        return 0;
+    }
+    return image->source.read ? image->source.read(image->source.context, offset, out, length) : -LINUX_ENODEV;
 }
 
 static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
@@ -3822,6 +4097,147 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
     if (in->error) {
         free(entries);
         return FAIL(restore, in->error, "damaged lazy TOC");
+    }
+    if (version == 1) {
+        const SnapshotSession *sess = restore->session;
+        const KernelImageFs *root_image =
+            (restore->process && restore->process->instance) ? restore->process->instance->root_image : NULL;
+        int need_pool = 0, need_pack = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].codec == SNAPSHOT_LAZY_CODEC_PACK) need_pack = 1;
+            else need_pool = 1;
+        }
+        if (need_pool && (!sess || !sess->cold_pool_size)) {
+            free(entries);
+            return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 requires session cold pool");
+        }
+        if (need_pack && !root_image) {
+            free(entries);
+            return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack reference requires mounted root image");
+        }
+        if (restore->lazy) {
+            int pack_src_idx = -1;
+            if (need_pack) {
+                SnapshotSource pack_src = {
+                    .size = root_image->source.size,
+                    .read = root_image_source_read,
+                    .context = (void *)root_image,
+                };
+                pack_src_idx = snapshot_lazy_add_base(restore->lazy, "rootfs.pack", "", &pack_src, NULL, NULL);
+                if (pack_src_idx < 0) {
+                    free(entries);
+                    return FAIL(restore, pack_src_idx, "cannot register root image source for lazy restore");
+                }
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const LazyTocEntry *e = &entries[i];
+                int err;
+                if (e->codec == SNAPSHOT_LAZY_CODEC_PACK) {
+                    if (e->rel_off > root_image->source.size || e->raw_len > root_image->source.size - e->rel_off) {
+                        free(entries);
+                        return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack entry out of root image bounds");
+                    }
+                    err = snapshot_lazy_add_from(restore->lazy, (uint8_t)pack_src_idx, e->start, e->raw_len,
+                                                 e->rel_off, e->raw_len, SNAPSHOT_LAZY_CODEC_RAW, e->shared, NULL);
+                } else {
+                    if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                        free(entries);
+                        return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                    }
+                    err = snapshot_lazy_add(restore->lazy, e->start, e->raw_len, sess->cold_pool_offset + e->rel_off,
+                                            e->comp_len, e->codec, e->shared, NULL);
+                }
+                if (err) {
+                    uint64_t bad_start = e->start;
+                    free(entries);
+                    return FAIL(restore, err, "cannot register lazy TOC v1 memory at 0x%llx",
+                                (unsigned long long)bad_start);
+                }
+            }
+            free(entries);
+            return 0;
+        }
+        unsigned char *comp_buf = NULL, *raw_buf = NULL;
+        size_t comp_cap = 0, raw_cap = 0;
+        int err = 0;
+        for (uint32_t i = 0; i < count && !err; ++i) {
+            const LazyTocEntry *e = &entries[i];
+            int wipe = 0, found = 0;
+            for (size_t r = 0; r < state->region_count; ++r) {
+                if (region_holds(state->regions[r], e->start, e->raw_len)) {
+                    wipe = (state->regions[r].permissions & GUEST_WIPEONFORK) != 0;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 memory at 0x%llx outside mappings",
+                           (unsigned long long)e->start);
+                break;
+            }
+            if (wipe) continue;
+            if (e->codec == SNAPSHOT_LAZY_CODEC_PACK) {
+                if (e->rel_off > root_image->source.size || e->raw_len > root_image->source.size - e->rel_off) {
+                    err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack entry out of root image bounds");
+                    break;
+                }
+                if (e->raw_len > raw_cap) {
+                    unsigned char *g = realloc(raw_buf, e->raw_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    raw_buf = g; raw_cap = e->raw_len;
+                }
+                err = root_image_source_read((void *)root_image, e->rel_off, e->raw_len, raw_buf);
+                if (err) { err = FAIL(restore, err, "cannot read root image pack chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, raw_buf, e->raw_len);
+                continue;
+            }
+            if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                break;
+            }
+            const unsigned char *src_ptr = NULL;
+            if (sess->cold_pool_data) {
+                src_ptr = sess->cold_pool_data + e->rel_off;
+            } else if (sess->cold_pool_source && sess->cold_pool_source->read) {
+                if (e->comp_len > comp_cap) {
+                    unsigned char *g = realloc(comp_buf, e->comp_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    comp_buf = g; comp_cap = e->comp_len;
+                }
+                err = sess->cold_pool_source->read(sess->cold_pool_source->context,
+                                                   sess->cold_pool_offset + e->rel_off, e->comp_len, comp_buf);
+                if (err) { err = FAIL(restore, err, "cannot read cold pool chunk"); break; }
+                src_ptr = comp_buf;
+            } else {
+                err = FAIL(restore, -LINUX_EINVAL, "no cold pool data source");
+                break;
+            }
+            if (e->codec == SNAPSHOT_LAZY_CODEC_RAW) {
+                if (e->comp_len != e->raw_len) { err = FAIL(restore, -LINUX_EINVAL, "bad raw cold chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, src_ptr, e->raw_len);
+            } else if (e->codec == SNAPSHOT_LAZY_CODEC_LZ4 || e->codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
+                if (e->raw_len > raw_cap) {
+                    unsigned char *g = realloc(raw_buf, e->raw_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    raw_buf = g; raw_cap = e->raw_len;
+                }
+                err = (e->codec == SNAPSHOT_LAZY_CODEC_LZ4)
+                          ? snapshot_lz4_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len)
+                          : snapshot_zstd_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len);
+                if (err) { err = FAIL(restore, err, "cannot decompress cold pool chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, raw_buf, e->raw_len);
+            } else {
+                err = FAIL(restore, -LINUX_ENOTSUP, "unsupported cold pool codec %u", e->codec);
+                break;
+            }
+        }
+        free(comp_buf);
+        free(raw_buf);
+        free(entries);
+        return err;
     }
     state->lazy_toc = entries;
     state->lazy_toc_count = count;
@@ -3893,6 +4309,10 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
                 const void *comp = snapshot_get_view(in, stored_len);
                 if (in->error) { error = in->error; break; }
                 error = snapshot_lz4_decompress(comp, stored_len, view + offset, raw_len);
+            } else if (codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
+                const void *comp = snapshot_get_view(in, stored_len);
+                if (in->error) { error = in->error; break; }
+                error = snapshot_zstd_decompress(comp, stored_len, view + offset, raw_len);
             } else {
                 error = -LINUX_ENOTSUP;
             }
@@ -3965,7 +4385,7 @@ static const struct {
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
     {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
-    {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
+    {SNAPSHOT_LAZY_TOC, 1, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
     {SNAPSHOT_DARWIN_PROCESS, 5, "darwin process", restore_darwin_process},
     {SNAPSHOT_DARWIN_CHANNELS, 2, "darwin channels", restore_darwin_channels},

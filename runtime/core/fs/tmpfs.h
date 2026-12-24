@@ -397,5 +397,6 @@ int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t
 // does for an open file.
 int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_t *handle, uint64_t *capacity,
                              uint64_t *identity);
+int kernel_tmpfs_node_read(KernelTmpFs *fs, uint64_t ino, uint64_t offset, void *dst, size_t size);
 
 #endif

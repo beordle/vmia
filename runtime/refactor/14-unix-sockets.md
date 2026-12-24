@@ -460,6 +460,63 @@ describes how those results reach epoll waiters.
 | wait / wake | `FUTEX_WAIT`/`FUTEX_WAKE` on the doorbell's `ring` (a shared futex) | a named auto-reset event per process (`elfrun-wake-<pid>`); the relay is its only waiter; `wake` opens it once per process and keeps the handle | `os_sync_wait_on_address`/`os_sync_wake_by_address_all`, shared, on the doorbell (`host/darwin/instance_shared.c`, macOS 14.4) |
 | thread | `pthread`, every signal blocked | `CreateThread` | |
 
+### 7.1 Direct sleeps: one wake-up, not two
+
+The relay costs every cross-process wake-up a second host wake-up: the notifier wakes the relay,
+and the relay wakes the sleeper. A Windows program under Wine pays it twice per call to the Wine
+server (a request down a pipe to the server's `epoll_wait`, a reply up another to the caller's
+`read`), and makes thousands of such calls a second. So a guest thread that parks for points of
+the instance's (core/event/park.c, `direct`) sleeps where the notifier wakes it itself:
+
+- **Slots.** Each doorbell has `KERNEL_WAKE_DIRECT` (4) slots (`KernelWakeDirect`): `key`, `seq`,
+  `sleeping`. A key names a point by its offset in the instance's memory plus 1 (the memory is laid
+  out alike in every process, `kernel_wake_set_shared`); `KERNEL_WAKE_DIRECT_ANY` is any point.
+- **The sleeper** (`kernel_wake_direct_wait`): a park whose queues are watches' queues of one point
+  (a blocking `read` or `write` of a pipe, a `recv` of a socket), and maybe queues of its own
+  process, claims a free slot with that point's key; one on several points (`epoll_wait`, `poll`,
+  `select`) claims one with ANY. Not a park that also waits for host resources (`wait_native` with
+  natives), a word (futex), or that runs on a scheduler (M:1, M:N). It sets its blocker's wake
+  callback to wake the slot, and sleeps on `seq` through the host's `wait_ns` (Linux: a shared
+  `FUTEX_WAIT` through the thread's host call). A kick of the thread (a signal's, a freeze's, the
+  engine's for a safe point) ends that futex wait with `EINTR`, `wait_ns` says so, and the direct
+  wait ends with it, as a kick ends `kernel_blocker_wait_interruptible`'s: the thread goes back
+  through its call's return and the call parks again, instead of sleeping on until the slot's
+  4 ms are up. Whatever else ends a park (a notification from its own process, the relay's,
+  `kernel_task_interrupt`) signals the blocker, whose callback wakes the slot.
+- **The notifier** (`kernel_wake_notify`), for each watcher of another process: a slot of that
+  doorbell with the point's key, else one with ANY, is taken with a compare-and-swap to
+  `KERNEL_WAKE_DIRECT_TAKEN` and the point's key; `seq` is bumped and, if the sleeper sleeps, the
+  host wakes it (`FUTEX_WAKE` on `seq`). The doorbell does not ring: the relay's part for that
+  point is handed to the sleeper. Without a slot to take it rings, as before.
+- **The handover.** The sleeper gives its slot back (an exchange to 0) and, if a notifier took it,
+  does what the relay's pass would have done for that point (`notify_local`): every queue of the
+  point in its process hears of it, its own blocker's among them, and another thread's that sleeps
+  on its blocker. Its park then ends, or it claims a slot again (a notification for the other
+  direction of its pipe, or for another thread's point, does not end its wait).
+- **The taker owns the ring's work.** A ring brings the relay's whole pass (`relay_pass`), not only
+  the point's fan-out, so whoever takes a hand-off owns the rest of it: the signals and remote
+  requests queued for the process have rings of their own (`kernel_wake_ring_pid`), never a point;
+  the scheduler's notice has no direct sleeps; and the instance's service (the sampling of the
+  host descriptors each process holds, `kernel_host_ready_sample`, section 7 of 07-instance.md),
+  whose timer is the relay's own sleep and whose arming rings, is asked for by notifications of
+  its point, `events->host_requests` (an `epoll_ctl` of a host descriptor, a process's end). A
+  sleeper that takes one of those rings its own doorbell, so that the relay samples. Before this,
+  the sleeper did only the point's fan-out, which no queue listens to: a child's `epoll_wait` on a
+  host pipe that only its parent still held timed out while the parent polled two of the child's
+  pipes with a 2 ms timeout (`pipe_wake host-service`, check L). The hand-off is not refused for
+  that point: such notifications are rare, and the taker's ring costs the same as the notifier's.
+- **A slot is held 4 ms at most** (`DIRECT_SPAN_NS`); the rest of a longer wait is the blocker's,
+  as before, so threads that sleep for long do not keep the slots from the ones in a round trip.
+  The callback's context lives in the process's `KernelWake` (`direct_sleeps`), not on the
+  sleeper's stack: a signaler may call it just after the sleeper took it off its blocker.
+- **Hosts.** A host says it can (`KernelWakeHost.direct`): Linux. Windows' `wake` sets a process's
+  event, not a word, and macOS has not been run with it, so both keep the relay.
+
+`--debug syscall-stats` (tracing.md) prints, with each thread's line, its doorbell's rings,
+fan-outs and direct wake-ups. On Bambu Connect under Wine (AMD EPYC 9754 build machine) the Wine
+server's process took about 70% of its cross-process notifications directly; the rest came while
+it was busy, not sleeping, and rang as before.
+
 A guest thread blocked in `recv`, `send`, `accept` or `connect` sleeps on its
 `KernelThreadBlocker` with the process locks dropped (`kernel_blocker_wait_interruptible`,
 `EINTR` for a signal, `SO_RCVTIMEO`/`SO_SNDTIMEO` as deadlines): one host primitive serves all
@@ -588,6 +645,15 @@ ends are both held, path bindings.
   `O_DIRECT` 的 `EINVAL`），以及 `F_SETFL` 之后的结果（`O_ASYNC` 不设上）和 `O_DIRECT` 的
   `EINVAL`。`tests/linux/smoke.c` 的 `async-none`：eventfd、epoll 文件和 `/proc/self/status`
   上 `F_SETFL(O_ASYNC)` 不设上，`FIOASYNC` 设它为 `ENOTTY`。
+- `tests/linux/pipe_wake.c` (check L, natively and under the shadow engine): direct sleeps (7.1)
+  and what must hold whoever wakes the sleeper: nine threads of one process each sleeping for its
+  own pipe (more than the slots), epoll and poll over pipes of six writers, a signal that ends a
+  sleep with `EINTR` and one that restarts it (`SA_RESTART`), `poll` and `epoll_wait` timeouts, a
+  writer later than a slot is held, two readers of one pipe, `SIGSTOP`/`SIGCONT` and `SIGKILL` of
+  a sleeper; `host-service`, with stdin a host pipe written half a second later, a child's
+  `epoll_wait` on it while only the parent holds it and polls in a direct sleep (the taker's ring,
+  7.1); `rt` times round trips (the server in `read`, `epoll_wait`, `poll`, or `epoll_wait`
+  with a TCP socket among its pipes). There is no assertion on the time: it is printed.
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
@@ -604,9 +670,15 @@ ends are both held, path bindings.
 Performance (`tests/linux/unix.c pingpong 20000`, a socketpair stream between two processes,
 1-byte round trips, then 64 KiB writes; x86-64 Linux host): native Linux 3.6 µs per round trip
 and 13.5 GB/s; the Linux worker 33 µs and 3.1 GB/s with the shadow engine, 44 µs and 2.8 GB/s
-with AOT. A round trip is two cross-process wake-ups, each a doorbell ring, a futex wake of the
+with AOT. A round trip was two cross-process wake-ups, each a doorbell ring, a futex wake of the
 relay thread and a local queue wake: two more thread hops than Linux's direct wake-up of the
-sleeper.
+sleeper. Since 7.1 a sleeper is woken directly. Interleaved runs in a container (Intel Xeon
+@ 2.30GHz, 4 vCPU, a slow host wake-up): `unix pingpong 5000` native 20.5 µs, before 47.7 µs (2.3
+times), after 28.1 µs (1.4 times); `tests/linux/pipe_wake.c rt` (64-byte requests and replies over
+two pipes) native 18.9, 19.1 and 19.7 µs with the server in `read`, `epoll_wait` and `poll`,
+before 48.5, 49.6 and 50.4 µs (2.6 times), after 22.7, 24.6 and 24.6 µs (1.2 to 1.3 times). On the
+AMD EPYC 9754 build machine, idle, three interleaved rounds: native 6.9 to 8.9 µs, before 16 to
+25 µs, after 9 to 15 µs; the spread there is the host's.
 
 What is missing is in 90-known-defects.md, "AF_UNIX".
 

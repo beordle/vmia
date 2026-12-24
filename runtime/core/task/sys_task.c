@@ -260,6 +260,7 @@ void kernel_task_release(KernelTask *task) {
     kernel_park_release(task);
     kernel_call_memory_release(task);
     kernel_isa_release(task);
+    linux_syscall_stats_release(task);
 }
 
 void kernel_task_link(KernelTask *task) {

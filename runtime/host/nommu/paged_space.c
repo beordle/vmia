@@ -268,8 +268,15 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
     MmSource kept;
-    if (source && !source->contents && !(flags & MM_SHARED) && !nommu_file_source(source->host_file, &kept))
-        source = &kept;
+    if (source && !source->contents && !(flags & MM_SHARED)) {
+        if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE && source->host_file >= 0) {
+            WasmObject *object = wasm_object(source->host_file);
+            kept = (MmSource){.host_file = -1, .contents = object->bytes, .length = object->capacity, .lasting = 1};
+            source = &kept;
+        } else if (!nommu_file_source(source->host_file, &kept)) {
+            source = &kept;
+        }
+    }
     if (source && !source->contents) return -LINUX_ENODEV;
     if (source && (flags & MM_SHARED)) {
         if (!source->shared_no_write) return -LINUX_ENODEV;
@@ -472,6 +479,38 @@ static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint6
     return 0;
 }
 
+static int host_untouched(const MmSpace *view, uint64_t start, uint64_t size, unsigned char *map) {
+    NommuSpace *space = space_of(view);
+    const uint64_t low_bytes = space->config->low_bytes;
+    const uint64_t band_size = UINT64_C(1) << space->config->high_band_shift;
+    const unsigned chunk_shift = space->config->chunk_shift;
+    uint64_t offset = 0;
+    while (offset < size) {
+        uint64_t guest = start + offset;
+        uint64_t base = 0;
+        GuestPaged *gp = band_for(space, guest, 0, &base);
+        uint64_t span_end = (guest < low_bytes) ? low_bytes : ((guest & ~(band_size - 1)) + band_size);
+        uint64_t step = span_end - guest;
+        if (step > size - offset) step = size - offset;
+        uint64_t pages = step >> GUEST_WINDOW_PAGE_SHIFT;
+        uint64_t out_i = offset >> GUEST_WINDOW_PAGE_SHIFT;
+        if (!gp) {
+            memset(map + out_i, 1, (size_t)pages);
+        } else {
+            uint64_t rel = guest - base;
+            uintptr_t zero = gp->host->zero;
+            for (uint64_t i = 0; i < pages; ++i) {
+                uint64_t a = rel + (i << GUEST_WINDOW_PAGE_SHIFT);
+                uintptr_t slot = gp->slot[a >> chunk_shift];
+                uint8_t fl = gp->pages[a >> GUEST_WINDOW_PAGE_SHIFT];
+                map[out_i + i] = ((slot == 0 || slot == zero) && !(fl & (GUEST_WINDOW_PAGE_APART | GUEST_WINDOW_PAGE_LAZY))) ? 1 : 0;
+            }
+        }
+        offset += step;
+    }
+    return 0;
+}
+
 // MmHost.held: the first run of pages of [start, start + size) in the tables (an inaccessible
 // reservation's pages are not, map_anonymous, but for those used before it went PROT_NONE). A piece
 // with no band is skipped whole: a terabyte reservation of which a page was used costs a lookup per
@@ -506,6 +545,7 @@ static const MmHost nommu_mm_host = {
     .move = host_move,
     .share = host_share,
     .copy = host_copy,
+    .untouched = host_untouched,
     .held = host_held,
     .file_granule = NOMMU_PAGE,
     .reads_in_place = 1,

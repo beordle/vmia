@@ -1048,7 +1048,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             int is_adrp = (int)sf;
             int64_t imm = sext((((uint64_t)((insn >> 5) & 0x7ffffu)) << 2) | ((insn >> 29) & 3u), 21);
             uint64_t target = is_adrp ? ((pc & ~UINT64_C(0xfff)) + ((uint64_t)imm << 12)) : (pc + (uint64_t)imm);
-            put_reg(b, rd, 1, 0, ir_const_pc(b, target));
+            put_reg(b, rd, 1, 0, ir_const_pc(b, IR_I64, target));
             return 0;
         }
         if (op0 == 2 || op0 == 3) {
@@ -1203,7 +1203,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         if ((insn & 0x7c000000u) == 0x14000000u) {
             int64_t off = sext(insn & 0x3ffffffu, 26) * 4;
             uint64_t target = pc + (uint64_t)off;
-            if (sf) put_reg(b, 30, 1, 0, ir_const_pc(b, pc + 4u));
+            if (sf) put_reg(b, 30, 1, 0, ir_const_pc(b, IR_I64, pc + 4u));
             if (superblock && (!sf || !stop_at_call)) {
                 if (sf && inline_lr) *inline_lr = (*inline_lr == 0) ? (pc + 4u) : 0;
                 *next_pc = target;
@@ -1281,7 +1281,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 return 2;
             }
             IrValue target = get_reg(b, rn, 1, 0);
-            if (op == 1) put_reg(b, 30, 1, 0, ir_const_pc(b, pc + 4u)); // BLR
+            if (op == 1) put_reg(b, 30, 1, 0, ir_const_pc(b, IR_I64, pc + 4u)); // BLR
             IrJumpHint hint = (op == 1) ? IR_HINT_CALL : (op == 2 ? IR_HINT_RETURN : IR_HINT_NONE);
             ir_term_jump_ind(b, target, hint);
             if (op == 1) b->term.pc_false = pc + 4u;
@@ -1493,7 +1493,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             unsigned V = (insn >> 26) & 1u;
             if (!V && opc == 3) return 0; // PRFM literal -> NOP
             int64_t off = sext((insn >> 5) & 0x7ffffu, 19) * 4;
-            IrValue addr = ir_const_pc(b, pc + (uint64_t)off);
+            IrValue addr = ir_const_pc(b, IR_I64, pc + (uint64_t)off);
             if (!V) {
                 if (opc == 0) put_reg(b, rd, 0, 0, ir_load(b, IR_I32, addr, 0));
                 else if (opc == 1) put_reg(b, rd, 1, 0, ir_load(b, IR_I64, addr, 0));

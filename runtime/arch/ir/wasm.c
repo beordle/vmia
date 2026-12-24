@@ -216,6 +216,7 @@ typedef struct {
     int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
     int detached;   // table 0 is the module's own; other modules through FN_JUMP (IR_WASM_F_DETACHED)
     int aggressive; // opt-in offline aggressive AOT (IR_WASM_F_AGGRESSIVE)
+    int pic;        // position-independent module (IR_WASM_F_PIC)
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
@@ -660,6 +661,15 @@ static void floating(Fn *f, const IrOp *o) {
 
 // How a block leaves, as one i64 (IrWasmContext.exit's first eight bytes): the kind, code, hint and
 // flags, and the instruction (IrExit.insn).
+static void load_pc_delta(Fn *f) {
+    get(f, L_CONTEXT);
+    mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, pc_delta));
+}
+static void emit_pc(Fn *f, uint64_t pc) {
+    i64c(f, pc);
+    if (f->pic) { load_pc_delta(f); op(f, OP_I64_ADD); }
+}
+
 static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
     return (uint64_t)kind | (uint64_t)code << 8 | (uint64_t)hint << 16 | (uint64_t)flags << 24 | (uint64_t)insn << 32;
 }
@@ -705,7 +715,7 @@ static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     if (from_local) get(f, local);
-    else i64c(f, pc);
+    else emit_pc(f, pc);
 }
 
 // ... and ends: the block tail-calls `leave` (a function of its own module), which writes the exit
@@ -745,7 +755,7 @@ static void lookup(Fn *f, uint32_t pc) {
     get(f, slot);
     mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
     tee(f, fn);
-    if (!f->mod_nhot && f->cross_tail && !f->detached) {
+    if (!f->pic && !f->mod_nhot && f->cross_tail && !f->detached) {
         // Same and foreign targets both use table 0 and the public ABI.
         // A zero function still falls through to the normal miss path.
         if_(f, T_EMPTY);
@@ -780,7 +790,7 @@ static void lookup(Fn *f, uint32_t pc) {
         uleb(f->b, TYPE_BLOCK);
         uleb(f->b, 0); // table 0
     }
-    if (f->cross_tail) {
+    if (!f->pic && f->cross_tail) {
         op(f, OP_ELSE);
         get(f, fn);
         if_(f, T_EMPTY);
@@ -797,7 +807,7 @@ static void lookup(Fn *f, uint32_t pc) {
             uleb(f->b, 0); // shared table 0: cross-module tail call (non-WebKit hosts)
         }
         op(f, OP_END);
-    } else {
+    } else if (!f->pic) {
         // Bounded-depth non-tail cross-module call_indirect: safe on iOS WebKit/JSC (avoids
         // cross-instance return_call_indirect crash while cutting C-boundary exits by 16x).
         uint32_t depth = f->t32[2];
@@ -902,7 +912,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
         return;
     }
     uint32_t target = f->t64[0];
-    i64c(f, pc);
+    emit_pc(f, pc);
     set(f, target);
     def_flush(f, 0);
     hot_flush_loop(f);
@@ -949,7 +959,7 @@ static void ras_push(Fn *f, uint64_t ret_pc) {
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN1);
-    i64c(f, ret_pc);
+    emit_pc(f, ret_pc);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC0);
     i32c(f, (int32_t)ret_idx);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
@@ -1003,7 +1013,7 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
         int64_t pred = block_at(f, f->block->term.ic_target);
         if (pred >= 0) {
             get(f, target);
-            i64c(f, f->block->term.ic_target);
+            emit_pc(f, f->block->term.ic_target);
             op(f, OP_I64_EQ);
             if_(f, T_EMPTY);
             get(f, L_CONTEXT);
@@ -1026,6 +1036,7 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
         // and stack/TLS caches live with zero module exit.
         uint32_t slot = f->t32[0];
         get(f, target);
+        if (f->pic) { load_pc_delta(f); op(f, OP_I64_SUB); }
         op(f, OP_CALL);
         uleb(f->b, fn_pc_lookup(f));
         tee(f, slot);
@@ -1179,7 +1190,7 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
                 IrValue bv = IR_NONE;
                 int64_t c = 0;
                 int has_c = 0;
-                if (b->ops[o->b].op == IR_CONST) {
+                if (b->ops[o->b].op == IR_CONST && !(f->pic && ir_is_const_pc(&b->ops[o->b]))) {
                     bv = o->a;
                     c = (w == 4) ? (int64_t)(int32_t)b->ops[o->b].imm : (int64_t)b->ops[o->b].imm;
                     if (o->op == IR_SUB) {
@@ -1187,7 +1198,7 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
                     } else {
                         has_c = 1;
                     }
-                } else if (o->op == IR_ADD && b->ops[o->a].op == IR_CONST) {
+                } else if (o->op == IR_ADD && b->ops[o->a].op == IR_CONST && !(f->pic && ir_is_const_pc(&b->ops[o->a]))) {
                     bv = o->b;
                     c = (w == 4) ? (int64_t)(int32_t)b->ops[o->a].imm : (int64_t)b->ops[o->a].imm;
                     has_c = 1;
@@ -2229,6 +2240,9 @@ static int emit_operation(Fn *f, uint32_t i) {
             v128_zero(f);
             i64c(f, o->imm);
             op_simd(f, V_I64X2_REPLACE_LANE), put(f->b, 0);
+        } else if (f->pic && ir_is_const_pc(o)) {
+            emit_pc(f, o->imm);
+            if (!w) op(f, OP_I32_WRAP_I64);
         } else if (w) {
             i64c(f, o->imm);
         } else {
@@ -3062,7 +3076,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
             .detached = (flags & IR_WASM_F_DETACHED) != 0,
-            .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0};
+            .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0,
+            .pic = (flags & IR_WASM_F_PIC) != 0};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
         f.hot_is32[k] = hot_is32[k];

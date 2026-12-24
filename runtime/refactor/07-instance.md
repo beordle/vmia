@@ -123,7 +123,21 @@ exit signal, flags, wait status, an event counter, uid, host process and host th
 system time, start time, `comm`, and the thread's robust list head), and beside each slot what its process runs
 (`KernelPidProgram`: the executable's path and the command line, 256 bytes each), which the
 process publishes at its start and at each `execve` and a fork inherits; other processes'
-`/proc/<pid>` reads it there rather than from that process's memory. Nothing in it is a pointer,
+`/proc/<pid>` reads it there rather than from that process's memory. Beside each slot too, the
+system call its thread sleeps in (`KernelPidSleepCall`: number, six arguments, stack pointer and
+program counter), which the thread writes before it sets `sleeping` (`kernel_task_sleeping`, from
+`KernelTask.call`, the call the dispatcher runs) and `/proc/ID/syscall` and
+`/proc/ID/task/TID/syscall` show, as Linux's `proc_pid_syscall`: how a person finds what a hung
+process of the instance waits for, from `vmia exec` (`tests/linux/proc_syscall.c`, check L). The
+call stays the thread's while its signals are delivered after it (`kernel_thread_syscall_end`),
+so a SIGSTOP that ends a `pause` shows `pause` with the PC it returns to (`KernelTask.call_pc`: the
+restart moves the guest's PC back before the stop parks the thread, Linux's after). As Linux's
+`collect_syscall`, only the number is the call's: the arguments (`GuestAbi.syscall_arguments`),
+SP and PC are the registers as they are now, so a stop that comes after a handler's frame was set
+up on the way back shows the handler's entry, its arguments and its frame's SP (entering a handler
+clears `call_pc`). A stop at a safe point outside a call shows `-1 SP PC` of where the guest was
+(`KernelTask.regs`); a zombie reads `-1 0x0 0x0`, as Linux's whose stack is gone, and so does a
+group's first thread that exited before the others (`KernelPidRecord.leader_exited`). Nothing in it is a pointer,
 so it works mapped at any address in any process, and the bytes are the snapshot:
 `kernel_ptable_check` accepts a copy whose header matches (version 2, with the program array and the robust list heads). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan
@@ -334,7 +348,7 @@ process groups and `kill(-1)` work on every host with a table. `F_GETLK` reports
 
 **同一进程内的等待点索引。** `KernelWake` 的 256 个桶只保存本进程的指针，不改变实例共享区。每个桶中，同一 `KernelWakePoint` 的监听项连续排列，依次保留各自的输入和输出序号。本地通知只查目标所在的桶。移除临时监听时，查看相邻两项即可判断当前进程是否还有该点的监听。
 
-跨进程通知只提供门铃序号。中继持写锁逐组检查，整次检查对监听项数为线性复杂度。一个组中有任意队列非空时，必须保留订阅。全部为空时，先清掉本进程的位，再检查一次。若有线程并发入队，则恢复订阅并通知这一组的所有队列。不同进程的订阅位各自保留。`test_wake.c` 使用多于桶数的等待点，交错注册两组监听，覆盖哈希冲突、独立通知、空队列清理和最后一次取消。
+跨进程通知只提供门铃序号。中继持写锁检查本进程 arm 过的点（`KernelWake.armed`，一个最多 512 个点的开放寻址集合），每点找到它的监听组检查一次，代价与 arm 过的点数成正比，不与本进程的监听项总数成正比：一个服务进程（Wine 的 wineserver）监听每个客户的管道和 socket，几千项，而一次门铃通常只关于一个点。`kernel_wake_arm` 不论位原来是否已置都把点记进集合：门铃号可以从已退出的进程那里接过来，它留在点上的位还在，只在 0 变 1 时登记会漏掉这样的点，它的门铃来了也没人看（推理所得，没有测试能稳定造出接手的门铃号）。集合里的点可能已过时（位已清、监听已摘），检查时找不到监听就丢掉，不读点的内存；监听在位已置时才挂上的，挂上时登记。集合满了置 `armed_full`，下一次检查退回遍历全部监听并重新登记。一个组中有任意队列非空时，必须保留订阅，点留在集合里。全部为空时，先清掉本进程的位，再检查一次。若有线程并发入队，则恢复订阅并通知这一组的所有队列。不同进程的订阅位各自保留。监听自己的点没动时（输入、输出序号都等于已见的），`notify_watch` 只读两次计数，不做原子交换。`test_wake.c` 使用多于桶数的等待点，交错注册两组监听，覆盖哈希冲突、独立通知、空队列清理和最后一次取消。
 
 **Darwin 消息通道的唤醒。** 普通消息、一次性回复以及携带接收权的消息入队后，
 通道在锁内记录接收者，释放锁后通知接收者的 relay。再向 `host_requests` 广播会让每个

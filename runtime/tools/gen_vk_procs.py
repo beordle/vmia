@@ -59,7 +59,12 @@ ALIASES = [
     ("vkCmdBeginRenderPass2KHR", "vkCmdBeginRenderPass2_impl"),
     ("vkCmdEndRenderPass2KHR", "vkCmdEndRenderPass2_impl"),
     ("vkCmdNextSubpass2KHR", "vkCmdNextSubpass2_impl"),
+    ("vkResetQueryPoolEXT", "vkResetQueryPool_impl"),
     ("vkGetPhysicalDeviceExternalBufferPropertiesKHR", "vkGetPhysicalDeviceExternalBufferProperties_impl"),
+    ("vkEnumeratePhysicalDeviceGroupsKHR", "vkEnumeratePhysicalDeviceGroups_impl"),
+    ("vkGetDeviceGroupPeerMemoryFeaturesKHR", "vkGetDeviceGroupPeerMemoryFeatures_impl"),
+    ("vkMapMemory2KHR", "vkMapMemory2_impl"),
+    ("vkUnmapMemory2KHR", "vkUnmapMemory2_impl"),
 ]
 
 # Skip generic helpers that are wired through ALIASES above.

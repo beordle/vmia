@@ -153,6 +153,9 @@ typedef struct KernelSchedThread {
     struct KernelSchedThread *next, *prev;
     struct KernelSchedThread *passive_next, **passive_link;
     struct KernelSchedThread *native_next, **native_link;
+    // Set with release semantics by kernel_sched_step_worker once KERNEL_SLICE_GONE teardown
+    // will no longer touch this thread; M:N workers must wait for this before freeing the thread.
+    _Atomic int gone_done;
 } KernelSchedThread;
 
 static inline void kernel_sched_pin(KernelSchedThread *thread, uint32_t worker_id) {

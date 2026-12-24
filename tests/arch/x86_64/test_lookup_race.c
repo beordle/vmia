@@ -169,6 +169,7 @@ int main(void) {
     race("swap");
     x86_64_table_hash_select(1);
     if (x86_table_hash == X86_TABLE_HASH_CRC32C) race("crc32c");
+    else if (x86_table_hash == X86_TABLE_HASH_CRC32C_18) race("crc32c-18");
     else printf("lookup race (crc32c) skipped: the host has no SSE4.2\n");
     return check_result();
 }

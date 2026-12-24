@@ -230,11 +230,11 @@ function withoutShadowed(entries) {
 }
 
 export class VmiaJitCache {
-  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false} = {}) {
+  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false, incremental = false} = {}) {
     for (const n of [maxBytes, maxHotBytes, maxHotModules]) {
       if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('invalid JIT cache budget');
     }
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand});
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental: !!incremental});
   }
 
   // A persistent cache needs the exact worker bytes. Compile and fingerprint
@@ -320,9 +320,33 @@ export class VmiaJitCache {
     return true;
   }
 
+  // Compiles opened L2 modules asynchronously on the host's background compiler threads
+  // so subsequent on-demand replays do not stall the worker on synchronous compilation.
+  precompile(concurrency = 6) {
+    const cache = jitCaches.get(this);
+    const entries = cache?.entries;
+    if (!entries || !entries.length) return Promise.resolve(0);
+    let next = 0, done = 0;
+    const n = Math.min(Math.max(1, concurrency), entries.length);
+    const workers = [];
+    for (let w = 0; w < n; ++w) {
+      workers.push((async () => {
+        while (next < entries.length) {
+          const entry = entries[next++];
+          if (entry.compiled || entry.precompiled) continue;
+          try {
+            entry.precompiled = await WebAssembly.compile(entry.encoded);
+            ++done;
+          } catch {}
+        }
+      })());
+    }
+    return Promise.all(workers).then(() => done);
+  }
+
   clear() {
-    const {maxBytes, maxHotBytes, maxHotModules, onDemand, worker, identity} = jitCaches.get(this);
-    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, identity, worker: identity && worker});
+    const {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, worker, identity} = jitCaches.get(this);
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, incremental, identity, worker: identity && worker});
   }
 }
 
@@ -350,13 +374,12 @@ export class Vmia {
       const cache = jitCaches.get(output.jitCache);
       if (!cache || module !== compiled) throw new TypeError('jitCache requires VmiaJitCache and a compiled worker');
       if (cache.worker && cache.worker !== compiled) throw new TypeError('jitCache belongs to a different worker');
-      if (!needsSharedMem) {
-        cache.worker = compiled;
-        vmia.#jitCache = cache;
-      }
+      cache.worker = compiled;
+      vmia.#jitCache = cache;
     }
     if (needsSharedMem) {
-      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: 65535, shared: true});
+      const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
+      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: maxPages, shared: true});
     }
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
@@ -374,6 +397,8 @@ export class Vmia {
       aot_jit_free: (base, functions) => vmia.#aotJitFree(base >>> 0, functions >>> 0),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      snapshot_write: (srcPtr, length) => vmia.#onSnapshotWrite(srcPtr, length),
+      snapshot_emit: (ptr, length) => vmia.#onSnapshotEmit(ptr, length),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
         vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
       snapshot_base_read: (handle, offset, length, dstPtr) =>
@@ -419,7 +444,18 @@ export class Vmia {
   #vmiaModule = null; // compiled vmia-mt.wasm WebAssembly.Module for spawning guest pthread workers
   #nodeWorkerCtor = null; // node:worker_threads Worker constructor (when running in Node)
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
-  #workerAotAcks = new Map(); // module number -> {remaining, resolve}
+  #guestPool = []; // Pre-spawned native_wasm_mt_worker.mjs pool (avoids WebKit nested-Worker Atomics.wait deadlock)
+  #guestPoolBuf = null;
+  #guestPoolI32 = null;
+  #guestPoolCount = 0;
+  #guestPoolGen = 0;
+  #mtWakeWord = null; // Int32Array on a tiny SharedArrayBuffer for sub-ms Atomics.notify wakeups
+  #workerAotAcks = new Map(); // module number or batch key -> {remaining, resolve}
+  #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
+  #aotBatchTimer = null;
+  #aotBatchSeq = 1;
+  #jitBroadcastGen = 0;
+  #jitBroadcastQueue = [];
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
@@ -428,6 +464,7 @@ export class Vmia {
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
   #started = false;
+  #inMain = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
   #inputEnded = false; // no more comes
@@ -438,11 +475,14 @@ export class Vmia {
   #openBases = [];          // handle -> { size, readRange }
   #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #snapshotEmit = null; // (chunk: Uint8Array) => void
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
   #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
+  #activeSteps = 0; // count of runnable CPU slices (next === 0n), for host idle/active detection
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #asyncImage = null;   // non-blocking async range cache for rootfs.pack (per-thread kernel I/O park)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
   #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
@@ -492,6 +532,8 @@ export class Vmia {
     const vmiaImports = {
       syscall: (nr, a0, a1, a2, a3, a4, a5) =>
         this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+      syscall_noblock: (nr, a0, a1, a2, a3, a4, a5) =>
+        this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, true),
     };
     if (asyncGlobal) vmiaImports.__async_base = asyncGlobal;
     const importsObj = {vmia: vmiaImports};
@@ -526,8 +568,13 @@ export class Vmia {
   #nativeWasmSyncMapped(proc, entry) {
     const curBytes = entry.memory.buffer.byteLength >>> 0;
     if (curBytes > entry.mappedBytes) {
-      for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
-        this.#exports.vmia_native_wasm_chunk(proc, c);
+      if (this.#exports.vmia_native_wasm_map) {
+        // Demand-paged virtual mapping: 0 physical shadow bytes allocated until a syscall touches a chunk.
+        this.#exports.vmia_native_wasm_map(proc, curBytes);
+      } else {
+        for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
+          this.#exports.vmia_native_wasm_chunk(proc, c);
+        }
       }
       entry.mappedBytes = curBytes;
     }
@@ -738,7 +785,7 @@ export class Vmia {
         const u8 = new Uint8Array(entry.memory.buffer);
         let end = p;
         while (end < u8.length && u8[end] !== 0 && end - p < 128) ++end;
-        const n = new TextDecoder().decode(u8.subarray(p, end));
+        const n = new TextDecoder().decode(u8.slice(p, end));
         if (n === 'glDrawElementsInstanced' && this.#output?.gl?.drawElementsInstanced) {
           return this.#nativeWasmResolveGlFallback(entry, 'glDrawElementsInstanced');
         }
@@ -988,16 +1035,36 @@ export class Vmia {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
       const preMeta = readVmiaMeta(rawBytes);
       const isPreInstrumented = !!(preMeta && (preMeta.flags & VMIA_META_PRE_INSTRUMENTED));
-      const fpBytes = isPreInstrumented ? rawBytes : emulateFpCasts(rawBytes);
+      const fpBytes = (isPreInstrumented || this.#output.fpCastEmu === false)
+        ? rawBytes
+        : emulateFpCasts(rawBytes, {
+            skipFloatSigs: this.#output.fpCastSkipFloat !== false,
+          });
       const fpCastEmu = isPreInstrumented
         ? !!(preMeta.flags & VMIA_META_HAS_FPCAST_EMU)
         : (fpBytes !== rawBytes);
       const sharedSpec = Vmia.#parseSharedMemoryImport(rawBytes);
       const isShared = !!(sharedSpec && typeof SharedArrayBuffer !== 'undefined');
-      const res = instrumentNativeWasm(fpBytes, {
-        extended: true,
-        loopFuel: isShared ? false : undefined,
-      });
+      const res = this.#output.nativeWasmInstrument === false
+        ? {
+            bytes: fpBytes,
+            dynamicAsyncBase: false,
+            asyncBase: 0,
+            instrumented: false,
+            stats: {
+              hasMeta: !!preMeta,
+              fastBypass: true,
+              preInstrumented: false,
+              totalFuncs: 0,
+              rewrittenFuncs: 0,
+              passthroughBytes: fpBytes.length,
+              totalCodeBytes: 0,
+            },
+          }
+        : instrumentNativeWasm(fpBytes, {
+            extended: true,
+            loopFuel: isShared ? false : this.#output.loopFuel,
+          });
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
@@ -1033,8 +1100,8 @@ export class Vmia {
           table,
           stackPointer,
           asyncGlobal,
-          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock),
           readFileFn: pathStr => {
             const e = this.#nativeWasm.get(proc);
             return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
@@ -1085,8 +1152,8 @@ export class Vmia {
           table,
           stackPointer,
           asyncGlobal,
-          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock),
           readFileFn: pathStr => {
             const e = this.#nativeWasm.get(proc);
             return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
@@ -1152,6 +1219,16 @@ export class Vmia {
         parked: false, parkedCall: null, postRewindRestartCall: null,
         yielded: false, yieldRet: 0n, exited: null,
       };
+      let guestPoolGen = 0;
+      if (isSharedMem && this.#guestPool.length > 0 && this.#guestPoolI32) {
+        guestPoolGen = ++this.#guestPoolGen;
+        for (let i = 0; i < this.#guestPoolCount; ++i) {
+          Atomics.store(this.#guestPoolI32, i * POOL_STRIDE, 0);
+        }
+        for (const pw of this.#guestPool) {
+          pw.postMessage({type: 'bind_guest', guestGen: guestPoolGen, proc, guestModule: mod, guestMemory: mem});
+        }
+      }
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
@@ -1159,7 +1236,7 @@ export class Vmia {
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
-        dlScratchBase: 0, guestWorkers: new Set(), mtWorkers: new Set(), stwSab: null, stw: null,
+        dlScratchBase: 0, guestWorkers: new Set(), guestPoolGen, guestThreadSpawned: false, mtWorkers: new Set(), stwSab: null, stw: null,
         mainThread, threads: new Map(), curTid: 0,
       });
       return mem.buffer.byteLength >>> 0;
@@ -1647,6 +1724,11 @@ export class Vmia {
         if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, true);
         if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, false);
         return true;
+      case 123: // sched_getaffinity(pid, cpusetsize, mask)
+        if (!toKernel && retVal > 0n && a2) {
+          this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
+        }
+        return true;
       case 221: { // execve(path, argv64, envp64)
         if (toKernel) {
           this.#nativeWasmSyncCstr(proc, guestMem, a0);
@@ -1764,7 +1846,7 @@ export class Vmia {
     return tid;
   }
 
-  #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5) {
+  #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock = false) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
     // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
@@ -1943,7 +2025,7 @@ export class Vmia {
         const buf = new Uint8Array(entry.memory.buffer);
         let end = a;
         while (end < buf.length && buf[end] !== 0 && end - a < 4096) end++;
-        return new TextDecoder().decode(buf.subarray(a, end));
+        return new TextDecoder().decode(buf.slice(a, end));
       };
       const writeErr = (errPtr, errCap, msg) => {
         const ptr = Number(errPtr) >>> 0;
@@ -2076,7 +2158,7 @@ export class Vmia {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     this.#nativeWasmDeliverSignals(proc, entry, cur);
-    if (this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
@@ -2085,7 +2167,7 @@ export class Vmia {
       dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
-    if (action === 4 && entry.instrumented && !entry.isSharedMem && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && action === 4 && entry.instrumented && !entry.isSharedMem && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
       // when it runs again. A guest that cannot unwind runs on, as it would have.
       cur.yielded = true;
@@ -2096,7 +2178,7 @@ export class Vmia {
       dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
-    if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       cur._sliceSc = (cur._sliceSc || 0) + 1;
       if ((cur._sliceSc & 63) === 0 && (cur._sliceSc >= 512 || performance.now() - cur._sliceStart >= 10)) {
         // Preemptively yield after 10ms or 512 syscalls so spin-wait loops (e.g. clock_gettime) never starve other WasmThreads.
@@ -2369,8 +2451,8 @@ export class Vmia {
           const cloned = entry.dylink.cloneForFork({
             parentMemBytes: parentBytes.byteLength,
             childAsyncGlobal,
-            childSyscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5),
+            childSyscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5, noblock),
             childReadFileFn: pathStr => {
               const e = this.#nativeWasm.get(childProc);
               return e ? this.#nativeWasmReadVfsFile(childProc, e, pathStr) : null;
@@ -2487,6 +2569,13 @@ export class Vmia {
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
+    if (entry.guestPoolGen && this.#guestPoolI32 && this.#guestPoolCount > 0) {
+      for (let i = 0; i < this.#guestPoolCount; ++i) {
+        const base = i * POOL_STRIDE;
+        Atomics.store(this.#guestPoolI32, base + 12, entry.guestPoolGen | 0);
+        Atomics.notify(this.#guestPoolI32, base, 1);
+      }
+    }
     if (entry.guestWorkers && entry.guestWorkers.size > 0) {
       for (const w of entry.guestWorkers) { try { w.terminate?.(); } catch {} }
       entry.guestWorkers.clear();
@@ -2754,6 +2843,37 @@ export class Vmia {
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+  memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
+
+  // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
+  // GuestPaged tables, and remaining host/malloc/stack overhead.
+  memoryStats() {
+    const linear = this.memoryBytes();
+    if (!this.#exports?.vmia_memory_stats) {
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+    }
+    const at = this.#alloc(48);
+    if (!at) return null;
+    this.#exports.vmia_memory_stats(at);
+    const v = this.#view();
+    const totalChunks = Number(v.getBigUint64(at, true));
+    const liveChunks = Number(v.getBigUint64(at + 8, true));
+    const freeChunks = Number(v.getBigUint64(at + 16, true));
+    const dedupHits = Number(v.getBigUint64(at + 24, true));
+    const dedupIndexed = Number(v.getBigUint64(at + 32, true));
+    const tableBytes = Number(v.getBigUint64(at + 40, true));
+    this.#exports.vmia_free(at);
+    const totalChunkBytes = totalChunks * 65536;
+    return {
+      linearBytes: linear,
+      liveChunksBytes: liveChunks * 65536,
+      freeChunksBytes: freeChunks * 65536,
+      dedupSavedBytes: dedupHits * 65536,
+      dedupIndexedBytes: dedupIndexed * 65536,
+      tableBytes,
+      hostOtherBytes: Math.max(0, linear - totalChunkBytes - tableBytes),
+    };
+  }
 
 
   async #startMtWorkers(compiled, requestedWorkers) {
@@ -2764,27 +2884,39 @@ export class Vmia {
     const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? Math.min(4, navigator.hardwareConcurrency) : 4;
     const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
-    this.#exports.vmia_mt_set_workers?.(count);
-    if (count <= 1) return;
-    const stackSize = 256 * 1024;
+    const hostfsConfig = this.#output.hostfs?.baseUrl
+      ? {baseUrl: this.#output.hostfs.baseUrl, token: this.#output.hostfs.token ?? ''}
+      : null;
+    // In browsers without a local HTTP hostfs server (in-memory JS hostfs), keep the vmia kernel
+    // scheduler on worker 0 so all /workspace syscalls hit the JS hostfs, while still pre-spawning
+    // #guestPool (native_wasm_mt_worker.mjs) for full multi-core guest pthreads.
+    const kernelWorkers = (this.#output.hostfs && !hostfsConfig) ? 1 : count;
+    this.#exports.vmia_mt_set_workers?.(kernelWorkers);
+    const stackSize = 2 * 1024 * 1024;
     const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {
       if (msg && msg.type === 'aot_ack') {
-        const entry = this.#workerAotAcks.get(msg.number);
+        const key = msg.batchId !== undefined ? `b:${msg.batchId}` : msg.number;
+        const entry = this.#workerAotAcks.get(key);
         if (entry && --entry.remaining <= 0) {
-          this.#workerAotAcks.delete(msg.number);
+          this.#workerAotAcks.delete(key);
           entry.resolve();
         }
         return;
       }
       this.#poke();
     };
-    for (let id = 1; id < count; ++id) {
+    this.#mtWakeWord = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(16)) : null;
+    const wakeBuffer = this.#mtWakeWord?.buffer ?? null;
+    for (let id = 1; id < kernelWorkers; ++id) {
       const stackBase = this.#exports.vmia_mt_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
-      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase};
+      const payload = {
+        module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase,
+        hostfsConfig, wakeBuffer, timeOrigin: performance.timeOrigin,
+      };
       if (isNode) {
         const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
         w.on('message', onWorkerMsg);
@@ -2799,9 +2931,17 @@ export class Vmia {
   }
 
   async #stopMtWorkers() {
+    if (this.#aotBatchTimer) { clearTimeout(this.#aotBatchTimer); this.#aotBatchTimer = null; }
+    this.#aotBatch = [];
+    this.#workerAotAcks.clear();
     const list = this.#workers;
     this.#workers = [];
-    await Promise.all(list.map(w => w.terminate?.()));
+    const pool = this.#guestPool;
+    this.#guestPool = [];
+    this.#guestPoolI32 = null;
+    this.#guestPoolBuf = null;
+    this.#guestPoolCount = 0;
+    await Promise.all([...list, ...pool].map(w => w.terminate?.()));
   }
 
   #alloc(size) { return this.#exports.vmia_alloc(size) >>> 0; }
@@ -2846,6 +2986,8 @@ export class Vmia {
     };
   }
 
+  get workers() { return this.#workers.length + 1; }
+
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
   // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
   // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
@@ -2854,6 +2996,10 @@ export class Vmia {
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
@@ -2918,6 +3064,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -2939,6 +3086,10 @@ export class Vmia {
     this.#snapshotRead = null;
     this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   asyncSnapshotStats() {
@@ -2993,6 +3144,19 @@ export class Vmia {
     };
   }
 
+  #emitIoActivity() {
+    if (typeof this.#output?.ioActivity !== 'function') return;
+    const sources = [this.#asyncImage, this.#asyncSnapshot];
+    let inflight = 0, blocks = 0, bytes = 0;
+    for (const src of sources) {
+      if (!src) continue;
+      inflight += src.inflight.size;
+      blocks += src.blocks.size;
+      bytes += src.blocks.size * src.blockSize;
+    }
+    this.#output.ioActivity({active: inflight > 0, inflight, blocks, bytes});
+  }
+
   async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
     const missing = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3008,15 +3172,21 @@ export class Vmia {
           const bOff = b * s.blockSize - start;
           const bLen = Math.min(s.blockSize, end - b * s.blockSize);
           s.blocks.set(b, bytes.slice(bOff, bOff + bLen));
+          if (s.maxBlocks && s.blocks.size > s.maxBlocks) {
+            const oldest = s.blocks.keys().next().value;
+            if (oldest !== undefined && oldest !== b) s.blocks.delete(oldest);
+          }
         }
       }, err => {
         s.error = err;
       }).finally(() => {
         for (const b of missing) s.inflight.delete(b);
+        this.#emitIoActivity();
         if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
         this.#poke();
       });
       for (const b of missing) s.inflight.set(b, p);
+      this.#emitIoActivity();
     }
     const waits = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3134,6 +3304,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3147,6 +3318,7 @@ export class Vmia {
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
   imageSource(name, size, readRange, url = '') {
     this.#packs.delete(name);
+    this.#asyncImage = null;
     this.#imageRead = readRange;
     const rangeUrl = url || readRange?.url || '';
     if (rangeUrl && this.#workers.length) {
@@ -3156,15 +3328,116 @@ export class Vmia {
       throw new Error('vmia: no memory for the lazy image');
   }
 
+  // Registers an asynchronous non-blocking ELFROOT3 rootfs image (`async (offset, length) => Uint8Array`).
+  // Primes the ELFROOT header/record table/string pool asynchronously before boot; runtime misses return
+  // -LINUX_EAGAIN so only the faulting guest thread parks while other processes and concurrent Range fetches run.
+  async imageSourceAsync(name, size, asyncReadRange, options = {}) {
+    this.#packs.delete(name);
+    this.#imageRead = null;
+    const blockSize = options.blockSize || (1024 * 1024);
+    const s = this.#createAsyncSource(size, asyncReadRange, {blockSize, ...options});
+    s.maxBlocks = options.maxBlocks || 256;
+    s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback : null;
+    this.#asyncImage = s;
+    // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
+    await this.#fetchAsyncSourceBlocks(s, 0, 0);
+    const hdr = new Uint8Array(24);
+    if (this.#readAsyncSourceCached(s, 0, 24, hdr)) {
+      const poolEnd = Number(new DataView(hdr.buffer).getBigUint64(16, true));
+      if (poolEnd > blockSize && poolEnd <= size) {
+        const lastHdrBlk = Math.floor((poolEnd - 1) / blockSize);
+        await this.#fetchAsyncSourceBlocks(s, 1, lastHdrBlk);
+      }
+    }
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+    }
+    if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
+      throw new Error('vmia: no memory for the lazy image');
+  }
+
   #onImageRead(offset, length, dstPtr) {
+    const len = length >>> 0;
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + len);
+    if (this.#asyncImage) {
+      const s = this.#asyncImage;
+      const off = Number(offset);
+      if (s.error) return -5;
+      if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      const firstBlk = Math.floor(off / s.blockSize);
+      const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+      s.suspends++;
+      void this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk).catch(() => {});
+      return -11; // -LINUX_EAGAIN -> per-thread kernel async I/O park
+    }
     if (!this.#imageRead) return -5; // -EIO
-    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
-    return this.#imageRead(offset, length >>> 0, dst) | 0;
+    return this.#imageRead(offset, len, dst) | 0;
   }
 
   // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
   // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure, with the reason
   // core gave in snapshotError (as `vmia snapshot` says it natively after "no snapshot: ").
+  #onSnapshotEmit(ptr, length) {
+    if (!this.#snapshotEmit) return -5;
+    try {
+      this.#snapshotEmit(this.#bytes().subarray(ptr >>> 0, (ptr >>> 0) + (length >>> 0)));
+      return 0;
+    } catch { return -5; }
+  }
+
+  // Streams a live multi-process session snapshot directly to `onChunk` without buffering
+  // the assembled output inside wasm32 linear memory.
+  snapshotStream(onChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_stream) {
+      this.#snapshotError = 'vmia_snapshot_stream not exported';
+      return false;
+    }
+    this.#snapshotEmit = onChunk;
+    let err = 0;
+    try {
+      err = this.#exports.vmia_snapshot_stream() | 0;
+    } finally {
+      this.#snapshotEmit = null;
+    }
+    if (err !== 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot failed (${err})`;
+      return false;
+    }
+    return true;
+  }
+
+  // Streams each live process's VMIASNAP image one at a time directly to `onMemberChunk(idx, pid, chunk)`
+  // with zero member-buffer accumulation in wasm32 linear memory. Returns the array of PIDs, or null on error.
+  snapshotMembersStream(onMemberChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_members_begin) {
+      this.#snapshotError = 'vmia_snapshot_members_begin not exported';
+      return null;
+    }
+    const n = this.#exports.vmia_snapshot_members_begin() | 0;
+    if (n <= 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot begin failed (${n})`;
+      return null;
+    }
+    const pids = [];
+    for (let i = 0; i < n; i++) {
+      const pid = this.#exports.vmia_snapshot_member_pid(i) >>> 0;
+      pids.push(pid);
+      this.#snapshotEmit = chunk => onMemberChunk(i, pid, chunk);
+      let err = 0;
+      try { err = this.#exports.vmia_snapshot_member_stream(i) | 0; }
+      finally { this.#snapshotEmit = null; }
+      if (err !== 0) {
+        this.#snapshotError = this.#takeSnapshotError() || `member ${i} failed (${err})`;
+        return null;
+      }
+    }
+    return pids;
+  }
+
   snapshot() {
     return this.#take(bytes => bytes.slice());
   }
@@ -3174,7 +3447,59 @@ export class Vmia {
   // a large one needs its size once more in the Blob's store, not twice on the collector's heap.
   // Parts of a shared memory (vmia-mt.wasm) are copied one by one first: a Blob takes no view of
   // a SharedArrayBuffer.
+  #snapParts = null;
+  #snapBuf = null;
+  #snapBufPos = 0;
+
+  #onSnapshotWrite(srcPtr, length) {
+    if (!this.#snapParts) return -5;
+    const len = length >>> 0;
+    if (!len) return 0;
+    const ptr = srcPtr >>> 0;
+    const mem = this.#bytes();
+    let off = 0;
+    while (off < len) {
+      if (!this.#snapBuf) {
+        this.#snapBuf = new Uint8Array(4 << 20);
+        this.#snapBufPos = 0;
+      }
+      const space = this.#snapBuf.length - this.#snapBufPos;
+      const take = Math.min(space, len - off);
+      this.#snapBuf.set(mem.subarray(ptr + off, ptr + off + take), this.#snapBufPos);
+      this.#snapBufPos += take;
+      off += take;
+      if (this.#snapBufPos === this.#snapBuf.length) {
+        this.#snapParts.push(this.#snapBuf);
+        this.#snapBuf = null;
+        this.#snapBufPos = 0;
+      }
+    }
+    return 0;
+  }
+
   snapshotBlob(part = 4 << 20) {
+    if (this.#exports.vmia_snapshot_take_stream) {
+      this.#snapshotError = '';
+      this.#snapParts = [];
+      this.#snapBuf = null;
+      this.#snapBufPos = 0;
+      try {
+        const rc = this.#exports.vmia_snapshot_take_stream();
+        if (rc !== 0) {
+          this.#snapshotError = this.#takeSnapshotError() || 'no snapshot was made';
+          return null;
+        }
+        if (this.#snapBuf && this.#snapBufPos > 0) {
+          this.#snapParts.push(this.#snapBuf.subarray(0, this.#snapBufPos));
+        }
+        const blob = new Blob(this.#snapParts, {type: 'application/octet-stream'});
+        return blob.size > 0 ? blob : null;
+      } finally {
+        this.#snapParts = null;
+        this.#snapBuf = null;
+        this.#snapBufPos = 0;
+      }
+    }
     return this.#take(bytes => {
       const shared = typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer;
       const parts = [];
@@ -3211,6 +3536,11 @@ export class Vmia {
   // Why the last snapshot() returned null: core's reason, or '' after one that was taken.
   get snapshotError() {
     return this.#snapshotError;
+  }
+
+  // Monotonic count of runnable CPU slices (increments when a guest thread uses a slice without parking).
+  get activeSteps() {
+    return this.#activeSteps;
   }
 
   #takeSnapshotError() {
@@ -3266,7 +3596,10 @@ export class Vmia {
       return options.blob ? new Blob([snap]) : snap;
     }
     while (this.#capture) await this.#capture;
-    this.#capture = this.#prepareImageDigest(name);
+    this.#capture = (async () => {
+      await this.#prepareImageDigest(name);
+      if (this.#output.gl?.prepareSnapshot) await this.#output.gl.prepareSnapshot();
+    })();
     try {
       await this.#capture;
       return options.blob ? this.snapshotBlob() : this.snapshot();
@@ -3415,6 +3748,9 @@ export class Vmia {
     }
     return entry;
   }
+
+  // Regions currently held in this translator instance's linear memory cache.
+  cachedRegions() { return [...this.#regionCache.keys()]; }
 
   // What to have translated next (refactor/39-aot.md, section 10): the region with the most blocks
   // recorded since the last call, if it has `atLeast` of them, as {region, profile, bytes, cpu}:
@@ -3647,6 +3983,8 @@ export class Vmia {
 
   #jitCache;
   #jitRecording;
+  #jitRecordedBytes = 0;
+  #jitRunCompiled;
   #jitBinding;
   #jitStats;
   #jitWatch = 0;
@@ -3656,6 +3994,15 @@ export class Vmia {
   // Bytes count original Wasm encodings plus validation metadata, not engine RSS.
   jitCacheStats() { return this.#jitStats ? {...this.#jitStats} : null; }
 
+  // Snapshots all recorded Live JIT entries into `output.jitCache` so long-running
+  // interactive guests can persist the cache via `jitCache.seal()` without exiting.
+  flushJitCache() {
+    const cache = this.#jitCache;
+    if (!cache || !this.#jitRecording || !this.#jitRecording.length) return 0;
+    cache.entries = this.#jitRecording.slice();
+    return cache.entries.length;
+  }
+
   #startJitCache() {
     const cache = this.#jitCache;
     if (!cache || this.#asyncSnapshot) return;
@@ -3664,13 +4011,22 @@ export class Vmia {
       l1Hits: 0, l2Hits: 0, hotModules: 0, hotBytes: 0, hotBudget: 0, repeatBytes: 0,
       queued: 0, requested: 0, pendingBytes: 0,
     };
+    this.#jitRunCompiled = new WeakMap();
     if (cache.maxHotBytes && cache.maxHotModules && cache.maxBytes) {
       this.#jitWatch = this.#exports.vmia_jit_watch?.(jitSlots) >>> 0;
       if (this.#jitWatch) this.#jitCandidates = [];
     }
     if (!cache.entries) {
       this.#jitRecording = [];
+      this.#jitRecordedBytes = 0;
       return;
+    }
+    if (cache.incremental) {
+      this.#jitRecording = cache.entries.slice();
+      this.#jitRecordedBytes = this.#jitRecording.reduce((n, e) => n + e.size, 0);
+    } else {
+      this.#jitRecording = undefined;
+      this.#jitRecordedBytes = 0;
     }
     if (cache.onDemand && this.#exports.vmia_jit_plan) {
       const functions = cache.entries.reduce((n, e) => n + (e.compiled ? 0 : e.functions), 0);
@@ -3719,12 +4075,15 @@ export class Vmia {
     const cache = this.#jitCache;
     if (!cache || !this.#jitStats) return;
     if (this.#jitRecording) {
-      if (cache.entries || !this.#jitRecording.length) return;
-      cache.entries = this.#jitRecording;
+      if ((!cache.entries || cache.incremental) && this.#jitRecording.length) {
+        cache.entries = this.#jitRecording.slice();
+      } else if (!cache.entries) {
+        return;
+      }
     }
     if (!this.#jitCandidates || !cache.entries) return;
     const stats = this.#jitStats;
-    const hits = new Uint32Array(this.#bytes().buffer, this.#jitWatch, jitSlots);
+    const hits = new Uint32Array(this.#bytes().buffer, this.#jitWatch >>> 0, jitSlots);
     for (const c of this.#jitCandidates) {
       let count = 0, active = 0;
       const end = Math.min(c.base + c.entry.functions, hits.length);
@@ -3759,8 +4118,8 @@ export class Vmia {
   #recordJit(encoded, functions) {
     const length = encoded.length;
     const stats = this.#jitStats;
-    const left = this.#jitCache.maxBytes - stats.bytes;
-    const ptr = length <= left && stats.recorded < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
+    const left = this.#jitCache.maxBytes - this.#jitRecordedBytes;
+    const ptr = length <= left && this.#jitRecording.length < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
     if (!ptr) {
       ++stats.skipped;
       return;
@@ -3775,6 +4134,7 @@ export class Vmia {
       const receipt = this.#bytes().slice(ptr, end);
       const entry = {encoded, receipt, functions, size};
       this.#jitRecording.push(entry);
+      this.#jitRecordedBytes += size;
       ++stats.recorded;
       stats.blocks += functions;
       stats.bytes += size;
@@ -3808,7 +4168,8 @@ export class Vmia {
     let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
-      const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
+      const compiled = binding?.compiled ?? binding?.precompiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
+      if (binding && !binding.compiled && this.#jitRunCompiled) this.#jitRunCompiled.set(binding, compiled);
       base = this.#jitPlace(functions);
       const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
       // A detached module's blocks into the table; one that imports the table put them there.
@@ -3816,7 +4177,15 @@ export class Vmia {
         if (own.length !== functions) throw new RangeError('module of another size');
         for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
       }
-      const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
+      if (this.#workers.length > 0) {
+        if (!this.#jitBroadcastQueue.length) {
+          const gen = ++this.#jitBroadcastGen;
+          if (this.#exports.vmia_mt_jit_gen) this.#exports.vmia_mt_jit_gen(gen);
+        }
+        this.#jitBroadcastQueue.push({compiled, base, functions});
+        if (this.#jitBroadcastQueue.length >= 32) this.#flushJitBroadcast();
+      }
+      const entry = !binding && this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
@@ -3840,11 +4209,25 @@ export class Vmia {
     return this.#table.grow(functions);
   }
 
+  #flushJitBroadcast() {
+    if (!this.#jitBroadcastQueue.length || !this.#workers.length) return;
+    const items = this.#jitBroadcastQueue;
+    this.#jitBroadcastQueue = [];
+    const gen = this.#jitBroadcastGen;
+    for (const w of this.#workers) {
+      w.postMessage({type: 'jit_batch', items, gen});
+    }
+  }
+
   // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
   #aotJitFree(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
+    this.#flushJitBroadcast();
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
+    }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
     const free = this.#jitFree;
     let at = 0;
@@ -3861,6 +4244,30 @@ export class Vmia {
   }
 
   // The import "aot_load": module `number` of image `image`, whose name is the SHA-256 at `sha256`,
+  #flushAotBatch() {
+    if (this.#aotBatchTimer) {
+      clearTimeout(this.#aotBatchTimer);
+      this.#aotBatchTimer = null;
+    }
+    if (!this.#aotBatch.length) return;
+    const batch = this.#aotBatch;
+    this.#aotBatch = [];
+    if (!this.#workers.length) {
+      for (const it of batch) it.resolve(it.base);
+      return;
+    }
+    const batchId = this.#aotBatchSeq++;
+    const items = batch.map(({number, compiled, base, functions}) => ({number, compiled, base, functions}));
+    this.#workerAotAcks.set(`b:${batchId}`, {
+      remaining: this.#workers.length,
+      resolve: () => {
+        for (const it of batch) it.resolve(it.base);
+      },
+    });
+    for (const w of this.#workers) w.postMessage({type: 'aot_batch', batchId, items});
+    this.#exports.vmia_mt_request_sync?.();
+  }
+
   // of `functions` blocks, into the blocks' table. Where its first block went, or 0 when it comes
   // later (vmia_aot_ready), or -1.
   #aotLoad(number, sha256, functions, image) {
@@ -3876,12 +4283,14 @@ export class Vmia {
     const told = state => this.#output.aotModule?.(name, functions, state);
     const broadcastMt = (compiled, base) => {
       if (!this.#workers.length) return base;
-      const done = new Promise(resolve => {
-        this.#workerAotAcks.set(number, {remaining: this.#workers.length, resolve});
+      return new Promise(resolve => {
+        this.#aotBatch.push({number, compiled, base, functions, resolve});
+        if (this.#aotBatch.length >= 8) {
+          this.#flushAotBatch();
+        } else if (!this.#aotBatchTimer) {
+          this.#aotBatchTimer = setTimeout(() => this.#flushAotBatch(), 8);
+        }
       });
-      for (const w of this.#workers) w.postMessage({type: 'aot_module', number, compiled, base, functions});
-      this.#exports.vmia_mt_request_sync?.();
-      return done.then(() => base);
     };
     const place = compiled => {
       const base = this.#table.grow(functions);
@@ -3939,9 +4348,19 @@ export class Vmia {
       display_move: (id, x, y) => to('move', id, x, y),
       display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
-      display_present: (id, pixels, width, height, stride, scale, alpha) =>
-        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
-           {width, height, stride, scale, alpha: alpha !== 0}),
+      display_clipboard_png: (at, length) => to('clipboardPng', this.#bytes().slice(at >>> 0, (at >>> 0) + (length >>> 0))),
+      display_idle_inhibit: active => to('idleInhibit', active !== 0),
+      display_ime_cursor: (id, x, y, w, h) => to('imeCursor', id, {x, y, width: w, height: h}),
+      display_cursor_shape: (id, shape) => to('cursorShape', id, shape >>> 0),
+      display_pointer_lock: (id, locked) => to('pointerLock', id, locked !== 0),
+      display_policy: (id, minW, minH, maxW, maxH) => to('policy', id, {minWidth: minW, minHeight: minH, maxWidth: maxW, maxHeight: maxH}),
+      display_webview_cmd: (at, length) => to('webviewCmd', text(at, length)),
+      display_present: (id, pixels, width, height, stride, scale, alpha, dx = 0, dy = 0, dw = width, dh = height) => {
+        const partial = dw > 0 && dh > 0 && (dx > 0 || dy > 0 || dw < width || dh < height);
+        return to('present', id,
+          new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
+          {width, height, stride, scale, alpha: alpha !== 0, damage: partial ? {x: dx, y: dy, width: dw, height: dh} : null});
+      },
       display_present_gpu: (id, resource, width, height, scale, alpha) =>
         to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
       audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
@@ -3959,10 +4378,20 @@ export class Vmia {
     this.#exports[`vmia_display_${name}`](...args);
     this.#poke();
   }
-  screen(width, height, scale = 1) { this.#exports.vmia_display_screen(width, height, scale); }
+  screen(width, height, scale = 1) {
+    this.#exports.vmia_display_screen(width, height, scale);
+    this.#poke();
+  }
   pointer(id, x, y) { this.#display('motion', id, x, y); }
+  relativePointer(id, dx, dy) { this.#display('relative', id, dx, dy); }
   button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
   axis(id, axis, value) { this.#display('axis', id, axis, value); }
+  scrollPrecise(id, dx, dy, phase = 0, momentum = 0, precise = true) {
+    this.#display('scroll_precise', id, dx, dy, phase, momentum, precise ? 1 : 0);
+  }
+  gesture(id, kind, value, mask = 0, phase = 2) {
+    this.#display('gesture', id, kind, value, mask, phase);
+  }
   leave(id) { this.#display('leave', id); }
   // A finger of the page's touchscreen: `touch` its id from 'down' to 'up' or 'cancel'.
   touch(id, touch, phase, x, y) { this.#display('touch', id, touch, TOUCH_PHASES[phase] ?? 3, x, y); }
@@ -3975,6 +4404,26 @@ export class Vmia {
   clipboard(text) {
     const bytes = new TextEncoder().encode(text);
     this.#display('clipboard', this.#copyIn(bytes), bytes.length);
+  }
+  clipboardPng(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+    this.#display('clipboard_png', u8.length ? this.#copyIn(u8) : 0, u8.length);
+  }
+  imePreedit(id, text, cursorBegin = 0, cursorEnd = 0) {
+    const bytes = new TextEncoder().encode(text);
+    this.#display('ime_preedit', id, this.#copyIn(bytes), bytes.length, cursorBegin, cursorEnd);
+  }
+  imeCommit(id, text) {
+    const bytes = new TextEncoder().encode(text);
+    this.#display('ime_commit', id, this.#copyIn(bytes), bytes.length);
+  }
+  dropFiles(id, x, y, uriList) {
+    const bytes = new TextEncoder().encode(uriList);
+    this.#display('drop_files', id, x, y, this.#copyIn(bytes), bytes.length);
+  }
+  webviewEvent(json) {
+    const bytes = new TextEncoder().encode(typeof json === 'string' ? json : JSON.stringify(json));
+    this.#display('webview_event', this.#copyIn(bytes), bytes.length);
   }
 
   // Standard input for the guest; taken as the guest reads it.
@@ -4025,6 +4474,71 @@ export class Vmia {
       this.#exports.vmia_free(bufPtr);
       this.#exports.vmia_free(namePtr);
     }
+  }
+
+  // Lists all currently listening TCP ports on the guest's loopback network.
+  localPorts() {
+    if (!this.#exports?.vmia_loopback_ports) return [];
+    const cap = 64;
+    const ptr = this.#exports.vmia_alloc(cap * 2);
+    if (!ptr) return [];
+    try {
+      const n = this.#exports.vmia_loopback_ports(ptr, cap) | 0;
+      if (n <= 0) return [];
+      const view = new DataView(this.#bytes().buffer, ptr >>> 0, n * 2);
+      const out = [];
+      for (let i = 0; i < n; ++i) out.push(view.getUint16(i * 2, true));
+      out.sort((a, b) => a - b);
+      return out;
+    } finally {
+      this.#exports.vmia_free(ptr);
+    }
+  }
+
+  // Opens a full-duplex non-blocking stream to a guest loopback TCP listener (127.0.0.1:<port> or [::1]:<port>).
+  // Returns { ref, send(bytes), recv(maxBytes), close() } or throws on connect error.
+  dialLocal(port) {
+    if (!this.#exports?.vmia_loopback_connect) throw new Error('vmia_loopback_connect not exported');
+    const ref = Number(this.#exports.vmia_loopback_connect(port >>> 0));
+    if (ref <= 0) throw new Error(`dialLocal(${port}) failed: ${ref}`);
+    this.#poke();
+    let closed = false;
+    const bufCap = 65536;
+    const ioPtr = this.#exports.vmia_alloc(bufCap);
+    const exports = this.#exports;
+    const poke = () => this.#poke();
+    const bytes = () => this.#bytes();
+    return {
+      ref,
+      send(chunk) {
+        if (closed || !ioPtr) return -32; // -EPIPE
+        if (!chunk || !chunk.length) return 0;
+        const take = Math.min(chunk.length, bufCap);
+        bytes().set(chunk.subarray(0, take), ioPtr >>> 0);
+        const n = Number(exports.vmia_loopback_send(ref >>> 0, ioPtr, take));
+        if (n > 0) poke();
+        return n;
+      },
+      recv(maxBytes = 32768) {
+        if (closed || !ioPtr) return 0;
+        const cap = Math.min(maxBytes, bufCap);
+        const n = Number(exports.vmia_loopback_recv(ref >>> 0, ioPtr, cap));
+        if (n > 0) {
+          const copy = new Uint8Array(n);
+          copy.set(bytes().subarray(ioPtr >>> 0, (ioPtr >>> 0) + n));
+          return copy;
+        }
+        if (n === -11) return null; // EAGAIN
+        return n; // 0 = EOF, <0 = errno
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        exports.vmia_loopback_close(ref >>> 0);
+        if (ioPtr) exports.vmia_free(ioPtr);
+        poke();
+      },
+    };
   }
 
   // Send an HTTP/1.1 request to a guest loopback listener (127.0.0.1:<port>) inside the instance.
@@ -4189,6 +4703,10 @@ export class Vmia {
   }
 
   #poke() {
+    if (this.#mtWakeWord) {
+      Atomics.add(this.#mtWakeWord, 0, 1);
+      Atomics.notify(this.#mtWakeWord, 0);
+    }
     const wake = this.#wake;
     this.#wake = null;
     wake?.();
@@ -4271,7 +4789,9 @@ export class Vmia {
       this.#view().setUint32(argv + 4 * i, at, true);
     });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
+    this.#inMain = true;
     const started = this.#exports.vmia_main(words.length, argv);
+    this.#inMain = false;
     if (started) return started;
     const status = this.#alloc(4);
     try {
@@ -4281,6 +4801,7 @@ export class Vmia {
         while (this.#capture) await this.#capture;
         this.#feedInput();
         const next = this.#exports.vmia_step(SLICE_NS, status);
+        this.#flushJitBroadcast();
         if (next === STEP_DONE) {
           const result = this.#view().getInt32(status, true);
           if (!result) {
@@ -4291,6 +4812,7 @@ export class Vmia {
         }
         if (options.onStep?.()) return 0;
         if (next === 0n) {
+          this.#activeSteps++;
           await nextTurn();
           continue;
         }
@@ -4318,7 +4840,7 @@ export class Vmia {
       this.#jitCandidates = undefined;
       this.#jitRecording = undefined;
       this.#jitCache = undefined;
-      if (this.#workers.length > 0) await this.#stopMtWorkers();
+      if (this.#workers.length > 0 || this.#guestPool.length > 0) await this.#stopMtWorkers();
     }
   }
 
@@ -4328,6 +4850,7 @@ export class Vmia {
   #wasi() {
     const vmia = this;
     const write = (fd, iovs, count, written) => {
+      iovs >>>= 0; count >>>= 0; written >>>= 0;
       const sink = fd === 1 ? vmia.#output.stdout : fd === 2 ? vmia.#output.stderr : undefined;
       if (fd !== 1 && fd !== 2) return EBADF;
       let total = 0;
@@ -4347,6 +4870,7 @@ export class Vmia {
       // Standard streams are character devices that cannot seek: wasi-libc then buffers by line.
       fd_fdstat_get(fd, out) {
         if (fd > 2) return EBADF;
+        out >>>= 0;
         const view = vmia.#view();
         view.setUint8(out, 2); // __WASI_FILETYPE_CHARACTER_DEVICE
         view.setUint16(out + 2, 0, true);
@@ -4362,12 +4886,12 @@ export class Vmia {
       fd_read: () => EBADF,
       path_open: () => EBADF,
       poll_oneoff: (_in, _out, _nsubs, nevents) => {
-        if (nevents) vmia.#view().setUint32(nevents, 0, true);
+        if (nevents) vmia.#view().setUint32(nevents >>> 0, 0, true);
         return ESUCCESS;
       },
       environ_sizes_get(count, size) {
-        vmia.#view().setUint32(count, 0, true);
-        vmia.#view().setUint32(size, 0, true);
+        vmia.#view().setUint32(count >>> 0, 0, true);
+        vmia.#view().setUint32(size >>> 0, 0, true);
         return ESUCCESS;
       },
       environ_get: () => ESUCCESS,
@@ -4375,10 +4899,11 @@ export class Vmia {
       // only uses as clocks that move forward (host/wasm/host_sync.c).
       clock_time_get(id, precision, out) {
         if (id > 3) return EINVAL;
-        vmia.#view().setBigUint64(out, id === 0 ? realtimeNs() : monotonicNs(), true);
+        vmia.#view().setBigUint64(out >>> 0, id === 0 ? realtimeNs() : monotonicNs(), true);
         return ESUCCESS;
       },
       random_get(at, length) {
+        at >>>= 0; length >>>= 0;
         // getRandomValues fills at most 64 KiB at a time.
         for (let done = 0; done < length; done += 65536) {
           const chunk = Math.min(65536, length - done);
@@ -4495,6 +5020,7 @@ export class AotTier2Scheduler {
 
 
 // Synchronous hostfs imports for VmiaSandboxKit (/workspace & native /tmp offload).
+// Defaults to disabled (hostfs_available -> 0) when the embedder does not pass `options.hostfs`.
 function hostfsImports(hostfs, getMem) {
   if (!hostfs) {
     return {
@@ -4507,6 +5033,10 @@ function hostfsImports(hostfs, getMem) {
       hostfs_unlink: () => -1,
       hostfs_mkdir: () => -1,
       hostfs_readdir: () => -1,
+      hostfs_symlink: () => -1,
+      hostfs_readlink: () => -1,
+      hostfs_rename: () => -1,
+      hostfs_chmod: () => -1,
     };
   }
   const dec = new TextDecoder();
@@ -4514,7 +5044,7 @@ function hostfsImports(hostfs, getMem) {
   const readStr = (ptr, len) => {
     const p = ptr >>> 0, n = len >>> 0;
     if (!n) return '';
-    return dec.decode(new Uint8Array(getMem().buffer, p, n));
+    return dec.decode(new Uint8Array(getMem().buffer, p, n).slice());
   };
   return {
     hostfs_available: () => 1,
@@ -4523,7 +5053,11 @@ function hostfsImports(hostfs, getMem) {
       if (!info) return -1;
       const dv = new DataView(getMem().buffer);
       if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
-      if (isDirOut) dv.setInt32(isDirOut >>> 0, info.isDir ? 1 : 0, true);
+      if (isDirOut) {
+        const kind = info.isSymlink ? 2 : (info.isDir ? 1 : 0);
+        const mode = (info.mode ? (info.mode & 0o7777) : 0);
+        dv.setInt32(isDirOut >>> 0, kind | (mode << 8), true);
+      }
       if (mtimeOut) dv.setBigInt64(mtimeOut >>> 0, BigInt(info.mtime || 0), true);
       return 0;
     },
@@ -4558,5 +5092,20 @@ function hostfsImports(hostfs, getMem) {
       }
       return pos;
     },
+    hostfs_symlink: (tPtr, tLen, pPtr, pLen) =>
+      hostfs.symlink ? hostfs.symlink(readStr(tPtr, tLen), readStr(pPtr, pLen)) : -1,
+    hostfs_readlink: (pPtr, pLen, outPtr, cap) => {
+      if (!hostfs.readlink) return -1;
+      const target = hostfs.readlink(readStr(pPtr, pLen));
+      if (target == null) return -1;
+      const tb = enc.encode(String(target));
+      const n = Math.min(tb.length, cap >>> 0);
+      if (n > 0) new Uint8Array(getMem().buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
+      return n;
+    },
+    hostfs_rename: (fPtr, fLen, tPtr, tLen) =>
+      hostfs.rename ? hostfs.rename(readStr(fPtr, fLen), readStr(tPtr, tLen)) : -1,
+    hostfs_chmod: (pPtr, pLen, mode) =>
+      hostfs.chmod ? hostfs.chmod(readStr(pPtr, pLen), mode >>> 0) : 0,
   };
 }

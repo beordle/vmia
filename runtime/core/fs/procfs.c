@@ -27,6 +27,7 @@
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
 #include "core/task/ptrace.h"
+#include "core/task/clock.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -1043,7 +1044,7 @@ typedef enum {
     // LINK_INITIAL_NAMESPACES + i is initial_namespaces[i]'s link.
     LINK_INITIAL_NAMESPACES,
     LINK_ROOT = LINK_INITIAL_NAMESPACES + 8,
-    FILE_OOM_SCORE,
+    FILE_OOM_SCORE, FILE_SYSCALL,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -1071,6 +1072,7 @@ static const struct {
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
     {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
+    {"syscall", FILE_SYSCALL, KERNEL_DT_REG, 0},
     {"cgroup", FILE_CGROUP, KERNEL_DT_REG, 0}, // the thread's (core/fs/cgroup.h)
 };
 
@@ -1398,8 +1400,26 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     const uint64_t low = 0x7fffffffu;
     unsigned long long start_stack = memory ? memory->start_stack.value : 0;
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
-    if (target->own && task->id == process->id && fs->local_cpu_times)
-        fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
+    int alive = task->state != KERNEL_PID_ZOMBIE && process->state != KERNEL_PID_ZOMBIE;
+    if (target->own) {
+        if (fs->local_cpu_times && task->id == process->id) {
+            fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
+        } else if (alive && kernel_current && kernel_current->process) {
+            KernelCpuTime cpu;
+            int err = target->thread_dir ? kernel_process_task_cpu(kernel_current->process, task->id, &cpu)
+                                         : kernel_process_cpu(kernel_current->process, &cpu);
+            if (!err) {
+                user_ns = cpu.user_ns;
+                system_ns = cpu.system_ns;
+            }
+        }
+    } else if (alive && kernel_current) {
+        uint64_t u = 0, s = 0;
+        if (!kernel_remote_cpu_time(kernel_current, process->id, target->thread_dir ? task->id : 0, &u, &s)) {
+            user_ns = u;
+            system_ns = s;
+        }
+    }
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = text_append(
@@ -1690,6 +1710,30 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         snprintf(line, sizeof(line), "%s\n", target->view.task.comm);
         *data = copy_text(line, length);
         break;
+    case FILE_SYSCALL: {
+        // As Linux's proc_pid_syscall: "running" for a thread that runs; for one that sleeps, the
+        // call it published (kernel_task_sleeping), "-1 SP PC" outside a call; "-1 0x0 0x0" for a
+        // zombie, whose stack Linux has let go of (collect_syscall): a group's first thread that
+        // exited before the others is one.
+        const KernelPidSleepCall *call = &target->view.call;
+        int ended_first = target->view.process.leader_exited && target->view.task.id == target->view.process.id;
+        if (target->view.task.state == KERNEL_PID_ZOMBIE || target->view.process.state == KERNEL_PID_ZOMBIE ||
+            ended_first)
+            snprintf(line, sizeof(line), "-1 0x0 0x0\n");
+        else if (!atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire))
+            snprintf(line, sizeof(line), "running\n");
+        else if (call->number < 0)
+            snprintf(line, sizeof(line), "%lld 0x%llx 0x%llx\n", (long long)call->number,
+                     (unsigned long long)call->sp, (unsigned long long)call->pc);
+        else
+            snprintf(line, sizeof(line), "%lld 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+                     (long long)call->number, (unsigned long long)call->args[0], (unsigned long long)call->args[1],
+                     (unsigned long long)call->args[2], (unsigned long long)call->args[3],
+                     (unsigned long long)call->args[4], (unsigned long long)call->args[5],
+                     (unsigned long long)call->sp, (unsigned long long)call->pc);
+        *data = copy_text(line, length);
+        break;
+    }
     case FILE_CMDLINE:
         // Its memory says first (memory_cmdline). Where it cannot, a process reads its own arguments
         // whole, and another's as it published them, and so does another process of the same host
@@ -3189,7 +3233,7 @@ static int process_file_status(KernelProcFs *fs, const Target *target, const cha
     size_t length = 0;
     if ((error = process_file(fs, target, what, &data, &length))) return error;
     free(data);
-    directory_stat(out, process_ino(id, what), 0100444u, 1);
+    directory_stat(out, process_ino(id, what), what == FILE_SYSCALL ? 0100400u : 0100444u, 1);
     out->size = (int64_t)length;
     return 0;
 }

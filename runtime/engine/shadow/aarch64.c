@@ -6,6 +6,7 @@
 #include "aarch64_aot.h"
 #include "code_space.h"
 #include "gdb_rsp.h"
+#include "slab.h"
 #include "translation.h"
 #include "watch.h"
 #include "../../arch/aarch64/access_decode.h"
@@ -132,6 +133,7 @@ struct AArch64ShadowSpace {
     uint64_t private_unit;
     // The engine runs the threaded tier, not translated code ("The threaded tier").
     int threaded;
+    ShadowSlab patch_pool;
 };
 
 static _Thread_local size_t host_scopes, blocked_scopes;
@@ -318,7 +320,7 @@ static void free_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     ++engine->stats.reclaimed_banks;
 }
 
-static void remove_patch(DirectPatch *p) {
+static void remove_patch(AArch64ShadowSpace *engine, DirectPatch *p) {
     if (p->source) {
         if (p->s_prev) p->s_prev->s_next = p->s_next;
         else p->source->out_patches = p->s_next;
@@ -331,14 +333,14 @@ static void remove_patch(DirectPatch *p) {
         if (p->t_next) p->t_next->t_prev = p->t_prev;
         p->target_obj = NULL;
     }
-    free(p);
+    shadow_slab_free(&engine->patch_pool, p);
 }
 
 static void unpatch_page(AArch64ShadowSpace *engine, AArch64ShadowPage *page) {
     while (page->in_patches) {
         DirectPatch *p = page->in_patches;
         engine->host->patch_code((uint32_t *)p->patch_site, p->orig_insn);
-        remove_patch(p);
+        remove_patch(engine, p);
     }
 }
 
@@ -350,7 +352,7 @@ static void retire_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     while (bank->out_patches) {
         DirectPatch *p = bank->out_patches;
         engine->host->patch_code((uint32_t *)p->patch_site, p->orig_insn);
-        remove_patch(p);
+        remove_patch(engine, p);
     }
     for (AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
          page; page = page->next_in_bank)
@@ -867,7 +869,7 @@ static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memo
          held = guest_region_overlapping(memory, guest_page, end, held)) {
         GuestRegion r = *held;
         uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_CODE_SIZE <= r.size - off) {
+        if (FN_CODE_SIZE <= r.size - off) {
             // A code digest alone does not grant a data read. Reject
             // execute-only mappings, shared aliases and retained files.
             *literal_data = !r.file && (r.permissions & (GUEST_READ | GUEST_SHARED | GUEST_SYSV_SHARED)) == GUEST_READ;
@@ -1453,7 +1455,7 @@ static void link_branch(AArch64ShadowSpace *engine, uintptr_t patch_site, CodeBa
         ++engine->stats.direct_patches;
         return;
     }
-    DirectPatch *p = malloc(sizeof(*p));
+    DirectPatch *p = shadow_slab_alloc(&engine->patch_pool, sizeof(*p));
     if (!p) return;
     *p = (DirectPatch){
         .patch_site = patch_site, .orig_insn = orig, .target_page = target->guest_page,
@@ -1803,6 +1805,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     for (CodeBank *bank = atomic_load(&engine->banks); bank; bank = atomic_load(&bank->next))
         retire_bank(engine, bank);
     collect_banks(engine);
+    shadow_slab_destroy(&engine->patch_pool);
     share_reset_locked(engine);
     drop_return_stacks(engine);
 }
@@ -1851,6 +1854,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     // The other threads, their translations and their code spaces are gone with the banks.
     shadow_translations_forked(&engine->translations);
     shadow_code_spaces_reset(&engine->spaces);
+    shadow_slab_destroy(&engine->patch_pool);
     memset(engine->own_spaces, 0, sizeof(engine->own_spaces));
     // The banks went, shared ones' records with them: the child does not share.
     memset(engine->shared_banks, 0, sizeof(engine->shared_banks));

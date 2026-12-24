@@ -20,6 +20,17 @@ typedef NommuSpace WasmSpace;
 // Fresh zeroed pages from WebAssembly linear memory (memory.grow); never returned to the host.
 void *wasm_memory_fresh(size_t bytes);
 
+typedef struct WasmMemoryStats {
+    uint64_t total_chunks;   // total 64 KiB chunks carved from linear memory
+    uint64_t live_chunks;    // currently held by at least one guest window
+    uint64_t free_chunks;    // recycled and available in the chunk free stack
+    uint64_t dedup_hits;     // cumulative 64 KiB chunks deduplicated via dedup_ro
+    uint64_t dedup_indexed;  // live 64 KiB RO chunks currently indexed in ro_table
+    uint64_t table_bytes;    // cumulative bytes carved for GuestPaged tables
+} WasmMemoryStats;
+
+void wasm_memory_stats(WasmMemoryStats *out);
+
 int wasm_space_init(WasmSpace *space, size_t page_size);
 static inline void wasm_space_enable_64bit(WasmSpace *space) { nommu_space_enable_64bit(space); }
 static inline void wasm_space_reset(WasmSpace *space) { nommu_space_reset(space); }

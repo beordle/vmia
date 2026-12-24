@@ -1,3 +1,4 @@
+#include "abi/guest_abi.h"
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
@@ -335,7 +336,27 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
         task->sleep_tid = task->tid;
         task->sleep_slot = 0;
     }
-    kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping);
+    KernelPidSleepCall call = {.number = -1}, *published = NULL;
+    if (sleeping && task->call) {
+        // As Linux's collect_syscall: the number the call was (orig_ax), the rest as the registers
+        // are now, which after a signal's frame are the handler's.
+        call.number = (int64_t)task->call->number;
+        for (int i = 0; i < 6; ++i) call.args[i] = task->call->args[i];
+        const GuestAbi *abi = task->process->abi;
+        const GuestContext *regs = task->call->regs;
+        if (abi && regs) {
+            if (abi->syscall_arguments) abi->syscall_arguments(regs, call.args);
+            call.sp = abi->stack_pointer(regs);
+            call.pc = task->call_pc ? task->call_pc : abi->program_counter(regs);
+        }
+        published = &call;
+    } else if (sleeping && task->regs && task->process->abi) {
+        // Outside a call (a stop at a safe point): Linux's "-1 SP PC", of where the guest was.
+        call.sp = task->process->abi->stack_pointer(task->regs);
+        call.pc = task->process->abi->program_counter(task->regs);
+        published = &call;
+    }
+    kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping, published);
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
