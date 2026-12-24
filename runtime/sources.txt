@@ -319,6 +319,7 @@ core/instance/process_table.c
 core/instance/user_namespace.c
 core/event/waiter.c
 core/event/kernel_lock.c
+core/trace.c
 core/event/wake.c
 core/sched/sched.c
 core/task/clock.c
