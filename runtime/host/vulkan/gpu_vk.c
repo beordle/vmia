@@ -1035,13 +1035,9 @@ static char g_vk_cache_dir[512];
 
 static VmiaDlHandle vk_open_swiftshader(void) {
 #if !defined(_WIN32) && !defined(__APPLE__)
-    if (g_vk_cache_dir[0]) {
+    if (g_vk_cache_dir[0]) { // $VMIA_HOME/lib; never the cache itself, which a sandboxed worker can write
         char path[640];
         if (snprintf(path, sizeof(path), "%s/../../lib/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
-            VmiaDlHandle h = vk_dlopen(path);
-            if (h) return h;
-        }
-        if (snprintf(path, sizeof(path), "%s/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
             VmiaDlHandle h = vk_dlopen(path);
             if (h) return h;
         }
