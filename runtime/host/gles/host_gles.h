@@ -117,7 +117,8 @@ typedef struct HostGlesApi {
     void (*copy_buffer_sub_data)(void *ctx, uint32_t read_target, uint32_t write_target,
                                  uint64_t read_off, uint64_t write_off, uint64_t size);
     // Optional: backend-native live state snapshot (e.g. WebGPUGl async readback + live object table).
-    // Both callbacks are required for host_gles_snapshot_save/restore (returns -LINUX_ENOTSUP otherwise).
+    // Both callbacks are required for host_gles_snapshot_save/restore once a GLES context
+    // is live (-LINUX_ENOTSUP otherwise); without one there is no state of the backend's to save.
     int (*snapshot_save)(void *ctx, uint8_t **out_buf, size_t *out_len);
     int (*snapshot_restore)(void *ctx, const uint8_t *buf, size_t len);
 } HostGlesApi;

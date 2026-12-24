@@ -981,15 +981,25 @@ static int name_map_read(GlesNameMap *m, const uint8_t *buf, size_t len, size_t 
     return 0;
 }
 
+static int live_gles_contexts(const HostGles *g) {
+    for (size_t i = 0; i < g->context_count; ++i)
+        if (g->contexts[i].is_gles) return 1;
+    return 0;
+}
+
 int host_gles_snapshot_save(HostGles *g, uint8_t **out_buf, size_t *out_len) {
     if (!g || !out_buf || !out_len) return -LINUX_EINVAL;
     *out_buf = NULL;
     *out_len = 0;
-    if (!g->api.snapshot_save || !g->api.snapshot_restore) return -LINUX_ENOTSUP;
     uint8_t *be_buf = NULL;
     size_t be_len = 0;
-    int err = g->api.snapshot_save(g->api.ctx, &be_buf, &be_len);
-    if (err) return err;
+    // An instance that never opened a GLES context has nothing of the backend's to save, so it can be
+    // saved whatever the backend can do (a browser with WebGL2 only).
+    if (live_gles_contexts(g)) {
+        if (!g->api.snapshot_save || !g->api.snapshot_restore) return -LINUX_ENOTSUP;
+        int err = g->api.snapshot_save(g->api.ctx, &be_buf, &be_len);
+        if (err) return err;
+    }
     uint32_t n = 0;
     size_t total = 8u + 4u + be_len; // magic(4) + n_ctx(4) + ... + be_len(4) + be_buf
     for (size_t i = 0; i < g->context_count; ++i) {
@@ -1029,7 +1039,6 @@ int host_gles_snapshot_save(HostGles *g, uint8_t **out_buf, size_t *out_len) {
 
 int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
     if (!g || (!buf && len)) return -LINUX_EINVAL;
-    if (!g->api.snapshot_restore) return -LINUX_ENOTSUP;
     if (len < 4) return -LINUX_EINVAL;
     size_t pos = 0;
     uint32_t magic = 0;
@@ -1061,5 +1070,7 @@ int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
     uint32_t be_len = 0;
     memcpy(&be_len, buf + pos, 4); pos += 4;
     if (be_len > len - pos) return -LINUX_EINVAL;
+    if (!n && !be_len) return 0; // saved without a live context
+    if (!g->api.snapshot_restore) return -LINUX_ENOTSUP;
     return g->api.snapshot_restore(g->api.ctx, buf + pos, be_len);
 }
