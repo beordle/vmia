@@ -1432,9 +1432,10 @@ static int spv_cfg_build_dag_plan(SpvDagPlan *p, const AirBcModule *mod,
             }
         }
     }
-    p->ipdom[num_bbs] = num_bbs;
+    // From the last block to the first: every edge leads to a later one, whose answer is there by then.
+    for (uint32_t b = 0; b <= num_bbs; ++b) p->ipdom[b] = num_bbs;
     for (uint32_t bi = num_bbs; bi-- > 0;) {
-        if (!p->reachable[bi]) { p->ipdom[bi] = num_bbs; continue; }
+        if (!p->reachable[bi]) continue;
         const AirInst *term = spv_cfg_bb_term(mod, bb_head, inst_next, bi);
         uint32_t succs[512];
         uint32_t ns = spv_cfg_collect_succs(term, num_bbs, succs, 512u);

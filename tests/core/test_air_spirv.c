@@ -347,7 +347,7 @@ static void cfg_module(AirBcModule *mod, const CfgGraph *g) {
             cfg_ops(ins, 2, CFG_ARG, 2, 0);
             ins = cfg_add(mod, AIR_OP_STORE, 0, 0, b);
             cfg_ops(ins, 2, ins->ssa_id - 1u, ins->ssa_id - 2u, 0);
-            ins = cfg_add(mod, AIR_OP_RET, 0, 0, b);
+            cfg_add(mod, AIR_OP_RET, 0, 0, b);
         } else if (g->is_switch[b]) {
             uint32_t cases = g->succs[b] - 1u;
             ins = cfg_add(mod, AIR_OP_BINOP, 5, 1, b);
@@ -409,6 +409,15 @@ static float cfg_run_air(const AirBcModule *mod, float input) {
     return result;
 }
 
+// An id of the module, below its bound.
+static uint32_t spv_id(uint32_t id, uint32_t bound) {
+    if (id >= bound) {
+        printf("  the module names id %u of %u\n", id, bound);
+        exit(1);
+    }
+    return id;
+}
+
 static uint32_t spv_use(const uint32_t *v, const uint8_t *have, uint32_t id, int *bad) {
     if (!have[id]) *bad = 1;
     return v[id];
@@ -427,32 +436,33 @@ static int cfg_run_spirv(const AirSpirvModule *spv, float input, float *result) 
     size_t i = 5, entry = 0;
     for (; i < spv->word_count; i += w[i] >> 16) {
         uint32_t op = w[i] & 0xffffu;
-        if (op == 43 || op == 50) { v[w[i + 2]] = w[i + 3]; have[w[i + 2]] = 1; }
-        else if (op == 41 || op == 42 || op == 48 || op == 49) { v[w[i + 2]] = op == 41 || op == 48; have[w[i + 2]] = 1; }
-        else if (op == 44 || op == 46 || op == 51) have[w[i + 2]] = 1;
-        else if (op == 59 && !entry) buffer[w[i + 2]] = w[i + 3] == 12 || w[i + 3] == 2; // StorageBuffer, Uniform
+        if (op == 43 || op == 50) { v[spv_id(w[i + 2], bound)] = w[i + 3]; have[spv_id(w[i + 2], bound)] = 1; }
+        else if (op == 41 || op == 42 || op == 48 || op == 49) { v[spv_id(w[i + 2], bound)] = op == 41 || op == 48; have[spv_id(w[i + 2], bound)] = 1; }
+        else if (op == 44 || op == 46 || op == 51) have[spv_id(w[i + 2], bound)] = 1;
+        else if (op == 59 && !entry) buffer[spv_id(w[i + 2], bound)] = w[i + 3] == 12 || w[i + 3] == 2; // StorageBuffer, Uniform
         else if (op == 54 && !entry) entry = i;
-        else if (op == 248) label[w[i + 1]] = i;
+        else if (op == 248) label[spv_id(w[i + 1], bound)] = i;
     }
     for (i = entry; !bad;) {
         const uint32_t *o = &w[i];
         uint32_t op = o[0] & 0xffffu;
         size_t next = i + (o[0] >> 16);
-#define USE(n) spv_use(v, have, o[n], &bad)
-#define DEF(x) do { uint32_t made = (x); v[o[2]] = made; have[o[2]] = 1; } while (0)
+#define ID(n) spv_id(o[n], bound)
+#define USE(n) spv_use(v, have, ID(n), &bad)
+#define DEF(x) do { uint32_t made = (x); v[ID(2)] = made; have[ID(2)] = 1; } while (0)
         float f;
         if (++steps > 100000u) { bad = 1; break; }
         switch (op) {
-        case 59: have[o[2]] = 2; break;
-        case 65: have[o[2]] = 1; buffer[o[2]] = buffer[o[3]]; break;
+        case 59: have[ID(2)] = 2; break;
+        case 65: have[ID(2)] = 1; buffer[ID(2)] = buffer[ID(3)]; break;
         case 61:
-            if (buffer[o[3]]) { memcpy(&v[o[2]], &input, 4); have[o[2]] = 1; }
-            else if (have[o[3]] == 2) DEF(mem[o[3]]);
-            else { v[o[2]] = 0; have[o[2]] = 1; } // a built-in or the push constants, all zero
+            if (buffer[ID(3)]) { memcpy(&v[ID(2)], &input, 4); have[ID(2)] = 1; }
+            else if (have[ID(3)] == 2) DEF(mem[ID(3)]);
+            else { v[ID(2)] = 0; have[ID(2)] = 1; } // a built-in or the push constants, all zero
             break;
         case 62:
-            if (buffer[o[1]]) { uint32_t x = USE(2); memcpy(result, &x, 4); }
-            else mem[o[1]] = USE(2);
+            if (buffer[ID(1)]) { uint32_t x = USE(2); memcpy(result, &x, 4); }
+            else mem[ID(1)] = USE(2);
             break;
         case 109: { uint32_t x = USE(3); memcpy(&f, &x, 4); DEF((uint32_t)f); break; }
         case 112: { f = (float)USE(3); uint32_t x; memcpy(&x, &f, 4); DEF(x); break; }
@@ -466,18 +476,19 @@ static int cfg_run_spirv(const AirSpirvModule *spv, float input, float *result) 
         case 176: DEF(USE(3) < USE(4)); break;
         case 194: DEF(USE(3) >> (USE(4) & 31u)); break;
         case 199: DEF(USE(3) & USE(4)); break;
-        case 249: next = label[o[1]]; break;
-        case 250: next = label[USE(1) ? o[2] : o[3]]; break;
+        case 249: next = label[ID(1)]; break;
+        case 250: next = label[USE(1) ? ID(2) : ID(3)]; break;
         case 251: {
             uint32_t x = USE(1);
-            next = label[o[2]];
+            next = label[ID(2)];
             for (uint32_t k = 3; k + 1u < o[0] >> 16; k += 2)
-                if (o[k] == x) next = label[o[k + 1u]];
+                if (o[k] == x) next = label[ID(k + 1u)];
             break;
         }
         case 253: goto done;
         default: break;
         }
+#undef ID
 #undef USE
 #undef DEF
         if (!next) bad = 1;
