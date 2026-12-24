@@ -85,7 +85,7 @@ static inline size_t darwin_channel_bucket(const DarwinAbiState *state, uint32_t
 }
 
 static inline void darwin_port_link_channel(DarwinAbiState *state, DarwinPort *port) {
-    if (!port->channel) return;
+    if (!state || !port->channel) return;
     size_t bucket = darwin_channel_bucket(state, port->channel);
     port->channel_next = state->channel_head[bucket];
     state->channel_head[bucket] = (uint16_t)(port->slot + 1u);
@@ -2697,7 +2697,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     int result = darwin_mach_send_channel(task, darwin, port, header, body, length);
     if (result != -LINUX_EAGAIN) goto out;
     Instance *instance = task->process->instance;
-    if (!instance || !instance->events || !instance->wake || !darwin->unlock_before_wait || !darwin->lock_after_wait)
+    if (!instance || !instance->events || !instance->wake || !darwin || !darwin->unlock_before_wait || !darwin->lock_after_wait)
         goto out;
 
     // XNU semantics: MACH_SEND_TIMEOUT with timeout=0 returns MACH_SEND_TIMED_OUT

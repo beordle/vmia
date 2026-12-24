@@ -239,7 +239,8 @@ static uint64_t br_read(BcBitReader *br, uint32_t n) {
         uint32_t bit = (uint32_t)(br->bitpos & 7u);
         uint32_t take = 8u - bit;
         if (take > n) take = n;
-        uint64_t chunk = (uint64_t)((br->buf[bi] >> bit) & ((1u << take) - 1u));
+        uint32_t mask = take >= 8u ? 0xffu : ((1u << take) - 1u);
+        uint64_t chunk = (uint64_t)((br->buf[bi] >> bit) & mask);
         val |= chunk << shift;
         br->bitpos += take;
         shift += take;
@@ -371,6 +372,7 @@ static int bc_push_abbrev(BcAbbrev **arr, uint32_t *count, uint32_t *cap, BcAbbr
             bc_abbrev_free(&ab);
             return -1;
         }
+        memset(na + *cap, 0, (ncap - *cap) * sizeof(*na));
         *arr = na;
         *cap = ncap;
     }
@@ -1266,9 +1268,10 @@ static int bc_parse_block(BcParser *p, uint32_t block_id, uint32_t abbrev_w, int
             nvals = (size_t)nops;
         } else {
             uint64_t idx = aid - 4;
-            if (idx >= ab_count) goto fail;
+            if (!abbrevs || idx >= ab_count) goto fail;
             const BcAbbrev *ab = &abbrevs[idx];
-            for (uint32_t i = 0; i < ab->count; ++i) {
+            uint32_t op_count = ab->count;
+            for (uint32_t i = 0; i < op_count; ++i) {
                 uint8_t k = ab->ops[i].kind;
                 uint64_t arg = ab->ops[i].val;
                 if (k == ABBREV_OP_ARRAY) {

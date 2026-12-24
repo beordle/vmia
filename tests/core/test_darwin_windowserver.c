@@ -90,7 +90,7 @@ static int decode_sls_tlv(const unsigned char *buf, size_t len, DecodedSlsEvent 
 
 static void test_click_event_number_pairing(void) {
     unsigned char raw[248];
-    DecodedSlsEvent d1, g1, u1, d2, u2;
+    DecodedSlsEvent d1 = {0}, g1 = {0}, u1 = {0}, d2 = {0}, u2 = {0};
 
     DarwinVirtualEvent ev_down = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 42.0, .y = 215.0, .button = 0};
     DarwinVirtualEvent ev_drag = {.kind = DARWIN_VEV_MOUSE_DRAG, .x = 44.0, .y = 216.0, .button = 0};
@@ -165,7 +165,7 @@ static void test_motion_coalescing_preserves_clicks(void) {
 
 static void test_focus_event_encoding(void) {
     unsigned char raw[248];
-    DecodedSlsEvent f_on, f_off;
+    DecodedSlsEvent f_on = {0}, f_off = {0};
 
     DarwinVirtualEvent gain = {.kind = DARWIN_VEV_FOCUS, .focused = 1};
     size_t n = darwin_windowserver_encode_sls_event(&gain, 1000, 0x564d, 100, raw);
@@ -316,7 +316,7 @@ static void test_drag_coalescing_and_button_types(void) {
 
     // Right and middle button SLS types + eventNumber pairing.
     unsigned char raw[248];
-    DecodedSlsEvent rd, ru, md, mu;
+    DecodedSlsEvent rd = {0}, ru = {0}, md = {0}, mu = {0};
     DarwinVirtualEvent rdown = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 20.0, .y = 30.0, .button = 1};
     DarwinVirtualEvent rup = {.kind = DARWIN_VEV_MOUSE_UP, .x = 20.0, .y = 30.0, .button = 1};
     size_t n = darwin_windowserver_encode_sls_event(&rdown, 1000, 0x564d, 10, raw);
@@ -342,7 +342,7 @@ static void test_drag_coalescing_and_button_types(void) {
 
 static void test_modifier_shortcuts_and_window_close(void) {
     unsigned char raw[248];
-    DecodedSlsEvent cmd2, close_ev;
+    DecodedSlsEvent cmd2 = {0}, close_ev = {0};
 
     // Cmd+2 (Scientific Calculator mode shortcut): DISPLAY_MOD_META (1<<6) -> 0x100000
     DarwinVirtualEvent ev_cmd2 = {
@@ -489,7 +489,7 @@ static void test_surface_layout_vmia_window_keys(void) {
 
 static void test_text_input_and_keypad_encoding(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
 
     // Text input '7', '+', '.', and non-ASCII '中' must NOT send keycode=0 (kVK_ANSI_A).
     DarwinVirtualEvent ev7 = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '7'};
@@ -531,7 +531,7 @@ static void test_text_input_and_keypad_encoding(void) {
 
 static void test_window_resize_sentinel_encoding(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
     DarwinVirtualEvent ev_res = {
         .kind = DARWIN_VEV_WINDOW_RESIZE,
         .x = 580.0,
@@ -547,7 +547,7 @@ static void test_window_resize_sentinel_encoding(void) {
 
 static void test_popup_click_screen_origin_and_unregister(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
 
     kernel_darwin_windowserver_set_active_wid(1001);
     kernel_darwin_windowserver_set_popup(1001, 1000, 140, 50);
@@ -591,7 +591,7 @@ static void test_popup_click_screen_origin_and_unregister(void) {
 
 static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
 
     // 1. Auto multi-click detection: 3 rapid clicks within 500ms and <= 4px -> click_state 1, 2, 3.
     DarwinVirtualEvent md = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 120.0, .y = 80.0, .button = 0};
@@ -656,7 +656,7 @@ static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
 
 static void test_cross_window_multiclick_reset_and_slot_churn(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
     uint64_t t = UINT64_C(20000000000);
 
     // Click in window 1000 then within 100ms click at same coords in window 1001 -> must reset to click_state=1.
@@ -720,7 +720,7 @@ static void test_high_frequency_mixed_input_flood_preserves_clicks(void) {
 
 static void test_all_modifier_combinations_and_special_keys(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
     // Shift (1<<0) + CapsLock (1<<1) + Ctrl (1<<2) + Opt (1<<3) + Cmd (1<<6)
     uint32_t all_mods = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 6);
     DarwinVirtualEvent kev = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x35u /* Escape */, .modifiers = all_mods};
@@ -742,7 +742,7 @@ static void test_all_modifier_combinations_and_special_keys(void) {
 
 static void test_multi_window_focus_switching_and_independent_clicks(void) {
     unsigned char raw[248];
-    DecodedSlsEvent f1, d1, u1, f2, d2, u2;
+    DecodedSlsEvent f1 = {0}, d1 = {0}, u1 = {0}, f2 = {0}, d2 = {0}, u2 = {0};
 
     // 3 simultaneous top-level windows (like Stickies): focus + click on wid 2001 then wid 2002.
     DarwinVirtualEvent ev_f1 = {.kind = DARWIN_VEV_FOCUS, .win_id = 0x400007d1u, .focused = 1};
@@ -781,7 +781,7 @@ static void test_multi_window_focus_switching_and_independent_clicks(void) {
 
 static void test_slider_drag_smooth_coalescing_and_deltas(void) {
     unsigned char raw[248];
-    DecodedSlsEvent dec;
+    DecodedSlsEvent dec = {0};
     // Horizontal slider drag (e.g. Digital Color Meter Aperture Size): dx positive, dy zero.
     DarwinVirtualEvent dr = {
         .kind = DARWIN_VEV_MOUSE_DRAG,

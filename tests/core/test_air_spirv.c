@@ -10,21 +10,21 @@ static uint8_t *read_whole_file(const char *path, size_t *out_size) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+        (void)fclose(f);
         return NULL;
     }
     long sz = ftell(f);
     if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
+        (void)fclose(f);
         return NULL;
     }
     uint8_t *buf = malloc((size_t)sz);
     if (!buf) {
-        fclose(f);
+        (void)fclose(f);
         return NULL;
     }
     size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
+    (void)fclose(f);
     if (n != (size_t)sz) {
         free(buf);
         return NULL;

@@ -577,7 +577,7 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
                             }
                             if (ev.filter == EVFILT_TIMER) {
                                 int64_t now = kernel_clock_monotonic_ns();
-                                int64_t period_ns = 0, target_deadline = now;
+                                int64_t period_ns = 0, target_deadline;
                                 if (ev.fflags & NOTE_MACHTIME) {
                                     uint32_t tb[2] = {1, 1};
                                     if (darwin && darwin->timebase) darwin->timebase(tb);

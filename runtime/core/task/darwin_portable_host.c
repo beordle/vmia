@@ -679,7 +679,15 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
             cache_key = dsc_fnv1a(cache_key, dsc_hdr, sizeof(dsc_hdr));
         for (size_t i = 0; i < mapping_count; ++i) {
             if (!segs[i].mapping.slide_size) continue;
-            cache_key = dsc_fnv1a(cache_key, &segs[i].mapping, sizeof(segs[i].mapping));
+            uint64_t mvals[6] = {
+                segs[i].mapping.address,
+                segs[i].mapping.size,
+                segs[i].mapping.file_offset,
+                segs[i].mapping.slide_size,
+                segs[i].mapping.slide_address,
+                ((uint64_t)segs[i].mapping.max_prot << 32) | segs[i].mapping.init_prot,
+            };
+            cache_key = dsc_fnv1a(cache_key, mvals, sizeof(mvals));
         }
         snprintf(template_path, sizeof(template_path), "/tmp/.vmia-dsc-%016llx.slide",
                  (unsigned long long)cache_key);

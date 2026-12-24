@@ -280,7 +280,7 @@ static void *vdisp_e2e_thread_fn(void *arg) {
         }
         char line[256] = {0};
         (void)fgets(line, sizeof(line), f);
-        fclose(f);
+        (void)fclose(f);
         unlink(cmd_path);
 
         FILE *out = fopen(tmp_path, "w");
@@ -519,7 +519,7 @@ static void *vdisp_e2e_thread_fn(void *arg) {
                                     rgba[i * 4u + 2u] = b;
                                     rgba[i * 4u + 3u] = a;
                                 }
-                                fwrite(rgba, 1, n * 4u, pf);
+                                (void)fwrite(rgba, 1, n * 4u, pf);
                                 free(rgba);
                                 ok = 1;
                             }
@@ -532,12 +532,12 @@ static void *vdisp_e2e_thread_fn(void *arg) {
                                     rgb[i * 3u + 1u] = copy[i * 4u + 1u]; // G
                                     rgb[i * 3u + 2u] = copy[i * 4u + 0u]; // B
                                 }
-                                fwrite(rgb, 1, n * 3u, pf);
+                                (void)fwrite(rgb, 1, n * 3u, pf);
                                 free(rgb);
                                 ok = 1;
                             }
                         }
-                        fclose(pf);
+                        (void)fclose(pf);
                     }
                     free(copy);
                 }
@@ -547,8 +547,8 @@ static void *vdisp_e2e_thread_fn(void *arg) {
             if (out) fprintf(out, "{\"ok\":false}\n");
         }
         if (out) {
-            fclose(out);
-            rename(tmp_path, resp_path);
+            (void)fclose(out);
+            (void)rename(tmp_path, resp_path);
         }
     }
     return NULL;

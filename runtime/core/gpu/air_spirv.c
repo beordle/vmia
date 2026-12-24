@@ -1887,7 +1887,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     // early returns, discard_fragment, irreducible CFGs) with guaranteed SPIR-V 1.3 validity.
     uint32_t entry_scalar = cur_scalar;
     uint32_t entry_vec4 = cur_vec4;
-    uint32_t cur_ptr = 0; (void)cur_ptr;
     uint32_t cur_bool_cond = 0;
     SpvVal ret_val;
     memset(&ret_val, 0, sizeof(ret_val));
@@ -2006,7 +2005,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             cur_scalar = entry_scalar;
             cur_vec4 = entry_vec4;
             cur_bool_cond = id_c_false;
-            cur_ptr = 0;
             prev_bb_val = next_id++;
             spv_op(&body, SPV_OP_LOAD, 4);
             spv_push(&body, id_u32);
@@ -2130,7 +2128,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_push(&body, ssbo_var);
                 spv_push(&body, id_c_u32_zero);
                 spv_push(&body, idx_id);
-                cur_ptr = ptr_res;
                 if (this_val < ssa_cap && ssa_vals) {
                     PUB_V(this_val, SPV_VAL_PTR, ptr_res);
                     ssa_vals[this_val].res_slot = bslot;
@@ -2197,7 +2194,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_push(&body, ssbo_var);
                         spv_push(&body, id_c_u32_zero);
                         spv_push(&body, base_off);
-                        cur_ptr = ptr_id;
                     }
                     SpvValKind lk = spv_air_type_to_kind(mod, ins->type_idx);
                     int has_dyn_w = (pv && pv->kind == SPV_VAL_PTR && pv->ptr_word_id && (!use_cfg || pv->def_bb == cur_bb_tag));
@@ -3852,7 +3848,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_push(&body, res);
                 spv_push(&body, comb);
                 spv_push(&body, eff_uv);
-                cur_vec4 = res;
                 sampled_tex_vec4 = res;
                 sampled_tex = 1;
             }

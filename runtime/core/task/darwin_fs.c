@@ -712,7 +712,7 @@ static int darwin_may_be_nested(const KernelMount *mount, uint64_t dev) {
 // walk. Never reuse it for another statfs: either layer may have changed.
 static int darwin_volume_parents(KernelFiles *files, const KernelMount *mount, char *path, size_t *length,
                                  uint64_t dev) {
-    if (!mount->volume_tree || files->fs->root.mount || files->fs->root_unavailable ||
+    if (!files || !files->fs || !mount->volume_tree || files->fs->root.mount || files->fs->root_unavailable ||
         mount->detached || mount->bind_origin || kernel_files_may_use(mount->ops)) return 0;
     char *slash = strrchr(path, '/');
     if (!slash || slash == path) return 0;

@@ -20,21 +20,21 @@
                                      (unsigned)PREFIX##_SPARE_COUNT;                                    \
         return first - 1u;                                                                              \
     }                                                                                                   \
-    static TYPE *PREFIX##_take(void) {                                                                  \
+    static TYPE *PREFIX##_take(void) { /* NOLINT(bugprone-macro-parentheses) */                         \
         unsigned first = PREFIX##_spare_first();                                                        \
         for (unsigned n = 0; n < (unsigned)PREFIX##_SPARE_COUNT; ++n) {                                 \
             _Atomic(TYPE *) *slot = &PREFIX##_spares[(first + n) % (unsigned)PREFIX##_SPARE_COUNT].spare; \
             if (!atomic_load_explicit(slot, memory_order_relaxed)) continue;                            \
-            TYPE *spare = atomic_exchange_explicit(slot, NULL, memory_order_acquire);                   \
+            TYPE *spare = atomic_exchange_explicit(slot, NULL, memory_order_acquire); /* NOLINT(bugprone-macro-parentheses) */ \
             if (spare) return spare;                                                                    \
         }                                                                                               \
         return malloc(ALLOC_BYTES);                                                                     \
     }                                                                                                   \
-    static void PREFIX##_give(TYPE *item) {                                                             \
+    static void PREFIX##_give(TYPE *item) { /* NOLINT(bugprone-macro-parentheses) */                    \
         if (!item) return;                                                                              \
         unsigned first = PREFIX##_spare_first();                                                        \
         for (unsigned n = 0; n < (unsigned)PREFIX##_SPARE_COUNT; ++n) {                                 \
-            TYPE *empty = NULL;                                                                         \
+            TYPE *empty = NULL; /* NOLINT(bugprone-macro-parentheses) */                                \
             if (atomic_compare_exchange_strong_explicit(                                                \
                     &PREFIX##_spares[(first + n) % (unsigned)PREFIX##_SPARE_COUNT].spare, &empty, item, \
                     memory_order_release, memory_order_relaxed))                                        \
