@@ -22,7 +22,7 @@
 ## 1. 目标和预期收益
 
 x86-64 宿主上要跑只带 arm64 原生库的安卓应用。现在的做法是跑整个 arm64 镜像：framework、ART、
-system_server、SurfaceFlinger 和应用的全部代码都经 IR JIT 翻译（`worker/linux_x86_64.c` 的 `a64_jit_*`，
+system_server、SurfaceFlinger 和应用的全部代码都经 IR JIT 翻译（`worker/linux_cross_engine.c`，
 `worker/cross_aarch64_elf.c`）。
 
 本文的做法：跑 x86-64 镜像，系统部分在同架构的 shadow 引擎上（`engine/shadow/x86_64.c`）；应用的 Java 代码
@@ -186,7 +186,7 @@ ro.dalvik.vm.isa.arm64=x86_64
 | 部分 | 位置 | 性质 |
 | --- | --- | --- |
 | 设备 `/dev/vmia-isa` | `core/fs/isa_dev.{h,c}`（设备、校验、状态的拷入拷出），线上格式 `core/fs/isa_abi.h` | VMIA 自己的接口，只在 `vmia run --isa aarch64` 时存在 |
-| 线程里的第二个执行器 | `worker/linux_x86_64.c`（把 `a64_jit_*` 里与"作为进程的引擎"无关的部分分出来复用，第 5.1 节） | worker |
+| 线程里的第二个执行器 | `worker/linux_x86_64.c`、`worker/linux_cross_engine.c`（把引擎里与"作为进程的引擎"无关的部分分出来复用，第 5.1 节） | worker |
 | guest 组件 | `runtime/guest/bridge/`（第 6–8 节） | 放进 rootfs 的插件，与 `guest/gles`、`guest/vulkan`、`guest/ctl` 同一层 |
 
 core 对 Linux 语义的改动只有第 5.2、5.3 节列的两处（按调用的 ABI 返回和重启；信号投递分成两半）。
@@ -355,46 +355,46 @@ x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用�
 读到的现状：
 
 - 一个 worker 进程只有一个引擎：`worker.engine`，由 `start_engine` 按 `process.machine` 在 shadow 引擎和
-  `linux_aarch64_ir_jit_engine` 之间选一个（`worker/linux_x86_64.c`）。
+  `linux_cross_engine` 之间选一个（`worker/linux_x86_64.c`）。
 - `abi/guest_abi.h` 写明"a worker runs guests of one architecture only"：`GuestContext` 是按架构编译的类型，
-  x86-64 worker 里它是 x86-64 的，AArch64 的寄存器经不透明缓冲区传递（`CROSS_AARCH64_CONTEXT_WORDS`，
-  `worker/cross_aarch64_elf.h`）。
-- `a64_jit_init` 给 SIGSEGV、SIGBUS、SIGILL、SIGFPE、SIGTRAP 装自己的宿主信号处理函数；`a64_jit_open` 用
+  x86-64 worker 里它是 x86-64 的，AArch64 的寄存器经不透明缓冲区传递（`CrossGuest`，
+  `worker/cross_guest.h`）。
+- `jit_init` 给 SIGSEGV、SIGBUS、SIGILL、SIGFPE、SIGTRAP 装自己的宿主信号处理函数；`jit_open` 用
   `exec_hooks_set` 占用地址空间唯一的执行后端位置（`core/task/exec_hooks.h`：一个 `GuestMemory` 一个后端）。
   shadow 引擎对两者都有自己的（`engine/shadow/x86_64.c` 的 `exec_hooks_set`）。
 - 引擎的 `resume` 不返回；系统调用由引擎以 C 调用交给 `handle_syscall`，返回后引擎从 `call->regs` 继续
   （`host/linux/engine.h`，`LinuxSyscallHandler`）。
-- 实例共享的翻译池在 `a64_jit_init` 里由实例的第一个进程建立，靠 fork 继承（`MAP_SHARED` 匿名映射）。
+- 实例共享的翻译池在 `jit_init` 里由实例的第一个进程建立，靠 fork 继承（`MAP_SHARED` 匿名映射）。
 
 要改的（都在 worker，不动 IR 和前端）。第 0 步做成的样子写在每条后面的"实现"里：
 
-1. 把 `a64_jit_*` 分成两层：**执行器**（每线程的 `CrossAArch64Thread`、私有翻译区、共享池、
-   `cross_aarch64_thread_run_slice` 的循环）和**引擎外壳**（宿主信号处理函数、`resume`、`start`、`clone`）。
+1. 把 `jit_*` 分成两层：**执行器**（每线程的 `CrossThread`、私有翻译区、共享池、
+   `cross_thread_run_slice` 的循环）和**引擎外壳**（宿主信号处理函数、`resume`、`start`、`clone`）。
    arm64 实例照旧用外壳；x86-64 进程里的 ARM 模式只用执行器。
-   实现：都还在 `worker/linux_x86_64.c` 里，没有分出新文件或 `sources.txt` 的新段（执行器要的东西
-   `linux-x86_64-worker` 已经全链接着）。执行器是 `a64_exec_init`（共享池和计数，原 `a64_jit_init` 的后一半）、
-   `a64_exec_space_new/free`（地址空间的那份，`A64JitSpace`）、`a64_jit_alloc_thread`（现在带 CPU 模型的参数：
-   x86-64 实例的 `worker.cpu` 是 x86 的）和 `cross_aarch64_thread_run_slice`；外壳是 `a64_jit_init` 剩下的宿主
-   信号处理函数、`a64_jit_open` 的 `exec_hooks_set` 和库的提示窗口、`start`/`clone`/`fork`/`resume`。ARM 模式
+   实现：两层都在 `worker/linux_cross_engine.c`，ARM 模式的循环在 `worker/linux_x86_64.c`（执行器要的东西
+   `linux-x86_64-worker` 已经全链接着）。执行器是 `linux_cross_executor_init`（共享池和计数，原 `jit_init` 的后一半）、
+   `linux_cross_space_new/free`（地址空间的那份，`LinuxCrossSpace`）、`linux_cross_thread_new`（现在带 CPU 模型的参数：
+   x86-64 实例的 `worker.cpu` 是 x86 的）和 `cross_thread_run_slice`；外壳是 `jit_init` 剩下的宿主
+   信号处理函数、`jit_open` 的 `exec_hooks_set` 和库的提示窗口、`start`/`clone`/`fork`/`resume`。ARM 模式
    是 `isa_start`（实例）、`isa_open/close/exec`（进程）、`isa_thread_free`（线程）、`isa_run`（循环）。执行器
    不靠宿主信号取 guest 的故障（内存访问经 `GuestMemory` 检查），所以不需要自己的宿主信号处理函数；shadow
-   引擎的照旧。`cross_aarch64_elf.{h,c}` 加了 `cross_aarch64_thread_isa_load/save`（线格式与线程状态互转）、
-   `cross_aarch64_thread_syscall_result`、`cross_aarch64_thread_hvc`。
+   引擎的照旧。`cross_aarch64_elf.{h,c}` 加了 `cross_aarch64_isa_load/isa_save`（线格式与线程状态互转）、
+   `cross_thread_call_returned`、`cross_aarch64_hvc`。
 2. 执行后端的钩子做成转发：`invalidate`、`shared_view`、`code_sync` 同时告诉 shadow 引擎和执行器（后者只是
-   `map_gen` 加一，`a64_jit_invalidate`）。只在进程第一次 `RUN` 之后才接上。
+   `map_gen` 加一，`jit_invalidate`）。只在进程第一次 `RUN` 之后才接上。
    实现：转发放在 core，不在 worker：`GuestMemory` 多一个**第二听者**的位置（`exec_also`，
    `exec_hooks_also`，`core/task/exec_hooks.h`），`exec_invalidate`、`exec_shared_view`、`exec_code_sync` 先告诉
    后端、再告诉它。后端（shadow 引擎）仍是唯一的：往 guest 内存的写（`copy_out`）和宿主阻塞只归它，它在
    `execve`、fork 时重新 `exec_hooks_set` 也不会把第二听者挤掉。两个登记不竞争。接上的时机不是"第一次 `RUN`
    之后"，而是 `--isa` 实例里每个 x86-64 进程一开始（`isa_open`，那时只有一个线程；钩子的登记没有锁，多线程
    之后不能改）：这样执行器第一次跑时对地址空间的了解是完整的（哪些映射是共享的、哪些范围失效过），代价是
-   `--isa` 实例里每次 `mmap`/`munmap`/`mprotect` 多一次 `cross_aarch64_space_invalidate`（没有量）。在同一个
+   `--isa` 实例里每次 `mmap`/`munmap`/`mprotect` 多一次 `cross_space_invalidate`（没有量）。在同一个
    宿主进程里 fork 出来的 guest 进程（`--debug window`）拿一份新的，并当作"共享映射未知"。
 3. 共享池在 `--isa aarch64` 的实例启动时就保留地址（现在是 3 GiB 元数据加 3 GiB 代码，`MAP_NORESERVE`），
    这样 zygote fork 出来的应用进程都继承它，同一个应用的各进程、下一次启动都用得上已有的翻译
    （30-persistent-translations.md）。
-   实现：`isa_start` 在实例的第一个进程里、zygote 和任何 fork 之前调 `a64_exec_init` 和
-   `a64_jit_share_take`。池和 arm64 实例的是同一个，键也一样（代码所在文件的身份和内容）；实例结束时保存的
+   实现：`isa_start` 在实例的第一个进程里、zygote 和任何 fork 之前调 `linux_cross_executor_init` 和
+   `linux_cross_engine_name`。池和 arm64 实例的是同一个，键也一样（代码所在文件的身份和内容）；实例结束时保存的
    文件也是同一种（`LINUX_BROKER_CACHE_AARCH64_GUESTS`，x86-64 guest 的翻译是另一个文件，两者并存）。
    检查 L 的 `isa-call-cache-warm`：第二次运行从文件取到第一次的翻译（41 块取 41 块；匿名内存里现写的代码
    每次重译，和 arm64 实例一样）。库的提示窗口（`lib_hint_low/high`）没有接：ARM 库落在 mm 给的任何地址，
@@ -402,7 +402,7 @@ x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用�
 4. ARM 模式的循环跑在哪里：设备的 `ioctl` 在 core 里只做校验并把结构读进线程的待办缓冲，返回一个内部
    结果；`handle_syscall` 在这次调用的锁放掉之后（`kernel_thread_syscall_end` 之后）看到待办，就在分派栈上
    跑执行器的循环，结束时写回结构、设 `rax`，再回到 shadow 引擎。不在持锁的系统调用里面跑 guest 代码。
-   循环的样子就是 `a64_jit_resume` 去掉"不返回"：每片之间看 `interrupted`、`exiting`、`freezing`、
+   循环的样子就是 `jit_resume` 去掉"不返回"：每片之间看 `interrupted`、`exiting`、`freezing`、
    `kernel_signal_deliverable`。
    实现（`handle_syscall` → `isa_run`）与上面有两处不同。其一，**线格式的状态由 core 拿着**：`RUN` 的
    `ioctl` 校验后把结构读进 `KernelTask.isa`（`KernelIsaThread`，每线程一份，第一次 `RUN` 时分配，随任务
@@ -426,7 +426,7 @@ x86-64 进程装的，见到别的架构会拒绝；跳过过滤则给了应用�
 
 core 里有 60 处经 `process->abi` 取 ABI（`core/task/sys_signal.c` 17 处、`ptrace.c` 14 处、`syscall_compat.c`
 11 处、`snapshot.c` 7 处，其余零散）。AArch32 进 AArch64 进程时的做法是在 `execve` 时把整个进程的 `abi` 换掉
-（`cross_aarch64_program_abi`）；IA-32 与 x86-64 共用一种 `GuestContext`。这里两者都不成立：进程的 ABI 是
+（`CrossGuest.abi`）；IA-32 与 x86-64 共用一种 `GuestContext`。这里两者都不成立：进程的 ABI 是
 x86-64 的，个别调用是 AArch64 的，寄存器类型也不同。
 
 做法：系统调用的结果写回、重启时回退 pc 和调用号、`ptrace` 的系统调用停止、seccomp 的回滚这几处，改用
@@ -438,7 +438,7 @@ x86-64 的，个别调用是 AArch64 的，寄存器类型也不同。
 
 - 逐处读了之后，经 `process->abi` 的那些处几乎都是"对寄存器做事"（写回结果、回退、压帧、`ptrace` 读写）。
   ARM 模式的调用不给 core 寄存器（`GuestSyscall.regs` 为 NULL，表里本来就处处判它），这些处就都不碰：
-  结果由 worker 写进 ARM 的 `x0`（`cross_aarch64_thread_syscall_result`），调用用
+  结果由 worker 写进 ARM 的 `x0`（`cross_thread_call_returned`），调用用
   `kernel_thread_syscall_end_bare` 结束（只放锁、处理线程和进程的结束，不投递、不写回，线程的出口工作位
   留给 `ioctl` 的出口）。所以 `process->abi` 的 60 处一处也没改。
 - 真正跟着调用走的是**按机器取布局和取值**的几处，它们读的是 `process->machine` 或文件表的 `machine`：
@@ -561,8 +561,8 @@ logcat。VMIA 的 GDB 服务（40-vdebug.md）不认 ARM 模式。
 
 ### 5.9 地址空间
 
-一个地址空间、一种页大小（4 KiB；`cross_aarch64_guest_abi_4k`），上限是 x86-64 的 2^47。ARM 库由 ARM linker
-在 ARM 模式里 `mmap`，走同一个 mm。AArch64 代码对 47 位地址没有要求。arm64 实例里 `a64_jit_open` 给库的
+一个地址空间、一种页大小（4 KiB；`guest_abi_aarch64_4k`），上限是 x86-64 的 2^47。ARM 库由 ARM linker
+在 ARM 模式里 `mmap`，走同一个 mm。AArch64 代码对 47 位地址没有要求。arm64 实例里 `jit_open` 给库的
 映射设了一个提示窗口（`lib_hint_low/high`），与共享翻译能否在不同地址复用有关；x86-64 进程里是否也要让
 ARM 模式的文件映射落进这个窗口，第 0 步核实。核实的结果：不需要。`isa_call.c` 把 ARM 代码从文件映射到
 mm 给的地址，第二次运行照样从保存的文件取到翻译；窗口没有接。
@@ -956,7 +956,7 @@ WebAssembly、AArch64 Linux）拒绝这个选项并说明原因（只编译过�
 `tests/linux/isa_bridge.c` 和 `tests/android/run_bridge.sh`。都在 x86-64 Linux 上。下面两段"第 0 步之后""第 1 步
 之后"列出它们没有覆盖的。第 2 步以后的内容没有运行过任何东西：除了下面两类读自源码的事实，其余都没有验证。
 
-读自 VMIA 源码的（文件已在正文注明）：引擎的选择和接口、`a64_jit_*` 的结构、`GuestSyscall.abi`、
+读自 VMIA 源码的（文件已在正文注明）：引擎的选择和接口、`jit_*` 的结构、`GuestSyscall.abi`、
 `process->abi` 的使用处数、执行后端的钩子、`/dev/vmia` 的登记方式、guest 驱动的构建和布局规则、
 快照的拒绝写法、Windows x64 worker 的链接清单、`guest/gles` 的平台。
 

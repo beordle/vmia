@@ -299,12 +299,12 @@ static int ptrace_fpregs_set(GuestContext *regs, const void *in) {
     return restore_vfp(regs, &vfp);
 }
 
-const GuestAbi guest_abi_arm32 = {
-    .machine = GUEST_ARM,
+const GuestAbi guest_abi_aarch32 = {
+    .machine = GUEST_AARCH32,
     .page_size = PAGE_SIZE,
-    .task_size = UINT64_C(0x100000000), // TASK_SIZE_32 with 4 KiB pages
+    .task_size = GUEST_AARCH32_TASK_SIZE,
     .arena_start = 0,
-    .arena_end = UINT64_C(0xffff0000), // below the vectors page
+    .arena_end = GUEST_AARCH32_TASK_SIZE,
     .min_signal_stack = MINSIGSTKSZ_ARM,
     .program_counter = program_counter,
     .stack_pointer = stack_pointer,

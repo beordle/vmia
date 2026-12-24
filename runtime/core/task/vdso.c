@@ -400,18 +400,8 @@ _Static_assert(sizeof(Ia32Header) == 52 && sizeof(Ia32Program) == 32 && sizeof(I
 _Static_assert(sizeof(VdsoIa32) <= 4096, "the IA-32 vDSO fits a page");
 enum { IA32_VSYSCALL, IA32_SIGRETURN, IA32_RT_SIGRETURN };
 
-int guest_sigpage_build_arm32(void *page, size_t page_size) {
-    if (page_size < 6 * sizeof(uint32_t)) return -1;
-    memset(page, 0, page_size);
-    // ARM: mov r7, #119 (sigreturn); svc #0. Thumb: movs r7, #119; svc #0. Then the same with 173
-    // (rt_sigreturn). Little-endian words, a Thumb pair's first halfword in the low half.
-    static const uint32_t code[6] = {0xe3a07077u, 0xef000000u, 0xdf002777u,
-                                     0xe3a070adu, 0xef000000u, 0xdf0027adu};
-    memcpy(page, code, sizeof(code));
-    return 0;
-}
-
-int guest_kuser_page_build_arm32(void *page, size_t page_size) {
+// The kuser helpers' page: each helper where kernel_user_helpers.rst puts it.
+int guest_aarch32_vectors_build(void *page, size_t page_size) {
     enum { HELPERS = 0xf60, END = 0x1000 };
     if (page_size < END) return -1;
     memset(page, 0, page_size);
@@ -450,6 +440,11 @@ int guest_kuser_page_build_arm32(void *page, size_t page_size) {
     memcpy(at + 0xfe0, get_tls, sizeof(get_tls));
     uint32_t version = (END - HELPERS) >> 5;
     memcpy(at + 0xffc, &version, sizeof(version));
+    // ARM: mov r7, #119 (sigreturn); svc #0. Thumb: movs r7, #119; svc #0. Then the same with 173
+    // (rt_sigreturn). Little-endian words, a Thumb pair's first halfword in the low half.
+    static const uint32_t sigreturn[6] = {0xe3a07077u, 0xef000000u, 0xdf002777u,
+                                          0xe3a070adu, 0xef000000u, 0xdf0027adu};
+    memcpy(at + GUEST_AARCH32_SIGRETURN_OFFSET, sigreturn, sizeof(sigreturn));
     return 0;
 }
 

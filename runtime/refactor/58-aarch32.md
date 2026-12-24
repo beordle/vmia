@@ -1,7 +1,9 @@
 # 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
-状态：已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
-ABI 层与信号帧（5.1 节）、接进 Linux x86-64 worker（5.2 节），以及 VFP、NEON、ARMv8 的 AArch32 加密
+状态：各宿主共用一个前端、一层系统调用、一种 ABI。Linux x86-64、Linux AArch64（4 KiB 页的宿主）、Windows x64
+（只在 wine 下跑过）和 WebAssembly 能运行 ARM 程序；Windows ARM64、macOS 的两个切片和 iOS **只编译过**（第 8 节）。
+已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
+ABI 层与信号帧（5.1 节）、接进 worker（5.2 节、第 8 节），以及 VFP、NEON、ARMv8 的 AArch32 加密
 指令和 CRC32（3.5 节）：ARM 和 Thumb 的静态程序，软浮点和 armhf（硬浮点、NEON）都跑起来，输出与 qemu-arm
 一致（check L）；Alpine armhf 的动态 busybox 和 apk 能跑（5.3 节）；arm64 ReDroid 带着 32 位 zygote
 （`zygote64_32`）开机（5.4 节）。照 57-ia32.md 的路子来：IA-32 怎么接进
@@ -35,7 +37,7 @@ x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 | 指令翻译 | shadow 引擎早有的兼容模式（CS 0x23） | **没有**，要新写 A32/T32 前端 | 不能复用，这是主要工作量（第 3 节） |
 | 加载 ELFCLASS32 | `core/task/elf.c` | 同一套 ELF32 结构，再收 `EM_ARM`（40），检查 `EF_ARM_EABI_VER5` | 加 machine 即可 |
 | 能力位 | `KernelProcess.ia32`，`kernel_program_machine` | 推广成"这个进程能跑哪种 compat 程序" | 改名推广，不另加一个 |
-| 4 GiB 地址窗口 | `linux_memory_set_ia32` | 同样的窗口；顶端另有 vectors 页（kuser helpers，0xffff0000）和 sigpage | 推广成通用的 32 位窗口，宿主原语不变 |
+| 4 GiB 地址窗口 | `linux_memory_set_compat32` | 同样的窗口；顶端另有 vectors 页（kuser helpers，0xffff0000）和 sigpage | 推广成通用的 32 位窗口，宿主原语不变 |
 | 系统调用表 | `core/syscall_ia32.c`（328 项，其中 44 个转换函数） | ARM EABI 的表 | **拆开**：通用的 compat 结构转换和各架构的表分开（第 4 节） |
 | 信号帧 | `abi/x86_64/ia32.c` | `abi/aarch64/aarch32.c`：ARM 的 `sigframe`/`rt_sigframe`，带 VFP 区 | 新写，`compat_siginfo` 共用 |
 | ptrace 视图 | `GuestAbi.ptrace_other`，32 位与 64 位两种视图 | AArch64 ↔ AArch32：`NT_PRSTATUS` 18 个字、`NT_ARM_VFP` | 机制直接复用，只加视图 |
@@ -127,24 +129,22 @@ MOVW/MOVT；全部寻址方式的 LDR/STR（B/H/SB/SH/D；LDRT 等非特权形�
 工作）；LDREX/STREX（B/H/D）、LDA/STL/LDAEX/STLEX、CLREX——复用 AArch64 的独占监视器（同一组槽，
 STREX 用 CMPXCHG）；B/BL/BX/BLX（立即数和寄存器）、CBZ/CBNZ、TBB/TBH、IT；读 PC（A32 +8，T32 +4，
 ADR/LDR 字面量等按 ARM ARM 取 Align(PC,4)）；MRS/MSR APSR；DMB/DSB/ISB 以及 CP15 的三个屏障；
-SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3；NOP、YIELD 等提示，PLD/PLI。
+SVC；BKPT/UDF；MRC/MCR p15 c13 c0 2/3，读 CNTVCT（MRRC）和 CNTFRQ；NOP、YIELD 等提示，PLD/PLI。
 
 **出口。** SVC 和 AArch64 的一样作为系统调用离开块，pc 是它后面那条的键。DSB/ISB 照 `IrGuest.code_sync_offset`
 的协议：`sync_hi` 非 0 时离开块到下一条（`cacheflush` 调用要像 IC IVAU 一样扩大 `sync_nlo/sync_hi`，
 这在系统调用那边做）。BKPT 是 `IR_TRAP_BREAKPOINT`，pc 是下一条的键（同 BRK）；UDF 和未定义的编码是
-`IR_TRAP_ILLEGAL`，info 是编码。LDRD/LDM 用 `IR_MEM_ALIGNED` 的 32 位访问；STRD/STM 先查地址低两位，
+`IR_TRAP_ILLEGAL`，info 是编码；其中 `e7f001f0`、`de01`、`f7f0a000` 是 Linux 认作断点的三条，是
+`IR_TRAP_BREAKPOINT`（SIGTRAP）。LDRD/LDM 用 `IR_MEM_ALIGNED` 的 32 位访问；STRD/STM 先查地址低两位，
 不对齐时 `IR_TRAP_GENERAL`。跳到第 1 位为 1 的 A32 地址（BX）也是 `IR_TRAP_GENERAL`（PC 对齐错误）：
 引擎要把两者都报成 SIGBUS（BUS_ADRALN），和 qemu-arm 一致。
 
 **没做的。**
 - VFP 和 Advanced SIMD 在第 3 步做了（3.5 节）。
-- kuser helpers（0xffff0fa0 等）：属于内存布局和系统调用一侧；`MRRC` 读 CNTVCT 也还是 SIGILL。
 - SETEND（大端数据）、CPS 等特权编码是未定义。
 - STREX 不论监视器是否打开都做一次 CMPXCHG 访问（与 AArch64 的 STXR 一样）：监视器关着、地址又不可写时
   会报 SEGV，而 qemu 先看监视器。架构允许两种行为。
 - 块可搬动，按文件和偏移找（30-persistent-translations.md 14.10 节）；没有 superblock、`stop_at_call`。
-- 还没接进 worker（ELF 加载、`svc` 入口、信号帧在第 4、5 节）；arm64 宿主的 IR JIT（`emit_aarch64.c`）
-  和 WebAssembly 没跑过 AArch32 块。
 
 **测试**（check X，`tests/arch/aarch32/`，`sh tests/arch/run.sh aarch32`）。神谕是 qemu-arm（`-cpu max`）：
 `a32_oracle.c` 由 zig 编成 `arm-linux-musleabihf` 静态程序，把每个用例的代码页、数据页、寄存器和 APSR
@@ -233,8 +233,8 @@ SHA2、CRC32（0x1f）。`cross_aarch64_auxv` 把 `aarch32_hwcap2()` 也传下�
 - VFP 短向量（FPSCR 的 Len/Stride）：ARMv8 没有；Len/Stride 写进去照 qemu 留着，运算仍按标量做。
 - 有负数小数位的定点 VCVT（UNPREDICTABLE）在这里是未定义，qemu 会算出一个值；生成器不生成。
 - 32 字节的对齐提示：我们查 32 字节，qemu 只查 16 字节（qemu 的局限），生成器避开地址模 32 为 16 的情形。
-- 只在 x86-64 宿主（IR 解释器和 x86-64 IR JIT）上跑过；arm64 宿主的 IR JIT、WebAssembly 没跑过 AArch32
-  的 VFP/NEON 块。armhf 的动态链接程序、busybox 仍是第 2 步的事。
+- 随机对照只在 x86-64 宿主上做（IR 解释器和 x86-64 IR JIT）；wasm 编码器和 AArch64 的 IR JIT 由第 8 节的
+  程序执行。没有在真实的 ARM CPU 上跑过。
 
 ## 4. 系统调用：把 compat 层拆成"通用"和"各架构"
 
@@ -261,7 +261,7 @@ AArch32 不能直接复用这个文件：
 - `core/compat/`（或 `core/syscall_compat.c`）：机器无关的 compat 结构和转换函数，加一个
   `CompatAbi` 描述，写明各架构的差异（`stat64` 的写法、64 位参数是否按寄存器对对齐、目标分派和
   它的编号、open 标志的换算）。
-- `core/syscall_ia32.c` 只留 i386 的表和 i386 特有的转换；新的 `core/syscall_arm32.c` 是 ARM EABI 的表
+- `core/syscall_ia32.c` 只留 i386 的表和 i386 特有的转换；新的 `core/syscall_aarch32.c` 是 ARM EABI 的表
   和 ARM 特有的部分。两张表都写"这个编号对应 64 位的哪个调用，用哪个转换函数"。
 - **先重构、不改行为**：第一步只把 IA-32 拆成新结构，`ia32*`、`ptrace-views-*`、`ldt` 等现有测试都要
   照旧通过，然后才加 ARM 的表。这样 compat 的结构转换从头到尾只有一份。
@@ -299,16 +299,16 @@ AArch32 不能直接复用这个文件：
 - 行为不变：check A、E、X 与 check L 里 IA-32 的那些（`ia32*`、`ldt`、`ptrace-views-*`、`personality`、
   `escape`、`shadow-ia32-android-devices`）照旧通过。
 
-### 4.2 已做：ARM EABI 的表（`core/syscall_arm32.c`）
+### 4.2 已做：ARM EABI 的表（`core/syscall_aarch32.c`）
 
-- `GuestMachine` 加 `GUEST_ARM = 40`（`EM_ARM`）。入口 `linux_arm32_syscall`（`core/guest.h`）：
-  `GuestSyscall.number` 是 r7 原样（含 0x0f0000 起的私有调用），参数是 r0..r5 零扩展；`run_any(GUEST_ARM,
-  kernel_arm32_dispatch)`，锁类别、`--trace` 的类别和重启方式都取它所落到的 AArch64 调用
+- `GuestMachine` 加 `GUEST_AARCH32 = 40`（`EM_ARM`）。入口 `linux_aarch32_syscall`（`core/guest.h`）：
+  `GuestSyscall.number` 是 r7 原样（含 0x0f0000 起的私有调用），参数是 r0..r5 零扩展；`run_any(GUEST_AARCH32,
+  kernel_aarch32_dispatch)`，锁类别、`--trace` 的类别和重启方式都取它所落到的 AArch64 调用
   （`core/syscall_table.c` 经 `kernel_compat_native_number`）。seccomp 的 arch 是 `AUDIT_ARCH_ARM`
   （0x40000028），TRAP 和 syscall user dispatch 回滚的是 r0（同 arm64 的 `syscall_rollback`）；ptrace 的
   `PTRACE_EVENT_EXIT` 认 ARM 的 exit（1）和 exit_group（248）；robust list、`PTRACE_PEEKUSER` 的字宽对
   每个 compat ABI 都是 4；快照拒绝 AArch32 程序。
-- `kernel_compat_arm32`：`native` 是 AArch64，`dispatch` 是 `kernel_aarch64_dispatch`（`dispatch_aarch64`
+- `kernel_compat_aarch32`：`native` 是 AArch64，`dispatch` 是 `kernel_aarch64_dispatch`（`dispatch_aarch64`
   不带锁的那层），`numbers` 是 `compat_native_aarch64`，`pair_aligned = 1`，`flock64_packed = 0`，
   `stat64_encode` 写 ARM 的 104 字节 `struct stat64`（`arch/arm/include/uapi/asm/stat.h`：`__st_ino`
   在 12，`st_size` 在 48，`st_blocks` 在 64，`st_ino` 在 96，填充清零），`beyond` 是私有调用。
@@ -337,18 +337,18 @@ AArch32 不能直接复用这个文件：
     `invalidate`）。**要 worker 接上的**：AArch32 的执行后端把 `code_sync` 接到 IR 的代码同步
     （`arch/ir/ir_cache.h` 的 `IrCodeSync`、`ir_code_sync_note`），同 AArch64 的 `ic ivau`。锁类别取 msync
     的（读 mm）。
-  - `set_tls(value)`：调 `HostTask.arm_set_tls(task, value)`（新加的可选钩子，`core/host.h`）。**要 worker
-    接上的**：把值写进 `AArch64CpuState.tpidrro_el0`（AArch32 的 TPIDRURO，`mrc p15, 0, Rt, c13, c0, 3`
+  - `set_tls(value)`：调 `HostTask.thread_bases`，与 x86 的 `arch_prctl` 同一个钩子：线程自己的 TLS
+    寄存器，AArch32 线程是 TPIDRURO（`AArch64CpuState.tpidrro_el0`，`mrc p15, 0, Rt, c13, c0, 3`
     读它）；没有这个钩子时 set_tls 是 ENOSYS。带 `CLONE_SETTLS` 的 AArch32 clone 也要把 tls 放进子线程的
     TPIDRRO_EL0 而不是 TPIDR_EL0（arm64 的 `copy_thread` 对 compat 任务如此），这在 worker 的 clone 里做。
   - `sigreturn`/`rt_sigreturn` 走 `kernel_sigreturn_legacy`/`kernel_sigreturn`，即 `GuestAbi` 的
     `signal_frame_pop_legacy`/`signal_frame_pop`。**要 ABI 层给的**：ARM 的 `GuestAbi`（`machine =
-    GUEST_ARM`）的信号帧压入与弹出（第 5 节）；在它之前这两个调用没有帧可弹。
-- 检查：`tests/core/test_syscall_arm32.c`（check E，AddressSanitizer 与 UBSan 下）。没有 AArch32 执行器，
+    GUEST_AARCH32`）的信号帧压入与弹出（第 5 节）；在它之前这两个调用没有帧可弹。
+- 检查：`tests/core/test_syscall_aarch32.c`（check E，AddressSanitizer 与 UBSan 下）。没有 AArch32 执行器，
   调用是合成的 `GuestSyscall`：经 ARM 的表、用记录器代替 AArch64 的调用（`CompatAbi.dispatch`），逐个核对
   落到的 AArch64 调用和参数（寄存器对的 64 位参数、`arm_fadvise64_64` 和 `sync_file_range2` 的顺序、
   `mmap2`、`clone`、`poll`、`dup2`、`nice`、socket 与 IPC 的直接调用、`clock_gettime64`），以及 `stat64`
-  的每个字段偏移、`statfs64` 的 84/88、`fcntl64` 的 32 字节 `flock64`；再经 `linux_arm32_syscall`
+  的每个字段偏移、`statfs64` 的 84/88、`fcntl64` 的 32 字节 `flock64`；再经 `linux_aarch32_syscall`
   本身：`set_tls` 到钩子（没有钩子时 ENOSYS）、`cacheflush` 到 `code_sync`（EINVAL、EFAULT、退回
   `invalidate`）、其他私有调用与表外编号的 ENOSYS、锁类别。期望值取自 Linux 的 ARM 头文件与 arm64 的
   `sys32.c`、`sys_compat.c`（测试里逐处注明）。把 `pair_aligned` 改成 0，这个测试会失败。
@@ -370,13 +370,12 @@ AArch32 不能直接复用这个文件：
 - `--record` 把 ARM 的调用记成 x86 的（`REC_LINUX_X86`，IA-32 也是），记录格式还没有 AArch32。
 - `poll` 被信号打断后按 `ppoll` 的方式重启（`ERESTARTNOHAND`），Linux 的 `poll` 用 restart block 记住剩余时间。
 
-没有跑的：没有 AArch32 执行器，任何真正的 ARM 程序都没有经过这张表；`HostTask.arm_set_tls`、
-`ExecHooks.code_sync` 还没有 worker 实现它们，只有单元测试的替身。表的编号与转换逐条对照了 Linux 的头文件，
-但没有和真机（或 qemu-arm）对拍。
+表的编号与转换逐条对照了 Linux 的头文件，
+程序的输出与 qemu-arm 对过（5.2 节、第 8 节），没有和真机对拍。
 
 ## 5. 进程、信号、调试
 
-- **地址空间**：4 GiB 窗口（`linux_memory_set_ia32` 推广成通用的 32 位窗口）。0xffff0000 是 `[vectors]`
+- **地址空间**：4 GiB 窗口（`linux_memory_set_compat32` 推广成通用的 32 位窗口）。0xffff0000 是 `[vectors]`
   页，提供 kuser helpers（`__kuser_cmpxchg`、`__kuser_memory_barrier`、`__kuser_get_tls`）：bionic 不用，
   但老的 glibc/静态程序会用，第一步可以先不做，但要写进"没有做的"。
 - **信号返回**：arm64 的 compat 进程有一个 `[sigpage]`，放 `mov r7,#NR; svc 0` 形式的返回代码；
@@ -391,7 +390,7 @@ AArch32 不能直接复用这个文件：
 - **快照**：同 IA-32，第一步拒绝（"an AArch32 program runs in the instance"）。T 位和 ITSTATE 是 CPU
   状态的一部分，以后支持快照时一起记下。
 
-### 5.1 已做：ABI 层（`abi/aarch64/aarch32.c`，`guest_abi_arm32`）
+### 5.1 已做：ABI 层（`abi/aarch64/aarch32.c`，`guest_abi_aarch32`）
 
 - **寄存器**：用 AArch64 的 `GuestContext`，同 arm64 Linux 的 compat `pt_regs`：r0–r14 是 x0–x14 的低半，
   pc 不带 Thumb 位，`pstate` 是 AArch32 的 CPSR（M[4] 置位、USR 模式 0x10、T、IT、GE、Q、NZCV）。前端的
@@ -403,7 +402,7 @@ AArch32 不能直接复用这个文件：
   ucontext 744 字节、retcode，共 880），否则是 `compat_sigframe`（752，`uc_flags` 为 `0x5ac3c35a`）；帧 8 字节
   对齐。`uc_regspace` 先是 288 字节的 VFP 记录（`VFP_MAGIC`，D(2n)/D(2n+1) 是 V(n) 的两半，FPSCR 由 FPSR 的
   状态位和 FPCR 的控制位合成，FPEXC 为 EN），后跟 0 结束。处理函数从自己的指令集（地址的第 0 位）开始，
-  IT 清零，标志字节（NZCV、Q、IT[1:0]、J）清零。没有 `SA_RESTORER` 时返回到 sigpage（core 的
+  IT 清零，标志字节（NZCV、Q、IT[1:0]、J）清零。没有 `SA_RESTORER` 时返回到向量页 0x500 处（core 的
   `KernelProcess.vdso_sigreturn`）的第 0、2（Thumb）、3、5（Thumb）字，按 `compat_setup_return` 的
   `idx`。sigreturn 要求 sp 8 字节对齐；VFP 记录坏了是 EFAULT（进程得 SIGSEGV）；CPSR 只取用户可写的位，
   模式总是 AArch32 的 USR（`valid_user_regs`）。`error_code` 是故障的 ESR，`fault_address` 在 SIGILL、
@@ -416,36 +415,35 @@ AArch32 不能直接复用这个文件：
   Thumb 处理函数的入口状态、帧里每个字段的位置、VFP 记录、sigreturn 复原整个 CPSR 和向量、sigpage 四个
   返回入口、Thumb 的 SVC 退回 2 字节、伪造特权 CPSR 被压回 USR、坏的 VFP 记录与不对齐的 sp 得 SIGSEGV。
   改坏 Thumb 返回地址的第 0 位，测试失败。没有 AArch32 程序真正跑过这些帧，也没有和 qemu 比对过。
-- **sigpage**：见 5.2 节。
 
 ### 5.2 已做：接进 Linux x86-64 worker
 
 AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT），进程仍是 `GUEST_AARCH64`，ABI 是
-`guest_abi_arm32`；哪个前端由线程的状态决定（`AArch64CpuState.aarch32`），翻译的共享键带 `GUEST_ARM`，
+`guest_abi_aarch32`；哪个前端由线程的状态决定（`AArch64CpuState.aarch32`），翻译的共享键带 `GUEST_AARCH32`，
 不和 AArch64 的混。
 
-- **认程序**：`KernelProcess.compat` 由 IA-32 一个标志改成位集（`KERNEL_COMPAT_I386`、`KERNEL_COMPAT_ARM`，
+- **认程序**：`KernelProcess.compat` 由 IA-32 一个标志改成位集（`KERNEL_COMPAT_I386`、`KERNEL_COMPAT_AARCH32`，
   `kernel_compat_bit`），fork 继承。`kernel_program_machine` 对位集里有的 compat 机器返回文件本身的机器；
   `elf.c` 认 `ELFCLASS32` 的 `EM_ARM`，要求 EABI 版本非零（老 ABI 不认）。worker 的
-  `detect_and_configure_guest_arch` 给每个进程开 `KERNEL_COMPAT_ARM`：AArch64 进程里 execve 一个 ARM 程序，
+  `detect_and_configure_guest_arch` 给每个进程开 `KERNEL_COMPAT_AARCH32`：AArch64 进程里 execve 一个 ARM 程序，
   和 arm64 Linux 一样直接跑。
-- **地址空间**：`linux_memory_set_narrow` 由 IA-32 专用改成按 `TASK_SIZE` 收窄（IA-32 是 `0xffffe000`，
-  ARM 是 4 GiB，`LINUX_ARM32_TASK_SIZE`），栈在 4 GiB 顶上，mmap 从栈下 128 MiB 往下放。
+- **地址空间**：`linux_memory_set_compat32` 由 IA-32 专用改成按 `TASK_SIZE` 收窄（IA-32 是 `0xffffe000`，
+  ARM 是 4 GiB，`GUEST_AARCH32_TASK_SIZE`），栈在 4 GiB 顶上，mmap 从栈下 128 MiB 往下放。
 - **辅助向量**：指针 4 字节；`AT_HWCAP` 是前端执行得了的 compat 能力位（`aarch32_hwcap`：HALF、THUMB、
   FAST_MULT、EDSP、TLS、IDIVA、IDIVT、LPAE，即 arm64 的 `COMPAT_ELF_HWCAP_DEFAULT`，加上第 3 步的 VFP、
   NEON、VFPv3、VFPv4、VFPD32），`AT_HWCAP2` 是 AES、PMULL、SHA1、SHA2、CRC32（`aarch32_hwcap2`，3.5 节），
   `AT_PLATFORM` 是 `v8l`；没有 `AT_SYSINFO_EHDR`（arm64 不给 compat 进程 vDSO）。
   决定在 `cross_aarch64_auxv`，配置进程和 `show_cpu` 都走它。`/proc/cpuinfo` 仍是 AArch64 的（Linux 对
   compat 读者会改写 Features 行，没做）。
-- **sigpage**：`guest_sigpage_build_arm32`（`core/task/vdso.c`）一页，六个字：ARM 的 sigreturn、Thumb 的
-  sigreturn、ARM 的 rt_sigreturn、Thumb 的 rt_sigreturn（`arch/arm64/kernel/sigreturn32.S`）。装在 vDSO
-  的位置，`vdso_sigreturn` 指向页首，帧选哪个字由 ABI 决定（5.1 节）。
+- **信号返回的代码**：六个字：ARM 的 sigreturn、Thumb 的
+  sigreturn、ARM 的 rt_sigreturn、Thumb 的 rt_sigreturn（`arch/arm64/kernel/sigreturn32.S`），在向量页
+  （5.3 节）的 0x500 处，不另占一页；`vdso_sigreturn` 指向它，帧选哪个字由 ABI 决定（5.1 节）。
 - **起点**：入口地址第 0 位定 ARM 或 Thumb，r13 是栈；`AT_ENTRY` 的地址照文件。
-- **系统调用**：AArch32 线程的 `svc` 编号在 r7，`GuestSyscall.abi = GUEST_ARM`，`handle_syscall` 先认它，
-  交给 `linux_arm32_syscall`。
+- **系统调用**：AArch32 线程的 `svc` 编号在 r7，`GuestSyscall.abi = GUEST_AARCH32`，`handle_syscall` 先认它，
+  交给 `linux_aarch32_syscall`。
 - **TLS**：线程的"TLS 寄存器"随状态：AArch64 是 TPIDR_EL0，AArch32 是 TPIDRURO（TPIDRRO_EL0）。
   `cross_aarch64_thread_get_tls`/`set_tls`、启动、clone 的 `CLONE_SETTLS` 都按它；ARM 的 `set_tls`
-  （`HostTask.arm_set_tls`）就是设线程的第一个 base。TPIDRURW 由程序自己 `mcr` 写，clone 照抄父线程。
+  （`HostTask.thread_bases`）就是设线程的第一个 base。TPIDRURW 由程序自己 `mcr` 写，clone 照抄父线程。
 - **cacheflush**：`ExecHooks.code_sync` 记一次 `ir_code_sync_note`，和 AArch64 线程的 `IC IVAU` 一样。
 - **故障**：`aarch32_cpu_exit` 把对齐故障（不对齐的 LDRD/LDM/STRD/STM、ARM 状态下 BX 到第 1 位为 1 的
   地址）报成 SIGBUS `BUS_ADRALN`，其余照 AArch64 的。
@@ -455,14 +453,14 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
   处理函数经 sigpage 返回、SA_SIGINFO、SIGSEGV 的地址加 siglongjmp、4 个线程各自的 `__thread`、fork、
   cacheflush 后改写的代码、时钟。输出与 qemu-arm 逐行一致；没有 qemu-arm 时只看最后一行。另有 armhf
   （硬浮点、NEON）的两份 `irjit-aarch32-hf-arm`、`irjit-aarch32-hf-thumb`，多一节浮点和 NEON（3.5 节）。
-- **没做、没跑的**：（动态程序、busybox 见 5.3 节）ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。只在 Linux x86-64 worker 上接了：
-  arm64 宿主的 worker（原生跑 AArch64）、macOS、Windows、WebAssembly 都没接 AArch32。
+- **没做、没跑的**：（动态程序、busybox 见 5.3 节）ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。本节写的是最先接上的 Linux
+  x86-64，其余宿主见第 8 节。
 
 ### 5.3 已做：AArch64 与 AArch32 之间的 execve、kuser helpers、动态程序（第 2 步）
 
 - **execve 换 ABI**：同一进程里 execve 换程序时（`exec_replace`，也包括进程内 fork 子进程的
-  `load_program`），进程的 ABI 和辅助向量随新程序定（`cross_aarch64_program_abi`）：AArch64 进程 exec
-  一个 ARM 程序，ABI 换成 `guest_abi_arm32`，`AT_HWCAP` 换成 compat 的；反过来也一样。原来只在 worker
+  `load_program`），进程的 ABI 和辅助向量随新程序定（`CrossGuest.abi`）：AArch64 进程 exec
+  一个 ARM 程序，ABI 换成 `guest_abi_aarch32`，`AT_HWCAP` 换成 compat 的；反过来也一样。原来只在 worker
   起第一个程序时定一次，于是 AArch64 进程 exec 出来的 ARM 程序仍按 AArch64 的 ABI 取栈指针（`sp` 而不是
   r13），compat 层在那里放转换用的临时结构（`compat_scratch`）就落在映射外：`writev`、`fstat64` 这类要转换
   结构的调用都返回 EFAULT，bionic 的 linker 一起来就报 `unable to stat ...: Bad address` 退出 127。
@@ -474,10 +472,10 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
   （`0xffff0fa0`）、`__kuser_cmpxchg`（`0xffff0fc0`）、`__kuser_get_tls`（`0xffff0fe0`）和版本号
   （`0xffff0ffc`，5）。ReDroid 的老 protobuf（`libmediadrmmetrics_lite.so`、`libhwui.so`）的原子操作就调
   `__kuser_memory_barrier`：没有这一页时 mediaserver、mediadrmserver 和 32 位 zygote 一起来就在
-  `0xffff0fa0` 上 SIGSEGV。现在 `guest_kuser_page_build_arm32`（`core/task/vdso.c`）照
+  `0xffff0fa0` 上 SIGSEGV。现在 `guest_aarch32_vectors_build`（`core/task/vdso.c`）照
   `arch/arm64/kernel/kuser32.S` 的字（已用 llvm-mc 汇编核对）建这一页，`linux_program_install` 映射在
   `0xffff0000`（只读可执行）；栈顶相应地是 `0xffff0000`，即 arm64 的 compat `STACK_TOP`
-  （`linux_memory_set_narrow` 多了 `stack_top`，mmap 的上界随它）。`/proc/PID/maps` 里这一页还没有
+  （`linux_memory_set_compat32` 多了 `stack_top`，mmap 的上界随它）。`/proc/PID/maps` 里这一页还没有
   `[vectors]` 的名字。`cross_aarch32.c` 加了一行调用五个 helper，与 qemu-arm 一致。
 - **Thumb 的 `ADD/SUB SP, SP, #imm7`**：T16 的这条在 misc 表里按 `op>>2 == 0` 认，只认了 ADD，SUB（第 7 位）
   落到 UNDEFINED；入口就是 Thumb 的程序（`thumb-linux-musleabihf`）一进 `_start_c` 就 SIGILL，bionic 的
@@ -507,7 +505,7 @@ system_server 等到看门狗杀了它。perf 看 32 位 zygote 的宿主进程�
   （前端没说 `relocatable`，或持有离 pc 太远的地址）根本不发布。AArch32 前端的 PC 相关值是普通常数，
   每一块都是这样。现在 `compile_slot` 先按文件和偏移找，再按文件、偏移和 pc 找；发布时块能移动才
   去掉 pc。fork 出来的进程映射相同，按 pc 也命中。
-- 共享键的文件偏移是拿 pc 算的，而 AArch32 的 pc 是键（地址、T 位、IT 状态）：`cross_aarch64_share_key`
+- 共享键的文件偏移是拿 pc 算的，而 AArch32 的 pc 是键（地址、T 位、IT 状态）：`region_share_key`
   先取出地址再找映射，T 位和 IT 状态留在键的 pc 里。
 - 存盘的文件一个池一份，装入时原来只认一个 guest：现在认一组（`ir_jit_share_load` 的 `guests`），
   AArch64 实例的池里两种块都能回来。
@@ -535,3 +533,95 @@ system_server 等到看门狗杀了它。perf 看 32 位 zygote 的宿主进程�
 - ART 的 32 位代码会用到哪些不常见的 T32 指令（`TBB`/`TBH`、`CBZ`、`UBFX`、`BFI` 等）要实测；先用
   qemu 的 `-d in_asm` 统计 dex2oat 实际执行了哪些指令。
 - 32 位 ARM 宿主不在考虑之内：前端只翻译到 IR，不原生执行。
+
+## 8. 各宿主的运行器
+
+两种 guest 各是一张 `CrossGuest` 表（`worker/cross_guest.h`；都在 `cross_aarch64_elf.c`：两种线程用同一个
+`AArch64CpuState`）：
+状态的初始化、存取，系统调用的编号与参数，取块，离开块的原因。执行 IR 的一方只认这张表：
+
+- `worker/linux_cross_engine.{h,c}`：两种 Linux 宿主共用的 `LinuxEngine`，每个线程一个 `cross_elf.h` 的
+  线程。x86-64 宿主上它运行 AArch64 与 ARM，AArch64 宿主上只运行 ARM（`engine_of`）。
+- `worker/cross_elf.{h,c}`：原生宿主上经 IR JIT 运行的线程。跨进程共享和持久化的翻译对两种 guest 通用：
+  键里有 guest 的 machine 和块的键，文件偏移用去掉标记的地址算。
+- `worker/wasm_cross.{h,c}`：`vmia.wasm` 里的线程，由解释器和 wasm 编码器执行。实时编译的跳转表同样以
+  它为键，按地址作废时先去掉标记（`pc_tags`）。`vmia-aarch64.wasm` 仍只认 AArch64。
+
+同一线程可以在 exec 时换 guest。
+
+**在 exec 时换引擎。** AArch64 宿主上 AArch64 程序由影子引擎运行，ARM 程序由上面的引擎运行，exec 可以从
+一种到另一种。引擎跟着程序走：新程序装好后，若它属于另一个引擎，`change_engine` 让旧引擎放开线程和地址
+空间，新引擎接过来；这次 execve 的收尾（信号、跟踪者的停顿）写的是新程序 ABI 的寄存器（`exec_regs`），
+之后从 `LinuxEngine.enter` 进入新引擎，不再回到发起调用的那个。旧引擎的栈帧留在调度栈上，至多一层：影子
+引擎每次从栈顶开始。
+
+**Windows x64**（`worker/windows_cross_engine.c`）。x64 的 worker 有两个引擎：x86-64 的影子引擎，和经 IR
+JIT 运行 AArch64 与 ARM 的这一个；一个实例的第一个程序决定用哪个，两者之间不能 exec。
+- 每个进程都在自己的 guest 窗口里（22-single-process.md 第 13 节）：Windows 在 4 GiB 以下有宿主自己的
+  内存，而 ARM 程序要用整个 4 GiB；JIT 本来就只经 `GuestMemory` 访问 guest 内存，窗口不增加开销。ARM
+  程序的窗口是 4 GiB，用到 0xffff0000；AArch64 程序的默认 64 GiB，`--debug window=linear:GIB` 可改，更高的
+  固定地址放不下。
+- 因此 fork 总在本宿主进程内完成（`core/task/inprocess.h`）。execve 在新窗口里把新程序完整建好，过了不可
+  返回点再换过去、关掉旧窗口，页大小和 32 位窗口都跟着新程序走，不需要在旧映像旁边找地方。
+- 生成的代码在所有 x86-64 宿主上都按 System V 约定（`IR_JIT_ABI`）；前端的辅助函数（`IrHelper`）是宿主
+  约定的普通 C，调用它时才换参数寄存器（`emit_call_helper`）。
+- 翻译在宿主进程内共享，不跨宿主进程，也不留到下次运行。
+
+**Windows ARM64**（只编译过）。AArch64 程序由影子引擎运行。进程 exec 一个 ARM 程序时，在新窗口里建好它，换到
+`windows_cross_engine.c` 的引擎，从此留在那里：之后再 exec 的 AArch64 程序也由它运行。第一个程序就是 ARM 时
+直接从这个引擎开始。
+
+**macOS 与 iOS**（`worker/darwin_cross_engine.c`，只编译过）。一份代码用于两种宿主架构；宿主允许生成代码时用
+IR JIT，不允许时（iOS）由 IR 解释器执行每一块。
+- 引擎属于进程：`DarwinGuestProcess` 记着自己的 `DarwinGuestEngine`、`Host` 和信号处理，
+  `darwin_guest_process_set_engine` 换掉它，之后 fork 出的子进程跟着父进程。
+- arm64 的 worker 与 iOS：AArch64 程序由影子引擎运行，exec 一个 ARM 程序时单向换过来。影子引擎不认识新引擎，
+  只有 worker 装上的一张表（`FixedNativeSuccessor`，`host/darwin/fixed_native.h`）：装载程序、运行线程、本宿主
+  进程内各 guest 进程的操作。execve 的收尾在线程自己的宿主栈上做，影子引擎的调度栈已经退出。
+- 地址空间在原处换成一个个独立页（`darwin_space_become_subpages`），所以 16 KiB 页的 Apple Silicon 上也能有
+  4 KiB 页的 ARM 程序，4 GiB 以下也不必是宿主的地址。页大小和边界由 `darwin_space_set_machine` 跟着程序换。
+- 换过来的进程 fork 时，子进程总在本宿主进程内（`core/task/inprocess.h`），即使影子引擎原来用宿主的 fork。
+  两种引擎的 guest 进程用同一张操作表，每个调用按进程属于谁分派。
+- x86_64 切片（Intel Mac）：启动方先读第一个程序的 ELF 头，把平台写进启动记录（`WorkerStart.platform`），
+  worker 据此从一开始就用这个引擎和它的地址空间，AArch64 与 ARM 都行。它们与 x86-64 程序之间不能 exec。
+- `--engine hv` 的进程不接受 ARM 程序（`ENOEXEC`）。换过引擎的进程不能做快照，`vmia snapshot` 会说明原因。
+- `worker/cross_x86_64_elf.c` 里在 macOS 上运行 x86-64 的那部分与这里的线程、进程管理相似，还没有合并：两者都
+  不能在这里运行，合并要在 Mac 上做。
+
+**装载。** `core/task/program_place.{h,c}` 把准备好的程序放进 `core/mm` 管理的地址空间：栈、程序、解释器、vDSO
+或向量页、初始栈。Linux 与 Darwin 的这个引擎共用它。
+
+**运行循环。** `cross_thread_run`（`cross_elf.c`）是两种原生宿主共用的循环：什么时候停在安全点、一次执行多少
+块、怎样离开。宿主只提供 `CrossRunHost` 的四个函数。
+
+**页。** AArch64 程序在 VMIA 里是 16 KiB 页，ARM 程序是 4 KiB 页。页大小属于地址空间里的程序，
+`linux_memory_set_compat32` 在空的地址空间上与窗口一起换。宿主的页必须是 4 KiB，否则拒绝 ARM 程序
+（`ENOEXEC`），与 16 KiB、64 KiB 页的 Linux 内核相同。
+
+验证（字母 L、V 与 S，`tests/linux/arm32.c`）：线程、TLS、独占访问循环、内核辅助函数、两种信号帧、备用栈、修改帧、
+断点、通用定时器、调用重启、寄存器对里的 64 位参数、描述符传递、fork、vfork 与两个方向的 exec，A32 与 Thumb-2 各编
+一份；同一程序在 qemu-arm 下也须通过（帧里的 `fault_address` 与通用定时器除外，qemu-arm 没有）。在 wasm 里测试用的
+文件不超过 4 GiB（`-small-files`）：文件在模块的内存里。Windows x64 只在 wine 下跑过，没有在真正的 Windows 上跑过。
+`tests/wasm/run_mixed.sh` 的六种负载，ARM 版与 AArch64、x86-64 版的输出相同。字母 X 的 `tests/arch/arm/test_ir_diff.c`
+是另一种对照：它自己是一个 ARM 程序，70 类随机指令每条先经 `aarch32_lift_block`、`ir_check` 和 IR 解释器，再在 CPU
+（qemu-arm 的）上原样执行一次，比较寄存器、标志、FPSCR、D0 至 D31 和内存；`tests/arch/aarch32/` 覆盖异常、跳转与
+x86-64 的 JIT，两者都保留。
+
+AArch64 宿主的 worker 在这里只能用 qemu-aarch64（用户态）跑，且要一份去掉三处宿主检查的试验构建（装载地址、
+subreaper、seccomp，没有提交）：`arm32.c` 与 `cross_aarch32.c` 的各份 ARM、Thumb、软硬浮点程序都通过，输出与 qemu-arm
+一致，即 AArch64 的 IR JIT 执行了全部 AArch32 块；ARM 程序 exec AArch64 程序也通过。影子引擎里 AArch64 程序的 exec 在
+qemu-aarch64 下崩溃，与 exec 什么无关，合并前的 worker 也一样，所以从 AArch64 到 ARM 的 exec 在 AArch64 宿主上由 CI
+（`tests/linux/aarch64.sh` 的 `arm32-exec`）执行。模拟的 CPU 没有检验指令缓存的处理；没有在真实的 ARM CPU 上跑过。
+
+一次粗测（4 核 x86-64 虚拟机，整数加浮点的单循环，各跑一次，含启动）：原生 x86-64 0.42 s，qemu-arm
+1.13 s，`vmia` 1.32 s，`vmia.wasm` 1.62 s。只说明 ARM 代码经过了 JIT，不是基准。
+
+## 9. 还没有做的
+
+1. 在 Windows ARM64、macOS 两个切片和 iOS 上实际运行（现在只编译过）；只含 AArch64 的 `vmia-aarch64.wasm`。
+   `vmia.wasm` 里 ARM 代码还没有预先编译的映像（39-aot.md），只有实时编译。
+2. 快照（现在拒绝 32 位程序；Windows x64 与 macOS 的 x86_64 切片上 AArch64 程序也拒绝）、调试器（`vdebug`）、`--cpu`
+   的 AArch32 基线、`vmia exec` 起 ARM 程序。
+3. ptrace：32 位跟踪者自己的旧请求（`PTRACE_GETREGS`、`PTRACE_GETVFPREGS` 等）。
+4. glibc 的动态 armhf 程序、Android 的 `armeabi-v7a` 第三方应用没有试过。
+5. AArch64 的 IR 前端没有覆盖全部标量 AdvSIMD 指令，缺的报 `SIGILL`；经 IR 运行 AArch64 的宿主都受影响。

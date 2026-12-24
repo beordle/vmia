@@ -130,7 +130,15 @@ typedef struct IrJitReloc {
 
 _Static_assert(sizeof(IrJitReloc) == 8, "IrJitReloc must be 8 bytes");
 
-// Callback supplied by GuestMemory-backed runners (cross_aarch64_elf / cross_x86_64_elf):
+// The calling convention of emitted code and of the C functions it calls: the host's own, but on
+// x86-64 System V's everywhere (emit_x86_64.c), which is not Windows'.
+#if defined(_WIN32) && defined(__x86_64__)
+#define IR_JIT_ABI __attribute__((sysv_abi))
+#else
+#define IR_JIT_ABI
+#endif
+
+// Callback supplied by GuestMemory-backed runners (cross_elf / cross_x86_64_elf):
 // resolves a 4 KiB-aligned guest `page_addr` to a contiguous host pointer if all 4096 bytes
 // have READ (and WRITE + exclusive ownership if `write != 0`), else NULL.
 // Sets `*cow_split = 1` whenever making the page writable may have relocated CoW sibling pages.

@@ -217,7 +217,7 @@ static int media(A32Lift *L, uint32_t insn) {
         if (o == 3 && op2 == 0) return a32_div(L, 0, mrd, mrn, mrm);
         if (o == 4 && op2 < 4) return a32_smlald(L, (op2 >> 1) & 1, swap, mra, mrd, mrn, mrm);
         if (o == 5 && op2 < 2) return a32_smmul(L, mra == 15 ? 0u : 1u, swap, mrd, mrn, mrm, mra);
-        if (o == 5 && (op2 == 6 || op2 == 7)) return a32_smmul(L, 2, swap, mrd, mrn, mrm, mra);
+        if (o == 5 && (op2 == 6 || op2 == 7) && mra != 15) return a32_smmul(L, 2, swap, mrd, mrn, mrm, mra);
         return a32_undefined(L);
     }
     // op1 11xxx
@@ -235,7 +235,8 @@ static int coprocessor(A32Lift *L, uint32_t insn) {
     if ((coproc & 0xeu) == 0xau) return a32_lift_vfp(L, insn); // VFP and its Advanced SIMD transfers
     if (F(27, 24) == 14 && BIT(4) && coproc == 15)
         return a32_cp15(L, (int)BIT(20), F(15, 12), F(23, 21), F(19, 16), F(3, 0), F(7, 5));
-    return a32_undefined(L); // MRRC (CNTVCT), LDC/STC, CDP and the other coprocessors
+    if (F(27, 20) == 0xc5 && coproc == 15) return a32_mrrc(L, F(7, 4), F(3, 0), F(15, 12), F(19, 16));
+    return a32_undefined(L); // LDC/STC, CDP and the other coprocessors
 }
 
 // cond 1111: the unconditional instructions.

@@ -384,7 +384,7 @@ void kernel_ptrace_apply_step(KernelTask *task, struct GuestContext *regs) {
 static int ends_thread(GuestMachine machine, uint64_t number) {
     if (machine == GUEST_AARCH64) return number == 93 || number == 94;
     if (machine == GUEST_I386) return number == 1 || number == 252;
-    if (machine == GUEST_ARM) return number == 1 || number == 248;
+    if (machine == GUEST_AARCH32) return number == 1 || number == 248;
     return number == 60 || number == 231;
 }
 
@@ -846,7 +846,7 @@ static int write_regs(KernelTask *task, int32_t target, uint64_t set, uint32_t v
 // reads 0 and cannot be written.
 static int user_word(KernelTask *task, int32_t target, uint64_t offset, uint64_t *word, int write) {
     const GuestAbi *abi = task->process->abi;
-    unsigned width = kernel_compat_machine(abi->machine) ? 4 : 8;
+    unsigned width = guest_machine_is_32bit(abi->machine) ? 4 : 8;
     if (!abi->ptrace_user_bytes || (offset & (width - 1)) || offset >= abi->ptrace_user_bytes) return -LINUX_EIO;
     if (!write) *word = 0;
     if (offset >= abi->ptrace_regs_bytes) {

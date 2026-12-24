@@ -1,6 +1,6 @@
 // The system calls of a 32-bit program in a 64-bit process, as Linux's CONFIG_COMPAT answers them
 // (refactor/57-ia32.md, 58-aarch32.md): what every 32-bit ABI shares, as Linux's kernel/compat.c and
-// fs/compat*.c do, apart from each ABI's table (core/syscall_ia32.c, core/syscall_arm32.c), as
+// fs/compat*.c do, apart from each ABI's table (core/syscall_ia32.c, core/syscall_aarch32.c), as
 // Linux's arch/*/ keep theirs.
 //
 // A compat call runs as a call of the process's own machine, its native one (IA-32's as x86-64's,
@@ -21,7 +21,7 @@ struct KernelTask;
 
 // ---- What the rest of core/ asks of the compat ABIs -------------------------------------------------
 
-// Whether `machine` is a 32-bit ABI a 64-bit process runs (GUEST_I386, GUEST_ARM).
+// Whether `machine` is a 32-bit ABI a 64-bit process runs (GUEST_I386, GUEST_AARCH32).
 int kernel_compat_machine(GuestMachine machine);
 // The machine whose calls a compat ABI's are (x86-64 for IA-32, AArch64 for AArch32); `machine` itself
 // for any other.

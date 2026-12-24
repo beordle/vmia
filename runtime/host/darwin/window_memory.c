@@ -198,6 +198,32 @@ int darwin_space_init_subpages(DarwinGuestSpace *space) {
     return 0;
 }
 
+int darwin_space_become_subpages(DarwinGuestSpace *space) {
+    struct KernelObjects *objects = space->memory.objects;
+    void *space_owner = space->owner;
+    darwin_space_fit(space, 1); // the checkpoint reservation is let go of
+    darwin_space_destroy(space);
+    darwin_advice_release(&space->advice);
+    int error = darwin_space_init_subpages(space);
+    space->memory.objects = objects;
+    space->owner = space_owner;
+    return error;
+}
+
+void darwin_space_set_machine(DarwinGuestSpace *space, GuestMachine machine) {
+    enum { COMPAT32_STACK_GAP = 128 << 20 }; // above the arena, as Linux's
+    if (machine == GUEST_AARCH32) {
+        space->memory.page_size = SUBPAGE;
+        set_up(space, DARWIN_SPACE_SUBPAGES, WINDOW_LOW, GUEST_AARCH32_TASK_SIZE, GUEST_AARCH32_TASK_SIZE - COMPAT32_STACK_GAP);
+        space->arena_low = space->low;
+        space->lib_hint_low = space->lib_hint_high = 0;
+    } else {
+        space->memory.page_size = guest_abi_aarch64.page_size;
+        position_subpages(space, space->arena);
+        space->arena_low = 0;
+    }
+}
+
 void darwin_space_randomize(DarwinGuestSpace *space, const Instance *instance) {
     if (space->kind != DARWIN_SPACE_SUBPAGES || space->memory.region_count || space->memory.stack.size) return;
     uint32_t bits = instance && instance->mmap_rnd_bits ? atomic_load(instance->mmap_rnd_bits) : 0;
@@ -208,7 +234,9 @@ void darwin_space_randomize(DarwinGuestSpace *space, const Instance *instance) {
 }
 
 static int subpage_range(const DarwinGuestSpace *space, uint64_t start, uint64_t size) {
-    return start >= space->low && start <= space->high && size <= space->high - start &&
+    // The window's end, not the program's: ARM's vectors page lies above its TASK_SIZE.
+    const uint64_t end = space->window.view.size;
+    return start >= space->low && start <= end && size <= end - start &&
            !((start | size) & (SUBPAGE - 1));
 }
 
@@ -373,6 +401,11 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
         int error = darwin_space_init_subpages(space);
         if (!error) {
             position_subpages(space, model->arena);
+            // A 32-bit program's bounds and page (darwin_space_set_machine).
+            space->memory.page_size = page;
+            space->high = model->high;
+            space->top = space->next = model->top;
+            space->arena_low = model->arena_low;
             space->lib_hint_low = model->lib_hint_low;
             space->lib_hint_high = model->lib_hint_high;
         }

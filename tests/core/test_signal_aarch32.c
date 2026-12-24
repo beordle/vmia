@@ -79,7 +79,7 @@ int main(void) {
     GuestRegion region = {.start = {BASE}, .size = sizeof(stack), .permissions = GUEST_READ | GUEST_WRITE};
     GuestMemory memory = {.regions = &region, .region_count = 1, .page_size = 4096,
                           .fixed_start = BASE, .fixed_end = BASE + sizeof(stack), .fixed_backing = stack};
-    process = (KernelProcess){.machine = GUEST_AARCH64, .abi = &guest_abi_arm32, .host = &fake_host,
+    process = (KernelProcess){.machine = GUEST_AARCH64, .abi = &guest_abi_aarch32, .host = &fake_host,
                               .memory = &memory, .vdso_sigreturn = SIGPAGE};
     KernelTask task = {.process = &process, .signal_mask = bit(SIGTERM_)};
 

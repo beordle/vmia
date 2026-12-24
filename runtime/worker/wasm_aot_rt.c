@@ -138,7 +138,7 @@ static void jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t siz
     if (j->max_pc < lo || j->min_pc >= end) return;
     for (uint32_t i = 0; i <= j->mask; ++i) {
         if (!j->entries[i].function) continue;
-        uint64_t pc = j->entries[i].pc;
+        uint64_t pc = j->entries[i].pc & ~j->pc_tags;
         if (pc >= lo && pc < end) {
             jumps_clear(j);
             return;
@@ -173,6 +173,7 @@ static void jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
     dst->entries = nj;
     dst->mask = src->mask;
     dst->count = src->count;
+    dst->pc_tags = src->pc_tags;
     dst->min_pc = src->min_pc;
     dst->max_pc = src->max_pc;
     ++dst->alloc_gen;
@@ -255,8 +256,9 @@ static void jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
     if (!j->entries[s].function) ++j->count;
     j->entries[s].pc = pc;
     j->entries[s].function = fn;
-    if (pc < j->min_pc) j->min_pc = pc;
-    if (pc > j->max_pc) j->max_pc = pc;
+    uint64_t at = pc & ~j->pc_tags;
+    if (at < j->min_pc) j->min_pc = at;
+    if (at > j->max_pc) j->max_pc = at;
 }
 
 // ---- What a worker reads of the address space outside a system call (refactor/34-wasm.md) ------
@@ -665,7 +667,7 @@ static uint64_t hash_mod_code(void *ctx, const WasmAotLiftOps *ops, const uint64
     *all_ro_out = 1;
     for (uint32_t i = 0; i < nblocks; ++i) {
         uint64_t pc = pcs[i];
-        if (ops->writable(ctx, pc, 4)) {
+        if (ops->writable(ctx, pc & ~ops->pc_tags, 4)) {
             *all_ro_out = 0;
             return 0;
         }
@@ -851,7 +853,7 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     for (uint32_t i = 0; i <= jumps->mask && nblocks < cap; ++i) {
         if (!jumps->entries[i].function) continue;
         uint64_t pc = jumps->entries[i].pc;
-        if (ops->writable(ctx, pc, 4)) continue;
+        if (ops->writable(ctx, pc & ~ops->pc_tags, 4)) continue;
         IrBlock *b = &blocks[nblocks];
         ir_block_init(b, ops->guest);
         char why_chk[128];
@@ -906,11 +908,11 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
                                const WasmAotLiftOps *ops, const WasmAotHitTable *hits, uint64_t serial,
                                uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled) {
-    if ((seed_pc & ops->align_mask) != 0) return;
+    if ((seed_pc & ~ops->pc_tags & ops->align_mask) != 0) return;
     // Read, made and put in with what the address space maps held as it is (section 10.14).
     WasmAotReading reading;
     if (wasm_aot_reading_begin(&reading, jumps, ops->process ? ops->process(ctx) : NULL, NULL)) return;
-    if (ops->writable(ctx, seed_pc, 4) || wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) {
+    if (ops->writable(ctx, seed_pc & ~ops->pc_tags, 4) || wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) {
         wasm_aot_reading_end(&reading);
         return;
     }
@@ -934,9 +936,9 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 
     while (qhead < qtail && nblocks < limit) {
         uint64_t pc = queue[qhead++];
-        if ((pc & ops->align_mask) != 0) continue;
+        if ((pc & ~ops->pc_tags & ops->align_mask) != 0) continue;
         if (wasm_aot_jumps_lookup(jumps, pc) != 0) continue;
-        if (ops->writable(ctx, pc, 4)) continue;
+        if (ops->writable(ctx, pc & ~ops->pc_tags, 4)) continue;
         int dup = 0;
         for (size_t i = 0; i < nblocks; ++i)
             if (blocks[i].pc == pc) {

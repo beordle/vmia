@@ -90,7 +90,7 @@ int kernel_syscall_user_dispatch_check(KernelTask *task, GuestMachine machine,
         .ssi_errno = 0,
         .ssi_syscall = (int32_t)call->number,
         .ssi_arch = machine == GUEST_AARCH64 ? AUDIT_ARCH_AARCH64
-                    : machine == GUEST_ARM   ? AUDIT_ARCH_ARM
+                    : machine == GUEST_AARCH32 ? AUDIT_ARCH_ARM
                                              : AUDIT_ARCH_X86_64,
         .ssi_call_addr = ip,
     };
@@ -98,7 +98,7 @@ int kernel_syscall_user_dispatch_check(KernelTask *task, GuestMachine machine,
     // The result register is rolled back to its value at the syscall instruction, as the kernel
     // leaves it for the handler: the syscall number on x86-64, the first argument on AArch64 and
     // AArch32.
-    *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 || machine == GUEST_ARM ? (int64_t)call->args[0]
+    *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 || machine == GUEST_AARCH32 ? (int64_t)call->args[0]
                                                                                              : (int64_t)call->number};
     return 1;
 }

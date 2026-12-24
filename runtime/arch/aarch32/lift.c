@@ -118,9 +118,14 @@ int a32_alu_write_pc(A32Lift *L, IrValue target) {
 
 // An UNDEFINED encoding whose condition fails goes on as a NOP, as qemu-arm has it (it tests the
 // condition before it decodes; the architecture allows either).
+//
+// Three of the undefined instructions are breakpoints to Linux, which debuggers write and compilers'
+// traps use (arm64's try_handle_aarch32_break): SIGTRAP with TRAP_BRKPT, as BKPT's.
 int a32_undefined(A32Lift *L) {
+    int thumb = aarch32_key_thumb(L->key);
+    int breakpoint = thumb ? L->word == 0xde01u || L->word == 0xf7f0a000u : (L->word & 0x0fffffffu) == 0x07f001f0u;
     a32_skip_unless(L);
-    ir_term_trap(B, IR_TRAP_ILLEGAL, L->key, L->word);
+    ir_term_trap(B, breakpoint ? IR_TRAP_BREAKPOINT : IR_TRAP_ILLEGAL, L->key, L->word);
     return A32_ENDED;
 }
 
@@ -698,6 +703,16 @@ int a32_barrier(A32Lift *L, int sync) {
     return A32_NEXT;
 }
 
+static IrValue counter(A32Lift *L, unsigned which) {
+    return ir_call(B, aarch32_ir_helpers[AARCH32_HELPER_COUNTER], IR_I64, c64(L, which), c64(L, 0), c64(L, 0));
+}
+
+int a32_mrrc(A32Lift *L, unsigned opc1, unsigned crm, unsigned rt, unsigned rt2) {
+    if (opc1 != 1 || crm != 14 || rt == 15 || rt2 == 15 || rt == rt2) return a32_undefined(L);
+    wr_pair(L, rt, rt2, counter(L, 0)); // CNTVCT
+    return A32_NEXT;
+}
+
 int a32_cp15(A32Lift *L, int read, unsigned rt, unsigned opc1, unsigned crn, unsigned crm, unsigned opc2) {
     if (opc1 == 0 && crn == 13 && crm == 0 && (opc2 == 2 || opc2 == 3) && rt != 15) {
         uint32_t slot = opc2 == 2 ? AARCH64_SLOT_TPIDR : AARCH64_SLOT_TPIDRRO;
@@ -709,6 +724,10 @@ int a32_cp15(A32Lift *L, int read, unsigned rt, unsigned opc1, unsigned crn, uns
             wr_slot(L, AARCH64_SLOT_TPIDR, IR_I64, zx64(L, a32_rd(L, rt)));
             return A32_NEXT;
         }
+    }
+    if (read && opc1 == 0 && crn == 14 && crm == 0 && opc2 == 0 && rt != 15) { // CNTFRQ
+        a32_wr_reg(L, rt, tr32(L, counter(L, 1)));
+        return A32_NEXT;
     }
     // The CP15 barriers (CP15DMB, CP15DSB, CP15ISB), which arm64 Linux lets a compat task use.
     if (!read && opc1 == 0 && crn == 7 && ((crm == 10 && (opc2 == 4 || opc2 == 5)) || (crm == 5 && opc2 == 4)))

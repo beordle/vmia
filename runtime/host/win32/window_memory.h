@@ -40,6 +40,7 @@ typedef struct WindowsWindow {
     // fork child reserves again), which are the guest's as an image's are, though no image lists them
     // (host/win32/memory.c; without a window, the arena holds guest memory only).
     struct WindowsAllocation *loader;
+    uint64_t high; // where the guest's addresses end: a 32-bit ABI's TASK_SIZE; 0: with the window
 } WindowsWindow;
 
 // Opens `window` as `setting` asks (core/instance/window_setting.h): a linear window of its size (4

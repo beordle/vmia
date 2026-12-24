@@ -305,6 +305,8 @@ static int coprocessor(A32Lift *L, uint32_t hw1, uint32_t hw2) {
     if ((hw1 & 0xff00u) == 0xee00u && bit(hw2, 4) && coproc == 15)
         return a32_cp15(L, (int)bit(hw1, 4), bits(hw2, 15, 12), bits(hw1, 7, 5), bits(hw1, 3, 0), bits(hw2, 3, 0),
                         bits(hw2, 7, 5));
+    if ((hw1 & 0xfff0u) == 0xec50u && coproc == 15)
+        return a32_mrrc(L, bits(hw2, 7, 4), bits(hw2, 3, 0), bits(hw2, 15, 12), bits(hw1, 3, 0));
     return a32_undefined(L);
 }
 
@@ -394,7 +396,10 @@ static int branch_misc(A32Lift *L, uint32_t hw1, uint32_t hw2) {
 // Loads and stores of one item: size 1, 2, 4.
 static int load_store_single(A32Lift *L, uint32_t hw1, uint32_t hw2, int load, unsigned size, int sign) {
     unsigned rn = bits(hw1, 3, 0), rt = bits(hw2, 15, 12);
-    if (rt == 15 && load && size < 4) return A32_NEXT; // PLD, PLDW, PLI and the unallocated hints
+    if (rt == 15 && load && size < 4) { // PLD, PLDW, PLI and the unallocated hints
+        int written_back = rn != 15 && !bit(hw1, 7) && bit(hw2, 11) && bits(hw2, 10, 8) != 4;
+        return written_back ? a32_undefined(L) : A32_NEXT; // UNPREDICTABLE: no hint has the form
+    }
     if (rn == 15) {
         if (!load) return a32_undefined(L);
         return a32_ls(L, 1, size, sign, rt, 15, a32_c32(L, bits(hw2, 11, 0)), (int)bit(hw1, 7), 1, 0);
@@ -476,6 +481,7 @@ static int multiply32(A32Lift *L, uint32_t hw1, uint32_t hw2) {
         return a32_smlaw(L, ra != 15, rd, rn, rm, ra, op2 & 1u);
     case 5: case 6:
         if (op2 >> 1) return a32_undefined(L);
+        if (op1 == 6 && ra == 15) return a32_undefined(L);
         if (op1 == 6 && ra == 15) return a32_undefined(L);
         return a32_smmul(L, op1 == 6 ? 2u : ra == 15 ? 0u : 1u, (int)(op2 & 1u), rd, rn, rm, ra);
     default:

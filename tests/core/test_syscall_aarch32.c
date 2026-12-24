@@ -1,8 +1,8 @@
-// AArch32's system call table (core/syscall_arm32.c, refactor/58-aarch32.md section 4): ARM's EABI
+// AArch32's system call table (core/syscall_aarch32.c, refactor/58-aarch32.md section 4): ARM's EABI
 // numbers as arm64's CONFIG_COMPAT makes them AArch64's calls. There is no AArch32 executor yet, so
 // the calls are synthetic: a GuestSyscall as the front end will hand one over (r7, r0..r5), answered
 // by the ARM table, whose native calls a recorder stands in for (CompatAbi.dispatch), and the
-// private calls, ENOSYS and the lock classes through linux_arm32_syscall itself.
+// private calls, ENOSYS and the lock classes through linux_aarch32_syscall itself.
 //
 // What each call must become is Linux's: arch/arm/tools/syscall.tbl for the numbers,
 // arch/arm64/kernel/sys32.c for the argument orders (aarch32_fadvise64_64, aarch32_sync_file_range2,
@@ -17,7 +17,7 @@
 #include "core/abi_wire.h"
 #include "core/event/kernel_lock.h"
 #include "core/host.h"
-#include "core/syscall_arm32.h"
+#include "core/syscall_aarch32.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
@@ -47,7 +47,7 @@ static uint64_t stack_pointer(const GuestContext *context) {
     (void)context;
     return sp_value;
 }
-static const GuestAbi arm_abi = {.machine = GUEST_ARM, .stack_pointer = stack_pointer};
+static const GuestAbi arm_abi = {.machine = GUEST_AARCH32, .stack_pointer = stack_pointer};
 
 static uint64_t at(size_t offset) { return (uint64_t)(uintptr_t)(base + offset); }
 
@@ -120,7 +120,7 @@ static KernelTask task;
 static int64_t arm(uint64_t number, uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4, uint64_t r5) {
     native_count = 0;
     memset(natives, 0, sizeof(natives));
-    GuestSyscall call = {.number = number, .args = {r0, r1, r2, r3, r4, r5}, .abi = GUEST_ARM, .regs = regs};
+    GuestSyscall call = {.number = number, .args = {r0, r1, r2, r3, r4, r5}, .abi = GUEST_AARCH32, .regs = regs};
     GuestSyscallResult result = kernel_compat_dispatch(&recorder, &task, &call);
     CHECK(!result.exited);
     return result.value;
@@ -358,17 +358,18 @@ static void check_sockets(void) {
     made(193, 1, 0x1000, 1, 0, 0, 0);
 }
 
-// ---- Through linux_arm32_syscall: unknown numbers, the private calls, the lock classes -------------
+// ---- Through linux_aarch32_syscall: unknown numbers, the private calls, the lock classes -------------
 
 static uint64_t tls_value;
 static int tls_calls;
-static int64_t arm_set_tls(KernelTask *t, uint64_t value) {
+static void thread_bases(KernelTask *t, int set, uint64_t bases[2]) {
     CHECK(t == &task);
-    tls_value = value;
+    CHECK(set);
+    CHECK_EQ(bases[1], 0);
+    tls_value = bases[0];
     ++tls_calls;
-    return 0;
 }
-static const HostTask host_task = {.arm_set_tls = arm_set_tls};
+static const HostTask host_task = {.thread_bases = thread_bases};
 static const Host host = {.task = &host_task};
 static const Host host_without = {0};
 
@@ -388,8 +389,8 @@ static const ExecHooks hooks = {.invalidate = invalidate, .code_sync = code_sync
                                 .host_unblock = no_block};
 
 static int64_t syscall_arm(uint64_t number, uint64_t r0, uint64_t r1, uint64_t r2) {
-    GuestSyscall call = {.number = number, .args = {r0, r1, r2}, .abi = GUEST_ARM, .regs = regs};
-    GuestSyscallResult result = linux_arm32_syscall(&task, &call);
+    GuestSyscall call = {.number = number, .args = {r0, r1, r2}, .abi = GUEST_AARCH32, .regs = regs};
+    GuestSyscallResult result = linux_aarch32_syscall(&task, &call);
     CHECK(!result.exited);
     kernel_lock_release(&task); // what the call's class took, which the caller lets go of
     CHECK_EQ(task.locks_held, 0);
@@ -435,26 +436,26 @@ static void check_unknown(void) {
     const uint64_t enosys[] = {90, 102, 24, 453, 0xefff, 0x1000000};
     for (size_t i = 0; i < sizeof(enosys) / sizeof(enosys[0]); ++i) {
         CHECK_EQ(syscall_arm(enosys[i], 0, 0, 0), -LINUX_ENOSYS);
-        CHECK_EQ(kernel_compat_native_number(GUEST_ARM, enosys[i]), UINT64_MAX);
+        CHECK_EQ(kernel_compat_native_number(GUEST_AARCH32, enosys[i]), UINT64_MAX);
     }
 }
 
 static void check_table(void) {
-    CHECK(kernel_compat_machine(GUEST_ARM));
-    CHECK_EQ(kernel_compat_native_machine(GUEST_ARM), GUEST_AARCH64);
-    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_ARM, 5), "open"), 0);
-    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_ARM, 270), "arm_fadvise64_64"), 0);
-    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_ARM, 0x0f0005), "set_tls"), 0);
-    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_ARM, 0x0f0002), "cacheflush"), 0);
-    CHECK(kernel_compat_syscall_name(GUEST_ARM, 0x0f0006) == NULL);
-    CHECK_EQ(kernel_compat_native_number(GUEST_ARM, 270), 223); // fadvise64
-    CHECK_EQ(kernel_compat_native_number(GUEST_ARM, 263), 113); // clock_gettime
+    CHECK(kernel_compat_machine(GUEST_AARCH32));
+    CHECK_EQ(kernel_compat_native_machine(GUEST_AARCH32), GUEST_AARCH64);
+    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_AARCH32, 5), "open"), 0);
+    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_AARCH32, 270), "arm_fadvise64_64"), 0);
+    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_AARCH32, 0x0f0005), "set_tls"), 0);
+    CHECK_EQ(strcmp(kernel_compat_syscall_name(GUEST_AARCH32, 0x0f0002), "cacheflush"), 0);
+    CHECK(kernel_compat_syscall_name(GUEST_AARCH32, 0x0f0006) == NULL);
+    CHECK_EQ(kernel_compat_native_number(GUEST_AARCH32, 270), 223); // fadvise64
+    CHECK_EQ(kernel_compat_native_number(GUEST_AARCH32, 263), 113); // clock_gettime
     // The lock class is the AArch64 call's: open is openat's, mmap2 mmap's, futex none.
-    CHECK_EQ(kernel_syscall_info(GUEST_ARM, 5).lock, kernel_syscall_info(GUEST_AARCH64, 56).lock);
-    CHECK_EQ(kernel_syscall_info(GUEST_ARM, 192).lock, KSYS_LOCK_MM_FILE);
-    CHECK_EQ(kernel_syscall_info(GUEST_ARM, 240).lock, KSYS_LOCK_NONE);
-    CHECK(kernel_syscall_info(GUEST_ARM, 248).flags & KSYS_ENDS_VFORK); // exit_group
-    CHECK(!(kernel_syscall_info(GUEST_ARM, 24).flags & KSYS_LISTED));
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH32, 5).lock, kernel_syscall_info(GUEST_AARCH64, 56).lock);
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH32, 192).lock, KSYS_LOCK_MM_FILE);
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH32, 240).lock, KSYS_LOCK_NONE);
+    CHECK(kernel_syscall_info(GUEST_AARCH32, 248).flags & KSYS_ENDS_VFORK); // exit_group
+    CHECK(!(kernel_syscall_info(GUEST_AARCH32, 24).flags & KSYS_LISTED));
 }
 
 int main(void) {
@@ -463,7 +464,7 @@ int main(void) {
     kernel_locks_init(&process.locks);
     task = (KernelTask){.process = &process};
     kernel_task_link(&task);
-    recorder = kernel_compat_arm32;
+    recorder = kernel_compat_aarch32;
     recorder.dispatch = record_native;
 
     check_paths();

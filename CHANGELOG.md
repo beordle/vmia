@@ -29,13 +29,17 @@ The first public development line. Everything below is new to users of this repo
   library come from an arm64 image of yours; none are distributed. The first step: native methods run on
   the app's main thread only (on others they throw), and arm64 code can make no threads, install no
   signal handlers and use no graphics yet (`runtime/refactor/60-native-bridge.md`).
-- 32-bit ARM (AArch32) programs on the Linux x86-64 worker, next to AArch64 ones: ARM and Thumb code,
-  ARM EABI system calls, signals and threads, VFP and NEON (armhf programs), and ARMv8's AArch32
-  AES, SHA and CRC32 instructions, dynamically linked programs (Alpine armhf), execve between AArch64
-  and AArch32, and the kuser helpers page; the arm64 ReDroid image boots with its 32-bit zygote,
-  and AArch32 translations are shared between processes and kept between runs as AArch64 ones are,
-  wherever a library is mapped the next time
-  (`runtime/refactor/58-aarch32.md`).
+- 32-bit ARM (AArch32) programs, armhf, armel and Android's armeabi-v7a, next to AArch64 ones, and each
+  can exec the other: ARM and Thumb code, VFP and NEON, ARMv8's AArch32 AES, SHA and CRC32
+  instructions, ARM EABI system calls, signals and threads, the kuser helpers page, static and
+  dynamically linked programs (Alpine armhf and armv7). They run on Linux x86-64, on Linux AArch64
+  with 4 KiB pages, on Windows x64 (run under wine only) and in WebAssembly (`vmia.wasm`, the browser
+  page's); Windows ARM64, macOS (Apple Silicon and Intel) and iOS have the code for it, compiled but
+  not yet run there. The arm64 ReDroid image boots with its 32-bit zygote on Linux x86-64, and on
+  Linux translations are shared between processes and kept between runs, wherever a library is mapped
+  the next time. No snapshots of them (`runtime/refactor/58-aarch32.md`).
+- AArch64 programs run on Windows x64 too (run under wine only): static ones and Alpine's aarch64 root
+  file system. macOS's x86-64 `vmia` takes them as well (compiled, not yet run).
 - An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
   window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
   and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,

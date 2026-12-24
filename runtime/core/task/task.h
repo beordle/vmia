@@ -29,11 +29,11 @@ struct KernelThreadBlocker;
 struct KernelSignalDispositions;
 
 // KernelProcess.compat: the 32-bit ABIs a worker runs beside its own.
-enum { KERNEL_COMPAT_I386 = 1u << 0, KERNEL_COMPAT_ARM = 1u << 1 };
+enum { KERNEL_COMPAT_I386 = 1u << 0, KERNEL_COMPAT_AARCH32 = 1u << 1 };
 
 // The bit of KernelProcess.compat that `machine` needs, or 0 for a machine that is not a 32-bit one.
 static inline unsigned kernel_compat_bit(GuestMachine machine) {
-    return machine == GUEST_I386 ? KERNEL_COMPAT_I386 : machine == GUEST_ARM ? KERNEL_COMPAT_ARM : 0;
+    return machine == GUEST_I386 ? KERNEL_COMPAT_I386 : machine == GUEST_AARCH32 ? KERNEL_COMPAT_AARCH32 : 0;
 }
 
 typedef struct KernelProcess {

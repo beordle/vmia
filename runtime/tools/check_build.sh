@@ -64,9 +64,10 @@
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
 #    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
-#    other machines. On x86-64 also the AArch32 front end (arch/aarch32/) against qemu-arm, through
-#    the IR interpreter and the x86-64 IR JIT (tests/arch/aarch32/test_a32_diff.c; it says SKIPPED
-#    without zig or qemu-arm)
+#    other machines. The AArch32 front end (arch/aarch32/) against qemu-arm: on x86-64 through the
+#    IR interpreter and the x86-64 IR JIT (tests/arch/aarch32/test_a32_diff.c), and on both hosts
+#    built for ARM, its interpreter beside the CPU's own run (tests/arch/arm/run.sh); each says that
+#    it was skipped without zig or qemu-arm
 # J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
@@ -377,7 +378,7 @@ runtime/arch/x86_64/*               CJLRVX
 runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIJLX
-runtime/arch/aarch32/*              BDGIJLX
+runtime/arch/aarch32/*              BCDGIJLSVX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
@@ -442,7 +443,10 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              JLR
-runtime/worker/cross_aarch64_elf.*  JLRKX
+runtime/worker/windows_*            CDWS
+runtime/worker/cross_elf.*          JLRKXSDG
+runtime/worker/cross_guest.*        JLRKXVSDG
+runtime/worker/cross_a*_elf.*       JLRKXVSDG
 runtime/worker/cross_x86_64_elf.*   BG
 runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
@@ -1023,13 +1027,25 @@ check_W() {
     fi
 }
 
+# The AArch32 front end of the IR against an ARM CPU, qemu-arm's (tests/arch/arm/run.sh).
+check_arm_ir() {
+    if ZIG="$zig" sh "$runtime/../tests/arch/arm/run.sh" >"$out/X/arm.log" 2>&1; then
+        tail -n 1 "$out/X/arm.log" | sed 's/^/    /'
+    else
+        grep -vE '^ *[0-9]+ .*compared' "$out/X/arm.log" | tail -n 40 | sed 's/^/    /'
+        grep FAILED "$out/X/arm.log" | sed 's/^/    /'
+        return 1
+    fi
+}
+
 check_X() {
     case $(uname -s)-$(uname -m) in
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch32 "$out/X/aarch32" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
+            check_arm_ir; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
@@ -1042,7 +1058,8 @@ check_X() {
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
         echo "    aarch32 front end against qemu-arm: skipped (it runs the x86-64 IR JIT: needs an x86-64 Linux host)"
         if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
+            check_arm_ir; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'

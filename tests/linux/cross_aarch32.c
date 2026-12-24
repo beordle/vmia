@@ -1,6 +1,6 @@
 // An AArch32 (ARM EABI) program run by the x86-64 worker's AArch64 path in compat mode
 // (runtime/refactor/58-aarch32.md): the A32 and T32 front end, the ARM EABI system call table
-// (core/syscall_arm32.c), its signal frames and sigpage (abi/aarch64/aarch32.c), set_tls and
+// (core/syscall_aarch32.c), its signal frames and sigpage (abi/aarch64/aarch32.c), set_tls and
 // CLONE_SETTLS (TPIDRURO), the 4 GiB address space. Built in ARM and in Thumb, with soft float
 // (arm-linux-musleabi) and with hard float for an ARMv8 core (arm-linux-musleabihf, cortex_a53:
 // VFP, NEON, the Cryptographic Extension and CRC32, which the second section uses: libm and fenv,

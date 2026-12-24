@@ -337,7 +337,7 @@ static int neon_pairs(A32Lift *L, unsigned kind, unsigned size, int q, unsigned 
     return A32_NEXT;
 }
 
-enum { SAME, NARROW, LONG, QONLY }; // the operands' shapes: Vd, Vm of Q (q) or D; Dd <- Qm; Qd <- Dm; Qd, Qm
+enum { SAME, NARROW, LENGTHEN, QONLY }; // the operands' shapes: Vd, Vm of Q (q) or D; Dd <- Qm; Qd <- Dm; Qd, Qm
 static int neon_two_misc(A32Lift *L, uint32_t insn) {
     unsigned size = F(19, 18), a = F(17, 16), opc = F(10, 7), q = BIT(6), d = VD, m = VM;
     unsigned u = 0, op5 = 0, wsize = size, shape = SAME;
@@ -397,7 +397,7 @@ static int neon_two_misc(A32Lift *L, uint32_t insn) {
             break;
         case 6: // VSHLL #size: SHLL
             if (size == 3 || q) return a32_undefined(L);
-            op5 = 0x13, u = 1, shape = LONG;
+            op5 = 0x13, u = 1, shape = LENGTHEN;
             break;
         case 7: // SHA1SU1, SHA256SU0
             if (size != 2) return a32_undefined(L);
@@ -406,7 +406,7 @@ static int neon_two_misc(A32Lift *L, uint32_t insn) {
             break;
         case 12: case 14: // VCVT.F16.F32 (FCVTN), VCVT.F32.F16 (FCVTL)
             if (size != 1 || q) return a32_undefined(L);
-            op5 = opc == 12 ? 0x16u : 0x17u, wsize = 0, shape = opc == 12 ? NARROW : LONG;
+            op5 = opc == 12 ? 0x16u : 0x17u, wsize = 0, shape = opc == 12 ? NARROW : LENGTHEN;
             q = 0;
             break;
         default: { // VRINTN, VRINTX, VRINTA, VRINTZ, VRINTM, VRINTP
@@ -446,7 +446,7 @@ static int neon_two_misc(A32Lift *L, uint32_t insn) {
         dst_end(L, 0, d);
         return A32_NEXT;
     }
-    if (shape == LONG) {
+    if (shape == LENGTHEN) {
         if (d & 1u) return a32_undefined(L);
         a32_skip_unless(L);
         unsigned rn = src(L, 0, m, A32_V_M);

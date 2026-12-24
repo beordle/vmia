@@ -875,7 +875,7 @@ VMIA_ANDROID_CHECK_NETWORK=1 VMIA_ANDROID_CHECK_INTERNET=1 \
 
 ## arm64 ReDroid 在 x86-64 Linux 上（AArch64 客体走 IR JIT）
 
-`tests/android/run_redroid_shadow.sh` 也跑 arm64 镜像（ReDroid 10 的 `10.0.0-latest` arm64 层）：镜像里的程序都是 AArch64 客体，由 x86-64 worker 的 IR JIT 执行（`worker/linux_x86_64.c` 的 `a64_jit_*`，`worker/cross_aarch64_elf.c`）。脚本按 `/init` 的 `e_machine` 选启动程序的目标架构。
+`tests/android/run_redroid_shadow.sh` 也跑 arm64 镜像（ReDroid 10 的 `10.0.0-latest` arm64 层）：镜像里的程序都是 AArch64 客体，由 x86-64 worker 的 IR JIT 执行（`worker/linux_x86_64.c` 的 `linux_cross_engine_*`，`worker/cross_aarch64_elf.c`）。脚本按 `/init` 的 `e_machine` 选启动程序的目标架构。
 
 - **32 位 zygote**：镜像是 `zygote64_32`，第二个 zygote 是 AArch32 的 `app_process32`。vmia 跑 AArch32 客体之前（58-aarch32.md），脚本把镜像配成 AOSP 的 64 位专用设备（`ro.zygote=zygote64`、`abilist32` 为空）；现在照镜像开机，32 位 zygote、mediaserver 等 32 位服务都在（58-aarch32.md 第 5.4 节）。`VMIA_ANDROID_64ONLY=1` 仍配成 64 位专用。
 - **翻译**：整个系统的翻译放在实例共享的池里（`ir_jit_share`），各进程互相用上，实例结束时存下给下一次（30-persistent-translations.md 第 4.4 节）。池原来是 32 MiB、65,536 项，开机早期就满，之后每个进程用 2 MiB 的私有缓存反复翻译，`StartPackageManagerService` 要 142–165 秒，system_server 被 Watchdog 杀；池放大到各 3 GiB 地址（不占内存，用多少占多少）、目录随大小定以后是 7.6–8.5 秒，`sys.boot_completed` 在 267 秒。zygote 重启一次（ART 把 boot image 放到新的随机地址）就再多约 550 MB 代码，原来 1 GiB 的池在第二次启动时满了。

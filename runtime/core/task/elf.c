@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// An ELFCLASS32 file's header and program headers, as ELF32 lays them out (IA-32's).
+// An ELFCLASS32 file's header and program headers, as ELF32 lays them out (IA-32's and AArch32's).
 typedef struct {
     unsigned char ident[16];
     uint16_t type, machine;
@@ -148,8 +148,8 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     *image = (ElfImage){0};
     ElfHeader header;
     int class = read_header(bytes, size, &header);
-    // An IA-32 or ARM file is ELFCLASS32, every other machine's ELFCLASS64.
-    int expected = machine == GUEST_I386 || machine == GUEST_ARM ? ELFCLASS32 : ELFCLASS64;
+    // IA-32's and AArch32's files are ELFCLASS32, the others' ELFCLASS64.
+    int expected = guest_machine_is_32bit(machine) ? ELFCLASS32 : ELFCLASS64;
     size_t segment_size = class == ELFCLASS32 ? sizeof(Elf32ProgramHeader) : sizeof(ElfProgramHeader);
     // What Linux's load_elf_binary checks of the header: the magic, the class and byte order this
     // ABI has, the type and the machine. e_version, EI_VERSION and e_ehsize are not read by Linux,
@@ -159,10 +159,10 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     if (class != expected || header.machine != machine ||
         (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
         (machine == GUEST_AARCH64 && (header.entry & 3)) ||
-        (machine == GUEST_ARM && !(header.flags & EF_ARM_EABI_MASK)))
+        (machine == GUEST_AARCH32 && !(header.flags & EF_ARM_EABI_MASK)))
         return machine == GUEST_AARCH64 ? "expected a little-endian AArch64 PIE"
                : machine == GUEST_I386  ? "expected a little-endian IA-32 executable"
-               : machine == GUEST_ARM   ? "expected a little-endian ARM EABI executable"
+               : machine == GUEST_AARCH32   ? "expected a little-endian ARM EABI executable"
                                         : "expected a little-endian x86-64 PIE";
     if (header.phentsize != segment_size || !header.phnum ||
         header.phnum == UINT16_MAX || header.phoff > size ||
@@ -188,7 +188,7 @@ int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) 
     int class = read_header(bytes, size, &header);
     if (!class) return -1;
     if (class == ELFCLASS64 ? header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64
-                            : header.machine != GUEST_I386 && header.machine != GUEST_ARM)
+                            : !guest_machine_is_32bit((GuestMachine)header.machine))
         return -1;
     *machine = (GuestMachine)header.machine;
     return 0;

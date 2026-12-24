@@ -12,7 +12,7 @@
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     KernelExec *exec = &program->exec;
     if (machine == GUEST_ANY &&
-        (elf_machine(exec->contents.data, exec->contents.size, &machine) || kernel_compat_bit(machine)))
+        (elf_machine(exec->contents.data, exec->contents.size, &machine) || guest_machine_is_32bit(machine)))
         return -LINUX_ENOEXEC;
     program->machine = machine;
     if (elf_plan_executable(exec->contents.data, exec->contents.size, machine, &program->image)) return -LINUX_ENOEXEC;
@@ -118,7 +118,13 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
     // IA-32's vDSO is entered through __kernel_vsyscall too, which AT_SYSINFO names (abi/ia32).
     int ia32 = image->machine == GUEST_I386;
     uint64_t sysinfo = ia32 && vdso.value ? guest_vdso_ia32_entry(vdso).value : 0;
-    size_t width = ia32 || image->machine == GUEST_ARM ? 4 : 8;
+    int narrow = guest_machine_is_32bit(image->machine);
+    size_t width = narrow ? 4 : 8;
+    const GuestCpuAux narrow_cpu = cpu ? (GuestCpuAux){.hwcap = cpu->compat32.hwcap, .hwcap2 = cpu->compat32.hwcap2,
+                                                      .platform = cpu->compat32.platform,
+                                                      .minsigstksz = image->machine == GUEST_AARCH32 ? 0 : cpu->minsigstksz}
+                                       : (GuestCpuAux){0};
+    if (cpu && narrow) cpu = &narrow_cpu;
     const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
     size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (sysinfo ? 2 : 0) + (cpu ? 4 : 0) +
                          (platform ? 2 : 0) + (cpu && cpu->minsigstksz ? 2 : 0);
