@@ -72,6 +72,8 @@ jobs:
         shard: ${{ fromJSON(inputs.letters == '' && '[1, 2, 3]' || '[1]') }}
     name: linux (${{ matrix.shard }})
     runs-on: [self-hosted, Linux, X64, vmia]
+    # A shard takes 15 to 22 minutes: one that hangs gives its runner back, not after six hours.
+    timeout-minutes: 60
     env:
       # The project's runners have every tool these letters need (clang-18, Playwright and its
       # Chromium, Node 22): one that would skip fails instead (check_build.sh --require).

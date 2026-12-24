@@ -262,6 +262,13 @@ built from nothing (it restores none): a pull request's run, a fork's included, 
 cannot put objects into a cache that main's runs use, and a cache is one build, never an
 accumulation of every commit's. A job that finds no cache builds from nothing, as before.
 
+The project's own runners keep their caches between jobs. zig never removes anything from its own,
+and on 2026-12-24 the Linux machine's disk was full and no pull request could merge. The set-up step
+of every job on them (`setup-moon-zig`) runs `tests/release/runner_clean.sh`: over 20 GiB (measured
+at most every six hours), zig's cache is removed whole and that job builds from nothing. It also ends the guests an earlier job left, which
+the runner's own clean-up does not find: it looks for a variable in a process's environment, and a
+guest's worker has none of the caller's. `linux` jobs end after 60 minutes instead of GitHub's six hours.
+
 ### 6.7 The Linux suite in three shards, and letters that may not skip
 
 `suites.yml`'s `linux` job ran `vmia:ci-linux` on one runner. Each runner's service has six CPUs

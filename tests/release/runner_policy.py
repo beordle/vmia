@@ -124,5 +124,29 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, ref="refs/tags/vtest", workflow="release", created=True)
 
 
+@unittest.skipIf(os.name == "nt", "the Linux runners' clean-up")
+class RunnerClean(unittest.TestCase):
+    def test_cache(self):
+        # Under the limit nothing goes; over it what zig made goes, and nothing else that is there;
+        # what was measured just now is not measured again.
+        script = Path(__file__).with_name("runner_clean.sh")
+        with tempfile.TemporaryDirectory() as root:
+            def clean(limit):
+                subprocess.run(["sh", script, "cache", str(limit)], check=True, stdout=subprocess.DEVNULL,
+                               env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": root})
+            made, other, measured = Path(root, "o", "object"), Path(root, "mine"), Path(root, "vmia-measured")
+            made.parent.mkdir()
+            made.write_bytes(b"x" * 100000)
+            other.touch()
+            clean(1 << 20)
+            self.assertTrue(made.exists())
+            clean(1)
+            self.assertTrue(made.exists())
+            measured.unlink()
+            clean(1)
+            self.assertFalse(made.parent.exists())
+            self.assertTrue(other.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

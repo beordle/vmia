@@ -17,3 +17,8 @@ runs:
         else
           sh tests/release/check_tools.sh --no-node
         fi
+    - if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sh tests/release/runner_clean.sh guests
+        sh tests/release/runner_clean.sh cache
