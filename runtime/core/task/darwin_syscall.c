@@ -8733,6 +8733,25 @@ static int darwin_vm_no_inherit(KernelTask *task, uint64_t address, uint64_t siz
     return error ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
 }
 
+// Copies guest bytes into a freshly-grown sparse backing view without dirtying zero pages.
+static int darwin_copy_in_sparse(const GuestMemory *memory, uint64_t address, void *view, uint64_t size) {
+    if (size <= 65536) return guest_copy_in(memory, address, view, (size_t)size);
+    uint64_t buf[512];
+    unsigned char *dst = (unsigned char *)view;
+    for (uint64_t off = 0; off < size; ) {
+        size_t chunk = (size - off) > sizeof(buf) ? sizeof(buf) : (size_t)(size - off);
+        if (guest_copy_in(memory, address + off, buf, chunk)) return -1;
+        uint64_t nz = 0;
+        size_t words = chunk / sizeof(uint64_t);
+        for (size_t i = 0; i < words; ++i) nz |= buf[i];
+        const unsigned char *tail = (const unsigned char *)buf + words * sizeof(uint64_t);
+        for (size_t i = words * sizeof(uint64_t); i < chunk; ++i) nz |= tail[i - words * sizeof(uint64_t)];
+        if (nz) memcpy(dst + off, buf, chunk);
+        off += chunk;
+    }
+    return 0;
+}
+
 static int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size) {
     Instance *instance = task->process->instance;
     kernel_instance_reap_darwin_backings(instance);
@@ -9031,7 +9050,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                 return darwin_vm_status(memory, response_address, header, DARWIN_KERN_NO_SPACE);
             void *view = host_memory_map(handle, aligned_size);
             int err = view ? host_memory_grow(handle, view, 0, aligned_size) : -LINUX_ENOMEM;
-            if (!err && guest_copy_in(memory, base_address, view, aligned_size)) err = -LINUX_EFAULT;
+            if (!err && darwin_copy_in_sparse(memory, base_address, view, aligned_size)) err = -LINUX_EFAULT;
             if (view) host_memory_unmap(view, aligned_size);
             KernelObjectKey source_obj;
             if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
@@ -9381,7 +9400,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
         if (host_memory_create(size, &handle)) return DARWIN_KERN_NO_SPACE;
         void *view = host_memory_map(handle, size);
         int err = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
-        if (!err && guest_copy_in(memory, source, view, size)) err = -LINUX_EFAULT;
+        if (!err && darwin_copy_in_sparse(memory, source, view, size)) err = -LINUX_EFAULT;
         if (view) host_memory_unmap(view, size);
         KernelObjectKey source_obj;
         KernelObjectId entry_object = {0};
@@ -14702,6 +14721,15 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
                 return DARWIN_KERN_INVALID_ADDRESS;
             call = (GuestSyscall){.number = 222, .args = {address, length, protection,
                                   2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+            int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
+            return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
+        }
+        if ((flags & ~allowed_flags) == 0) {
+            // VM_FLAGS_FIXED: XNU truncates address to page boundary and maps only if unmapped.
+            address &= ~alignment_mask;
+            call = (GuestSyscall){.number = 222,
+                                  .args = {address, length, protection,
+                                           2 | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED_NOREPLACE, UINT64_MAX, 0}};
             int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
             return mapped < 0 ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
         }

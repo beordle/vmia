@@ -8,7 +8,7 @@
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-codesign linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
@@ -1346,6 +1346,7 @@ host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
+host/linux/shadow_share.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
 
@@ -1357,12 +1358,14 @@ worker/cross_x86_64_elf.c
 
 [linux-aarch64]
 worker/linux_aarch64.c
+host/linux/darwin_host.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c
+host/linux/shadow_share.c
 host/linux/shadow_aarch64.c
 
 # The Linux worker's leak check at a process's end, and what a fork child tells it

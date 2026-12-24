@@ -2,6 +2,8 @@
 // AArch64 Linux host through engine/shadow/aarch64.h.
 
 #include "engine.h"
+#include "darwin_host.h"
+#include "shadow_share.h"
 #include "snapshot_lazy.h"
 #include "syscall_filter.h"
 
@@ -9,10 +11,14 @@
 #include "arch/aarch64/insn_isa.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
+#include "core/instance/code_share.h"
+#include "core/instance/instance.h"
 #include "core/task/clock.h"
+#include "core/task/image.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 
@@ -26,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -33,6 +41,7 @@ struct LinuxEngineSpace {
     AArch64ShadowSpace *shadow;
     LinuxAddressSpace *address_space;
     AArch64ShadowHost host;
+    int darwin_syscalls;
     int closed;
     struct LinuxEngineSpace *next;
 };
@@ -142,12 +151,24 @@ static void release_code(void *address, size_t size) {
 }
 
 static void write_code(void *destination, const void *source, size_t size) {
-    memcpy(destination, source, size);
+    unsigned char *writable = linux_shadow_share_writable(destination);
+    if (writable) {
+        memcpy(writable, source, size);
+        __builtin___clear_cache((char *)writable, (char *)writable + size);
+    } else {
+        memcpy(destination, source, size);
+    }
     __builtin___clear_cache((char *)destination, (char *)destination + size);
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
-    __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
+    unsigned char *writable = linux_shadow_share_writable(site);
+    if (writable) {
+        __atomic_store_n((uint32_t *)writable, instruction, __ATOMIC_RELEASE);
+        __builtin___clear_cache((char *)writable, (char *)writable + sizeof(uint32_t));
+    } else {
+        __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
+    }
     __builtin___clear_cache((char *)site, (char *)site + sizeof(uint32_t));
 }
 
@@ -164,14 +185,62 @@ static KernelTask *task_of_state(AArch64ThreadState *state) {
 
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
-    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s\n",
-            (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal");
+    LinuxGuestThread *cur = linux_thread_current();
+    const char *comm = (cur && cur->task) ? cur->task->comm : "?";
+    int pid = (cur && cur->task && cur->task->process) ? cur->task->process->pid : 0;
+    uint32_t insn = 0;
+    uint64_t lr = 0, x0 = 0, x1 = 0, x8 = 0, sp = 0;
+    char msg[128] = "";
+    ShadowThread *st = cur ? (ShadowThread *)cur->engine_state : NULL;
+    if (st && st->space && st->space->address_space) {
+        const GuestMemory *mem = &st->space->address_space->memory;
+        (void)guest_copy_in(mem, guest_pc, &insn, sizeof(insn));
+        lr = st->arch.saved_x[30];
+        x0 = st->arch.saved_x[0];
+        x1 = st->arch.saved_x[1];
+        x8 = st->arch.saved_x[8];
+        sp = st->arch.saved_sp;
+        uint64_t cands[3] = {x0, x1, x8};
+        for (int i = 0; i < 3; ++i) {
+            if (cands[i] > 0x10000 && !guest_copy_string(mem, cands[i], msg, sizeof(msg))) {
+                int ok = msg[0] >= 0x20 && msg[0] < 0x7f;
+                for (int j = 0; ok && msg[j]; ++j)
+                    if ((unsigned char)msg[j] < 0x09 || (unsigned char)msg[j] > 0x7e) ok = 0;
+                if (ok && msg[3]) break;
+            }
+            msg[0] = '\0';
+        }
+        uint64_t sp8 = 0, sp28 = 0;
+        char cls_name[128] = "";
+        if (!guest_copy_in(mem, sp + 8, &sp8, sizeof(sp8)) && sp8 > 0x10000)
+            (void)guest_copy_string(mem, sp8, cls_name, sizeof(cls_name));
+        (void)guest_copy_in(mem, sp + 0x28, &sp28, sizeof(sp28));
+        dprintf(STDERR_FILENO, "vmia: [%s:%d] stopped at %#llx (addr %#llx) insn=%#010x lr=%#llx sp=%#llx sp28=%#llx x0=%#llx x1=%#llx cls=\"%s\" msg=\"%s\": %s\n",
+                comm, pid, (unsigned long long)guest_pc, (unsigned long long)address, insn,
+                (unsigned long long)lr, (unsigned long long)sp, (unsigned long long)sp28,
+                (unsigned long long)x0, (unsigned long long)x1,
+                cls_name, msg, reason ? reason : "fatal");
+        _exit(128 + (signal & 0x7f));
+    }
+    dprintf(STDERR_FILENO, "vmia: [%s:%d] stopped at %#llx (addr %#llx) insn=%#010x lr=%#llx sp=%#llx x0=%#llx x1=%#llx msg=\"%s\": %s\n",
+            comm, pid, (unsigned long long)guest_pc, (unsigned long long)address, insn,
+            (unsigned long long)lr, (unsigned long long)sp, (unsigned long long)x0, (unsigned long long)x1,
+            msg, reason ? reason : "fatal");
     _exit(128 + (signal & 0x7f));
 }
 
 static void safe_point_cb(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
     ShadowThread *st = (ShadowThread *)state;
     LinuxGuestThread *owner = st->owner;
+    if (st->space && st->space->darwin_syscalls && fault && linux_trace_mask()) {
+        uint32_t insn = 0;
+        if (st->space->address_space)
+            (void)guest_copy_in(&st->space->address_space->memory, regs->pc, &insn, sizeof(insn));
+        dprintf(STDERR_FILENO, "[darwin-sp-fault %s:%d] sig=%d code=%d pc=%#llx addr=%#llx insn=%#010x lr=%#llx\n",
+                owner->task->comm, owner->task->process->pid, fault->signal, fault->code,
+                (unsigned long long)regs->pc, (unsigned long long)fault->address, insn,
+                (unsigned long long)regs->x[30]);
+    }
     atomic_store(&owner->interrupted, 0);
     KernelGuestFault raised;
     fault = aarch64_shadow_classify_window_fault(&st->space->address_space->memory, owner->task, fault, &raised);
@@ -228,6 +297,14 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         ucontext_t *uc = (ucontext_t *)context;
         uint64_t guest_pc = 0;
         if (aarch64_shadow_find(space->shadow, (uintptr_t)uc->uc_mcontext.pc, &guest_pc)) {
+            if (space->darwin_syscalls && linux_trace_mask()) {
+                AArch64ThreadState *st_dbg = (AArch64ThreadState *)(uintptr_t)uc->uc_mcontext.regs[28];
+                dprintf(STDERR_FILENO, "[darwin-fault] sig=%d code=%d addr=%p guest_pc=%#llx host_pc=%#llx sp=%#llx x0=%#llx\n",
+                        signal, info->si_code, info->si_addr, (unsigned long long)guest_pc,
+                        (unsigned long long)uc->uc_mcontext.pc,
+                        (unsigned long long)(st_dbg ? st_dbg->saved_sp : 0),
+                        (unsigned long long)uc->uc_mcontext.regs[0]);
+            }
             AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)uc->uc_mcontext.regs[28];
             aarch64_shadow_defer_fault(state, signal, info->si_code, (uintptr_t)info->si_addr);
             if (signal == SIGBUS && info->si_code == BUS_ADRALN && fault_syndrome(uc) == FN_ESR_SP_ALIGNMENT)
@@ -239,10 +316,130 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     }
 
     // Unhandled host fault: restore default and re-raise.
+    if (context) {
+        ucontext_t *uc = (ucontext_t *)context;
+        dprintf(STDERR_FILENO, "[darwin-host-fault p=%d] sig=%d code=%d addr=%p host_pc=%#llx lr=%#llx sp=%#llx ref=%p\n",
+                st && st->owner && st->owner->task && st->owner->task->process ? st->owner->task->process->pid : -1,
+                signal, info->si_code, info->si_addr, (unsigned long long)uc->uc_mcontext.pc,
+                (unsigned long long)uc->uc_mcontext.regs[30], (unsigned long long)uc->uc_mcontext.sp,
+                (void *)&aarch64_shadow_handle_syscall);
+    }
     struct sigaction def = {.sa_handler = SIG_DFL};
     sigemptyset(&def.sa_mask);
     sigaction(signal, &def, NULL);
     linux_signal_self(signal); // not raise(): tkill is on neither filter (syscall_filter.h)
+}
+
+void linux_aarch64_shadow_set_darwin(LinuxEngineSpace *space, int darwin) {
+    if (!space) return;
+    lock_engine_state();
+    space->darwin_syscalls = darwin ? 1 : 0;
+    if (darwin) {
+        engine.isa.enforced = 0;
+        engine.cpu.baseline = GUEST_CPU_HOST;
+    }
+    unlock_engine_state();
+}
+
+static uintptr_t handle_darwin_syscall(ShadowThread *st, AArch64ThreadState *arch_state, uint64_t next_pc) {
+    KernelTask *task = st->owner->task;
+    int64_t number = (int64_t)arch_state->saved_x[16];
+    uint64_t second_result = arch_state->saved_x[1];
+    DarwinThreadStart continuation = {0};
+
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, arch_state, next_pc);
+    GuestContext *prev_regs = task->regs;
+    task->regs = &regs;
+
+    kernel_current = task;
+    atomic_store(&st->owner->interrupted, 0);
+
+    GuestSyscallResult result = kernel_darwin_syscall(task, linux_darwin_host(), number, arch_state->saved_x,
+                                                      &arch_state->tls, &second_result, &continuation);
+    task->regs = prev_regs;
+    if ((number == 5 || number == 398) && result.value >= 0)
+        linux_darwin_record_open(task, (int)result.value, arch_state->saved_x[0]);
+    else if ((number == 463 || number == 464) && result.value >= 0)
+        linux_darwin_record_open(task, (int)result.value, arch_state->saved_x[1]);
+    if (linux_trace_mask()) {
+        if ((number == 5 || number == 33 || number == 398 || number == 244) &&
+            (number == 244 || result.value < 0)) {
+            uint64_t paddr = number == 244 ? arch_state->saved_x[1] : arch_state->saved_x[0];
+            char pbuf[128] = {0};
+            for (size_t i = 0; i < sizeof(pbuf) - 1; ++i) {
+                char c = 0;
+                if (guest_copy_in(task->process->memory, paddr + i, &c, 1) || !c) break;
+                pbuf[i] = c;
+            }
+            dprintf(STDERR_FILENO, "[darwin-sys p=%d] num=%lld(\"%s\",x0=%#llx,x1=%#llx,x2=%#llx) pc=%#llx -> %lld\n",
+                    task->process->pid, (long long)number, pbuf, (unsigned long long)arch_state->saved_x[0],
+                    (unsigned long long)arch_state->saved_x[1], (unsigned long long)arch_state->saved_x[2],
+                    (unsigned long long)(next_pc - 4), (long long)result.value);
+        } else {
+            dprintf(STDERR_FILENO, "[darwin-sys p=%d] num=%lld(x0=%#llx,x1=%#llx,x2=%#llx) pc=%#llx -> %lld (exit=%d)\n",
+                    task->process->pid, (long long)number, (unsigned long long)arch_state->saved_x[0],
+                    (unsigned long long)arch_state->saved_x[1], (unsigned long long)arch_state->saved_x[2],
+                    (unsigned long long)(next_pc - 4), (long long)result.value, result.exited);
+        }
+    }
+    if (result.exited == GUEST_EXIT_THREAD) {
+        pthread_exit(NULL);
+    }
+    if (result.exited) {
+        if (debug_option("shadow-stats") && st->space && st->space->shadow) {
+            char sbuf[1024];
+            size_t n = aarch64_shadow_format_stats(st->space->shadow, sbuf, sizeof(sbuf));
+            if (n) dprintf(STDERR_FILENO, "vmia-aarch64-shadow [%s:%d]: %s\n", task->comm, task->process->pid, sbuf);
+        }
+        _exit((int)result.value & 0xff);
+    }
+
+    if (regs.pc != next_pc) {
+        // execve / posix_spawn child replaced the image and populated regs with the new entry state.
+        next_pc = aarch64_shadow_load_context(arch_state, &regs);
+        lock_engine();
+        uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, next_pc);
+        unlock_engine();
+        if (!shadow) fatal_signal(next_pc, next_pc, SIGSEGV, "invalid Darwin exec entry PC");
+        return shadow;
+    }
+
+    const uint64_t carry = UINT64_C(1) << 29;
+    if (result.value == -LINUX_ERESTARTNOINTR) {
+        if (number == 368 && arch_state->saved_x[0] == 0x100) {
+            arch_state->saved_x[0] = 0x40;
+            arch_state->saved_x[1] = 0;
+            arch_state->saved_x[2] = 0;
+        }
+        next_pc -= 4;
+    } else if (number < 0) {
+        arch_state->saved_x[0] = result.value < 0 ? (uint64_t)(uint32_t)DARWIN_KERN_NOT_SUPPORTED : (uint64_t)result.value;
+    } else if ((number == 515 || number == 516 || number == 544) && (arch_state->saved_x[0] & 0x1000000u)) {
+        arch_state->saved_nzcv &= ~carry;
+        arch_state->saved_x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value)
+                                                  : (uint64_t)result.value;
+    } else if (result.value < 0) {
+        arch_state->saved_nzcv |= carry;
+        arch_state->saved_x[0] = (uint64_t)darwin_abi_errno((int)-result.value);
+    } else {
+        arch_state->saved_nzcv &= ~carry;
+        arch_state->saved_x[0] = (uint64_t)result.value;
+        arch_state->saved_x[1] = second_result;
+    }
+
+    if (continuation.pc) {
+        aarch64_set_guest_sp(arch_state, continuation.sp);
+        arch_state->tls = continuation.tls;
+        for (int i = 0; i < 6; ++i) arch_state->saved_x[i] = continuation.registers[i];
+        next_pc = continuation.pc;
+    }
+
+    lock_engine();
+    uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, next_pc);
+    unlock_engine();
+    if (!shadow) fatal_signal(next_pc, next_pc, SIGSEGV, "invalid Darwin continuation PC");
+    return shadow;
 }
 
 // ---- Syscall entry from translated AArch64 code -------------------------------------------------
@@ -252,6 +449,9 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     lock_engine();
     aarch64_shadow_leave_locked(arch_state);
     unlock_engine();
+
+    if (st->space && st->space->darwin_syscalls)
+        return handle_darwin_syscall(st, arch_state, next_pc);
 
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
@@ -300,6 +500,35 @@ static void after_fork_child(void) {
     }
 }
 
+// ---- Shared banks (host/linux/shadow_share.h) ---------------------------------------------------
+
+static int shared_headers(unsigned char *base, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        void *at = base + i * (size_t)SHADOW_SHARED_BANK_BYTES;
+        if (mmap(at, SHADOW_SHARED_HEADER_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return -1;
+    }
+    return 0;
+}
+
+const LinuxShadowShareLayout linux_shadow_share_layout = {
+    .name = "vmia-aarch64-shadow",
+    .code_end = SHADOW_SHARED_BANK_BYTES,
+    .cell_bytes = 0,
+    .empty_cell = 0,
+    .map_headers = shared_headers,
+    .code_failure = NULL,
+};
+
+static void shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
+                               const ShadowFileIdentity *file) {
+    if (!space || !space->shadow || !file) return;
+    lock_engine_state();
+    aarch64_shadow_mapped_file(space->shadow, start, size, offset, file);
+    unlock_engine_state();
+}
+
 // ---- LinuxEngine implementation -----------------------------------------------------------------
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
@@ -308,6 +537,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.sent_signal = config->sent_signal;
     engine.cpu = config->cpu;
     engine.isa = config->isa;
+    linux_shadow_share_start(config);
     if (!engine.initialized) {
         pthread_atfork(before_fork, after_fork_parent, after_fork_child);
         struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -334,6 +564,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     }
     unlock_engine_state();
 
+    const ShadowSharedBanks *banks = found ? found->host.shared : linux_shadow_share_take(space);
     AArch64ShadowHost host = {
         .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
@@ -342,6 +573,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         .redirect_low_window = &engine.redirect_low_window,
         .cpu = &engine.cpu,
         .isa = &engine.isa,
+        .shared = banks,
         .watch = 1,
         .restore_on_invalidate = 1,
         .allocate_code = allocate_code,
@@ -374,8 +606,10 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     if (!own) return "out of memory";
     own->address_space = space;
     own->host = host;
+    own->host.darwin_syscalls = &own->darwin_syscalls;
     own->shadow = aarch64_shadow_init(&own->host);
     if (!own->shadow) {
+        linux_shadow_share_release(banks);
         free(own);
         return "cannot initialize AArch64 shadow engine";
     }
@@ -437,18 +671,44 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 
 static void shadow_exec(LinuxEngineSpace *space) {
     lock_engine_state();
-    aarch64_shadow_reset(space->shadow);
+    if (space->darwin_syscalls) {
+        aarch64_shadow_forked(space->shadow, 1);
+        aarch64_shadow_share_reattach(space->shadow);
+    } else {
+        aarch64_shadow_reset(space->shadow);
+    }
     unlock_engine_state();
 }
 
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
+    if (st->space && st->space->darwin_syscalls && linux_trace_mask()) {
+        dprintf(STDERR_FILENO, "[darwin-start] entry=%#llx sp=%#llx\n",
+                (unsigned long long)program->entry, (unsigned long long)program->sp);
+    }
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
     st->start_pc = aarch64_shadow_load_context(&st->arch, &initial);
     st->arch.tls = 0;
     thread->guest_fs = 0;
     if (regs) aarch64_shadow_save_context(regs, &st->arch, st->start_pc);
+}
+
+int linux_aarch64_shadow_darwin_thread(LinuxGuestThread *parent, LinuxGuestThread *child,
+                                       uint64_t pc, uint64_t sp, uint64_t tls, const uint64_t regs[6]) {
+    ShadowThread *pst = shadow_of(parent);
+    if (!pst) return -LINUX_EINVAL;
+    ShadowThread *cst = alloc_shadow_thread(child, pst->space);
+    if (!cst) return -LINUX_ENOMEM;
+    memset(&cst->arch.saved_x, 0, sizeof(cst->arch.saved_x));
+    memset(&cst->arch.saved_v, 0, sizeof(cst->arch.saved_v));
+    for (int i = 0; i < 6; ++i) cst->arch.saved_x[i] = regs[i];
+    void *host_sp = pst->space->address_space ? guest_memory_data(&pst->space->address_space->memory, sp) : NULL;
+    cst->arch.saved_sp = host_sp ? (uint64_t)(uintptr_t)host_sp : sp;
+    cst->arch.tls = tls;
+    cst->start_pc = pc;
+    child->guest_fs = tls;
+    return 0;
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -584,15 +844,14 @@ const LinuxEngine linux_shadow_engine = {
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .mapped_file = shadow_mapped_file,
 };
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters"},
+    {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
+    {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
+    {"no-translation-cache", NULL, "take and keep no translations between instances"},
+    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
     {NULL, NULL, NULL},
 };
-
-void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings,
-                                struct KernelCodeShareArea *area) {
-    (void)program, (void)settings, (void)area;
-}
-
-void linux_shadow_share_keep(void) {}

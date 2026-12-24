@@ -3,6 +3,10 @@
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"
+#if defined(__aarch64__)
+#include "abi/darwin/macho.h"
+#include "host/linux/darwin_host.h"
+#endif
 
 #include <string.h>
 #include <sys/mman.h>
@@ -87,6 +91,25 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
+#if defined(__aarch64__)
+    if (program->darwin_macho) {
+        (void)linux_map_darwin_commpage(space);
+        uint64_t random_words[4];
+        if (getrandom(random_words, sizeof(random_words), 0) != sizeof(random_words)) return -LINUX_EIO;
+        uint64_t boot_salt[2] = {0, 0};
+        GuestAddress sp;
+        if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
+                               program->image.phdr.value, program->image.interpreter != NULL,
+                               exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
+                               space->memory.page_size, random_words, &program->darwin_executable,
+                               boot_salt, &sp))
+            return -LINUX_E2BIG;
+        out->sp = sp.value;
+        out->vdso = 0;
+        kernel_program_loaded(program);
+        return 0;
+    }
+#endif
     int64_t vdso = install_vdso(space, program->image.machine);
     if (vdso < 0) return (int)vdso;
     out->vdso = (uint64_t)vdso;

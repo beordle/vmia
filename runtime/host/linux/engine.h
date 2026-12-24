@@ -204,10 +204,10 @@ typedef struct {
     // modify_ldt of `thread`'s address space (x86_shadow_modify_ldt): read up to `size` bytes of
     // the table into `bytes` (`desc` NULL), or write `desc`. Optional.
     int64_t (*modify_ldt)(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size);
+#endif
     // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
     void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
-                        const X86FileIdentity *file);
-#endif
+                        const ShadowFileIdentity *file);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
@@ -279,5 +279,11 @@ long linux_thread_host_call(LinuxGuestThread *thread, long number, const uint64_
 // In the kick's handler, with its ucontext_t: a thread about to make a host call through
 // linux_thread_host_call does not make it.
 void linux_thread_steer_host_call(void *context);
+
+#if defined(__aarch64__)
+void linux_aarch64_shadow_set_darwin(LinuxEngineSpace *space, int darwin);
+int linux_aarch64_shadow_darwin_thread(LinuxGuestThread *parent, LinuxGuestThread *child,
+                                       uint64_t pc, uint64_t sp, uint64_t tls, const uint64_t regs[6]);
+#endif
 
 #endif

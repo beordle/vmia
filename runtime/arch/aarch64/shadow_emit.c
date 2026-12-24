@@ -462,7 +462,11 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     // Authentication and writeback use the guest address. Only the memory access uses host translation.
     emit_vreg_prologue(c, &wrap);
     emit(c, mov_reg64(26, rn));
+#if defined(__APPLE__)
     emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+#else
+    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
+#endif
     unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
     int64_t offset = sign_ext(immediate, 10) * 8;
     if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
@@ -836,6 +840,7 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
     if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
     else emit(c, mov_reg64(26, target));
 
+#if defined(__APPLE__)
     if (zero) {
         emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
     } else {
@@ -848,6 +853,12 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
         emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
         if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
     }
+#else
+    (void)zero;
+    (void)modifier;
+    (void)key;
+    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48 (software PAC strip)
+#endif
     emit(c, str_x28(26, FN_BRANCH_TARGET));
     int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
     add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
@@ -1614,11 +1625,26 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             return;
         }
         if ((insn & 0xffff8000u) == 0xdac10000u) {
+#if defined(__APPLE__)
             // PAC, AUT and XPAC modify their destination's existing pointer.
             RegPlan plan = {0};
             plan_add(&plan, 0, raw_rd, RU_RW);
             plan_add(&plan, 5, raw_rn, RU_READ);
             emit_wrapped_plain(c, insn, &plan);
+#else
+            unsigned op2 = (insn >> 10) & 0x1fu;
+            int is_pac = (op2 <= 3u) || (op2 >= 8u && op2 <= 11u);
+            if (!is_pac && raw_rd != 31) {
+                int slot = vreg_slot(raw_rd);
+                if (slot >= 0) {
+                    emit(c, ldr_x28(26, (unsigned)slot * 8));
+                    emit(c, 0xd340bf5au); // ubfx x26, x26, #0, #48
+                    emit(c, str_x28(26, (unsigned)slot * 8));
+                } else {
+                    emit(c, 0xd340bc00u | (raw_rd << 5) | raw_rd); // ubfx Xd, Xd, #0, #48
+                }
+            }
+#endif
             return;
         }
         if (c->darwin_syscalls && (insn & 0xffe0001fu) == 0xd4000001u) {
@@ -1628,6 +1654,14 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if (c->darwin_syscalls && (insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
+#if !defined(__APPLE__)
+            // On non-Apple ARM64 hosts (e.g. 39-bit VA Android), HINT-space PACIASP/PACIBSP/AUTIASP/AUTIBSP/XPACLRI
+            // would sign LR in bits 39..54 with host keys; treat them as NOPs under software PAC mode.
+            if ((insn & 0xfffffc1fu) == 0xd503201fu) {
+                unsigned imm = (insn >> 5) & 0x7fu;
+                if (imm == 7u || (imm >= 8u && imm <= 15u) || (imm >= 24u && imm <= 31u)) return;
+            }
+#endif
             if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
                 if (raw_rd != 31) {
                     int slot = vreg_slot(raw_rd);
@@ -1654,7 +1688,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             if (sysop == 0xd53cfac0u) {
                 RegPlan plan = {0};
                 plan_add(&plan, 0, raw_rd, RU_WRITE);
+#if defined(__APPLE__)
                 emit_wrapped_plain(c, insn, &plan);
+#else
+                emit_wrapped_plain(c, 0xd53be040u | (insn & 31u), &plan); // MRS Xt, CNTVCT_EL0
+#endif
                 return;
             }
             if (sysop == 0xd53ef1a0u) {
@@ -1662,8 +1700,10 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 // when non-zero, else fall back to host APRR_EL0 so initial reads match host.
                 if (raw_rd != 31) {
                     emit(c, ldr_x28(26, FN_GUEST_APRR));
+#if defined(__APPLE__)
                     emit(c, 0xb5000040u | 26u);        // cbnz x26, +8
                     emit(c, 0xd53ef1a0u | 26u);        // mrs x26, S3_6_c15_c1_5
+#endif
                     int slot = vreg_slot(raw_rd);
                     if (slot >= 0) emit(c, str_x28(26, (unsigned)slot * 8));
                     else emit(c, mov_reg64(raw_rd, 26));

@@ -117,6 +117,9 @@
 #if defined(__aarch64__)
 #include "../abi/aarch64/context.h"
 #include "../arch/aarch64/insn_isa.h"
+#include "../host/linux/darwin_host.h"
+#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_workqueue.h"
 #define LINUX_GUEST_MACHINE GUEST_AARCH64
 #define LINUX_GUEST_ABI worker.arm_abi
 #define LINUX_GUEST_SYSCALL linux_aarch64_syscall
@@ -477,9 +480,6 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
-#if defined(__aarch64__)
-    (void)self, (void)host, (void)address, (void)args;
-#else
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
     if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
@@ -487,13 +487,12 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
     if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
-                            .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
-                            .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
-    uint64_t mask = LINUX_GUEST_ABI.page_size - 1;
+    ShadowFileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
+                               .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
+                               .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    uint64_t mask = self->space.memory.page_size - 1;
     if (worker.engine->mapped_file)
         worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
-#endif
 }
 
 static void free_snapshot_mappings(WorkerProcess *self) {
@@ -783,12 +782,82 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
     return host_file_open((int)handle, NULL, &kernel_block_hooks, out);
 }
 
+#if defined(__aarch64__)
+static _Atomic int g_darwin_relay_quiesce;
+static _Atomic int g_darwin_relay_in_flight;
+
+static void linux_darwin_quiesce_relays(int enable) {
+    if (enable) {
+        atomic_store_explicit(&g_darwin_relay_quiesce, 1, memory_order_seq_cst);
+        while (atomic_load_explicit(&g_darwin_relay_in_flight, memory_order_acquire) > 0) sched_yield();
+    } else {
+        atomic_store_explicit(&g_darwin_relay_quiesce, 0, memory_order_release);
+    }
+}
+
+static void linux_darwin_poll_mach_locked(KernelProcess *proc) {
+    if (!proc || !proc->darwin.abi_lock_ready ||
+        atomic_load_explicit(&g_darwin_relay_quiesce, memory_order_acquire) ||
+        atomic_load_explicit(&proc->freezing, memory_order_acquire))
+        return;
+    kernel_darwin_abi_lock(proc);
+    if (!atomic_load_explicit(&g_darwin_relay_quiesce, memory_order_acquire) &&
+        !atomic_load_explicit(&proc->freezing, memory_order_acquire) && proc->tasks) {
+        atomic_fetch_add_explicit(&g_darwin_relay_in_flight, 1, memory_order_acq_rel);
+        if (!atomic_load_explicit(&g_darwin_relay_quiesce, memory_order_acquire)) {
+            KernelTask holder = {.process = proc};
+            holder.work = &holder.own_work;
+            for (KernelTask *t = proc->tasks; t; t = t->next_task) {
+                if (t->has_cred) {
+                    holder.cred = t->cred;
+                    holder.has_cred = 1;
+                    holder.secure_exec = t->secure_exec;
+                    break;
+                }
+            }
+            holder.darwin.abi_lock_held = 1;
+            kernel_current = &holder;
+            kernel_darwin_poll_mach(&holder, linux_darwin_host());
+            kernel_darwin_kevent_proc_ready(proc);
+            kernel_darwin_workqueue_proc_ready(&holder, linux_darwin_host());
+            kernel_current = NULL;
+        }
+        atomic_fetch_sub_explicit(&g_darwin_relay_in_flight, 1, memory_order_release);
+    }
+    kernel_darwin_abi_unlock(proc);
+}
+
+static void linux_darwin_signal_and_mach_relay(void *context) {
+    KernelProcess *proc = context;
+    kernel_signal_relay(proc);
+    linux_darwin_poll_mach_locked(proc);
+}
+
+static int linux_darwin_service_mach(void *context) {
+    KernelProcess *proc = context;
+    linux_darwin_poll_mach_locked(proc);
+    int poll_ms = kernel_host_ready_sample(&worker.instance.host_ready);
+    int cap = proc && proc->darwin.abi_lock_ready ? 1 : 250;
+    return poll_ms >= 0 && poll_ms < cap ? poll_ms : cap;
+}
+#endif
+
 // The signals other processes send `process` wait in the process table; the doorbell's relay takes
 // them (kernel_signal_relay) from now on, and once now for what came before.
 static void receive_signals(KernelProcess *process) {
     // Several guest processes: the relay hands each its own (core/task/process_set.h).
     if (worker.multi) kernel_wake_set_receiver(&worker.instance.wake, kernel_process_set_relay, &worker.inprocess_storage.set);
+#if defined(__aarch64__)
+    else {
+        kernel_wake_set_receiver(&worker.instance.wake, linux_darwin_signal_and_mach_relay, process);
+        if (worker.instance.instance.events) {
+            kernel_wake_set_service(&worker.instance.wake, &worker.instance.instance.events->host_requests,
+                                    linux_darwin_service_mach, process);
+        }
+    }
+#else
     else kernel_wake_set_receiver(&worker.instance.wake, kernel_signal_relay, process);
+#endif
 }
 
 // The instance: its process table and loopback network, in memory that the broker and every
@@ -1245,6 +1314,31 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     linux_keeper_forked(); // the keeper does not survive fork
     linux_signals_forked(&self->signals);
     kernel_process_forked(task, pid, getpid(), gettid());
+#if defined(__aarch64__)
+    atomic_store_explicit(&g_darwin_relay_quiesce, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_darwin_relay_in_flight, 0, memory_order_relaxed);
+    kernel_darwin_fork(&self->process.darwin);
+    {
+        DarwinAbiThread *dt = &task->darwin;
+        dt->stack_bottom = 0;
+        dt->pthread = 0;
+        dt->workloop = 0;
+        dt->self_port = 0;
+        dt->special_reply_port = 0;
+        dt->priority = 0;
+        dt->voucher = 0;
+        dt->restart_pending = 0;
+        dt->event_manager = 0;
+        dt->abi_lock_held = 0;
+        dt->has_thread_ids = 0;
+        memset(&dt->thread_cred, 0, sizeof(dt->thread_cred));
+        dt->cancel_state = 0;
+        dt->suspend_count = 0;
+        dt->suspend_blocker = NULL;
+        dt->receipt_pos = 0;
+        dt->kevent_fault_pos = 0;
+    }
+#endif
     // Every description the parent prepared for the child is told it is the child's, with the
     // child's pid: the forking thread's and, if it has its own, the process's, which then go.
     kernel_files_after_fork_with(&self->kernel_files, kernel_task_files(task), 1);
@@ -1508,8 +1602,20 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
         program->machine = proc ? proc->machine : LINUX_GUEST_MACHINE;
         return 0;
     }
+#if defined(__aarch64__)
+    {
+        int r = kernel_program_prepare_darwin(files, program);
+        if (!r && program->darwin_macho) {
+            kernel_program_verify_darwin_signer_cached(program, &worker.instance.instance);
+            if (program->darwin_executable.has_cdhash) program->darwin_platform_exec = 1;
+        }
+        if (linux_trace_mask()) dprintf(STDERR_FILENO, "[darwin_prepare] path=%s r=%d\n", program->exec.path, r);
+        return r;
+    }
+#else
     GuestMachine target = proc ? kernel_program_machine(proc, &program->exec) : LINUX_GUEST_MACHINE;
     return kernel_program_prepare(files, target, program);
+#endif
 }
 
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
@@ -1526,12 +1632,16 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
         _exit(rc & 0xff);
     }
+    if (linux_trace_mask()) dprintf(STDERR_FILENO, "[exec_replace p=%d] step=0\n", task->process->pid);
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     if (self->space.memory.lazy) {
         self->space.memory.lazy = NULL;
         linux_snapshot_lazy_stop(&self->lazy_host);
     }
+#if defined(__aarch64__)
+    linux_darwin_quiesce_relays(1);
+#endif
     worker.engine->exec(self->engine);
     linux_memory_reset(&self->space);
     thread->guest_fs = 0;
@@ -1539,17 +1649,161 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     linux_program_release(&self->current_program);
     self->current_program = (LinuxPreparedProgram){.program = *program};
     *program = (KernelProgram){0};
+#if defined(__aarch64__)
+    if (self->current_program.program.darwin_macho) {
+        const KernelProgram *dp = &self->current_program.program;
+        const DarwinExecutable *sig = &dp->darwin_executable;
+        uint32_t ent_size = dp->darwin_platform_exec ? sig->der_entitlements_size : 0;
+        const void *ent = (ent_size && dp->exec.contents.data)
+            ? dp->exec.contents.data + sig->der_entitlements_offset : NULL;
+        uint32_t xml_size = dp->darwin_platform_exec ? sig->xml_entitlements_size : 0;
+        const void *xml = (xml_size && dp->exec.contents.data)
+            ? dp->exec.contents.data + sig->xml_entitlements_offset : NULL;
+        kernel_ptable_finish_darwin_exec(kernel_cred_table(&self->process), self->process.pid,
+                                         dp->exec.darwin_release_policy,
+                                         ent, ent_size, xml, xml_size,
+                                         sig->has_cdhash ? sig->cdhash : NULL,
+                                         sig->identity[0] ? sig->identity : NULL,
+                                         sig->team_id[0] ? sig->team_id : NULL,
+                                         dp->darwin_identity_verified, sig->build_platform);
+    }
+#endif
     LinuxProgram start;
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
                                       &start);
-    if (error) return error;
+    if (error) {
+#if defined(__aarch64__)
+        linux_darwin_quiesce_relays(0);
+#endif
+        return error;
+    }
     program_installed(self, &start);
     set_process_info(self);
+#if defined(__aarch64__)
+    if (self->current_program.program.darwin_macho) {
+        if (!self->process.darwin.abi_lock_ready) kernel_darwin_abi_init(&self->process);
+        kernel_darwin_kevent_proc_reset(&self->process);
+        kernel_darwin_workqueue_proc_reset(&self->process);
+        kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), 1);
+        memcpy(self->process.darwin.executable_uuid, self->current_program.program.darwin_executable.uuid,
+               sizeof(self->process.darwin.executable_uuid));
+        kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
+                                   self->current_program.program.exec.envc);
+        self->process.darwin.storage_folders = self->current_program.program.darwin_storage_folders;
+        if (self->current_program.program.darwin_platform_exec)
+            kernel_darwin_set_platform_code(&self->process, DARWIN_PLATFORM_CODE_EXEC);
+        kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(&self->process), self->process.pid, 0);
+        linux_aarch64_shadow_set_darwin(self->engine, 1);
+    } else {
+        linux_aarch64_shadow_set_darwin(self->engine, 0);
+    }
+    linux_darwin_quiesce_relays(0);
+#endif
     worker.engine->start(thread, &start, task->regs);
     return 0;
 }
 
 static const KernelExecHost exec_host = {.prepare = exec_prepare, .start_elsewhere = exec_elsewhere, .replace = exec_replace};
+
+#if defined(__aarch64__)
+static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart *start,
+                                     const DarwinAbiThread *thread) {
+    if (!parent || !start) return -LINUX_EINVAL;
+    WorkerProcess *self = worker_process(parent->process);
+    KernelTask *real_parent = self->process.tasks ? self->process.tasks : parent;
+    KernelProcessTable *table = processes();
+    int32_t tid = kernel_ptable_add_thread(table, self->process.pid, 0, 0);
+    if (tid < 0) return tid;
+    (void)kernel_ptable_set_cred(table, tid, kernel_task_cred(real_parent));
+
+    WorkerThread *child = calloc(1, sizeof(*child));
+    if (!child) {
+        kernel_ptable_remove_thread(table, tid);
+        return -LINUX_ENOMEM;
+    }
+    child->guest.guest_fs = start->tls;
+    kernel_task_clone(&child->task, real_parent, 1);
+    int files_error = kernel_task_clone_files(&child->task, real_parent, KERNEL_CLONE_FILES | KERNEL_CLONE_FS);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        free(child);
+        kernel_ptable_remove_thread(table, tid);
+        return files_error;
+    }
+    child->task.tid = tid;
+    child->task.work = &child->task.own_work;
+    if (thread) child->task.darwin = *thread;
+    child->guest.task = &child->task;
+
+    WorkerThread *parent_wt = task_thread(real_parent);
+    int err = linux_aarch64_shadow_darwin_thread(&parent_wt->guest, &child->guest,
+                                                 start->pc, start->sp, start->tls, start->registers);
+    if (err) {
+        kernel_task_release(&child->task);
+        free(child);
+        kernel_ptable_remove_thread(table, tid);
+        return err;
+    }
+    int64_t host_tid = start_thread(child);
+    if (host_tid < 0) {
+        kernel_ptable_remove_thread(table, tid);
+        return (int)host_tid;
+    }
+    kernel_ptable_set_host(table, tid, getpid(), host_tid);
+    return 0;
+}
+
+static int64_t spawn_create_process(KernelTask *task, int kind, const uint64_t args[6], void *context) {
+    (void)kind;
+    (void)context;
+    return fork_process(task, args);
+}
+
+static int64_t linux_darwin_spawn(KernelTask *caller, const DarwinSpawnRequest *request) {
+    if (!caller || !request) return -LINUX_EINVAL;
+    if (request->set_exec) {
+        int error = kernel_darwin_spawn_apply(caller, request);
+        if (linux_trace_mask()) dprintf(STDERR_FILENO, "[set_exec p=%d] spawn_apply=%d\n", caller->process->pid, error);
+        if (error) return error;
+        int64_t r = kernel_execve(caller, caller->process->files, caller->process->memory, request->exec, &exec_host, NULL);
+        if (linux_trace_mask()) dprintf(STDERR_FILENO, "[set_exec p=%d] kernel_execve=%lld\n", caller->process->pid, (long long)r);
+        return r;
+    }
+    int outcome[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, outcome) < 0) return -errno;
+    kernel_lock_acquire(caller, KSYS_LOCK_ALL);
+    KernelCloneArgs cargs = {.flags = 17}; // SIGCHLD
+    int64_t pid = kernel_clone_task(caller, caller->process->files->table, &cargs, KERNEL_TASK_PROCESS,
+                                    spawn_create_process, NULL);
+    if (pid == 0) {
+        kernel_lock_release(caller);
+        close(outcome[0]);
+        int error = kernel_darwin_spawn_apply(caller, request);
+        if (!error)
+            error = (int)kernel_execve(caller, caller->process->files, caller->process->memory,
+                                       request->exec, &exec_host, NULL);
+        kernel_lock_release(caller);
+        ssize_t written;
+        do { written = send(outcome[1], &error, sizeof(error), MSG_NOSIGNAL); }
+        while (written < 0 && errno == EINTR);
+        close(outcome[1]);
+        if (error || written != sizeof(error)) _exit(126);
+        return 0;
+    }
+    kernel_lock_release(caller);
+    close(outcome[1]);
+    int error = 0;
+    ssize_t received = 0;
+    if (pid > 0) {
+        do { received = recv(outcome[0], &error, sizeof(error), MSG_WAITALL); }
+        while (received < 0 && errno == EINTR);
+    }
+    close(outcome[0]);
+    if (pid < 0) return pid;
+    if (received == sizeof(error) && !error) return pid;
+    return received == sizeof(error) && error < 0 ? error : -LINUX_EIO;
+}
+#endif
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
@@ -1787,6 +2041,13 @@ static int open_serial(const void *context, unsigned port, uint64_t kflags, Gues
 // /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
 // number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
 // its name; any other terminal only when it is the host's own controlling terminal.
+#if defined(__aarch64__)
+static int64_t linux_write_console(const void *buffer, size_t length) {
+    ssize_t n = write(STDERR_FILENO, buffer, length);
+    return n < 0 ? -errno : (int64_t)n;
+}
+#endif
+
 static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) {
     enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
     unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
@@ -1983,6 +2244,9 @@ static void mount_file_systems(WorkerProcess *self) {
     free(dirs);
     if (failed) fail(failed);
     worker.mounts.vfs.dev.open_terminal = open_terminal;
+#if defined(__aarch64__)
+    worker.mounts.vfs.dev.write_console = linux_write_console;
+#endif
     give_serial_ports();
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
@@ -3742,7 +4006,23 @@ int instance_run(const RunSpec *spec) {
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
-    if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+    const char *window_error = window_setting_from_debug(&worker.window);
+    if (window_error) fail(window_error);
+    if (worker.window.kind == WINDOW_SETTING_NONE && lowest_mapping() < MM_ARENA_END) {
+#if defined(__aarch64__)
+        // 39-bit VA hosts (e.g. Android ARM64 kernels) load PIE workers below MM_ARENA_END;
+        // use a chunked guest window so guest addresses (including Darwin 64-bit / commpage)
+        // are completely decoupled from host VA limits.
+        worker.window = (WindowSetting){
+            .kind = WINDOW_SETTING_CHUNKED,
+            .shift = WINDOW_SETTING_DEFAULT_SHIFT,
+            .bytes = UINT64_C(16) << 30,
+            .fork_host = 1,
+        };
+#else
+        fail("the worker must be a position-independent executable loaded above the guest arena");
+#endif
+    }
 #if defined(__aarch64__)
     worker.arm_abi = guest_abi_aarch64;
     if (debug_option("aarch64-4k")) worker.arm_abi.page_size = 4096;
@@ -3754,8 +4034,6 @@ int instance_run(const RunSpec *spec) {
     // every guest process's memory in a guest window of its own (arch/window.h), as a host process
     // that holds several guest processes keeps each; --debug window-fork=host keeps the host's fork
     // for comparison, else a fork makes a guest process in this host process.
-    const char *window_error = window_setting_from_debug(&worker.window);
-    if (window_error) fail(window_error);
     worker.multi = worker.window.kind != WINDOW_SETTING_NONE && !restore && !worker.window.fork_host;
     if (worker.window.kind != WINDOW_SETTING_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");
@@ -3994,8 +4272,11 @@ int instance_run(const RunSpec *spec) {
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
         if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-#endif
         if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
+#else
+        (void)target_machine;
+        if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
+#endif
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
@@ -4012,6 +4293,17 @@ int instance_run(const RunSpec *spec) {
     }
     set_process_info(self);
     worker.engine = start_engine(self, &config);
+#if defined(__aarch64__)
+    linux_darwin_set_thread_start(linux_darwin_thread_start);
+    linux_darwin_set_spawn(linux_darwin_spawn);
+    if (self->current_program.program.darwin_macho) {
+        kernel_darwin_abi_init(&self->process);
+        kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), 1);
+        kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
+                                   self->current_program.program.exec.envc);
+        linux_aarch64_shadow_set_darwin(self->engine, 1);
+    }
+#endif
     self->main_thread.guest.tid = (uint32_t)gettid();
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);
