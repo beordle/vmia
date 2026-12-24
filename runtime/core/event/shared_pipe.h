@@ -13,7 +13,7 @@ enum {
     KERNEL_PIPE_CHUNK_PAGES = 16, // 64 KiB per dynamic chunk
     KERNEL_PIPE_CHUNKS = KERNEL_PIPE_POOL_PAGES / KERNEL_PIPE_CHUNK_PAGES,
 };
-_Static_assert(KERNEL_PIPE_POOL_PAGES <= UINT16_MAX + 1u, "a pipe page index must fit in its buffer");
+_Static_assert(KERNEL_PIPE_POOL_PAGES <= UINT16_MAX, "a pipe page index plus one must fit (KernelPipeData.spare)");
 _Static_assert(KERNEL_PIPE_POOL_PAGES >= KERNEL_PIPE_PAGES && KERNEL_PIPE_POOL_PAGES % 64 == 0,
                "the pool holds a pipe of the largest capacity, in whole words of its map");
 
@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     uint32_t used, capacity; // capacity of zero means the default
     uint16_t first, count;
+    uint16_t spare; // a page the queue keeps for its next buffer, plus one (kernel_pipe_trim)
     KernelPipeBuffer buffers[KERNEL_PIPE_PAGES];
 } KernelPipeData;
 
@@ -54,6 +55,8 @@ static inline int kernel_pipe_data_full(const KernelPipeData *data) {
 
 uint32_t kernel_pipe_write_ready(const KernelPipeData *data, int readers);
 
+// Gives back the page the queue keeps: before its storage goes, or its capacity shrinks.
+void kernel_pipe_trim(KernelPipeData *data, const KernelPipeStorage *storage);
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out, size_t size);
 int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *in, size_t size);
 // splice's and tee's view of the queue: up to `size` bytes from `skip` bytes into it, left where
@@ -75,7 +78,7 @@ int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *sto
 // A pipe of the instance. Its own lock word (shared_pipe.c, "Locks") guards its queue, its counts
 // and the records of its ends; the store's lock guards the slots.
 typedef struct {
-    _Atomic uint32_t lock;
+    _Alignas(64) _Atomic uint32_t lock; // on a line no other pipe's record shares
     uint64_t device, inode;
     uint64_t reader_opens, writer_opens;
     uint32_t readers, writers;
