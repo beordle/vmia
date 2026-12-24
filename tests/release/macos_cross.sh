@@ -23,7 +23,7 @@
 #     arch -x86_64).
 #   - AArch64 (Apple Silicon): busybox in Alpine for AArch64; --gpu and a --gui window refused as
 #     "not in this build"; a counting shell snapshotted with --exit and restored, counting on.
-#     On an Intel Mac instead: an AArch64 program refused, as the x86_64 slice cannot run one.
+#     On an Intel Mac the busybox alone: the x86_64 slice translates it, and takes no snapshot of it.
 #   - x86-64, which the arm64 slice hands to its own x86_64 slice under Rosetta, and which an Intel
 #     Mac runs natively (runtime/refactor/06-hosts.md section 6.4.7): busybox in Alpine for
 #     x86-64, from a directory, from a rootfs pack and with --platform linux/amd64; `vmia exec` into
@@ -252,18 +252,7 @@ left_out() {
     done
     if [ -z "$why" ]; then pass; else fail "$why"; fi
 }
-if [ "$host" = intel ]; then
-    # The x86_64 slice runs x86-64 guests alone: an AArch64 program is not one it can run.
-    begin 'an AArch64 program refused on an Intel Mac'
-    if [ -z "$arm_root" ]; then skip 'no AArch64 root'; else
-        status=0
-        machine=$(limit 60 "$vmia" run --root "$arm_root" /bin/busybox uname -m 2>"$work/arm-refused") || status=$?
-        cat "$work/arm-refused"
-        if [ "$status" != 0 ] && [ "$machine" != aarch64 ] && [ -s "$work/arm-refused" ]; then pass; else
-            fail "status $status, uname -m: $machine, and no word of why"
-        fi
-    fi
-else
+# The arm64 slice runs it on Apple Silicon, and the x86_64 slice, by translation, on an Intel Mac.
 begin 'AArch64 busybox'
 if [ -z "$arm_root" ]; then skip 'no AArch64 root'; else
     release=$(limit 60 "$vmia" run --root "$arm_root" /bin/busybox cat /etc/alpine-release 2>&1)
@@ -273,6 +262,7 @@ if [ -z "$arm_root" ]; then skip 'no AArch64 root'; else
         fail "cat /etc/alpine-release: $release; uname -m: $machine; ls / | wc -l: $count"
     fi
 fi
+if [ "$host" = arm64 ]; then
 begin 'what this build leaves out (--gpu, --gui)'
 if [ -z "$arm_root" ]; then skip 'no AArch64 root'; else left_out "$arm_root"; fi
 begin 'AArch64 snapshot and restore'

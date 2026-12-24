@@ -58,7 +58,8 @@
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
-#    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
+#    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh);
+#    the descriptor table's test links from [fd-table-test] of sources.txt (tests/elf-runtime/suite.py)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  the IR block cache: read-only reuse and the keys of links (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
@@ -1005,10 +1006,22 @@ check_H() {
     fi
 }
 
+# The descriptor table's test links from its own section of sources.txt ([fd-table-test]), as main's
+# platform probes build it: a file the section misses is found here, before the merge.
+check_fd_table_section() {
+    if [ "$(uname -s)" != Linux ] || ! command -v python3 >/dev/null 2>&1; then
+        echo '    core.fd-table: skipped (Linux with python3)'
+        return 0
+    fi
+    CC="$cc" python3 "$runtime/../tests/elf-runtime/suite.py" --backend linux-native --case core.fd-table |
+        sed 's/^/    /' >"$out/E/fd-table.log"
+    grep -q '^    1/1 passed' "$out/E/fd-table.log" || { cat "$out/E/fd-table.log"; return 1; }
+}
+
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli" &&
-                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky"; then
+                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky" && check_fd_table_section; then
             pass E
         else
             fail E "core and command line unit tests"
