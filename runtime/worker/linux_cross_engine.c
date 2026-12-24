@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #if defined(__aarch64__)
@@ -110,11 +111,55 @@ static inline LinuxCrossThread *jit_of(LinuxGuestThread *thread) {
     return (LinuxCrossThread *)thread->engine_state;
 }
 
+#if !defined(__aarch64__)
+// The code this host thread's guest runs in, beside the shared pool's (jit_resume).
+static _Thread_local struct {
+    uintptr_t code;
+    size_t bytes;
+} running;
+
+// Whether the memory of the program about to run is the host's at the same addresses, and nothing of
+// the worker's is below IR_DIRECT_BITS (IrBlock.direct): so is a Darwin program's, whose address
+// space ends there (darwin_arena), and no Linux AArch64 program's, which has 47 bits as the
+// worker has. The worker's own memory is where the host puts a position-independent program's: its
+// code, its heap and what it maps are looked at, a build of another kind being possible.
+static int memory_is_direct(const LinuxAddressSpace *space, const void *arena) {
+    static const char image;
+    const GuestMemory *memory = &space->memory;
+    const uint64_t end = UINT64_C(1) << IR_DIRECT_BITS;
+    if (debug_option("no-direct-mmu") != NULL) return 0;
+    if (!space->high || space->high > end || guest_window_active(&space->window.view) || memory->window ||
+        memory->paged || memory->fixed_backing || memory->lazy || memory->swap)
+        return 0;
+    return (uintptr_t)&image >= end && (uintptr_t)sbrk(0) >= end && (uintptr_t)arena >= end &&
+           (uintptr_t)__builtin_frame_address(0) >= end;
+}
+
+// A load or store of the guest's at its own address: its slow path takes it from here.
+static int direct_fault(int signal, void *context) {
+    if (signal != SIGSEGV && signal != SIGBUS) return 0;
+    greg_t *regs = ((ucontext_t *)context)->uc_mcontext.gregs;
+    const uintptr_t pc = (uintptr_t)regs[REG_RIP];
+    uintptr_t to = 0;
+    if (running.bytes)
+        to = ir_x64_direct_fault(pc, running.code, running.bytes, (uint64_t)regs[REG_R15], signal == SIGBUS);
+    if (!to && engine.share_enabled)
+        to = ir_x64_direct_fault(pc, (uintptr_t)engine.share_code_buf, SHARED_CODE_BYTES, (uint64_t)regs[REG_R15],
+                                 signal == SIGBUS);
+    if (!to) return 0;
+    regs[REG_RIP] = (greg_t)to;
+    return 1;
+}
+#endif
+
 static void jit_on_fault(int signal, siginfo_t *info, void *context) {
     if (info->si_code <= 0 && engine.sent_signal) {
         engine.sent_signal(signal, info, context);
         return;
     }
+#if !defined(__aarch64__)
+    if (direct_fault(signal, context)) return;
+#endif
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
     sigaction(signal, &action, NULL);
@@ -478,6 +523,10 @@ static void jit_start(LinuxGuestThread *thread, const LinuxProgram *program, Gue
     const CrossGuest *guest = program->darwin_macho ? &cross_guest_aarch64_darwin : cross_guest(program->machine);
     if (cross_thread_start(jt->core, guest, program->entry, program->sp, thread->guest_fs, regs))
         engine.failed(thread);
+#if !defined(__aarch64__)
+    cross_thread_set_direct(jt->core, guest == &cross_guest_aarch64_darwin &&
+                                          memory_is_direct(jt->space->space, jt->arena));
+#endif
 }
 
 void linux_cross_engine_darwin_start(LinuxGuestThread *thread, const DarwinThreadStart *start) {
@@ -550,6 +599,10 @@ static _Noreturn void jit_resume(LinuxGuestThread *thread) {
     static const CrossRunHost host = {
         .interrupted = jit_kicked, .safe_point = jit_safe_point, .syscall = jit_syscall, .failed = jit_failed,
         .ran = jit_ran};
+#if !defined(__aarch64__)
+    running.code = (uintptr_t)jit_of(thread)->arena;
+    running.bytes = jit_of(thread)->arena_cap;
+#endif
     cross_thread_run(jit_of(thread)->core, thread->task, &host, thread);
 }
 
@@ -628,6 +681,7 @@ const LinuxEngine linux_cross_engine = {
 
 const DebugOptionInfo linux_cross_debug_options[] = {
     {"shadow-share", "off", "ARM programs: each process translates for itself"},
+    {"no-direct-mmu", NULL, "ARM programs: a Darwin program's loads and stores go through the software TLB"},
     {"shadow-stats", NULL, "ARM programs: what the translator did, as the instance ends"},
     {"no-translation-cache", NULL, "ARM programs: take no translations of earlier runs, and keep none"},
     {"translation-cache-limit", "BYTES", "ARM programs: the most bytes of translations kept between runs"},

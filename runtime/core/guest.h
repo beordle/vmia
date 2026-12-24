@@ -396,6 +396,9 @@ int guest_memory_plain_stores(const GuestMemory *memory);
 // key (KERNEL_OBJECT_IMAGE: the table's slot and generation) in key[2], and 1; 0 for any other
 // region. For an engine that shares the code of images (refactor/27-shared-translations.md).
 int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
+// Whether the region shows memory that is an object of the instance (a Mach memory entry's, an
+// IOSurface's) and no file's: no other mapping can be a private one of it.
+int guest_region_backing(const GuestMemory *memory, const GuestRegion *region);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 // A NULL-terminated vector of `pointer_bytes`-wide pointers (8, or IA-32's 4) to strings.
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t pointer_bytes, char **vector,

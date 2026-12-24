@@ -28,6 +28,7 @@ struct CrossThread {
     CrossSpace *space;
     CrossFileMemo share_memo[4];
     unsigned share_memo_hand;
+    int direct; // cross_thread_set_direct
 };
 
 static uint64_t host_counter(void *ctx) {
@@ -267,9 +268,9 @@ static void shared_view(void *backend, uint64_t start, size_t size) {
     CrossSpace *space = backend;
     const GuestMemory *memory = space->memory;
     const GuestRegion *view = size ? guest_region_overlapping(memory, start, start + 1u, NULL) : NULL;
-    // Shared anonymous memory has no other view in this address space: code run from it is code a
-    // store can change by its own permissions.
-    if (view && (view->permissions & GUEST_ANONYMOUS)) return;
+    // Shared anonymous memory, and an object's of the instance (guest_region_backing), has no private
+    // mapping elsewhere: code run from it is code a store can change by its own permissions.
+    if (view && ((view->permissions & GUEST_ANONYMOUS) || guest_region_backing(memory, view))) return;
     // A view that is not writable and that mprotect cannot make so (the file was not opened for
     // writing) writes nothing.
     if (view && !(view->permissions & GUEST_WRITE) &&
@@ -398,7 +399,7 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
         .ctime_ns = hit->ctime_ns,
         .file_offset = r->mapping.offset + (pc - r->start.value), // with the bits above the address
         .pc = pc,
-        .flavor = ((uint64_t)t->guest->variant << 40) | ((uint64_t)t->guest->abi->machine << 32) |
+        .flavor = ((uint64_t)(t->direct != 0) << 63) | ((uint64_t)t->guest->variant << 40) | ((uint64_t)t->guest->abi->machine << 32) |
                   (uint64_t)baseline,
     };
     return 1;
@@ -414,7 +415,9 @@ static int thread_writable(void *ctx, uint64_t at, size_t len) {
 static int thread_lift(void *ctx, IrBlock *block, uint64_t pc) {
     const CrossThread *t = ctx;
     const CrossLift from = {.ctx = t->memory, .fetch = read_code, .max_insns = 64, .stop_at_call = 1};
-    return t->guest->lift(block, pc, &from);
+    int error = t->guest->lift(block, pc, &from);
+    block->direct = t->direct != 0;
+    return error;
 }
 
 void cross_thread_attach_share(CrossThread *t, IrJitShare *jit_share) {
@@ -491,6 +494,7 @@ CrossThread *cross_thread_clone(const CrossThread *parent, const void *regs, Cro
     const CrossGuest *guest = parent->guest;
     CrossThread *t = cross_thread_new(guest, space, model, exec_ops, emit_fn, jit_arena, jit_arena_cap);
     if (!t) return NULL;
+    t->direct = parent->direct; // the address space, or a copy of it
     memcpy(t->cpu, parent->cpu, guest->cpu_bytes);
     guest->copied(t->cpu);
     if (regs) guest->load(t->cpu, regs);
@@ -517,6 +521,11 @@ int cross_thread_start(CrossThread *t, const CrossGuest *guest, uint64_t entry, 
     guest->set_tls(t->cpu, tls);
     if (regs) guest->save(t->cpu, regs, 0);
     return 0;
+}
+
+void cross_thread_set_direct(CrossThread *t, int direct) {
+    if (t->direct != (direct != 0)) ir_jit_flush(&t->jit);
+    t->direct = direct != 0;
 }
 
 uint64_t cross_thread_get_tls(const CrossThread *t) { return t->guest->get_tls(t->cpu); }

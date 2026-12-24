@@ -2281,7 +2281,11 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
             uint64_t bases[2] = {thread->guest_fs, 0};
             worker.engine->thread_bases(thread, 1, bases);
         }
-        if (end_call(thread, call, result)) {
+        // The end of a call writes its value to x0; sigreturn's is what the frame had there
+        // (kernel_sigreturn does as much for Linux's).
+        GuestSyscallResult ended = result;
+        if (number == 184 && !result.value) ended.value = (int64_t)regs.x[0];
+        if (end_call(thread, call, ended)) {
             task->regs = NULL;
             kernel_current = prev_current;
             worker.engine->enter(thread, call->regs);
@@ -3976,7 +3980,8 @@ const DebugOptionInfo *const instance_debug_options[] = {
     host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
     linux_gui_debug_options, NULL,
 #else
-    x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
+    x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_cross_debug_options,
+    linux_syscall_filter_debug_options,
     host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
     linux_gui_debug_options, NULL,
 #endif
@@ -4123,6 +4128,12 @@ static void start_darwin_gpu(const RunSpec *spec) {
             setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
         }
     }
+    // Defaults of the software renderer for a host without a GPU driver, which reads them when the
+    // library is loaded into this process; a value the caller's environment has stays. A desktop's
+    // many short shaders cost more to optimize than they run, and its level of detail is asked for
+    // a pixel group, not a pixel; its threads take turns with the guest's.
+    setenv("GALLIVM_PERF", "nopt,no_quad_lod", 0);
+    if (sysconf(_SC_NPROCESSORS_ONLN) > 8) setenv("LP_NUM_THREADS", "8", 0);
     (void)linux_darwin_host();
 }
 

@@ -297,6 +297,13 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t
 
 int guest_memory_plain_stores(const GuestMemory *memory) { return exec_plain_stores(memory); }
 
+int guest_region_backing(const GuestMemory *memory, const GuestRegion *region) {
+    KernelObjectKey object;
+    return memory->objects && kernel_object_valid(region->object) &&
+           !kernel_object_key(memory->objects, region->object, &object) &&
+           (object.kind == KERNEL_OBJECT_DARWIN_MEMORY || object.kind == KERNEL_OBJECT_DARWIN_SURFACE);
+}
+
 int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]) {
     KernelObjectKey object;
     if (!memory->objects || !kernel_object_valid(region->object) ||

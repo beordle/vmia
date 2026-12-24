@@ -77,6 +77,11 @@ void cross_thread_take_counts(CrossThread *t, _Atomic uint64_t into[CROSS_EXIT_C
 int cross_thread_start(CrossThread *t, const CrossGuest *guest, uint64_t entry, uint64_t sp, uint64_t tls,
                        void *regs);
 
+// Whether the thread's guest memory is the host's at the same addresses (IrBlock.direct), asked of the
+// thread before its program runs; a clone's is its parent's. The host's fault handler is then
+// ir_x64_direct_fault's caller.
+void cross_thread_set_direct(CrossThread *t, int direct);
+
 uint64_t cross_thread_get_tls(const CrossThread *t);
 void cross_thread_set_tls(CrossThread *t, uint64_t tls);
 void cross_thread_save_regs(CrossThread *t, void *regs, int for_syscall);

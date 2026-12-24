@@ -139,6 +139,9 @@ Mach-O 得到 `ENOEXEC`。两种宿主只差执行它的引擎：
 `--debug darwin-gpu`，或有 `--gui` 且根里有 `System/Library`（根是包时无从查看，也算）时打开（`darwin_gpu_wanted`），
 并放行 Vulkan 驱动的只读路径和 `$VMIA_HOME/cache/vk`。后者是 worker 在状态目录里唯一可写的目录：编译好的着色器。
 同一用户的实例共用它，一个被攻破的 worker 能写坏别的实例的着色器缓存；`--debug no-translation-cache` 不用它。
+宿主只有软件渲染器时，驱动在这个进程里编译和运行着色器：`start_darwin_gpu` 给它两个默认值，`GALLIVM_PERF=nopt,no_quad_lod`
+（少做优化，细节层次按像素组算）和，处理器多于 8 个时，`LP_NUM_THREADS=8`。它们是那个库的设置，不是 vmia 的：vmia 不读，
+调用者环境里已有的值不动。效果没有在这里量过。
 
 **验证。** `tests/linux/darwin_bare.c`（检查 L 的 `irjit-darwin-bare`，x86-64 宿主）是一个不需要任何 macOS 文件的 Mach-O：
 系统调用与进位标志、fork 与 execve、信号帧、带标记地址、签名指针、`bsdthread_create`、AMX、半精度、点积和 `EOR3`。
