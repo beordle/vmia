@@ -1221,7 +1221,8 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
                                 const size_t *bb_head, const size_t *inst_next,
                                 const uint32_t *bb_labels, uint32_t *next_id,
                                 uint32_t b, uint32_t b_lbl, uint32_t stop_bb,
-                                uint32_t stop_merge_lbl, uint32_t depth) {
+                                uint32_t stop_merge_lbl, const uint8_t *sw_case_set,
+                                uint32_t depth) {
     if (!p->ok) return;
     if (depth > 256u) { p->ok = 0; return; }
     uint32_t N = p->num_bbs;
@@ -1251,6 +1252,15 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
         if (ns == 1) {
             uint32_t s = succs[0];
             if (s <= b || s > stop_bb) { p->ok = 0; return; }
+            // Native SPIR-V OpSwitch case fallthrough: branch directly to sibling case label and stop!
+            if (sw_case_set && s < N && sw_case_set[s]) {
+                spv_dag_plan_push(p, (SpvCfgStep){
+                    .kind = SPV_STEP_EMIT_BB, .bb = b, .self_lbl = b_lbl, .merge_lbl = 0,
+                    .br_t_lbl = bb_labels[s], .br_f_lbl = bb_labels[s],
+                    .stop_bb = stop_bb, .stop_merge_lbl = stop_merge_lbl,
+                });
+                return;
+            }
             uint32_t s_lbl = (s == stop_bb) ? stop_merge_lbl
                                             : (p->visited[s] ? (*next_id)++ : bb_labels[s]);
             spv_dag_plan_push(p, (SpvCfgStep){
@@ -1279,16 +1289,12 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
             });
             if (t != m) {
                 spv_cfg_plan_region(p, mod, bb_head, inst_next, bb_labels, next_id,
-                                    t, t_lbl, m, my_merge, depth + 1u);
+                                    t, t_lbl, m, my_merge, NULL, depth + 1u);
                 if (!p->ok) return;
             }
             if (f != m) {
-                // If t's region also visited f (short-circuit shared tail), re-check f_lbl uniqueness:
-                // if f_lbl was bb_labels[f] and t's region used bb_labels[f], we must have allocated a fresh ID.
-                // Fix up by checking if f was visited during t's region!
                 if (f_lbl == bb_labels[f] && p->visited[f]) {
                     uint32_t fresh_f = (*next_id)++;
-                    // Patch the emitted step's br_f_lbl (find the step for this b/self_lbl).
                     for (size_t si = p->count; si-- > 0;) {
                         if (p->steps[si].kind == SPV_STEP_EMIT_BB && p->steps[si].self_lbl == b_lbl) {
                             p->steps[si].br_f_lbl = fresh_f;
@@ -1298,29 +1304,45 @@ static void spv_cfg_plan_region(SpvDagPlan *p, const AirBcModule *mod,
                     f_lbl = fresh_f;
                 }
                 spv_cfg_plan_region(p, mod, bb_head, inst_next, bb_labels, next_id,
-                                    f, f_lbl, m, my_merge, depth + 1u);
+                                    f, f_lbl, m, my_merge, NULL, depth + 1u);
                 if (!p->ok) return;
             }
         } else {
-            // AIR_OP_SWITCH: require targets not yet visited so bb_labels[u] stays unique.
+            // AIR_OP_SWITCH: emit cases in topological order with native SPIR-V fallthrough support.
+            for (uint32_t i = 1u; i < ns; ++i) {
+                uint32_t key = succs[i];
+                uint32_t j = i;
+                while (j > 0u && succs[j - 1u] > key) { succs[j] = succs[j - 1u]; --j; }
+                succs[j] = key;
+            }
+            uint8_t *case_set = calloc(N, 1u);
+            if (!case_set) { p->ok = 0; return; }
+            for (uint32_t k = 0; k < ns; ++k) {
+                if (succs[k] < N && succs[k] != m) case_set[succs[k]] = 1u;
+            }
             spv_dag_plan_push(p, (SpvCfgStep){
                 .kind = SPV_STEP_EMIT_BB, .bb = b, .self_lbl = b_lbl, .merge_lbl = my_merge,
                 .stop_bb = m, .stop_merge_lbl = my_merge,
             });
             for (uint32_t k = 0; k < ns; ++k) {
                 uint32_t u = succs[k];
-                if (u <= b || u > m) { p->ok = 0; return; }
+                if (u <= b || u > m) { free(case_set); p->ok = 0; return; }
                 if (u != m) {
-                    if (p->visited[u]) { p->ok = 0; return; }
+                    if (p->visited[u]) { free(case_set); p->ok = 0; return; }
                     spv_cfg_plan_region(p, mod, bb_head, inst_next, bb_labels, next_id,
-                                        u, bb_labels[u], m, my_merge, depth + 1u);
-                    if (!p->ok) return;
+                                        u, bb_labels[u], m, my_merge, case_set, depth + 1u);
+                    if (!p->ok) { free(case_set); return; }
                 }
             }
+            free(case_set);
         }
         spv_dag_plan_push(p, (SpvCfgStep){.kind = SPV_STEP_LABEL, .label_id = my_merge});
         if (m == stop_bb) {
             spv_dag_plan_push(p, (SpvCfgStep){.kind = SPV_STEP_BRANCH, .label_id = stop_merge_lbl});
+            return;
+        }
+        if (sw_case_set && m < N && sw_case_set[m]) {
+            spv_dag_plan_push(p, (SpvCfgStep){.kind = SPV_STEP_BRANCH, .label_id = bb_labels[m]});
             return;
         }
         uint32_t m_lbl = p->visited[m] ? (*next_id)++ : bb_labels[m];
@@ -1377,7 +1399,7 @@ static int spv_cfg_build_dag_plan(SpvDagPlan *p, const AirBcModule *mod,
     }
     p->ok = 1;
     uint32_t saved_next_id = *next_id;
-    spv_cfg_plan_region(p, mod, bb_head, inst_next, bb_labels, next_id, 0u, bb_labels[0], num_bbs, lbl_exit, 0u);
+    spv_cfg_plan_region(p, mod, bb_head, inst_next, bb_labels, next_id, 0u, bb_labels[0], num_bbs, lbl_exit, NULL, 0u);
     if (p->ok) {
         for (uint32_t b = 0; b < num_bbs; ++b) {
             if (p->reachable[b] && !p->visited[b]) { p->ok = 0; break; }
