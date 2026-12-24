@@ -1457,7 +1457,8 @@ static int test_smc_and_fault(void) {
         }
 #endif
     }
-    // f) Adversarial RAS chain-index collision (`ret_pc ^ 0x1004` shares identical `ir_jit_chain_index`)
+    // f) Adversarial RAS chain-index collision (`col_pc` shares `ret_pc`'s `ir_jit_chain_index`, whatever
+    //    the table's size)
     //    both BEFORE `ret_pc` is compiled (must NOT poison RAS with collider's body!) and AFTER `ret_pc`
     //    is compiled (RAS hit must survive chain eviction!), plus SMC overwrite of `ret_pc` (`slot_unlink_chain`).
     if (rc == 0) {
@@ -1465,7 +1466,7 @@ static int test_smc_and_fault(void) {
         uint64_t callee_pc = 0x6200u;
 #if defined(IRJIT_GUEST_AARCH64)
         uint64_t ret_pc = caller_pc + 4u;
-        uint64_t col_pc = ret_pc ^ 0x1004u;
+        uint64_t col_pc = ret_pc ^ ((UINT64_C(1) << (IR_JIT_CHAIN_BITS + 2)) | 4u);
         uint32_t code_caller[3] = {0x94000080u, 0xd28eee00u, 0xd4000001u}; // bl +0x200; movz x0,#0x7770; svc #0
         uint32_t code_callee[1] = {0xd65f03c0u};                           // ret
         uint32_t code_col[2]    = {0xd29bd5a0u, 0xd4000001u};              // movz x0,#0xdead; svc #0
@@ -1475,7 +1476,7 @@ static int test_smc_and_fault(void) {
         memcpy(img.mem + col_pc, code_col, sizeof(code_col));
 #elif defined(IRJIT_GUEST_X86_64)
         uint64_t ret_pc = caller_pc + 5u;
-        uint64_t col_pc = ret_pc ^ 0x1004u;
+        uint64_t col_pc = ret_pc ^ ((UINT64_C(1) << (IR_JIT_CHAIN_BITS + 2)) | 4u);
         uint8_t code_caller[12] = {0xe8, 0xfb, 0x01, 0x00, 0x00, 0xb8, 0x70, 0x77, 0x00, 0x00, 0x0f, 0x05};
         uint8_t code_callee[1]  = {0xc3};
         uint8_t code_col[7]     = {0xb8, 0xad, 0xde, 0x00, 0x00, 0x0f, 0x05};

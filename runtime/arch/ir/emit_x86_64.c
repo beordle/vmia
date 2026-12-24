@@ -5,6 +5,7 @@
 #include "ir_jit_fast.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -205,14 +206,24 @@ static inline int x64_miss_is_stack(const IrJitFastCtx *fast, const IrBlock *b, 
     return !ir_jit_no_extent(fast, addr) && ir_jit_op_is_stack(b, op_idx);
 }
 
+// What the host already found of the access, when its SIGBUS is what brought it here: IR_FAULT_BUS,
+// else 0. The host's permissions are the guest's there (IrBlock.direct), and the kernel looks at
+// them first.
+static inline int x64_take_bus(IrJitFastCtx *fast) {
+    if (__builtin_expect(!fast->host_bus, 1)) return 0;
+    fast->host_bus = 0;
+    return IR_FAULT_BUS;
+}
+
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in RDI..R9).
 static uint64_t IR_JIT_ABI ir_x64_tlb_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
                                                 IrJitFastCtx *fast, uint64_t addr, uint32_t op_and_size) {
     uint32_t op_idx = op_and_size & 0xffffffu;
     uint32_t size = op_and_size >> 24;
-    int fault = 0;
+    int fault = x64_take_bus(fast);
     fast->exit->kind = 0;
-    uint64_t val = ir_jit_tlb_load_slow(mem, fast, addr, size, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
+    uint64_t val = 0;
+    if (!fault) val = ir_jit_tlb_load_slow(mem, fast, addr, size, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
     if (fault != 0) fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 0, fast->exit);
     return val;
 }
@@ -222,7 +233,8 @@ static int IR_JIT_ABI ir_x64_tlb_store_miss(const IrBlock *b, void *state, const
     uint32_t info = fast->cur_op_info;
     uint32_t op_idx = info & 0xffffffu;
     uint32_t size = info >> 24;
-    int fault = ir_jit_tlb_store_slow(mem, fast, addr, val, size, x64_miss_is_stack(fast, b, op_idx, addr));
+    int fault = x64_take_bus(fast);
+    if (!fault) fault = ir_jit_tlb_store_slow(mem, fast, addr, val, size, x64_miss_is_stack(fast, b, op_idx, addr));
     if (fault != 0) {
         fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 1, fast->exit);
         return 1;
@@ -233,8 +245,9 @@ static int IR_JIT_ABI ir_x64_tlb_store_miss(const IrBlock *b, void *state, const
 static int IR_JIT_ABI ir_x64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
                                                 IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
-    int fault = 0;
-    IrV128 v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
+    int fault = x64_take_bus(fast);
+    IrV128 v = {0, 0};
+    if (!fault) v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, x64_miss_is_stack(fast, b, op_idx, addr), &fault);
     if (fault != 0) {
         fill_fault(b, op, state, fast->values, fault, addr, 0, fast->exit);
         return 1;
@@ -248,7 +261,8 @@ static int IR_JIT_ABI ir_x64_tlb_v128_store_miss(const IrBlock *b, void *state, 
                                                  IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
     const IrOp *op = &b->ops[op_idx];
     IrV128 v = {fast->values[2u * op->b], fast->values[2u * op->b + 1u]};
-    int fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux, x64_miss_is_stack(fast, b, op_idx, addr));
+    int fault = x64_take_bus(fast);
+    if (!fault) fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux, x64_miss_is_stack(fast, b, op_idx, addr));
     if (fault != 0) {
         fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
         return 1;
@@ -261,7 +275,8 @@ static int IR_JIT_ABI ir_x64_tlb_store_state_miss(const IrBlock *b, void *state,
     const IrOp *op = &b->ops[op_idx];
     uint32_t off = ir_state_span_offset(op->imm);
     uint32_t bytes = ir_state_span_bytes(op->imm);
-    int fault = mem_write_slow(mem, fast, addr, (const unsigned char *)state + off, bytes);
+    int fault = x64_take_bus(fast);
+    if (!fault) fault = mem_write_slow(mem, fast, addr, (const unsigned char *)state + off, bytes);
     if (fault != 0) {
         fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
         return 1;
@@ -743,6 +758,40 @@ static void x64_ra_use(X64RegAlloc *ra, const IrBlock *block, IrValue v, uint32_
     if (at > ra->last_use[r]) ra->last_use[r] = at;
 }
 
+// Fold `IR_ADD(base, const)` / `IR_SUB(base, const)` with small signed displacement into
+// x86-64 `[base + disp32]` for Direct-MMU standalone loads/stores (`|disp| <= 4096` guarantees
+// `base < 512 GiB` cannot wrap into host user space >= 0x7f...).
+static int x64_direct_fold_addr(const IrBlock *block, uint32_t addr_v,
+                                uint32_t *out_base, int32_t *out_disp) {
+    if (addr_v >= block->nops) return 0;
+    const IrOp *a = &block->ops[addr_v];
+    if ((a->flags & IR_OP_COLD) || (a->op != IR_ADD && a->op != IR_SUB) || (IrType)a->ty != IR_I64 ||
+        a->a >= addr_v || a->b >= addr_v)
+        return 0;
+    const IrOp *base = &block->ops[a->a];
+    const IrOp *c = &block->ops[a->b];
+    if ((base->flags & IR_OP_COLD) || c->op != IR_CONST) return 0;
+    int64_t d = (int64_t)c->imm;
+    if (a->op == IR_SUB) {
+        if (d == INT64_MIN) return 0;
+        d = -d;
+    }
+    if (d < -4096 || d > 4096) return 0;
+    *out_base = a->a;
+    *out_disp = (int32_t)d;
+    return 1;
+}
+
+// A direct standalone load/store whose address `op->a` can be folded into `[base + disp]`.
+static int x64_is_direct_standalone_mem(const IrBlock *block, const IrJitMemEnv *env, int with_fast, uint32_t i) {
+    if (!with_fast || !block->direct || !env || env[i].role != IR_JIT_ENV_STANDALONE) return 0;
+    const IrOp *op = &block->ops[i];
+    if (op->flags & IR_OP_COLD) return 0;
+    if ((op->op == IR_LOAD || op->op == IR_STORE) && !(op->aux & IR_MEM_ALIGNED)) return 1;
+    if (op->op == IR_STORE_STATE && (op->imm == 16u || op->imm == 32u)) return 1;
+    return 0;
+}
+
 static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, unsigned nvpinned,
                        int has_self_loop, const IrJitMemEnv *env) {
     memset(ra, 0, sizeof(*ra));
@@ -865,6 +914,20 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
         if (op->op == IR_AND) ra->defer[i] = X64_DEFER_TEST;
         else if (op->op == IR_SUB) ra->defer[i] = X64_DEFER_SUB;
     }
+    // 2b. Direct-MMU addressing fusion: single-use `IR_ADD`/`IR_SUB(base, small_const)` feeding a
+    //     standalone direct load/store is folded directly into x86-64 `[base + disp32]`.
+    if (with_fast && block->direct && env) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (ra->dead[i] || !x64_is_direct_standalone_mem(block, env, with_fast, i)) continue;
+            uint32_t addr_v = block->ops[i].a;
+            uint32_t base_v = 0;
+            int32_t disp = 0;
+            if (addr_v < i && nuses[addr_v] == 1u && !ra->dead[addr_v] &&
+                x64_direct_fold_addr(block, addr_v, &base_v, &disp)) {
+                ra->dead[addr_v] = 1;
+            }
+        }
+    }
     free(zuses);
     free(nuses);
     free(vflags);
@@ -896,6 +959,12 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             int uses_h = x64_op_uses_val_helper(op, with_fast);
             int skip_a = (env && env[i].role == IR_JIT_ENV_FOLLOWER &&
                           (op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_STORE_STATE));
+            if (!skip_a && x64_is_direct_standalone_mem(block, env, with_fast, i) &&
+                op->a < n && ra->dead[op->a]) {
+                uint32_t base_v = 0;
+                int32_t disp = 0;
+                if (x64_direct_fold_addr(block, op->a, &base_v, &disp)) args[0] = base_v;
+            }
             for (int k = 0; k < 3; ++k) {
                 if (k == 0 && skip_a) continue;
                 IrValue u = args[k];
@@ -930,6 +999,11 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
 
         int freed[3] = {-1, -1, -1};
         IrValue args[3] = {op->a, op->b, op->c};
+        if (x64_is_direct_standalone_mem(block, env, with_fast, i) && op->a < n && ra->dead[op->a]) {
+            uint32_t base_v = 0;
+            int32_t disp = 0;
+            if (x64_direct_fold_addr(block, op->a, &base_v, &disp)) args[0] = base_v;
+        }
         for (unsigned r = 0; r < ra->ncaller; ++r) {
             IrValue v = ra->caller_val[r];
             if (!ra->caller_busy[r] || ra->last_use[v] > i) continue;
@@ -1059,6 +1133,13 @@ typedef struct {
     X64Fixup f_entry;
     X64Fixup f_entry2;
     size_t resume_pos;
+    // IrBlock.direct (emit_x64_direct_op): the accesses that a host fault takes to the stub without
+    // a range check before them.
+    uint8_t direct, nmarks;
+    uint8_t direct_has_base, direct_skip_check;
+    uint32_t direct_base; // base SSA value when direct_has_base is set
+    int32_t direct_off;   // from the leader's address, or folded displacement from direct_base
+    X64Fixup marks[2];
 } X64MemStub;
 
 typedef struct {
@@ -1090,6 +1171,13 @@ typedef struct {
         uint8_t kind, w; // X64_HF_*; 1: 64 bits
         IrValue a, b, res;
     } hf;
+    // IrBlock.direct: the last envelope leader's offset in its envelope, and where the code ends that
+    // leaves in RAX what the leader left at [RSP] (0: nowhere).
+    int32_t direct_lead;
+    size_t direct_rax;
+    // SSA values already proven `< (1ULL << IR_DIRECT_BITS)` (or non-canonical TBI) in this block.
+    uint32_t direct_checked[8];
+    uint8_t direct_checked_n;
     IrJitReloc *relocs;
     size_t nrelocs;
     size_t max_relocs;
@@ -1120,7 +1208,7 @@ static void emit_x64_guest_addr(X64EmitState *st, unsigned dst, uint64_t addr) {
 // computed where the code runs.
 static void emit_x64_chain_entry(X64Buf *b, unsigned dst, unsigned pc_reg) {
     x64_mov_rr(b, 1, dst, pc_reg);
-    x64_shr_imm(b, 1, dst, 10);
+    x64_shr_imm(b, 1, dst, IR_JIT_CHAIN_BITS);
     x64_xor_rr(b, 1, dst, pc_reg);
     x64_and_ri(b, 0, dst, (int32_t)(IR_JIT_CHAIN_SIZE - 1u));
     x64_shl_imm(b, 1, dst, 4);
@@ -2768,6 +2856,243 @@ static X64Fixup emit_x64_ext_probe(X64EmitState *st, IrValue addr, const IrJitMe
     return f_entry;
 }
 
+// ---- Accesses at the guest's own address (IrBlock.direct) --------------------------------------------
+//
+// The host's page tables check them: no TLB, no extent. A host fault takes the thread to the access's
+// stub (ir_x64_direct_fault), where the state is what the C slow path wants, since nothing an access
+// does before it faults is seen: a load has not written its register, and a store of 16 or 32 bytes
+// that did its first part is done again whole. The fault handler finds the stub from the bytes before
+// the instruction that faulted, which are one of
+//     jnz STUB         the address's range check, whose target has the fault's entry 5 bytes before it
+//     nop [rax + REL]  7 bytes, with the distance to the fault's entry as its displacement
+// so nothing may come between them and the access.
+//
+// Below IR_DIRECT_BITS everything is the guest's; above is the worker. The leader of an envelope
+// (IrJitMemEnv) checks its own address and leaves it at [RSP] as the guest made it, which is what a
+// fault tells the guest; its followers reach less than IR_JIT_ENV_MAX_SPAN bytes to either side of
+// it (from the first bytes of memory, to the last, which is never the program's). A leader whose
+// address is out of the guest's memory leaves the block: no follower runs after it. Where the code
+// of one ends, RAX holds the address without the top byte for a follower that comes at once.
+
+// dst = the address in `src` without its top byte.
+static void emit_x64_strip_tag(X64Buf *b, unsigned dst, unsigned src) {
+    if (dst != src) x64_mov_rr(b, 1, dst, src);
+    x64_shl_imm(b, 1, dst, 8);
+    x64_shr_imm(b, 1, dst, 8);
+}
+
+static void emit_x64_direct_mark(X64EmitState *st, X64MemStub *s) {
+    X64Buf *b = &st->buf;
+    if (s->nmarks >= sizeof(s->marks) / sizeof(s->marks[0])) {
+        b->error = 1;
+        return;
+    }
+    x64_u8(b, 0x0fu);
+    x64_u8(b, 0x1fu);
+    x64_u8(b, 0x80u);
+    s->marks[s->nmarks++] = (X64Fixup){x64_pos(b)};
+    x64_u32(b, 0);
+}
+
+// The access of `s` at [base + off]. With `check`, base is RAX and is checked first. Uses RDX, and
+// RCX when it is not the base.
+static void emit_x64_direct_access(X64EmitState *st, X64MemStub *s, unsigned base, int32_t off, int check) {
+    X64Buf *b = &st->buf;
+    const IrOp *op = &st->block->ops[s->op_idx];
+    const unsigned scratch = base == X64_RCX ? X64_RDX : X64_RCX;
+    int32_t imm = 0;
+    int is_imm = 0, value = -1;
+    unsigned vb = 0;
+    if (s->is_store_state && s->state_bytes == 16u) {
+        x64_load_disp(b, 3, scratch, RX_STATE, (int32_t)s->state_off); // two halves: emit_x64_store_state_body
+    } else if (s->is_store_state) {
+        x64_movdqu_load_disp(b, 0, RX_STATE, (int32_t)s->state_off);
+        x64_movdqu_load_disp(b, 1, RX_STATE, (int32_t)(s->state_off + 16u));
+    } else if (s->is_store && s->is_v128) {
+        vb = emit_x64_get_v128(st, 0, op->b);
+    } else if (s->is_store) {
+        is_imm = x64_val_imm(st, op->b, (IrType)op->sty == IR_I64, &imm);
+        value = x64_val_reg(st, op->b);
+        if (!is_imm && value < 0) {
+            emit_load_val_st(st, scratch, op->b);
+            value = (int)scratch;
+        }
+    }
+    if (check) {
+        x64_mov_rr(b, 1, X64_RDX, base);
+        x64_shr_imm(b, 1, X64_RDX, IR_DIRECT_BITS);
+        s->f_entry = x64_jcc_placeholder(b, X64_NE);
+    } else {
+        emit_x64_direct_mark(st, s);
+    }
+    if (s->is_store_state && s->state_bytes == 16u) {
+        x64_store_disp(b, 3, base, off, scratch);
+        x64_load_disp(b, 3, scratch, RX_STATE, (int32_t)(s->state_off + 8u));
+        emit_x64_direct_mark(st, s);
+        x64_store_disp(b, 3, base, off + 8, scratch);
+    } else if (s->is_store_state) {
+        x64_movdqu_store_disp(b, base, off, 0);
+        emit_x64_direct_mark(st, s);
+        x64_movdqu_store_disp(b, base, off + 16, 1);
+    } else if (s->is_v128 && s->is_store) {
+        x64_movdqu_store_disp(b, base, off, vb);
+    } else if (s->is_v128) {
+        unsigned vd = emit_x64_dst_v128(st, 0, s->op_idx);
+        x64_movdqu_load_disp(b, vd, base, off);
+        emit_x64_store_v128(st, s->op_idx, vd);
+    } else if (s->is_store) {
+        if (is_imm) x64_mov_mi(b, s->sz, base, off, (uint32_t)imm);
+        else x64_store_disp(b, s->sz, base, off, (unsigned)value);
+    } else {
+        unsigned dst = st->ra.reg_of[s->op_idx] >= 0 ? (unsigned)st->ra.reg_of[s->op_idx] : X64_RAX;
+        x64_load_disp(b, s->sz, dst, base, off);
+        emit_store_val_st(st, dst, s->op_idx);
+    }
+}
+
+static int x64_direct_is_checked(const X64EmitState *st, uint32_t v) {
+    uint32_t canon = v < st->block->nops ? st->ra.alias[v] : v;
+    for (uint8_t k = 0; k < st->direct_checked_n; ++k) {
+        if (st->direct_checked[k] == canon) return 1;
+    }
+    return 0;
+}
+
+static void x64_direct_mark_checked(X64EmitState *st, uint32_t v) {
+    uint32_t canon = v < st->block->nops ? st->ra.alias[v] : v;
+    if (st->direct_checked_n < 8u && !x64_direct_is_checked(st, canon)) {
+        st->direct_checked[st->direct_checked_n++] = canon;
+    }
+}
+
+// Operation `s.op_idx`, a LOAD, STORE or STORE_STATE of the fast lane.
+static void emit_x64_direct_op(X64EmitState *st, X64MemStub s) {
+    X64Buf *b = &st->buf;
+    const IrOp *op = &st->block->ops[s.op_idx];
+    s.direct = 1;
+    s.env = st->env[s.op_idx];
+    if (s.env.role == IR_JIT_ENV_FOLLOWER) {
+        s.direct_off = (int32_t)s.env.off - st->direct_lead;
+        const unsigned base = st->direct_rax == x64_pos(b) ? X64_RAX : X64_RCX;
+        if (base == X64_RCX) {
+            x64_load_disp(b, 3, X64_RCX, X64_RSP, 0);
+            emit_x64_strip_tag(b, X64_RCX, X64_RCX);
+        }
+        emit_x64_direct_access(st, &s, base, s.direct_off, 0);
+        st->direct_rax = base == X64_RAX ? x64_pos(b) : 0;
+    } else if (s.env.role == IR_JIT_ENV_LEADER) {
+        emit_load_val_st(st, X64_RAX, op->a);
+        st->direct_lead = (int32_t)s.env.off;
+        x64_store_disp(b, 3, X64_RSP, 0, X64_RAX);
+        emit_x64_direct_access(st, &s, X64_RAX, 0, 1);
+        st->direct_rax = x64_pos(b);
+    } else {
+        uint32_t base_v = op->a;
+        int32_t disp = 0;
+        if (op->a < st->block->nops && st->ra.dead[op->a]) {
+            uint32_t folded_base = 0;
+            int32_t folded_disp = 0;
+            if (x64_direct_fold_addr(st->block, op->a, &folded_base, &folded_disp)) {
+                base_v = folded_base;
+                disp = folded_disp;
+            }
+        }
+        int breg = x64_val_reg(st, base_v);
+        int skip_check = x64_direct_is_checked(st, base_v);
+        unsigned base = X64_RAX;
+        if (breg >= 0) {
+            base = (unsigned)breg;
+        } else {
+            emit_load_val_st(st, X64_RAX, base_v);
+        }
+        // When base is already in RAX with disp==0 and range-checked here, reuse the compact default stub.
+        s.direct_has_base = (uint8_t)(base != X64_RAX || disp != 0 || skip_check);
+        s.direct_skip_check = (uint8_t)skip_check;
+        s.direct_base = base_v;
+        s.direct_off = disp;
+        emit_x64_direct_access(st, &s, base, disp, !skip_check);
+        if (!skip_check) x64_direct_mark_checked(st, base_v);
+        st->direct_rax = 0;
+    }
+    // A load without a register of its own went through RAX.
+    if (!s.is_store && !s.is_v128 && st->ra.reg_of[s.op_idx] < 0) st->direct_rax = 0;
+    s.resume_pos = x64_pos(b);
+    push_mem_stub(st, s);
+}
+
+// Faults of the accesses `s` has marked come here.
+static void x64_direct_marks_here(X64Buf *b, const X64MemStub *s) {
+    assert(s->nmarks <= sizeof(s->marks) / sizeof(s->marks[0])); // emit_x64_direct_mark
+    for (unsigned k = 0; k < s->nmarks; ++k) x64_patch_fixup(b, s->marks[k], x64_pos(b));
+}
+
+// The stub of `s` up to its C call, which finds the guest's address in RAX.
+static void emit_x64_direct_stub(X64EmitState *st, const X64MemStub *s) {
+    X64Buf *b = &st->buf;
+    X64MemStub again = *s; // the access without the top byte
+    again.nmarks = 0;
+    if (s->direct_has_base) {
+        if (!s->direct_skip_check) {
+            X64Fixup f_fault = x64_jmp_placeholder(b); // fast-path fault entry (5 bytes before f_entry)
+            // Range-check miss: reconstruct guest address in RAX, strip TBI tag, retry once.
+            x64_patch_fixup(b, s->f_entry, x64_pos(b));
+            emit_load_val_st(st, X64_RAX, s->direct_base);
+            if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
+            emit_x64_strip_tag(b, X64_RCX, X64_RAX);
+            x64_mov_rr(b, 1, X64_RDX, X64_RCX);
+            x64_shr_imm(b, 1, X64_RDX, IR_DIRECT_BITS);
+            X64Fixup f_out = x64_jcc_placeholder(b, X64_NE);
+            emit_x64_direct_access(st, &again, X64_RCX, 0, 0);
+            x64_jmp_to(b, s->resume_pos);
+            // Fast-path fault: reconstruct guest address in RAX for the C slow path.
+            x64_patch_fixup(b, f_fault, x64_pos(b));
+            x64_direct_marks_here(b, s);
+            emit_load_val_st(st, X64_RAX, s->direct_base);
+            if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
+            // Retry fault / out-of-range already has full guest address in RAX.
+            x64_patch_fixup(b, f_out, x64_pos(b));
+            x64_direct_marks_here(b, &again);
+        } else {
+            x64_direct_marks_here(b, s);
+            emit_load_val_st(st, X64_RAX, s->direct_base);
+            if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
+        }
+        return;
+    }
+    if (s->env.role != IR_JIT_ENV_FOLLOWER) {
+        X64Fixup f_fault = x64_jmp_placeholder(b); // the fault's entry
+        // The range check's: the address has a top byte, or is no address of the guest.
+        x64_patch_fixup(b, s->f_entry, x64_pos(b));
+        emit_x64_strip_tag(b, X64_RCX, X64_RAX);
+        x64_mov_rr(b, 1, X64_RDX, X64_RCX);
+        x64_shr_imm(b, 1, X64_RDX, IR_DIRECT_BITS);
+        X64Fixup f_out = x64_jcc_placeholder(b, X64_NE);
+        emit_x64_direct_access(st, &again, X64_RCX, 0, 0);
+        if (s->env.role == IR_JIT_ENV_LEADER) x64_mov_rr(b, 1, X64_RAX, X64_RCX);
+        x64_jmp_to(b, s->resume_pos);
+        x64_patch_fixup(b, f_out, x64_pos(b));
+        x64_patch_fixup(b, f_fault, x64_pos(b));
+    }
+    x64_direct_marks_here(b, s);
+    x64_direct_marks_here(b, &again);
+    if (s->env.role == IR_JIT_ENV_FOLLOWER) x64_load_disp(b, 3, X64_RAX, X64_RSP, 0);
+    if (s->direct_off) x64_add_ri(b, 1, X64_RAX, s->direct_off);
+}
+
+uintptr_t ir_x64_direct_fault(uintptr_t pc, uintptr_t code, size_t bytes, uint64_t fast, int bus) {
+    enum { MARK = 7, CHECK = 6, ENTRY = 5 };
+    if (pc < code || pc - code < MARK || pc - code >= bytes) return 0;
+    const uint8_t *at = (const uint8_t *)pc;
+    int32_t rel;
+    memcpy(&rel, at - 4, sizeof(rel));
+    uintptr_t to = pc + (uintptr_t)(intptr_t)rel;
+    if (at[-CHECK] == 0x0fu && at[-CHECK + 1] == 0x85u) to -= ENTRY;
+    else if (at[-MARK] != 0x0fu || at[-MARK + 1] != 0x1fu || at[-MARK + 2] != 0x80u) return 0;
+    if (to < code || to - code >= bytes) return 0;
+    if (bus) ((IrJitFastCtx *)(uintptr_t)fast)->host_bus = 1;
+    return to;
+}
+
 static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t epilogue_restore) {
     X64Buf *b = &st->buf;
     for (size_t si = 0; si < st->stub_len; ++si) {
@@ -2776,13 +3101,17 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
         const IrOp *op = &block->ops[i];
         IrJitMemEnv env = s->env;
 
-        size_t stub_start = x64_pos(b);
-        x64_patch_fixup(b, s->f_entry, stub_start);
-        if (s->has_entry2) x64_patch_fixup(b, s->f_entry2, stub_start);
+        if (s->direct) {
+            emit_x64_direct_stub(st, s);
+        } else {
+            size_t stub_start = x64_pos(b);
+            x64_patch_fixup(b, s->f_entry, stub_start);
+            if (s->has_entry2) x64_patch_fixup(b, s->f_entry2, stub_start);
+        }
 
         // 1. Pre-C fallback: FOLLOWER reconstructs guest addr from LEADER's saved `env_guest_base + env.off`;
         //    LEADER / STANDALONE try inline 4 KiB TLB.
-        if (!s->is_aligned) {
+        if (!s->is_aligned && !s->direct) {
             if (env.role == IR_JIT_ENV_FOLLOWER) {
                 x64_load_disp(b, 3, X64_RAX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, env_guest_base));
                 if (env.off) x64_add_ri(b, 1, X64_RAX, (int32_t)env.off);
@@ -2894,7 +3223,7 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
         if (s->is_store && !s->is_v128 && !s->is_store_state) {
             emit_load_val_st(st, X64_RDX, op->b); // read val BEFORE clobbering R8/R9/RDI/RSI!
         }
-        if (!s->is_aligned && env.role != IR_JIT_ENV_STANDALONE) {
+        if (!s->is_aligned && !s->direct && env.role != IR_JIT_ENV_STANDALONE) {
             x64_mov_ri32(b, X64_RCX, 0);
             x64_store_disp(b, 3, X64_RSP, 0, X64_RCX);
         }
@@ -2997,6 +3326,10 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
             } else {
                 emit_store_val_st(st, X64_RAX, i);
             }
+        }
+        if (s->direct && env.role != IR_JIT_ENV_STANDALONE) {
+            x64_load_disp(b, 3, X64_RAX, X64_RSP, 0);
+            emit_x64_strip_tag(b, X64_RAX, X64_RAX);
         }
         x64_jmp_to(b, s->resume_pos);
     }
@@ -3963,7 +4296,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         }
 
         case IR_LOAD:
-            if (!with_fast && (ty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
+            if (with_fast && block->direct && !(op->aux & IR_MEM_ALIGNED)) {
+                emit_x64_direct_op(&st, (X64MemStub){.op_idx = i, .is_v128 = ty == IR_V128,
+                                                     .sz = ty == IR_V128 ? 0 : (uint8_t)type_size_log2(ty)});
+            } else if (!with_fast && (ty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
                 emit_call_op_helper(&st, block, i, 1);
             } else if (with_fast && ty == IR_V128 && (op->aux & IR_MEM_ALIGNED)) {
                 emit_load_val(b, X64_RAX, op->a);
@@ -4082,7 +4418,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             break;
 
         case IR_STORE:
-            if (!with_fast && (sty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
+            if (with_fast && block->direct && !(op->aux & IR_MEM_ALIGNED)) {
+                emit_x64_direct_op(&st, (X64MemStub){.op_idx = i, .is_store = 1, .is_v128 = sty == IR_V128,
+                                                     .sz = sty == IR_V128 ? 0 : (uint8_t)type_size_log2(sty)});
+            } else if (!with_fast && (sty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
                 emit_call_op_helper(&st, block, i, 1);
             } else if (with_fast && sty == IR_V128 && (op->aux & IR_MEM_ALIGNED)) {
                 emit_load_val(b, X64_RAX, op->a);
@@ -4279,6 +4618,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             uint32_t soff = ir_state_span_offset(op->imm);
             uint8_t sbytes = (uint8_t)ir_state_span_bytes(op->imm);
             if (has_any_vpin_overlap(&st, soff, sbytes)) emit_x64_vpins_spill(&st);
+            if (block->direct) {
+                emit_x64_direct_op(&st, (X64MemStub){.op_idx = i, .is_store = 1, .is_store_state = 1,
+                                                     .state_bytes = sbytes, .state_off = soff});
+                break;
+            }
             IrJitMemEnv env = st.env[i];
             int32_t ext_off = env.is_stack ? (int32_t)offsetof(IrJitFastCtx, stk_ext)
                                            : (int32_t)offsetof(IrJitFastCtx, rw_ext);
