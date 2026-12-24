@@ -1033,6 +1033,33 @@ static void vk_function_release(VkGpuCtx *c, VkGpuFunction *fn) {
 
 static char g_vk_cache_dir[512];
 
+static VmiaDlHandle vk_open_swiftshader(void) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (g_vk_cache_dir[0]) {
+        char path[640];
+        if (snprintf(path, sizeof(path), "%s/../../lib/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
+            VmiaDlHandle h = vk_dlopen(path);
+            if (h) return h;
+        }
+        if (snprintf(path, sizeof(path), "%s/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
+            VmiaDlHandle h = vk_dlopen(path);
+            if (h) return h;
+        }
+    }
+    static const char *const kSwsLibs[] = {
+        "libvk_swiftshader.so",
+        "/usr/lib64/libvk_swiftshader.so",
+        "/usr/lib/x86_64-linux-gnu/libvk_swiftshader.so",
+        "/usr/local/lib/libvk_swiftshader.so",
+    };
+    for (size_t i = 0; i < sizeof(kSwsLibs) / sizeof(kSwsLibs[0]); ++i) {
+        VmiaDlHandle h = vk_dlopen(kSwsLibs[i]);
+        if (h) return h;
+    }
+#endif
+    return NULL;
+}
+
 static VmiaDlHandle vk_open_runtime(void) {
 #ifdef _WIN32
     return vk_dlopen("vulkan-1.dll");
@@ -1226,20 +1253,19 @@ static VkInlinePage *vk_inline_alloc(VkGpuCtx *c, uint32_t *page_idx, uint32_t *
     return &c->inline_pages[*page_idx];
 }
 
-static void *vk_context_create(void) {
-    VmiaDlHandle lib = vk_open_runtime();
-    if (!lib) return NULL;
-
+static int vk_init_instance_from_lib(VmiaDlHandle lib, PFN_vkGetInstanceProcAddr *out_gipa,
+                                     VkInstance *out_inst, PFN_vkDestroyInstance *out_destroy_inst,
+                                     PFN_vkGetPhysicalDeviceProperties *out_get_props,
+                                     PFN_vkCreateDevice *out_create_dev, PFN_vkDestroyDevice *out_destroy_dev,
+                                     PFN_vkCreateShaderModule *out_create_sm, PFN_vkDestroyShaderModule *out_destroy_sm,
+                                     VkPhysicalDevice *out_chosen, uint32_t *out_qf_idx,
+                                     uint32_t *out_dev_type, int *out_is_swiftshader) {
+    if (!lib) return 0;
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)vk_dlsym(lib, "vkGetInstanceProcAddr");
-    if (!gipa) {
-        vk_dlclose(lib);
-        return NULL;
-    }
+    if (!gipa) gipa = (PFN_vkGetInstanceProcAddr)vk_dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!gipa) return 0;
     PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    if (!create_inst) {
-        vk_dlclose(lib);
-        return NULL;
-    }
+    if (!create_inst) return 0;
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1254,10 +1280,7 @@ static void *vk_context_create(void) {
         .pApplicationInfo = &app,
     };
     VkInstance inst = NULL;
-    if (create_inst(&ici, NULL, &inst) != VK_SUCCESS || !inst) {
-        vk_dlclose(lib);
-        return NULL;
-    }
+    if (create_inst(&ici, NULL, &inst) != VK_SUCCESS || !inst) return 0;
 
     PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
     PFN_vkEnumeratePhysicalDevices enum_phys = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
@@ -1271,48 +1294,141 @@ static void *vk_context_create(void) {
 
     if (!enum_phys || !get_qfp || !create_dev || !create_sm || !destroy_sm) {
         if (destroy_inst) destroy_inst(inst, NULL);
-        vk_dlclose(lib);
-        return NULL;
+        return 0;
     }
 
     uint32_t pcount = 0;
     if (enum_phys(inst, &pcount, NULL) != VK_SUCCESS || pcount == 0) {
         if (destroy_inst) destroy_inst(inst, NULL);
-        vk_dlclose(lib);
-        return NULL;
+        return 0;
     }
     if (pcount > 16) pcount = 16;
     VkPhysicalDevice phys_list[16];
     if (enum_phys(inst, &pcount, phys_list) != VK_SUCCESS || pcount == 0) {
         if (destroy_inst) destroy_inst(inst, NULL);
-        vk_dlclose(lib);
-        return NULL;
+        return 0;
     }
 
-    VkPhysicalDevice chosen = phys_list[0];
+    VkPhysicalDevice chosen = NULL;
     uint32_t qf_idx = 0;
-    int found_q = 0;
-    for (uint32_t d = 0; d < pcount && !found_q; ++d) {
+    uint32_t best_type = 0;
+    int best_is_sws = 0;
+    int best_rank = -1;
+    for (uint32_t d = 0; d < pcount; ++d) {
         uint32_t qc = 0;
         get_qfp(phys_list[d], &qc, NULL);
         if (qc == 0) continue;
         if (qc > 16) qc = 16;
         VkQueueFamilyProperties qprops[16];
         get_qfp(phys_list[d], &qc, qprops);
+        uint32_t found_q_idx = UINT32_MAX;
         for (uint32_t q = 0; q < qc; ++q) {
             if ((qprops[q].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0) {
-                chosen = phys_list[d];
-                qf_idx = q;
-                found_q = 1;
+                found_q_idx = q;
                 break;
             }
         }
+        if (found_q_idx == UINT32_MAX) continue;
+        uint32_t dtype = 0;
+        int is_sws = 0;
+        if (get_props) {
+            VkPhysicalDeviceProperties dp;
+            memset(&dp, 0, sizeof(dp));
+            get_props(phys_list[d], &dp);
+            dtype = dp.deviceType;
+            if (strstr(dp.deviceName, "SwiftShader") != NULL) is_sws = 1;
+        }
+        // Prefer discrete GPU (2) > integrated GPU (1) > virtual GPU (3) > CPU (4) > other (0).
+        int rank = (dtype == 2u) ? 4 : (dtype == 1u) ? 3 : (dtype == 3u) ? 2 : (dtype == 4u) ? 1 : 0;
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_type = dtype;
+            best_is_sws = is_sws;
+            chosen = phys_list[d];
+            qf_idx = found_q_idx;
+        }
     }
-    if (!found_q) {
+    if (!chosen) {
         if (destroy_inst) destroy_inst(inst, NULL);
-        vk_dlclose(lib);
-        return NULL;
+        return 0;
     }
+    *out_gipa = gipa;
+    *out_inst = inst;
+    *out_destroy_inst = destroy_inst;
+    *out_get_props = get_props;
+    *out_create_dev = create_dev;
+    *out_destroy_dev = destroy_dev;
+    *out_create_sm = create_sm;
+    *out_destroy_sm = destroy_sm;
+    *out_chosen = chosen;
+    *out_qf_idx = qf_idx;
+    *out_dev_type = best_type;
+    *out_is_swiftshader = best_is_sws;
+    return 1;
+}
+
+static void *vk_context_create(void) {
+    VmiaDlHandle lib = vk_open_runtime();
+    PFN_vkGetInstanceProcAddr gipa = NULL;
+    VkInstance inst = NULL;
+    PFN_vkDestroyInstance destroy_inst = NULL;
+    PFN_vkGetPhysicalDeviceProperties get_props = NULL;
+    PFN_vkCreateDevice create_dev = NULL;
+    PFN_vkDestroyDevice destroy_dev = NULL;
+    PFN_vkCreateShaderModule create_sm = NULL;
+    PFN_vkDestroyShaderModule destroy_sm = NULL;
+    VkPhysicalDevice chosen = NULL;
+    uint32_t qf_idx = 0;
+    uint32_t dev_type = 0;
+    int is_sws = 0;
+
+    int ok = vk_init_instance_from_lib(lib, &gipa, &inst, &destroy_inst, &get_props,
+                                       &create_dev, &destroy_dev, &create_sm, &destroy_sm,
+                                       &chosen, &qf_idx, &dev_type, &is_sws);
+    if (!ok && lib) {
+        vk_dlclose(lib);
+        lib = NULL;
+    }
+    // On Linux without a hardware Vulkan GPU, automatically probe libvk_swiftshader.so directly
+    // (no ICD JSON required) for faster CPU shader JIT compilation without host libLLVM dependencies.
+    if (!ok || (dev_type == 4u && !is_sws)) {
+        VmiaDlHandle sws_lib = vk_open_swiftshader();
+        if (sws_lib) {
+            PFN_vkGetInstanceProcAddr s_gipa = NULL;
+            VkInstance s_inst = NULL;
+            PFN_vkDestroyInstance s_destroy_inst = NULL;
+            PFN_vkGetPhysicalDeviceProperties s_get_props = NULL;
+            PFN_vkCreateDevice s_create_dev = NULL;
+            PFN_vkDestroyDevice s_destroy_dev = NULL;
+            PFN_vkCreateShaderModule s_create_sm = NULL;
+            PFN_vkDestroyShaderModule s_destroy_sm = NULL;
+            VkPhysicalDevice s_chosen = NULL;
+            uint32_t s_qf_idx = 0, s_dev_type = 0;
+            int s_is_sws = 0;
+            if (vk_init_instance_from_lib(sws_lib, &s_gipa, &s_inst, &s_destroy_inst, &s_get_props,
+                                          &s_create_dev, &s_destroy_dev, &s_create_sm, &s_destroy_sm,
+                                          &s_chosen, &s_qf_idx, &s_dev_type, &s_is_sws)) {
+                if (ok && destroy_inst) destroy_inst(inst, NULL);
+                if (lib) vk_dlclose(lib);
+                lib = sws_lib;
+                gipa = s_gipa;
+                inst = s_inst;
+                destroy_inst = s_destroy_inst;
+                get_props = s_get_props;
+                create_dev = s_create_dev;
+                destroy_dev = s_destroy_dev;
+                create_sm = s_create_sm;
+                destroy_sm = s_destroy_sm;
+                chosen = s_chosen;
+                qf_idx = s_qf_idx;
+                dev_type = s_dev_type;
+                ok = 1;
+            } else {
+                vk_dlclose(sws_lib);
+            }
+        }
+    }
+    if (!ok) return NULL;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
