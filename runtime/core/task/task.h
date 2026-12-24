@@ -9,6 +9,7 @@
 // Workers embed a KernelTask in their own thread object, which finds its way back from it, and
 // keep one KernelProcess per guest process; a fork child has the copies the host's fork made.
 
+#include "abi/guest_abi.h"
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
 #include "core/instance/record.h"
@@ -22,7 +23,6 @@
 #include "core/task/signal.h"
 #include "core/task/clock.h"
 
-struct GuestAbi;
 struct Instance;
 struct KernelStopWait;
 struct KernelThreadBlocker;
@@ -51,6 +51,10 @@ typedef struct KernelProcess {
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
+    // While it runs a Darwin program, `abi` is darwin_abi: the architecture's Linux one, kept in
+    // linux_abi, with Darwin's signal frame (kernel_darwin_activate_process).
+    GuestAbi darwin_abi;
+    const GuestAbi *linux_abi;
     const Host *host;
     // Its files: the descriptor table (files->table), the mount table, working directory and umask
     // over it (core/fd/files.h), and its sockets over them (core/net/socket.h). A vfork child has
@@ -405,6 +409,11 @@ static inline int kernel_compat_call(const KernelTask *task) { return task && ta
 static inline void kernel_process_inherit_kind(KernelProcess *child, const KernelProcess *parent) {
     child->machine = parent->machine;
     child->abi = parent->abi;
+    if (parent->abi == &parent->darwin_abi) {
+        child->darwin_abi = parent->darwin_abi;
+        child->linux_abi = parent->linux_abi;
+        child->abi = &child->darwin_abi;
+    }
     child->dual_isa = parent->dual_isa;
     child->compat = parent->compat;
     child->vdso_sigreturn = parent->vdso_sigreturn;

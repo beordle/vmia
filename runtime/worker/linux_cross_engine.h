@@ -18,9 +18,14 @@ extern const DebugOptionInfo linux_cross_debug_options[];
 // the instance ends (not for a restored instance, whose memory may need the pool's addresses).
 void linux_cross_engine_capture_build(void);
 void linux_cross_engine_name(const RunSpec *spec, const char *cache_directory);
+// The instance's first program is Darwin's: before the engine starts, it names the file the root's
+// Darwin programs share instead, for nearly all they run is one mapping, the dyld shared cache.
+void linux_cross_engine_name_darwin(void);
 void linux_cross_engine_keep(void);
 // What this process's threads counted (--debug shadow-stats, ir-jit-exits), as it ends.
 void linux_cross_engine_dump_counts(void);
+// A new thread of a Darwin program, which linux_cross_engine.clone made, begins as `start` has it.
+void linux_cross_engine_darwin_start(LinuxGuestThread *thread, const DarwinThreadStart *start);
 
 // The engine's executor alone, for AArch64 code on the threads of a process that is another engine's
 // (refactor/60-native-bridge.md): the instance's shared pool, whose savers' lock is a word of

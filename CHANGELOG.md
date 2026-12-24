@@ -16,6 +16,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
+  AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
+  hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of
+  macOS come from an installation of yours; none are distributed. Compiled shaders are kept in
+  `$VMIA_HOME/cache/vk` (`runtime/refactor/06-hosts.md`, section 6.3.1).
 - The AArch64 Linux `vmia` shares translated code between an instance's processes and keeps it between
   runs, as the x86-64 one does (`runtime/refactor/27-shared-translations.md`, section 17).
 - The AArch64 Linux `vmia` starts Mach-O programs' threads and child processes and maps their commpage

@@ -335,6 +335,19 @@ done
 "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a32"
 # Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
+# Darwin programs that need no file of macOS, in Mach-O files (macho_static.py): what a program sees
+# of the CPU, signals and threads (darwin_bare.c), and the calls the AArch64 host's tests check
+# (darwin_calls.c, aarch64.sh).
+"$zig" cc -target aarch64-linux-musl -O1 -ffreestanding -fno-stack-protector -fno-sanitize=all -fno-pie -nostdlib \
+    -static -Wall -Wextra -Werror -Wl,--image-base=0x100010000 -Wl,-z,max-page-size=16384 "$here/darwin_bare.c" \
+    -o "$out/darwin_bare.elf"
+"$zig" cc -target aarch64-freestanding-none -mcpu=generic+pauth -O1 -ffreestanding -fno-stack-protector -nostdlib \
+    -static -Wall -Wextra -Werror -Wl,--image-base=0x100004000 -Wl,-z,max-page-size=16384 -Wl,-e,_start \
+    "$here/darwin_calls.c" -o "$out/darwin_calls.elf"
+for name in darwin_bare darwin_calls; do
+    python3 "$here/macho_static.py" "$out/$name.elf" "$out/$name"
+    chmod +x "$out/$name"
+done
 # Linked blocks whose targets change or go away, and signals while linked code spins.
 "$zig" cc -target aarch64-linux-musl -O2 -static -Wall -Wextra -Werror "$here/cross_aarch64_link.c" -o "$out/cross_aarch64_link"
 # The condition flags at every place a guest can see them (cross_flags.c), for AArch64, ARM and Thumb.
@@ -3876,6 +3889,14 @@ for isa in arm thumb hf_arm hf_thumb; do
         selected $name && printf '%s: no qemu-arm on PATH: its output not compared\n' "$name"
     fi
 done
+# A Darwin program (refactor/06-hosts.md, section 6.3.1): core's Darwin calls on an x86-64 host, and
+# what its CPU has that a Linux AArch64 guest's has not. The program that starts it is not run: an
+# x86-64 process has no Mach-O files.
+expect irjit-darwin-bare 0 $run --root / "$out/darwin_bare"
+expect_line irjit-darwin-bare stdout 'ok fork, execve and wait4'
+expect_line irjit-darwin-bare stdout 'ok bsdthread_create'
+expect irjit-darwin-calls 0 $run --root / "$out/darwin_calls"
+expect irjit-darwin-from-x86-64 126 $run --root / /bin/sh -c 'exec "$1"' sh "$out/darwin_bare"
 # BRK and BKPT leave the pc at the instruction, which is si_addr, as Linux does; what qemu-user prints
 # for the same programs, where it is there.
 for isa in aarch64 arm thumb; do

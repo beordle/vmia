@@ -166,6 +166,12 @@ void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host) {
     ir_jit_chain_flush(&jit->fast);
 }
 
+void ir_jit_set_data_tags(IrJit *jit, uint64_t tags) {
+    if (!jit) return;
+    jit->fast.data_tags = tags >> 12;
+    ir_jit_tlb_flush(&jit->fast);
+}
+
 void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host) {
     if (!jit) return;
     jit->fast.extent_host = extent_host;

@@ -15,6 +15,14 @@ typedef struct AArch64AmxState {
     uint8_t active;
 } AArch64AmxState;
 
+// A load's or a store's operand: the address below bit 56, and whether it is of two registers.
+#define AARCH64_AMX_ADDRESS UINT64_C(0x00ffffffffffffff)
+enum { AARCH64_AMX_PAIR_BIT = 62 };
+
+// Whether an instruction reads (1) or writes (2) memory; 0 for neither. Of LDZI and STZI, which take
+// one row whatever the pair bit, *pair is 0.
+int aarch64_amx_memory(uint32_t insn, int *pair);
+
 typedef int (*AArch64AmxMemRead)(void *ctx, uint64_t addr, void *dst, size_t len);
 typedef int (*AArch64AmxMemWrite)(void *ctx, uint64_t addr, const void *src, size_t len);
 

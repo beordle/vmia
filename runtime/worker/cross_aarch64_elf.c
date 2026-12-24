@@ -26,7 +26,12 @@ static void init(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void
     aarch64_cpu_state_init(&c->st, &c->env);
 }
 
-static void copied(void *cpu) { ((Cpu *)cpu)->st.env = &((Cpu *)cpu)->env; }
+static void copied(void *cpu) {
+    ((Cpu *)cpu)->st.env = &((Cpu *)cpu)->env;
+    ((Cpu *)cpu)->st.amx = NULL; // the other's: a new thread starts without
+}
+
+static void destroy(void *cpu) { aarch64_cpu_state_destroy(&((Cpu *)cpu)->st); }
 
 static void start(void *cpu, uint64_t entry, uint64_t sp) {
     ((Cpu *)cpu)->st.pc = entry;
@@ -84,20 +89,45 @@ static void call_returned(void *cpu, uint64_t value, uint64_t pc) {
     ((Cpu *)cpu)->st.pc = pc;
 }
 
-static int lift(IrBlock *block, uint64_t pc, const CrossLift *from) {
+static int lift_with(IrBlock *block, uint64_t pc, const CrossLift *from, int darwin) {
     AArch64LiftSource source = {.ctx = from->ctx, .fetch = from->fetch};
-    AArch64LiftOptions options = {.max_insns = from->max_insns, .superblock = 1, .stop_at_call = from->stop_at_call};
+    AArch64LiftOptions options = {.max_insns = from->max_insns, .superblock = 1, .stop_at_call = from->stop_at_call,
+                                  .darwin = darwin};
     return aarch64_lift_block(block, pc, &source, &options);
 }
+
+static int lift(IrBlock *block, uint64_t pc, const CrossLift *from) { return lift_with(block, pc, from, 0); }
 
 const CrossGuest cross_guest_aarch64 = {
     .name = "AArch64",
     .abi = &guest_abi_aarch64_4k,
     .ir = &aarch64_ir_guest,
     .cpu_bytes = sizeof(Cpu),
-    .init = init, .copied = copied, .start = start, .clone_returns = clone_returns,
+    .init = init, .copied = copied, .destroy = destroy, .start = start, .clone_returns = clone_returns,
     .get_tls = get_tls, .set_tls = set_tls, .clear_exclusive = clear_exclusive,
     .save = save, .load = load, .call = call, .exit = leave, .lift = lift,
+    .pc = pc_of, .call_returned = call_returned, .align_shift = 2,
+};
+
+// ---- AArch64 as Darwin's programs have it ------------------------------------------------------------
+
+static uint64_t darwin_call(const void *cpu, uint64_t args[6]) {
+    (void)call(cpu, args);
+    return ((const Cpu *)cpu)->st.x[16];
+}
+
+static int darwin_lift(IrBlock *block, uint64_t pc, const CrossLift *from) { return lift_with(block, pc, from, 1); }
+
+const CrossGuest cross_guest_aarch64_darwin = {
+    .name = "AArch64 (Darwin)",
+    .abi = &guest_abi_aarch64_4k,
+    .ir = &aarch64_ir_guest,
+    .cpu_bytes = sizeof(Cpu),
+    .variant = 1,
+    .init = init, .copied = copied, .destroy = destroy, .start = start, .clone_returns = clone_returns,
+    .get_tls = get_tls, .set_tls = set_tls, .clear_exclusive = clear_exclusive,
+    .save = save, .load = load, .call = darwin_call, .exit = leave, .lift = darwin_lift,
+    .data_tags = UINT64_C(0xff) << 56,
     .pc = pc_of, .call_returned = call_returned, .align_shift = 2,
 };
 
@@ -152,7 +182,7 @@ const CrossGuest cross_guest_aarch32 = {
     .abi = &guest_abi_aarch32,
     .ir = &aarch32_ir_guest,
     .cpu_bytes = sizeof(Cpu),
-    .init = a32_init, .copied = copied, .start = a32_start, .clone_returns = a32_clone_returns,
+    .init = a32_init, .copied = copied, .destroy = destroy, .start = a32_start, .clone_returns = a32_clone_returns,
     .get_tls = a32_get_tls, .set_tls = a32_set_tls, .clear_exclusive = clear_exclusive,
     .save = save, .load = load, .call = a32_call, .exit = a32_leave, .lift = a32_lift,
     .pc_tags = ~UINT64_C(0xfffffffe),

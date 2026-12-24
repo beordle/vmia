@@ -10,19 +10,28 @@
 // default NaN (DN); the cumulative FPSR flags (IOC, DZC, OFC, UFC, IXC, IDC, and QC of the
 // saturating integer instructions); tininess before rounding; the NaN rules (FPProcessNaNs: a
 // signaling NaN first, then the operands in order); the estimate tables of FRECPE, FRSQRTE, URECPE
-// and URSQRTE. FPCR.AHP and FPCR.FZ16 are taken as 0, and what needs a feature the CPU model never
-// advertises here (FEAT_FP16's arithmetic, dot product, RDM, FHM, FCMA, JSCVT, BF16, I8MM, SHA3,
-// SHA512, SM3, SM4) is refused. The arithmetic is Berkeley SoftFloat's (third_party/softfloat3).
+// and URSQRTE. FPCR.FZ16 is taken as 0. What needs a feature the CPU model of Linux programs never
+// advertises (RDM, FHM, FCMA, JSCVT, BF16, I8MM, SHA512, SM3, SM4) is refused; so are FEAT_FP16's
+// arithmetic, FEAT_DotProd and FEAT_SHA3 but where the caller says that the guest has them. The arithmetic is Berkeley SoftFloat's (third_party/softfloat3).
 
 #include "cpu_state.h"
 
 #include <stdint.h>
 
+// The extensions of the caller's guest: a program of macOS's is built for processors that have all
+// three and does not ask (AArch64LiftOptions.darwin); a Linux program sees them absent in its HWCAPs
+// and its ID registers, and gets SIGILL.
+enum {
+    AARCH64_FEATURE_FP16 = 1u << 0,    // arithmetic on half precision, scalar and vector
+    AARCH64_FEATURE_DOTPROD = 1u << 1, // SDOT, UDOT
+    AARCH64_FEATURE_SHA3 = 1u << 2,    // EOR3, BCAX, RAX1, XAR
+};
+
 // Executes `insn` (an instruction of the "Data processing - scalar floating-point and Advanced
 // SIMD" group, including the cryptographic extensions) on `s`. Returns 0, or 1 when the encoding is
 // not one it executes (unallocated, or of a feature it does not implement): `s` is then unchanged.
-// Its result depends only on `insn`'s encoding as to whether it returns 1.
-int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn);
+// Whether it returns 1 depends only on `insn`'s encoding and `features`.
+int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn, unsigned features);
 
 // FPToFixed and FixedToFP on a value, for a front end with conversions no AArch64 instruction makes
 // (AArch32's VCVT between floating point and 16-bit fixed point, VCVTR's rounding by FPSCR; see

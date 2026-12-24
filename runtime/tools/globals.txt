@@ -136,6 +136,11 @@ host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host proc
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
 host/posix/pty_bridge.c active_bridge host  core/tty console bridge thread and host stream descriptors
+host/vulkan/air_llvm.c g_llvm host  the host's libLLVM and its entry points, loaded once
+host/vulkan/air_llvm.c g_llvm_lock host  guards its loading
+host/vulkan/gpu_vk.c g_vk_cache_dir host  where this host process keeps compiled shaders, set once before any (kernel_gpu_vulkan_set_cache_dir)
+host/vulkan/gpu_vk.c g_vk_trace host  --debug darwin-gpu-trace, set once
+host/vulkan/gpu_vk.c warned_no_llvm host  that the host's lack of libLLVM was said, once
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
 third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once
@@ -151,8 +156,11 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: th
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
 worker/linux_cross_engine.c engine host  the cross engine's settings and shared translation cache
+worker/linux_x86_64.c darwin_relay host  whether the relay's thread may work for the Darwin guest process of this host process, and whether it does
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
+worker/linux_x86_64.c ready host  that the host primitives of Darwin programs were made (linux_darwin_host)
+worker/linux_x86_64.c resolved host  the host primitives of Darwin programs, made once (linux_darwin_host)
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
 worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has installed the SIGSEGV/SIGBUS handler that turns a wasm32 guest's out-of-bounds access into a trap

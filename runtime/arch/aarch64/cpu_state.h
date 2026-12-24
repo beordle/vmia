@@ -52,7 +52,7 @@ typedef struct AArch64CpuState {
     uint32_t excl_size; // 0 = no active reservation
     uint32_t reserved;
     // IR scratch span (never outlives one instruction).
-    _Alignas(16) unsigned char scratch[64];
+    _Alignas(16) unsigned char scratch[128];
     uint32_t exit_kind; // AArch64ExitKind
     uint32_t preempt;
     uint64_t exit_info[4]; // [0]=sig, [1]=si_code, [2]=si_addr, [3]=esr
@@ -69,6 +69,11 @@ typedef struct AArch64CpuState {
     uint32_t ge;          // APSR.GE[3:0] (parallel add/sub, SEL)
     uint32_t q;           // APSR.Q, 0 or 1 (sticky saturation)
     uint32_t a32_reserved;
+    // Darwin programs' (AArch64LiftOptions.darwin): S3_6_C15_C1_5, the thread's own copy of the
+    // access permissions of its MAP_JIT memory, and the matrix coprocessor's registers (amx.h),
+    // allocated by the first instruction that uses them and freed by aarch64_cpu_state_destroy.
+    uint64_t guest_aprr;
+    struct AArch64AmxState *amx;
     const AArch64CpuEnv *env;
 } AArch64CpuState;
 
@@ -93,12 +98,15 @@ typedef struct AArch64CpuState {
 #define AARCH64_SLOT_TPIDRRO ((uint32_t)offsetof(AArch64CpuState, tpidrro_el0))
 #define AARCH64_SLOT_GE ((uint32_t)offsetof(AArch64CpuState, ge))
 #define AARCH64_SLOT_Q ((uint32_t)offsetof(AArch64CpuState, q))
+#define AARCH64_SLOT_GUEST_APRR ((uint32_t)offsetof(AArch64CpuState, guest_aprr))
 
 enum {
     AARCH64_HELPER_MRS = 0,
     AARCH64_HELPER_FP_OP,
     AARCH64_HELPER_SIMD_OP,
     AARCH64_HELPER_CRC32, // CRC32{B,H,W,X} and CRC32C{B,H,W,X}: a = the CRC, b = the data, c = sz | C << 2
+    AARCH64_HELPER_AMX,       // a matrix coprocessor instruction: a = the word; memory is in the scratch
+    AARCH64_HELPER_AMX_STORE, // what one stores, into the scratch: a = the word
     AARCH64_HELPER_COUNT,
 };
 
@@ -110,7 +118,9 @@ extern const IrGuest aarch64_ir_guest;
 extern const IrHelper aarch64_helper_fp_op, aarch64_helper_simd_op, aarch64_helper_crc32;
 int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out);
 
+// Init makes a state of what may be anything; destroy frees what the state came to own.
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env);
+void aarch64_cpu_state_destroy(AArch64CpuState *s);
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env);
 // PSTATE as GuestContext keeps it: NZCV for AArch64; for AArch32 (s->aarch32) the CPSR as arm64
 // Linux gives a compat task: M[4:0] = 0x10 (User, PSR_MODE32_BIT), T at bit 5, IT[1:0] at 26:25

@@ -38,9 +38,11 @@ typedef struct CrossGuest {
     // The thread's CPU: cpu_bytes at 64-byte alignment, zeroed before init, the state the IR
     // addresses first. `regs` below is the guest's struct GuestContext.
     size_t cpu_bytes;
+    unsigned variant; // told apart in a file's shared translations: programs of one machine lifted differently
     // `counter`: what the programs read as the virtual counter, in nanoseconds.
     void (*init)(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void *));
     void (*copied)(void *cpu); // the bytes of another CPU of the guest: its pointers into itself
+    void (*destroy)(void *cpu); // before its bytes go or are zeroed for another init. NULL: nothing to free
     void (*start)(void *cpu, uint64_t entry, uint64_t sp);
     void (*clone_returns)(void *cpu, uint64_t stack);
     uint64_t (*get_tls)(const void *cpu);
@@ -55,10 +57,14 @@ typedef struct CrossGuest {
     // The block at `pc`, its code from fetch(ctx, address, ...).
     int (*lift)(IrBlock *block, uint64_t pc, const CrossLift *from);
     uint64_t pc_tags; // the bits of a pc, by which a block is found, that are not of its code's address
+    uint64_t data_tags; // the bits of a load's or store's address that the CPU ignores
     unsigned align_shift;             // of its instructions
 } CrossGuest;
 
 extern const CrossGuest cross_guest_aarch64, cross_guest_aarch32;
+// AArch64 as Darwin's programs have it (AArch64LiftOptions.darwin): signed pointers stripped, not
+// authenticated, the top byte of a data address ignored, a system call's number in x16.
+extern const CrossGuest cross_guest_aarch64_darwin;
 // That of a program of `machine`, GUEST_AARCH64 or GUEST_AARCH32.
 const CrossGuest *cross_guest(GuestMachine machine);
 

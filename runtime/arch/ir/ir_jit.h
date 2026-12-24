@@ -183,6 +183,10 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
 // `page_host` may be NULL when `IrMemory` already uses `paged` or `limit > 0`.
 void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host);
 
+// The bits of a data address that the guest ignores (AArch64's top byte): page_host is asked for an
+// address with them, and what the address space forgets of a page is forgotten under each value.
+void ir_jit_set_data_tags(IrJit *jit, uint64_t tags);
+
 // Attaches an optional contiguous non-CoW RW superpage extent resolver (`stk_ext` + `rw_ext`).
 void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host);
 
