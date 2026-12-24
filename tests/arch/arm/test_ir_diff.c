@@ -374,6 +374,9 @@ int main(int argc, char **argv) {
             // UNPREDICTABLE: LDRD's register offset in a register it loads.
             if (k->fixed == 0x000000d0 && !(w & 0x00500020) && (w & 14) == (w >> 12 & 14)) continue;
             if (k->fixed == 0xe8400000 && (w & 0x01200000) && ((w >> 16 & 15) == (w >> 12 & 15) || (w >> 16 & 15) == (w >> 8 & 15))) continue;
+            // UNPREDICTABLE: a store at the pc, or one of these that writes the pc back. The CPU may do
+            // it, over the code that runs, and then goes on anywhere (even past the alarm's signal).
+            if (k->fixed == 0xe8400000 && (w >> 16 & 15) == 15 && ((w & 0x00200000) || !(w & 0x00100000))) continue;
             Native model;
             leave(&s, &model);
             memcpy(after, memory, MEM);

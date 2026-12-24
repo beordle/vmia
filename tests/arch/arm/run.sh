@@ -32,4 +32,6 @@ trap 'rm -rf "$out"' EXIT
 "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a15 -static -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror \
     -UNDEBUG -fno-sanitize=all -I "$runtime" $(runtime_target_cflags "$runtime" arch-arm-tests) \
     "$here/test_ir_diff.c" $(runtime_target_sources "$runtime" arch-arm-tests) -lm -o "$out/test_ir_diff"
-$runner "$out/test_ir_diff" "$@"
+# It takes half a minute; one that ran away into its data is stopped, and fails.
+# shellcheck disable=SC2086 # the runner's words
+timeout -k 10 900 $runner "$out/test_ir_diff" "$@"
