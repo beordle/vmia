@@ -169,6 +169,7 @@ static KernelObjectId retire_end(Instance *instance, uint32_t end_slot) {
         // Neither old payload bytes nor open counters carry into the next set of opens.
         const KernelPipeStorage storage = {.occupied = store->occupied};
         kernel_pipe_take(&pipe->data, &storage, 0, NULL, pipe->data.used);
+        kernel_pipe_trim(&pipe->data, &storage);
         reserve_pages(store, kernel_pipe_data_capacity(&pipe->data), 0);
         pipe->inode = pipe->device = 0;
         pipe->reader_opens = pipe->writer_opens = 0;
@@ -274,38 +275,41 @@ static int64_t file_peek(void *object, void *out, size_t size, size_t skip) {
     FifoFile *file = object;
     Instance *instance = file->instance;
     if (!size) return 0;
-    lock(instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     int64_t got = -LINUX_EBADF;
     if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY) {
         const KernelPipeStorage storage = pipe_storage(instance);
         got = kernel_pipe_peek(&pipe->data, &storage, pipe->writers != 0, out, size, skip);
         if (got == -LINUX_EAGAIN) arm(file);
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     return got;
 }
 
 static int64_t file_drop(void *object, size_t size) { return file_read(object, NULL, size, 0); }
 
-// Every shared pipe of the instance is under its one FIFO lock: both queues are held at once. What
-// each side tells its waiters, pollers and O_ASYNC owners is a read's (the source, where `move`) and
-// a write's (the target).
+// Both pipes' locks are held at once, the lower slot's first, as Linux's pipe_double_lock holds them by
+// address: what is linked is one run of the source, whoever reads or writes either pipe meanwhile. What
+// each side tells its waiters, pollers and O_ASYNC owners is a read's (the source, where `move`) and a
+// write's (the target).
 static int64_t file_link(void *object, void *target, size_t size, int move) {
     FifoFile *file = object, *other = target;
     Instance *instance = file->instance;
     if (other->instance != instance) return -LINUX_EINVAL;
-    lock(instance);
     KernelSharedFifo *source = pipe_of(file), *sink = pipe_of(other);
+    if (source == sink) return -LINUX_EINVAL;
+    KernelSharedFifo *first = source < sink ? source : sink, *second = source < sink ? sink : source;
+    pipe_lock(instance, first);
+    pipe_lock(instance, second);
     KernelObjectId from = pipe_source(instance->fifos, source), to = pipe_source(instance->fifos, sink);
     int64_t linked = -LINUX_EBADF;
     int wake_writer = 0, notify_writer = 0, notify_reader = 0;
     if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY && (end_of(other)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
         const KernelPipeStorage storage = pipe_storage(instance);
         int was_full = kernel_pipe_data_full(&source->data);
-        linked = source == sink ? -LINUX_EINVAL
-                                : kernel_pipe_link(&source->data, &storage, source->writers != 0, &sink->data, &storage,
-                                                   sink->readers != 0, size, move);
+        linked = kernel_pipe_link(&source->data, &storage, source->writers != 0, &sink->data, &storage,
+                                  sink->readers != 0, size, move);
         if (linked > 0) {
             ++sink->read_generation;
             notify_reader = sink->async_head != 0;
@@ -314,7 +318,8 @@ static int64_t file_link(void *object, void *target, size_t size, int move) {
             if (wake_writer) ++source->write_generation;
         }
     }
-    unlock(instance);
+    pipe_unlock(second);
+    pipe_unlock(first);
     if (linked > 0) {
         if (move) kernel_shared_epoll_fifo_changed(instance, from, wake_writer ? GUEST_EVENT_OUT : 0, 0);
         kernel_shared_epoll_fifo_changed(instance, to, GUEST_EVENT_IN, 0);
@@ -330,14 +335,14 @@ static int64_t file_link(void *object, void *target, size_t size, int move) {
 static int64_t file_room(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    lock(instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     int64_t room = -LINUX_EBADF;
     if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
         room = kernel_pipe_room(&pipe->data, pipe->readers != 0);
         if (room == -LINUX_EAGAIN) arm(file);
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     if (room == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
     return room;
 }
@@ -512,12 +517,12 @@ static int file_chmod(void *object, uint32_t mode) {
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
     FifoFile *file = object;
     if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->chown(file->instance, file->id, uid, gid, mode);
-    lock(file->instance);
     KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     pipe->uid = uid;
     pipe->gid = gid;
     pipe->mode = (uint16_t)(mode & 07777u);
-    unlock(file->instance);
+    pipe_unlock(pipe);
     return 0;
 }
 
@@ -552,7 +557,9 @@ static int64_t file_capacity(void *object, uint32_t size) {
     FifoFile *file = object;
     Instance *instance = file->instance;
     if (size > KERNEL_PIPE_MAX_CAPACITY) return -LINUX_EPERM;
-    lock(instance); // the pages reserved
+    // Asked with size 0 by every read and write (guest_stream_limit): the pipe's own lock is enough
+    // to look. A new size also changes the pages reserved, which are the store's.
+    if (size) lock(instance);
     KernelSharedFifo *pipe = pipe_of(file);
     pipe_lock(instance, pipe);
     KernelObjectId source = pipe_source(instance->fifos, pipe);
@@ -561,11 +568,15 @@ static int64_t file_capacity(void *object, uint32_t size) {
     // Partially read buffers still occupy a slot, including when their bytes would fit.
     if (size && size != capacity && pipe->data.count > size / KERNEL_PIPE_BUF) error = -LINUX_EBUSY;
     else if (size && size != capacity && !reserve_pages(instance->fifos, capacity, size)) error = -LINUX_EPERM;
-    else if (size && size != capacity) capacity = pipe->data.capacity = size;
+    else if (size && size != capacity) {
+        const KernelPipeStorage storage = {.occupied = instance->fifos->occupied};
+        kernel_pipe_trim(&pipe->data, &storage);
+        capacity = pipe->data.capacity = size;
+    }
     // A successful resize is a writer wake even when the capacity stays the same.
     if (size && !error) ++pipe->write_generation;
     pipe_unlock(pipe);
-    unlock(instance);
+    if (size) unlock(instance);
     if (error) return error;
     if (size) {
         kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_OUT, 0);
