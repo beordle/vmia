@@ -111,7 +111,17 @@ int main(void) {
     CHECK_EQ(id, HOST_GPU_CAPSET_GLES);
     CHECK_EQ(gpu->capset_info(gpu->ctx, 1, &id, &ver, &sz), -LINUX_EINVAL);
 
+    // A backend that cannot save its state (this one, WebGL2): an instance with no GLES context is
+    // saved and restored; one with a live context is refused (below).
+    uint8_t *saved = NULL;
+    size_t saved_size = 0;
+    CHECK_EQ(host_gles_snapshot_save(gles, &saved, &saved_size), 0);
+    CHECK_EQ(host_gles_snapshot_restore(gles, saved, saved_size), 0);
+    CHECK_EQ(host_gles_snapshot_restore(gles, saved, saved_size - 1), -LINUX_EINVAL);
+    free(saved);
+
     CHECK_EQ(gpu->context_create(gpu->ctx, 1, HOST_GPU_CAPSET_GLES, "test"), 0);
+    CHECK_EQ(host_gles_snapshot_save(gles, &saved, &saved_size), -LINUX_ENOTSUP);
     CHECK_EQ(mock.contexts, 1);
 
     unsigned char reply_blob[4096] = {0};
