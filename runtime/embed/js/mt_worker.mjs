@@ -488,25 +488,32 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
         for (let i = msg.base; i < end; ++i) table.set(i, null);
         continue;
       }
-      if (msg.type === 'jit_module') {
-        const need = msg.base + msg.functions;
-        if (table.length < need) table.grow(need - table.length);
-        try {
-          const own = new WebAssembly.Instance(msg.compiled, {vmia: {
-            memory,
-            table,
-            base: new WebAssembly.Global({value: 'i32', mutable: false}, msg.base),
-            helper: exports.vmia_aot_helper,
-            op: exports.vmia_aot_op,
-            access: exports.vmia_aot_access,
-            tail: jitGate.tail,
-            jump: jitGate.jump,
-          }}).exports.t;
-          if (own && own.length === msg.functions) {
-            for (let i = 0; i < msg.functions; ++i) table.set(msg.base + i, own.get(i));
+      if (msg.type === 'jit_module' || msg.type === 'jit_batch') {
+        const items = msg.type === 'jit_batch' ? msg.items : [msg];
+        let maxNeed = table.length;
+        for (const it of items) {
+          const need = it.base + it.functions;
+          if (need > maxNeed) maxNeed = need;
+        }
+        if (table.length < maxNeed) table.grow(maxNeed - table.length);
+        for (const it of items) {
+          try {
+            const own = new WebAssembly.Instance(it.compiled, {vmia: {
+              memory,
+              table,
+              base: new WebAssembly.Global({value: 'i32', mutable: false}, it.base),
+              helper: exports.vmia_aot_helper,
+              op: exports.vmia_aot_op,
+              access: exports.vmia_aot_access,
+              tail: jitGate.tail,
+              jump: jitGate.jump,
+            }}).exports.t;
+            if (own && own.length === it.functions) {
+              for (let i = 0; i < it.functions; ++i) table.set(it.base + i, own.get(i));
+            }
+          } catch {
+            // Ignore instantiation errors on helper; Worker 0 handles readiness.
           }
-        } catch {
-          // Ignore instantiation errors on helper; Worker 0 handles readiness.
         }
         if (exports.vmia_mt_jit_ack) exports.vmia_mt_jit_ack(workerId, msg.gen);
         continue;
@@ -538,7 +545,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   };
 
   onMsg(msg => {
-    if (msg && (msg.type === 'aot_module' || msg.type === 'aot_batch' || msg.type === 'jit_module' || msg.type === 'jit_free')) {
+    if (msg && (msg.type === 'aot_module' || msg.type === 'aot_batch' || msg.type === 'jit_module' || msg.type === 'jit_batch' || msg.type === 'jit_free')) {
       pendingAot.push(msg);
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {

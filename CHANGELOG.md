@@ -266,6 +266,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- The wasm32 musl SDK (`runtime/tools/build_guest_musl_sdk.py`) builds its `libc.a` from the whole
+  upstream musl 1.2.5 release, not from the part of musl that Zig bundles: static programs that use
+  `strcasecmp`, `strncasecmp`, `bzero`, `abs`, or `setjmp` and `longjmp`, link again. The SDK also builds
+  with Zig 0.17.1 (Clang 22).
 - `mmap`, `mprotect`, `madvise` and `munmap` in a process with tens of thousands of mappings now
   cost about what they cost with a few, as on Linux: each looked at every mapping the process had,
   twice in the kernel's checks and once more, through a search per mapping, in the translator's,
