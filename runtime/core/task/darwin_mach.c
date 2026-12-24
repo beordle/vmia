@@ -199,18 +199,20 @@ static void darwin_track_channel_port(DarwinAbiState *state, DarwinPort *port) {
     port->active_channel_pos = (uint16_t)(++state->active_channel_count);
 }
 
+// Takes entry `pos` out of active_channel_ports: the last one moves into its place.
+static void darwin_drop_active_channel(DarwinAbiState *state, size_t pos) {
+    const size_t last = --state->active_channel_count;
+    if (pos == last) return;
+    const uint32_t moved = state->active_channel_ports[last];
+    state->active_channel_ports[pos] = moved;
+    if (moved < state->port_slots) darwin_port_at(state, moved)->active_channel_pos = (uint16_t)(pos + 1u);
+}
+
 static void darwin_untrack_channel_port(DarwinAbiState *state, DarwinPort *port) {
     if (!port || !port->active_channel_pos) return;
     size_t pos = (size_t)(port->active_channel_pos - 1u);
     port->active_channel_pos = 0;
-    if (pos >= state->active_channel_count) return;
-    size_t last = --state->active_channel_count;
-    if (pos != last) {
-        uint32_t moved_slot = state->active_channel_ports[last];
-        state->active_channel_ports[pos] = moved_slot;
-        if (moved_slot < state->port_slots)
-            darwin_port_at(state, moved_slot)->active_channel_pos = (uint16_t)(pos + 1u);
-    }
+    if (pos < state->active_channel_count) darwin_drop_active_channel(state, pos);
 }
 
 void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
@@ -1979,13 +1981,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         for (size_t idx = 0; idx < state->active_channel_count;) {
             uint32_t i = state->active_channel_ports[idx];
             if (i >= state->port_slots) {
-                size_t last = --state->active_channel_count;
-                if (idx != last) {
-                    uint32_t moved = state->active_channel_ports[last];
-                    state->active_channel_ports[idx] = moved;
-                    if (moved < state->port_slots)
-                        darwin_port_at(state, moved)->active_channel_pos = (uint16_t)(idx + 1u);
-                }
+                darwin_drop_active_channel(state, idx);
                 continue;
             }
             DarwinPort *port = darwin_port_at(state, i);
@@ -1995,14 +1991,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             if (!still_active) {
                 if (port->active_channel_pos == (uint16_t)(idx + 1u)) {
                     darwin_untrack_channel_port(state, port);
-                } else {
-                    size_t last = --state->active_channel_count;
-                    if (idx != last) {
-                        uint32_t moved = state->active_channel_ports[last];
-                        state->active_channel_ports[idx] = moved;
-                        if (moved < state->port_slots)
-                            darwin_port_at(state, moved)->active_channel_pos = (uint16_t)(idx + 1u);
-                    }
+                } else { // an entry the port does not know of
+                    darwin_drop_active_channel(state, idx);
                 }
                 continue;
             }
@@ -5405,8 +5395,7 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                 .trailer_size = 8,
             };
             if (guest_copy_out(memory, receive_address, &response, sizeof(response))) {
-                DarwinPort *p = darwin_port(state, sim_port);
-                if (p) *p = (DarwinPort){0};
+                darwin_port_clear(state, darwin_port(state, sim_port));
                 return DARWIN_KERN_INVALID_ADDRESS;
             }
             return DARWIN_KERN_SUCCESS;

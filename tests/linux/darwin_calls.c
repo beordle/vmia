@@ -22,8 +22,18 @@ static Result call6(long number, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 }
 #define CALL(number, a, b, c, d) call6(number, (u64)(a), (u64)(b), (u64)(c), (u64)(d), 0, 0)
 
+// A Mach trap of seven arguments, the task the first of them; what it answers.
+static u32 trap(long number, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g) {
+    register u64 x0 __asm__("x0") = 0x103, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d;
+    register u64 x4 __asm__("x4") = e, x5 __asm__("x5") = f, x6 __asm__("x6") = g;
+    register long x16 __asm__("x16") = number;
+    __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1), "+r"(x16)
+                     : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6) : "x17", "cc", "memory");
+    return (u32)x0;
+}
+
 enum { EXIT = 1, FORK = 2, WRITE = 4, OPEN = 5, CLOSE = 6, WAIT4 = 7, UNLINK = 10, EXECVE = 59, FSTAT64 = 339,
-       BSDTHREAD_CREATE = 360, BSDTHREAD_REGISTER = 366, FSGETPATH = 427, OPENAT = 463 };
+       BSDTHREAD_CREATE = 360, BSDTHREAD_TERMINATE = 361, BSDTHREAD_REGISTER = 366, FSGETPATH = 427, OPENAT = 463 };
 enum { DARWIN_ENOENT = 2, DARWIN_O_CREAT_TRUNC_RDWR = 0x602 };
 
 static u64 length(const char *text) {
@@ -60,19 +70,42 @@ static int authentication(void) {
 
 static volatile int thread_ran;
 static volatile u64 thread_argument;
+static void port_thread(void);
 void thread_main(u64 pthread, u32 port, u64 function, u64 argument) {
-    (void)pthread, (void)port, (void)function;
+    (void)pthread, (void)port;
+    if (function) port_thread();
     thread_argument = argument;
     __atomic_store_n(&thread_ran, 1, __ATOMIC_RELEASE);
     for (;;) __asm__ volatile("yield");
 }
 void no_worker(void) { for (;;) __asm__ volatile("yield"); }
 
+// A thread's special reply port goes with it, whatever knows of the port: here a port-destroyed
+// notification of another port is to come to it, for which it is a channel of the instance that the
+// process polls. The process's other names are found afterwards as before, and a poll comes to an end.
+enum { PORT_CONSTRUCT = -24, SPECIAL_REPLY_PORT = -50, PORT_ATTRIBUTES = -40, REQUEST_NOTIFICATION = -77,
+       NOTIFY_PORT_DESTROYED = 0105, MAKE_SEND_ONCE = 21, RECEIVE_STATUS = 2, PORTS = 6000 };
+static u32 port_names[PORTS], reply_port, notification;
+
+static void port_thread(void) {
+    u32 previous;
+    reply_port = trap(SPECIAL_REPLY_PORT, 0, 0, 0, 0, 0, 0);
+    notification = trap(REQUEST_NOTIFICATION, port_names[0], NOTIFY_PORT_DESTROYED, 0, reply_port, MAKE_SEND_ONCE,
+                        (u64)&previous);
+    __atomic_store_n(&thread_ran, 2, __ATOMIC_RELEASE);
+    CALL(BSDTHREAD_TERMINATE, 0, 0, 0, 0);
+}
+
+static int port_there(u32 name) {
+    u32 status[16], count = 16;
+    return trap(PORT_ATTRIBUTES, name, RECEIVE_STATUS, (u64)status, (u64)&count, 0, 0) == 0;
+}
+
 static struct {
     u64 version;
     u64 fields[16];
 } registration;
-static _Alignas(16384) unsigned char thread_memory[4 * 16384];
+static _Alignas(16384) unsigned char thread_memory[4 * 16384], port_thread_memory[4 * 16384];
 static _Alignas(16) unsigned char status_buffer[256];
 
 static void threads(void) {
@@ -87,6 +120,24 @@ static void threads(void) {
     if (made.failed) return;
     while (!__atomic_load_n(&thread_ran, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
     check(thread_argument == 42, "the new thread's argument");
+
+    static const u32 options[6];
+    int there = 1;
+    for (int i = 0; i < PORTS; ++i)
+        there &= trap(PORT_CONSTRUCT, (u64)options, 0, (u64)&port_names[i], 0, 0, 0) == 0 && port_there(port_names[i]);
+    check(there, "mach_port_construct");
+    pthread = (u64)port_thread_memory + 3 * 16384;
+    made = call6(BSDTHREAD_CREATE, 1, 0, pthread, pthread, CUSTOM, 0);
+    check(!made.failed, "a second bsdthread_create");
+    if (made.failed) return;
+    while (__atomic_load_n(&thread_ran, __ATOMIC_ACQUIRE) != 2) __asm__ volatile("yield");
+    check(reply_port && !notification, "a notification to a special reply port");
+    while (port_there(reply_port)) __asm__ volatile("yield");
+    u32 previous;
+    check(!trap(REQUEST_NOTIFICATION, port_names[1], NOTIFY_PORT_DESTROYED, 0, port_names[2], MAKE_SEND_ONCE,
+                (u64)&previous), "a notification after the thread");
+    for (int i = 0; i < PORTS; ++i) there &= port_there(port_names[i]);
+    check(there, "the ports there are after a thread's went with it");
 }
 
 void run(long argc, char **argv) {
