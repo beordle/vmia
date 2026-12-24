@@ -109,9 +109,10 @@ int main(void) {
     static KernelProcess process;
     static KernelTask task;
     GuestRegion regions[] = {
+        // Below the program's own data on every host.
+        {.start = {0x10000}, .size = 4096, .permissions = GUEST_READ | GUEST_PERMANENT},
+        {.start = {0x20000}, .size = 4096, .permissions = GUEST_READ},
         {.start = {(uintptr_t)&message}, .size = sizeof(message), .permissions = GUEST_READ | GUEST_WRITE},
-        {.start = {UINT64_C(0x7f0000000000)}, .size = 4096, .permissions = GUEST_READ | GUEST_PERMANENT},
-        {.start = {UINT64_C(0x7f0000100000)}, .size = 4096, .permissions = GUEST_READ},
     };
     GuestMemory memory = {.regions = regions, .region_count = 3, .page_size = 4096};
     process.memory = &memory;
@@ -128,9 +129,10 @@ int main(void) {
     check_exception_ports(DARWIN_THREAD_SELF, 3613);
     check_thread_policy();
     check_thread_suspend(&task);
+    CHECK_EQ(region_at(0x10000), 0x20000); // not the kernel's own
+    CHECK_EQ(region_at(0x21000), (uintptr_t)&message);
     CHECK_EQ(region_at((uintptr_t)&message), (uintptr_t)&message);
-    CHECK_EQ(region_at(UINT64_C(0x7f0000000000)), UINT64_C(0x7f0000100000)); // not the kernel's own
-    CHECK_EQ(region_at(UINT64_C(0x7f0000101000)), 0);
+    CHECK_EQ(region_at((uintptr_t)&message + sizeof(message)), 0);
     check_access_modes();
 
     kernel_darwin_reset(&process.darwin, &host, 0);
