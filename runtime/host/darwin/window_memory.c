@@ -765,43 +765,36 @@ static int window_share(const MmSpace *space, uint64_t start, uint64_t size, uns
 // (vm_map_page_range_info): a page is untouched when it is neither resident (MINCORE_INCORE: in the
 // entry's object or one it shadows) nor paged out (MINCORE_PAGED_OUT, which XNU sets for a page in
 // the compressor as well as one in the swap file). Such a page of private anonymous memory reads as
-// zero. The host's pages may be larger than the guest's (16 KiB and 4 KiB): a guest page is
-// untouched when its host page is.
+// zero. The host's pages may be larger than the guest's (16 KiB and 4 KiB) or smaller (4 KiB and an
+// AArch64 guest's 16 KiB, on an Intel Mac): a guest page is untouched when every host page it has bytes
+// in is.
 static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     enum { MOST = 1024 };
-    uint64_t page = space->memory->page_size, host_page = window_host.page_size;
+    const uint64_t page = space->memory->page_size, host_page = window_host.page_size;
     if (!page || !host_page) return -LINUX_EINVAL;
+    const DarwinGuestSpace *self = owner(space);
     char vector[MOST];
-    uint64_t total_pages = size / page;
-    uint64_t done = 0;
-    while (done < total_pages) {
-        uint64_t guest = start + done * page;
-        uint64_t piece_bytes = guest_window_piece(&owner(space)->window.view, guest, (total_pages - done) * page);
-        uint64_t piece_pages = piece_bytes / page;
-        if (!piece_pages) {
+    memset(map, 1, (size_t)(size / page));
+    for (uint64_t done = 0; done < size;) {
+        const uint64_t guest = start + done;
+        uint64_t piece = guest_window_piece(&self->window.view, guest, size - done);
+        if (!piece) {
             // Unbacked chunk in DARWIN_SPACE_CHUNKED: guaranteed untouched.
-            uint64_t step = total_pages - done;
-            uint64_t chunk_sz = owner(space)->shift ? (UINT64_C(1) << owner(space)->shift) : page;
-            uint64_t to_boundary = (chunk_sz - (guest & (chunk_sz - 1))) / page;
-            if (to_boundary && to_boundary < step) step = to_boundary;
-            memset(map + done, 1, (size_t)step);
-            done += step;
+            const uint64_t chunk = self->shift ? UINT64_C(1) << self->shift : page;
+            done += chunk - (guest & (chunk - 1));
             continue;
         }
-        uint64_t batch = piece_pages < MOST ? piece_pages : MOST;
-        uintptr_t host = guest_window_host(&owner(space)->window.view, guest);
-        uintptr_t first = host & ~(uintptr_t)(host_page - 1);
-        uintptr_t end = (host + (uintptr_t)(batch * page) + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
-        while ((end - first) / host_page > MOST && batch > 1) {
-            batch /= 2;
-            end = (host + (uintptr_t)(batch * page) + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+        const uintptr_t host = guest_window_host(&self->window.view, guest);
+        const uint64_t lead = host & (host_page - 1);
+        if (piece > MOST * host_page - lead) piece = MOST * host_page - lead;
+        const uint64_t count = (lead + piece + host_page - 1) / host_page;
+        if (mincore((void *)(host - lead), (size_t)(count * host_page), vector)) return -linux_errno_from_posix(errno);
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!(vector[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) continue;
+            const uint64_t from = i ? i * host_page - lead : 0, to = (i + 1) * host_page - lead;
+            mm_pages_touched(map, page, done + from, done + (to < piece ? to : piece));
         }
-        if (mincore((void *)first, end - first, vector)) return -linux_errno_from_posix(errno);
-        for (uint64_t i = 0; i < batch; ++i) {
-            char state = vector[(host + i * page - first) / host_page];
-            map[done + i] = !(state & (MINCORE_INCORE | MINCORE_PAGED_OUT));
-        }
-        done += batch;
+        done += piece;
     }
     return 0;
 }

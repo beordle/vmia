@@ -213,20 +213,24 @@ int linux_memory_pagemap(uint64_t first, size_t count, uint64_t *entries) {
     return error;
 }
 
-// /proc/self/pagemap's entries of the space's [start, start + size): map[i] is 1 for page i when it is
-// neither present nor swapped out, and, with `file`, also when it is present and a page of the file's
-// own (bit 61: a file's page cache, or shared memory), not one the process copied on a write.
+// /proc/self/pagemap's entries of the space's [start, start + size): map[i] is 1 for the guest's page i
+// (16 KiB of an AArch64 process, four of the host's) when each host page of it is neither present nor
+// swapped out, or, with `file`, is present and a page of the file's own (bit 61: a file's page cache, or
+// shared memory), not one the process copied on a write.
 static int pagemap(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map, int file) {
     enum { FILE_PAGE = 1, PRESENT = 4, SWAPPED = 2 };
     start = (uint64_t)(uintptr_t)guest_memory_data(&space->memory, start); // the host's pages
+    const uint64_t page = space->memory.page_size;
     uint64_t pages = size / PAGE_BYTES, entries[PAGEMAP_BATCH];
+    memset(map, 1, (size_t)(size / page));
     int error = 0;
     for (uint64_t done = 0; done < pages && !error;) {
         uint64_t count = pages - done < PAGEMAP_BATCH ? pages - done : PAGEMAP_BATCH;
         if ((error = linux_memory_pagemap(start / PAGE_BYTES + done, (size_t)count, entries))) break;
         for (uint64_t i = 0; i < count; ++i) {
             unsigned bits = (unsigned)(entries[i] >> 61); // 61 file page, 62 swapped, 63 present
-            map[done + i] = !(bits & (PRESENT | SWAPPED)) || (file && bits == (PRESENT | FILE_PAGE));
+            if (!(bits & (PRESENT | SWAPPED)) || (file && bits == (PRESENT | FILE_PAGE))) continue;
+            mm_pages_touched(map, page, (done + i) * PAGE_BYTES, (done + i + 1) * PAGE_BYTES);
         }
         done += count;
     }

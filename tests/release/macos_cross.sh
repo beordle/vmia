@@ -260,14 +260,12 @@ if [ -z "$arm_root" ]; then skip 'no AArch64 root'; else
     count=$(limit 60 "$vmia" run --root "$arm_root" /bin/busybox sh -c 'ls / | wc -l' 2>&1)
     if [ "$release" = 3.21.3 ] && [ "$machine" = aarch64 ] && [ "$count" -gt 10 ] 2>/dev/null; then pass; else
         fail "cat /etc/alpine-release: $release; uname -m: $machine; ls / | wc -l: $count"
-        # Which step of a shell's child fails: a fork, a program it starts, a pipe, the shared code.
+        # Which step of a shell's child fails: a fork, a program it starts, a pipe.
         for command in '(echo a child)' '(/bin/busybox echo a program); echo ended' '/bin/busybox echo a program; echo ended' \
             'echo a pipe | cat' 'ls / | wc -l'; do
-            for option in '' 'shadow-share=off'; do
-                echo "    [$command] ${option:+--debug }$option"
-                limit 15 "$vmia" run --trace=proc,sig,mem ${option:+--debug "$option"} --root "$arm_root" \
-                    /bin/busybox sh -c "$command" 2>&1 | tail -n 25 | sed 's/^/      /'
-            done
+            echo "    [$command]"
+            limit 15 "$vmia" run --trace=proc,sig,mem --root "$arm_root" /bin/busybox sh -c "$command" 2>&1 |
+                tail -n 25 | sed 's/^/      /'
         done
     fi
 fi

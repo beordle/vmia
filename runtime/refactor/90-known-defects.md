@@ -654,11 +654,12 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 
 ## Intel Mac 上的 AArch64 程序（`worker/darwin_cross_engine.c`，2026-12-24）
 
-- 单个进程能运行（`busybox cat`、`uname -m`），shell 的子进程段错误：`busybox sh -c 'ls / | wc -l'` 打印
-  `Segmentation fault`，`macos-15-intel` 和 `macos-26-intel` 上每次都是。fork 在本宿主进程内完成
-  （`core/task/inprocess.h`），同一份 core 与 IR JIT 在 Linux x86-64 上没有这个问题，所以要在 Darwin 的这一侧找：
-  子进程的地址空间（`darwin_space_init_like`）、它的宿主线程、线程自己的代码。原因未知，没有 Mac 可以调试；
-  `tests/release/macos_cross.sh` 的这一步失败时打印分步的 `--trace`，由 CI 收集。
+- 已修（Intel Mac 上待 main 的托管 runner 确认）：shell 的子进程段错误（`busybox sh -c 'ls / | wc -l'`）。fork 在本宿主进程内
+  复制父进程碰过的页（`mm_fork_copy`、`MmHost.untouched`）；AArch64 guest 的一页是 16 KiB，Intel Mac 的是 4 KiB，
+  `window_untouched` 只问每个 guest 页的第一个宿主页，只写过后三个的页就没有复制，子进程读到零。快照的保存问的是同一个
+  回调，丢的是同样的页。现在一个 guest 页的每个宿主页都没碰过才算没碰过（`mm_pages_touched`，`tests/core/test_mm.c`）。
+- 同一处在 AArch64 Linux 主机上（`linux_memory_untouched`）按宿主的 4 KiB 页填按 guest 的 16 KiB 页分配的表：快照保存时
+  哪页没碰过对错了位，256 MiB 以上的匿名区域还会写出表外。同一次修改里修了，没有单独的快照回归测试。
 
 ## Metal 着色器转 SPIR-V（`core/gpu/air_spirv.c`）
 

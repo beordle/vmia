@@ -1505,6 +1505,10 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
 
 // ---- A fork into another address space (mm_fork_copy) ---------------------------------------------
 
+void mm_pages_touched(unsigned char *map, uint64_t page, uint64_t from, uint64_t to) {
+    for (uint64_t i = from / page; from < to && i <= (to - 1) / page; ++i) map[i] = 0;
+}
+
 // How much of [start, start + size) lies on the host in one piece in `memory` (all of it without a
 // window).
 static uint64_t host_piece(const GuestMemory *memory, uint64_t start, uint64_t size) {

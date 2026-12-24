@@ -127,7 +127,7 @@ MmSpace linux_memory_view(LinuxAddressSpace *space);
 // here or, for a caged worker, by the broker (flags only, no frame numbers). 0 or -errno.
 int linux_memory_pagemap(uint64_t first, size_t count, uint64_t *entries);
 
-// Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
+// Snapshots (KernelSnapshotSave.untouched): marks the guest's pages of the space's [start, start + size) that
 // this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
 int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 // MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),

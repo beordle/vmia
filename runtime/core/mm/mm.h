@@ -464,6 +464,13 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
 // negative Linux errno with what was copied still in `child` (the caller discards it).
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent);
 
+// For a host's `untouched` and `unwritten`, whose map has an entry per page of the guest's, while the
+// host answers for pages of its own, smaller (4 KiB under a 16 KiB guest page) or larger: with every
+// entry 1 first, clears those of the pages (of `page` bytes) that [from, to), bytes counted from the
+// range's start that the host says are touched, lies in or overlaps. A page keeps its 1 only when none
+// of its bytes are touched.
+void mm_pages_touched(unsigned char *map, uint64_t page, uint64_t from, uint64_t to);
+
 // Tears down all guest mappings in `space` (regions and stack) and detaches any attached lazy
 // snapshot table so execve/process teardown cannot leave stale lazy stack or region chunks.
 void mm_reset(const MmSpace *space);

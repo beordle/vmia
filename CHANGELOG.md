@@ -401,6 +401,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- AArch64 programs on an Intel Mac: a child process no longer finds zeros in memory its parent wrote
+  (a shell's commands ended with a segmentation fault), and a snapshot no longer leaves such memory out.
+  Snapshots of AArch64 programs on AArch64 Linux hosts could leave out memory in the same way.
 - An arm64 macOS program on an x86-64 Linux host that returned from a signal handler found 0 in `x0`
   where the interrupted code had its value. A read past the end of a mapped file is now `SIGBUS` there.
 - The `--debug` switches of the AArch64 translator (`ir-jit-exits` and others) are accepted on x86-64

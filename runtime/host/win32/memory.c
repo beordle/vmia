@@ -1365,11 +1365,12 @@ MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocation
 }
 
 int windows_memory_untouched(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned char *map) {
-    uint64_t page = 4096, end = start + size;
+    uint64_t page = memory->page_size, end = start + size;
     MEMORY_BASIC_INFORMATION run;
+    memset(map, 1, (size_t)(size / page));
     for (uint64_t at = start, to; at < end; at = to) {
         if (next_run(memory->window, at, end, &run, &to)) return -LINUX_ENOMEM;
-        memset(map + (at - start) / page, run.State != MEM_COMMIT, (size_t)((to - at + page - 1) / page));
+        if (run.State == MEM_COMMIT) mm_pages_touched(map, page, at - start, to - start);
     }
     return 0;
 }

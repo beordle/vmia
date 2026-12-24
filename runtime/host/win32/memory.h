@@ -81,7 +81,7 @@ extern const DebugOptionInfo windows_memory_debug_options[];
 // and above it (MmSpace.shared_high, shared_low). For what maps memory at addresses it chooses
 // itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
-// Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
+// Marks in `map`, one byte per page of the guest's, the pages of [start, start + size) that were never
 // touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative
 // Linux errno.
 int windows_memory_untouched(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned char *map);
