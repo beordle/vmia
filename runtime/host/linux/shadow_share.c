@@ -383,6 +383,10 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
 
 void linux_shadow_share_start(const LinuxEngineConfig *config) {
     const LinuxShadowShareLayout *L = &linux_shadow_share_layout;
+    // Once: a process whose program leaves the engine for another one's and whose next comes back
+    // starts the engine again (LinuxEngine.init), and its spaces, closed or not, still have what
+    // they wrote in the headers. Mapping them again would leave them empty.
+    if (shared.ready) return;
     if (!shared.base || !config->code_share || !config->code_share_area || !config->processes) return;
     if (L->map_headers(shared.base, shared.count)) return;
     shared.area = config->code_share;
