@@ -34,6 +34,9 @@ typedef struct {
 static uint16_t dirty[MEMORY_CHUNKS];
 static uint32_t holders[MEMORY_CHUNKS];
 static uint8_t chunk_bits[MEMORY_CHUNKS / 8];
+#ifdef __wasm_atomics__
+static uint8_t dedup_quarantine_bits[MEMORY_CHUNKS / 8];
+#endif
 static uint16_t ro_slot[MEMORY_CHUNKS]; // 0 = not indexed; else (slot + 1) in ro_table
 static RoDedupEntry ro_table[RO_DEDUP_SLOTS];
 static KernelMutex ro_lock;
@@ -41,9 +44,15 @@ static uint64_t stat_total_chunks;
 static uint64_t stat_table_bytes;
 static uint64_t stat_dedup_hits;
 static uint64_t stat_dedup_indexed;
+static uint64_t stat_dedup_gen;
 static uintptr_t *free_chunks;
 static size_t free_count, free_capacity;
-static KernelMutex pool_lock; // free_chunks and pooled_tables
+static uintptr_t *quarantine_chunks;
+static size_t quarantine_count;
+#ifdef __wasm_atomics__
+static size_t quarantine_capacity;
+#endif
+static KernelMutex pool_lock; // free_chunks, quarantine_chunks and pooled_tables
 
 static size_t number(uintptr_t chunk) { return chunk >> WASM_CHUNK_SHIFT; }
 
@@ -229,10 +238,50 @@ static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
     // Verify full 64 KiB byte equality outside ro_lock while holding a live ref on `candidate`.
     if (memcmp((const void *)candidate, (const void *)chunk, WASM_CHUNK_BYTES) == 0) {
         __atomic_fetch_add(&stat_dedup_hits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&stat_dedup_gen, 1, __ATOMIC_RELEASE);
+#ifdef __wasm_atomics__
+        size_t cn = number(chunk);
+        __atomic_fetch_or(&dedup_quarantine_bits[cn / 8], (uint8_t)(1u << (cn % 8)), __ATOMIC_RELEASE);
+#endif
         return candidate;
     }
     give_chunk(NULL, candidate);
     return 0;
+}
+
+#ifdef __wasm_atomics__
+static int quarantine_chunk(uintptr_t chunk) {
+    kernel_mutex_lock(&pool_lock);
+    if (quarantine_count == quarantine_capacity) {
+        size_t capacity = quarantine_capacity ? 2 * quarantine_capacity : 256;
+        uintptr_t *grown = realloc(quarantine_chunks, capacity * sizeof *grown);
+        if (!grown) {
+            kernel_mutex_unlock(&pool_lock);
+            return -1;
+        }
+        quarantine_chunks = grown, quarantine_capacity = capacity;
+    }
+    quarantine_chunks[quarantine_count++] = chunk;
+    kernel_mutex_unlock(&pool_lock);
+    return 0;
+}
+#endif
+
+uint64_t wasm_memory_dedup_gen(void) {
+    return __atomic_load_n(&stat_dedup_gen, __ATOMIC_ACQUIRE);
+}
+
+size_t wasm_memory_quarantine_count(void) {
+    return __atomic_load_n(&quarantine_count, __ATOMIC_RELAXED);
+}
+
+void wasm_memory_drain_quarantine(void) {
+    kernel_mutex_lock(&pool_lock);
+    while (quarantine_count) {
+        uintptr_t chunk = quarantine_chunks[--quarantine_count];
+        if (pool_chunk_locked(chunk)) break;
+    }
+    kernel_mutex_unlock(&pool_lock);
 }
 
 static void give_chunk(void *context, uintptr_t chunk) {
@@ -244,6 +293,14 @@ static void give_chunk(void *context, uintptr_t chunk) {
     }
     if (__atomic_sub_fetch(&holders[number(chunk)], 1, __ATOMIC_ACQ_REL)) return;
     ro_dedup_evict(chunk);
+#ifdef __wasm_atomics__
+    size_t n = number(chunk);
+    uint8_t mask = (uint8_t)(1u << (n % 8));
+    if (__atomic_fetch_and(&dedup_quarantine_bits[n / 8], (uint8_t)~mask, __ATOMIC_ACQ_REL) & mask) {
+        quarantine_chunk(chunk);
+        return;
+    }
+#endif
     pool_chunk(chunk);
 }
 
@@ -315,7 +372,7 @@ void wasm_memory_stats(WasmMemoryStats *out) {
     if (!out) return;
     kernel_mutex_lock(&pool_lock);
     uint64_t total = stat_total_chunks;
-    uint64_t free_n = (uint64_t)free_count;
+    uint64_t free_n = (uint64_t)free_count + (uint64_t)quarantine_count;
     kernel_mutex_unlock(&pool_lock);
     kernel_mutex_lock(&ro_lock);
     uint64_t indexed = stat_dedup_indexed;
