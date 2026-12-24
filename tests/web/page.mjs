@@ -257,8 +257,11 @@ async function aheadOfTime(browser, url) {
     else failed('aot: second visit from the store', JSON.stringify(state));
     const secondMs = await workload(second.page, 'aot: second visit');
     state = await settle(second.page);
-    if (state.made.built === 0 && state.counts.recorded === 0) ok('aot: second visit translated nothing again');
-    else failed('aot: second visit translated again', JSON.stringify(state.made));
+    // A region's new blocks go to the translator four at a time (worker.mjs, translateMore), so fewer
+    // may be left of each region the first visit ran, and the interpreter runs them again.
+    const left = state.counts.recorded, regions = state.modules.fromStore;
+    if (state.made.built === 0 && left < 4 * regions) ok(`aot: second visit translated nothing again (${left} blocks short of a batch)`);
+    else failed('aot: second visit translated again', JSON.stringify({made: state.made, recorded: left, regions}));
     if (share(state.counts) >= 0.999)
       ok(`aot: second visit ahead of time: ${percent(share(state.counts))} of ${state.counts.aot + state.counts.interpreted} blocks`);
     else failed('aot: second visit ahead of time', JSON.stringify(state.counts));
