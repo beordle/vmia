@@ -125,6 +125,15 @@ lock may leave the index half changed, so whoever takes the lock over makes it a
 (`index_rebuild`; `tests/core/test_process_table.c`, `check_dead_holder`). Only the check whether a
 lock's holder is gone looks for a record without the lock, and it reads the slots (`find_unlocked`).
 
+**Listing.** `kernel_ptable_list` makes one pass over the live records with the lock held. It used to
+look at every slot ever used once for each id it returned; processes that kept reading `/proc` then
+held the lock nearly all the time, and one that ended could wait tens of seconds for it (the lock is
+not fair). `tests/external/gvisor`'s `ProcTask.ProcRootNeverListsZeroTID` and
+`ProcPidStatTest.ReapedTaskNeverReportsPIDZero` (check U) timed out so now and then. 2,048 forks beside
+four threads that list `/proc`, on this container's 4 vCPUs: 2.2 to 2.4 s in each of 4 runs, against
+2.5 s, 2.6 s, 15 s and more than 70 s before the index above, and 23 s, 39 s and twice more than 70 s
+with it (native 0.2 s).
+
 **Layout.** `KernelPidTable`: a header (magic, version, size), the lock word, the last id handed
 out, 64 controlling-terminal records and 1024 process/thread records of 104 bytes each
 (`KernelPidRecord`: id, thread group, parent, process group, session, terminal, state, kind,

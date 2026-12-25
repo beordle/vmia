@@ -4363,16 +4363,16 @@ unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident) {
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {
     int count = 0;
     lock(table);
-    // Ascending order: each round takes the smallest id above the last one taken.
-    for (int32_t last = after; count < max;) {
-        int32_t next = INT32_MAX;
-        for (unsigned index = 0; index < used_slots(table->records); ++index) {
-            const KernelPidRecord *record = &table->records->records[index];
-            if (record->state == KERNEL_PID_FREE || (!threads && record->kind != KERNEL_PID_PROCESS)) continue;
-            if (record->id > last && record->id < next) next = record->id;
-        }
-        if (next == INT32_MAX) break;
-        ids[count++] = last = next;
+    const KernelPidTable *records = table->records;
+    // One pass over the live records keeps the `max` smallest ids above `after`, in ascending order.
+    // Slots are mostly in the order of their ids, so an id nearly always goes at the end.
+    for (unsigned slot = next_live_slot(records, 0); slot < KERNEL_PID_SLOTS; slot = next_live_slot(records, slot + 1)) {
+        const KernelPidRecord *record = &records->records[slot];
+        if (record->id <= after || (!threads && record->kind != KERNEL_PID_PROCESS)) continue;
+        if (count >= max && (max <= 0 || record->id > ids[max - 1])) continue;
+        int at = count < max ? count++ : max - 1;
+        while (at > 0 && ids[at - 1] > record->id) ids[at] = ids[at - 1], --at;
+        ids[at] = record->id;
     }
     unlock(table);
     return count;
