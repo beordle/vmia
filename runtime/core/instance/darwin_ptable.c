@@ -516,10 +516,16 @@ static int sandbox_pool_alloc(const KernelPidTable *records, size_t size, uint32
     return -LINUX_ENOSPC;
 }
 
+// The policy `record`'s process runs under, NULL for none. The slot number is read once.
+static const KernelDarwinSandboxPolicy *sandbox_policy_of(const KernelPidTable *records, const KernelPidRecord *record) {
+    unsigned number = kernel_ptable_darwin_peek(records, record)->sandbox;
+    return number ? &area(records)->sandbox_policies[number - 1] : NULL;
+}
+
 static int sandbox_process_target(const KernelPidTable *records, const KernelPidRecord *actor,
                                   unsigned operation, unsigned relation) {
-    if (!actor || !kernel_ptable_darwin_peek(records, actor)->sandbox) return 0;
-    const KernelDarwinSandboxPolicy *policy = &area(records)->sandbox_policies[kernel_ptable_darwin_peek(records, actor)->sandbox - 1];
+    const KernelDarwinSandboxPolicy *policy = actor ? sandbox_policy_of(records, actor) : NULL;
+    if (!policy) return 0;
     DarwinSandboxProfile profile;
     int denied = darwin_sandbox_profile_decode(sandbox_policy_bytes(records, policy), policy->size, &profile);
     if (!denied) denied = darwin_sandbox_target_decision(&profile, operation, relation);
@@ -531,7 +537,8 @@ static unsigned process_relation(const KernelPidTable *records, const KernelPidR
     if (target->id == actor->id) return DARWIN_SANDBOX_TARGET_SELF;
     if (target->id == 1) return DARWIN_SANDBOX_TARGET_INITPROC;
     if (target->parent == actor->id) return DARWIN_SANDBOX_TARGET_CHILD;
-    if (kernel_ptable_darwin_peek(records, actor)->sandbox && kernel_ptable_darwin_peek(records, target)->sandbox == kernel_ptable_darwin_peek(records, actor)->sandbox)
+    unsigned sandbox = kernel_ptable_darwin_peek(records, actor)->sandbox;
+    if (sandbox && kernel_ptable_darwin_peek(records, target)->sandbox == sandbox)
         return DARWIN_SANDBOX_TARGET_SAME_SANDBOX;
     if (target->pgid == actor->pgid) return DARWIN_SANDBOX_TARGET_PGRP;
     return DARWIN_SANDBOX_TARGET_OTHERS;
@@ -1274,8 +1281,8 @@ int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t obse
         *platform = kernel_ptable_darwin_peek(records, process)->platform_binary;
         *out_size = 0;
         result = 0;
-        if (kernel_ptable_darwin_peek(records, process)->sandbox) {
-            const KernelDarwinSandboxPolicy *policy = &area(records)->sandbox_policies[kernel_ptable_darwin_peek(records, process)->sandbox - 1];
+        const KernelDarwinSandboxPolicy *policy = sandbox_policy_of(records, process);
+        if (policy) {
             const uint8_t *stored = sandbox_policy_bytes(records, policy);
             *out_size = policy->size;
             if (out) {
@@ -1299,8 +1306,8 @@ static int process_sandbox_access_context(KernelProcessTable *table, int32_t pid
     int result = -LINUX_ESRCH;
     if (process && !process->exiting) {
         result = 0;
-        if (kernel_ptable_darwin_peek(records, process)->sandbox) {
-            const KernelDarwinSandboxPolicy *policy = &area(records)->sandbox_policies[kernel_ptable_darwin_peek(records, process)->sandbox - 1];
+        const KernelDarwinSandboxPolicy *policy = sandbox_policy_of(records, process);
+        if (policy) {
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(sandbox_policy_bytes(records, policy), policy->size, &profile);
             if (!result) {
