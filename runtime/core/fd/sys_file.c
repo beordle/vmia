@@ -3525,6 +3525,7 @@ static int64_t read_up_to(const GuestFdResource *resource, unsigned char *out, s
         int64_t result = resource->ops->pread(resource->metadata, out + done, size - done, offset + (int64_t)done);
         if (result < 0) return result;
         if (!result) break;
+        assert((size_t)result <= size - done); // a pread returns no more than it was asked for
         done += (size_t)result;
     }
     return (int64_t)done;
@@ -3659,6 +3660,7 @@ int kernel_files_read(KernelFiles *files, const char *path, size_t limit, unsign
         free(bytes);
         return error;
     }
+    assert(done <= room); // `room` bytes and one more are there
     bytes[done] = 0;
     *data = bytes;
     *size = done;
