@@ -474,7 +474,7 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   （`kernel_syscall_return`）问 `KernelPersonality.syscall_return` 写寄存器，然后才投递信号，所以处理函数的帧里就是程序该看到的。
   Linux 程序没有这张表，只多一次指针判断。重新开始被打断的调用只需要寄存器和调用号，仍是 `GuestAbi` 的两项
   （`restart_kind`、`syscall_restart`），与信号帧一起由 `kernel_darwin_abi_from` 换成 Darwin 的；以前拿 Darwin 的调用号查
-  Linux 的表。哪些调用随 `SA_RESTART` 重新开始是照 XNU 的源码列的，没有在 Mac 上对照。
+  Linux 的表。哪些调用随 `SA_RESTART` 重新开始是按对 XNU 的了解列的，只有 `connect`（不重新开始）对过源码，没有在 Mac 上对照。
 - 没有做的：Darwin 的系统调用入口还在各 worker 里判断 `kernel_darwin_active`，没有进表；macOS worker 的信号帧仍用
   `host/darwin/fixed_native.c` 自己的 `GuestAbi`；状态里的指针和锁（3.9 第 2 项的检查）没有动。
 - 没有在 Mac 上运行：macOS 的两个 worker 和 iOS 库只编译、链接过。
