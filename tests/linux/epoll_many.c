@@ -13,7 +13,10 @@
 // about 3 us, now 15 to 35 us, with few idle descriptors as with many (a mode whose cost does not
 // grow from 300 to 1050 idle descriptors; not explained yet, refactor/21-object-scope.md 5.4), so
 // it takes at least MIN_TRIES and at most TRIES, and stops once the best with many is within
-// RATIO of the best with few. A failure prints every try.
+// RATIO of the best with few, or the median within RATIO of the median: a single cheap try with few
+// (seen on the native kernel: 1.7 us once, 8 to 10 us in the other 19 tries, with few as with many)
+// moves the best but not the median, and a cost that grows with the watches moves both. A failure
+// prints every try.
 #define _GNU_SOURCE
 #include <netinet/in.h>
 #include <stdio.h>
@@ -123,6 +126,22 @@ static double measure(int tcp, int pairs, int pipes) {
     return per_round;
 }
 
+static int ascending(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// The median of column `which` of the first `count` tries.
+static double median(double tries[][2], int count, int which) {
+    double sorted[TRIES];
+    for (int i = 0; i < count; ++i) sorted[i] = tries[i][which];
+    qsort(sorted, count, sizeof *sorted, ascending);
+    return sorted[count / 2];
+}
+
+// The clock's grain: a round trip that costs less than 1 us is cheap enough.
+static int grew(double few, double many) { return many > RATIO * (few < 1 ? 1 : few); }
+
 int main(void) {
     // Each server holds about 2 * (MANY_TCP + MANY_PAIRS + MANY_PIPES) descriptors.
     struct rlimit limit;
@@ -134,7 +153,7 @@ int main(void) {
     if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < want) scale = (double)(limit.rlim_cur - 64) / (want - 64);
     int tcp = (int)(MANY_TCP * scale), pairs = (int)(MANY_PAIRS * scale), pipes = (int)(MANY_PIPES * scale);
     double few = 0, many = 0, tries[TRIES][2];
-    int try = 0;
+    int try = 0, slower = 1;
     while (try < TRIES) {
         double a = measure(FEW, FEW, FEW), b = measure(tcp, pairs, pipes);
         if (a < 0 || b < 0) {
@@ -146,13 +165,13 @@ int main(void) {
         if (try == 0 || a < few) few = a;
         if (try == 0 || b < many) many = b;
         ++try;
-        // The clock's grain: a round trip that costs less than 1 us is cheap enough.
-        if (try >= MIN_TRIES && many <= RATIO * (few < 1 ? 1 : few)) break;
+        slower = grew(few, many) && grew(median(tries, try, 0), median(tries, try, 1));
+        if (try >= MIN_TRIES && !slower) break;
     }
     if (few < 1) few = 1;
     printf("epoll_many: %.1f us per round trip with %d idle, %.1f with %d (%d tries)\n", few, 3 * FEW, many,
            tcp + pairs + pipes, try);
-    if (many > RATIO * few) {
+    if (slower) {
         printf("epoll_many: %.1f times as much with many idle descriptors\n", many / few);
         for (int i = 0; i < try; ++i) printf("epoll_many: try %d: %.1f us with few, %.1f with many\n", i, tries[i][0], tries[i][1]);
         return 1;
