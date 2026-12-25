@@ -456,6 +456,23 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 - 没有去掉的：psynch 的等待队列（语义与 futex 不同）；系统调用结果的写回在 `host/darwin/fixed_native.c` 里另有一份，
   没有用 `kernel_darwin_apply_syscall_result`。
 
+第 2、3 步已做的部分（2026-12）：
+
+- `core/personality.h` 的 `KernelPersonality` 目前只有 core 真正要问的几项：`name`、`signal_posting`（投递信号前，
+  Darwin 的 workqueue 用）、`process_forked`（同一宿主进程内 fork 出的子进程）、`thread_exit`。其余各项（`recognize`、`syscall`、`policy`……）随用到它们的步骤加，
+  不预先放空项。
+- `KernelProcess` 只有 `personality` 和 `personality_state`，`KernelTask` 只有 `personality_thread` 和
+  `cred_override`（线程级身份）。x86-64 Linux 上 `KernelProcess` 从约 1.6 MB 降到 16.5 KB；`task.h` 里的静态断言
+  不许它到 64 KiB。`task.h` 不再包含 Darwin 的头。
+- Darwin 的状态在 `core/task/darwin_state.h`：`kernel_darwin_attach` 建立，`kernel_darwin_state(process)` 取，Linux
+  进程取到 NULL。Linux worker 在第一次装入 Mach-O 时建立；macOS worker 启动时就建立，因为那里的装载、快照和
+  诊断代码不分映像种类都用它。
+- 线程状态由 `kernel_darwin_thread_attach` 建立，由 `kernel_task_release` 释放。macOS 上一个线程对象接替另一个时
+  （`darwin_guest_thread_take_over`）它是移交，不是复制。
+- 没有做的：Darwin 的系统调用入口还在各 worker 里判断 `kernel_darwin_active`，没有进表；macOS worker 的信号帧仍用
+  `host/darwin/fixed_native.c` 自己的 `GuestAbi`；状态里的指针和锁（3.9 第 2 项的检查）没有动。
+- 没有在 Mac 上运行：macOS 的两个 worker 和 iOS 库只编译、链接过。
+
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 
 | 步 | 内容 | 检查 | 依赖 |

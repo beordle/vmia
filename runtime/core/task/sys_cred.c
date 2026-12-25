@@ -15,7 +15,7 @@
 // The identity is set before the first system call and never changes after (a fork child or a
 // restore sets it before its threads run).
 const KernelCredentials *kernel_task_cred(const KernelTask *task) {
-    if (task && task->darwin.has_thread_ids) return &task->darwin.thread_cred;
+    if (task && task->cred_override) return task->cred_override;
     return task && task->has_cred ? &task->cred : kernel_cred_initial();
 }
 

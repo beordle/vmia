@@ -111,7 +111,7 @@ static void remember_opened(KernelTask *task, int fd, uint64_t address) {
     uint64_t number;
     if (describe_opened(task, fd, &number, path)) return;
     if (!path[0] && (guest_copy_string(task->process->memory, address, path, sizeof(path)) || path[0] != '/')) return;
-    struct DarwinOpenedPaths *paths = opened_paths(&task->process->darwin);
+    struct DarwinOpenedPaths *paths = opened_paths(kernel_darwin_state(task->process));
     if (paths) kernel_ino_path_table_put(&paths->table, number, path);
 }
 
@@ -127,7 +127,7 @@ int64_t darwin_fsgetpath(KernelTask *task, const DarwinHost *darwin, const uint6
     if (darwin->fsgetpath) {
         size = darwin->fsgetpath(fsid[0], fsid[1], args[3], path, capacity);
     } else {
-        struct DarwinOpenedPaths *paths = __atomic_load_n(&task->process->darwin.opened_paths, __ATOMIC_ACQUIRE);
+        struct DarwinOpenedPaths *paths = __atomic_load_n(&kernel_darwin_state(task->process)->opened_paths, __ATOMIC_ACQUIRE);
         if (paths) {
             int64_t got = kernel_ino_path_table_get(&paths->table, args[3], path, capacity);
             if (got > 0) size = got;
@@ -794,7 +794,7 @@ int darwin_has_entitlement(KernelTask *task, const char *name) {
 int darwin_user_vault(KernelTask *task, const char *path, const KernelStat *status, const char *label) {
     if (status->uid != kernel_task_cred(task)->euid || (status->file_flags & KERNEL_FILE_NOUNLINK))
         return 0;
-    const DarwinVaultLabel *pending = &task->process->darwin.pending_vault;
+    const DarwinVaultLabel *pending = &kernel_darwin_state(task->process)->pending_vault;
     if (!label && pending->name[0] && pending->owner == status->uid) {
         if (pending->dev == status->dev && pending->ino == status->ino) {
             label = pending->name;
@@ -1134,7 +1134,7 @@ static int darwin_system_volumes(KernelFiles *files, const KernelMount *root, Da
 // on the Mach ABI lock or make another thread wait for a scan in progress.
 static int darwin_auxiliary_mounts(KernelTask *task, const KernelMount *root, DarwinMountList *list) {
     KernelFiles *files = task->process->files;
-    DarwinVolumeCache *cache = &task->process->darwin.volume_cache;
+    DarwinVolumeCache *cache = &kernel_darwin_state(task->process)->volume_cache;
     if (root->ops != &kernel_overlayfs_ops || files->fs->root.mount ||
         !list->count || __atomic_exchange_n(&cache->busy, 1, __ATOMIC_ACQUIRE))
         return darwin_system_volumes(files, root, list);

@@ -12,6 +12,7 @@
 #include "core/host_sync.h"
 #include "core/task/clock.h"
 #include "core/linux_errno.h"
+#include "core/task/darwin_state.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
@@ -599,7 +600,7 @@ static void shadow_enter(LinuxGuestThread *thread, GuestContext *regs) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *st = shadow_of(thread);
-    follow_program(st->space, thread->task->process->darwin.active);
+    follow_program(st->space, kernel_darwin_active(thread->task->process));
     int err = aarch64_shadow_thread_restore(&st->arch, record, size, thread->guest_fs, &st->start_pc);
     return err ? -LINUX_EINVAL : 0;
 }

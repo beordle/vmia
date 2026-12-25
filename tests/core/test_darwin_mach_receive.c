@@ -2,6 +2,8 @@
 // the header, body and trailer have been delivered.
 #include "abi/darwin/wire.h"
 #include "check.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 static struct {
@@ -18,7 +20,7 @@ static int on_access(void *context, uint64_t address, size_t size) {
     (void)size;
     if (checking) {
         CHECK_EQ(kernel_current->locks_held, KERNEL_HELD_MM_READ);
-        CHECK(kernel_current->darwin.abi_lock_held);
+        CHECK(kernel_darwin_thread(kernel_current)->abi_lock_held);
         ++accesses;
     }
     return 0;
@@ -30,7 +32,7 @@ static int64_t receive(unsigned options, unsigned capacity) {
     int64_t rc = kernel_darwin_syscall(kernel_current, &host, -47, args, NULL, NULL, NULL).value;
     checking = 0;
     CHECK_EQ(kernel_current->locks_held, 0);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     return rc;
 }
 
@@ -43,6 +45,7 @@ int main(void) {
     process.memory = &memory;
     kernel_locks_init(&process.locks);
     task.process = &process;
+    CHECK(!kernel_darwin_attach(&process) && !kernel_darwin_thread_attach(&task, NULL));
     kernel_current = &task;
     uint64_t allocate[8] = {DARWIN_TASK_SELF, 1, (uintptr_t)&buffer};
     CHECK_EQ(kernel_darwin_syscall(&task, &host, -16, allocate, NULL, NULL, NULL).value, 0);
@@ -66,9 +69,10 @@ int main(void) {
     CHECK_EQ(buffer.body, 0x1234);
     CHECK_EQ(buffer.trailer_size, 8);
     CHECK_EQ(receive(0, sizeof(buffer)), 0x10004003); // empty port
-    kernel_darwin_reset(&process.darwin, &host, 0);
-    kernel_mutex_destroy(&process.darwin.abi_lock);
+    kernel_darwin_reset(kernel_darwin_state(&process), &host, 0);
     kernel_current = NULL;
+    kernel_task_release(&task);
+    kernel_darwin_detach(&process);
     kernel_rwlock_destroy(&process.locks.mm);
     kernel_rwlock_destroy(&process.locks.files);
     kernel_mutex_destroy(&process.locks.signals);

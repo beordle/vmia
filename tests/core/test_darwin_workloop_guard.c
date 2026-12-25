@@ -1,6 +1,8 @@
 // Workloop changes can race address space edits by other threads, even under the ABI lock.
 #include "check.h"
 #include "core/task/darwin_workqueue.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 #include <string.h>
 
@@ -57,13 +59,13 @@ static void check_return(uint64_t guard, uint64_t expected, int error, unsigned 
     memcpy(&stack[2], &change, sizeof(change));
     const uint64_t args[8] = {WORKLOOP_RETURN, (uintptr_t)&stack[2], 1};
     KernelTask *task = kernel_current;
-    task->darwin.workloop = loop;
-    task->process->darwin.workqueue.pending[0][4] = 1;
+    kernel_darwin_thread(task)->workloop = loop;
+    kernel_darwin_state(task->process)->workqueue.pending[0][4] = 1;
     DarwinThreadStart start = {0};
     accesses = 0;
     CHECK_EQ(kernel_darwin_syscall(task, &host, WORKQ_KERNRETURN, args, NULL, NULL, &start).value, 0);
     CHECK_EQ(task->locks_held, 0);
-    CHECK(!task->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(task)->abi_lock_held);
     CHECK_EQ(accesses, seen);
     CHECK_EQ(start.pc, 0x1000);
     CHECK_EQ(start.registers[5], error ? 1 : 0);
@@ -72,8 +74,8 @@ static void check_return(uint64_t guard, uint64_t expected, int error, unsigned 
         memcpy(&receipt, (void *)(uintptr_t)start.registers[3], sizeof(receipt));
         CHECK_EQ(receipt.flags, 0x4007);
         CHECK_EQ(receipt.data, error);
-        CHECK_EQ(task->darwin.receipt_error, error);
-        CHECK_EQ(task->darwin.receipt_filter, -17);
+        CHECK_EQ(kernel_darwin_thread(task)->receipt_error, error);
+        CHECK_EQ(kernel_darwin_thread(task)->receipt_filter, -17);
         if (error == 70) CHECK_EQ(receipt.ext[3], stack[0]);
     }
 }
@@ -92,30 +94,32 @@ int main(void) {
     kernel_locks_init(&process.locks);
     process.tasks = &task;
     task.process = &process;
-    task.darwin.stack_bottom = base;
-    task.darwin.pthread = base + sizeof(stack);
+    CHECK(!kernel_darwin_attach(&process) && !kernel_darwin_thread_attach(&task, NULL));
+    kernel_darwin_thread(&task)->stack_bottom = base;
+    kernel_darwin_thread(&task)->pthread = base + sizeof(stack);
     kernel_current = &task;
     check_setup(&task);
-    process.darwin.workqueue.workqueue_entry = 0x1000;
+    kernel_darwin_state(&process)->workqueue.workqueue_entry = 0x1000;
     stack[0] = 0x101;
     check_return(base, 1, 0, 3);
     check_return(base, 0, 70, 15); // Darwin ESTALE returns the observed guard.
     check_return(base + sizeof(stack), 1, 14, 14); // Genuine EFAULT still reaches the guest.
-    CHECK(task.darwin.receipt_guard.failed);
-    CHECK_EQ(task.darwin.receipt_guard.readable, 0);
-    CHECK(!task.darwin.receipt_guard.mapped);
+    CHECK(kernel_darwin_thread(&task)->receipt_guard.failed);
+    CHECK_EQ(kernel_darwin_thread(&task)->receipt_guard.readable, 0);
+    CHECK(!kernel_darwin_thread(&task)->receipt_guard.mapped);
     check_return(base + sizeof(stack) - 4, 1, 14, 14);
-    CHECK_EQ(task.darwin.receipt_guard.readable, 4);
-    CHECK(!task.darwin.receipt_guard.mapped);
+    CHECK_EQ(kernel_darwin_thread(&task)->receipt_guard.readable, 4);
+    CHECK(!kernel_darwin_thread(&task)->receipt_guard.mapped);
     memory.region_count = 2;
     check_return(base + sizeof(stack) - 4, 1, 14, 14);
-    CHECK_EQ(task.darwin.receipt_guard.readable, 4);
-    CHECK(task.darwin.receipt_guard.mapped);
+    CHECK_EQ(kernel_darwin_thread(&task)->receipt_guard.readable, 4);
+    CHECK(kernel_darwin_thread(&task)->receipt_guard.mapped);
     check_return(base, 0, 70, 15);
-    CHECK(!task.darwin.receipt_guard.failed);
-    kernel_darwin_reset(&process.darwin, &host, 0);
-    kernel_mutex_destroy(&process.darwin.abi_lock);
+    CHECK(!kernel_darwin_thread(&task)->receipt_guard.failed);
+    kernel_darwin_reset(kernel_darwin_state(&process), &host, 0);
     kernel_current = NULL;
+    kernel_task_release(&task);
+    kernel_darwin_detach(&process);
     kernel_rwlock_destroy(&process.locks.mm);
     kernel_rwlock_destroy(&process.locks.files);
     kernel_mutex_destroy(&process.locks.signals);

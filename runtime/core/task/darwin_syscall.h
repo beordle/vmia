@@ -13,6 +13,7 @@
 #include "abi/darwin/iokit.h"
 #include "abi/darwin/wire.h"
 #include "abi/darwin/sandbox.h"
+#include "abi/guest_abi.h"
 
 // A successful directory label operation precedes fchflags, which carries no label.
 typedef struct {
@@ -613,9 +614,17 @@ typedef struct {
         char name[128];
         uint64_t launched_ns;
     } xpc_launched[16];
+    // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
+    struct KernelProcess *process; // whose state this is
+    DarwinAuditInfo audit; // the guest audit session
+    uint32_t task_qos[2];  // base latency and throughput policies of the task
+    // While the process runs a Mach-O program that kernel_darwin_activate_process started,
+    // KernelProcess.abi is `abi`: the architecture's Linux one, kept in linux_abi, with Darwin's
+    // signal frame.
+    GuestAbi abi;
+    const GuestAbi *linux_abi;
 } DarwinAbiState;
 
-void kernel_darwin_abi_init(struct KernelProcess *process);
 void kernel_darwin_set_env_meta(DarwinAbiState *state, char *const *envp, size_t envc);
 void kernel_darwin_initial_session(struct KernelTask *task, int32_t session);
 void kernel_darwin_abi_lock(struct KernelProcess *process);
@@ -636,7 +645,6 @@ void kernel_darwin_apply_syscall_result(int64_t number, uint64_t first, GuestSys
                                         uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
                                         uint64_t *pc);
 // Portable XNU ARM64 signal frame push & sigreturn(184) shared by every worker.
-#include "abi/guest_abi.h"
 int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,
                                const KernelSignalDelivery *d);
 int kernel_darwin_sigreturn(struct KernelTask *task, GuestContext *regs, uint64_t ucontext_addr);
@@ -659,10 +667,10 @@ void kernel_darwin_worker_exit(struct KernelProcess *process, const DarwinHost *
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
 // The one thread of a fork's child: a new thread, with none of the forking thread's Darwin state.
-void kernel_darwin_thread_forked(DarwinAbiThread *thread);
+void kernel_darwin_thread_forked(struct KernelTask *task);
 // What the host's relay, which is no guest thread, calls core as for `process`: with the credentials
-// of one of its threads. For the time the process's ABI lock is held.
-void kernel_darwin_relay_task(struct KernelTask *holder, struct KernelProcess *process);
+// of one of its threads and `thread` as its Darwin state. For the time the process's ABI lock is held.
+void kernel_darwin_relay_task(struct KernelTask *holder, DarwinAbiThread *thread, struct KernelProcess *process);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
 void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
 void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);

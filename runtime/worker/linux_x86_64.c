@@ -116,7 +116,7 @@
 #include "../abi/guest_abi.h"
 #include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_portable_host.h"
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_workqueue.h"
 #include "host/vulkan/gpu_vk.h"
@@ -705,12 +705,12 @@ static int linux_darwin_thread_start_locked(KernelTask *parent, const DarwinThre
     child->guest.guest_fs = start->tls;
     kernel_task_clone(&child->task, parent, 1);
     int files_error = kernel_task_clone_files(&child->task, parent, KERNEL_CLONE_FILES | KERNEL_CLONE_FS);
+    if (!files_error) files_error = kernel_darwin_thread_attach(&child->task, darwin_thread);
     if (files_error) {
         kernel_task_release(&child->task);
         free(child);
         return files_error;
     }
-    if (darwin_thread) child->task.darwin = *darwin_thread;
     int32_t tid = kernel_ptable_add_thread(processes(), parent->process->pid, 0, 0);
     if (tid < 0) {
         kernel_task_release(&child->task);
@@ -1003,7 +1003,7 @@ static void linux_drop_darwin_exec(LinuxDarwinExecInfo *info) {
 static void linux_apply_darwin_exec(KernelProcess *process, LinuxDarwinExecInfo *info) {
     if (!info) return;
     if (info->active) {
-        DarwinAbiState *state = &process->darwin;
+        DarwinAbiState *state = kernel_darwin_state(process);
         memcpy(state->executable_uuid, info->uuid, sizeof(state->executable_uuid));
         memcpy(state->executable_signer, info->signer, sizeof(state->executable_signer));
         state->executable_signer_verified = info->signer_verified;
@@ -1032,17 +1032,21 @@ static int64_t write_console(const void *buffer, size_t length) {
 // before which launchd's processes start.
 static void linux_activate_program(KernelProcess *process, KernelTask *task, const LinuxProgram *program,
                                    const KernelExec *exec, LinuxDarwinExecInfo *info, int first) {
-    if (!program->darwin_macho && !process->darwin.active) { // Linux's, as before
+    if (!program->darwin_macho && !kernel_darwin_active(process)) { // Linux's, as before
         linux_drop_darwin_exec(info);
         return;
     }
-    if (process->darwin.active) {
+    if (kernel_darwin_active(process)) {
         kernel_darwin_kevent_proc_reset(process);
         kernel_darwin_workqueue_proc_reset(process);
     }
-    (void)kernel_darwin_activate_process(process, task, linux_darwin_host(), program->darwin_macho, exec->envp,
-                                         exec->envc, first ? processes() : NULL,
-                                         first ? &worker.instance.wake : NULL, first);
+    const int error = kernel_darwin_activate_process(process, task, linux_darwin_host(), program->darwin_macho,
+                                                     exec->envp, exec->envc, first ? processes() : NULL,
+                                                     first ? &worker.instance.wake : NULL, first);
+    if (error) { // the program before it is gone: there is none to go back to
+        fprintf(stderr, "vmia: cannot start a Darwin program: %s\n", strerror(-error));
+        _exit(EXIT_WORKER_FAILURE);
+    }
     linux_apply_darwin_exec(process, info);
     if (!program->darwin_macho) return;
     // A Linux process that execs a Darwin binary had its wake relay sleeping with timeout=-1
@@ -1063,14 +1067,15 @@ static struct {
 } darwin_relay;
 
 static __attribute__((noinline)) void linux_darwin_relay(KernelProcess *process) {
-    if (!process->darwin.abi_lock_ready ||
+    if (!kernel_darwin_state(process)->abi_lock_ready ||
         atomic_load_explicit(&process->freezing, memory_order_acquire)) return;
     atomic_fetch_add(&darwin_relay.running, 1);
     if (!atomic_load(&darwin_relay.closed) && kernel_darwin_needs_mach_poll(process)) {
         kernel_darwin_abi_lock(process);
         if (process->tasks) {
             KernelTask holder;
-            kernel_darwin_relay_task(&holder, process);
+            DarwinAbiThread holder_state;
+            kernel_darwin_relay_task(&holder, &holder_state, process);
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, linux_darwin_host());
             kernel_darwin_kevent_proc_ready(process);
@@ -1096,7 +1101,7 @@ static void linux_darwin_quiesce(KernelTask *task, int closed) {
 static void linux_darwin_receive(void *context) {
     KernelProcess *process = context;
     kernel_signal_relay(process);
-    if (process->darwin.active) linux_darwin_relay(process);
+    if (kernel_darwin_active(process)) linux_darwin_relay(process);
 }
 
 // Host descriptors' readiness, and a Darwin process's events, which no doorbell announces: looked for
@@ -1105,9 +1110,8 @@ static void linux_darwin_receive(void *context) {
 static int linux_darwin_service(void *context) {
     KernelProcess *process = context;
     int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
-    if (!process->darwin.active) return next_ms;
-    const int own_ms = process->darwin.abi_lock_ready ? 1 : 250;
-    return next_ms >= 0 && next_ms < own_ms ? next_ms : own_ms;
+    if (!kernel_darwin_active(process)) return next_ms;
+    return next_ms >= 0 && next_ms < 1 ? next_ms : 1;
 }
 
 // Where a Darwin program's memory goes, in an address space that holds none yet. macOS's arm64
@@ -1793,9 +1797,9 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_process_forked(task, pid, getpid(), gettid());
     atomic_store(&darwin_relay.closed, 0);
     atomic_store(&darwin_relay.running, 0); // the relay is the parent's
-    if (self->process.darwin.active) {
-        kernel_darwin_fork(&self->process.darwin);
-        kernel_darwin_thread_forked(&task->darwin);
+    if (kernel_darwin_active(&self->process)) {
+        kernel_darwin_fork(kernel_darwin_state(&self->process));
+        kernel_darwin_thread_forked(task);
     }
     // Every description the parent prepared for the child is told it is the child's, with the
     // child's pid: the forking thread's and, if it has its own, the process's, which then go.
@@ -1987,6 +1991,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     linux_memory_destroy(&self->space);
     linux_program_release(&self->current_program);
     free_snapshot_mappings(self);
+    kernel_darwin_detach(&self->process);
     free(self); // no signalfd names it now (kernel_signalfd_process_end)
 }
 
@@ -2276,7 +2281,7 @@ static int end_call(LinuxGuestThread *thread, GuestSyscall *call, GuestSyscallRe
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
-    if (__builtin_expect(task->process->darwin.active, 0)) {
+    if (__builtin_expect(kernel_darwin_active(task->process), 0)) {
         KernelTask *prev_current = kernel_current;
         kernel_current = task;
         task->regs = call->regs;
@@ -2343,7 +2348,7 @@ static void thread_failed(LinuxGuestThread *thread) { exit_thread(thread, EXIT_W
 static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const KernelGuestFault *fault) {
     atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
     KernelTask *task = &worker_thread(thread)->task;
-    if (task->process->darwin.active && regs) {
+    if (kernel_darwin_active(task->process) && regs) {
         const GuestAarch64Registers r = guest_aarch64_registers(regs);
         *r.pc = kernel_darwin_recover_pc(task, *r.pc);
         // An undefined instruction's word is in the syndrome: how one the translator lacks is found.
@@ -3940,8 +3945,6 @@ static void program_installed(WorkerProcess *self, const LinuxProgram *start) {
 static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
-    // (core/task/task.h), and a fork in a window comes here on a guest thread's dispatch stack.
     self->process.machine = LINUX_GUEST_MACHINE;
     self->process.abi = &LINUX_GUEST_ABI;
     self->process.host = linux_host_system(&host_mem, &host_task, &host_events);

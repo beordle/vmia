@@ -1,6 +1,8 @@
 // Check the mapping transaction itself, without depending on the timing of a sibling mprotect.
 #include "check.h"
 #include "core/linux_errno.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 static uint64_t words[2];
@@ -9,7 +11,7 @@ static unsigned touched, transitions;
 static int on_access(void *context, uint64_t start, size_t size) {
     (void)context;
     CHECK_EQ(kernel_current->locks_held, KERNEL_HELD_MM_READ);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     CHECK(size > 0 && size <= 8);
     if (start == (uintptr_t)&words[0]) touched |= 1;
     if (start == (uintptr_t)&words[1]) touched |= 2;
@@ -27,7 +29,7 @@ static int64_t call(int number, const uint64_t args[8]) {
     touched = 0;
     int64_t result = kernel_darwin_syscall(kernel_current, &host, number, args, NULL, NULL, NULL).value;
     CHECK_EQ(kernel_current->locks_held, 0);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     return result;
 }
 
@@ -41,6 +43,7 @@ int main(void) {
     process.memory = &memory;
     kernel_locks_init(&process.locks);
     task.process = &process;
+    CHECK(!kernel_darwin_attach(&process) && !kernel_darwin_thread_attach(&task, NULL));
     kernel_current = &task;
 
     // A signal already posted must survive an unsuccessful validation.
@@ -82,9 +85,10 @@ int main(void) {
     CHECK_EQ(call(301, lock), -LINUX_EOPNOTSUPP);
     CHECK_EQ(call(302, lock), -LINUX_EOPNOTSUPP);
 
-    kernel_darwin_reset(&process.darwin, &host, 0);
-    kernel_mutex_destroy(&process.darwin.abi_lock);
+    kernel_darwin_reset(kernel_darwin_state(&process), &host, 0);
     kernel_current = NULL;
+    kernel_task_release(&task);
+    kernel_darwin_detach(&process);
     kernel_rwlock_destroy(&process.locks.mm);
     kernel_rwlock_destroy(&process.locks.files);
     kernel_mutex_destroy(&process.locks.signals);

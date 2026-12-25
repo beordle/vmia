@@ -16,7 +16,7 @@
 #include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_portable_host.h"
 #include "host/vulkan/gpu_vk.h"
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "fixed_native.h"
@@ -390,7 +390,20 @@ int32_t darwin_guest_thread_id(const KernelTask *thread) {
     return error ? error : tid;
 }
 
+void darwin_guest_thread_take_over(DarwinGuestThread *thread, DarwinGuestThread *previous) {
+    thread->task = previous->task;
+    kernel_seccomp_retain(atomic_load(&thread->task.seccomp));
+    previous->task.personality_thread = NULL; // moved, not copied
+    previous->task.cred_override = NULL;
+    darwin_guest_thread_detach(previous);
+}
+
 void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host) {
+    // One that a clone or a snapshot made has its state; the first of a program gets it here.
+    if (!kernel_darwin_thread(&thread->task) && kernel_darwin_thread_attach(&thread->task, NULL)) {
+        fprintf(stderr, "vmia: no memory for a guest thread\n");
+        _exit(125);
+    }
     thread->host = host;
     atomic_store_explicit(&thread->kicked, 0, memory_order_relaxed);
     DarwinGuestProcess *self = owner_of(thread->task.process);
@@ -1149,8 +1162,8 @@ void darwin_guest_show_program(const KernelProgram *program) {
     const KernelCredentials *cred = kernel_cred_current();
     darwin_cfprefsd_prepare_home(self->process.files, cred->fsuid, cred->fsgid,
                                  program->darwin_macho, program->exec.envp, program->exec.envc,
-                                 self->process.darwin.home, sizeof(self->process.darwin.home));
-    kernel_darwin_set_env_meta(&self->process.darwin, program->exec.envp, program->exec.envc);
+                                 kernel_darwin_state(&self->process)->home, sizeof(kernel_darwin_state(&self->process)->home));
+    kernel_darwin_set_env_meta(kernel_darwin_state(&self->process), program->exec.envp, program->exec.envc);
     if (self == &root) kernel_program_show(&mounts.vfs, program);
     if (program->darwin_macho) {
         if (self == &root) darwin_guest_stage_dock_icon(self->process.files, program->exec.path);
@@ -1213,8 +1226,6 @@ static int install_standard_streams(void) {
 
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       int restoring) {
-    // Cleared and set in place, never built as a value: KernelProcess is over a megabyte
-    // (core/task/task.h), more than a stack it may be built on holds.
     memset(&root.process, 0, sizeof(root.process));
     root.process.machine = engine->machine;
     root.process.abi = engine->abi;
@@ -1228,7 +1239,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     task.broker = broker;
     task.engine = engine;
     kernel_locks_init(&root.process.locks);
-    kernel_darwin_abi_init(&root.process);
+    if (kernel_darwin_attach(&root.process)) return -1;
     // The worker attached its bootstrap thread before choosing the guest identity.
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
@@ -2104,7 +2115,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
 
     if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) return -LINUX_EEXIST;
-    if (current()->process.darwin.platform_code != DARWIN_PLATFORM_CODE_UNKNOWN && (args[2] & 4)) {
+    if (kernel_darwin_state(&current()->process)->platform_code != DARWIN_PLATFORM_CODE_UNKNOWN && (args[2] & 4)) {
         const ProxyFs *lower = &task.mounts[0];
         int readonly = !is_shared && !source && res && !(args[2] & 2) && darwin_file_owner(res) == lower;
         int cache_probe = 0;
@@ -2736,7 +2747,7 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
     if (mach && darwin_host_abilities()->owns_process)
         kernel_darwin_worker_exit(&root.process, mach);
     else if (mach)
-        kernel_darwin_reset(&root.process.darwin, mach, 0);
+        kernel_darwin_reset(kernel_darwin_state(&root.process), mach, 0);
 #endif
     int held_signal = signal_lock_held ||
                       (kernel_current && kernel_current->process == &root.process &&
@@ -3000,8 +3011,6 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     const KernelProcess *model = &owner_of(creator)->process;
     DarwinGuestProcess *self = calloc(1, sizeof(*self));
     if (!self) return -LINUX_ENOMEM;
-    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
-    // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = model->machine;
     self->process.abi = model->abi;
     run_on(self, owner_of(creator)->engine);
@@ -3021,9 +3030,12 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     self->sockets.memory = memory;
     self->sockets.files = &self->files;
     self->sockets.kernel_files = &self->kernel_files;
-    if (start_relay(self)) {
+    int error = kernel_darwin_attach(&self->process);
+    if (!error && start_relay(self)) error = -LINUX_EAGAIN;
+    if (error) {
+        kernel_darwin_detach(&self->process);
         free(self);
-        return -LINUX_EAGAIN;
+        return error;
     }
     pthread_mutex_lock(&threads_lock);
     self->next = root.next;
@@ -3064,7 +3076,9 @@ void darwin_guest_process_free(KernelProcess *process) {
     }
     pthread_mutex_unlock(&threads_lock);
     // A signalfd another process inherited may still name the process (core/task/signalfd.h).
-    if (!self->process.signalfds) free(self);
+    if (self->process.signalfds) return;
+    kernel_darwin_detach(&self->process);
+    free(self);
 }
 
 

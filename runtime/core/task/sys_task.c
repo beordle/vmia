@@ -261,6 +261,9 @@ void kernel_task_release(KernelTask *task) {
     kernel_call_memory_release(task);
     kernel_isa_release(task);
     linux_syscall_stats_release(task);
+    free(task->personality_thread);
+    task->personality_thread = NULL;
+    task->cred_override = NULL;
 }
 
 void kernel_task_link(KernelTask *task) {

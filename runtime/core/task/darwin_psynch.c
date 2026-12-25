@@ -75,7 +75,7 @@ typedef struct DarwinMutexWait {
 
 static void darwin_psynch_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
     if (task->record.log) record_step(task, REC_BLOCK, 0);
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     if (state->psynch_lock_ready) kernel_mutex_unlock(&state->psynch_lock);
     if (darwin && darwin->unlock_before_wait) darwin->unlock_before_wait();
 }
@@ -83,7 +83,7 @@ static void darwin_psynch_wait_unlock(KernelTask *task, const DarwinHost *darwin
 static void darwin_psynch_wait_lock(KernelTask *task, const DarwinHost *darwin) {
     if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
     if (task->record.log) record_step(task, REC_UNBLOCK, 0);
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     if (state->psynch_lock_ready) kernel_mutex_lock(&state->psynch_lock);
 }
 
@@ -94,8 +94,8 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
     if (!policy) return -LINUX_EOPNOTSUPP;
 
     if (args[0] <= PSYNCH_TOMBSTONE) return -LINUX_EINVAL;
-    DarwinMutexQueue *slots = task->process->darwin.mutexes;
-    const size_t nslots = sizeof(task->process->darwin.mutexes) / sizeof(*slots);
+    DarwinMutexQueue *slots = kernel_darwin_state(task->process)->mutexes;
+    const size_t nslots = sizeof(kernel_darwin_state(task->process)->mutexes) / sizeof(*slots);
     const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
     DarwinMutexQueue *queue = NULL, *empty = NULL;
     for (size_t k = 0; k < nslots; ++k) {
@@ -186,7 +186,7 @@ int64_t darwin_cond_wait(KernelTask *task, const DarwinHost *darwin, const uint6
         uint64_t margs[8] = {args[3], (uint32_t)args[4], (uint32_t)(args[4] >> 32), 0, args[5], 0, 0, 0};
         darwin_mutex_wait_or_drop(task, darwin, margs, 1);
     }
-    DarwinCondQueue *queue = darwin_cond_queue(&task->process->darwin, args[0]);
+    DarwinCondQueue *queue = darwin_cond_queue(kernel_darwin_state(task->process), args[0]);
     if (!queue) return -LINUX_ENOMEM;
     uint32_t cgen = (uint32_t)args[1] & MASK;
     uint32_t csgen = (uint32_t)(args[1] >> 32) & MASK;
@@ -311,7 +311,7 @@ int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
     enum { RWL_KBIT = 0x1u, RWL_EBIT = 0x2u, RWL_IBIT = 0x40u, RWL_SEQ_MASK = 0xffffff00u, RWL_INC = 0x100u };
     uint64_t address = args[0];
     if (!address) return -LINUX_EINVAL;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinRwlockQueue *queue = darwin_rwlock_queue(state, address);
     if (!queue) return -LINUX_ENOMEM;
 
@@ -409,7 +409,7 @@ int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
 
 int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int broadcast) {
     enum { INC = 0x100u, MASK = 0xffffff00u, CBIT = 0x1u, PBIT = 0x2u };
-    DarwinCondQueue *queue = darwin_cond_queue(&task->process->darwin, args[0]);
+    DarwinCondQueue *queue = darwin_cond_queue(kernel_darwin_state(task->process), args[0]);
     if (!queue) return -LINUX_ENOMEM;
     uint32_t cgen = (uint32_t)args[1] & MASK;
     uint32_t csgen = (uint32_t)(args[1] >> 32) & MASK;
@@ -476,7 +476,7 @@ int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int broadca
 
 int64_t darwin_cond_clrprepost(KernelTask *task, const uint64_t args[8]) {
     if (args[0] <= PSYNCH_TOMBSTONE) return 0;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     const size_t nslots = sizeof(state->conds) / sizeof(state->conds[0]);
     const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
     for (size_t k = 0; k < nslots; ++k) {
@@ -505,8 +505,8 @@ int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expect
     // names use both bits, so reconstruct the owner with | 3 as XNU does.
     uint32_t owner = word | 3u;
     if (owner == UINT32_MAX) return -LINUX_ESRCH;
-    DarwinAbiState *state = &task->process->darwin;
-    int lock_abi = state->abi_lock_ready && !task->darwin.abi_lock_held;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    int lock_abi = state->abi_lock_ready && !kernel_darwin_thread(task)->abi_lock_held;
     if (lock_abi) kernel_darwin_abi_lock(task->process);
     if (owner == DARWIN_THREAD_SELF) {
         // The initial thread's reserved name is materialized as a port only

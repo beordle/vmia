@@ -4880,8 +4880,6 @@ static WasmProcess *make_process(void) {
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
-    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
-    // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = GUEST_X86_64;
     self->process.dual_isa = 1;
     self->process.compat = KERNEL_COMPAT_AARCH32; // (refactor/58-aarch32.md)

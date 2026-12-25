@@ -145,7 +145,7 @@ static void darwin_kevent_wake_virtual_only(DarwinAbiState *state, int kq) {
 }
 
 static void darwin_kevent_wake_process(KernelProcess *process, int kq) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     __atomic_add_fetch(&state->kevent_epoch, 1, __ATOMIC_RELEASE);
     darwin_kevent_wake_virtual_only(state, kq);
     if (__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE) > 0) {
@@ -155,9 +155,8 @@ static void darwin_kevent_wake_process(KernelProcess *process, int kq) {
     }
 }
 
-// For the callers that hold only the state: it is always a process's own `darwin`.
 void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
-    darwin_kevent_wake_process((KernelProcess *)((uintptr_t)state - offsetof(KernelProcess, darwin)), kq);
+    darwin_kevent_wake_process(state->process, kq);
 }
 
 void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port) {
@@ -203,7 +202,7 @@ static int kevent_watch_process(KernelTask *task, uint64_t pid, uint32_t notes, 
 }
 
 static void kevent_remove(KernelProcess *process, size_t slot) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     if (state->kevents[slot].active && state->kevents[slot].filter == DARWIN_EVFILT_PROC) {
         if (state->kevent_proc_count) __atomic_sub_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
         kernel_ptable_unwatch(kernel_cred_table(process), process->pid, state->kevents[slot].process_watch);
@@ -214,7 +213,7 @@ static void kevent_remove(KernelProcess *process, size_t slot) {
 // The lifecycle relay holds the same ABI lock as the scan and waiter insertion.
 // A ready bit is only a hint. The reader checks ownership under the table lock.
 void kernel_darwin_kevent_proc_ready(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     if (!state->kevent_waiters && !__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE)) return;
     for (uint16_t cur = state->kevent_virtual_head; cur; cur = state->kevents[cur - 1].virt_next) {
         size_t s = (size_t)(cur - 1);
@@ -225,7 +224,7 @@ void kernel_darwin_kevent_proc_ready(KernelProcess *process) {
 }
 
 void kernel_darwin_kevent_proc_reset(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     for (uint16_t cur = state->kevent_virtual_head; cur;) {
         size_t s = (size_t)(cur - 1);
         cur = state->kevents[s].virt_next;
@@ -239,7 +238,7 @@ void kernel_darwin_kevent_proc_reset(KernelProcess *process) {
 // can still resolve the old descriptor, before close or dup2 changes the table.
 void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard) {
     KernelProcess *process = task->process;
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     GuestFdTable *files = kernel_process_fds(process);
     if (!files || !state->abi_lock_ready) return;
     // Fast-exit without taking the global Darwin ABI lock for the 99% of fds never involved in kqueue.
@@ -445,7 +444,7 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
         NOTE_MACH_CONTINUOUS_TIME = 0x00000080u, NOTE_MACHTIME = 0x00000100u,
     };
 
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     const int kq = (int)args[0];
     const uint64_t changelist = args[1];
     const int nchanges = (int)args[2];
@@ -914,7 +913,7 @@ static size_t darwin_poll_scan(void *context, GuestPollFd *fds, size_t count, Ke
     enum { EV_DISABLE = 0x0008, EVFILT_USER = -10 };
     DarwinPoll *poll = context;
     KernelProcess *process = poll->process;
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     size_t added = 0;
     kernel_darwin_abi_lock(process);
     if (state->kevent_virtual_count) {
@@ -949,7 +948,7 @@ static size_t darwin_poll_scan(void *context, GuestPollFd *fds, size_t count, Ke
 static void darwin_poll_disarm(void *context) {
     DarwinPoll *poll = context;
     kernel_darwin_abi_lock(poll->process);
-    kevent_unlink_wait(&poll->process->darwin, &poll->wait);
+    kevent_unlink_wait(kernel_darwin_state(poll->process), &poll->wait);
     kernel_darwin_abi_unlock(poll->process);
 }
 

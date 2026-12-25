@@ -17,6 +17,7 @@
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
 #include "core/task/clock.h"
+#include "core/task/darwin_state.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 #include "host/posix/snapshot_lazy.h"
@@ -545,7 +546,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
                     fprintf(stderr, "vmia-snap-prof: slot=%u pid=%d err=%d bytes=%llu ms=%lld regions=%zu cache_backings=%u\n",
                             slot, (int)proc->pid, err, (unsigned long long)stream.bytes, (long long)dt_ms,
                             save.memory && save.memory->memory ? save.memory->memory->region_count : 0,
-                            proc->darwin.cache_backing_count);
+                            kernel_darwin_state(proc) ? kernel_darwin_state(proc)->cache_backing_count : 0);
                 }
                 snapshot_writer_release(&writer);
                 if (!err && fflush(tmp)) err = -LINUX_EIO;

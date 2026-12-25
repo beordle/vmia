@@ -13,6 +13,7 @@
 #include "core/task/signal.h"
 #include "abi/guest_abi.h"
 #include "core/task/sys_signal.h"
+#include "core/personality.h"
 #include "core/task/vfork.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
@@ -305,11 +306,7 @@ static void tell_pidfds(Instance *instance) {
 }
 
 void kernel_task_exit(KernelTask *task) {
-    if (task->darwin.wait_blocker) {
-        kernel_blocker_destroy(task->darwin.wait_blocker);
-        free(task->darwin.wait_blocker);
-        task->darwin.wait_blocker = NULL;
-    }
+    if (task->personality_thread && task->process->personality) task->process->personality->thread_exit(task);
     if (task->record.log) record_end(task);
     kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);
@@ -861,6 +858,10 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
                               GuestFdTable *table, KernelFiles *files, uint64_t flags) {
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
+    // First: what it makes goes with the child, whatever fails later.
+    kernel_process_inherit_kind(child, parent);
+    int personality_error = parent->personality ? parent->personality->process_forked(child, parent) : 0;
+    if (personality_error) return personality_error;
     KernelFiles *parent_files = kernel_task_files(task);
     int error = 0;
     if (flags & KERNEL_CLONE_FILES) error = kernel_files_share_table(parent_files);
@@ -878,7 +879,6 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     }
     kernel_signal_inherit_actions(child, parent);
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
-    kernel_process_inherit_kind(child, parent);
     child->host = parent->host;
     child->instance = parent->instance;
     child->mn_sched = parent->mn_sched;
