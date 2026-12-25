@@ -1802,17 +1802,9 @@ typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestSyscall *cal
 // A transfer on a descriptor that found it not ready (EAGAIN, or a connect under way): the file's
 // readiness ended, which epoll's edge-triggered watches of host files count on
 // (guest_file_note_drained).
-static void note_drained(KernelTask *task, GuestMachine machine, const GuestSyscall *call) {
-    static const char *const reading[] = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg", "accept", "accept4"};
-    static const char *const writing[] = {"write", "writev", "sendto", "sendmsg", "sendmmsg", "connect"};
-    if (!table_of(task)) return;
-    const char *name = linux_syscall_name(machine, call->number, NULL);
-    int direction = -1;
-    for (size_t i = 0; direction < 0 && i < sizeof(reading) / sizeof(reading[0]); ++i)
-        if (!strcmp(name, reading[i])) direction = 0;
-    for (size_t i = 0; direction < 0 && i < sizeof(writing) / sizeof(writing[0]); ++i)
-        if (!strcmp(name, writing[i])) direction = 1;
-    if (direction < 0) return;
+static void note_drained(KernelTask *task, const GuestSyscall *call, unsigned flags) {
+    if (!(flags & (KSYS_DRAIN_READ | KSYS_DRAIN_WRITE)) || !table_of(task)) return;
+    int direction = (flags & KSYS_DRAIN_WRITE) != 0;
     // A reference: a close on another thread may let the file go meanwhile (core/fd/fd_table.h).
     GuestFileDescription *file = guest_fd_acquire(table_of(task), (int)(uint32_t)call->args[0]);
     if (!file) return;
@@ -1890,7 +1882,7 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     if (kernel_park_busy(&task->park)) kernel_park_done(task);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
-    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, machine, call);
+    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, call, info.flags);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
     // Its status is decided first: a signal that arrives while the host lets go of the process
     // ends it no more (kernel_process_group_exit).
