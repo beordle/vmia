@@ -11,6 +11,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "core/snapshot/personality.h"
 #include "core/event/waiter.h"
 #include "core/host_memory.h"
 #include "core/event/wake.h"
@@ -684,8 +685,7 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
                 }
             }
         }
-        if (restore->memory)
-            kernel_snapshot_finish_darwin_backings(inst, restore->memory->memory);
+        if (restore->personality && restore->memory) restore->personality->restored(inst, restore->memory->memory);
         kernel_snapshot_restore_release(restore);
         int error = on_leader_ready ? on_leader_ready(opaque, restore) : 0;
         if (error) {

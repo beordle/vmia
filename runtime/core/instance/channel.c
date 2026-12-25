@@ -1405,7 +1405,7 @@ void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t 
 void kernel_channels_snapshot_save(SnapshotWriter *out, const KernelChannels *channels) {
     if (!out || !channels || !channels->area) return;
     const KernelChannelArea *area = channels->area;
-    snapshot_begin(out, SNAPSHOT_DARWIN_CHANNELS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
+    snapshot_begin(out, SNAPSHOT_CHANNELS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
     snapshot_put_u64(out, area->sequence);
     uint32_t active_ch = 0;
     for (unsigned i = 0; i < KERNEL_CHANNELS; ++i)

@@ -519,6 +519,23 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 - 测试：`test_resolve` 的 `test_policy` 用一个假的人格查每类文件操作都问了、只有被拒的失败（检查 E）。套接字、共享内存、
   进程和信号的提问只经编译和原有的 `test_darwin_sandbox`，没有各自的假策略测试；真的 Seatbelt profile 要在 Mac 上跑。
 
+### 第 7 步已做的部分
+
+- `core/snapshot/personality.h` 的 `KernelSnapshotPersonality` 是一个 personality 在快照里自己的部分：进程表里
+  它的字段、它的映射、实例的共享对象、进程状态，以及它的节和区域种类的恢复。worker 把表放进
+  `KernelSnapshotSave.personality` 和 `KernelSnapshotRestore.personality`；没有表的 worker 拒绝保存非 Linux
+  程序，也拒绝恢复 29、30、31 号节和 4–7 号区域。Darwin 的表是 `kernel_darwin_snapshot`
+  （`core/task/darwin_snapshot.c`）。`core/snapshot/` 不再出现 Darwin。
+- **与 3.8 不同：文件格式没有变，Darwin 的快照也没有关掉。** 3.8 写于 Darwin 快照能用之前；macOS 上它今天能存能取，
+  所以保留。节号、区域号和其中的字节与以前相同，只有名字改了：29 `SNAPSHOT_PERSONALITY_PROCESS`、
+  30 `SNAPSHOT_CHANNELS`、31 `SNAPSHOT_PERSONALITY_OBJECTS`、区域 7 `REGION_PERSONALITY_OBJECT`。不另设 33 号节。
+- 进程表节（第 4–13 版）里交织的 Darwin 字段成了 `KernelPtablePart` 的九处。core 只知道每处空着时是多少个零字节：
+  没有 personality 的编解码时写零，读时要求是零，否则说"另一个系统的程序"。Darwin 的编解码是
+  `core/task/darwin_ptable_snapshot.c`。
+- 共享缓存可写段的比较底页：读不到底页时，全零的页现在也写进快照。以前会略去，而恢复映射的是文件的页。
+- 检查 E：`test_snapshot_process_table` 的 `check_without_codec`（两种写法字节相同；Darwin 的盐或登录名被拒），
+  `test_snapshot` 的 `check_missing_personality`、`check_cache_pieces`。在 macOS 上存取一个 Darwin 程序没有跑，只编译。
+
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 
 | 步 | 内容 | 检查 | 依赖 |

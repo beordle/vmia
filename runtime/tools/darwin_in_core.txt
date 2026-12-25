@@ -2,7 +2,7 @@
 # what tools/darwin_in_core.py counts. tools/check_layout.sh fails on more, and on fewer until the
 # line says so: counts only go down, and a file at none has no line (refactor/48-personality.md).
 core/fd/sys_file.c 2
-core/instance/channel.c 3
+core/instance/channel.c 2
 core/instance/image_table.h 6
 core/instance/instance.h 86
 core/instance/instance_local.c 23
@@ -16,12 +16,6 @@ core/instance/run_spec.h 2
 core/instance/worker_start.c 4
 core/instance/worker_start.h 1
 core/mm/guest_memory.c 2
-core/snapshot/format.h 1
-core/snapshot/preflight.c 1
-core/snapshot/session_coord.h 14
-core/snapshot/snapshot.c 112
-core/snapshot/snapshot.h 8
-core/snapshot/snapshot_process_table.c 45
 core/task/program.h 17
 core/task/sys_exec.c 1
 core/task/sys_exec.h 1

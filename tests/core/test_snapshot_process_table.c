@@ -7,6 +7,7 @@
 #include "check.h"
 #include "abi/darwin/sandbox.h"
 #include "linux_errno.h"
+#include "core/task/darwin_syscall.h"
 #include "core/fd/fd_table.h"
 #include "core/snapshot/snapshot_process_table.h"
 #include "core/instance/darwin_ptable.h"
@@ -43,7 +44,7 @@ static KernelPidTable *read_payload(const void *data, size_t size, uint32_t vers
     SnapshotReader in = {.data = data, .size = size};
     KernelPidTable *table = empty_table();
     const char *why = NULL;
-    *error = kernel_snapshot_get_process_table(&in, version, table, &why);
+    *error = kernel_snapshot_get_process_table(&in, version, table, &kernel_darwin_ptable_snapshot, &why);
     CHECK(why != NULL);
     return table;
 }
@@ -65,23 +66,23 @@ static void check_oom_adjustment(void) {
     value = 500;
     CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 0), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 53, 54, "child"), 3);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 9);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 9);
     // So does a personality: the old value back, and a query that changes nothing.
     CHECK_EQ(kernel_ptable_personality(&table, 2, 0x0020000), 0);
     CHECK_EQ(kernel_ptable_personality(&table, 2, UINT32_MAX), 0x0020000);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 10);
     // A narrowed CPU affinity needs version 10, which carries it.
     KernelPidSched sched = {.cpus = 5, .ioprio = 2 << 13 | 4, .policy = KERNEL_SCHED_RR, .priority = 9,
                             .reset_on_fork = 1, .nice = -20};
     CHECK_EQ(kernel_ptable_set_sched(&table, 2, NULL, 0, &sched, KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY |
                                                               KERNEL_SCHED_SET_NICE | KERNEL_SCHED_SET_IOPRIO), 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 10);
 
     Stream stream = {0};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -125,12 +126,12 @@ static void check_limits(void) {
     kernel_ptable_attach(&table, records, NULL, NULL);
     kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
-    CHECK(kernel_snapshot_process_table_version(records) < 13);
+    CHECK(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot) < 13);
     kernel_ptable_set_nofile(&table, 1024, 20000);
-    CHECK(kernel_snapshot_process_table_version(records) < 13);
+    CHECK(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot) < 13);
     const uint64_t files[2] = {300, 3000}, procs[2] = {77, 777};
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NOFILE_, files, NULL, 0, 1024, 20000), 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 13);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 13);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NPROC_, procs, NULL, 0, 1024, 20000), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 53, 54, "child"), 2);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 55, 56, "other"), 3);
@@ -139,7 +140,7 @@ static void check_limits(void) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -180,7 +181,7 @@ static KernelPidTable *round_trip_13(const KernelPidTable *records) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -261,8 +262,8 @@ static void check_version_1(void) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 1);
-    kernel_snapshot_put_process_table(&writer, records);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 1);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -322,7 +323,7 @@ static void check_version_1(void) {
 
     // The allocation counter is a trailing field. Older snapshots recover it from their records.
     size_t before_counter = payload.size - sizeof(uint64_t);
-    KernelPidTable *without_counter = read_payload(payload.data, before_counter, kernel_snapshot_process_table_version(records), &error);
+    KernelPidTable *without_counter = read_payload(payload.data, before_counter, kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), &error);
     CHECK_EQ(error, 0);
     CHECK_EQ(without_counter->last_identity, child.identity);
     free(without_counter);
@@ -457,7 +458,7 @@ static void check_darwin_process_state(int responsibility) {
     CHECK(!strcmp(login, child_login));
     char hostname[KERNEL_HOSTNAME_BYTES] = "localhost";
     CHECK_EQ(kernel_ptable_hostname(&table, hostname, 1), 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), responsibility ? 6 : 4);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), responsibility ? 6 : 4);
     records->flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.NonUI.plist";
     CHECK_EQ(kernel_ptable_darwin_mempath(&table, mempath, 1), 0);
@@ -472,8 +473,8 @@ static void check_darwin_process_state(int responsibility) {
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
     uint32_t version = responsibility ? 6 : 5;
-    CHECK_EQ(kernel_snapshot_process_table_version(records), version);
-    kernel_snapshot_put_process_table(&writer, records);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), version);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -506,6 +507,60 @@ static void check_darwin_process_state(int responsibility) {
     free(records);
 }
 
+static unsigned char *payload_of(const KernelPidTable *records, const KernelPtableSnapshot *codec, size_t *size) {
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records, codec);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    *size = stream.size;
+    return stream.data;
+}
+
+// A worker without the personality writes a Linux instance's table as one with it does, and takes
+// it; a table that holds something of the personality's it refuses.
+static void check_without_codec(void) {
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (records->records[i].id == 1) records->records[i].pdeath_signal = 9;
+    size_t with_size, without_size;
+    unsigned char *with = payload_of(records, &kernel_darwin_ptable_snapshot, &with_size);
+    unsigned char *without = payload_of(records, NULL, &without_size);
+    CHECK_EQ(with_size, without_size);
+    CHECK(!memcmp(with, without, with_size));
+    free(without);
+    for (int darwin = 0; darwin < 3; ++darwin) {
+        if (darwin == 1) kernel_ptable_darwin_area(records)->boot_salt[0] = 23; // of the table's
+        if (darwin == 2) {
+            kernel_ptable_darwin_area(records)->boot_salt[0] = 0;
+            char login[KERNEL_DARWIN_LOGIN_BYTES] = "root"; // of a record's
+            CHECK_EQ(kernel_ptable_darwin_login(&table, 1, login, 1), 0);
+        }
+        free(with);
+        with = payload_of(records, &kernel_darwin_ptable_snapshot, &with_size);
+        SnapshotReader reader, payload;
+        uint32_t type, flags;
+        CHECK_EQ(snapshot_reader_init(&reader, with, with_size), 0);
+        CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+        KernelPidTable *linux_table = kernel_snapshot_process_table_new(records, NULL);
+        const char *why;
+        CHECK_EQ(kernel_snapshot_get_process_table(&payload, 12, linux_table, NULL, &why), darwin ? -LINUX_ENOTSUP : 0);
+        int signals = 0;
+        for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) signals += linux_table->records[i].pdeath_signal;
+        if (!darwin) CHECK_EQ(signals, 9);
+        free(linux_table);
+    }
+    free(with);
+    free(records);
+}
+
 static void check_version_7(void) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
@@ -529,16 +584,16 @@ static void check_version_7(void) {
              -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_EINVAL);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 7);
     kernel_ptable_darwin_area(records)->sandbox_policies[0] = (KernelDarwinSandboxPolicy){.offset = 0, .size = 2, .references = 1};
     kernel_ptable_darwin_area(records)->sandbox_pool[0] = 7;
     kernel_ptable_darwin_area(records)->sandbox_pool[1] = 42;
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 7);
     SnapshotWriter writer;
     Stream stream = {0};
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -631,12 +686,12 @@ static void check_version_8(void) {
     CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 1, other, 27), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 700, 701, NULL), 3);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 3, 501, file), -LINUX_EPERM);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 8);
+    CHECK_EQ(kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), 8);
     SnapshotWriter writer;
     Stream stream = {0};
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -702,7 +757,7 @@ static void check_group_lists(void) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    kernel_snapshot_put_process_table(&writer, records);
+    kernel_snapshot_put_process_table(&writer, records, &kernel_darwin_ptable_snapshot);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
@@ -712,7 +767,7 @@ static void check_group_lists(void) {
     CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
     int error;
     KernelPidTable *restored_records = read_payload(payload.data, payload.size,
-                                                    kernel_snapshot_process_table_version(records), &error);
+                                                    kernel_snapshot_process_table_version(records, &kernel_darwin_ptable_snapshot), &error);
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, restored_records, NULL, NULL);
@@ -728,6 +783,7 @@ static void check_group_lists(void) {
 
 int main(void) {
     check_version_8();
+    check_without_codec();
     check_version_7();
     check_darwin_process_state(0);
     check_darwin_process_state(1);

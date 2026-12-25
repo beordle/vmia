@@ -88,12 +88,12 @@ enum {
     // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
     // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
     SNAPSHOT_DEVICE = 28,
-    // Per-process Darwin ABI state (Mach ports, workqueue, HID queues, per-thread Darwin state).
-    SNAPSHOT_DARWIN_PROCESS = 29,
-    // Session-level Darwin/instance KernelChannels state (open channels, holders, queued slots/payloads).
-    SNAPSHOT_DARWIN_CHANNELS = 30,
-    // Session-level Darwin shared memory & IOSurface backings (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE).
-    SNAPSHOT_DARWIN_BACKINGS = 31,
+    // What a personality keeps for a process (core/snapshot/personality.h).
+    SNAPSHOT_PERSONALITY_PROCESS = 29,
+    // Session-level KernelChannels state (open channels, holders, queued slots/payloads).
+    SNAPSHOT_CHANNELS = 30,
+    // Session-level: the shared objects of a personality that mappings and its own state name.
+    SNAPSHOT_PERSONALITY_OBJECTS = 31,
     // Required, even for cold pages. u64 guest address, byte offset in pinned root, length.
     SNAPSHOT_PACK_PAGES = 32,
     // Optional: where the content of the mount before it can be had again (KernelFsSnapshot.source):
@@ -269,7 +269,6 @@ int kernel_snapshot_session_restore(const struct SnapshotSource *source,
                                     char *err_msg, size_t err_cap);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
-void kernel_snapshot_finish_darwin_backings(struct Instance *inst, struct GuestMemory *memory);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
@@ -412,7 +411,7 @@ void snapshot_heat_static_add(SnapshotStaticHeat *heat, uint64_t address, uint64
 
 typedef struct KernelSnapshotSave {
     KernelProcess *process;
-    const struct DarwinSnapshotOps *darwin; // optional guest ABI extension
+    const struct KernelSnapshotPersonality *personality; // what it saves of its own (personality.h), or NULL
     KernelFiles *files;
     const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
     uint64_t brk_start, brk;    // the heap (core/mm/mm.h's mm_brk)
@@ -504,7 +503,7 @@ struct KernelSnapshotRestore {
     // instance, memory), with nothing mapped, no thread and no descriptor; and its mount table,
     // which the restore checks against the snapshot's.
     KernelProcess *process;
-    const struct DarwinSnapshotOps *darwin; // optional guest ABI extension
+    const struct KernelSnapshotPersonality *personality; // what it saves of its own (personality.h), or NULL
     KernelFiles *files;
     const MmSpace *memory;
     struct KernelProcFs *proc;           // optional

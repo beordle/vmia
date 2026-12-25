@@ -687,16 +687,8 @@ int kernel_darwin_receive_message(struct KernelTask *task, const DarwinHost *dar
 int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
-// Only workers linking abi-darwin install this table. Keep the shared snapshot
-// codec independent of Mach system calls and dyld cache implementations.
-typedef struct DarwinSnapshotOps {
-    void (*save)(struct SnapshotWriter *, const struct KernelProcess *);
-    int (*restore)(struct SnapshotReader *, unsigned, struct KernelProcess *, struct KernelTask *const *, size_t);
-    int (*rebase_page)(unsigned char *, size_t, uint32_t, const unsigned char *, size_t,
-                       uint64_t, uintptr_t, uint64_t, DarwinCacheSign);
-    int (*rebase_pages)(DarwinCachePageAt, void *, size_t, const unsigned char *, size_t,
-                        uint64_t, uintptr_t, uint64_t, DarwinCacheSign);
-} DarwinSnapshotOps;
+extern const struct KernelPtableSnapshot kernel_darwin_ptable_snapshot; // core/task/darwin_ptable_snapshot.c
+extern const struct KernelSnapshotPersonality kernel_darwin_snapshot; // core/snapshot/personality.h
 
 void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
 int kernel_darwin_snapshot_restore(struct SnapshotReader *in, unsigned version, struct KernelProcess *process,

@@ -517,6 +517,7 @@ core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_policy.c
 core/task/darwin_program.c
+core/task/darwin_ptable_snapshot.c
 core/task/darwin_snapshot.c
 core/task/darwin_socket.c
 core/task/darwin_spawn.c
@@ -1461,6 +1462,7 @@ core/task/darwin_iokit.c
 core/task/darwin_kqueue.c
 core/task/darwin_mach.c
 core/task/darwin_psynch.c
+core/task/darwin_ptable_snapshot.c
 core/task/darwin_snapshot.c
 core/task/darwin_socket.c
 core/task/darwin_spawn.c

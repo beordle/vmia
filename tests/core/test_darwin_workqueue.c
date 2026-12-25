@@ -40,7 +40,7 @@ static void check_snapshot(KernelProcess *process, unsigned version) {
     uint32_t type = 0, flags = 0;
     CHECK_EQ(snapshot_reader_init(&reader, image.bytes, image.size), 0);
     CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
-    CHECK_EQ(type, SNAPSHOT_DARWIN_PROCESS);
+    CHECK_EQ(type, SNAPSHOT_PERSONALITY_PROCESS);
     CHECK_EQ(flags >> 16, version);
     KernelProcess *copy = calloc(1, sizeof(*copy));
     CHECK(copy != NULL);
