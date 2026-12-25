@@ -8,6 +8,7 @@
 #include "core/event/waiter.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -861,7 +862,7 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     memcpy(&req, buf, sizeof(req));
     uint32_t seq = req.nlmsg_seq;
     int hide_link_address = req.nlmsg_type == RTM_GETLINK &&
-                            kernel_cred_darwin_system_info(kernel_current, "net.link.addr");
+                            kernel_policy_operation(KERNEL_POLICY_LINK_ADDRESS);
 
     table_lock(nl);
     bind_locked(nl);

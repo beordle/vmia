@@ -78,11 +78,6 @@ uint32_t kernel_cred_canonical_id(const KernelTask *task, KernelIdType type, uin
     return translate_id(task, type, id, 0);
 }
 
-int kernel_cred_darwin_system_info(const KernelTask *task, const char *type) {
-    if (!task || !task->process) return 0;
-    return kernel_ptable_darwin_sandbox_info(kernel_cred_table(task->process), task->process->pid, type);
-}
-
 static void put(KernelTask *task, const KernelCredentials *cred, int change) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (table && task->tid > 0)

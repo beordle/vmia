@@ -594,7 +594,7 @@ static void check_version_8(void) {
              "/users/test/library/containers/com.example.app/data"), -LINUX_EPERM);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501,
              "/Users/test/Library/Containers/com.example.app/Data2"), 0);
-    CHECK_EQ(kernel_ptable_darwin_sandbox_path(&table, 1, KERNEL_DARWIN_SANDBOX_UNLINK,
+    CHECK_EQ(kernel_ptable_darwin_sandbox_path(&table, 1, KERNEL_POLICY_UNLINK,
              "/Users/test/Library/Containers/com.example.app", NULL), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
     kernel_ptable_finish_darwin_exec(&table, 2, 0, NULL, 0, NULL, 0, NULL, "com.apple.secinitd", NULL, 0, 0);

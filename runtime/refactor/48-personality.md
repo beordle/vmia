@@ -504,6 +504,21 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   Linux 程序在 Darwin 策略下跑的一半也去掉了；其中"策略装上之前就有的套接字按接收规则走"还没有 Darwin 版本的测试。
 - 没有在 Mac 上运行：macOS 的 worker 只编译、链接过，改过的 smoke 脚本只查过语法。
 
+第 6 步已做的部分（2026-12）：
+
+- `core/policy.h`（问的函数在 `core/task/policy.h`）：core 用自己的说法问（文件、套接字、共享内存、进程、信号、exec、几项单独的操作），
+  `KernelPersonality.policy` 答，答案是 0（放行）、正数（拒绝）或负的 errno（没能判断），由系统调用自己变成 errno。
+  没有策略的进程只多一次指针判断，不进进程表。Darwin 的回答在 `core/task/darwin_policy.c`，把每个问题换成 Sandbox
+  自己的操作。`core/fd`、`core/net`、`core/fs`、`core/syscall.c`、`core/sys_misc.c`、`sys_cred.c`、`sys_process.c`
+  不再提 Darwin，`darwin_in_core.txt` 因此少了 19 个文件；`sys_file.c` 剩的两处是一个扩展属性的名字。
+- 会不会放行只看调用者自己的人格：Linux 的程序不再经 Darwin 的策略。这要靠第 5 步（一个实例只跑一种程序），否则换成
+  另一种程序就离开了策略。
+- `abi/darwin/sandbox.c` 移到了 `darwin_ptable.c` 所在的节。
+- 与 3.6 不同：按名字的共享内存对象（`KERNEL_BUILTIN_SHM_OBJECTS`）还是每个挂载计划里的一个标志，因为它不挂在路径树上，
+  也不占东西：第一个 `shm_open` 才由 Darwin 建它的表。改的只是名字，tmpfs 不知道谁在用它。
+- 测试：`test_resolve` 的 `test_policy` 用一个假的人格查每类文件操作都问了、只有被拒的失败（检查 E）。套接字、共享内存、
+  进程和信号的提问只经编译和原有的 `test_darwin_sandbox`，没有各自的假策略测试；真的 Seatbelt profile 要在 Mac 上跑。
+
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 
 | 步 | 内容 | 检查 | 依赖 |

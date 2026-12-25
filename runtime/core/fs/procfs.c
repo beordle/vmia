@@ -3,7 +3,6 @@
 #include "core/fs/mount_space.h"
 #include "core/sys_misc.h"
 #include "kernfs.h"
-#include "abi/darwin/sandbox.h"
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
@@ -26,6 +25,7 @@
 #include "core/net/socket.h"
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
+#include "core/task/policy.h"
 #include "core/task/ptrace.h"
 #include "core/task/clock.h"
 #include "core/task/remote.h"
@@ -1274,11 +1274,6 @@ static int32_t leading_id(const char *text, const char **rest) {
     return (int32_t)value;
 }
 
-static int process_info_access(const KernelProcFs *fs, int32_t target) {
-    return kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), target,
-                                           DARWIN_SANDBOX_PROCESS_PIDINFO);
-}
-
 // hidepid= and gid= (refactor/15-credentials.md, section 30): what the caller may do with process
 // or thread `view` in a procfs of `options`, as Linux's has_pid_permissions decides it for
 // proc_pid_lookup, pid_getattr and proc_pid_permission. `inside`: a path in its directory, or the
@@ -1335,14 +1330,14 @@ static int process_target(const KernelProcFs *fs, uint64_t options, const char *
         }
     }
     int error = hidepid_check(fs, options, &target->view, target->thread_dir, *target->sub || !getattr);
-    if (!error) error = process_info_access(fs, pid);
+    if (!error) error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_INFO));
     if (error) return error;
     if (!strncmp(target->sub, "fd/", 3) || !strncmp(target->sub, "fdinfo/", 7)) {
-        error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+        error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_FILES));
         if (error) return error;
     }
     if (!strcmp(target->sub, "stat")) {
-        error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_RUSAGE);
+        error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_USAGE));
         if (error) return error;
     }
     target->own = pid == own;
@@ -2148,7 +2143,7 @@ static int root_entries(const KernelProcFs *fs, uint64_t options, KernelDirEntry
     KernelProcessTable *table = process_table(fs);
     int32_t own = (int32_t)pid_of(fs);
     if (!table) return list_numbers(entries, count, &own, 1);
-    if (kernel_ptable_darwin_proc_access(table, own, 0, DARWIN_SANDBOX_PROCESS_LISTPIDS)) return 0;
+    if (kernel_policy_process(0, KERNEL_POLICY_PROCESS_LIST)) return 0;
     int32_t *ids = malloc(KERNEL_PID_SLOTS * sizeof(*ids));
     if (!ids) return -LINUX_ENOMEM;
     int found = kernel_ptable_list(table, 0, 0, ids, KERNEL_PID_SLOTS);
@@ -2920,11 +2915,10 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
         int error = hidepid_of(fs, options, pid);
-        if (!error) error = process_info_access(fs, pid);
+        if (!error) error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_INFO));
         if (error) return error;
         if (*relative) {
-            error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
-                                                   DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+            error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_FILES));
             if (error) return error;
         }
         uint32_t uid = 0, gid = 0;
@@ -3259,11 +3253,10 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
         int error = hidepid_of(fs, options, pid);
-        if (!error) error = process_info_access(fs, pid);
+        if (!error) error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_INFO));
         if (error) return error;
         if (*relative) {
-            error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
-                                                   DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+            error = kernel_policy_errno(kernel_policy_process(pid, KERNEL_POLICY_PROCESS_FILES));
             if (error) return error;
         }
         *out = (KernelStat){.blksize = 4096};

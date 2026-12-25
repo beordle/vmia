@@ -416,7 +416,7 @@ static int darwin_access_extended(KernelTask *task, const GuestMemory *memory, c
             denied = LINUX_EACCES;
         if (!denied && have_canon && (want_r || want_w)) {
             const DarwinSandboxFile sfile = {.path = canonical, .mount_path = mnt_prefix, .mode = st.mode};
-            uint32_t op = want_w ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
+            uint32_t op = want_w ? KERNEL_POLICY_WRITE_DATA : KERNEL_POLICY_READ_DATA;
             int sb = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid, op, &sfile);
             if (sb > 0) denied = LINUX_EPERM;
             else if (sb < 0) denied = -sb;
@@ -975,6 +975,7 @@ const KernelPersonality kernel_darwin_personality = {
     .process_forked = darwin_process_forked,
     .signal_posting = darwin_signal_posting,
     .thread_exit = darwin_thread_exit,
+    .policy = &kernel_darwin_policy,
 };
 
 int kernel_darwin_attach(KernelProcess *process) {

@@ -318,7 +318,7 @@ static int darwin_check_storage_scope(void *context, const char *path, const cha
     const KernelProcess *process = task->process;
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path, .mode = 0040000};
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(process), process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &file);
+                                                  KERNEL_POLICY_WRITE_XATTR, &file);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
@@ -494,7 +494,7 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     int is_app_group = !strcmp(name, "com.apple.sandbox.application-group");
     if (!(is_app_group && darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority"))) {
         const DarwinSandboxFile file = {.path = canonical, .mount_path = mount_path, .mode = 0040000};
-        unsigned sbx_op = writable ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
+        unsigned sbx_op = writable ? KERNEL_POLICY_WRITE_DATA : KERNEL_POLICY_READ_DATA;
         int access = kernel_ptable_darwin_sandbox_file(table, pid, sbx_op, &file);
         if (access) return access < 0 ? access : -LINUX_EPERM;
     }

@@ -47,8 +47,8 @@ void guest_socket_receive_control(const GuestSockets *sockets, GuestSocketMessag
                                   SocketReceiveTimestamp timestamp, int32_t inq);
 
 // A NULL path denotes an endpoint with no filesystem name.
-int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
-int guest_socket_sandbox_inbound(void);
+int guest_socket_policy_address(int bind, const struct KernelPath *path);
+int guest_socket_policy_inbound(void);
 
 // Linux SOL_SOCKET queries for the open socket's domain and protocol.
 int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,

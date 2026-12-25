@@ -1,4 +1,5 @@
 #include "abi/guest_abi.h"
+#include "core/task/policy.h"
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
@@ -551,9 +552,10 @@ int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_
 // ---- Signals ------------------------------------------------------------------------------------
 
 // May `sender` signal `target` (kill(2)'s check_kill_permission)? Its own process always.
-int kernel_process_may_signal(const KernelTask *sender, KernelProcessTable *table, int32_t session,
+int kernel_process_may_signal(const KernelTask *sender, int32_t session,
                               const KernelSignalTarget *target, int signal) {
-    int error = kernel_ptable_darwin_sandbox_signal(table, sender->process->pid, target);
+    const KernelPolicy *policy = kernel_policy_of(sender->process);
+    int error = policy ? policy->signal(sender->process, target) : 0;
     if (error) return error;
     if (target->tgid == sender->process->pid) return 0;
     return kernel_cred_may_signal(kernel_task_cred(sender), target->uid, target->suid, signal,
@@ -598,7 +600,7 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         if (!target) return -LINUX_ESRCH;
         KernelSignalTarget thread;
         int error = kernel_ptable_thread_target(table, group, target, &thread);
-        if (!error) error = kernel_process_may_signal(sender, table, session, &thread, signal);
+        if (!error) error = kernel_process_may_signal(sender, session, &thread, signal);
         if (error) return error;
         if (!kernel_ptable_init_signal_allowed(table, sender->process->pid, thread.tgid, signal)) return 0;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
@@ -622,7 +624,7 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
     for (int index = 0; index < count; ++index) {
         // A group or everyone: those the sender may not signal are left out, and EPERM only when
         // that is all of them.
-        int64_t error = kernel_process_may_signal(sender, table, session, &targets[index], signal);
+        int64_t error = kernel_process_may_signal(sender, session, &targets[index], signal);
         if (!error && !targets[index].zombie && targets[index].host &&
             kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal))
             error = kernel_process_queue_signal(table, sender, &targets[index], 0, info);

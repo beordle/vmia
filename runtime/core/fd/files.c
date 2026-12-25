@@ -7,6 +7,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/task.h"
@@ -1264,9 +1265,8 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         if (!error && results.links) *results.links = at->walk.links;
     }
     // All components, including symlinks and dirfd-relative names, now have a guest path.
-    if (!error && task && task->process)
-        error = kernel_ptable_darwin_container_access(kernel_cred_table(task->process), task->process->pid,
-                                                      kernel_task_cred(task)->euid, at->absolute);
+    const KernelPolicy *policy = task ? kernel_policy_of(task->process) : NULL;
+    if (!error && policy) error = policy->walk(task->process, kernel_task_cred(task)->euid, at->absolute);
     if (!error && at->tree_miss) error = -LINUX_ENOENT;
     if (!error && results.absolute) {
         if (at->absolute_length >= results.capacity) error = -LINUX_ENAMETOOLONG;
@@ -1817,7 +1817,7 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     if (share) {
         ++files->fs->refs;
         *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs,
-                               .darwin_shm = files->darwin_shm, .block = files->block};
+                               .shm_objects = files->shm_objects, .block = files->block};
         if (table == files->table && files->table_share) {
             child->table_share = files->table_share;
             atomic_fetch_add(&child->table_share->refs, 1);
@@ -1831,7 +1831,7 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
         child->table_share = files->table_share;
         atomic_fetch_add(&child->table_share->refs, 1);
     }
-    child->darwin_shm = files->darwin_shm;
+    child->shm_objects = files->shm_objects;
     KernelFsContext *copy = child->fs;
     copy->umask = source->umask;
     copy->mount_instance = source->mount_instance;

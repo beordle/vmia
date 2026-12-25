@@ -102,7 +102,7 @@ typedef struct {
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
-    uint8_t shm_allocated;   // a Darwin shared memory object has been sized, even if its size is zero
+    uint8_t shm_allocated;   // a shared memory object (KERNEL_TMPFS_SHM_OBJECTS) has been sized, even if its size is zero
     uint8_t sysv;            // a System V shared memory segment's (a memfd too; its label "SYSV%08x")
     uint8_t mapped;          // it has been mapped: its object holds what it grows by (tmpfs.c, resize)
     uint8_t holes;           // its object may not hold some page below its size: ask the host (tmpfs.c, run_at)
@@ -284,10 +284,10 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const struct GuestM
                             uint32_t request, uint64_t argument);
 int kernel_ashmem_open(struct Instance *instance, unsigned flags, KernelOpened *out);
 int kernel_tmpfs_is_memfd(const GuestFdResource *resource);
-#define KERNEL_TMPFS_DARWIN_SHM "Darwin POSIX shm"
-int kernel_tmpfs_darwin_shm_open(KernelTmpFs *fs, GuestFdTable *files, const char *name, uint64_t flags, uint32_t mode);
-int kernel_tmpfs_darwin_shm_unlink(KernelTmpFs *fs, const char *name);
-int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource);
+#define KERNEL_TMPFS_SHM_OBJECTS "POSIX shm objects"
+int kernel_tmpfs_shm_open(KernelTmpFs *fs, GuestFdTable *files, const char *name, uint64_t flags, uint32_t mode);
+int kernel_tmpfs_shm_unlink(KernelTmpFs *fs, const char *name);
+int kernel_tmpfs_is_shm_object(const GuestFdResource *resource);
 // An unnamed, sealed regular file of the instance's tmpfs that holds `size` bytes of `text`, open
 // with status flags `flags` (read-only, say: the bytes are in it already) at `offset`, whose open
 // description is the instance's at once (*id): the text of a generated file another process reads

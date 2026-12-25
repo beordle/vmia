@@ -468,7 +468,7 @@ static int64_t map_resource(WindowsImage *image, const GuestFdResource *file, co
                             GuestMapping mapping) {
     MmFileMap call = {image, map_memfd, mapping};
     if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, mm_map_backing, &call);
-    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_shm_object(file))
         return kernel_tmpfs_object_map(file, args, mm_map_backing, &call);
     const void *bytes;
     size_t size;
