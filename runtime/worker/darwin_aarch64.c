@@ -42,6 +42,7 @@
 #include "host/posix/errno_map.h"
 #include "host/darwin/snapshot_gate.h"
 #include "wasm32_guest.h"
+#include "personality/darwin/ptable.h"
 
 #include <errno.h>
 #include <fcntl.h>

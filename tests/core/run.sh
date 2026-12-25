@@ -52,20 +52,39 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 # (tools/objects.sh); the tests then run one by one.
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-# Every file of core/ and abi/, on purpose not a target's: all of them must build.
-# And the archive and fetch sections (core/util/archive.h, core/fetch/fetch.h), whose zstd and
-# Mbed TLS lie outside core/, with Linux's part of fetching and the GLES test backend.
-sources="$({ find "$runtime/core" "$runtime/personality" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
+# Two libraries: core/ alone, and the Darwin personality over it, which only the tests that include it
+# link (refactor/48-personality.md, section 3.10). Every file of core/ and abi/, on purpose not a
+# target's: all of them must build. And the archive and fetch sections (core/util/archive.h,
+# core/fetch/fetch.h), whose zstd and Mbed TLS lie outside core/, with Linux's part of fetching and the
+# GLES test backend.
+paths() { grep . | LC_ALL=C sort -u | tr '\n' ' '; }
+core_sources=$(find "$runtime/core" "$runtime/abi" -type f -name '*.c' ! -path '*/abi/darwin/*' | paths)
+host_sources=$(runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n' |
+    grep -v "^$runtime/core/" | paths)
+darwin_sources=$(find "$runtime/personality/darwin" "$runtime/abi/darwin" -type f -name '*.c' | paths)
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-if ! objects=$(objects_compile "$out/obj" $cc "$@" -- $sources); then
-    # shellcheck disable=SC2086
-    objects_failed "$out/obj" $sources
+if ! core_objects=$(objects_compile "$out/obj" $cc "$@" -- $core_sources) ||
+    ! host_objects=$(objects_compile "$out/obj" $cc "$@" -- $host_sources) ||
+    ! darwin_objects=$(objects_compile "$out/obj" $cc "$@" -- $darwin_sources); then
+    objects_failed "$out/obj" $core_sources $host_sources $darwin_sources
     printf 'core unit tests: the library does not build\n'
     exit 1
 fi
 rm -f "$out/libcore.a"
 # shellcheck disable=SC2086
-ar rcs "$out/libcore.a" $objects
+ar rcs "$out/libcore.a" $core_objects $host_objects
+# shellcheck disable=SC2086
+ar rcs "$out/libdarwin.a" $darwin_objects
+# A test links only what it uses of core/: that none of it needs the personality is asked here.
+# shellcheck disable=SC2086
+nm -g $darwin_objects | awk 'NF == 3 { print $3 }' | LC_ALL=C sort -u >"$out/darwin.symbols"
+# shellcheck disable=SC2086
+nm -u $core_objects | awk 'NF == 2 { print $2 }' | LC_ALL=C sort -u >"$out/core.undefined"
+needed=$(LC_ALL=C comm -12 "$out/darwin.symbols" "$out/core.undefined" | tr '\n' ' ')
+if [ -n "$needed" ]; then
+    printf 'core unit tests: core/ or abi/ needs the Darwin personality for: %s\n' "$needed"
+    exit 1
+fi
 
 # shellcheck disable=SC2086
 objects_compile "$out/tests" $cc "$@" -- $tests >/dev/null || :
@@ -84,8 +103,10 @@ for test in $tests; do
             links=${links#* }
             running=$((running - 1))
         fi
+        personality=
+        if grep -q '^#include "\(personality\|abi\)/darwin/' "$test"; then personality=$out/libdarwin.a; fi
         # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
-        { $cc ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        { $cc ${CFLAGS:-} "$object" $personality "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
         links="$links$! "
         running=$((running + 1))
     else

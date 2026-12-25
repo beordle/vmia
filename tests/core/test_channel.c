@@ -536,7 +536,7 @@ static void check_object_attachments(void) {
     int32_t sender = table.self;
     int32_t receiver = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
     uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
-    const KernelObjectKey key = {.kind = KERNEL_OBJECT_DARWIN_SURFACE, .key = {17, 65536}};
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_BACKED_SURFACE, .key = {17, 65536}};
     KernelObjectId surface = {0};
     CHECK_EQ(kernel_object_get(&objects, &key, &surface), 0);
 
@@ -548,7 +548,7 @@ static void check_object_attachments(void) {
     CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
     CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
     kernel_object_put(&objects, surface);
-    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+    CHECK_EQ(kernel_object_take_retired_backing(&objects), 0);
 
     char received[sizeof("surface")];
     KernelChannelObjects receipt;
@@ -561,10 +561,10 @@ static void check_object_attachments(void) {
     CHECK(kernel_object_same(receipt.ids[0], surface));
     CHECK(!strcmp(received, "surface"));
     kernel_channel_process_gone(&channels, receiver, getpid()); // discard the second queued reference
-    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+    CHECK_EQ(kernel_object_take_retired_backing(&objects), 0);
     kernel_objects_process_gone(&objects, receiver); // discard the first, already received reference
-    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), key.key[0]);
-    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+    CHECK_EQ(kernel_object_take_retired_backing(&objects), key.key[0]);
+    CHECK_EQ(kernel_object_take_retired_backing(&objects), 0);
 
     table.self = sender;
     channels.objects = NULL;

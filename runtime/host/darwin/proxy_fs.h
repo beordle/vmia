@@ -16,6 +16,7 @@
 #include "../../core/fs/indexfs.h"
 #include "../../core/fs/mount_plan.h"
 #include "../../core/snapshot/http_source.h"
+#include "personality/darwin/program.h"
 
 struct Instance;
 

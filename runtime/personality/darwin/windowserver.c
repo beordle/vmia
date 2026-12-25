@@ -577,8 +577,8 @@ static uint32_t ws_alloc_shmem_port(KernelTask *task, uint64_t size) {
     KernelObjectKey key = {0};
     KernelObjectId object = {0};
     if (!error)
-        error = kernel_instance_register_darwin_backing(
-            instance, KERNEL_OBJECT_DARWIN_MEMORY, handle, size, &key, &object);
+        error = kernel_instance_register_backing(
+            instance, KERNEL_OBJECT_BACKED_MEMORY, handle, size, &key, &object);
     host_memory_close(handle);
     if (error) return 0;
     uint32_t name = darwin_receive_port(kernel_darwin_state(task->process), 0, 0, 0);

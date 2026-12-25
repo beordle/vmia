@@ -32,16 +32,21 @@ typedef struct {
     KernelTask task;
 } TestInstance;
 
-static inline void test_instance_start(TestInstance *test, int32_t pid) {
-    static KernelInstanceShared shared; // one instance per test program
+// In `shared`, zeroed memory of the test's.
+static inline void test_instance_start_in(TestInstance *test, KernelInstanceShared *shared, int32_t pid) {
     // kernel_local_instance_init takes the local state zeroed (core/instance/instance.h, "Zeroed is
     // empty"): a TestInstance on the stack is not.
     memset(test, 0, sizeof(*test));
-    CHECK_EQ(kernel_local_instance_init(&test->local, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&test->local, shared, 1, NULL, NULL, NULL), 0);
     test->local.processes.self = pid;
     test->process = (KernelProcess){.pid = pid, .instance = &test->local.instance};
     test->task = (KernelTask){.process = &test->process, .tid = pid};
     kernel_current = &test->task;
+}
+
+static inline void test_instance_start(TestInstance *test, int32_t pid) {
+    static KernelInstanceShared shared; // one instance per test program
+    test_instance_start_in(test, &shared, pid);
 }
 
 #endif

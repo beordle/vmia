@@ -19,6 +19,7 @@
 #include "host/darwin/guest_futex.h"
 #include "host/darwin/host_abilities.h"
 #include "host/darwin/process.h"
+#include "personality/darwin/program.h"
 #include "worker/cross_elf.h"
 
 #include <errno.h>
@@ -493,7 +494,7 @@ static const HostTask cross_task = {
 // ---- Programs -----------------------------------------------------------------------------------------
 
 static const char *check_program(const KernelProgram *program) {
-    if (program->darwin_macho) return "a Mach-O program, in a process that started a 32-bit ARM one";
+    if (kernel_darwin_program(program)) return "a Mach-O program, in a process that started a 32-bit ARM one";
     if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
         return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
     return NULL;

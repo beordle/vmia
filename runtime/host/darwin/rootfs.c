@@ -19,6 +19,7 @@
 #include <sys/attr.h>
 #include <sys/mman.h>
 #include "core/fd/owner.h"
+#include "personality/darwin/program.h"
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>

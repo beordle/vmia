@@ -24,6 +24,7 @@
 #include "personality/darwin/surface.h"
 #include "personality/darwin/workqueue.h"
 #include "personality/darwin/xpc.h"
+#include "personality/darwin/shared.h"
 #include "core/linux_errno.h"
 #include "core/event/epoll.h"
 #include "core/event/waiter.h"
@@ -1987,7 +1988,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.number = 34;
         break;
     case 142: { // gethostuuid
-        const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+        const KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
         const KernelDarwinIdentity *id = darwin_device_identity(dev);
         result.value = guest_copy_out(memory, args[0], id->platform, sizeof(id->platform)) ? -LINUX_EFAULT : 0;
         break;
@@ -2760,7 +2761,7 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
         state->channel_notify_armed = state->channel_writable_armed = 0;
     }
     kernel_darwin_surface_forget(state, 1);
-    kernel_instance_reap_darwin_backings(state->memory_instance);
+    kernel_instance_reap_backings(state->memory_instance);
     darwin_cfprefsd_destroy(state->cfprefsd);
     state->cfprefsd = NULL;
     darwin_pasteboard_destroy(state->pasteboard);

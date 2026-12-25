@@ -3,6 +3,7 @@
 
 #include "personality/darwin/internal.h"
 #include "personality/darwin/workqueue.h"
+#include "personality/darwin/ptable.h"
 #include "core/linux_errno.h"
 #include "core/event/epoll.h"
 #include "core/event/waiter.h"

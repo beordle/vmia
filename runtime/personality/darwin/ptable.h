@@ -143,10 +143,6 @@ typedef struct {
 void kernel_ptable_darwin_format(KernelPidTable *records, KernelDarwinProcessArea *area);
 // Makes this view of the table keep the area up with its records: nothing where it has none.
 void kernel_ptable_darwin_attach(KernelProcessTable *table);
-// Both, of the instance that `local` formatted: what a host that runs Darwin programs calls before the
-// first process is added. Views attached later find it.
-struct KernelLocalInstance;
-void kernel_ptable_darwin_add(struct KernelLocalInstance *local);
 // The table's area, NULL without one.
 KernelDarwinProcessArea *kernel_ptable_darwin_area(const KernelPidTable *records);
 // The Sandbox's rules that the instance's processes follow (DarwinSandboxSchema), 0 for none.

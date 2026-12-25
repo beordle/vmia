@@ -23,9 +23,17 @@
 #include "personality/darwin/trustd.h"
 #include "personality/darwin/xpc.h"
 #include "personality/darwin/xpc_launch.h"
+#include "personality/darwin/shared.h"
 
 #include <stdint.h>
 #include <string.h>
+
+// An instance that runs Darwin programs: the same memory for each, one after the other.
+static void darwin_instance_start(TestInstance *test, int32_t pid) {
+    static KernelDarwinInstanceShared shared;
+    test_instance_start_in(test, &shared.instance, pid);
+    kernel_darwin_instance_add(&test->local);
+}
 
 static int dummy_closes;
 
@@ -160,7 +168,7 @@ static void test_darwin_iflist(void) {
 
 static void test_darwin_mdns_ipc(void) {
     TestInstance inst;
-    test_instance_start(&inst, 100);
+    darwin_instance_start(&inst, 100);
 
     GuestFdTable table;
     guest_fd_table_init(&table);
@@ -869,7 +877,7 @@ static void test_darwin_home_wallpaper_seed(void) {
 
 static void test_darwin_pasteboard(void) {
     TestInstance inst;
-    test_instance_start(&inst, 200);
+    darwin_instance_start(&inst, 200);
     DarwinPasteboardState *pb1 = darwin_pasteboard_create();
     DarwinPasteboardState *pb2 = darwin_pasteboard_create();
     CHECK(pb1 != NULL && pb2 != NULL);
@@ -888,7 +896,7 @@ static void test_darwin_pasteboard(void) {
     size_t rn = darwin_pasteboard_handle_xpc(pb1, &inst.task, req, w.pos, rsp, sizeof(rsp));
     CHECK(rn > 16 && xpc_find_u64(rsp, rn, "com.apple.pboard.generation", &gen) && gen >= 1u);
 
-    // 2. begin-generation + register-entries on pb1 publishes into Instance.darwin_clipboard.
+    // 2. begin-generation + register-entries on pb1 publishes into KernelDarwinShared.clipboard.
     w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
     darwin_xpc_write_header(&w);
     root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 2u);
@@ -917,9 +925,9 @@ static void test_darwin_pasteboard(void) {
     CHECK(!w.overflow);
     rn = darwin_pasteboard_handle_xpc(pb1, &inst.task, req, w.pos, rsp, sizeof(rsp));
     CHECK(rn > 16);
-    CHECK_EQ(inst.local.instance.darwin_clipboard->origin, 2u);
-    CHECK_EQ(inst.local.instance.darwin_clipboard->length, 13u);
-    CHECK(!memcmp(inst.local.instance.darwin_clipboard->text, "HELLO_CORE_PB", 13));
+    CHECK_EQ(kernel_darwin_shared(&inst.local.instance)->clipboard.origin, 2u);
+    CHECK_EQ(kernel_darwin_shared(&inst.local.instance)->clipboard.length, 13u);
+    CHECK(!memcmp(kernel_darwin_shared(&inst.local.instance)->clipboard.text, "HELLO_CORE_PB", 13));
 
     // 3. A second process state (pb2) sees the shared clipboard via refresh-cache + request-data.
     w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
@@ -947,10 +955,10 @@ static void test_darwin_pasteboard(void) {
     CHECK(rn > 16 && memmem(rsp, rn, "HELLO_CORE_PB", 13) != NULL);
 
     // 4. Host-origin update in KernelDarwinClipboard propagates to pb1 on next request-data.
-    memcpy(inst.local.instance.darwin_clipboard->text, "FROM_HOST_CLIP", 14);
-    inst.local.instance.darwin_clipboard->length = 14;
-    inst.local.instance.darwin_clipboard->origin = 1;
-    inst.local.instance.darwin_clipboard->serial += 1;
+    memcpy(kernel_darwin_shared(&inst.local.instance)->clipboard.text, "FROM_HOST_CLIP", 14);
+    kernel_darwin_shared(&inst.local.instance)->clipboard.length = 14;
+    kernel_darwin_shared(&inst.local.instance)->clipboard.origin = 1;
+    kernel_darwin_shared(&inst.local.instance)->clipboard.serial += 1;
     rn = darwin_pasteboard_handle_xpc(pb1, &inst.task, req, w.pos, rsp, sizeof(rsp));
     CHECK(rn > 16 && memmem(rsp, rn, "FROM_HOST_CLIP", 14) != NULL);
 

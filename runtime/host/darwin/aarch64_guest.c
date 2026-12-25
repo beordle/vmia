@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "core/task/sys_process.h"
+#include "personality/darwin/program.h"
 
 static struct {
     int diagnostic_fd;
@@ -130,7 +131,7 @@ const char *aarch64_guest_first_program(DarwinGuestSpace *space, size_t argc, ch
     if (!error) {
         darwin_guest_show_program(&program);
         error = fixed_native_install_program(space, &program, sp, entry);
-        if (!error && diagnostics.trace && getenv("ELFRUN_DARWIN_INIT") != NULL && program.darwin_macho)
+        if (!error && diagnostics.trace && getenv("ELFRUN_DARWIN_INIT") != NULL && kernel_darwin_program(&program))
             dprintf(diagnostics.diagnostic_fd, "elfrun Darwin init pid=%lld path=%s\n",
                     (long long)kernel_getpid(&darwin_guest_thread_current()->task), program.exec.path);
     }

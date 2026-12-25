@@ -17,6 +17,8 @@
 #include "personality/darwin/portable_host.h"
 #include "host/vulkan/gpu_vk.h"
 #include "personality/darwin/state.h"
+#include "personality/darwin/ptable.h"
+#include "personality/darwin/program.h"
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "fixed_native.h"
@@ -873,19 +875,20 @@ static int readonly_text(const ElfImage *image) {
 }
 
 static void measure_platform_code(KernelProgram *program) {
-    if (!program->darwin_executable.has_cdhash || !program->interpreter_file) return;
+    KernelDarwinProgram *darwin = kernel_darwin_program(program);
+    if (!darwin->executable.has_cdhash || !program->interpreter_file) return;
 
     // This measures the initial exec inputs. Libraries and later executable mappings
     // need their own provenance before the guest may claim a platform process identity.
     const ProxyFs *lower = &task.mounts[0];
     uint8_t executable[SHA256_DIGEST_BYTES], interpreter[SHA256_DIGEST_BYTES];
-    program->darwin_platform_exec = readonly_text(&program->image) && readonly_text(&program->interpreter) &&
+    darwin->platform_exec = readonly_text(&program->image) && readonly_text(&program->interpreter) &&
         !proxy_fs_measure_platform_code(lower, guest_file_resource(program->exec.file), executable) &&
         !proxy_fs_measure_platform_code(lower, guest_file_resource(program->interpreter_file), interpreter) &&
         kernel_program_matches_darwin_code(program, executable, interpreter);
     if (task.trace_fd >= 0)
         dprintf(task.trace_fd, "elfrun Darwin exec platform code verified=%d path=%s\n",
-                program->darwin_platform_exec, program->exec.program);
+                darwin->platform_exec, program->exec.program);
 }
 
 static int plan_program(KernelFiles *files, KernelProgram *program) {
@@ -901,13 +904,13 @@ static int plan_program(KernelFiles *files, KernelProgram *program) {
         kernel_program_verify_darwin_signer_cached(program, current()->process.instance);
         if (!program->exec.file || !mach->immutable_code ||
             !mach->immutable_code(guest_file_resource(program->exec.file)))
-            program->darwin_signer_verified = 0;
+            if (kernel_darwin_program(program)) kernel_darwin_program(program)->signer_verified = 0;
     }
 #endif
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))
         kernel_program_verify_darwin_storage(program, &task.boot_code);
-    if (!error && program->darwin_macho && program->exec.file) measure_platform_code(program);
+    if (!error && kernel_darwin_program(program) && program->exec.file) measure_platform_code(program);
     return error;
 }
 
@@ -923,7 +926,7 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const Darw
     int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], 8, &program.exec);
     if (!result)
         result = prepare_program(files, &program);
-    if (!result && program.darwin_macho && kernel_seccomp_mode(caller)) result = -LINUX_ENOEXEC;
+    if (!result && kernel_darwin_program(&program) && kernel_seccomp_mode(caller)) result = -LINUX_ENOEXEC;
     if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
     int ready = -1;
     if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
@@ -1062,7 +1065,7 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
     int error = kernel_exec_search(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
     if (error) return error;
     error = prepare_program(&root.kernel_files, program);
-    if (!error && program->darwin_macho && root.process.pid == 1 &&
+    if (!error && kernel_darwin_program(program) && root.process.pid == 1 &&
         !(shared_instance.processes.records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
         int pid = kernel_ptable_darwin_start_client(&shared_instance.processes);
         if (pid < 0) {
@@ -1161,17 +1164,17 @@ void darwin_guest_show_program(const KernelProgram *program) {
     DarwinGuestProcess *self = current();
     const KernelCredentials *cred = kernel_cred_current();
     darwin_cfprefsd_prepare_home(self->process.files, cred->fsuid, cred->fsgid,
-                                 program->darwin_macho, program->exec.envp, program->exec.envc,
+                                 kernel_darwin_program(program) != NULL, program->exec.envp, program->exec.envc,
                                  kernel_darwin_state(&self->process)->home, sizeof(kernel_darwin_state(&self->process)->home));
     kernel_darwin_set_env_meta(kernel_darwin_state(&self->process), program->exec.envp, program->exec.envc);
     if (self == &root) kernel_program_show(&mounts.vfs, program);
-    if (program->darwin_macho) {
+    if (kernel_darwin_program(program)) {
         if (self == &root) darwin_guest_stage_dock_icon(self->process.files, program->exec.path);
         KernelProcessTable *table = kernel_process_table(&self->process);
         if (table && self->process.pid > 0)
             kernel_ptable_set_program(table, self->process.pid, program->exec.path,
                                       program->exec.program, program->exec.argc, program->exec.argv,
-                                      program->darwin_executable.uuid);
+                                      kernel_darwin_program(program)->executable.uuid);
     } else {
         kernel_process_show(&self->process, &program->exec);
     }

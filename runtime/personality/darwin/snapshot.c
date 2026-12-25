@@ -284,7 +284,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
                 (p->kind == DARWIN_PORT_MEMORY_ENTRY || p->kind == DARWIN_PORT_SURFACE)) {
                 const KernelSnapshotObjectMove *b =
                     snapshot_coord_object_moved(process->instance->snapshot_coord, obj_idx, obj_gen);
-                if (b && kernel_object_darwin_backing_attach(process->instance->objects, b->new_id) == 0)
+                if (b && kernel_object_backing_attach(process->instance->objects, b->new_id) == 0)
                     p->object = b->new_id;
             }
         } else {
@@ -480,7 +480,7 @@ static int darwin_piece(const KernelSnapshotSave *save, GuestRegion region, uint
     KernelObjectKey key = {0};
     if (!(region.permissions & GUEST_SHARED) || !kernel_object_valid(region.object) || !objects ||
         kernel_object_key(objects, region.object, &key) ||
-        (key.kind != KERNEL_OBJECT_DARWIN_MEMORY && key.kind != KERNEL_OBJECT_DARWIN_SURFACE) ||
+        (key.kind != KERNEL_OBJECT_BACKED_MEMORY && key.kind != KERNEL_OBJECT_BACKED_SURFACE) ||
         !save->process->instance || !save->process->instance->fetch_handle)
         return 0;
     *out = (KernelSnapshotPiece){.end = end, .kind = REGION_PERSONALITY_OBJECT};
@@ -589,7 +589,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     uint32_t count = 0;
     for (uint32_t i = 1; i < limit; ++i) {
         const KernelObjectRecord *r = &table->records[i];
-        if ((r->kind != KERNEL_OBJECT_DARWIN_MEMORY && r->kind != KERNEL_OBJECT_DARWIN_SURFACE) ||
+        if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
             (!r->holds && !r->inflight) || !r->key[1])
             continue;
         if (count < SNAPSHOT_OBJECT_MOVES_MAX) ++count;
@@ -603,7 +603,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     int error = 0;
     for (uint32_t i = 1; i < limit && emitted < count; ++i) {
         const KernelObjectRecord *r = &table->records[i];
-        if ((r->kind != KERNEL_OBJECT_DARWIN_MEMORY && r->kind != KERNEL_OBJECT_DARWIN_SURFACE) ||
+        if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
             (!r->holds && !r->inflight) || !r->key[1])
             continue;
         uint64_t size = r->key[1];
@@ -670,7 +670,7 @@ static void darwin_restored(Instance *inst, GuestMemory *memory) {
     for (uint32_t i = 0; i < count; ++i)
         kernel_objects_unlisted(memory, coord->object_moves[i].new_id);
     coord->object_move_count = 0;
-    kernel_instance_reap_darwin_backings(inst);
+    kernel_instance_reap_backings(inst);
 }
 
 static int restore_ro_file_region(KernelSnapshotRestore *restore, SnapshotReader *in, GuestRegion region) {
@@ -859,7 +859,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
         uint32_t kind = snapshot_get_u32(in);
         uint64_t size = snapshot_get_u64(in);
         if (in->error || !size ||
-            (kind != KERNEL_OBJECT_DARWIN_MEMORY && kind != KERNEL_OBJECT_DARWIN_SURFACE))
+            (kind != KERNEL_OBJECT_BACKED_MEMORY && kind != KERNEL_OBJECT_BACKED_SURFACE))
             return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing record");
         int64_t handle = -1;
         if (host_memory_create(size, &handle))
@@ -898,7 +898,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
         if (view) host_memory_unmap(view, size);
         KernelObjectKey source_obj = {0};
         KernelObjectId new_id = {0};
-        if (!error) error = kernel_instance_register_darwin_backing(inst, kind, handle, size, &source_obj, &new_id);
+        if (!error) error = kernel_instance_register_backing(inst, kind, handle, size, &source_obj, &new_id);
         host_memory_close(handle);
         if (error) return FAIL(restore, error, "cannot restore Darwin shared backing (%u:%u)", old_index, old_gen);
         coord->object_moves[coord->object_move_count++] = (KernelSnapshotObjectMove){

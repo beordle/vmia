@@ -17,6 +17,7 @@
 #include "../../core/fd/owner.h"
 #include "core/fd/files.h"
 #include "../posix/dir_fs.h"
+#include "personality/darwin/program.h"
 
 #include <sys/stat.h>
 

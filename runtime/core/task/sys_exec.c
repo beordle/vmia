@@ -152,7 +152,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
         if (!matched_bm &&
             !kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
                                  &has_argument)) {
-            exec->darwin_release_policy = release_policy;
+            exec->release_policy = release_policy;
             exec->nosuid = (kernel_files_mount_flags(files, guest_file_resource(exec->file)) & KERNEL_MOUNT_NOSUID) != 0;
             if ((error = exec_caps(exec))) return error;
             // A file opened here is named as Linux names it, by the path its links lead to: that of

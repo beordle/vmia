@@ -4,6 +4,7 @@
 #include "personality/darwin/internal.h"
 #include "personality/darwin/syscall.h"
 #include "personality/darwin/xpc.h"
+#include "personality/darwin/ptable.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 

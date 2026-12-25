@@ -11,6 +11,7 @@
 #include "core/instance/instance.h"
 #include "personality/darwin/state.h"
 #include "personality/darwin/syscall.h"
+#include "personality/darwin/shared.h"
 
 #include <errno.h>
 #include <sys/mman.h>
@@ -88,33 +89,33 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 // An embedded service owns one zero-filled mapping until all users have joined.
 static KernelInstanceShared *shared_view(InstanceJobs *jobs) {
     if (jobs->local_shared) return jobs->local_shared;
-    return host_memory_map(jobs->shared_fd, sizeof(KernelInstanceShared));
+    return host_memory_map(jobs->shared_fd, KERNEL_DARWIN_INSTANCE_BYTES);
 }
 
 static const KernelInstanceShared *shared_ro_view(InstanceJobs *jobs) {
     if (jobs->local_shared) return jobs->local_shared;
     if (!jobs->shared_ro && jobs->shared_fd >= 0) {
-        void *ro = mmap(NULL, sizeof(KernelInstanceShared), PROT_READ, MAP_SHARED, jobs->shared_fd, 0);
+        void *ro = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ, MAP_SHARED, jobs->shared_fd, 0);
         if (ro != MAP_FAILED) jobs->shared_ro = ro;
     }
     return jobs->shared_ro;
 }
 
 static void release_view(InstanceJobs *jobs, KernelInstanceShared *shared) {
-    if (!jobs->local_shared) host_memory_unmap(shared, sizeof(*shared));
+    if (!jobs->local_shared) host_memory_unmap(shared, KERNEL_DARWIN_INSTANCE_BYTES);
 }
 
 static int create_shared(InstanceJobs *jobs) {
     if (!darwin_host_abilities()->create_processes && !darwin_host_abilities()->owns_process) {
-        void *area = mmap(NULL, sizeof(KernelInstanceShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        void *area = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
         if (area != MAP_FAILED) jobs->local_shared = area;
     }
     if (!jobs->local_shared) {
         int64_t handle;
-        int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
+        int error = host_memory_create(KERNEL_DARWIN_INSTANCE_BYTES, &handle);
         if (error) return error;
         jobs->shared_fd = (int)handle;
-        error = host_memory_grow(handle, NULL, 0, sizeof(KernelInstanceShared));
+        error = host_memory_grow(handle, NULL, 0, KERNEL_DARWIN_INSTANCE_BYTES);
         if (error) return error;
     }
     KernelInstanceShared *shared = shared_view(jobs);
@@ -122,8 +123,8 @@ static int create_shared(InstanceJobs *jobs) {
     KernelLocalInstance *format = kernel_local_instance_alloc();
     int error = format ? kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL) : -LINUX_ENOMEM;
     if (!error) {
-        kernel_ptable_darwin_add(format);
-        KernelDarwinIdentity *id = &shared->darwin_devices.identity;
+        kernel_darwin_instance_add(format);
+        KernelDarwinIdentity *id = &kernel_darwin_shared_of(shared)->devices.identity;
         uuid_t session;
         uuid_generate_random(id->platform);
         uuid_unparse_upper(id->platform, id->platform_string);
@@ -213,7 +214,7 @@ static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
             error = kernel_camera_set(&view->instance, change == CAMERA_ADD);
         } else {
             unsigned mask = (jobs->calendar_port[0] ? 1u : 0u) | (jobs->calendar_port[1] ? 2u : 0u);
-            atomic_store(&shared->darwin_host_ports.calendar_mask, mask);
+            atomic_store(&kernel_darwin_shared_of(shared)->host_ports.calendar_mask, mask);
             if (change == WATCH_CALENDAR && jobs->calendar_port[1]) kernel_timerfd_monitor_realtime(&view->instance);
             if (!jobs->calendar_port[1]) atomic_store(&shared->events.realtime_monitored, 0);
             if (change == CALENDAR_SET) kernel_timerfd_realtime_changed(&view->instance);
@@ -235,7 +236,7 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     KernelInstanceShared *shared = shared_view(instance);
     if (!shared) return ENOMEM;
     if (boot_darwin && upper_fd >= 0) {
-        KernelDarwinIdentity *id = &shared->darwin_devices.identity;
+        KernelDarwinIdentity *id = &kernel_darwin_shared_of(shared)->devices.identity;
         int error = darwin_vp_store_open(&instance->vp_store, upper_fd, id->platform, vp_key);
         if (error) {
             release_view(instance, shared);
@@ -250,7 +251,7 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     }
     if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
-    shared->personality_processes.sandbox_schema = sandbox_schema;
+    kernel_darwin_shared_of(shared)->processes.sandbox_schema = sandbox_schema;
     release_view(instance, shared);
     return 0;
 }
@@ -401,8 +402,8 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) return;
     uint64_t report = x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32);
-    atomic_store(&shared->darwin_pointer, report);
-    KernelDarwinDevices *devices = &shared->darwin_devices;
+    atomic_store(&kernel_darwin_shared_of(shared)->pointer, report);
+    KernelDarwinDevices *devices = &kernel_darwin_shared_of(shared)->devices;
     uint64_t next = atomic_load(&devices->pointer_sequence) + 1;
     atomic_store(&devices->pointer_reports[next % KERNEL_DARWIN_POINTER_HISTORY], report);
     atomic_store(&devices->pointer_sequence, next);
@@ -414,7 +415,7 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
 void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) return;
-    atomic_store(&shared->darwin_keyboard, report);
+    atomic_store(&kernel_darwin_shared_of(shared)->keyboard, report);
     atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
     instance_jobs_wake_host_requests(jobs, shared);
     release_view(jobs, shared);
@@ -423,7 +424,7 @@ void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
 void instance_jobs_hid_event(InstanceJobs *jobs, uint32_t kind, uint32_t flags, int32_t x, int32_t y, int32_t z) {
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) return;
-    KernelDarwinDevices *devices = &shared->darwin_devices;
+    KernelDarwinDevices *devices = &kernel_darwin_shared_of(shared)->devices;
     uint64_t next = atomic_load_explicit(&devices->hid_event_seq, memory_order_relaxed) + 1;
     devices->hid_events[next % KERNEL_DARWIN_HID_RING_SIZE] = (KernelDarwinHidEvent){
         .kind = kind, .flags = flags, .x = x, .y = y, .z = z, .reserved = 0,
@@ -440,7 +441,7 @@ void instance_jobs_clipboard_set(InstanceJobs *jobs, const char *utf8, uint32_t 
     if (!shared) return;
     KernelProcessTable table;
     attach_shared_table(jobs, shared, &table);
-    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    KernelDarwinClipboard *cb = &kernel_darwin_shared_of(shared)->clipboard;
     kernel_ptable_lock_word(&table, &cb->lock);
     if (length && utf8) memcpy(cb->text, utf8, length);
     cb->length = length;
@@ -455,7 +456,7 @@ int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinIns
     *reply = (DarwinInstanceClipboardReply){0};
     const KernelInstanceShared *ro = shared_ro_view(jobs);
     if (ro) {
-        uint64_t s = atomic_load(&ro->darwin_clipboard.serial);
+        uint64_t s = atomic_load(&kernel_darwin_shared_of(ro)->clipboard.serial);
         if (!s || s == previous) {
             reply->error = EAGAIN;
             return EAGAIN;
@@ -465,7 +466,7 @@ int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinIns
     if (!shared) { reply->error = ENOMEM; return ENOMEM; }
     KernelProcessTable table;
     attach_shared_table(jobs, shared, &table);
-    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    KernelDarwinClipboard *cb = &kernel_darwin_shared_of(shared)->clipboard;
     kernel_ptable_lock_word(&table, &cb->lock);
     uint64_t serial = atomic_load(&cb->serial);
     if (!serial || serial == previous) {
@@ -489,7 +490,7 @@ int instance_jobs_open_url_get(InstanceJobs *jobs, uint64_t previous, DarwinInst
     *reply = (DarwinInstanceOpenUrlReply){0};
     const KernelInstanceShared *ro = shared_ro_view(jobs);
     if (ro) {
-        uint64_t s = atomic_load(&ro->darwin_lsd.serial);
+        uint64_t s = atomic_load(&kernel_darwin_shared_of(ro)->lsd.serial);
         if (!s || s == previous) {
             reply->error = EAGAIN;
             return EAGAIN;
@@ -499,7 +500,7 @@ int instance_jobs_open_url_get(InstanceJobs *jobs, uint64_t previous, DarwinInst
     if (!shared) { reply->error = ENOMEM; return ENOMEM; }
     KernelProcessTable table;
     attach_shared_table(jobs, shared, &table);
-    KernelDarwinLaunchServices *lsd = &shared->darwin_lsd;
+    KernelDarwinLaunchServices *lsd = &kernel_darwin_shared_of(shared)->lsd;
     kernel_ptable_lock_word(&table, &lsd->lock);
     uint64_t serial = atomic_load(&lsd->serial);
     if (!serial || serial == previous) {
@@ -522,7 +523,7 @@ void instance_jobs_display_resize(InstanceJobs *jobs, uint32_t width, uint32_t h
     if (scale < 1 || scale > 4) scale = 1;
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) return;
-    atomic_store(&shared->darwin_display_mode, (uint64_t)width | ((uint64_t)height << 16) | ((uint64_t)scale << 32));
+    atomic_store(&kernel_darwin_shared_of(shared)->display_mode, (uint64_t)width | ((uint64_t)height << 16) | ((uint64_t)scale << 32));
     release_view(jobs, shared);
 }
 
@@ -537,7 +538,7 @@ int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinIns
 
     // Replacement retires the previous backing. Duplicate the descriptor while the
     // scanout still owns it so the viewer can map it after we unlock.
-    KernelDarwinScanout *scanout = &shared->darwin_scanout;
+    KernelDarwinScanout *scanout = &kernel_darwin_shared_of(shared)->scanout;
     kernel_ptable_lock_word(&table, &scanout->lock);
     KernelObjectId surface = scanout->surface;
     uint64_t serial = ((uint64_t)surface.generation << 32) | surface.index;
@@ -545,7 +546,7 @@ int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinIns
     if (kernel_object_valid(surface) && serial != previous) {
         KernelObjectKey key;
         int64_t handle;
-        if (kernel_object_key(&objects, surface, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+        if (kernel_object_key(&objects, surface, &key) || key.kind != KERNEL_OBJECT_BACKED_SURFACE ||
             kernel_broker_hold_fetch(jobs->holds, &broker_host, jobs, getpid(), (int64_t)key.key[0], 0, &handle)) {
             error = EIO;
         } else {

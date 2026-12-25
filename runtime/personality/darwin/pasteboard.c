@@ -5,6 +5,7 @@
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "personality/darwin/xpc.h"
+#include "personality/darwin/shared.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
@@ -150,9 +151,9 @@ static PbBoard *pb_find_or_create(DarwinPasteboardState *state, const char *name
 static KernelDarwinClipboard *pb_shared_clipboard(KernelTask *task, KernelProcessTable **ptable_out) {
     if (!task || !task->process || !task->process->instance) return NULL;
     Instance *inst = task->process->instance;
-    if (!inst->darwin_clipboard || !inst->processes) return NULL;
+    if (!kernel_darwin_shared(inst) || !inst->processes) return NULL;
     if (ptable_out) *ptable_out = inst->processes;
-    return inst->darwin_clipboard;
+    return &kernel_darwin_shared(inst)->clipboard;
 }
 
 static void pb_sync_from_shared(PbBoard *b, KernelTask *task) {

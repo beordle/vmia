@@ -2,7 +2,7 @@
 // sandboxes, containers and file extensions, by the table's records and under its lock.
 
 #include "personality/darwin/ptable.h"
-#include "core/instance/instance.h"
+#include "personality/darwin/shared.h"
 #include "core/instance/process_table_internal.h"
 #include "core/fd/fd_table.h"
 #include "abi/darwin/sandbox.h"
@@ -135,9 +135,15 @@ void kernel_ptable_darwin_attach(KernelProcessTable *table) {
     table->personality = table->records->personality_area ? &darwin : NULL;
 }
 
-void kernel_ptable_darwin_add(KernelLocalInstance *local) {
-    kernel_ptable_darwin_format(&local->shared->processes, &local->shared->personality_processes);
+void kernel_darwin_instance_attach(KernelLocalInstance *local) {
+    if (!local->shared->processes.personality_area) return;
+    local->instance.personality = kernel_darwin_shared_of(local->shared);
     kernel_ptable_darwin_attach(&local->processes);
+}
+
+void kernel_darwin_instance_add(KernelLocalInstance *local) {
+    kernel_ptable_darwin_format(&local->shared->processes, &kernel_darwin_shared_of(local->shared)->processes);
+    kernel_darwin_instance_attach(local);
 }
 
 int kernel_ptable_darwin_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out, KernelDarwinRecord *darwin) {

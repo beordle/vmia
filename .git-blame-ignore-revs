@@ -20,3 +20,5 @@ d01a8689a9c0e38cf6041d5b8d785ae24a615fb2
 936b6743088a1117c68b799dcb9096515f298843
 # layout: the Windows engine adapters move to host/win32/shadow_*.c
 ad0f6dd1559c5f10ac757812ddc4584293c492e6
+# personality/darwin: the Darwin personality leaves core/
+12788bc4724dd7b48cef446a6f0cf9a345fdebbb

@@ -3,6 +3,7 @@
 
 #include "personality/darwin/internal.h"
 #include "personality/darwin/devices.h"
+#include "personality/darwin/shared.h"
 #include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
@@ -366,7 +367,7 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
             length = sizeof(DARWIN_PLATFORM_TARGET_TYPE);
             memcpy(output, DARWIN_PLATFORM_TARGET_TYPE, length);
         } else if (i == BOOTSESSIONUUID) {
-            const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+            const KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
             const KernelDarwinIdentity *id = darwin_device_identity(dev);
             length = sizeof(id->boot_session);
             memcpy(output, id->boot_session, length);

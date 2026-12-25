@@ -5,6 +5,7 @@
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "personality/darwin/state.h"
+#include "personality/darwin/shared.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -100,7 +101,7 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     KernelObjectKey key;
     int64_t handle;
     if (!instance || !instance->fetch_handle ||
-        kernel_object_key(instance->objects, object, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+        kernel_object_key(instance->objects, object, &key) || key.kind != KERNEL_OBJECT_BACKED_SURFACE ||
         key.key[1] <= 2 * page || key.key[1] > 2 * page + 64 * 1024 * 1024 ||
         instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) return DARWIN_KERN_INVALID_ARGUMENT;
     uint8_t *view = host_memory_map(handle, key.key[1]);
@@ -133,7 +134,7 @@ int kernel_darwin_surface_backing_fd(KernelTask *task, uint64_t guest_va,
             KernelObjectKey key;
             int64_t handle = -1;
             if (kernel_object_key(instance->objects, s->object, &key) ||
-                key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+                key.kind != KERNEL_OBJECT_BACKED_SURFACE ||
                 instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle))
                 return -1;
             *out_fd = (int)handle;
@@ -175,7 +176,7 @@ static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t
     GuestMemory *memory = task->process->memory;
     DarwinSurface *surface = calloc(1, sizeof(*surface));
     if (!surface) return DARWIN_IO_RETURN_NO_MEMORY;
-    if (kernel_object_darwin_memory_reference(memory->objects, object)) {
+    if (kernel_object_backing_reference(memory->objects, object)) {
         free(surface);
         return DARWIN_IO_RETURN_NO_MEMORY;
     }
@@ -238,7 +239,7 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     host_memory_unmap(view, size);
     if (!error) {
         backing->handle = handle;
-        error = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_SURFACE, handle, size,
+        error = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_SURFACE, handle, size,
                                                         &backing->key, &backing->object);
     }
     if (!error) return 0;
@@ -252,7 +253,7 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     Instance *instance = task->process->instance;
     if (!memory->objects || !instance || !instance->hold_handle || !instance->release_handle ||
         !darwin->map_shared_object) return DARWIN_IO_RETURN_UNSUPPORTED;
-    kernel_instance_reap_darwin_backings(instance);
+    kernel_instance_reap_backings(instance);
     uint32_t host_id = 0;
     void *host_ref = NULL;
     uint64_t host_base = 0, host_alloc_size = 0;
@@ -280,7 +281,7 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     if (status) {
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         kernel_objects_unlisted(memory, backing.object);
-        kernel_instance_reap_darwin_backings(instance);
+        kernel_instance_reap_backings(instance);
     } else if (layout->window_id) {
         if (layout->scale >= 1 && layout->scale <= 3 &&
             layout->width >= layout->scale && layout->height >= layout->scale) {
@@ -298,8 +299,8 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
 
 static DarwinSurfaceLayout scanout_layout_for(const Instance *instance, uint64_t page) {
     uint32_t width = DARWIN_FRAMEBUFFER_WIDTH, height = DARWIN_FRAMEBUFFER_HEIGHT;
-    if (instance && instance->darwin_display_mode) {
-        uint64_t mode = atomic_load(instance->darwin_display_mode);
+    if (instance && kernel_darwin_shared(instance)) {
+        uint64_t mode = atomic_load(&kernel_darwin_shared(instance)->display_mode);
         uint32_t mw = (uint32_t)(mode & 0xffffu), mh = (uint32_t)((mode >> 16) & 0xffffu);
         if (mw >= 320 && mw <= DARWIN_SURFACE_MAX_DIMENSION && mh >= 240 && mh <= DARWIN_SURFACE_MAX_DIMENSION) {
             width = mw;
@@ -322,7 +323,7 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
     DarwinSurfaceLayout layout = scanout_layout_for(instance, page);
     KernelObjectKey key;
     int64_t source_handle;
-    if (kernel_object_key(instance->objects, source, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+    if (kernel_object_key(instance->objects, source, &key) || key.kind != KERNEL_OBJECT_BACKED_SURFACE ||
         key.key[1] != 2 * page + source_layout->size ||
         instance->fetch_handle(instance, (int64_t)key.key[0], 0, &source_handle)) return DARWIN_IO_RETURN_NOT_FOUND;
     uint8_t *view = host_memory_map(source_handle, key.key[1]);
@@ -354,7 +355,7 @@ int kernel_darwin_surface_layout(KernelTask *task, uint32_t id, DarwinSurfaceLay
 
 uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     Instance *instance = task->process->instance;
-    if (!instance || !instance->darwin_scanout || !instance->objects || !instance->processes ||
+    if (!instance || !kernel_darwin_shared(instance) || !instance->objects || !instance->processes ||
         !instance->fetch_handle || !instance->hold_handle || !instance->release_handle) return DARWIN_IO_RETURN_UNSUPPORTED;
     KernelPidRecord caller;
     if (kernel_ptable_get(instance->processes, task->process->pid, &caller)) return DARWIN_IO_RETURN_NOT_PERMITTED;
@@ -387,7 +388,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
             if (!status) next = backing.object;
             else {
                 kernel_object_put(instance->objects, backing.object);
-                kernel_instance_reap_darwin_backings(instance);
+                kernel_instance_reap_backings(instance);
             }
         }
     } else {
@@ -397,10 +398,10 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     int error = kernel_object_inflight_take(instance->objects, next);
     kernel_object_put(instance->objects, next);
     if (error) {
-        kernel_instance_reap_darwin_backings(instance);
+        kernel_instance_reap_backings(instance);
         return DARWIN_IO_RETURN_NO_RESOURCES;
     }
-    KernelDarwinScanout *scanout = instance->darwin_scanout;
+    KernelDarwinScanout *scanout = &kernel_darwin_shared(instance)->scanout;
     kernel_ptable_lock_word(instance->processes, &scanout->lock);
     KernelObjectId previous = scanout->surface;
     scanout->surface = next;
@@ -411,17 +412,17 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     scanout->stride = display.bytes_per_row;
     kernel_ptable_unlock_word(&scanout->lock);
     kernel_object_inflight_drop(instance->objects, previous);
-    kernel_instance_reap_darwin_backings(instance);
+    kernel_instance_reap_backings(instance);
     return 0;
 }
 
 uint32_t kernel_darwin_scanout_copy(KernelTask *task, KernelObjectId *copy) {
     Instance *instance = task->process->instance;
-    if (!instance || !instance->darwin_scanout || !instance->objects || !instance->processes ||
+    if (!instance || !kernel_darwin_shared(instance) || !instance->objects || !instance->processes ||
         !instance->fetch_handle || !instance->hold_handle || !instance->release_handle) return DARWIN_IO_RETURN_UNSUPPORTED;
     KernelPidRecord caller;
     if (kernel_ptable_get(instance->processes, task->process->pid, &caller)) return DARWIN_IO_RETURN_NOT_PERMITTED;
-    KernelDarwinScanout *scanout = instance->darwin_scanout;
+    KernelDarwinScanout *scanout = &kernel_darwin_shared(instance)->scanout;
     kernel_ptable_lock_word(instance->processes, &scanout->lock);
     KernelObjectId source = scanout->surface;
     uint32_t status = 0;
@@ -434,7 +435,7 @@ uint32_t kernel_darwin_scanout_copy(KernelTask *task, KernelObjectId *copy) {
     DarwinSurfaceLayout layout = scanout_layout_for(instance, task->process->memory->page_size);
     status = copy_frame_backing(task, source, &layout, copy);
     kernel_object_receipt_drop(instance->objects, source);
-    kernel_instance_reap_darwin_backings(instance);
+    kernel_instance_reap_backings(instance);
     return status;
 }
 
@@ -445,7 +446,7 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
     KernelObjectKey key;
     if (!memory->objects || !instance || !instance->fetch_handle || !darwin->map_shared_object)
         return DARWIN_IO_RETURN_UNSUPPORTED;
-    if (kernel_object_key(memory->objects, object, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE)
+    if (kernel_object_key(memory->objects, object, &key) || key.kind != KERNEL_OBJECT_BACKED_SURFACE)
         return DARWIN_IO_RETURN_NOT_FOUND;
     DarwinSurface *surface = find_surface_object(kernel_darwin_state(task->process), connection, object);
     if (surface) {
@@ -521,7 +522,7 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint3
         if (surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
         kernel_object_receipt_drop(task->process->memory->objects, surface->object);
         free(surface);
-        kernel_instance_reap_darwin_backings(task->process->instance);
+        kernel_instance_reap_backings(task->process->instance);
         if (dropped_wid) {
             int still_referenced = 0;
             for (const DarwinSurface *other = kernel_darwin_state(task->process)->surfaces; other; other = other->next) {

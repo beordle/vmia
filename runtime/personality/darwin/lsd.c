@@ -4,6 +4,7 @@
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "personality/darwin/xpc.h"
+#include "personality/darwin/shared.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -336,10 +337,10 @@ static void ascii_lower_copy(char *dst, size_t cap, const char *src, size_t slen
 
 static void lsd_register_scheme(struct KernelTask *task, const char *scheme, const char *bundle_id) {
     Instance *inst = (task && task->process) ? task->process->instance : NULL;
-    if (!inst || !inst->darwin_lsd || !inst->processes || !scheme || !scheme[0]) return;
+    if (!inst || !kernel_darwin_shared(inst) || !inst->processes || !scheme || !scheme[0]) return;
     char low[32];
     ascii_lower_copy(low, sizeof(low), scheme, strlen(scheme));
-    KernelDarwinLaunchServices *lsd = inst->darwin_lsd;
+    KernelDarwinLaunchServices *lsd = &kernel_darwin_shared(inst)->lsd;
     kernel_ptable_lock_word(inst->processes, &lsd->lock);
     for (uint32_t i = 0; i < lsd->scheme_count && i < KERNEL_DARWIN_URL_SCHEMES_MAX; ++i) {
         if (!strcmp(lsd->schemes[i].scheme, low)) {
@@ -361,10 +362,10 @@ static void lsd_register_scheme(struct KernelTask *task, const char *scheme, con
 
 static void lsd_remove_scheme(struct KernelTask *task, const char *scheme) {
     Instance *inst = (task && task->process) ? task->process->instance : NULL;
-    if (!inst || !inst->darwin_lsd || !inst->processes || !scheme || !scheme[0]) return;
+    if (!inst || !kernel_darwin_shared(inst) || !inst->processes || !scheme || !scheme[0]) return;
     char low[32];
     ascii_lower_copy(low, sizeof(low), scheme, strlen(scheme));
-    KernelDarwinLaunchServices *lsd = inst->darwin_lsd;
+    KernelDarwinLaunchServices *lsd = &kernel_darwin_shared(inst)->lsd;
     kernel_ptable_lock_word(inst->processes, &lsd->lock);
     for (uint32_t i = 0; i < lsd->scheme_count && i < KERNEL_DARWIN_URL_SCHEMES_MAX; ++i) {
         if (!strcmp(lsd->schemes[i].scheme, low)) {
@@ -389,8 +390,8 @@ static int lsd_scheme_supported(struct KernelTask *task, const char *scheme) {
     if (!scheme || !scheme[0]) return 0;
     if (!strcmp(scheme, "http") || !strcmp(scheme, "https")) return 1;
     Instance *inst = (task && task->process) ? task->process->instance : NULL;
-    if (!inst || !inst->darwin_lsd || !inst->processes) return 0;
-    KernelDarwinLaunchServices *lsd = inst->darwin_lsd;
+    if (!inst || !kernel_darwin_shared(inst) || !inst->processes) return 0;
+    KernelDarwinLaunchServices *lsd = &kernel_darwin_shared(inst)->lsd;
     int found = 0;
     kernel_ptable_lock_word(inst->processes, &lsd->lock);
     for (uint32_t i = 0; i < lsd->scheme_count && i < KERNEL_DARWIN_URL_SCHEMES_MAX; ++i) {
@@ -405,10 +406,10 @@ static int lsd_scheme_supported(struct KernelTask *task, const char *scheme) {
 
 static void lsd_record_open_url(struct KernelTask *task, const char *url) {
     Instance *inst = (task && task->process) ? task->process->instance : NULL;
-    if (!inst || !inst->darwin_lsd || !inst->processes || !url || !url[0]) return;
+    if (!inst || !kernel_darwin_shared(inst) || !inst->processes || !url || !url[0]) return;
     size_t ulen = strlen(url);
     if (ulen >= KERNEL_DARWIN_OPEN_URL_MAX) return;
-    KernelDarwinLaunchServices *lsd = inst->darwin_lsd;
+    KernelDarwinLaunchServices *lsd = &kernel_darwin_shared(inst)->lsd;
     kernel_ptable_lock_word(inst->processes, &lsd->lock);
     memcpy(lsd->url, url, ulen + 1);
     lsd->length = (uint32_t)ulen;

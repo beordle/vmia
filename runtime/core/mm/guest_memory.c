@@ -301,7 +301,7 @@ int guest_region_backing(const GuestMemory *memory, const GuestRegion *region) {
     KernelObjectKey object;
     return memory->objects && kernel_object_valid(region->object) &&
            !kernel_object_key(memory->objects, region->object, &object) &&
-           (object.kind == KERNEL_OBJECT_DARWIN_MEMORY || object.kind == KERNEL_OBJECT_DARWIN_SURFACE);
+           (object.kind == KERNEL_OBJECT_BACKED_MEMORY || object.kind == KERNEL_OBJECT_BACKED_SURFACE);
 }
 
 int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]) {

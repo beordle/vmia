@@ -1,6 +1,7 @@
 #include "personality/darwin/devices.h"
 #include "core/instance/instance.h"
 #include "personality/darwin/syscall.h"
+#include "personality/darwin/shared.h"
 
 #include <stdatomic.h>
 #include <string.h>

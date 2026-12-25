@@ -4,6 +4,7 @@
 #include "core/task/program_place.h"
 #include "core/task/vdso.h"
 #include "abi/darwin/macho.h"
+#include "personality/darwin/program.h"
 #include <sys/mman.h>
 
 #include <sys/random.h>
@@ -56,7 +57,7 @@ static int install_darwin(LinuxAddressSpace *space, Instance *instance, KernelPr
     const uint64_t boot_salt[2] = {0, 0};
     if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, placed.stack.value), header,
                            program->image.interpreter != NULL, exec->path, exec->argc, exec->argv, exec->envc,
-                           exec->envp, space->memory.page_size, random, &program->darwin_executable, boot_salt,
+                           exec->envp, space->memory.page_size, random, &kernel_darwin_program(program)->executable, boot_salt,
                            &placed.sp))
         return -LINUX_E2BIG;
     kernel_program_loaded(program);
@@ -70,7 +71,7 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     // A 32-bit program is all in its 4 GiB (refactor/57-ia32.md, 58-aarch32.md).
     GuestMachine machine = prepared->program.image.machine;
     linux_memory_set_compat32(space, guest_machine_is_32bit(machine) ? machine : GUEST_ANY);
-    if (prepared->program.darwin_macho) return install_darwin(space, instance, &prepared->program, out);
+    if (kernel_darwin_program(&prepared->program)) return install_darwin(space, instance, &prepared->program, out);
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     MmSpace view = linux_memory_view(space);
