@@ -7,7 +7,7 @@
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/host_sync.h"
-#include "core/instance/process_table.h"
+#include "core/instance/darwin_ptable.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/cache.h"
 #include "abi/darwin/iokit.h"

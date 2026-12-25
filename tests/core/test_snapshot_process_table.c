@@ -9,6 +9,7 @@
 #include "linux_errno.h"
 #include "core/fd/fd_table.h"
 #include "core/snapshot/snapshot_process_table.h"
+#include "core/instance/darwin_ptable.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -31,9 +32,10 @@ static int collect(void *context, const void *data, size_t size) {
 }
 
 static KernelPidTable *empty_table(void) {
-    KernelPidTable *table = calloc(1, sizeof(*table));
-    kernel_ptable_format(table);
-    return table;
+    struct { KernelPidTable table; KernelDarwinProcessArea darwin; } *memory = calloc(1, sizeof(*memory));
+    kernel_ptable_format(&memory->table);
+    kernel_ptable_darwin_format(&memory->table, &memory->darwin);
+    return &memory->table;
 }
 
 // Reads `size` bytes of payload of `version` into a new table; its result in *error.
@@ -50,6 +52,7 @@ static void check_oom_adjustment(void) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
     CHECK_EQ(kernel_ptable_add_thread(&table, 1, 0, 52), 2);
     KernelPidRecord thread;
@@ -91,6 +94,7 @@ static void check_oom_adjustment(void) {
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
+    kernel_ptable_darwin_attach(&restored);
     for (int id = 1; id <= 3; id += 2) {
         KernelPidRecord process;
         CHECK_EQ(kernel_ptable_get(&restored, id, &process), 0);
@@ -119,6 +123,7 @@ static void check_limits(void) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
     CHECK(kernel_snapshot_process_table_version(records) < 13);
     kernel_ptable_set_nofile(&table, 1024, 20000);
@@ -147,6 +152,7 @@ static void check_limits(void) {
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
+    kernel_ptable_darwin_attach(&restored);
     uint64_t limit[2];
     for (int id = 1; id <= 2; ++id) {
         CHECK_EQ(kernel_ptable_process_nofile(&restored, id, limit), 0);
@@ -198,6 +204,7 @@ static void check_limits_zero(void) {
         KernelPidTable *records = empty_table();
         KernelProcessTable table;
         kernel_ptable_attach(&table, records, NULL, NULL);
+        kernel_ptable_darwin_attach(&table);
         CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
         CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 55, 56, "other"), 2);
         if (given) kernel_ptable_set_nofile(&table, 0, 0);
@@ -205,6 +212,7 @@ static void check_limits_zero(void) {
         KernelPidTable *back = round_trip_13(records);
         KernelProcessTable restored;
         kernel_ptable_attach(&restored, back, NULL, NULL);
+        kernel_ptable_darwin_attach(&restored);
         uint64_t limit[2];
         CHECK_EQ(kernel_ptable_process_nofile(&restored, 1, limit), 0);
         CHECK_EQ(limit[0], 0);
@@ -224,6 +232,7 @@ static void check_version_1(void) {
     KernelProcessTable table;
     KernelPidTable *records = empty_table();
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     kernel_ptable_set_identity(&table, &identity);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/init"), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
@@ -275,6 +284,7 @@ static void check_version_1(void) {
     CHECK(!memcmp(&back->terminals[0], &records->terminals[0], sizeof(back->terminals[0])));
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
+    kernel_ptable_darwin_attach(&restored);
     uint64_t user, system;
     kernel_ptable_children_cpu(&restored, 2, &user, &system);
     CHECK_EQ(user, 123000000);
@@ -394,6 +404,7 @@ static void check_version_0(uint32_t table_version) {
     CHECK_EQ(table->terminals[0].id, 5);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, table, NULL, NULL);
+    kernel_ptable_darwin_attach(&restored);
     KernelPidRecord record;
     CHECK_EQ(kernel_ptable_get(&restored, 1, &record), 0);
     CHECK(!strcmp(record.comm, "counter") && record.terminal == 5 && record.start_ns == 1000);
@@ -436,6 +447,7 @@ static void check_darwin_process_state(int responsibility) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/sbin/launchd"), 1);
     if (responsibility) kernel_ptable_darwin_responsibility_on_exec(&table, 1, 0);
     char login[KERNEL_DARWIN_LOGIN_BYTES] = "root", child_login[KERNEL_DARWIN_LOGIN_BYTES];
@@ -472,12 +484,13 @@ static void check_darwin_process_state(int responsibility) {
     int error;
     KernelPidTable *restored = read_payload(payload.data, payload.size, version, &error);
     CHECK_EQ(error, 0);
-    CHECK_EQ(restored->darwin_boot_salt[0], 23);
-    CHECK_EQ(restored->darwin_boot_salt[1], 47);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->boot_salt[0], 23);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->boot_salt[1], 47);
     CHECK(!strcmp(restored->hostname, hostname));
     kernel_ptable_attach(&table, restored, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK(kernel_ptable_darwin_external_root(&table));
-    CHECK(!strcmp(restored->darwin_mempath, mempath));
+    CHECK(!strcmp(kernel_ptable_darwin_area(restored)->mempath, mempath));
     CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
     CHECK(!strcmp(login, child_login));
     if (responsibility) {
@@ -497,6 +510,7 @@ static void check_version_7(void) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/test"), 1);
     const uint8_t digest[20] = {1};
     kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, digest, "org.example.test", NULL, 1, 7);
@@ -507,17 +521,18 @@ static void check_version_7(void) {
     CHECK_EQ(info.size, 0);
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 2, 0, NULL, &info, KERNEL_DARWIN_SIGNING_BLOBS), -LINUX_EINVAL);
     KernelPidRecord parent = {0};
-    CHECK_EQ(kernel_ptable_get(&table, 1, &parent), 0);
-    uint32_t version = kernel_darwin_process_version(&parent);
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&table, 1, &parent, &state), 0);
+    uint32_t version = kernel_darwin_process_version(&parent, &state);
     kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, digest, "org.example.test", NULL, 0, 0);
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, version, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_EINVAL);
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
-    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.offset = 0, .size = 2, .references = 1};
-    records->darwin_sandbox_pool[0] = 7;
-    records->darwin_sandbox_pool[1] = 42;
+    kernel_ptable_darwin_area(records)->sandbox_policies[0] = (KernelDarwinSandboxPolicy){.offset = 0, .size = 2, .references = 1};
+    kernel_ptable_darwin_area(records)->sandbox_pool[0] = 7;
+    kernel_ptable_darwin_area(records)->sandbox_pool[1] = 42;
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     SnapshotWriter writer;
     Stream stream = {0};
@@ -536,17 +551,18 @@ static void check_version_7(void) {
     KernelPidTable *restored = read_payload(payload.data, payload.size, 7, &error);
     CHECK_EQ(error, 0);
     kernel_ptable_attach(&table, restored, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     KernelPidRecord child = {0};
-    CHECK_EQ(kernel_ptable_darwin_pidinfo(&table, 1, 2, 0, NULL, &child), 0);
-    CHECK_EQ(child.darwin_build_platform, 7);
-    CHECK_EQ(child.darwin_platform_binary, 0);
+    CHECK_EQ(kernel_ptable_darwin_pidinfo(&table, 1, 2, 0, NULL, &child, &state), 0);
+    CHECK_EQ(state.build_platform, 7);
+    CHECK_EQ(state.platform_binary, 0);
     // Deployment targets survive snapshots. A host verification result does not.
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 2, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_EINVAL);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].references, 1);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].size, 2);
-    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset], 7);
-    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset + 1], 42);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->sandbox_policies[0].references, 1);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->sandbox_policies[0].size, 2);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->sandbox_pool[kernel_ptable_darwin_area(restored)->sandbox_policies[0].offset], 7);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->sandbox_pool[kernel_ptable_darwin_area(restored)->sandbox_policies[0].offset + 1], 42);
     free(restored);
     free(read_payload(payload.data, payload.size - 1, 7, &error));
     CHECK_EQ(error, -LINUX_EINVAL);
@@ -560,9 +576,10 @@ static void check_version_8(void) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/test"), 1);
     records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
-    records->darwin_sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
+    kernel_ptable_darwin_area(records)->sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
     KernelCredentials owner = kernel_cred_make(501, 20);
     CHECK_EQ(kernel_ptable_set_cred(&table, 1, &owner), 0);
     CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), -LINUX_EPERM);
@@ -571,7 +588,7 @@ static void check_version_8(void) {
     CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, file), -LINUX_EINVAL);
     CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), 0);
     CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), 0);
-    CHECK_EQ(records->darwin_container_count, 1);
+    CHECK_EQ(kernel_ptable_darwin_area(records)->container_count, 1);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501,
              "/users/test/library/containers/com.example.app/data"), -LINUX_EPERM);
@@ -584,15 +601,16 @@ static void check_version_8(void) {
     kernel_ptable_set_darwin_platform(&table, 2, 1);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 2, 501, file), 0);
     KernelPidRecord target;
-    CHECK_EQ(kernel_ptable_get(&table, 1, &target), 0);
-    uint32_t version = kernel_darwin_process_version(&target);
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&table, 1, &target, &state), 0);
+    uint32_t version = kernel_darwin_process_version(&target, &state);
     static const char token[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdef";
     static const char other[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdee";
     CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_EPERM);
     kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, NULL, "com.example.app", NULL, 0, 0);
     CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_ESRCH);
-    CHECK_EQ(kernel_ptable_get(&table, 1, &target), 0);
-    version = kernel_darwin_process_version(&target);
+    CHECK_EQ(kernel_ptable_darwin_get(&table, 1, &target, &state), 0);
+    version = kernel_darwin_process_version(&target, &state);
     CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_EPERM);
     kernel_ptable_set_darwin_platform(&table, 1, 1);
     CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 1, 1, version, path, token), -LINUX_EPERM);
@@ -635,7 +653,8 @@ static void check_version_8(void) {
     KernelPidTable *restored = read_payload(payload.data, payload.size, 8, &error);
     CHECK_EQ(error, 0);
     kernel_ptable_attach(&table, restored, NULL, NULL);
-    CHECK_EQ(restored->darwin_container_count, 1);
+    kernel_ptable_darwin_attach(&table);
+    CHECK_EQ(kernel_ptable_darwin_area(restored)->container_count, 1);
     CHECK_EQ(kernel_ptable_release_darwin_container(&table, 1, 27), -LINUX_EINVAL);
     CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
     free(restored);
@@ -653,6 +672,7 @@ static void check_group_lists(void) {
     KernelProcessTable table;
     KernelPidTable *records = empty_table();
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "init"), 1);
     enum { COUNT = 1000 };
     static uint32_t groups[COUNT], back[COUNT];
@@ -696,6 +716,7 @@ static void check_group_lists(void) {
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, restored_records, NULL, NULL);
+    kernel_ptable_darwin_attach(&restored);
     memset(back, 0, sizeof(back));
     CHECK_EQ(kernel_ptable_cred_groups(&restored, 1, back, COUNT), COUNT);
     CHECK(!memcmp(back, groups, sizeof(back)));

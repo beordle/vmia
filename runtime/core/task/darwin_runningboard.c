@@ -106,10 +106,11 @@ static void rbs_lookup_process_info(KernelTask *task, int32_t target_pid,
         snprintf(bundle_out, bundle_cap, "%s", ent.identity);
     }
     KernelPidRecord rec = {0};
-    if (ptable && kernel_ptable_get(ptable, target_pid, &rec) == 0) {
+    KernelDarwinRecord darwin;
+    if (ptable && kernel_ptable_darwin_get(ptable, target_pid, &rec, &darwin) == 0) {
         if (rec.comm[0]) snprintf(comm_out, comm_cap, "%s", rec.comm);
-        if (platform_out && rec.darwin_build_platform) *platform_out = rec.darwin_build_platform;
-        if (pidver_out) *pidver_out = kernel_darwin_process_version(&rec);
+        if (platform_out && darwin.build_platform) *platform_out = darwin.build_platform;
+        if (pidver_out) *pidver_out = kernel_darwin_process_version(&rec, &darwin);
     }
     if (!comm_out[0] && task->comm[0]) snprintf(comm_out, comm_cap, "%s", task->comm);
 }

@@ -42,6 +42,7 @@
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
+#include "core/instance/darwin_ptable.h"
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
@@ -499,12 +500,15 @@ typedef struct {
     // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
     // it only when its processes share translations: their index (core/instance/code_share.h).
     KernelCodeShareArea code_share_area;
+    // Darwin's part of the process table (core/instance/darwin_ptable.h), last: a host that runs no
+    // Darwin program never commits it, and says nothing of it (kernel_ptable_darwin_add).
+    KernelDarwinProcessArea personality_processes;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps
 // in every process of the instance (or which is this process's own, when it is the instance's
 // only one), and this process's views of it.
-typedef struct {
+typedef struct KernelLocalInstance {
     Instance instance;
     KernelInstanceShared *shared;
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock

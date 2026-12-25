@@ -195,8 +195,9 @@ void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port) 
 static int kevent_watch_process(KernelTask *task, uint64_t pid, uint32_t notes, unsigned previous) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     KernelPidRecord record;
+    KernelDarwinRecord record_darwin;
     if (!table || pid > INT32_MAX ||
-        kernel_ptable_darwin_pidinfo(table, task->process->pid, (int32_t)pid, 1, NULL, &record))
+        kernel_ptable_darwin_pidinfo(table, task->process->pid, (int32_t)pid, 1, NULL, &record, &record_darwin))
         return -LINUX_ESRCH;
     return kernel_darwin_proc_watch(task, pid, notes, previous);
 }

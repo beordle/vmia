@@ -620,7 +620,7 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
 
 static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, uint64_t address, int install) {
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (!darwin->sandbox_builtin || !table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362)
+    if (!darwin->sandbox_builtin || !table || kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362)
         return install ? -LINUX_EINVAL : -LINUX_ENOENT;
     struct { uint64_t name, container, container_size; } request = {0};
     const GuestMemory *memory = task->process->memory;

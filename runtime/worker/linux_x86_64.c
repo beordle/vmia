@@ -1402,6 +1402,7 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
+    if (worker.multi) kernel_ptable_darwin_add(&worker.instance);
     kernel_ptable_set_nofile(processes(), nofile[0], nofile[1]);
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();

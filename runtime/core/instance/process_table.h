@@ -61,9 +61,7 @@ enum {
     KERNEL_PID_SLOTS = HOST_PID_SLOTS,      // records: processes, threads and zombies together
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
-    KERNEL_DARWIN_LOGIN_BYTES = 255,
     KERNEL_HOSTNAME_BYTES = 256,
-    KERNEL_DARWIN_MEMPATH_BYTES = 1024,
     // Signals sent to processes and not taken yet, all together (kernel_ptable_queue_signal): a
     // queued one (real-time, sigqueue'd) fails with EAGAIN beyond, as past RLIMIT_SIGPENDING.
     KERNEL_QUEUED_SIGNALS = HOST_QUEUED_SIGNALS,
@@ -71,17 +69,8 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 29,
-    KERNEL_DARWIN_CONTAINERS = 1024,
-    KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
-    KERNEL_DARWIN_FILE_EXTENSIONS = 512,
-    KERNEL_DARWIN_FILE_EXTENSION_TOKEN = 65, // 256 random bits as hex, plus NUL
+    KERNEL_PID_TABLE_VERSION = 30,
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
-    KERNEL_DARWIN_COALITION_TYPES = 2,
-    KERNEL_DARWIN_COALITIONS = 4096,
-    KERNEL_DARWIN_SANDBOX_SLOTS = 256,
-    KERNEL_DARWIN_SANDBOX_POOL_BYTES = 4 * 1024 * 1024,
-    KERNEL_DARWIN_ENTITLEMENTS_BYTES = 32768,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -100,32 +89,6 @@ typedef enum {
     KERNEL_PID_PROCESS = 1, // a thread group: its id is the pid, and its first thread's tid
     KERNEL_PID_THREAD,      // another thread of process `tgid`
 } KernelPidKind;
-
-typedef struct {
-    uint64_t id[KERNEL_DARWIN_COALITION_TYPES];
-    uint32_t role[KERNEL_DARWIN_COALITION_TYPES];
-} KernelDarwinCoalitionMembership;
-
-typedef struct {
-    uint64_t id, owner;
-    uint64_t write_threshold, write_bytes;
-    int64_t write_epoch_ns;
-    int32_t owner_pid;
-    uint32_t flags;
-    uint8_t type, terminating;
-    char name[32];
-} KernelDarwinCoalition;
-
-typedef struct {
-    _Atomic uint32_t state; // 0=free, 1=pending, 2=done, 3=in_progress, 4=filling
-    int32_t target_pid;
-    KernelObjectId object;
-    uint64_t address, size, mask, offset;
-    uint32_t flags, copy, protection, maximum, inheritance;
-    int32_t result;
-} KernelDarwinRemoteMap;
-
-enum { KERNEL_DARWIN_REMOTE_MAPS = 8 };
 
 // personality(2)'s flag that an execve takes away (KernelPidRecord.personality).
 enum { KERNEL_PER_READ_IMPLIES_EXEC = 0x0400000 };
@@ -152,11 +115,6 @@ enum {
 // signals wait in the table for the thread's process (KERNEL_WORK_QUEUED), which the thread takes
 // as its system call ends (kernel_syscall_exit), not only when its host process's relay runs.
 enum { KERNEL_PID_WORK_NEW = 1, KERNEL_PID_WORK_QUEUED = 1u << 31 };
-
-typedef struct {
-    uint32_t role;
-    uint32_t suppression[9];
-} KernelDarwinTaskPolicy;
 
 // A host child whose end a host process is taking in (kernel_ptable_reap_begin): its host process,
 // the guest process that ran in it (pid and identity; 0 for a host child that is no guest's) and
@@ -278,42 +236,9 @@ typedef struct {
     uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
     uint16_t ns_pgid[KERNEL_PID_NS_DEPTH];
     uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
-    char darwin_login[KERNEL_DARWIN_LOGIN_BYTES]; // BSD session login, inherited across fork and exec
-    KernelDarwinCoalitionMembership darwin_coalitions;
-    int32_t darwin_responsible_pid;
-    uint64_t darwin_responsible_identity; // attribution survives exit without aliasing a recycled PID
-    uint64_t darwin_parent_identity; // original parent, even after reparenting
-    uint32_t darwin_audit_version;
-    uint32_t darwin_parent_version;
-    uint8_t darwin_executable_uuid[16];
-    uint32_t darwin_build_platform; // Mach-O deployment target, not a trust decision
-    uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
-    uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
-    uint8_t darwin_sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
-    uint8_t darwin_platform_binary;
-    // Process-local app container. A pending token becomes a handle on consumption.
-    uint16_t darwin_container_slot;
-    char darwin_container_token[KERNEL_DARWIN_CONTAINER_TOKEN];
-    uint64_t darwin_container_handle;
-    KernelDarwinTaskPolicy darwin_task_policy;
-    int8_t darwin_nice;
-    uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
-    uint8_t darwin_thread_disk_policy; // first thread's in a process record
-    uint8_t darwin_vfs_policy[16]; // IOPOL_TYPE_VFS_* process policies inherited on fork
-    uint8_t darwin_thread_vfs_policy[16]; // IOPOL_TYPE_VFS_* per-thread policies
     uint16_t id_next, id_prev; // its chain in KernelPidTable.id_heads: slot + 1, 0 for none
 } KernelPidRecord;
 
-typedef struct {
-    uint32_t size;
-    uint32_t xml_size;
-    uint8_t has_cdhash, identity_verified;
-    uint8_t cdhash[20];
-    char identity[128];
-    char team_id[32];
-    uint8_t bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
-    uint8_t xml_bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
-} KernelDarwinEntitlements;
 // A SIGCHLD published for a process (KernelProcessTableHost.child_signal_mailbox), and the thread
 // it is for: the child's parent thread (KernelPidRecord.parent_tid, or the leader), which Linux's
 // do_notify_parent signals and complete_signal tries first.
@@ -471,29 +396,6 @@ typedef struct {
 } KernelProcessWatch;
 
 typedef struct {
-    uint32_t offset, size;
-    uint16_t references, reserved;
-} KernelDarwinSandboxPolicy;
-
-typedef struct {
-    uint32_t owner;
-    char path[KERNEL_PID_EXE];
-    char identity[sizeof(((KernelDarwinEntitlements *)0)->identity)];
-} KernelDarwinContainer;
-
-typedef struct {
-    int32_t issuer_pid;
-    int32_t target_pid;
-    uint32_t target_version;
-    int32_t owner_pid;
-    uint32_t owner_version;
-    uint32_t writable;
-    uint64_t handle;
-    char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
-    char path[KERNEL_DARWIN_MEMPATH_BYTES];
-} KernelDarwinFileExtension;
-
-typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_*
     _Atomic uint32_t lock; // 0, or the process lock token (process_table.c)
@@ -520,24 +422,9 @@ typedef struct {
     uint32_t reboot; // reboot(2) in the instance's own namespace: the signal pid 1 ends as
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
-    uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
-    char darwin_mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
     unsigned process_watches_used;
     KernelProcessWatch process_watches[KERNEL_PROC_WATCHES];
-    uint64_t last_darwin_coalition;
-    KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
-    // Append-only during a boot. The count publishes immutable entries to path walkers.
-    _Atomic uint32_t darwin_container_count;
-    KernelDarwinContainer darwin_containers[KERNEL_DARWIN_CONTAINERS];
-    unsigned darwin_sandbox_schema;
-    int32_t darwin_init;
-    uint64_t darwin_init_identity;
-    _Atomic uint32_t darwin_remote_map_pending;
-    KernelDarwinRemoteMap darwin_remote_maps[KERNEL_DARWIN_REMOTE_MAPS];
-    KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
-    uint8_t darwin_sandbox_pool[KERNEL_DARWIN_SANDBOX_POOL_BYTES];
-    KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:
     // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
     KernelQueuedSignals queued_lists[KERNEL_PID_SLOTS];
@@ -556,14 +443,15 @@ typedef struct {
     // that goes, only when there are some.
     _Atomic uint32_t remote_open;
     uint32_t reserved_remote;
-    uint32_t darwin_file_extension_next;
-    KernelDarwinFileExtension darwin_file_extensions[KERNEL_DARWIN_FILE_EXTENSIONS];
     // RLIMIT_NOFILE (soft, hard) of a process that has not set its own: the instance's first
     // process's, which it had from whoever started the instance (kernel_ptable_set_nofile), where
     // `nofile_given`; Linux's defaults where nobody gave one (kernel_ptable_nofile). {0, 0} is a
     // limit like any other (a caller at {0, 0} gives it), not its absence.
     uint64_t nofile[2];
     uint32_t nofile_given;
+    // What a personality keeps beside the table in the same memory: its bytes from the table's
+    // first, 0 for none (KernelPtablePersonality).
+    uint64_t personality_area;
 } KernelPidTable;
 
 enum {
@@ -620,8 +508,21 @@ typedef struct KernelProcessTableHost {
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
+// What keeps a personality's part of the table (KernelPidTable.personality_area) up with its
+// records: called under the table's lock.
+typedef struct {
+    // `record`, new, is of a process that `creator` made (NULL for one nobody did).
+    void (*created)(KernelPidTable *records, KernelPidRecord *record, const KernelPidRecord *creator);
+    // `record` is about to be free.
+    void (*released)(KernelPidTable *records, KernelPidRecord *record);
+    // Process `record` runs a new program, of which `program` is what the worker's loader says to
+    // the personality (kernel_ptable_set_program): NULL for a Linux program.
+    void (*program)(KernelPidTable *records, KernelPidRecord *record, const void *program);
+} KernelPtablePersonality;
+
 typedef struct KernelProcessTable {
     KernelPidTable *records;
+    const KernelPtablePersonality *personality; // set where the records have an area; else NULL
     const KernelProcessTableHost *host;
     void *context; // the host's, passed to its members
     // The pid of the process this view is in, which holds the lock under its name: set once the
@@ -745,108 +646,6 @@ int kernel_ptable_task_exists(KernelProcessTable *table, int32_t caller_tid, int
 int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator);
 int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target);
 int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
-void kernel_ptable_darwin_responsibility_on_exec(KernelProcessTable *table, int32_t pid, int disclaim);
-int kernel_ptable_darwin_responsibility(KernelProcessTable *table, int32_t observer, int32_t target,
-                                       uint64_t *pid, uint64_t *identity);
-enum KernelDarwinDirtyOperation {
-    KERNEL_DARWIN_DIRTY_TRACK = 1, KERNEL_DARWIN_DIRTY_SET, KERNEL_DARWIN_DIRTY_GET, KERNEL_DARWIN_DIRTY_CLEAR,
-};
-int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
-                              const KernelCredentials *caller, uint32_t operation, uint32_t flags);
-enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
-int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
-                                 enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);
-// child == 0 selects the caller. Remote calls require a directly received
-// self right and the identity and image version recorded at receive time.
-int kernel_ptable_darwin_task_policy(KernelProcessTable *table, int32_t caller, int32_t child,
-                                     uint64_t identity, uint32_t version, int suppression, int set,
-                                     KernelDarwinTaskPolicy *policy);
-enum KernelDarwinDiskScope { DARWIN_DISK_PROCESS, DARWIN_DISK_THREAD, DARWIN_DISK_BACKGROUND };
-int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
-                                    enum KernelDarwinDiskScope scope, int set, int32_t *policy);
-int kernel_ptable_darwin_vfs_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
-                                   enum KernelDarwinDiskScope scope, int32_t type, int set, int32_t *policy);
-// Caller has verified the platform app-container authority entitlement.
-int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path);
-int kernel_ptable_darwin_container_registered(KernelProcessTable *table, const char *path);
-int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
-                                         const char *path, const char token[KERNEL_DARWIN_CONTAINER_TOKEN]);
-int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pid,
-                                           const char token[KERNEL_DARWIN_CONTAINER_TOKEN], uint64_t handle);
-int kernel_ptable_release_darwin_container(KernelProcessTable *table, int32_t pid, uint64_t handle);
-int kernel_ptable_darwin_container_access(KernelProcessTable *table, int32_t pid, uint32_t uid, const char *path);
-int kernel_ptable_issue_darwin_extension(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
-                                         const char *path, int writable,
-                                         const char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN]);
-int kernel_ptable_consume_darwin_extension(KernelProcessTable *table, int32_t pid,
-                                           const char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN], uint64_t handle);
-int kernel_ptable_release_darwin_extension(KernelProcessTable *table, int32_t pid, uint64_t handle);
-int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
-void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
-struct DarwinSandboxFile;
-int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
-                                     const struct DarwinSandboxFile *file, const char *subject_path,
-                                     uint16_t *release_policy);
-void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
-                                     const void *entitlements, uint32_t size,
-                                     const void *xml_entitlements, uint32_t xml_size,
-                                     const uint8_t *cdhash, const char *identity, const char *team_id,
-                                     int identity_verified, uint32_t build_platform);
-enum KernelDarwinSignatureQuery { KERNEL_DARWIN_SIGNING_BLOBS, KERNEL_DARWIN_SIGNING_METADATA };
-int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                  uint32_t *status, KernelDarwinEntitlements *entitlements,
-                                  enum KernelDarwinSignatureQuery query);
-// A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
-int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
-                                     unsigned operation, unsigned filter, const char *argument, const char *mount_path);
-int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                        uint8_t *out, size_t capacity, size_t *out_size, int *platform);
-enum KernelDarwinSandboxPathOp {
-    KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
-    KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_DARWIN_SANDBOX_WRITE_DATA,
-    KERNEL_DARWIN_SANDBOX_WRITE_MODE, KERNEL_DARWIN_SANDBOX_WRITE_OWNER,
-    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, KERNEL_DARWIN_SANDBOX_IOCTL,
-    KERNEL_DARWIN_SANDBOX_EXEC, KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
-    KERNEL_DARWIN_SANDBOX_READ_XATTR, KERNEL_DARWIN_SANDBOX_WRITE_XATTR,
-    KERNEL_DARWIN_SANDBOX_WRITE_ACL,
-    KERNEL_DARWIN_SANDBOX_MOUNT, KERNEL_DARWIN_SANDBOX_UNMOUNT,
-    KERNEL_DARWIN_SANDBOX_CHROOT,
-};
-// With no file path, checks whether the operation is unconditionally allowed.
-int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
-                                     const struct DarwinSandboxFile *file);
-int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
-                                     const char *path, const char *mount_path);
-int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
-                                       const char *path, unsigned socket);
-enum KernelDarwinSandboxShmOp {
-    KERNEL_DARWIN_SHM_READ, KERNEL_DARWIN_SHM_CREATE, KERNEL_DARWIN_SHM_WRITE, KERNEL_DARWIN_SHM_UNLINK,
-};
-int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
-                                    enum KernelDarwinSandboxShmOp op, const char *name);
-enum KernelDarwinSandboxSysVOp {
-    KERNEL_DARWIN_SYSV_MSG, KERNEL_DARWIN_SYSV_SEM, KERNEL_DARWIN_SYSV_SHM,
-};
-int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op);
-int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t observer, int32_t target, int entitlements);
-int kernel_ptable_darwin_sandbox_sysctl(KernelProcessTable *table, int32_t pid, const char *name, int write);
-int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
-int kernel_ptable_darwin_sandbox_camera(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, const char *type);
-struct DarwinSandboxIOClient;
-int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
-                                          const struct DarwinSandboxIOClient *client);
-int kernel_ptable_darwin_sandbox_iokit_property(KernelProcessTable *table, int32_t pid, const char *key);
-int kernel_ptable_darwin_sandbox_audit(KernelProcessTable *table, int32_t pid);
-static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
-    return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
-}
-static inline uint32_t kernel_darwin_process_version(const KernelPidRecord *process) {
-    return process->darwin_audit_version ? process->darwin_audit_version : kernel_darwin_pid_version(process->identity);
-}
 // A watch binds to the process currently visible as `pid`, and survives its removal until the
 // observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
 int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,
@@ -863,11 +662,6 @@ void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session);
 int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
 uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid);
-// Select a regular PID for the initial standalone Mach-O before executing it.
-int kernel_ptable_darwin_start_client(KernelProcessTable *table);
-int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_join_init(KernelProcessTable *table, int32_t pid);
-int kernel_ptable_darwin_is_init(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_caught_signal(KernelProcessTable *table, int32_t pid, int signal, int caught);
 int kernel_ptable_init_signal_allowed(KernelProcessTable *table, int32_t sender, int32_t target, int signal);
 static inline uint64_t kernel_pidns_ino(uint32_t id) {
@@ -883,9 +677,10 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
 void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, int32_t status);
 // Process `pid` runs a new program: `comm` (its name's last component; NULL keeps it), the
 // executable's path `exe`, and its arguments, kept as far as they fit (KernelPidProgram).
+// `personality_program` is KernelPtablePersonality.program's.
 // 0 or -ESRCH.
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
-                              size_t argc, char *const argv[], const uint8_t *darwin_uuid);
+                              size_t argc, char *const argv[], const void *personality_program);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
 void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t inode);
 // Which of the `count` mount namespaces `inodes` are held by a live task of a process other than
@@ -1165,23 +960,6 @@ int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_children_cpu(KernelProcessTable *table, int32_t pid, uint64_t *user_ns, uint64_t *system_ns);
 // A copy of the record of `id`: 0, or -ESRCH.
 int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out);
-// Darwin proc_info uses ids in the caller's PID namespace.
-int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
-                                 const KernelCredentials *same_user, KernelPidRecord *out);
-int kernel_ptable_darwin_pidpath(KernelProcessTable *table, int32_t observer, int32_t pid,
-                                 char *out, size_t capacity);
-enum KernelDarwinProcList {
-    KERNEL_DARWIN_PROC_ALL = 1,
-    KERNEL_DARWIN_PROC_PGRP = 2,
-    KERNEL_DARWIN_PROC_UID = 4,
-    KERNEL_DARWIN_PROC_RUID = 5,
-    KERNEL_DARWIN_PROC_PPID = 6,
-};
-int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, unsigned type, uint32_t filter,
-                                  int32_t *ids, unsigned capacity);
-// Policy check for guest operations that already resolved their canonical process ids.
-int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
-                                     unsigned operation);
 // pidfds (core/task/pidfd.h). A pidfd names process `pid`, whose allocation is `identity`: once it
 // is reaped, its wait status stays (KernelPidExit). Nothing when `pid` is no longer that process.
 void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t identity);
@@ -1256,19 +1034,7 @@ void kernel_ptable_ns_file_close_locked(KernelProcessTable *table, int32_t pid, 
 // and a restore find there.
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity);
 void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out);
-int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
-                              char login[KERNEL_DARWIN_LOGIN_BYTES], int set);
 int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set);
-int kernel_ptable_darwin_mempath(KernelProcessTable *table, char mempath[KERNEL_DARWIN_MEMPATH_BYTES], int set);
-int kernel_ptable_darwin_external_root(KernelProcessTable *table);
-int kernel_ptable_create_coalition(KernelProcessTable *table, int32_t pid, unsigned flags, uint64_t *id);
-int kernel_ptable_end_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, int reap);
-int kernel_ptable_name_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, const char *name);
-int kernel_ptable_set_coalition_write_limit(KernelProcessTable *table, int32_t pid, uint64_t id, int64_t mib);
-uint64_t kernel_ptable_charge_coalition_write(KernelProcessTable *table, uint64_t id, uint64_t bytes);
-int kernel_ptable_join_spawn_coalitions(KernelProcessTable *table, int32_t pid,
-                                        const KernelDarwinCoalitionMembership *membership);
-void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]);
 
 // ---- Robust futex lists -------------------------------------------------------------------------
 
@@ -1299,9 +1065,6 @@ typedef struct KernelSignalTarget {
     int32_t sid;
     int32_t tgid; // its process
 } KernelSignalTarget;
-
-// The installed Sandbox policy on a caller sending to a resolved process or thread.
-int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t caller, const KernelSignalTarget *target);
 
 // The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1
 // for every process but the first one (pid 1) and the caller, or -pgid. Returns how many (at most

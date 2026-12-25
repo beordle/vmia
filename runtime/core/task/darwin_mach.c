@@ -1765,10 +1765,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             if (kind != DARWIN_PORT_AUDIT_SESSION) {
                 KernelProcessTable *table = kernel_cred_table(task->process);
                 KernelPidRecord rec;
-                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, pid, 0, NULL, &rec)) {
+                KernelDarwinRecord rec_darwin;
+                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, pid, 0, NULL, &rec, &rec_darwin)) {
                     identity = rec.identity;
                     direct = descriptor.type == MACH_CHANNEL_TASK_SELF && pid > 0 &&
-                             packet->audit[5] == (uint32_t)pid && packet->audit[7] == kernel_darwin_process_version(&rec);
+                             packet->audit[5] == (uint32_t)pid && packet->audit[7] == kernel_darwin_process_version(&rec, &rec_darwin);
                 }
             }
             DarwinPort *tp = darwin_task_send_right(state, kind, pid, identity);
@@ -1917,7 +1918,7 @@ int kernel_darwin_needs_mach_poll(KernelProcess *process) {
     const DarwinAbiState *state = kernel_darwin_state(process);
     KernelProcessTable *table = kernel_cred_table(process);
     if (table && table->records &&
-        atomic_load_explicit(&table->records->darwin_remote_map_pending, memory_order_relaxed))
+        atomic_load_explicit(&kernel_ptable_darwin_area(table->records)->remote_map_pending, memory_order_relaxed))
         return 1;
     if (__atomic_load_n(&state->hid_queues[0].queue_addr, __ATOMIC_RELAXED) ||
         __atomic_load_n(&state->hid_queues[1].queue_addr, __ATOMIC_RELAXED))
@@ -2357,10 +2358,9 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
-        int32_t init_pid = (task->process->instance && task->process->instance->processes &&
-                            task->process->instance->processes->records &&
-                            task->process->instance->processes->records->darwin_init)
-                           ? task->process->instance->processes->records->darwin_init : 1;
+        const KernelProcessTable *table = task->process->instance ? task->process->instance->processes : NULL;
+        const KernelDarwinProcessArea *area = table && table->records ? kernel_ptable_darwin_area(table->records) : NULL;
+        int32_t init_pid = area && area->init ? area->init : 1;
         int32_t recv_pid = (msg_id == 70000 && destination && destination->channel && state->channels)
                            ? kernel_channel_receiver_pid(state->channels, destination->channel) : 0;
         DarwinPort *task_port = darwin_port(state, descriptor.name);
@@ -4306,7 +4306,8 @@ static int darwin_task_identity_token_rpc(KernelTask *task, const DarwinPort *se
     if (!identity) {
         KernelProcessTable *table = kernel_cred_table(task->process);
         KernelPidRecord rec;
-        if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, target_pid, 0, NULL, &rec))
+        KernelDarwinRecord rec_darwin;
+        if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, target_pid, 0, NULL, &rec, &rec_darwin))
             identity = rec.identity;
     }
     uint32_t kind = id == 3457 ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
@@ -4336,7 +4337,7 @@ static int darwin_task_special_port(KernelTask *task, uint64_t address,
         // In 25A362 launchd publishes its root server in the coalition slot
         // during boot, before enabling the launchctl slot for the same port.
         KernelProcessTable *table = kernel_cred_table(task->process);
-        if (!channel && table && table->records->darwin_sandbox_schema == DARWIN_SANDBOX_MACOS_25A362)
+        if (!channel && kernel_ptable_darwin_sandbox_schema(table) == DARWIN_SANDBOX_MACOS_25A362)
             channel = darwin_host_port_channel(task, DARWIN_HOST_COALITION_PORT);
         break;
     }
@@ -4540,7 +4541,8 @@ static int darwin_task_info(KernelTask *task, const DarwinPort *target, uint64_t
     if (target && target->kind == DARWIN_PORT_TASK_NAME) {
         KernelProcessTable *table = kernel_cred_table(task->process);
         KernelPidRecord rec;
-        if (!table || kernel_ptable_darwin_pidinfo(table, task->process->pid, target->watch_pid, 0, NULL, &rec) ||
+        KernelDarwinRecord rec_darwin;
+        if (!table || kernel_ptable_darwin_pidinfo(table, task->process->pid, target->watch_pid, 0, NULL, &rec, &rec_darwin) ||
             (target->watch_identity && rec.identity != target->watch_identity))
             return DARWIN_KERN_FAILURE;
         DarwinAuditInfo info = darwin_audit_info(task);
@@ -4551,7 +4553,7 @@ static int darwin_task_info(KernelTask *task, const DarwinPort *target, uint64_t
         reply.token[4] = rec.cred.gid;
         reply.token[5] = (uint32_t)target->watch_pid;
         reply.token[6] = (uint32_t)info.session;
-        reply.token[7] = kernel_darwin_process_version(&rec);
+        reply.token[7] = kernel_darwin_process_version(&rec, &rec_darwin);
     } else {
         darwin_audit_token(task, reply.token);
     }

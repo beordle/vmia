@@ -534,7 +534,8 @@ static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint
 
 uint32_t darwin_process_version(KernelProcessTable *table, int32_t pid) {
     KernelPidRecord record;
-    if (table && !kernel_ptable_get(table, pid, &record)) return kernel_darwin_process_version(&record);
+    KernelDarwinRecord record_darwin;
+    if (table && !kernel_ptable_darwin_get(table, pid, &record, &record_darwin)) return kernel_darwin_process_version(&record, &record_darwin);
     return kernel_darwin_pid_version((uint32_t)pid);
 }
 
@@ -735,20 +736,21 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
     const int self = visible == kernel_getpid(task);
     const KernelCredentials *caller = kernel_task_cred(task);
     KernelPidRecord record = {.id = visible, .state = KERNEL_PID_RUNNING, .cred = *caller};
+    KernelDarwinRecord record_darwin = {0};
     if (table) {
         const KernelCredentials *same_user = !self && (args[2] == BSD_INFO || args[2] == BSD_UNIQUE) ? caller : NULL;
         int include_zombie = args[2] != COALITION_INFO && args[3] != 0;
-        int error = kernel_ptable_darwin_pidinfo(table, pid, visible, include_zombie, same_user, &record);
+        int error = kernel_ptable_darwin_pidinfo(table, pid, visible, include_zombie, same_user, &record, &record_darwin);
         if (error) return error;
     } else if (self) {
         record.identity = (uint32_t)task->process->pid;
-        memcpy(record.darwin_executable_uuid, kernel_darwin_state(task->process)->executable_uuid, sizeof(record.darwin_executable_uuid));
+        memcpy(record_darwin.executable_uuid, kernel_darwin_state(task->process)->executable_uuid, sizeof(record_darwin.executable_uuid));
     } else {
         return -LINUX_ESRCH;
     }
     if (args[2] == PLATFORM_INFO) {
-        if (!record.darwin_build_platform) return -LINUX_ENOSYS;
-        int error = guest_copy_out(task->process->memory, args[4], &record.darwin_build_platform, size);
+        if (!record_darwin.build_platform) return -LINUX_ENOSYS;
+        int error = guest_copy_out(task->process->memory, args[4], &record_darwin.build_platform, size);
         return error ? error : (int64_t)size;
     }
     if (args[2] == TASK_INFO) {
@@ -766,18 +768,18 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
     }
     if (args[2] == COALITION_INFO) {
         DarwinProcCoalitionInfo info = {0};
-        _Static_assert(sizeof(info.id) == sizeof(record.darwin_coalitions.id), "Darwin coalition types");
-        memcpy(info.id, record.darwin_coalitions.id, sizeof(info.id));
+        _Static_assert(sizeof(info.id) == sizeof(record_darwin.coalitions.id), "Darwin coalition types");
+        memcpy(info.id, record_darwin.coalitions.id, sizeof(info.id));
         int error = guest_copy_out(task->process->memory, args[4], &info, size);
         return error ? error : (int64_t)size;
     }
     DarwinProcBsdUniqueInfo info = {.unique = {.identity = record.identity}};
-    if (record.parent || visible != 1) info.unique.parent_identity = record.darwin_parent_identity;
-    info.unique.version = (int32_t)kernel_darwin_process_version(&record);
+    if (record.parent || visible != 1) info.unique.parent_identity = record_darwin.parent_identity;
+    info.unique.version = (int32_t)kernel_darwin_process_version(&record, &record_darwin);
     if (info.unique.parent_identity)
-        info.unique.parent_version = (int32_t)(record.darwin_parent_version ? record.darwin_parent_version :
+        info.unique.parent_version = (int32_t)(record_darwin.parent_version ? record_darwin.parent_version :
                                               kernel_darwin_pid_version(info.unique.parent_identity));
-    memcpy(info.unique.executable_uuid, record.darwin_executable_uuid, sizeof(info.unique.executable_uuid));
+    memcpy(info.unique.executable_uuid, record_darwin.executable_uuid, sizeof(info.unique.executable_uuid));
 
     if (args[2] != UNIQUE_ID) {
         const KernelCredentials *cred = self ? caller : &record.cred;
@@ -902,7 +904,8 @@ static int64_t darwin_coalition_ledger(KernelTask *task, const uint64_t args[8])
 static void darwin_charge_write(KernelTask *task, const DarwinHost *darwin, int fd, uint64_t bytes) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     KernelPidRecord process;
-    if (!table || kernel_ptable_get(table, task->process->pid, &process) || !process.darwin_coalitions.id[0])
+    KernelDarwinRecord state;
+    if (!table || kernel_ptable_darwin_get(table, task->process->pid, &process, &state) || !state.coalitions.id[0])
         return;
     GuestFileDescription *file = guest_fd_acquire((task->process->files ? task->process->files->table : NULL), fd);
     if (!file) return;
@@ -910,7 +913,7 @@ static void darwin_charge_write(KernelTask *task, const DarwinHost *darwin, int 
     int regular = !kernel_file_stat(file, &status) && (status.mode & 0170000u) == 0100000u;
     guest_file_release(file);
     if (regular) {
-        uint64_t id = process.darwin_coalitions.id[0];
+        uint64_t id = state.coalitions.id[0];
         uint64_t threshold = kernel_ptable_charge_coalition_write(table, id, bytes);
         if (threshold && darwin->coalition_write_limit_exceeded) darwin->coalition_write_limit_exceeded(id, threshold);
     }
@@ -1246,7 +1249,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             break;
         }
         KernelPidRecord rec;
-        if (kernel_ptable_darwin_pidinfo(table, task->process->pid, target_pid, 0, NULL, &rec)) {
+        KernelDarwinRecord rec_darwin;
+        if (kernel_ptable_darwin_pidinfo(table, task->process->pid, target_pid, 0, NULL, &rec, &rec_darwin)) {
             result.value = DARWIN_KERN_FAILURE;
             break;
         }

@@ -70,4 +70,10 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
 // which kernel_ptable_format made empty. 0, or -LINUX_EINVAL with *why saying what is wrong.
 int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why);
 
+// An empty table to read one into, with the parts that `like`, the table of this worker's instance,
+// has beside it: NULL without memory; free() frees it. And its contents into `table`, which is
+// `like` and still empty.
+KernelPidTable *kernel_snapshot_process_table_new(const KernelPidTable *like);
+void kernel_snapshot_process_table_take(KernelPidTable *table, const KernelPidTable *from);
+
 #endif

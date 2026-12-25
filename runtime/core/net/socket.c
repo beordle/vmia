@@ -271,7 +271,7 @@ static int socket_sandbox(unsigned operation, const KernelPath *path, enum Darwi
     if (!kernel_current || !kernel_current->process) return 0;
     KernelProcess *process = kernel_current->process;
     KernelProcessTable *table = kernel_cred_table(process);
-    if (!table || !table->records->darwin_sandbox_schema) return 0;
+    if (!kernel_ptable_darwin_sandbox_schema(table)) return 0;
     char name[KERNEL_PATH_MAX];
     if (path) {
         int error = kernel_path_guest_name(path, name, sizeof(name));

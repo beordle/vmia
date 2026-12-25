@@ -654,14 +654,17 @@ static void test_container_resolution(void) {
     int64_t dirfd = open_path(base, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(dirfd >= 0);
 
-    KernelPidTable *records = calloc(1, sizeof(*records));
-    if (!records) abort();
+    struct { KernelPidTable table; KernelDarwinProcessArea darwin; } *memory = calloc(1, sizeof(*memory));
+    if (!memory) abort();
+    KernelPidTable *records = &memory->table;
     KernelProcessTable processes;
     kernel_ptable_format(records);
+    kernel_ptable_darwin_format(records, &memory->darwin);
     kernel_ptable_attach(&processes, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&processes);
     CHECK_EQ(kernel_ptable_add_process(&processes, 42, 0, 17, 0, 0, "/bin/app"), 42);
     records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
-    records->darwin_sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
+    memory->darwin.sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
     kernel_ptable_set_darwin_platform(&processes, 42, 1);
     CHECK_EQ(kernel_ptable_register_darwin_container(&processes, 42, 0, base), 0);
     KernelLeaseTable leases = {0};
@@ -680,9 +683,10 @@ static void test_container_resolution(void) {
     kernel_ptable_finish_darwin_exec(&processes, 42, 0, NULL, 0, NULL, 0, NULL, "com.example.app", NULL, 0, 0);
     kernel_ptable_set_darwin_platform(&processes, 42, 1);
     KernelPidRecord target;
-    CHECK_EQ(kernel_ptable_get(&processes, 42, &target), 0);
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&processes, 42, &target, &state), 0);
     static const char token[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdef";
-    CHECK_EQ(kernel_ptable_issue_darwin_container(&processes, 43, 42, kernel_darwin_process_version(&target),
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&processes, 43, 42, kernel_darwin_process_version(&target, &state),
                                                  base, token), 0);
     CHECK_EQ(open_path(file, KOPEN_RDONLY, 0), -LINUX_EPERM);
     CHECK_EQ(kernel_ptable_consume_darwin_container(&processes, 42, token, 100), 0);
