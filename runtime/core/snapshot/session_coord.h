@@ -14,7 +14,7 @@
 enum {
     SNAPSHOT_SESSION_LIMIT = 256,
     SNAPSHOT_SESSION_OBJECT_LIMIT = 8192,
-    SNAPSHOT_DARWIN_BACKINGS_MAX = 2048,
+    SNAPSHOT_OBJECT_MOVES_MAX = 2048,
 };
 
 enum {
@@ -68,12 +68,12 @@ typedef struct {
 typedef struct {
     uint32_t old_index;
     uint32_t old_generation;
-    uint32_t kind; // KERNEL_OBJECT_DARWIN_MEMORY or KERNEL_OBJECT_DARWIN_SURFACE
+    uint32_t kind; // KERNEL_OBJECT_*, one a personality has shared objects of
     uint32_t reserved;
     uint64_t size;
     int64_t handle_id;     // broker hold_handle id of the restored backing
     KernelObjectId new_id; // restored KernelObjectId in Instance.objects
-} KernelSnapshotDarwinBacking;
+} KernelSnapshotObjectMove;
 
 typedef struct {
     _Atomic uint32_t epoch;       // incremented per checkpoint round
@@ -91,20 +91,20 @@ typedef struct {
     // even when the leader has no descriptor for this object. Zero until first publication.
     _Atomic uint64_t core_descriptions[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
     KernelSnapshotSharedEntry shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
-    uint32_t darwin_backing_count;
-    KernelSnapshotDarwinBacking darwin_backings[SNAPSHOT_DARWIN_BACKINGS_MAX];
+    uint32_t object_move_count;
+    KernelSnapshotObjectMove object_moves[SNAPSHOT_OBJECT_MOVES_MAX];
 } KernelSnapshotCoord;
 
 // Shared multi-worker restore barrier helpers (used by Darwin AArch64/x86-64 and Linux x86-64).
-static inline const KernelSnapshotDarwinBacking *snapshot_coord_find_darwin_backing(
+static inline const KernelSnapshotObjectMove *snapshot_coord_object_moved(
     const KernelSnapshotCoord *coord, uint32_t old_index, uint32_t old_generation) {
     if (!coord || !old_index) return NULL;
-    uint32_t count = coord->darwin_backing_count;
-    if (count > SNAPSHOT_DARWIN_BACKINGS_MAX) count = SNAPSHOT_DARWIN_BACKINGS_MAX;
+    uint32_t count = coord->object_move_count;
+    if (count > SNAPSHOT_OBJECT_MOVES_MAX) count = SNAPSHOT_OBJECT_MOVES_MAX;
     for (uint32_t i = 0; i < count; ++i) {
-        if (coord->darwin_backings[i].old_index == old_index &&
-            coord->darwin_backings[i].old_generation == old_generation)
-            return &coord->darwin_backings[i];
+        if (coord->object_moves[i].old_index == old_index &&
+            coord->object_moves[i].old_generation == old_generation)
+            return &coord->object_moves[i];
     }
     return NULL;
 }

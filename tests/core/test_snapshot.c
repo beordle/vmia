@@ -5,6 +5,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/snapshot/format.h"
+#include "core/snapshot/personality.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/darwin_state.h"
 #include "core/task/seccomp.h"
@@ -279,9 +280,9 @@ static void check_seccomp_snapshot(void) {
     kernel_seccomp_clear(&dst);
 }
 
-// A worker without abi-darwin must refuse the extension before writing any records
-// after the writer header, even when only a dyld cache backing is present.
-static void check_missing_darwin_extension(void) {
+// A worker without a personality's table (core/snapshot/personality.h) refuses its program before
+// writing any record.
+static void check_missing_personality(void) {
     KernelProcess *process = calloc(1, sizeof(*process));
     DarwinAbiState *state = calloc(1, sizeof(*state));
     CHECK(process && state);
@@ -290,18 +291,60 @@ static void check_missing_darwin_extension(void) {
         free(process);
         return;
     }
+    process->personality = &kernel_darwin_personality;
     process->personality_state = state;
+    state->active = 1;
     KernelSnapshotSave save = {.process = process};
     Stream stream = {0};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     size_t header_size = stream.size;
-    state->cache_backing_count = 1;
     CHECK_EQ(kernel_snapshot_save(&save, &writer), -LINUX_ENOTSUP);
-    CHECK(strstr(save.message, "Darwin") != NULL);
+    CHECK(strstr(save.message, kernel_darwin_personality.name) != NULL);
     CHECK_EQ(stream.size, header_size);
     snapshot_writer_release(&writer);
     free(stream.data);
+    free(state);
+    free(process);
+}
+
+// A mapping that holds a segment of the shared cache is cut where the segment begins and ends.
+static void check_cache_pieces(void) {
+    KernelProcess *process = calloc(1, sizeof(*process));
+    DarwinAbiState *state = calloc(1, sizeof(*state));
+    GuestMemory *memory = calloc(1, sizeof(*memory));
+    CHECK(process && state && memory);
+    if (process && state && memory) {
+        process->personality_state = state;
+        MmSpace space = {.memory = memory};
+        KernelSnapshotSave save = {.process = process, .memory = &space};
+        GuestRegion region = {.start = {0x10000}, .size = 0x8000, .permissions = GUEST_READ | GUEST_WRITE};
+        KernelSnapshotPiece piece;
+        CHECK(!kernel_darwin_snapshot.piece(&save, region, 0x10000, &piece));
+        DarwinCacheBacking *cache = kernel_darwin_cache_backing_new(process);
+        *cache = (DarwinCacheBacking){.guest_start = 0x12000, .size = 0x3000, .file_offset = 0x4000, .writable = 1,
+                                      .path = "/cache"};
+        const struct { uint64_t from, end, offset; int kind; } expected[] = {
+            {0x10000, 0x12000, 0, REGION_MEMORY},
+            {0x12000, 0x15000, 0x4000, REGION_RW_FILE_REBASED},
+            {0x15000, 0x18000, 0, REGION_MEMORY},
+        };
+        for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+            CHECK_EQ(kernel_darwin_snapshot.piece(&save, region, expected[i].from, &piece), 1);
+            CHECK_EQ(piece.end, expected[i].end);
+            CHECK_EQ(piece.kind, expected[i].kind);
+            CHECK_EQ(piece.has_pages, 1);
+            if (piece.kind != REGION_MEMORY) CHECK_EQ(piece.offset, expected[i].offset);
+        }
+        // Read-only memory is not the writable segment; a read-only segment has no pages to write.
+        region.permissions = GUEST_READ;
+        CHECK(!kernel_darwin_snapshot.piece(&save, region, 0x10000, &piece));
+        cache->writable = 0;
+        CHECK_EQ(kernel_darwin_snapshot.piece(&save, region, 0x12000, &piece), 1);
+        CHECK_EQ(piece.kind, REGION_RO_FILE);
+        CHECK_EQ(piece.has_pages, 0);
+    }
+    free(memory);
     free(state);
     free(process);
 }
@@ -320,7 +363,8 @@ static void check_page_versions(void) {
 
 int main(void) {
     check_page_versions();
-    check_missing_darwin_extension();
+    check_missing_personality();
+    check_cache_pieces();
     check_records();
     check_session_directory();
     check_seccomp_snapshot();

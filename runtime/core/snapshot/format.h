@@ -13,7 +13,7 @@ enum {
     REGION_RO_FILE = 4,    // clean read-only private file mapping (e.g. dyld_shared_cache): guest path + offset
     REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
     REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
-    REGION_DARWIN_BACKING = 7,  // shared Darwin Mach memory entry or IOSurface backing (SNAPSHOT_DARWIN_BACKINGS)
+    REGION_PERSONALITY_OBJECT = 7,  // a shared object of the personality (SNAPSHOT_PERSONALITY_OBJECTS)
     REGION_GPU_BACKING = 8,     // shared Virtio-GPU GEM/dma-buf backing (rebound via kernel_gpu_restore_backing)
 };
 

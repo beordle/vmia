@@ -1342,15 +1342,8 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
     return fd;
 }
 
-static const DarwinSnapshotOps darwin_snapshot_ops = {
-    .save = kernel_darwin_snapshot_save,
-    .restore = kernel_darwin_snapshot_restore,
-    .rebase_page = darwin_cache_rebase_v5_page,
-    .rebase_pages = darwin_cache_rebase_v5_pages,
-};
-
 void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save) {
-    save->darwin = &darwin_snapshot_ops;
+    save->personality = &kernel_darwin_snapshot;
     DarwinGuestProcess *self = owner_of(process);
     save->process = &self->process;
     save->files = &self->kernel_files;
@@ -1365,7 +1358,7 @@ void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
 }
 
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
-    restore->darwin = &darwin_snapshot_ops;
+    restore->personality = &kernel_darwin_snapshot;
     restore->process = &root.process;
     restore->files = &root.kernel_files;
     restore->proc = &mounts.vfs.proc;
