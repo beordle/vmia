@@ -19,7 +19,9 @@
 #      HostAsync, KernelFsOps, KernelFileOps, KernelBrokerHost): those are host/<os>/'s;
 #   7. every variable of the caller's environment read in runtime/ (getenv, secure_getenv, _wgetenv,
 #      GetEnvironmentVariable) is listed in tools/environment_known.txt, and every line there still
-#      has its call: settings come from the command line (refactor/31-cli.md, section 3).
+#      has its call: settings come from the command line (refactor/31-cli.md, section 3);
+#   8. the files of core/ but Darwin's own (darwin_*) name the Darwin personality no more often than
+#      tools/darwin_in_core.txt says, file by file (tools/darwin_in_core.py): the counts only shrink.
 #
 # The separate desktop and checkpoint builds use runtime/legacy and tests/legacy.
 #
@@ -200,6 +202,9 @@ while read -r file variable; do
     printf 'check_layout: tools/environment_known.txt: %s no longer reads %s; remove the line\n' "$file" "$variable" >&2
     status=1
 done <"$tmp/environment-stale"
+
+# 8: the Darwin personality in core/.
+python3 tools/darwin_in_core.py || status=1
 
 # 5: the directories of runtime/, and no executables. Empty directories and
 # those containing only ignored files aren't part of the source layout.
