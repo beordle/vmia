@@ -114,6 +114,9 @@ PAGE_CASES = {
     'memory.revoke-across-threads': ('revoke', b'protection fault at requested address\n'),
     'memory.remap-across-threads': ('remap', b'thread observed replacement mapping\n'),
 }
+# Seconds for the host's compiler to build a native test: on a machine busy with other jobs it can take
+# longer than a case may run, and how fast it is is no result of the case.
+COMPILE_TIMEOUT = 300
 NATIVE_CASES = ('core.fd-table', SECCOMP_CASE, MEMFD_REOPEN_CASE, 'loader.static-entry', 'loader.static-pie', 'loader.dlopen',
                 'memory.shared-alias', VDSO_CASE) + tuple(PAGE_CASES)
 
@@ -922,7 +925,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
             if key not in built:
                 binary = Path(temporary) / (output or Path(source).stem)
                 expect(run([args.cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-                            sources / source, *flags, '-o', binary]), 0)
+                            sources / source, *flags, '-o', binary], timeout=COMPILE_TIMEOUT), 0)
                 built[key] = binary
             return built[key]
 
