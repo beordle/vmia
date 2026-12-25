@@ -21,11 +21,24 @@ enum {
 
 // ---- One operation: the lock, and what it leaves to do once released ----------------------------
 
+void kernel_transport_wake_spill(KernelTransportOp *op, unsigned index, uint8_t ev) {
+    memset(op->in, 0, sizeof(op->in));
+    memset(op->out, 0, sizeof(op->out));
+    for (unsigned i = 0; i < op->fast_wake_count; ++i) {
+        unsigned idx = op->fast_wake_idx[i];
+        if (op->fast_wake_ev[i] & 1u) op->in[idx / 64] |= (uint64_t)1 << (idx % 64);
+        if (op->fast_wake_ev[i] & 2u) op->out[idx / 64] |= (uint64_t)1 << (idx % 64);
+    }
+    op->bitmap_dirty = 1;
+    if (ev & 1u) op->in[index / 64] |= (uint64_t)1 << (index % 64);
+    if (ev & 2u) op->out[index / 64] |= (uint64_t)1 << (index % 64);
+}
+
 static void start(KernelTransportOp *op, KernelTransport *view) {
     op->view = view;
     op->area = view->area;
-    memset(op->in, 0, sizeof(op->in));
-    memset(op->out, 0, sizeof(op->out));
+    op->fast_wake_count = 0;
+    op->bitmap_dirty = 0;
     op->closing_count = 0;
     op->collect = 0;
     op->retired_rights = 0;
@@ -150,16 +163,28 @@ void kernel_transport_end(KernelTransportOp *op) {
     if (!op->view->wake) return;
     if (op->pool_freed) kernel_wake_notify(op->view->wake, &area->pool_wake, GUEST_EVENT_OUT);
     uint32_t epoll_events = 0;
-    for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
-        uint64_t bits = op->in[word] | op->out[word];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            uint64_t mask = (uint64_t)1 << bit;
-            uint32_t events = ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
-            kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
-            if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, word * 64 + bit, events);
+    if (!op->bitmap_dirty) {
+        for (unsigned i = 0; i < op->fast_wake_count; ++i) {
+            unsigned idx = op->fast_wake_idx[i];
+            uint32_t events = ((op->fast_wake_ev[i] & 1u) ? GUEST_EVENT_IN : 0) |
+                              ((op->fast_wake_ev[i] & 2u) ? GUEST_EVENT_OUT : 0);
+            kernel_wake_notify(op->view->wake, &area->endpoints[idx].wake, events);
+            if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, idx, events);
             epoll_events |= events;
+        }
+    } else {
+        for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
+            uint64_t bits = op->in[word] | op->out[word];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                uint64_t mask = (uint64_t)1 << bit;
+                uint32_t events =
+                    ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
+                kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
+                if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, word * 64 + bit, events);
+                epoll_events |= events;
+            }
         }
     }
     if (epoll_events && op->view->epoll_wake)

@@ -192,6 +192,14 @@ static void connect(MmGapNode *l, MmGapNode *r) {
     if (r) r->prev = l;
 }
 
+// A generation (GuestMemory.region_gen) no layout of the process had before. One counter for all of
+// them: an address space made anew where another was starts again from an empty GuestMemory, and a
+// count of its own would come to the values that threads still keep pointers for (guest_memory.c).
+static uint64_t next_generation(void) {
+    static _Atomic uint64_t last;
+    return atomic_fetch_add_explicit(&last, 1, memory_order_relaxed) + 1;
+}
+
 MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
                              MmGapNode *items, size_t count, MmInterval dirty) {
     GapEdit edit = {memory->page_size - 1, mm_metrics ? &mm_metrics->work[MM_GAP_UPDATE] : NULL};
@@ -213,7 +221,7 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
     } else connect(l, r);
     memory->region_root = concat(edit, concat(edit, prefix.before, middle), suffix.after);
     memory->region_count = gap_count(memory->region_root);
-    ++memory->region_gen;
+    memory->region_gen = next_generation();
     memory->regions = NULL;
     memory->regions_indexed = 1 | (memory->regions_indexed & REGION_REFS_MISSING);
     if (!memory->region_root) memory->regions_indexed = 1;
@@ -244,7 +252,7 @@ void guest_regions_dispose(GuestMemory *memory) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
-    ++memory->region_gen;
+    memory->region_gen = next_generation();
 }
 
 GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
@@ -259,7 +267,7 @@ GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
-    ++memory->region_gen;
+    memory->region_gen = next_generation();
     memory->regions_indexed = 0;
     memory->regions = regions;
     return regions;

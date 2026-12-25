@@ -116,6 +116,15 @@ Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`�
 from it. It replaces the instance's pid counter, `core/job_control.c` (setpgid, setsid and
 terminal job control are operations on the same records now) and `host/posix/host_instance.c`.
 
+**Finding a record.** The table holds an index of its live records (`index_link`): a bitmap of the
+slots in use, which scans walk instead of every slot ever used, and hash chains by id, so that
+looking for an id nothing has costs no more than finding one (`kill` of a missing pid 50,000 times
+beside 2,000 ended threads: native 5.7 ms, 137 ms before, 15.5 ms now; medians of 4 interleaved runs
+on this container's 4 vCPUs). Both change under the table's lock. A process killed while it held the
+lock may leave the index half changed, so whoever takes the lock over makes it again from the records
+(`index_rebuild`; `tests/core/test_process_table.c`, `check_dead_holder`). Only the check whether a
+lock's holder is gone looks for a record without the lock, and it reads the slots (`find_unlocked`).
+
 **Layout.** `KernelPidTable`: a header (magic, version, size), the lock word, the last id handed
 out, 64 controlling-terminal records and 1024 process/thread records of 104 bytes each
 (`KernelPidRecord`: id, thread group, parent, process group, session, terminal, state, kind,

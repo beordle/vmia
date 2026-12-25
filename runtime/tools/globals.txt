@@ -40,6 +40,7 @@ core/ipc/ipc_area.c claimed host  who makes the host process's own System V reco
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
 core/ipc/ipc_area.c own host  the System V records of a host process whose instance shares no memory
+core/mm/gap_tree.c last host  the last region generation given out: none comes twice in a host process
 core/mm/guest_window.c kept host  closed guest windows this host process keeps for its next guest process, a cache of its reservations
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c prior_suspend instance  host sleep before the instance's monotonic origin
@@ -167,6 +168,9 @@ worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has
 worker/wasm32_guest.c g_wasm32_ctl_snap     host  synchronizes live control-channel VMIAWASM snapshot requests between the worker's control thread and the running wasm32 guest
 
 display/wayland.c wl_debug host  the trace switch (WaylandOptions.debug) of the compositor this host process made last
+core/net/unix_socket.c threads host  which spare a thread starts at
+core/net/unix_socket.c unix_file_spare_spares host  spare UnixFile handles
+core/net/unix_socket.c unix_local_spare_spares host  spare UnixLocal entries
 core/fs/overlayfs.c threads host  per-thread scratch pool registry for overlayfs path walks
 core/fs/overlayfs.c where_pair_spares host  thread-local spare Where pairs for overlayfs lookups
 core/fs/tmpfs.c threads host  per-thread scratch pool registry for tmpfs file handles

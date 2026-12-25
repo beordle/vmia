@@ -562,6 +562,58 @@ static void check_fork_waiters(KernelEpollRegistry *reg, KernelLocalInstance *in
     CHECK_EQ(kernel_epoll_ctl(reg, reg->files, epfd, GUEST_EVENT_DEL, efd, (GuestFdEvent){0}), 0);
 }
 
+// Many watches on one epoll: one is found, changed and taken off wherever it stands, watched and idle
+// ones alike, two descriptors of one file apart, and a short wait reports each ready one in turn.
+static void check_many_watches(KernelEpollRegistry *reg) {
+    enum { COUNT = 24 };
+    int fds[COUNT], ep = (int)kernel_epoll_create(reg, reg->files, 0);
+    GuestFdEvent out[COUNT];
+    for (int i = 0; i < COUNT; ++i) {
+        fds[i] = (int)kernel_eventfd_create(reg->files, 0, GUEST_EVENT_NONBLOCK);
+        GuestFdEvent event = {.flags = GUEST_EVENT_IN, .data = (uint64_t)i};
+        CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_ADD, fds[i], event), 0);
+    }
+    CHECK_EQ(kernel_epoll_wait(reg, reg->files, ep, out, COUNT, 0), 0); // all of them idle now
+    int twin = guest_fd_dup(reg->files, fds[5], 0, 0);
+    GuestFdEvent event = {.flags = GUEST_EVENT_IN, .data = 500};
+    CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_MOD, twin, event), -LINUX_ENOENT);
+    CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_ADD, twin, event), 0);
+    CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_ADD, twin, event), -LINUX_EEXIST);
+    // From the idle list: the first added, one in the middle and the last; and one changed.
+    const int gone[] = {0, 11, COUNT - 1};
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_DEL, fds[gone[i]], event), 0);
+        CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_DEL, fds[gone[i]], event), -LINUX_ENOENT);
+    }
+    event.data = 700;
+    CHECK_EQ(kernel_epoll_ctl(reg, reg->files, ep, GUEST_EVENT_MOD, fds[7], event), 0);
+    for (int i = 0; i < COUNT; ++i) CHECK_EQ(add(1, fds[i]), 8);
+    // COUNT - 3 and the twin are ready; five at a time, none is seen again before the others.
+    uint64_t seen[COUNT];
+    int total = 0;
+    while (total < 20) {
+        int got = (int)kernel_epoll_wait(reg, reg->files, ep, out, 5, 0);
+        CHECK_EQ(got, 5);
+        for (int i = 0; i < got; ++i) {
+            for (int j = 0; j < total; ++j) CHECK(seen[j] != out[i].data);
+            seen[total++] = out[i].data;
+        }
+    }
+    int count = (int)kernel_epoll_wait(reg, reg->files, ep, out, COUNT, 0), changed = 0, twins = 0;
+    CHECK_EQ(count, COUNT - 3 + 1);
+    for (int i = 0; i < count; ++i) {
+        CHECK(out[i].data != 0 && out[i].data != 11 && out[i].data != COUNT - 1 && out[i].data != 7);
+        changed += out[i].data == 700;
+        twins += out[i].data == 500;
+    }
+    CHECK_EQ(changed, 1);
+    CHECK_EQ(twins, 1);
+    CHECK_EQ(guest_fd_close(reg->files, twin), 0);
+    for (int i = 0; i < COUNT; ++i) CHECK_EQ(guest_fd_close(reg->files, fds[i]), 0);
+    CHECK_EQ(kernel_epoll_wait(reg, reg->files, ep, out, COUNT, 0), 0);
+    CHECK_EQ(guest_fd_close(reg->files, ep), 0);
+}
+
 int main(void) {
     static TestInstance instance;
     test_instance_start(&instance, 1);
@@ -577,6 +629,7 @@ int main(void) {
     check_epoll_exclusive_validation(&reg, epfd, efd);
     check_fork_waiters(&reg, &instance.local, epfd, efd);
     check_alarm_timerfds(&files);
+    check_many_watches(&reg);
 
     uint64_t value = 0;
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), -LINUX_EAGAIN);
