@@ -7,6 +7,7 @@
 #include "personality/darwin/devices.h"
 #include "personality/darwin/surface.h"
 #include "personality/darwin/windowserver.h"
+#include "personality/darwin/shared.h"
 #include "core/linux_errno.h"
 #include "core/event/waiter.h"
 #include "core/host_memory.h"
@@ -1353,8 +1354,8 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
     switch (request.selector) {
     case DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE: {
         uint32_t dw = DARWIN_FRAMEBUFFER_WIDTH, dh = DARWIN_FRAMEBUFFER_HEIGHT;
-        if (task->process->instance && task->process->instance->darwin_display_mode) {
-            uint64_t mode = atomic_load(task->process->instance->darwin_display_mode);
+        if (task->process->instance && kernel_darwin_shared(task->process->instance)) {
+            uint64_t mode = atomic_load(&kernel_darwin_shared(task->process->instance)->display_mode);
             uint32_t mw = (uint32_t)(mode & 0xffffu), mh = (uint32_t)((mode >> 16) & 0xffffu);
             if (mw >= 320 && mw <= DARWIN_SURFACE_MAX_DIMENSION && mh >= 240 && mh <= DARWIN_SURFACE_MAX_DIMENSION) {
                 dw = mw;
@@ -1405,7 +1406,7 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
             surface_port = darwin_import_object_port(kernel_darwin_state(task->process), instance, surface);
             kernel_object_put(instance->objects, surface);
             if (!surface_port) {
-                kernel_instance_reap_darwin_backings(instance);
+                kernel_instance_reap_backings(instance);
                 status = DARWIN_IO_RETURN_NO_RESOURCES;
             }
             body.scalars_and_ool_size[0] = surface_port;
@@ -1439,9 +1440,9 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     if (request.selector == 13 || request.selector == 14) { // CLIPBOARD_GET (13) / CLIPBOARD_SET (14)
         Instance *instance = task->process->instance;
-        if (!instance || !instance->darwin_clipboard || !instance->processes)
+        if (!instance || !kernel_darwin_shared(instance) || !instance->processes)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
-        KernelDarwinClipboard *cb = instance->darwin_clipboard;
+        KernelDarwinClipboard *cb = &kernel_darwin_shared(instance)->clipboard;
         if (request.selector == 13) {
             if (request.scalar_count != 1 || request.input_size || request.output_scalars != 2 ||
                 request.output_size > DARWIN_IO_INBAND_MAX)
@@ -1513,7 +1514,7 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         if (request.scalar_count != 1 || request.output_size < sizeof(DarwinHIDPointerBatch))
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
         Instance *instance = task->process->instance;
-        KernelDarwinDevices *devices = instance ? instance->darwin_devices : NULL;
+        KernelDarwinDevices *devices = kernel_darwin_devices(instance);
         if (!devices)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
         uint64_t cursor;
@@ -1552,9 +1553,9 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NOT_OPEN, NULL, 0);
     Instance *instance = task->process->instance;
     if (is_kbd) {
-        if (!instance || !instance->darwin_keyboard)
+        if (!instance || !kernel_darwin_shared(instance))
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
-        uint64_t report = atomic_load(instance->darwin_keyboard);
+        uint64_t report = atomic_load(&kernel_darwin_shared(instance)->keyboard);
         struct {
             uint32_t size;
             uint8_t report[8];
@@ -1563,9 +1564,9 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         memcpy(body.report, &report, 8);
         return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
     }
-    if (!instance || !instance->darwin_pointer)
+    if (!instance || !kernel_darwin_shared(instance))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
-    uint64_t pointer = atomic_load(instance->darwin_pointer);
+    uint64_t pointer = atomic_load(&kernel_darwin_shared(instance)->pointer);
     uint32_t out_len = request.output_size >= 7u ? 7u : 5u;
     const struct {
         uint32_t size;
@@ -1723,7 +1724,7 @@ static int darwin_smc_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     size_t out_struct_size = 0;
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = 0;
-    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
     uint32_t status = darwin_device_smc_call_method(dev, &request, out_struct, sizeof(out_struct), &out_struct_size,
                                                     out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
@@ -1759,7 +1760,7 @@ static int darwin_backlight_client_rpc(KernelTask *task, DarwinPort *port, uint6
     size_t out_struct_size = 0;
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = 0;
-    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
     uint32_t status = darwin_device_backlight_call_method(dev, &request, out_struct, sizeof(out_struct),
                                                           &out_struct_size, out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
@@ -1791,7 +1792,7 @@ static int darwin_virtio_sound_client_rpc(KernelTask *task, DarwinPort *port, ui
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request) || request.output_scalars > 16 || request.output_size > 1024)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
     const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
     uint8_t out_struct[1024] = {0};
     size_t out_struct_size = 0;
@@ -1821,7 +1822,7 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     const GuestMemory *memory = task->process->memory;
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t pid = task->process->pid;
-    const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    const KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
     DarwinIOProperty nvram_props[40];
     DarwinIOProperty dynamic_prop = {0};
     DarwinDevicePropertyTable ptable = darwin_iokit_entry_properties(object);
@@ -1903,7 +1904,7 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
 static uint64_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *match) {
     uint64_t matches = 0;
     if (match->unmatched) return 0;
-    const KernelDarwinDevices *devices = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    const KernelDarwinDevices *devices = kernel_darwin_devices(task->process->instance);
     if (*match->property_exists && kernel_ptable_darwin_sandbox_iokit_property(
             kernel_cred_table(task->process), task->process->pid, match->property_exists)) return 0;
     for (uint32_t p = 0; p < match->prop_count; ++p)
@@ -2259,8 +2260,8 @@ void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
     Instance *instance = task->process->instance;
     if (!instance) return;
     uint64_t ts = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
-    if (state->hid_queues[0].queue_addr && instance->darwin_pointer) {
-        uint64_t raw = atomic_load(instance->darwin_pointer);
+    if (state->hid_queues[0].queue_addr && kernel_darwin_shared(instance)) {
+        uint64_t raw = atomic_load(&kernel_darwin_shared(instance)->pointer);
         if (!state->hid_queues[0].has_last) {
             state->hid_queues[0].last_raw = raw;
             state->hid_queues[0].has_last = 1;
@@ -2329,8 +2330,8 @@ void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             }
         }
     }
-    if (state->hid_queues[1].queue_addr && instance->darwin_keyboard) {
-        uint64_t raw = atomic_load(instance->darwin_keyboard);
+    if (state->hid_queues[1].queue_addr && kernel_darwin_shared(instance)) {
+        uint64_t raw = atomic_load(&kernel_darwin_shared(instance)->keyboard);
         if (raw != state->hid_queues[1].last_raw) {
             uint8_t prev[8], cur[8];
             memcpy(prev, &state->hid_queues[1].last_raw, 8);
@@ -2355,7 +2356,7 @@ void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             }
         }
     }
-    KernelDarwinDevices *devices = instance->darwin_devices;
+    KernelDarwinDevices *devices = kernel_darwin_devices(instance);
     if (devices && (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr || state->hid_queues[2].queue_addr)) {
         uint64_t seq = atomic_load_explicit(&devices->hid_event_seq, memory_order_acquire);
         if (!state->hid_event_cursor_init) {
@@ -2473,7 +2474,7 @@ static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, const VmiaGpuTexture
     if (region->start.value != addr || region->offset || region->size != desc->pixels_size ||
         (region->permissions & required) != required ||
         kernel_object_key(instance->objects, region->object, &key) ||
-        key.kind != KERNEL_OBJECT_DARWIN_MEMORY || key.key[1] != desc->pixels_size ||
+        key.kind != KERNEL_OBJECT_BACKED_MEMORY || key.key[1] != desc->pixels_size ||
         instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle))
         return -1;
     *out_fd = (int)handle;
@@ -2836,7 +2837,7 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
             return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, sizeof(out_body));
         }
         if (object == IO_VIRTIO_SOUND_CLIENT) {
-            KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+            KernelDarwinDevices *dev = kernel_darwin_devices(task->process->instance);
             const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
             uint8_t out_struct[1024] = {0};
             size_t out_struct_size = 0;

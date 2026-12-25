@@ -1,9 +1,11 @@
 // Simulate a supervisor clock event without setting the machine clock.
 #include "core/instance/instance.h"
+#include "personality/darwin/shared.h"
 #include "personality/darwin/syscall.h"
 #include <assert.h>
 
-static KernelDarwinHostPorts ports;
+static KernelDarwinShared shared;
+static KernelDarwinHostPorts *const ports = &shared.host_ports;
 static KernelChannels queues;
 static unsigned locked, received;
 
@@ -25,18 +27,18 @@ int kernel_channel_try_send_urgent(KernelChannels *channels, uint32_t channel, c
     static const unsigned expected[] = {1, 3, 2, 1};
     assert(received < 4 && channel == expected[received]);
     if (!received) {
-        assert(!ports.calendar[0].channel && !ports.calendar[2].channel);
-        ports.calendar[2].channel = 1; // re-arm during the first batch
+        assert(!ports->calendar[0].channel && !ports->calendar[2].channel);
+        ports->calendar[2].channel = 1; // re-arm during the first batch
     }
     ++received;
     return 0;
 }
 int main(void) {
-    Instance instance = {.channels = &queues, .darwin_host_ports = &ports};
-    ports.calendar[0].channel = 1;
-    ports.calendar[1].channel = 2;
-    ports.calendar[1].type = 1;
-    ports.calendar[2].channel = 3;
+    Instance instance = {.channels = &queues, .personality = &shared};
+    ports->calendar[0].channel = 1;
+    ports->calendar[1].channel = 2;
+    ports->calendar[1].type = 1;
+    ports->calendar[2].channel = 3;
     kernel_darwin_calendar_changed(&instance, 2);
     assert(!received);
     kernel_darwin_calendar_changed(&instance, 0);

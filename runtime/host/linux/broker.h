@@ -23,6 +23,8 @@
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
 // first guest process (a member, with its channel set up and watched); the broker itself never
 // returns. Ends the process with a message when the host refuses.
+// `shared` is zeroed memory of KERNEL_DARWIN_INSTANCE_BYTES (personality/darwin/shared.h): the
+// broker lays out the personality's part after core's.
 // `egress` is the instance's egress setting (RunSpec.egress), which may hold a proxy's credentials:
 // the broker wipes its copy of the text once it has read it.
 // `control` is the instance's name, when it has one (NULL otherwise): the broker answers at it

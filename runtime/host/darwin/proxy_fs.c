@@ -7,6 +7,7 @@
 #include "../../core/event/kernel_lock.h"
 #include "../posix/host_file.h"
 #include "host/posix/errno_map.h"
+#include "personality/darwin/program.h"
 
 #include <errno.h>
 #include <fcntl.h>

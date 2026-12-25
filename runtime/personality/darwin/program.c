@@ -1,4 +1,5 @@
-#include "core/task/program.h"
+#include "personality/darwin/program.h"
+#include "personality/darwin/shared.h"
 #include "core/fd/files.h"
 #include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
@@ -75,8 +76,11 @@ int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, Kern
     if (!darwin_macho_candidate(bytes->data, bytes->size))
         return kernel_program_prepare(files, machine, program);
 
+    // Freed with the program (kernel_program_release), planned or not.
+    KernelDarwinProgram *darwin = program->personality = calloc(1, sizeof(*darwin));
+    if (!darwin) return -LINUX_ENOMEM;
     int error = darwin_macho_plan(bytes->data, bytes->size, DARWIN_MH_EXECUTE, &program->image,
-                                 &program->darwin_executable);
+                                 &darwin->executable);
     if (!error && program->image.interpreter) {
         KernelFileBytes *loader = &program->interpreter_contents;
         error = kernel_files_load(files, program->image.interpreter, loader, &program->interpreter_file);
@@ -84,16 +88,15 @@ int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, Kern
     }
     if (!error) {
         program->machine = program->image.machine = GUEST_AARCH64;
-        program->darwin_macho = 1;
         darwin_ensure_default_ca_env(files, &program->exec);
     }
     return error;
 }
 
 int kernel_program_admit(KernelProcessTable *table, const KernelProgram *program, const char **why) {
-    int error = kernel_ptable_admit(table, program->darwin_macho ? KERNEL_PERSONALITY_DARWIN : KERNEL_PERSONALITY_LINUX);
+    int error = kernel_ptable_admit(table, kernel_darwin_program(program) ? KERNEL_PERSONALITY_DARWIN : KERNEL_PERSONALITY_LINUX);
     if (error && why)
-        *why = program->darwin_macho ? "it is a Darwin (Mach-O) program, and this instance runs Linux programs"
+        *why = kernel_darwin_program(program) ? "it is a Darwin (Mach-O) program, and this instance runs Linux programs"
                                      : "it is a Linux (ELF) program, and this instance runs Darwin programs";
     return error;
 }
@@ -165,31 +168,34 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
 static void apply_verified_signer(KernelProgram *program, int verified_ok, int apple_platform,
                                   const uint8_t cdhash[20], const char *identifier,
                                   const uint8_t signer[32]) {
-    const DarwinExecutable *exec = &program->darwin_executable;
+    KernelDarwinProgram *darwin = kernel_darwin_program(program);
+    const DarwinExecutable *exec = &darwin->executable;
     if (!verified_ok) return;
     // A signed executable can have an identifier without a team. Bind it
     // to the exact CodeDirectory selected by the loader, even in a fat file.
-    program->darwin_identity_verified = exec->has_cdhash && exec->identity[0] &&
+    darwin->identity_verified = exec->has_cdhash && exec->identity[0] &&
         !memcmp(exec->cdhash, cdhash, sizeof(exec->cdhash)) &&
         !strcmp(exec->identity, identifier);
     if (!apple_platform || !exec->team_id[0]) return;
-    memcpy(program->darwin_signer, signer, sizeof(program->darwin_signer));
-    program->darwin_signer_verified = 1;
+    memcpy(darwin->signer, signer, sizeof(darwin->signer));
+    darwin->signer_verified = 1;
 }
 
 void kernel_program_verify_darwin_signer_cached(KernelProgram *program, Instance *instance) {
-    const DarwinExecutable *exec = &program->darwin_executable;
-    if (!program->darwin_macho || (!exec->team_id[0] && !(exec->has_cdhash && exec->identity[0]))) return;
+    if (!kernel_darwin_program(program)) return;
+    const DarwinExecutable *exec = &kernel_darwin_program(program)->executable;
+    if (!exec->team_id[0] && !(exec->has_cdhash && exec->identity[0])) return;
+    KernelDarwinShared *shared = kernel_darwin_shared(instance);
 
     const KernelFileBytes *bytes = &program->exec.contents;
     KernelImageKey key = {0};
-    int cacheable = instance && instance->images &&
+    int cacheable = shared && instance->images &&
                     kernel_image_file_key(program->exec.file, bytes, 0, exec->slice_offset, &key);
 
     if (cacheable) {
         kernel_image_table_lock(instance);
         for (size_t i = 0; i < KERNEL_DARWIN_SIGNERS; ++i) {
-            const KernelDarwinSignerSlot *s = &instance->images->darwin_signers[i];
+            const KernelDarwinSignerSlot *s = &shared->signers[i];
             if (s->valid && kernel_image_key_equal(&s->key, &key)) {
                 int ok = (int)s->verified_ok;
                 int plat = (int)s->apple_platform;
@@ -212,8 +218,8 @@ void kernel_program_verify_darwin_signer_cached(KernelProgram *program, Instance
                                                     exec->slice_offset, &policy, &verified);
     if (cacheable) {
         kernel_image_table_lock(instance);
-        uint32_t idx = instance->images->darwin_signer_next++ % KERNEL_DARWIN_SIGNERS;
-        KernelDarwinSignerSlot *s = &instance->images->darwin_signers[idx];
+        uint32_t idx = shared->signer_next++ % KERNEL_DARWIN_SIGNERS;
+        KernelDarwinSignerSlot *s = &shared->signers[idx];
         memset(s, 0, sizeof(*s));
         s->valid = 1;
         s->verified_ok = ok ? 1u : 0u;
@@ -247,7 +253,7 @@ static int file_digest_matches(const KernelFileBytes *bytes, const uint8_t measu
 int kernel_program_matches_darwin_code(const KernelProgram *program,
                                       const uint8_t executable[SHA256_DIGEST_BYTES],
                                       const uint8_t interpreter[SHA256_DIGEST_BYTES]) {
-    if (!program->darwin_macho) return 0;
+    if (!kernel_darwin_program(program)) return 0;
     for (size_t i = 0; i < program->exec.envc; ++i)
         if (!strncmp(program->exec.envp[i], "DYLD_", 5)) return 0;
     return file_digest_matches(&program->exec.contents, executable) &&
@@ -255,7 +261,8 @@ int kernel_program_matches_darwin_code(const KernelProgram *program,
 }
 
 void kernel_program_verify_darwin_storage(KernelProgram *program, const DarwinBootCode *boot) {
-    program->darwin_storage_folders = boot->verified &&
+    KernelDarwinProgram *darwin = kernel_darwin_program(program);
+    if (darwin) darwin->storage_folders = boot->verified &&
         !strcmp(program->exec.program, "/usr/libexec/dirhelper") &&
         kernel_program_matches_darwin_code(program, boot->dirhelper, boot->dyld);
 }

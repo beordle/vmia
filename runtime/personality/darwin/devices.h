@@ -3,6 +3,7 @@
 
 #include "abi/darwin/iokit.h"
 #include "core/host_audio.h"
+#include "personality/darwin/shared.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -71,14 +72,14 @@ struct KernelDarwinDevices;
 struct KernelDarwinIdentity;
 const struct KernelDarwinIdentity *darwin_device_identity(const struct KernelDarwinDevices *dev);
 
-// Mutable virtual NVRAM key-value store (IODTNVRAM), backed by Instance.darwin_devices.
+// Mutable virtual NVRAM key-value store (IODTNVRAM), backed by KernelDarwinShared.devices.
 const DarwinIOProperty *darwin_device_nvram_get(const struct KernelDarwinDevices *dev, const char *key,
                                                 DarwinIOProperty *storage);
 int darwin_device_nvram_set(struct KernelDarwinDevices *dev, const char *key,
                             const void *value, uint32_t type, uint32_t size);
 size_t darwin_device_nvram_list(const struct KernelDarwinDevices *dev, DarwinIOProperty *out, size_t max_count);
 
-// Dynamic backlight property lookup (reflects live brightness/nits in Instance.darwin_devices).
+// Dynamic backlight property lookup (reflects live brightness/nits in KernelDarwinShared.devices).
 const DarwinIOProperty *darwin_device_backlight_get(const struct KernelDarwinDevices *dev, const char *key,
                                                     DarwinIOProperty *storage);
 

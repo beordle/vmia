@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_TASK_DARWIN_PASTEBOARD_H
 
 // Built-in portable com.apple.pasteboard.1 XPC service for Darwin guests.
-// Backed by Instance.darwin_clipboard (KernelDarwinClipboard) for cross-process and
+// Backed by KernelDarwinShared.clipboard (KernelDarwinClipboard) for cross-process and
 // host<->guest clipboard sync without depending on macOS's host pboard daemon.
 
 #include <stddef.h>

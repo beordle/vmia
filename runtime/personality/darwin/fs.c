@@ -7,6 +7,7 @@
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "personality/darwin/devices.h"
+#include "personality/darwin/ptable.h"
 #include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/dcache.h"

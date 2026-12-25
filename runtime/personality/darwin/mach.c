@@ -8,6 +8,7 @@
 #include "personality/darwin/windowserver.h"
 #include "personality/darwin/workqueue.h"
 #include "personality/darwin/xpc.h"
+#include "personality/darwin/shared.h"
 #include "core/linux_errno.h"
 #include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
@@ -460,7 +461,7 @@ static void darwin_mach_release_objects(DarwinAbiState *state, const KernelChann
     assert(state->channels); // objects arrive only through the channels, set before the first one
     for (uint32_t i = 0; i < objects->count; ++i)
         kernel_object_receipt_drop(state->channels->objects, objects->ids[i]);
-    kernel_instance_reap_darwin_backings(state->memory_instance);
+    kernel_instance_reap_backings(state->memory_instance);
 }
 
 static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
@@ -617,7 +618,7 @@ void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPo
         darwin_mach_drain_channel_send_once(state, port->channel);
         kernel_channel_release(state->channels, port->channel, port->channel_owner);
     }
-    kernel_instance_reap_darwin_backings(state->memory_instance);
+    kernel_instance_reap_backings(state->memory_instance);
     if (port->members) {
         for (size_t word = 0; word < DARWIN_PORT_WORDS; ++word)
             for (uint64_t members = port->members[word]; members; members &= members - 1)
@@ -1190,8 +1191,8 @@ int darwin_object_port(const DarwinPort *port) {
 uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *instance, KernelObjectId object) {
     KernelObjectKey key;
     if (!instance || kernel_object_key(instance->objects, object, &key) ||
-        (key.kind != KERNEL_OBJECT_DARWIN_SURFACE && key.kind != KERNEL_OBJECT_DARWIN_MEMORY &&
-         key.kind != KERNEL_OBJECT_DARWIN_FILEPORT && key.kind != KERNEL_OBJECT_DARWIN_SEMAPHORE)) return 0;
+        (key.kind != KERNEL_OBJECT_BACKED_SURFACE && key.kind != KERNEL_OBJECT_BACKED_MEMORY &&
+         key.kind != KERNEL_OBJECT_BACKED_PORT && key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE)) return 0;
     for (uint16_t cur = state->object_port_head; cur;) {
         DarwinPort *port = darwin_port_at(state, (size_t)(cur - 1u));
         cur = port->kind_next;
@@ -1201,7 +1202,7 @@ uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *instance, Ke
             return port->name;
         }
     }
-    if (kernel_object_darwin_memory_reference(instance->objects, object)) return 0;
+    if (kernel_object_backing_reference(instance->objects, object)) return 0;
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     if (!name) {
         kernel_object_receipt_drop(instance->objects, object);
@@ -1209,9 +1210,9 @@ uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *instance, Ke
     }
     DarwinPort *port = darwin_port(state, name);
     darwin_port_set_kind(state, port,
-                         key.kind == KERNEL_OBJECT_DARWIN_SURFACE   ? DARWIN_PORT_SURFACE :
-                         key.kind == KERNEL_OBJECT_DARWIN_MEMORY    ? DARWIN_PORT_MEMORY_ENTRY :
-                         key.kind == KERNEL_OBJECT_DARWIN_SEMAPHORE ? DARWIN_PORT_SEMAPHORE : DARWIN_PORT_FILEPORT);
+                         key.kind == KERNEL_OBJECT_BACKED_SURFACE   ? DARWIN_PORT_SURFACE :
+                         key.kind == KERNEL_OBJECT_BACKED_MEMORY    ? DARWIN_PORT_MEMORY_ENTRY :
+                         key.kind == KERNEL_OBJECT_BACKED_SEMAPHORE ? DARWIN_PORT_SEMAPHORE : DARWIN_PORT_FILEPORT);
     port->object = object;
     port->send_refs = 1;
     state->memory_instance = instance;
@@ -1221,7 +1222,7 @@ uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *instance, Ke
 void darwin_object_port_drop(DarwinAbiState *state, DarwinPort *port) {
     kernel_object_receipt_drop(state->memory_instance->objects, port->object);
     darwin_port_clear(state, port);
-    kernel_instance_reap_darwin_backings(state->memory_instance);
+    kernel_instance_reap_backings(state->memory_instance);
 }
 
 int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin, const uint64_t args[6]);
@@ -1567,7 +1568,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 if (obj_idx >= packet->objects.count || !instance || !instance->fetch_handle ||
                     !darwin->map_shared_object ||
                     kernel_object_key(instance->objects, packet->objects.ids[obj_idx], &key) ||
-                    key.kind != KERNEL_OBJECT_DARWIN_MEMORY) {
+                    key.kind != KERNEL_OBJECT_BACKED_MEMORY) {
                     result = MACH_RECEIVE_INVALID_DATA;
                     break;
                 }
@@ -1607,7 +1608,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 if (obj_idx >= packet->objects.count || !instance || !instance->fetch_handle ||
                     !darwin->map_shared_object ||
                     kernel_object_key(instance->objects, packet->objects.ids[obj_idx], &key) ||
-                    key.kind != KERNEL_OBJECT_DARWIN_MEMORY ||
+                    key.kind != KERNEL_OBJECT_BACKED_MEMORY ||
                     (uint64_t)ool.size * sizeof(uint32_t) > key.key[1]) {
                     result = MACH_RECEIVE_INVALID_DATA;
                     break;
@@ -2047,7 +2048,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                                                                  capacity, task, &objects, &sequence);
                 if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
                     darwin_mach_release_objects(state, &objects);
-                    if (length == -LINUX_EINVAL) kernel_instance_reap_darwin_backings(state->memory_instance);
+                    if (length == -LINUX_EINVAL) kernel_instance_reap_backings(state->memory_instance);
                     break;
                 }
                 DarwinMachEnvelope envelope;
@@ -2149,7 +2150,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                 if (view) host_memory_unmap(view, alloc_size);
                 KernelObjectKey source_obj;
                 KernelObjectId obj_id = {0};
-                if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+                if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                         alloc_size, &source_obj, &obj_id);
                 host_memory_close(handle);
                 if (err) {
@@ -2232,7 +2233,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                 KernelObjectKey source_obj;
                 KernelObjectId obj_id = {0};
                 if (!err && !port_err)
-                    err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+                    err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                   alloc_size, &source_obj, &obj_id);
                 host_memory_close(handle);
                 if (port_err) return port_err;
@@ -3406,7 +3407,7 @@ static int darwin_semaphore_shared_try_take(Instance *instance, KernelObjectId i
     *out_taken = 0;
     if (!instance || !instance->objects || !instance->fetch_handle || !kernel_object_valid(id)) return 0;
     KernelObjectKey key;
-    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_DARWIN_SEMAPHORE) return 0;
+    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE) return 0;
     int64_t fd = -1;
     if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &fd)) return 0;
     size_t sz = (size_t)key.key[1];
@@ -3428,7 +3429,7 @@ static int darwin_semaphore_shared_try_take(Instance *instance, KernelObjectId i
 static int darwin_semaphore_shared_signal(Instance *instance, KernelObjectId id) {
     if (!instance || !instance->objects || !instance->fetch_handle || !kernel_object_valid(id)) return 0;
     KernelObjectKey key;
-    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_DARWIN_SEMAPHORE) return 0;
+    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE) return 0;
     int64_t fd = -1;
     if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &fd)) return 0;
     size_t sz = (size_t)key.key[1];
@@ -3647,10 +3648,10 @@ static int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, 
             if (view) host_memory_unmap(view, page_size);
             KernelObjectKey key;
             KernelObjectId obj_id = {0};
-            if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_SEMAPHORE,
+            if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_SEMAPHORE,
                                                                     handle, page_size, &key, &obj_id);
             host_memory_close(handle);
-            if (!err && !kernel_object_darwin_memory_reference(instance->objects, obj_id)) {
+            if (!err && !kernel_object_backing_reference(instance->objects, obj_id)) {
                 kernel_object_put(instance->objects, obj_id);
                 port->object = obj_id;
                 state->memory_instance = instance;
@@ -3665,7 +3666,8 @@ static int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, 
 // A notification right belongs to the instance, not the registrant's name
 // space. Generation-tagged channel handles survive a receive-right transfer.
 static int darwin_calendar_watch(Instance *instance, uint32_t channel, unsigned type) {
-    KernelDarwinHostPorts *ports = instance->darwin_host_ports;
+    KernelDarwinShared *shared = kernel_darwin_shared(instance);
+    KernelDarwinHostPorts *ports = shared ? &shared->host_ports : NULL;
     if (!ports || !(atomic_load(&ports->calendar_mask) & (1u << type))) return DARWIN_KERN_NOT_SUPPORTED;
     unsigned slot = KERNEL_DARWIN_CALENDAR_WATCHES;
     kernel_channel_lock(instance->channels);
@@ -3687,7 +3689,8 @@ static int darwin_calendar_watch(Instance *instance, uint32_t channel, unsigned 
 }
 
 void kernel_darwin_calendar_changed(Instance *instance, unsigned type) {
-    KernelDarwinHostPorts *ports = instance->darwin_host_ports;
+    KernelDarwinShared *shared = kernel_darwin_shared(instance);
+    KernelDarwinHostPorts *ports = shared ? &shared->host_ports : NULL;
     if (type > 1 || !ports || !instance->channels) return;
     uint32_t destinations[KERNEL_DARWIN_CALENDAR_WATCHES];
     unsigned count = 0;
@@ -3761,10 +3764,10 @@ int darwin_port_get_attributes_trap(const GuestMemory *memory, DarwinAbiState *s
         for (DarwinMachPacket *packet = port->messages; packet; packet = packet->next)
             if (((packet->header.bits >> 8) & 255u) == MACH_MOVE_SEND_ONCE) ++words[5];
         Instance *instance = state->memory_instance;
-        if (port->channel && instance && instance->darwin_host_ports) {
+        if (port->channel && instance && kernel_darwin_shared(instance)) {
             kernel_channel_lock(instance->channels);
             for (unsigned i = 0; i < KERNEL_DARWIN_CALENDAR_WATCHES; ++i)
-                if (instance->darwin_host_ports->calendar[i].channel == port->channel) ++words[5];
+                if (kernel_darwin_shared(instance)->host_ports.calendar[i].channel == port->channel) ++words[5];
             kernel_channel_unlock(instance->channels);
         }
         words[6] = port->send_refs ? 1u : 0u;
@@ -4096,7 +4099,7 @@ _Static_assert((int)DARWIN_HOST_LAST_USER_PORT < (int)KERNEL_DARWIN_HOST_PORTS, 
 
 static uint32_t darwin_host_port_channel(const KernelTask *task, unsigned which) {
     const Instance *instance = task->process->instance;
-    return instance && instance->darwin_host_ports ? atomic_load(&instance->darwin_host_ports->channels[which]) : 0;
+    return instance && kernel_darwin_shared(instance) ? atomic_load(&kernel_darwin_shared(instance)->host_ports.channels[which]) : 0;
 }
 
 static int darwin_host_special_port(KernelTask *task, uint64_t address,
@@ -4391,7 +4394,7 @@ static int darwin_set_host_special_port(KernelTask *task, uint64_t address,
         return DARWIN_KERN_INVALID_ARGUMENT;
     KernelProcessTable *table = kernel_cred_table(process);
     Instance *instance = process->instance;
-    if (!instance || !instance->darwin_host_ports || !instance->channels) return DARWIN_KERN_NOT_SUPPORTED;
+    if (!instance || !kernel_darwin_shared(instance) || !instance->channels) return DARWIN_KERN_NOT_SUPPORTED;
     if (kernel_task_cred(task)->euid ||
         kernel_ptable_darwin_sandbox_host_port(table, process->pid)) return DARWIN_KERN_NO_ACCESS;
 
@@ -4407,7 +4410,7 @@ static int darwin_set_host_special_port(KernelTask *task, uint64_t address,
     uint32_t release = channel;
     if (guest_copy_out(memory, address, &reply, sizeof(reply))) result = DARWIN_KERN_INVALID_ADDRESS;
     else {
-        release = atomic_exchange(&instance->darwin_host_ports->channels[request.which], channel);
+        release = atomic_exchange(&kernel_darwin_shared(instance)->host_ports.channels[request.which], channel);
         if (request.which == DARWIN_HOST_SYSPOLICY_PORT && channel && !release) {
             // Model XNU AppleSystemPolicy.kext early-boot upcall on HOST_SYSPOLICY_PORT (29)
             // so launchd activates syspolicyd before lsd holds LSDBExecutionContext write lock

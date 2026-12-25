@@ -40,6 +40,7 @@ void kernel_program_release(KernelProgram *program) {
     elf_plan_destroy(&program->interpreter);
     kernel_file_bytes_release(&program->interpreter_contents);
     if (program->interpreter_file) guest_file_release(program->interpreter_file);
+    free(program->personality);
     *program = (KernelProgram){0};
 }
 

@@ -149,20 +149,11 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .uevents = &shared->uevents,
                      .kmsg = &shared->kmsg,
                      .trace = &shared->trace,
-                     .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
-                     .darwin_keyboard = &shared->darwin_keyboard,
-                     .darwin_display_mode = &shared->darwin_display_mode,
-                     .darwin_clipboard = &shared->darwin_clipboard,
-                     .darwin_lsd = &shared->darwin_lsd,
-                     .darwin_host_ports = &shared->darwin_host_ports,
-                     .darwin_devices = &shared->darwin_devices,
-                     .darwin_fileports = &shared->darwin_fileports,
                      .netlink = &shared->netlink};
     local->shared = shared;
     local->dns_map = (KernelDnsMapAccess){.apply = local_dns_map};
     local->dns_cache = (KernelDnsCacheAccess){.apply = local_dns_cache};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
-    kernel_ptable_darwin_attach(&local->processes);
     kernel_cred_group_lists_attach(&shared->processes.group_lists);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
@@ -362,7 +353,7 @@ static void release_process(Instance *instance, int64_t host, int32_t pid) {
 // What the instance's objects do once their holders are gone: the descriptions, sockets and pipe
 // ends nobody holds end, and their peers see it (a pipe's reader end of file).
 static void reap_released(Instance *instance) {
-    kernel_instance_reap_darwin_backings(instance);
+    kernel_instance_reap_backings(instance);
     if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
@@ -449,14 +440,14 @@ int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host)
     return 0;
 }
 
-void kernel_instance_reap_darwin_backings(Instance *instance) {
+void kernel_instance_reap_backings(Instance *instance) {
     if (!instance || !instance->release_handle) return;
     int64_t hold;
-    while ((hold = kernel_object_take_retired_darwin_backing(instance->objects)) > 0)
+    while ((hold = kernel_object_take_retired_backing(instance->objects)) > 0)
         instance->release_handle(instance, hold);
 }
 
-int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
+int kernel_instance_register_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
                                            KernelObjectKey *key, KernelObjectId *object) {
     int64_t hold;
     int error = instance->hold_handle(instance, handle, &hold);

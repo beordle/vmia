@@ -167,6 +167,7 @@ and H (`tests/website/home.mjs`) do.
 | Directory | Owns | May not |
 | --- | --- | --- |
 | `core/` | Linux's semantics: tasks, signals, descriptors, file systems, sockets, terminals (`core/tty/`, `refactor/39-terminals.md`), memory, snapshots, FUSE | include a host's system headers |
+| `personality/` | another system's programs over core's kernel (`personality/darwin/`: Mach, BSD calls, IOKit, the user-space services macOS programs need; `refactor/48-personality.md`) | be included by `core/`, which asks it through `core/personality.h`, `core/policy.h` and `core/snapshot/personality.h`; repeat what `core/` does |
 | `abi/` | guest ABIs (AArch64, x86-64): structures, signal frames, CPU model | |
 | `arch/` | instruction translators | know a host |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |

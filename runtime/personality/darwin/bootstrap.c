@@ -16,6 +16,7 @@
 #include "personality/darwin/trustd.h"
 #include "personality/darwin/xpc.h"
 #include "personality/darwin/xpc_launch.h"
+#include "personality/darwin/ptable.h"
 #include "core/linux_errno.h"
 #include "core/event/waiter.h"
 #include "core/fd/sys_file.h"
@@ -1626,7 +1627,7 @@ static int darwin_vm_no_inherit(KernelTask *task, uint64_t address, uint64_t siz
 
 int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size) {
     Instance *instance = task->process->instance;
-    kernel_instance_reap_darwin_backings(instance);
+    kernel_instance_reap_backings(instance);
     int64_t handle;
     if (host_memory_create(size, &handle)) return -LINUX_ENOMEM;
     void *view = host_memory_map(handle, size);
@@ -1634,13 +1635,13 @@ int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_
     host_memory_unmap(view, size);
     MmSource source = {.host_file = handle, .writable = 1};
     KernelObjectId object = {0};
-    if (!error) error = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+    if (!error) error = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                size, &source.object, &object);
     int64_t address = error ? error : darwin->map_shared_object(&source, 0, size, DARWIN_PROT_DEFAULT);
     host_memory_close(handle);
     if (address < 0) {
         kernel_objects_unlisted(task->process->memory, object);
-        kernel_instance_reap_darwin_backings(instance);
+        kernel_instance_reap_backings(instance);
     }
     return address;
 }
@@ -1722,7 +1723,7 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         int result = darwin_vm_no_inherit(task, (uint64_t)mapped, size, restrictions);
         if (result) darwin_mach_unmap(task, (uint64_t)mapped, size);
         else reply->address = (uint64_t)mapped;
-        kernel_instance_reap_darwin_backings(instance);
+        kernel_instance_reap_backings(instance);
         return result;
     }
     if (!flags && (!request->address || (request->address & mask) ||
@@ -1787,7 +1788,7 @@ static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
     Instance *instance = task->process->instance;
     KernelObjectKey key;
     if (!instance || !instance->fetch_handle || !darwin || !darwin->map_shared_object ||
-        kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_DARWIN_MEMORY)
+        kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_BACKED_MEMORY)
         return DARWIN_KERN_INVALID_RIGHT;
     uint64_t backing_size = key.key[1] & ~(uint64_t)1;
     int entry_ro = (key.key[1] & 1ULL) != 0;
@@ -1905,7 +1906,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
         int err = view ? host_memory_grow(handle, view, 0, aligned_size) : -LINUX_ENOMEM;
         if (view) host_memory_unmap(view, aligned_size);
         KernelObjectKey source_obj;
-        if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+        if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                 aligned_size | ro_bit, &source_obj, &entry_object);
         host_memory_close(handle);
         if (err) {
@@ -1920,7 +1921,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
         const GuestRegion *region = guest_region_at(memory, index);
         KernelObjectKey key;
         if (memory->objects && !kernel_object_key(memory->objects, region->object, &key) &&
-            key.kind == KERNEL_OBJECT_DARWIN_MEMORY && base_address == region->start.value &&
+            key.kind == KERNEL_OBJECT_BACKED_MEMORY && base_address == region->start.value &&
             aligned_size <= (key.key[1] & ~(uint64_t)1) && !region->offset && region->size >= aligned_size &&
             (region->permissions & GUEST_READ)) {
             if (ro_bit && !(key.key[1] & 1ULL) && instance->fetch_handle) {
@@ -1928,7 +1929,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                 KernelObjectKey ro_key;
                 int err = instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle);
                 if (!err) {
-                    err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+                    err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                   (key.key[1] & ~(uint64_t)1) | 1ULL, &ro_key,
                                                                   &entry_object);
                     host_memory_close(handle);
@@ -1950,7 +1951,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
             if (!err && darwin_copy_in_sparse(memory, base_address, view, aligned_size)) err = -LINUX_EFAULT;
             if (view) host_memory_unmap(view, aligned_size);
             KernelObjectKey source_obj;
-            if (!err) err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle,
+            if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle,
                                                                     aligned_size | ro_bit, &source_obj, &entry_object);
             int mapped_in_process = 0;
             if (!err && !(request.permission & MAP_MEM_VM_COPY) && !(region->permissions & GUEST_SHARED) &&
@@ -2302,7 +2303,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
         KernelObjectKey source_obj;
         KernelObjectId entry_object = {0};
         if (!err)
-            err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle, size,
+            err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_MEMORY, handle, size,
                                                           &source_obj, &entry_object);
         uint64_t tmp_va = 0;
         int promoted = 0;
@@ -2620,7 +2621,7 @@ static int darwin_service_memory_entry(KernelTask *task, const DarwinHost *darwi
     Instance *instance = task->process->instance;
     KernelObjectKey key;
     if (!instance || !instance->fetch_handle || !darwin->service_memory_entry ||
-        kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_DARWIN_MEMORY)
+        kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_BACKED_MEMORY)
         return MACH_SEND_INVALID_RIGHT;
     uint64_t size = key.key[1] & ~UINT64_C(1);
     if (!size || size > 64 * 1024 * 1024 || size % task->process->memory->page_size)

@@ -14,6 +14,7 @@
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
 #include "core/net/socket_state.h"
+#include "personality/darwin/shared.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -2941,7 +2942,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         errno = EINVAL;
         fail("cannot make the process table");
     }
-    kernel_ptable_darwin_add(&broker.instance);
+    kernel_darwin_instance_add(&broker.instance);
     broker.instance.processes.lock_host = getpid();
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;

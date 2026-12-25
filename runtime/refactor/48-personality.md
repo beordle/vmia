@@ -536,6 +536,31 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 - 检查 E：`test_snapshot_process_table` 的 `check_without_codec`（两种写法字节相同；Darwin 的盐或登录名被拒），
   `test_snapshot` 的 `check_missing_personality`、`check_cache_pieces`。在 macOS 上存取一个 Darwin 程序没有跑，只编译。
 
+### 第 8、9 步已做的部分
+
+- 第 8 步：`core/task/darwin_*` 和 `core/instance/darwin_ptable.*` 搬到 `personality/darwin/`，去掉前缀，代码
+  不变；搬家的提交记在 `.git-blame-ignore-revs`。还没有按子系统再拆：`mach.c`（约 5,900 行）仍远超 3,000 行，
+  `iokit.c` 和 `bootstrap.c` 略超。
+- 第 9 步：core 和 abi（除 `abi/darwin/`）不再包含、也不再需要任何 Darwin 的头文件和单元。
+  - 实例共享内存里 Darwin 的部分是 `KernelDarwinShared`（`personality/darwin/shared.h`），接在
+    `KernelInstanceShared` 之后：会跑 Darwin 程序的宿主（Linux、macOS、iOS）映射
+    `KERNEL_DARWIN_INSTANCE_BYTES`，其他宿主没有这一段。`KernelInstanceShared` 从 1,503 MiB 减到
+    1,239 MiB（64 位宿主，预留而非占用），WebAssembly 的从 62.4 MiB 减到 40.7 MiB。`Instance.personality` 指向它。
+  - `KernelProgram` 里的 Mach-O 字段成了 `KernelDarwinProgram`（`personality/darwin/program.h`），由
+    `KernelProgram.personality` 指着，随程序释放。
+  - 共享对象里由 broker 持有后备内存的四种（13–16 号）改名为 `KERNEL_OBJECT_BACKED_*`，编号不变。
+  - Windows、WebAssembly、ESP32 的目标不再链接 `ptable.c` 和 `sandbox.c`（`sources.txt` 的 `[darwin-instance]`，与 `[abi-darwin]` 分开，因为
+    Linux 的 broker 只需要这一部分）。例外是 `virtual_fb.c`：它是各宿主
+    显示层共用的帧缓冲出口，随 `[display-kernel]` 链接。
+- 检查 E 编两个库：`libcore.a` 和 `libdarwin.a`。core 或 abi 的对象用到 Darwin 定义的符号就失败；只有包含
+  Darwin 头文件的测试才链接后者。进程表的测试因此分成 `test_process_table`（没有 personality）和
+  `test_darwin_ptable`。
+- **没有做：`darwin-x86_64-vmia` 仍链接 `[abi-darwin]`。** 它与 arm64 的 worker 共用 `host/darwin/`，其中
+  `darwin_guest.c`、`instance_jobs.c` 直接调用 Darwin 的函数约 50 处。拆开它们只让这一个目标变小，而
+  结果只能在 Mac 上验证。
+- core 里剩下的 Darwin 名字见 `tools/darwin_in_core.txt`：命令行的 `boot-darwin`、录制的 ABI 编号、进程表的
+  三个标志等，都只是名字，不引入依赖。
+
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 
 | 步 | 内容 | 检查 | 依赖 |

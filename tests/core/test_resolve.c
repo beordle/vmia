@@ -11,6 +11,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "personality/darwin/state.h"
+#include "personality/darwin/ptable.h"
 #include "core/task/policy.h"
 #include "core/task/task.h"
 

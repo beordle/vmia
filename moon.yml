@@ -171,23 +171,16 @@ tasks:
         # shellcheck disable=SC2086
         MBEDTLS_SRCS="$(runtime_sources runtime darwin-codesign) runtime/third_party/mbedtls/library/x509.c runtime/third_party/mbedtls/library/x509_crt.c"
         MBEDTLS_CFLAGS="$(runtime_cflags runtime darwin-codesign)"
+        # virtual_fb.c is in the display's section, which these tests have no use for.
+        DARWIN_SRCS="$(runtime_sources runtime darwin-instance abi-darwin) runtime/personality/darwin/virtual_fb.c"
         # shellcheck disable=SC2086
         cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
           -fsanitize=address,undefined -fno-sanitize-recover=all \
           -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \
           tests/core/test_darwin_compat.c \
-          runtime/personality/darwin/cfprefsd.c runtime/personality/darwin/configd.c \
-          runtime/personality/darwin/devices.c runtime/personality/darwin/dnssd.c \
-          runtime/personality/darwin/libinfo.c runtime/personality/darwin/lsd.c \
-          runtime/personality/darwin/pasteboard.c runtime/personality/darwin/trustd.c \
-          runtime/abi/darwin/trust.c \
-          runtime/personality/darwin/xpc_launch.c \
-          runtime/personality/darwin/mdns.c runtime/personality/darwin/necp.c \
-          runtime/personality/darwin/xpc.c \
-          $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
+          $DARWIN_SRCS $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
         "$VMIA_MOON_OUT/test_darwin_compat"
         # shellcheck disable=SC2086
-        DARWIN_SRCS="$(runtime_sources runtime abi-darwin)"
         cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
           -fsanitize=address,undefined -fno-sanitize-recover=all \
           -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \

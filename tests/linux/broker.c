@@ -16,6 +16,7 @@
 #include "../../runtime/core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "../../runtime/host/linux/broker.h"
+#include "personality/darwin/shared.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -56,7 +57,8 @@ static void notify(void *context, const KernelPidNotice *notice) {
 static const KernelProcessTableHost table_host = {.yield = yield_host, .alive = host_alive, .notify = notify};
 
 static KernelInstanceShared *new_shared(void) {
-    KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    KernelInstanceShared *shared = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) {
         perror("mmap");
         exit(2);

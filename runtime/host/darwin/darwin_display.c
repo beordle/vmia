@@ -5,6 +5,7 @@
 #include "core/instance/instance.h"
 #include "display/display_cocoa.h"
 #include "instance_control.h"
+#include "personality/darwin/shared.h"
 
 #include <errno.h>
 #include <limits.h>

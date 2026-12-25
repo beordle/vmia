@@ -10,7 +10,6 @@
 enum {
     // Images the table holds at once.
     KERNEL_IMAGES = 64,
-    KERNEL_DARWIN_SIGNERS = 32,
 };
 
 // What an image is: its file's identity and its layout. Equal keys, equal bytes.
@@ -19,17 +18,6 @@ typedef struct {
     int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
     uint64_t page_size, span;
 } KernelImageKey;
-
-typedef struct {
-    uint32_t valid;
-    uint32_t verified_ok;
-    uint32_t apple_platform;
-    uint32_t reserved;
-    KernelImageKey key;
-    uint8_t signer[32];
-    uint8_t cdhash[20];
-    char identifier[128];
-} KernelDarwinSignerSlot;
 
 typedef struct {
     uint32_t used;
@@ -54,8 +42,6 @@ typedef struct KernelImageTable {
     uint32_t reserved;
     uint64_t clock;
     KernelImageSlot slots[KERNEL_IMAGES];
-    uint32_t darwin_signer_next;
-    KernelDarwinSignerSlot darwin_signers[KERNEL_DARWIN_SIGNERS];
 } KernelImageTable;
 
 #endif

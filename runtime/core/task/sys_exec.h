@@ -20,7 +20,7 @@ typedef struct {
     GuestFileDescription *file; // the ELF file open, with a reference
     size_t argc, envc;
     char **argv, **envp; // NULL-terminated, each string malloc'ed
-    uint16_t darwin_release_policy; // active policy slot to release when this image is installed
+    uint16_t release_policy; // active policy slot to release when this image is installed
     int nosuid; // mount of the executed binary has KERNEL_MOUNT_NOSUID
     // The ELF file's capabilities (its security.capability attribute), when it has some that count
     // for the caller (kernel_cred_file_caps).

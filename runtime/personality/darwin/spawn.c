@@ -2,6 +2,7 @@
 // Split from personality/darwin/syscall.c (shared internal helpers in personality/darwin/internal.h).
 
 #include "personality/darwin/internal.h"
+#include "personality/darwin/shared.h"
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/epoll.h"
@@ -1207,7 +1208,8 @@ int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
 
 static int darwin_fileport_slot_alloc(Instance *instance, const char *path, uint32_t open_flags,
                                       uint32_t *out_idx, uint32_t *out_seq) {
-    KernelDarwinFileports *fps = instance->darwin_fileports;
+    KernelDarwinShared *shared = kernel_darwin_shared(instance);
+    KernelDarwinFileports *fps = shared ? &shared->fileports : NULL;
     if (!fps || !instance->processes) return -LINUX_EOPNOTSUPP;
     kernel_ptable_lock_word(instance->processes, &fps->lock);
     int reuse = -1, free_idx = -1;
@@ -1265,7 +1267,7 @@ int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]) {
         return -LINUX_EBADF;
     }
     const GuestFdResource *resource = guest_file_resource(desc);
-    KernelObjectKey key = {.kind = KERNEL_OBJECT_DARWIN_FILEPORT};
+    KernelObjectKey key = {.kind = KERNEL_OBJECT_BACKED_PORT};
     int err = 0;
     uint32_t ref = 0, slot_idx = 0, slot_seq = 0;
     int has_slot = 0;
@@ -1323,10 +1325,10 @@ int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]) {
 
     KernelObjectId id = {0};
     err = kernel_object_get(instance->objects, &key, &id);
-    if (!err) err = kernel_object_darwin_memory_reference(instance->objects, id);
+    if (!err) err = kernel_object_backing_reference(instance->objects, id);
     if (!err) kernel_object_put(instance->objects, id);
-    if (has_slot && instance->darwin_fileports) {
-        KernelDarwinFileports *fps = instance->darwin_fileports;
+    if (has_slot && kernel_darwin_shared(instance)) {
+        KernelDarwinFileports *fps = &kernel_darwin_shared(instance)->fileports;
         kernel_ptable_lock_word(instance->processes, &fps->lock);
         if (fps->slots[slot_idx].seq == slot_seq) {
             if (err) {
@@ -1371,7 +1373,7 @@ int64_t darwin_fileport_makefd(KernelTask *task, const uint64_t args[8]) {
     DarwinPort *port = darwin_port(state, (uint32_t)args[0]);
     if (!port || port->kind != DARWIN_PORT_FILEPORT || !port->send_refs) return -LINUX_EINVAL;
     KernelObjectKey key;
-    if (kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_DARWIN_FILEPORT)
+    if (kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_BACKED_PORT)
         return -LINUX_EINVAL;
 
     int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
@@ -1431,8 +1433,8 @@ int64_t darwin_fileport_makefd(KernelTask *task, const uint64_t args[8]) {
         guest_description_adopt_lock(instance->description_files);
         result = kernel_tmpfs_install_right(instance, task->process->files->table, obj, 0);
         guest_description_adopt_unlock(instance->description_files);
-    } else if (subkind == 7u && instance->darwin_fileports && instance->processes) {
-        KernelDarwinFileports *fps = instance->darwin_fileports;
+    } else if (subkind == 7u && kernel_darwin_shared(instance) && instance->processes) {
+        KernelDarwinFileports *fps = &kernel_darwin_shared(instance)->fileports;
         uint32_t idx = (uint32_t)key.key[0];
         uint32_t seq = (uint32_t)(key.key[0] >> 32);
         char path[KERNEL_DARWIN_FILEPORT_PATH];

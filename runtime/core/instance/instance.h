@@ -42,7 +42,6 @@
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
-#include "personality/darwin/ptable.h"
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
@@ -82,132 +81,6 @@ typedef struct {
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 
-typedef struct {
-    _Atomic uint32_t lock;
-    KernelObjectId surface; // An instance-owned reference keeps the last frame after the publisher exits.
-    uint64_t publisher;
-    uint64_t pixel_offset;
-    uint32_t width, height, stride;
-} KernelDarwinScanout;
-
-enum { KERNEL_DARWIN_CLIPBOARD_MAX = 16384 };
-typedef struct {
-    _Atomic uint32_t lock;
-    uint32_t length;
-    uint32_t origin; // 1 = host, 2 = guest
-    uint32_t reserved;
-    _Atomic uint64_t serial;
-    char text[KERNEL_DARWIN_CLIPBOARD_MAX];
-} KernelDarwinClipboard;
-
-enum {
-    KERNEL_DARWIN_OPEN_URL_MAX = 2048,
-    KERNEL_DARWIN_URL_SCHEMES_MAX = 16,
-};
-typedef struct {
-    _Atomic uint32_t lock;
-    uint32_t length;
-    uint32_t scheme_count;
-    uint32_t reserved;
-    _Atomic uint64_t serial;
-    char url[KERNEL_DARWIN_OPEN_URL_MAX];
-    struct {
-        char scheme[32];
-        char bundle_id[96];
-    } schemes[KERNEL_DARWIN_URL_SCHEMES_MAX];
-} KernelDarwinLaunchServices;
-
-enum { KERNEL_DARWIN_HOST_PORTS = 36, KERNEL_DARWIN_CALENDAR_WATCHES = 256 };
-typedef struct {
-    _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
-    _Atomic uint32_t calendar_mask;
-    // One send-once right per receive channel, protected by the instance channel lock.
-    struct { uint32_t channel, type; } calendar[KERNEL_DARWIN_CALENDAR_WATCHES];
-} KernelDarwinHostPorts;
-
-enum {
-    KERNEL_DARWIN_NVRAM_MAX = 32,
-    KERNEL_DARWIN_NVRAM_KEY_MAX = 64,
-    KERNEL_DARWIN_NVRAM_VAL_MAX = 256,
-    KERNEL_DARWIN_SMC_KEYS_MAX = 24,
-    KERNEL_DARWIN_VSND_STREAMS = 2,
-    KERNEL_DARWIN_POINTER_HISTORY = 64,
-};
-
-typedef struct {
-    uint8_t used;
-    uint8_t pad[3];
-    uint32_t type;
-    uint32_t size;
-    char key[KERNEL_DARWIN_NVRAM_KEY_MAX];
-    uint8_t value[KERNEL_DARWIN_NVRAM_VAL_MAX];
-} KernelDarwinNvramEntry;
-
-typedef struct {
-    uint32_t sample_rate; // 0 = default (48000)
-    uint32_t channels;    // 0 = default (2)
-    uint32_t host_stream;
-    int32_t running;
-} KernelDarwinVsndStream;
-
-// Published by the supervisor before the first worker attaches. Immutable until shutdown.
-typedef struct KernelDarwinIdentity {
-    uint8_t platform[16];
-    char platform_string[37];
-    char boot_session[37];
-} KernelDarwinIdentity;
-
-enum {
-    KERNEL_DARWIN_HID_RING_SIZE = 64,
-    KERNEL_DARWIN_HID_EV_SCROLL = 1,       // High-precision smooth trackpad scroll (x/y = 16.16 fixed px, flags = phase|(momentum<<8)|(is_pixel<<16))
-    KERNEL_DARWIN_HID_EV_SCALE = 2,        // Pinch zoom (x = 16.16 fixed magnification, flags = phase)
-    KERNEL_DARWIN_HID_EV_ROTATION = 3,     // Two-finger rotation (y = 16.16 fixed degrees, flags = phase)
-    KERNEL_DARWIN_HID_EV_SWIPE = 4,        // 3/4-finger swipe (z = swipeMask, x = 16.16 fixed progress, flags = phase|(is_dock<<16))
-    KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE = 5,  // Smart magnify (two-finger double-tap)
-    KERNEL_DARWIN_HID_EV_CONSUMER_KEY = 6, // Media / consumer key (x = usage_page, y = usage, flags = down)
-};
-
-typedef struct KernelDarwinHidEvent {
-    uint32_t kind;
-    uint32_t flags;
-    int32_t x;
-    int32_t y;
-    int32_t z;
-    uint32_t reserved;
-} KernelDarwinHidEvent;
-
-// Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
-// (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
-typedef struct KernelDarwinDevices {
-    KernelDarwinIdentity identity;
-    _Atomic uint32_t lock;
-    uint32_t bl_initialized; // 0 = defaults (brightness=512, nits=300)
-    uint64_t bl_brightness;
-    uint64_t bl_nits_current;
-    KernelDarwinVsndStream vsnd_streams[KERNEL_DARWIN_VSND_STREAMS];
-    KernelDarwinNvramEntry nvram[KERNEL_DARWIN_NVRAM_MAX];
-    uint8_t smc_override_valid[KERNEL_DARWIN_SMC_KEYS_MAX];
-    uint8_t smc_override_value[KERNEL_DARWIN_SMC_KEYS_MAX][8];
-    // Transient. The display control loop is the sole producer.
-    _Atomic uint64_t pointer_sequence;
-    _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
-    _Atomic uint64_t hid_event_seq;
-    KernelDarwinHidEvent hid_events[KERNEL_DARWIN_HID_RING_SIZE];
-} KernelDarwinDevices;
-
-enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };
-// Path-describable kernel files (e.g. merged overlayfs directories) serialized into fileports.
-typedef struct {
-    _Atomic uint32_t lock;
-    uint32_t next_seq;
-    struct {
-        uint32_t seq;
-        uint32_t open_flags;
-        KernelObjectId object;
-        char path[KERNEL_DARWIN_FILEPORT_PATH];
-    } slots[KERNEL_DARWIN_FILEPORTS];
-} KernelDarwinFileports;
-
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
@@ -244,15 +117,9 @@ struct Instance {
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
     _Atomic uint32_t *mmap_rnd_compat_bits; // the same for 32-bit programs
     KernelClockShare *clock; // the instance's clock offset, which a restore publishes (core/task/clock.h)
-    KernelDarwinScanout *darwin_scanout;
-    _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
-    _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
-    _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
-    KernelDarwinClipboard *darwin_clipboard;
-    KernelDarwinLaunchServices *darwin_lsd;
-    KernelDarwinHostPorts *darwin_host_ports;
-    KernelDarwinDevices *darwin_devices;
-    KernelDarwinFileports *darwin_fileports;
+    // What a personality keeps for the instance beside KernelInstanceShared, for that personality
+    // to set and read (personality/darwin/shared.h); NULL in an instance without one.
+    void *personality;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -426,6 +293,10 @@ static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
 // megabytes, of which a process that starts and ends touches a few pages; memset would fault in
 // every one of them. A format function that is given memory that held something (a snapshot's
 // table, a test's) is given it zeroed again by its caller.
+//
+// A host that runs the programs of a personality maps that personality's own part after this one
+// (personality/darwin/shared.h): the process table names its part by an offset
+// (KernelPidTable.personality_area), and core/ knows no more of it.
 typedef struct {
     // First, on the page the process table's header is on, which every process touches: the
     // word each system call reads (core/perf/perf.h, kernel_perf_tasks).
@@ -473,15 +344,6 @@ typedef struct {
     _Atomic uint64_t proc_options; // transient: a snapshot does not keep a remount of /proc
     _Atomic uint32_t mmap_rnd_bits;
     _Atomic uint32_t mmap_rnd_compat_bits;
-    KernelDarwinScanout darwin_scanout; // transient display contents
-    _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
-    _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
-    _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
-    KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
-    KernelDarwinLaunchServices darwin_lsd; // transient URL scheme registry and openURL requests
-    KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
-    KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
-    KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelKmsg kmsg;             // transient: the kernel's log (core/fs/kmsg.h)
@@ -500,9 +362,6 @@ typedef struct {
     // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
     // it only when its processes share translations: their index (core/instance/code_share.h).
     KernelCodeShareArea code_share_area;
-    // Darwin's part of the process table (personality/darwin/ptable.h), last: a host that runs no
-    // Darwin program never commits it, and says nothing of it (kernel_ptable_darwin_add).
-    KernelDarwinProcessArea personality_processes;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps
@@ -565,8 +424,8 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 // wait returns. Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 // Returns the guest pid when this caller performed reaping, or 0 when already reported.
-void kernel_instance_reap_darwin_backings(Instance *instance);
-int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
+void kernel_instance_reap_backings(Instance *instance);
+int kernel_instance_register_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
                                            KernelObjectKey *key, KernelObjectId *object);
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                      uint64_t system_ns);

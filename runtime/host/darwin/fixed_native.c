@@ -12,6 +12,8 @@
 #include "personality/darwin/cfprefsd.h"
 #include "personality/darwin/windowserver.h"
 #include "personality/darwin/workqueue.h"
+#include "personality/darwin/ptable.h"
+#include "personality/darwin/program.h"
 #include "core/task/clock.h"
 #include "host/posix/errno_map.h"
 #include "core/task/sys_signal.h"
@@ -708,7 +710,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     if (!process) process = self->process ? self->process : darwin_guest_process();
     GuestMemory *memory = &space->memory;
     if (self != &hv_loader) {
-        engine.darwin_image = image ? image->darwin_macho : 0;
+        engine.darwin_image = image && kernel_darwin_program(image);
         select_signal_abi(self, process);
     }
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
@@ -716,13 +718,15 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     kernel_darwin_workqueue_proc_reset(process);
     const DarwinHost *mach = darwin_guest_mach_host();
     if (mach) kernel_darwin_reset(kernel_darwin_state(process), mach, engine.darwin_image);
-    if (image && image->darwin_signer_verified) {
-        memcpy(kernel_darwin_state(process)->executable_signer, image->darwin_signer, sizeof(kernel_darwin_state(process)->executable_signer));
+    static const KernelDarwinProgram elf; // what a Linux program says of itself: nothing
+    const KernelDarwinProgram *darwin = image && kernel_darwin_program(image) ? kernel_darwin_program(image) : &elf;
+    if (darwin->signer_verified) {
+        memcpy(kernel_darwin_state(process)->executable_signer, darwin->signer, sizeof(kernel_darwin_state(process)->executable_signer));
         kernel_darwin_state(process)->executable_signer_verified = 1;
     }
     if (image && engine.darwin_image)
-        memcpy(kernel_darwin_state(process)->executable_uuid, image->darwin_executable.uuid,
-               sizeof(image->darwin_executable.uuid));
+        memcpy(kernel_darwin_state(process)->executable_uuid, darwin->executable.uuid,
+               sizeof(darwin->executable.uuid));
     size_t page = memory->page_size;
     if (space->kind != DARWIN_SPACE_SUBPAGES && page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB guest pages";
     // Without a window a program goes in the host's own memory, but a position-independent one of a
@@ -910,7 +914,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
     uint64_t boot_salt[2] = {0};
-    if (image && engine.darwin_image && image->darwin_executable.has_cdhash) {
+    if (image && engine.darwin_image && darwin->executable.has_cdhash) {
         arc4random_buf(boot_salt, sizeof(boot_salt));
         KernelProcessTable *table = kernel_cred_table(process);
         if (table) kernel_ptable_darwin_boot_salt(table, boot_salt);
@@ -945,7 +949,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     int stack_error = (image && engine.darwin_image)
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,
                              path, argc, argv, envc, envp, page, random,
-                             &image->darwin_executable, boot_salt, sp)
+                             &darwin->executable, boot_salt, sp)
         : guest_initial_stack(&prog_view, memory, stack_host,
                               (GuestAddress){loader_bias}, vdso_addr,
                               &cpu_aux, (const unsigned char *)random,
@@ -953,21 +957,21 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = has_interpreter ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (image) {
-        const DarwinExecutable *signature = &image->darwin_executable;
-        uint32_t entitlement_size = image->darwin_platform_exec ? signature->der_entitlements_size : 0;
+        const DarwinExecutable *signature = &darwin->executable;
+        uint32_t entitlement_size = darwin->platform_exec ? signature->der_entitlements_size : 0;
         const void *entitlements = entitlement_size ? image->exec.contents.data + signature->der_entitlements_offset : NULL;
-        uint32_t xml_size = image->darwin_platform_exec ? signature->xml_entitlements_size : 0;
+        uint32_t xml_size = darwin->platform_exec ? signature->xml_entitlements_size : 0;
         const void *xml_entitlements = xml_size ? image->exec.contents.data + signature->xml_entitlements_offset : NULL;
-        kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, image->exec.darwin_release_policy,
+        kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, image->exec.release_policy,
                                          entitlements, entitlement_size,
                                          xml_entitlements, xml_size,
                                          signature->has_cdhash ? signature->cdhash : NULL,
                                          signature->identity[0] ? signature->identity : NULL,
                                          signature->team_id[0] ? signature->team_id : NULL,
-                                         image->darwin_identity_verified, signature->build_platform);
+                                         darwin->identity_verified, signature->build_platform);
         if (engine.darwin_image) {
-            kernel_darwin_state(process)->storage_folders = image->darwin_storage_folders;
-            if (image->darwin_platform_exec)
+            kernel_darwin_state(process)->storage_folders = darwin->storage_folders;
+            if (darwin->platform_exec)
                 kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_EXEC);
             kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
         }
@@ -4231,7 +4235,7 @@ int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     FixedProcess *self = child->host;
     const KernelCredentials *cred = kernel_task_cred(child->task);
     darwin_cfprefsd_prepare_home(child->kernel_files, cred->fsuid, cred->fsgid,
-                                 program->darwin_macho, program->exec.envp, program->exec.envc,
+                                 kernel_darwin_program(program) != NULL, program->exec.envp, program->exec.envc,
                                  kernel_darwin_state(child->process)->home, sizeof(kernel_darwin_state(child->process)->home));
     kernel_darwin_set_env_meta(kernel_darwin_state(child->process), program->exec.envp, program->exec.envc);
     GuestAddress sp = {0}, entry = {0};

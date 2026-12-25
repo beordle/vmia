@@ -119,6 +119,8 @@
 #include "personality/darwin/state.h"
 #include "personality/darwin/windowserver.h"
 #include "personality/darwin/workqueue.h"
+#include "personality/darwin/shared.h"
+#include "personality/darwin/program.h"
 #include "host/vulkan/gpu_vk.h"
 #include "abi/aarch64/registers.h"
 #include "abi/darwin/macho.h"
@@ -649,7 +651,7 @@ static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target,
         KernelObjectKey key;
         if (reg && source >= reg->start.value && size <= reg->size - (source - reg->start.value) &&
             !kernel_object_key(memory->objects, reg->object, &key) &&
-            (key.kind == KERNEL_OBJECT_DARWIN_MEMORY || key.kind == KERNEL_OBJECT_DARWIN_SURFACE)) {
+            (key.kind == KERNEL_OBJECT_BACKED_MEMORY || key.kind == KERNEL_OBJECT_BACKED_SURFACE)) {
             int64_t handle = -1;
             if (!instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle) && handle >= 0) {
                 uint64_t foff = reg->offset + (source - reg->start.value);
@@ -948,22 +950,23 @@ typedef struct {
 
 static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *prog) {
     memset(info, 0, sizeof(*info));
-    if (!prog || !prog->darwin_macho) return;
+    KernelDarwinProgram *darwin = prog ? kernel_darwin_program(prog) : NULL;
+    if (!darwin) return;
     kernel_program_verify_darwin_signer_cached(prog, &worker.instance.instance);
-    const DarwinExecutable *sig = &prog->darwin_executable;
+    const DarwinExecutable *sig = &darwin->executable;
     const char *p = prog->exec.program;
     int is_sys_path = p && (strncmp(p, "/System/", 8) == 0 || strncmp(p, "/usr/", 5) == 0 ||
                             strncmp(p, "/bin/", 5) == 0 || strncmp(p, "/sbin/", 6) == 0);
-    if (sig->has_cdhash && (prog->darwin_identity_verified || is_sys_path))
-        prog->darwin_platform_exec = 1;
+    if (sig->has_cdhash && (darwin->identity_verified || is_sys_path))
+        darwin->platform_exec = 1;
     info->active = 1;
-    info->platform_exec = prog->darwin_platform_exec;
-    info->identity_verified = prog->darwin_identity_verified || prog->darwin_platform_exec;
+    info->platform_exec = darwin->platform_exec;
+    info->identity_verified = darwin->identity_verified || darwin->platform_exec;
     info->build_platform = sig->build_platform;
-    info->release_policy = prog->exec.darwin_release_policy;
-    info->storage_folders = prog->darwin_storage_folders;
-    info->signer_verified = prog->darwin_signer_verified;
-    memcpy(info->signer, prog->darwin_signer, sizeof(info->signer));
+    info->release_policy = prog->exec.release_policy;
+    info->storage_folders = darwin->storage_folders;
+    info->signer_verified = darwin->signer_verified;
+    memcpy(info->signer, darwin->signer, sizeof(info->signer));
     memcpy(info->uuid, sig->uuid, sizeof(info->uuid));
     info->has_cdhash = sig->has_cdhash;
     if (sig->has_cdhash) memcpy(info->cdhash, sig->cdhash, sizeof(info->cdhash));
@@ -1117,7 +1120,7 @@ static int linux_darwin_service(void *context) {
 // MACH_VM_MAX_ADDRESS is 0x70_0000_0000 (39 bits), and SwiftUI and AttributeGraph pack an enum's
 // spare bits above bit 38: the arena is [32 GiB, 40 GiB).
 static void darwin_arena(LinuxAddressSpace *space, const KernelProgram *program) {
-    if (!program->darwin_macho || guest_window_active(&space->window.view)) return;
+    if (!kernel_darwin_program(program) || guest_window_active(&space->window.view)) return;
     space->arena_low = UINT64_C(0x0800000000);
     space->arena_end = UINT64_C(0x0a00000000);
     space->high = UINT64_C(0x7000000000);
@@ -1371,8 +1374,8 @@ static void open_instance(WorkerProcess *self) {
         if (!recording) fail("cannot map instance recording");
     }
     int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
-    KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd < 0 || ftruncate(fd, (off_t)KERNEL_DARWIN_INSTANCE_BYTES)) fail("cannot make the process table");
+    KernelInstanceShared *shared = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     // Every guest process in this host process (`multi`): the broker is a thread of it, and this
@@ -1401,7 +1404,8 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
-    if (worker.multi) kernel_ptable_darwin_add(&worker.instance);
+    if (worker.multi) kernel_darwin_instance_add(&worker.instance);
+    else kernel_darwin_instance_attach(&worker.instance);
     kernel_ptable_set_nofile(processes(), nofile[0], nofile[1]);
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
