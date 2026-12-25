@@ -179,47 +179,6 @@ int darwin_xpc_plist_extract(const unsigned char *data, size_t len,
 
 enum { XPC_PLIST_MAX = 65536 };
 
-static int vfs_read_file(KernelFiles *files, const char *path,
-                         unsigned char *buf, size_t cap, size_t *out_len) {
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &kp)) return 0;
-    size_t total = 0;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
-        KernelOpened opened = {0};
-        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)) {
-            const GuestFdResource res = opened.resource;
-            while (total < cap) {
-                int64_t n = 0;
-                if (res.ops && res.ops->pread)
-                    n = res.ops->pread(res.metadata, buf + total, cap - total, (int64_t)total);
-                else if (res.ops && res.ops->read)
-                    n = res.ops->read(res.metadata, buf + total, cap - total, 0);
-                if (n <= 0) break;
-                total += (size_t)n;
-            }
-            kernel_opened_release(&opened);
-        }
-    }
-    kernel_path_release(&kp);
-    *out_len = total;
-    return total > 0;
-}
-
-static int vfs_file_exists(KernelFiles *files, const char *path) {
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &kp)) return 0;
-    int exists = 0;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
-        KernelOpened opened = {0};
-        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)) {
-            exists = 1;
-            kernel_opened_release(&opened);
-        }
-    }
-    kernel_path_release(&kp);
-    return exists;
-}
-
 static int has_suffix(const char *s, const char *suffix) {
     size_t sl = strlen(s), su = strlen(suffix);
     return sl > su && memcmp(s + sl - su, suffix, su) == 0;
@@ -231,94 +190,70 @@ static int check_xpc_bundle(KernelFiles *files, const char *xpc_dir, const char 
     int n = snprintf(plist_path, sizeof(plist_path), "%s/Contents/Info.plist", xpc_dir);
     if (n <= 0 || (size_t)n >= sizeof(plist_path)) return 0;
 
-    unsigned char *buf = malloc(XPC_PLIST_MAX);
-    if (!buf) return 0;
-    size_t len = 0;
-    int ok = vfs_read_file(files, plist_path, buf, XPC_PLIST_MAX, &len);
+    unsigned char *buf;
+    size_t len;
+    if (kernel_files_read(files, plist_path, XPC_PLIST_MAX, &buf, &len)) return 0;
     char bid[256], exe[256];
-    int matched = ok && darwin_xpc_plist_extract(buf, len, bid, sizeof(bid), exe, sizeof(exe)) &&
+    int matched = darwin_xpc_plist_extract(buf, len, bid, sizeof(bid), exe, sizeof(exe)) &&
                   strcmp(bid, service_name) == 0 && !strchr(exe, '/');
     free(buf);
     if (!matched) return 0;
 
     n = snprintf(exec_out, exec_cap, "%s/Contents/MacOS/%s", xpc_dir, exe);
     if (n <= 0 || (size_t)n >= exec_cap) return 0;
-    return vfs_file_exists(files, exec_out);
+    return kernel_files_exists(files, exec_out);
 }
 
-static int scan_xpc_services_dir(KernelFiles *files, const char *xpc_services_dir,
-                                 const char *service_name, char *exec_out, size_t exec_cap) {
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, xpc_services_dir, 0, &kp)) return 0;
+// Where the search looks and what it found: the service's program, in `exec_out`.
+typedef struct {
+    KernelFiles *files;
+    const char *service_name;
+    char *exec_out;
+    size_t exec_cap;
+} XpcSearch;
+
+// Calls visit(search, "DIR/NAME", below) for each entry of directory `dir` whose name ends in
+// `suffix`, until one answers nonzero: whether one did.
+static int each_bundle(const XpcSearch *search, const char *dir, const char *suffix,
+                       int (*visit)(const XpcSearch *search, const char *bundle, const char *below),
+                       const char *below) {
+    GuestFileDescription *file;
+    if (kernel_files_open(search->files, dir, KOPEN_RDONLY | KOPEN_DIRECTORY, &file)) return 0;
+    const GuestFdResource *resource = guest_file_resource(file);
     int found = 0;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
-        KernelOpened opened = {0};
-        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened)) {
-            unsigned char dents[4096];
-            while (opened.resource.ops && opened.resource.ops->getdents) {
-                int64_t n = opened.resource.ops->getdents(opened.resource.metadata, dents, sizeof(dents));
-                if (n <= 0) break;
-                for (int64_t pos = 0; pos + 19 < n;) {
-                    uint16_t reclen = 0;
-                    memcpy(&reclen, dents + pos + 16, sizeof(reclen));
-                    if (reclen < 20 || pos + reclen > n) break;
-                    const char *name = (const char *)(dents + pos + 19);
-                    if (has_suffix(name, ".xpc")) {
-                        char xpc_path[1024];
-                        int plen = snprintf(xpc_path, sizeof(xpc_path), "%s/%s", xpc_services_dir, name);
-                        if (plen > 0 && (size_t)plen < sizeof(xpc_path) &&
-                            check_xpc_bundle(files, xpc_path, service_name, exec_out, exec_cap)) {
-                            found = 1;
-                            break;
-                        }
-                    }
-                    pos += reclen;
-                }
-                if (found) break;
-            }
-            kernel_opened_release(&opened);
+    unsigned char dents[4096];
+    while (!found && resource->ops && resource->ops->getdents) {
+        int64_t n = resource->ops->getdents(resource->metadata, dents, sizeof(dents));
+        if (n <= 0) break;
+        for (int64_t pos = 0; !found && pos + 19 < n;) {
+            uint16_t reclen = 0;
+            memcpy(&reclen, dents + pos + 16, sizeof(reclen));
+            if (reclen < 20 || pos + reclen > n) break;
+            const char *name = (const char *)(dents + pos + 19);
+            char bundle[1024];
+            if (has_suffix(name, suffix) && snprintf(bundle, sizeof(bundle), "%s/%s", dir, name) < (int)sizeof(bundle))
+                found = visit(search, bundle, below);
+            pos += reclen;
         }
     }
-    kernel_path_release(&kp);
+    guest_file_release(file);
     return found;
 }
 
-static int scan_nested_bundles(KernelFiles *files, const char *parent_dir,
-                               const char *ext, const char *subpath,
-                               const char *service_name, char *exec_out, size_t exec_cap) {
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, parent_dir, 0, &kp)) return 0;
-    int found = 0;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
-        KernelOpened opened = {0};
-        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened)) {
-            unsigned char dents[4096];
-            while (opened.resource.ops && opened.resource.ops->getdents) {
-                int64_t n = opened.resource.ops->getdents(opened.resource.metadata, dents, sizeof(dents));
-                if (n <= 0) break;
-                for (int64_t pos = 0; pos + 19 < n;) {
-                    uint16_t reclen = 0;
-                    memcpy(&reclen, dents + pos + 16, sizeof(reclen));
-                    if (reclen < 20 || pos + reclen > n) break;
-                    const char *name = (const char *)(dents + pos + 19);
-                    if (has_suffix(name, ext)) {
-                        char sub[1024];
-                        int slen = snprintf(sub, sizeof(sub), "%s/%s/%s", parent_dir, name, subpath);
-                        if (slen > 0 && (size_t)slen < sizeof(sub) &&
-                            scan_xpc_services_dir(files, sub, service_name, exec_out, exec_cap)) {
-                            found = 1;
-                            break;
-                        }
-                    }
-                    pos += reclen;
-                }
-                if (found) break;
-            }
-            kernel_opened_release(&opened);
-        }
-    }
-    kernel_path_release(&kp);
-    return found;
+static int visit_xpc(const XpcSearch *search, const char *bundle, const char *below) {
+    (void)below;
+    return check_xpc_bundle(search->files, bundle, search->service_name, search->exec_out, search->exec_cap);
+}
+
+static int scan_xpc_services_dir(const XpcSearch *search, const char *dir) {
+    return each_bundle(search, dir, ".xpc", visit_xpc, NULL);
+}
+
+// A bundle whose services lie in its directory `below`.
+static int visit_nested(const XpcSearch *search, const char *bundle, const char *below) {
+    char services[1024];
+    return snprintf(services, sizeof(services), "%s/%s", bundle, below) < (int)sizeof(services) &&
+           scan_xpc_services_dir(search, services);
 }
 
 int darwin_xpc_find_service_exec(KernelFiles *files,
@@ -338,22 +273,20 @@ int darwin_xpc_find_service_exec(KernelFiles *files,
     memcpy(base, caller_exe, prefix_len);
     base[prefix_len] = '\0';
 
+    const XpcSearch search = {files, service_name, exec_out, exec_cap};
     char dir[1024];
     // 1. <App>.app/Contents/XPCServices/*.xpc
-    if (snprintf(dir, sizeof(dir), "%s/XPCServices", base) < (int)sizeof(dir) &&
-        scan_xpc_services_dir(files, dir, service_name, exec_out, exec_cap))
+    if (snprintf(dir, sizeof(dir), "%s/XPCServices", base) < (int)sizeof(dir) && scan_xpc_services_dir(&search, dir))
         return 1;
 
     // 2. <App>.app/Contents/Frameworks/*.framework/XPCServices/*.xpc
     if (snprintf(dir, sizeof(dir), "%s/Frameworks", base) < (int)sizeof(dir) &&
-        scan_nested_bundles(files, dir, ".framework", "XPCServices",
-                            service_name, exec_out, exec_cap))
+        each_bundle(&search, dir, ".framework", visit_nested, "XPCServices"))
         return 1;
 
     // 3. <App>.app/Contents/PlugIns/*.appex/Contents/XPCServices/*.xpc
     if (snprintf(dir, sizeof(dir), "%s/PlugIns", base) < (int)sizeof(dir) &&
-        scan_nested_bundles(files, dir, ".appex", "Contents/XPCServices",
-                            service_name, exec_out, exec_cap))
+        each_bundle(&search, dir, ".appex", visit_nested, "Contents/XPCServices"))
         return 1;
 
     return 0;

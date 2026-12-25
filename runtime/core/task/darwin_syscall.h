@@ -273,8 +273,6 @@ typedef struct {
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);
     int (*thread_rendezvous)(struct KernelTask *caller);
-    int (*futex_wait_until)(const GuestMemory *memory, uint64_t address, uint32_t expected,
-                            const KernelTimespec *deadline, uint32_t tid);
     int (*memory_pressure_subscribe)(void);
     void (*diag_log)(const char *tag, int64_t a, int64_t b, int64_t c);
     // Create a fresh connection with both rights. After a successful move of
@@ -631,8 +629,9 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
 // Unified Darwin ARM64 syscall return encoding (carry flag, darwin_abi_errno, ulock ULF_NO_ERRNO,
 // Mach trap KERN_NOT_SUPPORTED, ERESTARTNOINTR rewind, and workqueue continuation upcall).
-// Shared by every worker so macOS and portable hosts never diverge on ABI writeback.
-void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult result,
+// Shared by every worker so macOS and portable hosts never diverge on ABI writeback. `first` is the
+// call's first argument: x[0] may hold its raw result by now.
+void kernel_darwin_apply_syscall_result(int64_t number, uint64_t first, GuestSyscallResult result,
                                         uint64_t second_result, const DarwinThreadStart *continuation,
                                         uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
                                         uint64_t *pc);

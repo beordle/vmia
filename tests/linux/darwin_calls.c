@@ -71,9 +71,11 @@ static int authentication(void) {
 static volatile int thread_ran;
 static volatile u64 thread_argument;
 static void port_thread(void);
+static void waiting_thread(u64 timeout);
 void thread_main(u64 pthread, u32 port, u64 function, u64 argument) {
     (void)pthread, (void)port;
-    if (function) port_thread();
+    if (function == 1) port_thread();
+    if (function == 2) waiting_thread(argument);
     thread_argument = argument;
     __atomic_store_n(&thread_ran, 1, __ATOMIC_RELEASE);
     for (;;) __asm__ volatile("yield");
@@ -108,6 +110,45 @@ static struct {
 static _Alignas(16384) unsigned char thread_memory[4 * 16384], port_thread_memory[4 * 16384];
 static _Alignas(16) unsigned char status_buffer[256];
 
+// ulock: the waiters of a word, with a timeout and without, are of one queue, so that one wake wakes
+// one of them.
+enum { ULOCK_WAIT = 515, ULOCK_WAKE = 516, ULOCK_WAIT2 = 544, COMPARE_AND_WAIT = 1,
+       DARWIN_ETIMEDOUT = 60, SECOND = 1000000, WAITERS = 2 };
+static u32 ulock_word = 1, never_woken = 7;
+static volatile int woken, wait_failed;
+static _Alignas(16384) unsigned char waiting_memory[WAITERS][4 * 16384];
+
+static void waiting_thread(u64 timeout) {
+    if (CALL(ULOCK_WAIT, COMPARE_AND_WAIT, &ulock_word, 1, timeout).failed) wait_failed = 1;
+    __atomic_add_fetch(&woken, 1, __ATOMIC_SEQ_CST);
+    CALL(BSDTHREAD_TERMINATE, 0, 0, 0, 0);
+}
+
+static Result nap(void) { return CALL(ULOCK_WAIT, COMPARE_AND_WAIT, &never_woken, 7, SECOND / 5); }
+
+static void ulocks(void) {
+    Result none = CALL(ULOCK_WAKE, COMPARE_AND_WAIT, &never_woken, 0, 0);
+    check(none.failed && none.value == DARWIN_ENOENT, "ulock_wake of no waiter");
+    Result late = nap();
+    check(late.failed && late.value == DARWIN_ETIMEDOUT, "ulock_wait's timeout");
+    late = CALL(ULOCK_WAIT2, COMPARE_AND_WAIT, &never_woken, 7, 1000000);
+    check(late.failed && late.value == DARWIN_ETIMEDOUT, "ulock_wait2's timeout");
+    check(!CALL(ULOCK_WAIT, COMPARE_AND_WAIT, &never_woken, 8, 0).failed, "ulock_wait of another value");
+    for (int i = 0; i < WAITERS; ++i) {
+        u64 pthread = (u64)waiting_memory[i] + 3 * 16384;
+        check(!call6(BSDTHREAD_CREATE, 2, i ? 60 * SECOND : 0, pthread, pthread, 0x01000000, 0).failed,
+              "bsdthread_create of a waiter");
+    }
+    nap(); // both sleep by now, or the wake below finds the one that does
+    for (int i = 1; i <= WAITERS; ++i) {
+        while (CALL(ULOCK_WAKE, COMPARE_AND_WAIT, &ulock_word, 0, 0).failed) __asm__ volatile("yield");
+        while (__atomic_load_n(&woken, __ATOMIC_ACQUIRE) < i) __asm__ volatile("yield");
+        nap();
+        check(__atomic_load_n(&woken, __ATOMIC_ACQUIRE) == i, "one ulock_wake wakes one waiter");
+    }
+    check(!wait_failed, "a woken ulock_wait");
+}
+
 static void threads(void) {
     enum { PTHREAD_BYTES = 8192, CUSTOM = 0x01000000 };
     registration.version = sizeof(registration);
@@ -120,6 +161,7 @@ static void threads(void) {
     if (made.failed) return;
     while (!__atomic_load_n(&thread_ran, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
     check(thread_argument == 42, "the new thread's argument");
+    ulocks();
 
     static const u32 options[6];
     int there = 1;

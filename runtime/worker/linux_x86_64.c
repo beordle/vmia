@@ -1224,6 +1224,26 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_futex, args, pointers, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
+// FUTEX_WAIT_BITSET with `flags` on the word at `address`, until `deadline` (NULL: none), an absolute
+// time of the guest's monotonic clock, or with FUTEX_CLOCK_REALTIME of the host's realtime one.
+static int64_t host_futex_wait(KernelTask *task, const GuestMemory *memory, uint64_t address, uint32_t expected,
+                               const KernelTimespec *deadline, int flags) {
+    struct timespec at;
+    if (deadline) {
+        int64_t ns = deadline->sec * 1000000000 + deadline->nsec;
+        if (!(flags & FUTEX_CLOCK_REALTIME) && (ns = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, ns)) < 0) ns = 0;
+        at = (struct timespec){.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+    }
+    const uint64_t args[6] = {(uint64_t)(uintptr_t)guest_memory_data(memory, address),
+                              (uint64_t)(FUTEX_WAIT_BITSET | flags), expected,
+                              deadline ? (uint64_t)(uintptr_t)&at : 0, 0, FUTEX_BITSET_MATCH_ANY};
+    return blocking_syscall(task, SYS_futex, args);
+}
+
+static int64_t futex_wait_until(KernelTask *task, uint64_t address, uint32_t expected, const KernelTimespec *deadline) {
+    return host_futex_wait(task, task->process->memory, address, expected, deadline, FUTEX_PRIVATE_FLAG);
+}
+
 // The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
 // core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
 // shared key, which every process that maps the word reaches (a process-shared mutex). A wait
@@ -1231,16 +1251,7 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
 static int host_word_wait(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
                           uint32_t expected, const KernelTimespec *deadline, int realtime) {
     (void)words;
-    struct timespec at;
-    if (deadline) {
-        int64_t ns = deadline->sec * 1000000000 + deadline->nsec;
-        if (!realtime && (ns = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, ns)) < 0) ns = 0;
-        at = (struct timespec){.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
-    }
-    const uint64_t args[6] = {(uint64_t)(uintptr_t)guest_memory_data(memory, address),
-                              FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0), expected,
-                              deadline ? (uint64_t)(uintptr_t)&at : 0, 0, FUTEX_BITSET_MATCH_ANY};
-    int64_t result = blocking_syscall(task, SYS_futex, args);
+    int64_t result = host_futex_wait(task, memory, address, expected, deadline, realtime ? FUTEX_CLOCK_REALTIME : 0);
     return result == -LINUX_ETIMEDOUT || result == -LINUX_EINTR ? (int)result : 0;
 }
 
@@ -2235,6 +2246,7 @@ static const HostMem host_mem = {
 };
 static const HostTask host_task = {
     .clone_thread = task_clone_thread, .fork = fork_process, .execve = exec_program, .futex = futex,
+    .futex_wait_until = futex_wait_until,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
 #if !defined(__aarch64__)
     .tls_area = task_tls_area,
@@ -2270,6 +2282,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         task->regs = call->regs;
         const GuestAarch64Registers regs = guest_aarch64_registers(call->regs);
         int64_t number = (int64_t)call->number;
+        const uint64_t first = regs.x[0];
         uint64_t second_result = regs.x[1];
         uint64_t tls_before = thread->guest_fs;
         uint64_t saved_pc = *regs.pc;
@@ -2293,7 +2306,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         }
         if (*regs.pc == saved_pc) {
             kernel_darwin_apply_syscall_result(
-                number, result, second_result, &continuation,
+                number, first, result, second_result, &continuation,
                 regs.x, regs.sp, regs.pstate, &thread->guest_fs, regs.pc);
             if (thread->guest_fs != tls_before) {
                 uint64_t bases[2] = {thread->guest_fs, 0};

@@ -404,6 +404,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- macOS programs: one `ulock_wake` wakes one waiter, whether or not it waits with a timeout; on Linux
+  hosts `ulock_wait` and `ulock_wake` report an error as macOS does (errno with the carry flag) unless
+  the caller asked for the other form.
 - AArch64 programs on an Intel Mac: a child process no longer finds zeros in memory its parent wrote
   (a shell's commands ended with a segmentation fault), and a snapshot no longer leaves such memory out.
   Snapshots of AArch64 programs on AArch64 Linux hosts could leave out memory in the same way.

@@ -3518,6 +3518,19 @@ int64_t kernel_file_caps_value(const GuestFileDescription *file, unsigned char v
                : -LINUX_ENODATA;
 }
 
+// Reads `size` bytes of `resource` from `offset`, or as many as there are: their count, or an errno.
+static int64_t read_up_to(const GuestFdResource *resource, unsigned char *out, size_t size, int64_t offset) {
+    size_t done = 0;
+    while (done < size) {
+        int64_t result = resource->ops->pread(resource->metadata, out + done, size - done, offset + (int64_t)done);
+        if (result < 0) return result;
+        if (!result) break;
+        assert((size_t)result <= size - done); // a pread returns no more than it was asked for
+        done += (size_t)result;
+    }
+    return (int64_t)done;
+}
+
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     *bytes = (KernelFileBytes){0};
     // Before the stat: a write after it then comes after this time (core/task/image.h).
@@ -3539,15 +3552,12 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     }
     unsigned char *copy = malloc(length ? length : 1);
     if (!copy) return -LINUX_ENOMEM;
-    for (size_t done = 0; done < length;) {
-        int64_t result = resource->ops->pread(resource->metadata, copy + done, length - done, (int64_t)done);
-        if (result < 0) {
-            free(copy);
-            return (int)result;
-        }
-        if (!result) length = done; // shorter than it was
-        else done += (size_t)result;
+    int64_t got = read_up_to(resource, copy, length, 0);
+    if (got < 0) {
+        free(copy);
+        return (int)got;
     }
+    length = (size_t)got; // it may be shorter than it was
     *bytes = (KernelFileBytes){.data = copy, .size = length, .status = status, .read_ns = read_ns};
     return 0;
 }
@@ -3606,6 +3616,55 @@ int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *byt
     if (error || !file) guest_file_release(program);
     else *file = program;
     return error;
+}
+
+int kernel_files_exists(KernelFiles *files, const char *path) {
+    GuestFileDescription *file;
+    if (kernel_files_open(files, path, KOPEN_PATH, &file)) return 0;
+    guest_file_release(file);
+    return 1;
+}
+
+int kernel_files_read(KernelFiles *files, const char *path, size_t limit, unsigned char **data, size_t *size) {
+    enum { FIRST = 16384 };
+    *data = NULL;
+    *size = 0;
+    GuestFileDescription *file;
+    int error = kernel_files_open(files, path, KOPEN_RDONLY | KOPEN_NONBLOCK, &file);
+    if (error) return error;
+    const GuestFdResource *resource = guest_file_resource(file);
+    KernelStat status;
+    error = stat_resource(resource, &status);
+    if (!error && (status.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EACCES;
+    if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
+    // To the end of the file rather than to its size: a generated one (procfs) says 0.
+    unsigned char *bytes = NULL;
+    size_t done = 0, room = 0;
+    while (!error && done == room && room < limit) {
+        size_t next = room ? room * 2 : status.size > 0 ? (size_t)status.size + 1 : FIRST;
+        if (next > limit) next = limit;
+        unsigned char *grown = realloc(bytes, next + 1);
+        if (!grown) {
+            error = -LINUX_ENOMEM;
+            break;
+        }
+        bytes = grown;
+        room = next;
+        int64_t got = read_up_to(resource, bytes + done, room - done, (int64_t)done);
+        if (got < 0) error = (int)got;
+        else done += (size_t)got;
+    }
+    guest_file_release(file);
+    if (!error && !bytes && !(bytes = malloc(1))) error = -LINUX_ENOMEM; // limit 0
+    if (error) {
+        free(bytes);
+        return error;
+    }
+    assert(done <= room); // `room` bytes and one more are there
+    bytes[done] = 0;
+    *data = bytes;
+    *size = done;
+    return 0;
 }
 
 static int sendfile_hdtr_iovs(KernelFiles *files, GuestFileDescription *out_file, const GuestMemory *memory,

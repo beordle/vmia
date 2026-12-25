@@ -159,6 +159,12 @@ int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *byt
 // The same of an open file: a program a host was handed open rather than by path.
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
+// The contents of the regular file at guest path `path` (links followed), for the kernel's own
+// reading of the guest's configuration: its first `limit` bytes at most, and a 0 byte after them,
+// in *data (malloc'ed), their count in *size. Returns 0 or a negative errno.
+int kernel_files_read(KernelFiles *files, const char *path, size_t limit, unsigned char **data, size_t *size);
+// Whether guest path `path` names a file (links followed).
+int kernel_files_exists(KernelFiles *files, const char *path);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
 // The file capabilities of `file` (security.capability, core/task/cred.h) as its file system keeps

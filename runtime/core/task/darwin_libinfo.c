@@ -1,6 +1,7 @@
 #include "core/task/darwin_libinfo.h"
 
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/fs.h"
 #include "core/linux_errno.h"
 #include "core/task/darwin_xpc.h"
@@ -78,52 +79,11 @@ static int libinfo_parse_u32(const char *s, uint32_t *out) {
     return 1;
 }
 
-static int vfs_path_exists(KernelFiles *files, const char *path) {
-    if (!files || !path || !path[0]) return 0;
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &kp))
-        return 0;
-    kernel_path_release(&kp);
-    return 1;
-}
-
-static char *vfs_read_etc_file(KernelFiles *files, const char *path, size_t *len_out) {
-    *len_out = 0;
-    if (!files || !path || !path[0]) return NULL;
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &kp))
-        return NULL;
-    const KernelMount *m = kp.mount;
-    KernelOpened opened = {0};
-    int err = (m && m->ops && m->ops->open)
-                  ? m->ops->open(m->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)
-                  : -LINUX_ENOENT;
-    if (err == -LINUX_ENOENT && m && m->fallback && m->fallback->ops && m->fallback->ops->open) {
-        const char *rel = kernel_mount_relative_path(m->fallback, path);
-        if (rel) err = m->fallback->ops->open(m->fallback->fs, m->fallback->root, rel, KOPEN_RDONLY, 0, NULL, &opened);
-    }
-    char *buf = NULL;
-    if (!err) {
-        GuestFdResource res = opened.resource;
-        buf = malloc(LIBINFO_FILE_MAX + 1);
-        if (buf) {
-            size_t total = 0;
-            while (total < LIBINFO_FILE_MAX) {
-                int64_t n = -1;
-                if (res.ops && res.ops->pread)
-                    n = res.ops->pread(res.metadata, buf + total, LIBINFO_FILE_MAX - total, (int64_t)total);
-                else if (res.ops && res.ops->read)
-                    n = res.ops->read(res.metadata, buf + total, LIBINFO_FILE_MAX - total, 0);
-                if (n <= 0) break;
-                total += (size_t)n;
-            }
-            buf[total] = '\0';
-            *len_out = total;
-        }
-        kernel_opened_release(&opened);
-    }
-    kernel_path_release(&kp);
-    return buf;
+// The file at `path`, a text to be cut up in place; NULL without one.
+static char *read_etc_file(KernelFiles *files, const char *path) {
+    unsigned char *text;
+    size_t size;
+    return files && !kernel_files_read(files, path, LIBINFO_FILE_MAX, &text, &size) ? (char *)text : NULL;
 }
 
 static int parse_passwd_line(char *line, LibinfoPasswd *pw) {
@@ -208,7 +168,8 @@ static void build_active_passwd(KernelTask *task, const char *home, LibinfoPassw
         libinfo_copy_str(pw->gecos, sizeof(pw->gecos), pw->name);
         libinfo_copy_str(pw->dir, sizeof(pw->dir), (home && home[0]) ? home : "/tmp");
     }
-    const char *shell = (task && task->process && vfs_path_exists(task->process->files, "/bin/zsh"))
+    const char *shell = (task && task->process && task->process->files &&
+                         kernel_files_exists(task->process->files, "/bin/zsh"))
                             ? "/bin/zsh"
                             : "/bin/sh";
     libinfo_copy_str(pw->shell, sizeof(pw->shell), shell);
@@ -229,8 +190,7 @@ static int lookup_passwd(KernelTask *task, const char *home,
         return 1;
     }
 
-    size_t len = 0;
-    char *raw = vfs_read_etc_file(files, "/etc/passwd", &len);
+    char *raw = read_etc_file(files, "/etc/passwd");
     int found = 0;
     if (raw) {
         char *p = raw;
@@ -289,8 +249,7 @@ static int lookup_passwd(KernelTask *task, const char *home,
 static int lookup_group(KernelTask *task, int by_gid, uint32_t target_gid, const char *target_name,
                         LibinfoGroup *out) {
     KernelFiles *files = (task && task->process) ? task->process->files : NULL;
-    size_t len = 0;
-    char *raw = vfs_read_etc_file(files, "/etc/group", &len);
+    char *raw = read_etc_file(files, "/etc/group");
     int found = 0;
     if (raw) {
         char *p = raw;
@@ -368,8 +327,7 @@ static size_t collect_grouplist(KernelTask *task, const char *home, const char *
     }
 
     KernelFiles *files = (task && task->process) ? task->process->files : NULL;
-    size_t len = 0;
-    char *raw = vfs_read_etc_file(files, "/etc/group", &len);
+    char *raw = read_etc_file(files, "/etc/group");
     if (raw && username && username[0]) {
         char *p = raw;
         while (*p && count < LIBINFO_GROUPS_MAX) {

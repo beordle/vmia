@@ -260,7 +260,7 @@ void darwin_task_send_rollback(DarwinAbiState *state, DarwinPort *port);
 int darwin_task_voucher(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]);
 DarwinPort *darwin_thread_right(DarwinAbiState *state, uint32_t name);
 int64_t darwin_timer_trap(KernelTask *task, const DarwinHost *darwin, int64_t number, const uint64_t args[8]);
-int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin, int64_t number, const uint64_t args[8]);
+int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]);
 
 // ---- Spawn / Signals / Fileports (defined in darwin_spawn.c) ------------------------------------
 

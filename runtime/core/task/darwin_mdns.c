@@ -1,6 +1,7 @@
 #include "core/task/darwin_mdns.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/net/dns_wire.h"
@@ -96,45 +97,29 @@ static int parse_ipv4(const char *s, uint8_t out[4]) {
     return 0;
 }
 
+enum { RESOLV_CONF_MAX = 16384 };
+
 static size_t read_nameservers(KernelProcess *process, uint8_t servers[][4], size_t max_servers) {
     size_t count = 0;
-    if (process && process->files) {
-        KernelPath path;
-        if (!kernel_path_resolve(process->files, KERNEL_AT_FDCWD, "/etc/resolv.conf", KERNEL_PATH_FOLLOW, &path) &&
-            path.mount && path.mount->ops && path.mount->ops->open) {
-            KernelOpened opened = {0};
-            if (!path.mount->ops->open(path.mount->fs, path.node, path.rest, 0 /* O_RDONLY */, 0, NULL, &opened)) {
-                GuestFdResource res = opened.resource;
-                char text[2048];
-                int64_t n = -1;
-                if (res.ops && res.ops->pread)
-                    n = res.ops->pread(res.metadata, text, sizeof(text) - 1, 0);
-                else if (res.ops && res.ops->read)
-                    n = res.ops->read(res.metadata, text, sizeof(text) - 1, 0);
-                if (n > 0) {
-                        text[n] = '\0';
-                        const char *line = text;
-                        while (*line && count < max_servers) {
-                            const char *eol = strchr(line, '\n');
-                            size_t len = eol ? (size_t)(eol - line) : strlen(line);
-                            const char *p = line;
-                            while (len && (*p == ' ' || *p == '\t')) { ++p; --len; }
-                            if (len > 10 && !memcmp(p, "nameserver", 10) && (p[10] == ' ' || p[10] == '\t')) {
-                                char tmp[64];
-                                size_t clen = len - 10;
-                                if (clen >= sizeof(tmp)) clen = sizeof(tmp) - 1;
-                                memcpy(tmp, p + 10, clen);
-                                tmp[clen] = '\0';
-                                if (!parse_ipv4(tmp, servers[count])) ++count;
-                            }
-                            if (!eol) break;
-                            line = eol + 1;
-                        }
-                    }
-                guest_resource_close(res);
-            }
+    unsigned char *text = NULL;
+    size_t size;
+    if (process && process->files) kernel_files_read(process->files, "/etc/resolv.conf", RESOLV_CONF_MAX, &text, &size);
+    for (const char *line = (const char *)text; line && *line && count < max_servers;) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        const char *p = line;
+        while (len && (*p == ' ' || *p == '\t')) { ++p; --len; }
+        if (len > 10 && !memcmp(p, "nameserver", 10) && (p[10] == ' ' || p[10] == '\t')) {
+            char tmp[64];
+            size_t clen = len - 10;
+            if (clen >= sizeof(tmp)) clen = sizeof(tmp) - 1;
+            memcpy(tmp, p + 10, clen);
+            tmp[clen] = '\0';
+            if (!parse_ipv4(tmp, servers[count])) ++count;
         }
+        line = eol ? eol + 1 : NULL;
     }
+    free(text);
     if (!count && max_servers >= 1) {
         servers[0][0] = 1; servers[0][1] = 1; servers[0][2] = 1; servers[0][3] = 1;
         count = 1;

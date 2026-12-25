@@ -2,6 +2,7 @@
 
 #include "abi/darwin/trust.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/fs.h"
 #include "core/linux_errno.h"
 #include "core/task/darwin_xpc.h"
@@ -65,61 +66,6 @@ int darwin_trustd_add_roots_pem(DarwinTrustdState *state, const unsigned char *p
     return -1;
 }
 
-static unsigned char *trustd_vfs_read_file(KernelFiles *files, const char *path, size_t *len_out) {
-    *len_out = 0;
-    if (!files || !path || !path[0]) return NULL;
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &kp))
-        return NULL;
-    unsigned char *buf = NULL;
-    const KernelMount *m = kp.mount;
-    KernelOpened opened = {0};
-    int err = (m && m->ops && m->ops->open)
-                  ? m->ops->open(m->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)
-                  : -LINUX_ENOENT;
-    if (err == -LINUX_ENOENT && m && m->fallback && m->fallback->ops && m->fallback->ops->open) {
-        const char *rel = kernel_mount_relative_path(m->fallback, path);
-        if (rel) err = m->fallback->ops->open(m->fallback->fs, m->fallback->root, rel, KOPEN_RDONLY, 0, NULL, &opened);
-    }
-    if (!err) {
-        GuestFdResource res = opened.resource;
-        size_t cap = 262144;
-        buf = malloc(cap + 1);
-        if (buf) {
-            size_t total = 0;
-            while (total < TRUSTD_ROOTS_FILE_MAX) {
-                if (total == cap) {
-                    size_t next_cap = cap * 2;
-                    if (next_cap > TRUSTD_ROOTS_FILE_MAX) next_cap = TRUSTD_ROOTS_FILE_MAX;
-                    unsigned char *grown = realloc(buf, next_cap + 1);
-                    if (!grown) break;
-                    buf = grown;
-                    cap = next_cap;
-                }
-                int64_t n = -1;
-                if (res.ops && res.ops->pread)
-                    n = res.ops->pread(res.metadata, buf + total, cap - total, (int64_t)total);
-                else if (res.ops && res.ops->read)
-                    n = res.ops->read(res.metadata, buf + total, cap - total, 0);
-                if (n <= 0) break;
-                if ((size_t)n > cap - total) n = (int64_t)(cap - total);
-                total += (size_t)n;
-            }
-            if (total == 0) {
-                free(buf);
-                buf = NULL;
-            } else {
-                if (total > cap) total = cap;
-                buf[total] = '\0';
-                *len_out = total;
-            }
-        }
-        kernel_opened_release(&opened);
-    }
-    kernel_path_release(&kp);
-    return buf;
-}
-
 static void trustd_ensure_system_roots(DarwinTrustdState *state, KernelTask *task) {
     if (state->roots_loaded) return;
     state->roots_loaded = 1;
@@ -131,8 +77,8 @@ static void trustd_ensure_system_roots(DarwinTrustdState *state, KernelTask *tas
     };
     for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
         size_t len = 0;
-        unsigned char *pem = trustd_vfs_read_file(task->process->files, kPaths[i], &len);
-        if (!pem) continue;
+        unsigned char *pem;
+        if (kernel_files_read(task->process->files, kPaths[i], TRUSTD_ROOTS_FILE_MAX, &pem, &len)) continue;
         int rc = darwin_trust_store_add_pem(state->store, pem, len);
         free(pem);
         if (rc == 0) return;

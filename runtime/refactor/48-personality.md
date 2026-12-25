@@ -1,6 +1,6 @@
 # 内核 personality：Darwin 作为可拆下的一层
 
-状态：设计，代码未改。所有数字和行号对应提交 `0482bc03`。尺寸是在 Linux x86-64 上用宿主 `cc`
+状态：第 4 节的第 1 步做了一半（3.9 的检查 1），其余是设计，`KernelPersonality` 还不在代码里。所有数字和行号对应提交 `0482bc03`。尺寸是在 Linux x86-64 上用宿主 `cc`
 编译 `core/task/task.h`、`core/instance/process_table.h`、`core/instance/instance.h` 后 `sizeof`
 量出来的（`-Ihost/posix`，`KernelMutex` 是 `pthread_mutex_t`）；aarch64 和 macOS 上的尺寸没有量。
 本文说的 "Darwin" 都指 **guest** 的 Darwin（Mach-O 程序、Mach、XNU 的 BSD 层）；宿主 macOS 写作
@@ -415,6 +415,10 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 
 **检查**（`runtime/tools/check_layout.sh` 加两项，检查 A 跑）：
 
+0. **已做：core 里提到 Darwin 的地方只减不增。** 检查 A 的 `check_layout.sh` 第 8 项数 `core/` 里除 `darwin_*`
+   以外每个文件提到 Darwin 的标识符和头文件（`tools/darwin_in_core.py`；注释和字符串不算），与
+   `tools/darwin_in_core.txt` 逐个文件比：多一处就失败，少了要把数字改小（`--write`）。建立时是 45 个文件
+   1390 处。它比下面第 1 项宽：字段、函数和常量也算，不只是 `#include`；第 1 项仍要做，那是按目录禁止。
 1. **core 不包含 Darwin 头。** `layout_rules.txt` 从 `from core`、`from core/fd`、`from core/instance`、
    `from core/task` 四行删掉 `abi/darwin/*`；2.6 列的 10 处写进 `layout_known.txt`。之后照现有机制：新增
    一处就失败，已修的那行不删也失败，清单只减不增。Darwin personality 的新目录
@@ -439,6 +443,18 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   只能在检查 G 里链接，不能在这里运行。
 
 ## 4. 迁移步骤
+
+搬家之前先去掉写了两套的（已做）：
+
+- **`ulock` 的等待只有一条路。** 每个 `ulock_wait` 都经 `HostTask.futex_wait_until` 睡在这个字的私有 futex 队列上
+  （Linux 主机是宿主的 futex，Darwin 主机是进程自己的表），`ulock_wake` 只叫这一处。以前带超时的等待和
+  `os_unfair_lock` 走 `DarwinHost.futex_wait_until`，睡在另一个键上，一次唤醒要叫两处，只该醒一个时会醒两个
+  （`tests/linux/darwin_calls.c`）。
+- **内核自己读 guest 的文件只有一个函数**，`kernel_files_read`（`core/fd/sys_file.h`）：跟随链接，只读普通文件，经挂载
+  表和下层，有上限。libinfo、trustd、cfprefsd、mDNS 和 XPC 服务的查找都用它，各自的五份去掉了。cfprefsd 的写和
+  共享缓存的模板文件不是"读完一个文件"，仍是自己的。
+- 没有去掉的：psynch 的等待队列（语义与 futex 不同）；系统调用结果的写回在 `host/darwin/fixed_native.c` 里另有一份，
+  没有用 `kernel_darwin_apply_syscall_result`。
 
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 

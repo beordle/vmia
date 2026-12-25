@@ -374,6 +374,27 @@ static void test_mounted(void) {
     kernel_file_bytes_release(&bytes);
     CHECK_EQ(kernel_files_load(&files, "/etc/passwd", &bytes, NULL), -LINUX_EACCES); // not executable
 
+    // What the kernel reads for itself: any regular file, links followed, up to a limit.
+    unsigned char *text;
+    size_t size;
+    CHECK_EQ(kernel_files_read(&files, "/etc/passwd", 4096, &text, &size), 0);
+    CHECK(size == 11 && !strcmp((char *)text, "root:x:0:0\n"));
+    free(text);
+    CHECK_EQ(kernel_files_read(&files, "/etc/chain", 4096, &text, &size), 0);
+    CHECK(size == 7 && !strcmp((char *)text, "BUSYBOX"));
+    free(text);
+    CHECK_EQ(kernel_files_read(&files, "/etc/passwd", 4, &text, &size), 0);
+    CHECK(size == 4 && !strcmp((char *)text, "root"));
+    free(text);
+    CHECK_EQ(kernel_files_read(&files, "/etc/passwd", 0, &text, &size), 0);
+    CHECK(size == 0 && !*text);
+    free(text);
+    CHECK_EQ(kernel_files_read(&files, "/etc", 4096, &text, &size), -LINUX_EACCES);
+    CHECK_EQ(kernel_files_read(&files, "/etc/nothing", 4096, &text, &size), -LINUX_ENOENT);
+    CHECK(!text && !size);
+    CHECK(kernel_files_exists(&files, "/etc/chain") && kernel_files_exists(&files, "/etc"));
+    CHECK(!kernel_files_exists(&files, "/etc/dangling") && !kernel_files_exists(&files, "/etc/nothing"));
+
     // openat of a directory, then paths relative to it.
     KernelPath path;
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
