@@ -943,10 +943,17 @@ static void check_dead_holder(void) {
         CHECK_EQ(kernel_ptable_add_process(&table, owner, 1, SIGCHLD_, 666, 666, NULL), owner);
         table.self = owner;
         kernel_ptable_lock_word(&table, &records->lock);
+        // It ended in the middle of a change of the index of live records, which is made again.
+        memset(records->id_heads, 0xff, sizeof(records->id_heads));
+        memset(records->live_bitmap, 0, sizeof(records->live_bitmap));
         seen.dead = 666;
         table.self = 1;
         CHECK_EQ(kernel_ptable_parent(&table, owner), 1);
         CHECK_EQ(atomic_load(&records->lock), 0);
+        KernelPidRecord missing;
+        CHECK_EQ(kernel_ptable_get(&table, owner + 1, &missing), -LINUX_ESRCH);
+        int32_t ids[8];
+        CHECK_EQ(kernel_ptable_list(&table, 0, 0, ids, 8), (int)i + 2);
         seen.dead = 0;
     }
 

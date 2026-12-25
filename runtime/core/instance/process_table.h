@@ -301,6 +301,7 @@ typedef struct {
     uint8_t darwin_thread_disk_policy; // first thread's in a process record
     uint8_t darwin_vfs_policy[16]; // IOPOL_TYPE_VFS_* process policies inherited on fork
     uint8_t darwin_thread_vfs_policy[16]; // IOPOL_TYPE_VFS_* per-thread policies
+    uint16_t id_next, id_prev; // its chain in KernelPidTable.id_heads: slot + 1, 0 for none
 } KernelPidRecord;
 
 typedef struct {
@@ -503,6 +504,10 @@ typedef struct {
     uint32_t standard_uid, standard_gid;
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
+    // The index of the live records (process_table.c, index_link), rebuilt from them when the lock
+    // is taken over from a holder that is gone.
+    uint64_t live_bitmap[(KERNEL_PID_SLOTS + 63) / 64];
+    uint16_t id_heads[KERNEL_PID_SLOTS]; // by id's low bits: slot + 1, 0 for none
     KernelPidRecord records[KERNEL_PID_SLOTS];
     _Atomic uint64_t resident[KERNEL_PID_SLOTS]; // current EL0 translations, bytes per live address space
     uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1
