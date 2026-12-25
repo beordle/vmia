@@ -36,7 +36,7 @@ typedef enum {
     KFILE_READAHEAD,
 } KernelFileCall;
 
-enum { KFILE_XATTR_PATH, KFILE_XATTR_LINK, KFILE_XATTR_FD };
+enum { KFILE_XATTR_PATH, KFILE_XATTR_LINK, KFILE_XATTR_FD, KFILE_XATTR_FORM_MASK = 0xf, KFILE_XATTR_UNPREFIXED = 0x10 };
 
 // Where the arguments differ from the system call's own:
 //   KFILE_UTIMENSAT  args[4] is how `times` is laid out: utimensat's timespecs, utimes's timevals

@@ -548,7 +548,7 @@ int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t a
     int error = kernel_files_describe_file(files, file, path, sizeof(path));
     if (error) {
         uint64_t number = 0;
-        struct DarwinOpenedPaths *paths = __atomic_load_n(&task->process->darwin.opened_paths, __ATOMIC_ACQUIRE);
+        struct DarwinOpenedPaths *paths = __atomic_load_n(&kernel_darwin_state(task->process)->opened_paths, __ATOMIC_ACQUIRE);
         if (paths && !file_number(desc, &number) && number) {
             int64_t got = kernel_ino_path_table_get(&paths->table, number, path, sizeof(path));
             if (got > 0) error = 0;

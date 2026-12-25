@@ -415,7 +415,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
         KernelObjectKey key;
         int64_t handle = -1;
         if (!kernel_object_key(instance->objects, next, &key) &&
-            key.kind == KERNEL_OBJECT_DARWIN_SURFACE &&
+            key.kind == KERNEL_OBJECT_BACKED_SURFACE &&
             !instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle) &&
             handle >= 0) {
             uint64_t page = task->process->memory->page_size;

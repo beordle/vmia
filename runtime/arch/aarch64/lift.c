@@ -1210,8 +1210,18 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             int is_pac = !is_xpac && op2 <= 3u;
             int is_data = is_xpac ? (op2 == 1u) : (op2 >= 6u);
             if (!is_pac && rd != 31u) {
-                uint64_t mask = is_data ? UINT64_C(0xff00ffffffffffff) : UINT64_C(0x0000ffffffffffff);
-                put_reg(b, rd, 1, 0, ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, mask)));
+                // ARMv8.3-A Strip(): replicate bit 55 across the PAC field ([54:48] for data
+                // pointers with TBI, [63:48] for instruction pointers) so negative sentinels
+                // such as libdispatch's (void *)-2 (DISPATCH_UNOTE_TYPE_MACH_SYNC_REPLY) survive
+                // AUTDA/XPACD intact.
+                uint64_t keep_mask = is_data ? UINT64_C(0xff00ffffffffffff) : UINT64_C(0x0000ffffffffffff);
+                uint64_t pac_mask = ~keep_mask;
+                IrValue v = get_reg(b, rd, 1, 0);
+                IrValue sign55 = ir_bin(b, IR_SAR, ir_bin(b, IR_SHL, v, ir_const(b, IR_I64, 8)),
+                                        ir_const(b, IR_I64, 63));
+                IrValue stripped = ir_bin(b, IR_OR, ir_bin(b, IR_AND, v, ir_const(b, IR_I64, keep_mask)),
+                                          ir_bin(b, IR_AND, sign55, ir_const(b, IR_I64, pac_mask)));
+                put_reg(b, rd, 1, 0, stripped);
             }
             return 0;
         }

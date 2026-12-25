@@ -586,7 +586,7 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (table && !table->records->darwin_sandbox_schema) return 0;
+    if (table && !kernel_ptable_darwin_sandbox_schema(table)) return 0;
     if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
