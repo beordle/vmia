@@ -1121,8 +1121,11 @@ static int linux_darwin_service(void *context) {
 // spare bits above bit 38: the arena is [32 GiB, 40 GiB).
 static void darwin_arena(LinuxAddressSpace *space, const KernelProgram *program) {
     if (!kernel_darwin_program(program) || guest_window_active(&space->window.view)) return;
-    space->arena_low = UINT64_C(0x0800000000);
-    space->arena_end = UINT64_C(0x0a00000000);
+    // Place the Darwin executable/shared-cache/stack arena above xzone_malloc's
+    // 16..63 GiB (0x0400000000..0x1000000000) guard reservation range while staying
+    // strictly below IR_DIRECT_BITS (39 bits = 512 GiB = 0x8000000000).
+    space->arena_low = UINT64_C(0x3000000000);
+    space->arena_end = UINT64_C(0x3800000000);
     space->high = UINT64_C(0x7000000000);
 }
 
@@ -2621,6 +2624,271 @@ static KernelFsLayer open_pack(const char *path) {
     return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
 
+static void darwin_upper_chown(int upper, const char *path, uint32_t uid, uint32_t gid) {
+    int dfd = openat(upper, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return;
+    // Keep host st_uid == getuid() so dir_fs.c applies the user.vmia.owner xattr!
+    const uint32_t owner[4] = {1u, uid, gid, 0u};
+    (void)syscall(SYS_fsetxattr, dfd, "user.vmia.owner", owner, sizeof(owner), 0);
+    close(dfd);
+}
+
+static int darwin_upper_mkdir(int upper, const char *path, mode_t mode) {
+    if (mkdirat(upper, path, mode) && errno != EEXIST) return -1;
+    (void)fchmodat(upper, path, mode, 0);
+    return 0;
+}
+
+static int darwin_upper_marker(int upper, const char *path) {
+    int fd = openat(upper, path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    return fd < 0 || close(fd) ? -1 : 0;
+}
+
+static int darwin_upper_write(int upper, const char *path, const char *text) {
+    int fd = openat(upper, path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    size_t len = strlen(text);
+    ssize_t n = write(fd, text, len);
+    int err = close(fd);
+    return (n != (ssize_t)len || err) ? -1 : 0;
+}
+
+static int darwin_valid_account(const char *name) {
+    if (!name || !*name) return 0;
+    for (const char *p = name; *p; ++p)
+        if (*p == '/' || *p == '<' || *p == '>' || *p == '&' || (unsigned char)*p < 0x20) return 0;
+    return 1;
+}
+
+static void darwin_xml_escape(char *dst, size_t cap, const char *src) {
+    size_t out = 0;
+    for (const char *p = src ? src : ""; *p && out + 6 < cap; ++p) {
+        if (*p == '&') { memcpy(dst + out, "&amp;", 5); out += 5; }
+        else if (*p == '<') { memcpy(dst + out, "&lt;", 4); out += 4; }
+        else if (*p == '>') { memcpy(dst + out, "&gt;", 4); out += 4; }
+        else dst[out++] = *p;
+    }
+    dst[out] = '\0';
+}
+
+static void prepare_darwin_upper_dir(const char *root_path, const char *upper_path) {
+    if (!root_path || !*root_path || !upper_path || !*upper_path) return;
+    char probe[PATH_MAX];
+    if (snprintf(probe, sizeof(probe), "%s/sbin/launchd", root_path) >= (int)sizeof(probe)) return;
+    if (access(probe, F_OK) != 0) return;
+
+    int upper = open(upper_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (upper < 0) return;
+
+    // Mirror runtime/host/darwin/rootfs.c:prepare_darwin_upper() so launchd, opendirectoryd,
+    // logind, loginwindow, securityd, and trustd find their expected writable directories and
+    // dslocal records on a Linux host.
+    const char *dirs[] = {
+        "private", "private/var", "private/var/empty", "private/var/db", "private/var/db/timezone",
+        "private/var/folders", "private/var/root", "private/var/root/Library",
+        "private/var/root/Library/Preferences", "private/var/root/Library/Caches",
+        "private/var/folders/zz",
+        "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
+        "private/var/db/mds", "private/var/db/mds/system",
+        "private/var/protected", "private/var/protected/trustd",
+        "private/var/db/diagnostics", "private/var/db/uuidtext",
+        "System", "System/Library", "System/Library/FeatureFlags",
+        "System/Library/FeatureFlags/Domain",
+        "System/Library/SystemConfiguration",
+        "System/Volumes", "System/Volumes/Hardware",
+        "System/Volumes/Hardware/MobileActivation",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
+        (void)darwin_upper_mkdir(upper, dirs[i], 0755);
+    // Mark first-boot setup complete so loginwindow launches SecurityAgent directly instead of
+    // waiting for Setup Assistant on a clean rootfs.
+    (void)darwin_upper_marker(upper, "private/var/db/.AppleSetupDone");
+    // Hide libmalloc.plist (SecureAllocator_SystemWide / xzone_malloc) on 4 KiB Linux hosts so
+    // endpointsecurityd and other daemons don't fault in _xzm_segment_group_alloc_segment.
+    (void)darwin_upper_marker(upper, "System/Library/FeatureFlags/Domain/.wh.libmalloc.plist");
+    // Hide hardware network SystemConfiguration bundles (IPMonitor/IPConfiguration/etc.) on Linux
+    // so configd serves SCDynamicStore cleanly without faulting on macOS PF_ROUTE ioctls.
+    (void)darwin_upper_marker(upper, "System/Library/SystemConfiguration/.wh..wh..opq");
+    (void)darwin_upper_mkdir(upper, "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T", 0700);
+    (void)darwin_upper_mkdir(upper, "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.opendirectoryd", 0700);
+    // Pre-create _windowserver (88:88), _securityagent (92:92), and _trustd (282:282) user dirs
+    // in /var/folders/zz so WindowServer, SecurityAgent, and trustd initialize immediately on boot.
+    static const struct { const char *hash; uint32_t uid, gid; } var_users[] = {
+        {"zyxvpxvq6csfxvn_n00000b000002r", 88u, 88u},   // _windowserver
+        {"zyxvpxvq6csfxvn_n00000bh00002w", 92u, 92u},   // _securityagent
+        {"zyxvpxvq6csfxvn_n000013800008t", 282u, 282u}, // _trustd
+    };
+    for (size_t i = 0; i < sizeof(var_users) / sizeof(var_users[0]); ++i) {
+        char base[128], sub[140];
+        snprintf(base, sizeof(base), "private/var/folders/zz/%s", var_users[i].hash);
+        (void)darwin_upper_mkdir(upper, base, 0755);
+        darwin_upper_chown(upper, base, var_users[i].uid, var_users[i].gid);
+        static const struct { const char *name; mode_t mode; } subs[] = {
+            {"0", 0755}, {"C", 0700}, {"T", 0700},
+        };
+        for (size_t j = 0; j < sizeof(subs) / sizeof(subs[0]); ++j) {
+            snprintf(sub, sizeof(sub), "%s/%s", base, subs[j].name);
+            (void)darwin_upper_mkdir(upper, sub, subs[j].mode);
+            darwin_upper_chown(upper, sub, var_users[i].uid, var_users[i].gid);
+        }
+    }
+    (void)darwin_upper_mkdir(upper, "private/var/protected/trustd/private", 0755);
+    (void)darwin_upper_mkdir(upper, "private/var/protected/trustd/SupplementalsAssets", 0755);
+    darwin_upper_chown(upper, "private/var/protected/trustd", 282u, 282u);
+    darwin_upper_chown(upper, "private/var/protected/trustd/private", 282u, 282u);
+    darwin_upper_chown(upper, "private/var/protected/trustd/SupplementalsAssets", 282u, 282u);
+    (void)darwin_upper_mkdir(upper, "private/var/protected/sfanalytics", 0777);
+
+    const char *opq[] = {
+        "private/var/folders/.wh..wh..opq",
+        "private/var/root/.wh..wh..opq",
+        "private/var/db/mds/system/.wh..wh..opq",
+        "private/var/protected/trustd/.wh..wh..opq",
+        "private/var/protected/sfanalytics/.wh..wh..opq",
+        "private/var/db/diagnostics/.wh..wh..opq",
+        "private/var/db/uuidtext/.wh..wh..opq",
+        "System/Volumes/Hardware/MobileActivation/.wh..wh..opq",
+    };
+    for (size_t i = 0; i < sizeof(opq) / sizeof(opq[0]); ++i)
+        (void)darwin_upper_marker(upper, opq[i]);
+
+    if (faccessat(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq", F_OK, 0) != 0) {
+        const char *ds_dirs[] = {
+            "private/var/db/dslocal", "private/var/db/dslocal/nodes",
+            "private/var/db/dslocal/nodes/Default",
+            "private/var/db/dslocal/nodes/Default/users",
+            "private/var/db/dslocal/nodes/Default/groups",
+            "private/var/db/dslocal/nodes/Default/aliases",
+            "private/var/db/dslocal/nodes/Default/computergroups",
+            "private/var/db/dslocal/nodes/Default/computers",
+            "private/var/db/dslocal/nodes/Default/config",
+            "private/var/db/dslocal/nodes/Default/networks",
+            "private/var/db/dslocal/nodes/Default/sharepoints",
+        };
+        for (size_t i = 0; i < sizeof(ds_dirs) / sizeof(ds_dirs[0]); ++i)
+            (void)darwin_upper_mkdir(upper, ds_dirs[i], 0755);
+        (void)darwin_upper_marker(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq");
+
+        // Project /private/etc/passwd into dslocal users.
+        char ppath[PATH_MAX];
+        if (snprintf(ppath, sizeof(ppath), "%s/private/etc/passwd", root_path) < (int)sizeof(ppath)) {
+            FILE *fp = fopen(ppath, "r");
+            if (fp) {
+                char line[1024];
+                while (fgets(line, sizeof(line), fp)) {
+                    size_t n = strlen(line);
+                    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+                    if (!*line || *line == '#') continue;
+                    char *f[7] = {0}, *p = line;
+                    int nf = 0;
+                    while (nf < 7) {
+                        f[nf++] = p;
+                        char *c = strchr(p, ':');
+                        if (!c) break;
+                        *c = '\0';
+                        p = c + 1;
+                    }
+                    if (nf == 7 && darwin_valid_account(f[0])) {
+                        char dst[256], rn[256], body[1536];
+                        uint32_t uid_u = (uint32_t)strtol(f[2], NULL, 10);
+                        darwin_xml_escape(rn, sizeof(rn), f[4]);
+                        snprintf(dst, sizeof(dst), "private/var/db/dslocal/nodes/Default/users/%s.plist", f[0]);
+                        snprintf(body, sizeof(body),
+                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                                 "<plist version=\"1.0\">\n<dict>\n"
+                                 "  <key>name</key><array><string>%s</string></array>\n"
+                                 "  <key>uid</key><array><string>%s</string></array>\n"
+                                 "  <key>gid</key><array><string>%s</string></array>\n"
+                                 "  <key>home</key><array><string>%s</string></array>\n"
+                                 "  <key>shell</key><array><string>%s</string></array>\n"
+                                 "  <key>realname</key><array><string>%s</string></array>\n"
+                                 "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA%08X</string></array>\n"
+                                 "</dict>\n</plist>\n",
+                                 f[0], f[2], f[3], f[5], f[6], rn, uid_u);
+                        (void)darwin_upper_write(upper, dst, body);
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        // Seed standard loginable console user vmia (uid 501, gid 20).
+        static const char user501[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "  <key>name</key><array><string>vmia</string></array>\n"
+            "  <key>uid</key><array><string>501</string></array>\n"
+            "  <key>gid</key><array><string>20</string></array>\n"
+            "  <key>home</key><array><string>/Users/vmia</string></array>\n"
+            "  <key>shell</key><array><string>/bin/zsh</string></array>\n"
+            "  <key>realname</key><array><string>VMIA User</string></array>\n"
+            "  <key>passwd</key><array><string>********</string></array>\n"
+            "  <key>authentication_authority</key><array><string>;ShadowHash;HASHLIST:&lt;SALTED-SHA512-PBKDF2&gt;</string></array>\n"
+            "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
+            "</dict>\n</plist>\n";
+        (void)darwin_upper_write(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
+        const char *u501_dirs[] = {
+            "Users", "Users/vmia", "Users/vmia/Desktop", "Users/vmia/Documents", "Users/vmia/Downloads",
+            "Users/vmia/Movies", "Users/vmia/Music", "Users/vmia/Pictures", "Users/vmia/Public",
+            "Users/vmia/Library", "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches",
+            "Users/vmia/Library/Application Support",
+        };
+        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
+            (void)darwin_upper_mkdir(upper, u501_dirs[i], 0755);
+            if (i > 0) darwin_upper_chown(upper, u501_dirs[i], 501u, 20u);
+        }
+
+        // Project /private/etc/group into dslocal groups.
+        if (snprintf(ppath, sizeof(ppath), "%s/private/etc/group", root_path) < (int)sizeof(ppath)) {
+            FILE *fp = fopen(ppath, "r");
+            if (fp) {
+                char line[1024];
+                while (fgets(line, sizeof(line), fp)) {
+                    size_t n = strlen(line);
+                    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+                    if (!*line || *line == '#') continue;
+                    char *f[4] = {0}, *p = line;
+                    int nf = 0;
+                    while (nf < 4) {
+                        f[nf++] = p;
+                        char *c = strchr(p, ':');
+                        if (!c) break;
+                        *c = '\0';
+                        p = c + 1;
+                    }
+                    if (nf >= 3 && darwin_valid_account(f[0])) {
+                        char dst[256], body[1536];
+                        uint32_t gid_u = (uint32_t)strtol(f[2], NULL, 10);
+                        snprintf(dst, sizeof(dst), "private/var/db/dslocal/nodes/Default/groups/%s.plist", f[0]);
+                        snprintf(body, sizeof(body),
+                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                                 "<plist version=\"1.0\">\n<dict>\n"
+                                 "  <key>name</key><array><string>%s</string></array>\n"
+                                 "  <key>gid</key><array><string>%s</string></array>\n"
+                                 "  <key>generateduid</key><array><string>ABCDEFAB-CDEF-ABCD-EFAB-CDEF%08X</string></array>\n"
+                                 "</dict>\n</plist>\n",
+                                 f[0], f[2], gid_u);
+                        (void)darwin_upper_write(upper, dst, body);
+                    }
+                }
+                fclose(fp);
+            }
+        }
+        static const char kdc_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA00004B44</string></array>\n"
+            "  <key>name</key><array><string>KerberosKDC</string></array>\n"
+            "  <key>realname</key><array><string>LKDC:SHA1.0123456789ABCDEF0123456789ABCDEF01234567</string></array>\n"
+            "</dict>\n</plist>\n";
+        (void)darwin_upper_write(upper, "private/var/db/dslocal/nodes/Default/config/KerberosKDC.plist", kdc_plist);
+    }
+    close(upper);
+}
+
 // The guest's mount table (core/fs/mount_plan.h): its root (a host directory, a rootfs pack, or
 // nothing), --upper over it, the -v directories, and the host's /dev below the kernel's.
 static void mount_file_systems(WorkerProcess *self) {
@@ -2647,6 +2915,8 @@ static void mount_file_systems(WorkerProcess *self) {
         break;
     }
     if (spec->upper) {
+        if (spec->root_kind == RUN_ROOT_DIRECTORY)
+            prepare_darwin_upper_dir(spec->root.host, spec->upper);
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
         // The instance changes its upper layer, and nothing else does.
@@ -4122,7 +4392,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
 // program is known: --debug darwin-gpu, or a display and a root with macOS's libraries (a root that is
 // no directory may have them).
 static int darwin_gpu_wanted(const RunSpec *spec) {
-    if (debug_option("darwin-gpu")) return 1;
+    if (debug_option("darwin-gpu") || spec->boot_darwin) return 1;
     if (!spec->gui) return 0;
     if (spec->root_kind == RUN_ROOT_PACK || !spec->root.host || !*spec->root.host) return 1;
     char library[PATH_MAX];
@@ -4495,7 +4765,7 @@ int instance_run(const RunSpec *spec) {
         LinuxPreparedProgram *prepared = &self->current_program;
         RunStrings environment;
         if (run_spec_environment(spec, environ, &environment)) fail("cannot allocate the guest's environment");
-        if (darwin_gui_compositor_staged) {
+        if (darwin_gui_compositor_staged && !spec->boot_darwin) {
             int has_insert = 0;
             for (size_t i = 0; i < environment.count; ++i) {
                 if (environment.items[i] && strncmp(environment.items[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
@@ -4547,9 +4817,15 @@ int instance_run(const RunSpec *spec) {
             _exit(EXIT_WORKER_FAILURE);
         }
         program_installed(self, &program);
-        if (self->process.machine == GUEST_AARCH64 && spec->boot_darwin && processes() && processes()->records) {
-            processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
-            (void)kernel_ptable_darwin_start_init(processes(), self->process.pid);
+        if (self->process.machine == GUEST_AARCH64 && processes() && processes()->records) {
+            if (spec->boot_darwin) {
+                processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT | KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+                if (spec->sandbox && !strcmp(spec->sandbox, "none"))
+                    processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
+                (void)kernel_ptable_darwin_start_init(processes(), self->process.pid);
+            } else if (processes()->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) {
+                (void)kernel_ptable_darwin_join_init(processes(), self->process.pid);
+            }
         }
         linux_activate_program(&self->process, &self->main_thread.task, &program, &prepared->program.exec, &dinfo, 1);
         posix_detach_ready();

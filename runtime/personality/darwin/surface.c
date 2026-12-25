@@ -411,6 +411,25 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     scanout->height = display.height;
     scanout->stride = display.bytes_per_row;
     kernel_ptable_unlock_word(&scanout->lock);
+    if (kernel_darwin_windowserver_has_frame_target()) {
+        KernelObjectKey key;
+        int64_t handle = -1;
+        if (!kernel_object_key(instance->objects, next, &key) &&
+            key.kind == KERNEL_OBJECT_DARWIN_SURFACE &&
+            !instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle) &&
+            handle >= 0) {
+            uint64_t page = task->process->memory->page_size;
+            uint64_t total = 2 * page + display.size;
+            uint8_t *view = host_memory_map(handle, total);
+            if (view) {
+                kernel_darwin_windowserver_present_host_pixels(
+                    0, id, display.width, display.height, display.bytes_per_row,
+                    display.pixel_format, view + 2 * page, display.size);
+                host_memory_unmap(view, total);
+            }
+            host_memory_close(handle);
+        }
+    }
     kernel_object_inflight_drop(instance->objects, previous);
     kernel_instance_reap_backings(instance);
     return 0;
