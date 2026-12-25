@@ -36,9 +36,9 @@ typedef struct {
     KernelObjectId id;
     unsigned kind;
     unsigned flags;
-    uint32_t watch_head;
-    // Its idle watches (KernelSharedEpollWatch.idle), off `watch_head`: linked by `next` and
-    // `idle_prev`. A wait does not look at them; their source's change puts them back.
+    uint32_t watch_head; // its watches, linked by `next` and `prev`
+    // Its idle watches (KernelSharedEpollWatch.idle), off `watch_head`, linked the same way.
+    // A wait does not look at them; their source's change puts them back.
     uint32_t idle_head;
     KernelEpollSourceList watchers; // the watches of this event as a source
     uint32_t wait_head; // Blocking epoll_wait calls on this epoll description.
@@ -71,10 +71,10 @@ typedef struct {
     uint8_t linked;    // on its source's list: changes of the source wake its epoll
     uint8_t selective; // EPOLLEXCLUSIVE on a source that reports its ready masks (a FIFO, an eventfd)
     // Its epoll_wait found it not ready, and its source has told of no change since: it is on its
-    // epoll's idle list (KernelEventRecord.idle_head, `idle_prev` the one before it), which
+    // epoll's idle list (KernelEventRecord.idle_head), which
     // shared_epoll_collect does not walk, until source_notify puts it back on `watch_head`.
     uint8_t idle;
-    uint32_t idle_prev;
+    uint32_t prev; // the one before it on its epoll's watch or idle list
 } KernelSharedEpollWatch;
 
 typedef struct {

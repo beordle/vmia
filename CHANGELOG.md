@@ -261,6 +261,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- `epoll_ctl` on an epoll that watches many descriptors no longer looks at each of them (8 times as
+  fast with 400), nor does looking for a process that does not exist look at every one that ever
+  ran. `sendmsg`, `recvmsg` and `socketpair` on AF_UNIX sockets take 10 to 15 % less time.
 - arm64 macOS programs on an x86-64 Linux host: loads and stores go straight to memory instead of
   through a table of pages looked up in software. Code whose data is spread over many mappings, or
   at fixed addresses, runs 1.1 to 1.4 times as fast; loops over a few arrays run as before.
