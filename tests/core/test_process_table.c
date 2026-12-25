@@ -930,6 +930,29 @@ static void check_serialization(void) {
     free(records);
 }
 
+// The listing is in order of id wherever the records are, and in parts it gives each id once.
+static void check_list_order(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 500, NULL), 1);
+    // Ids far apart whose slots are in another order.
+    const int32_t made[] = {70000, 9, 40000, 3, 8193, 20000, 2, 5000};
+    const int32_t expected[] = {1, 2, 3, 9, 5000, 8193, 20000, 40000, 70000};
+    enum { COUNT = sizeof(expected) / sizeof(expected[0]) };
+    for (unsigned i = 0; i < sizeof(made) / sizeof(made[0]); ++i)
+        CHECK_EQ(kernel_ptable_add_process(&table, made[i], 1, SIGCHLD_, 600 + (int)i, 0, NULL), made[i]);
+    int32_t ids[COUNT + 1];
+    for (int part = 1; part <= COUNT + 1; ++part) {
+        int total = 0, count;
+        for (int32_t after = 0; (count = kernel_ptable_list(&table, after, 0, ids, part)) > 0; after = ids[count - 1])
+            for (int i = 0; i < count && total < COUNT; ++i) CHECK_EQ(ids[i], expected[total++]);
+        CHECK_EQ(total, COUNT);
+    }
+    CHECK_EQ(kernel_ptable_list(&table, 0, 0, ids, 0), 0);
+    CHECK_EQ(kernel_ptable_list(&table, 70000, 0, ids, COUNT), 0);
+    free(records);
+}
+
 // A holder that died with the lock taken does not wedge the table.
 static void check_dead_holder(void) {
     KernelProcessTable table;
@@ -1752,6 +1775,7 @@ int main(void) {
     check_exec();
     check_programs();
     check_serialization();
+    check_list_order();
     check_dead_holder();
     check_shared_processes();
     check_notice_pending();
