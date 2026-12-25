@@ -129,7 +129,7 @@ worker=$(runtime_target_sources "$runtime" linux-x86_64-worker | not_vendored | 
 # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
 set -- -std=c11 -D_GNU_SOURCE -O2 -I "$runtime" $(runtime_target_cflags "$runtime" linux-x86_64-worker)
 worker_flags=$*
-core=$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'
+core=$({ find "$runtime/core" "$runtime/personality" "$runtime/abi" -type f -name '*.c'
          runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core; } |
        not_vendored | LC_ALL=C sort -u | grep -vxF "$worker" || :)
 core_tests=$(find "$top/tests/core" -name 'test_*.c' | LC_ALL=C sort)

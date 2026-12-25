@@ -1,4 +1,4 @@
-# How often each file of core/ but Darwin's own (darwin_*) names the Darwin personality: "FILE COUNT",
+# How often each file of core/ names the Darwin personality: "FILE COUNT",
 # what tools/darwin_in_core.py counts. tools/check_layout.sh fails on more, and on fewer until the
 # line says so: counts only go down, and a file at none has no line (refactor/48-personality.md).
 core/fd/sys_file.c 2

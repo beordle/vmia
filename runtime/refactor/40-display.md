@@ -119,7 +119,7 @@ Worker 的 `OffscreenCanvas`，在同一个 Worker 里画：帧从模块内存�
 服务名和允许转发的范围由 `host/darwin/guest_primitives.c` 管理。宿主的
 `coreservicesd` 无法解释实例的卷标识，因此从实例内查询卷。运行完整 Darwin
 系统时，实例的 bootstrap 域仍自行解析服务。Mach 端口名、权限、排队和唤醒由
-`core/task/darwin_syscall.c` 管理，内核无需识别 SkyLight 消息编号。
+`personality/darwin/syscall.c` 管理，内核无需识别 SkyLight 消息编号。
 任务身份令牌和任务名称端口有独立的类型。向图形服务复制当前任务的身份令牌时，
 先核对实例的进程号和进程生命周期标识，发送结束即释放临时宿主引用。
 libxpc 用短缓冲区接收 bootstrap 错误时，普通 Mach 队列保留带

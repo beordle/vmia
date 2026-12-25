@@ -1,6 +1,6 @@
 // An imported task policy reference belongs to one live child image.
 #include "check.h"
-#include "core/instance/darwin_ptable.h"
+#include "personality/darwin/ptable.h"
 #include <stdlib.h>
 
 int main(void) {

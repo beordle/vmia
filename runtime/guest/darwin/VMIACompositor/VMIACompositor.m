@@ -5,7 +5,7 @@
 // 1. Window Registry: Each visible NSWindow (normal or popup/menu) is never moved or fought against
 //    AppKit's layout. Its exact virtual-screen top-left origin (VMIAScreenX/Y) and popup placement
 //    (VMIAPopupParent/X/Y) are published on IOSurfaceCreate alongside VMIAWindowID.
-// 2. Pure-Observer Event Hooks: Because core/task/darwin_windowserver.c encodes every pointer event
+// 2. Pure-Observer Event Hooks: Because personality/darwin/windowserver.c encodes every pointer event
 //    using the window's exact (VMIAScreenX, VMIAScreenY), SkyLight delivers 100% native, unmodified
 //    NSEvent/CGEvent records to AppKit, SwiftUI, and NSMenu. VMIACompositor never forges NSEvents;
 //    it only observes pointer state for +[NSEvent mouseLocation] / +[NSEvent pressedMouseButtons],

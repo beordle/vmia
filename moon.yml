@@ -176,14 +176,14 @@ tasks:
           -fsanitize=address,undefined -fno-sanitize-recover=all \
           -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \
           tests/core/test_darwin_compat.c \
-          runtime/core/task/darwin_cfprefsd.c runtime/core/task/darwin_configd.c \
-          runtime/core/task/darwin_devices.c runtime/core/task/darwin_dnssd.c \
-          runtime/core/task/darwin_libinfo.c runtime/core/task/darwin_lsd.c \
-          runtime/core/task/darwin_pasteboard.c runtime/core/task/darwin_trustd.c \
+          runtime/personality/darwin/cfprefsd.c runtime/personality/darwin/configd.c \
+          runtime/personality/darwin/devices.c runtime/personality/darwin/dnssd.c \
+          runtime/personality/darwin/libinfo.c runtime/personality/darwin/lsd.c \
+          runtime/personality/darwin/pasteboard.c runtime/personality/darwin/trustd.c \
           runtime/abi/darwin/trust.c \
-          runtime/core/task/darwin_xpc_launch.c \
-          runtime/core/task/darwin_mdns.c runtime/core/task/darwin_necp.c \
-          runtime/core/task/darwin_xpc.c \
+          runtime/personality/darwin/xpc_launch.c \
+          runtime/personality/darwin/mdns.c runtime/personality/darwin/necp.c \
+          runtime/personality/darwin/xpc.c \
           $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
         "$VMIA_MOON_OUT/test_darwin_compat"
         # shellcheck disable=SC2086
@@ -197,6 +197,7 @@ tasks:
       fi
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/darwin/host_sync.c'
       - 'runtime/host/linux/snapshot_lazy.*'
@@ -233,6 +234,7 @@ tasks:
       os: 'linux'
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
@@ -247,6 +249,7 @@ tasks:
       os: 'linux'
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
@@ -264,6 +267,7 @@ tasks:
       os: 'linux'
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
@@ -422,6 +426,7 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm"
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'
@@ -438,6 +443,7 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-mt" --mt
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'
@@ -454,6 +460,7 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-aarch64" --arch aarch64
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/aarch64/**/*'
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/ir/**/*'
@@ -473,6 +480,7 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-aarch64-mt" --mt --arch aarch64
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/abi/aarch64/**/*'
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/ir/**/*'
@@ -495,6 +503,7 @@ tasks:
       - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -511,6 +520,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -527,6 +537,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -543,6 +554,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -570,6 +582,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/win32/**/*'
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
@@ -583,6 +596,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/win32/**/*'
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
@@ -597,6 +611,7 @@ tasks:
       - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/darwin/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -613,6 +628,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/host/darwin/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/host/gles/**/*'
@@ -923,10 +939,10 @@ tasks:
       - 'runtime/arch/aarch64/shadow_emit.*'
       - 'runtime/engine/shadow/aarch64.*'
       - 'runtime/core/fd/fd_table.*'
-      - 'runtime/core/task/darwin_devices.*'
-      - 'runtime/core/task/darwin_mdns.*'
-      - 'runtime/core/task/darwin_surface.*'
-      - 'runtime/core/task/darwin_syscall.c'
+      - 'runtime/personality/darwin/devices.*'
+      - 'runtime/personality/darwin/mdns.*'
+      - 'runtime/personality/darwin/surface.*'
+      - 'runtime/personality/darwin/syscall.c'
       - 'runtime/host/darwin/fixed_native.c'
       - 'runtime/host/darwin/gpu_metal.m'
       - 'runtime/host/darwin/guest_primitives.c'
@@ -1327,6 +1343,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/display/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
@@ -1391,6 +1408,7 @@ tasks:
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/display/**/*'
       - 'runtime/host/linux/**/*'
       - 'runtime/host/posix/**/*'
@@ -1466,6 +1484,7 @@ tasks:
       - 'runtime/abi/**/*'
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/engine/shadow/**/*'
       - 'runtime/host/darwin/**/*'
       - 'runtime/host/posix/**/*'
@@ -1481,6 +1500,7 @@ tasks:
       - 'runtime/abi/**/*'
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/engine/shadow/**/*'
       - 'runtime/host/darwin/**/*'
       - 'runtime/host/gles/**/*'
@@ -1498,6 +1518,7 @@ tasks:
       - 'runtime/abi/**/*'
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/core/**/*'
+      - 'runtime/personality/**/*'
       - 'runtime/display/**/*'
       - 'runtime/engine/shadow/**/*'
       - 'runtime/host/darwin/**/*'

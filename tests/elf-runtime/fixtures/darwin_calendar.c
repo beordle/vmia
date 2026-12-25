@@ -1,6 +1,6 @@
 // Simulate a supervisor clock event without setting the machine clock.
 #include "core/instance/instance.h"
-#include "core/task/darwin_syscall.h"
+#include "personality/darwin/syscall.h"
 #include <assert.h>
 
 static KernelDarwinHostPorts ports;

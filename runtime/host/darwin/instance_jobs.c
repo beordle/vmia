@@ -9,8 +9,8 @@
 #include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
-#include "core/task/darwin_state.h"
-#include "core/task/darwin_syscall.h"
+#include "personality/darwin/state.h"
+#include "personality/darwin/syscall.h"
 
 #include <errno.h>
 #include <sys/mman.h>

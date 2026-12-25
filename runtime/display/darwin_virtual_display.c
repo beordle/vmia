@@ -1,5 +1,5 @@
 #include "darwin_virtual_display.h"
-#include "core/task/darwin_windowserver.h"
+#include "personality/darwin/windowserver.h"
 
 #include <stdatomic.h>
 #include <stddef.h>

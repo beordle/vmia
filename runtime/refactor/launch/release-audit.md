@@ -16,7 +16,7 @@
 ## 0. 摘要：发布阻断项（按优先级）
 
 1. **Mach-O guest 无法靠“排除文件”从导出中去掉，需要先改代码。** 它不是一个独立目录：`[core]` 段（每个宿主都链接，
-   包括 Linux worker）编译 `abi/darwin/sandbox.c`，`core/task/task.h` 通过 `core/task/darwin_syscall.h` 把
+   包括 Linux worker）编译 `abi/darwin/sandbox.c`，`core/task/task.h` 通过 `personality/darwin/syscall.h` 把
    `DarwinAbiState` 嵌进每个 `KernelProcess`，`core/task/program.h` 包含 `abi/darwin/macho.h`，
    `core/instance/process_table.{c,h}` 有约 500 处 Darwin 字段（沙箱、coalition、entitlement、launchd init），
    快照格式也带着它们。把 Mach-O guest 的文件排除后，Linux 构建在第一批文件就失败（第 4.4 节）；macOS 宿主的
@@ -184,7 +184,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
   13 个 `test-darwin-*` 夹具）；`environment_known.txt` 有 12 行变成“陈旧行”（被排除文件读的
   `ELFRUN_OSLOG_STDERR`、`ELFRUN_LAUNCHD_PLIST`、`SIMULATOR_*`、`VMIA_GPU_TRACE` 等）。混合文件
   `fixed_native.c` 不在排除之列（它也服务 Linux 客机），它读的 7 个 Darwin 变量要等第 4.6 节拆分后才会消失。
-- `build_linux.sh`：失败。106 个编译单元报 `core/task/task.h:15: 'core/task/darwin_syscall.h' file not found`，
+- `build_linux.sh`：失败。106 个编译单元报 `core/task/task.h:15: 'personality/darwin/syscall.h' file not found`，
   7 个报 `core/task/program.h:16: 'abi/darwin/macho.h' file not found`。也就是说，**Linux worker 现在就依赖
   Mach-O guest 的头文件**。
 
@@ -291,7 +291,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
 - **压缩包、wasm、快照、库文件**：没有（`*.tar *.gz *.zst *.xz *.zip *.so *.dylib *.dll *.exe *.a *.o *.wasm *.snap *.pack *.dmg *.metallib` 均无）。
 - **大于 1 MiB 的文件**：只有 `docs/blender/stack.gif`（1.55 MiB）。其余图片：`docs/blender/preview.png`（277 KiB）及
   4 张 PNG。建议保留（README 用它展示跨宿主渲染），或改为发布附件以压小仓库。
-- 最大的文本文件：`runtime/core/task/darwin_syscall.c`（795 KiB，Mach-O guest）、上游库文件、
+- 最大的文本文件：`runtime/personality/darwin/syscall.c`（795 KiB，Mach-O guest）、上游库文件、
   `tests/external/gvisor/expectations/*.txt`（约 440 KiB）、`tests/perf/results/f457797-linux-x86_64.json`（337 KiB）。
 
 ## 8. 第三方许可

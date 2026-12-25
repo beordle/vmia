@@ -6,7 +6,7 @@
 #include "linux_errno.h"
 #include "core/personality.h"
 #include "core/instance/process_table.h"
-#include "core/instance/darwin_ptable.h"
+#include "personality/darwin/ptable.h"
 
 #include <linux/futex.h>
 #include <pthread.h>

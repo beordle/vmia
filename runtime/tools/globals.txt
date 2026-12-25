@@ -175,25 +175,25 @@ core/fs/overlayfs.c threads host  per-thread scratch pool registry for overlayfs
 core/fs/overlayfs.c where_pair_spares host  thread-local spare Where pairs for overlayfs lookups
 core/fs/tmpfs.c threads host  per-thread scratch pool registry for tmpfs file handles
 core/fs/tmpfs.c tmp_file_spare_spares host  thread-local spare TmpFile handles
-core/task/darwin_virtual_fb.c ws_clip_ops host  virtual WindowServer clipboard callback table
-core/task/darwin_virtual_fb.c ws_current_wid host  active virtual WindowServer window id
-core/task/darwin_virtual_fb.c ws_display_scale host  virtual WindowServer backing scale factor
-core/task/darwin_virtual_fb.c ws_dump_has_main_win host  whether virtual framebuffer dump has seen a main window
-core/task/darwin_virtual_fb.c ws_dump_has_nonblack host  whether virtual framebuffer dump has seen non-black pixels
-core/task/darwin_virtual_fb.c ws_e2e_dir host  optional E2E capture output directory
-core/task/darwin_virtual_fb.c ws_ev_count host  queued virtual input event count
-core/task/darwin_virtual_fb.c ws_ev_head host  virtual input event ring head index
-core/task/darwin_virtual_fb.c ws_ev_lock host  lock protecting the virtual input event ring
-core/task/darwin_virtual_fb.c ws_ev_ring host  virtual input event ring buffer
-core/task/darwin_virtual_fb.c ws_ev_tail host  virtual input event ring tail index
-core/task/darwin_virtual_fb.c ws_frame_dump_path host  optional PPM dump path for headless WindowServer capture
-core/task/darwin_virtual_fb.c ws_frame_sink host  registered headless WindowServer frame callback
-core/task/darwin_virtual_fb.c ws_frame_sink_ctx host  context pointer for ws_frame_sink
-core/task/darwin_virtual_fb.c ws_logical_sizes host  cached logical window sizes for virtual WindowServer
-core/task/darwin_virtual_fb.c ws_ops_lock host  lock protecting virtual WindowServer window/clipboard callbacks
-core/task/darwin_virtual_fb.c ws_popups host  active popup window placements in virtual WindowServer
-core/task/darwin_virtual_fb.c ws_win_ops host  virtual WindowServer window operation callbacks
-core/task/darwin_virtual_fb.c ws_window_origins host  cached window origins for virtual WindowServer
+personality/darwin/virtual_fb.c ws_clip_ops host  virtual WindowServer clipboard callback table
+personality/darwin/virtual_fb.c ws_current_wid host  active virtual WindowServer window id
+personality/darwin/virtual_fb.c ws_display_scale host  virtual WindowServer backing scale factor
+personality/darwin/virtual_fb.c ws_dump_has_main_win host  whether virtual framebuffer dump has seen a main window
+personality/darwin/virtual_fb.c ws_dump_has_nonblack host  whether virtual framebuffer dump has seen non-black pixels
+personality/darwin/virtual_fb.c ws_e2e_dir host  optional E2E capture output directory
+personality/darwin/virtual_fb.c ws_ev_count host  queued virtual input event count
+personality/darwin/virtual_fb.c ws_ev_head host  virtual input event ring head index
+personality/darwin/virtual_fb.c ws_ev_lock host  lock protecting the virtual input event ring
+personality/darwin/virtual_fb.c ws_ev_ring host  virtual input event ring buffer
+personality/darwin/virtual_fb.c ws_ev_tail host  virtual input event ring tail index
+personality/darwin/virtual_fb.c ws_frame_dump_path host  optional PPM dump path for headless WindowServer capture
+personality/darwin/virtual_fb.c ws_frame_sink host  registered headless WindowServer frame callback
+personality/darwin/virtual_fb.c ws_frame_sink_ctx host  context pointer for ws_frame_sink
+personality/darwin/virtual_fb.c ws_logical_sizes host  cached logical window sizes for virtual WindowServer
+personality/darwin/virtual_fb.c ws_ops_lock host  lock protecting virtual WindowServer window/clipboard callbacks
+personality/darwin/virtual_fb.c ws_popups host  active popup window placements in virtual WindowServer
+personality/darwin/virtual_fb.c ws_win_ops host  virtual WindowServer window operation callbacks
+personality/darwin/virtual_fb.c ws_window_origins host  cached window origins for virtual WindowServer
 display/darwin_virtual_display.c vdisp host  host display bridge state for Darwin virtual windows
 host/posix/dir_fs.c ready host  whether cached host uid has been initialized
 host/posix/dir_fs.c uid host  cached getuid() result for dir_fs owner checks

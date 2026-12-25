@@ -7,7 +7,7 @@
 #include "core/snapshot/format.h"
 #include "core/snapshot/personality.h"
 #include "core/snapshot/snapshot.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/state.h"
 #include "core/task/seccomp.h"
 
 #include <stdlib.h>
