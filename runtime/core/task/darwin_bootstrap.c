@@ -2083,10 +2083,10 @@ int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
 void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     Instance *instance = task->process->instance;
-    if (!table || !instance || !atomic_load(&table->records->darwin_remote_map_pending)) return;
+    if (!table || !instance || !atomic_load(&kernel_ptable_darwin_area(table->records)->remote_map_pending)) return;
     int32_t my_pid = kernel_getpid(task);
     for (unsigned i = 0; i < KERNEL_DARWIN_REMOTE_MAPS; ++i) {
-        KernelDarwinRemoteMap *slot = &table->records->darwin_remote_maps[i];
+        KernelDarwinRemoteMap *slot = &kernel_ptable_darwin_area(table->records)->remote_maps[i];
         if (atomic_load(&slot->state) != 1u || slot->target_pid != my_pid) continue;
         uint32_t expected = 1u;
         if (!atomic_compare_exchange_strong(&slot->state, &expected, 3u)) continue;
@@ -2139,8 +2139,8 @@ int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, const Darw
     KernelDarwinRemoteMap *slot = NULL;
     for (unsigned i = 0; i < KERNEL_DARWIN_REMOTE_MAPS; ++i) {
         uint32_t expected = 0u;
-        if (atomic_compare_exchange_strong(&table->records->darwin_remote_maps[i].state, &expected, 4u)) {
-            slot = &table->records->darwin_remote_maps[i];
+        if (atomic_compare_exchange_strong(&kernel_ptable_darwin_area(table->records)->remote_maps[i].state, &expected, 4u)) {
+            slot = &kernel_ptable_darwin_area(table->records)->remote_maps[i];
             break;
         }
     }
@@ -2160,7 +2160,7 @@ int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, const Darw
     slot->maximum = request.maximum;
     slot->inheritance = request.inheritance;
     slot->result = DARWIN_KERN_FAILURE;
-    atomic_fetch_add(&table->records->darwin_remote_map_pending, 1u);
+    atomic_fetch_add(&kernel_ptable_darwin_area(table->records)->remote_map_pending, 1u);
     atomic_store(&slot->state, 1u);
     if (instance->wake) kernel_wake_ring_pid(instance->wake, server->watch_pid);
 
@@ -2175,7 +2175,7 @@ int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, const Darw
     kernel_darwin_wait_lock(task, darwin);
     kernel_blocker_destroy(&wait);
 
-    atomic_fetch_sub(&table->records->darwin_remote_map_pending, 1u);
+    atomic_fetch_sub(&kernel_ptable_darwin_area(table->records)->remote_map_pending, 1u);
     uint32_t st = atomic_load(&slot->state);
     int32_t res = DARWIN_KERN_FAILURE;
     uint64_t mapped = 0;

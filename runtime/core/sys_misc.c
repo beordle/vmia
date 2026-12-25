@@ -10,6 +10,7 @@
 #include "fs/kernfs.h"
 #include "net/identity.h"
 #include "core/instance/process_table.h"
+#include "core/instance/darwin_ptable.h"
 #include "core/task/signalfd.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"

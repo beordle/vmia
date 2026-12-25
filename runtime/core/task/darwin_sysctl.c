@@ -51,7 +51,8 @@ static int darwin_sysctl_kern_proc(KernelTask *task, const int *mib, size_t coun
     int truncated = 0;
     for (int i = 0; i < n; ++i) {
         KernelPidRecord rec = {0};
-        if (kernel_ptable_darwin_pidinfo(table, task->process->pid, ids[i], 0, NULL, &rec)) continue;
+        KernelDarwinRecord rec_darwin;
+        if (kernel_ptable_darwin_pidinfo(table, task->process->pid, ids[i], 0, NULL, &rec, &rec_darwin)) continue;
         uint32_t ruid = kernel_cred_guest_id(task, KERNEL_UID_MAP, rec.cred.uid);
         uint32_t rgid = kernel_cred_guest_id(task, KERNEL_GID_MAP, rec.cred.gid);
         uint32_t euid = kernel_cred_guest_id(task, KERNEL_UID_MAP, rec.cred.euid);

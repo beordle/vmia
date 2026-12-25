@@ -121,6 +121,7 @@ static int create_shared(InstanceJobs *jobs) {
     KernelLocalInstance *format = kernel_local_instance_alloc();
     int error = format ? kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL) : -LINUX_ENOMEM;
     if (!error) {
+        kernel_ptable_darwin_add(format);
         KernelDarwinIdentity *id = &shared->darwin_devices.identity;
         uuid_t session;
         uuid_generate_random(id->platform);
@@ -171,6 +172,7 @@ static int shared_table_alive(void *context, int64_t host) {
 static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared, KernelProcessTable *table) {
     static const KernelProcessTableHost host = {.yield = shared_table_yield, .alive = shared_table_alive};
     kernel_ptable_attach(table, &shared->processes, &host, jobs);
+    kernel_ptable_darwin_attach(table);
     table->lock_host = getpid();
 }
 
@@ -244,7 +246,7 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
     if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
-    shared->processes.darwin_sandbox_schema = sandbox_schema;
+    shared->personality_processes.sandbox_schema = sandbox_schema;
     release_view(instance, shared);
     return 0;
 }
@@ -382,6 +384,7 @@ static void instance_jobs_wake_host_requests(InstanceJobs *jobs, KernelInstanceS
     KernelProcessTable table;
     KernelWake wake;
     kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+        kernel_ptable_darwin_attach(&table);
     table.lock_host = getpid();
     kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
     kernel_wake_notify(&wake, &shared->events.host_requests, GUEST_EVENT_IN);
@@ -575,6 +578,7 @@ static void dial_done(void *context, const KernelDialEnd *end) {
         KernelProcessTable table;
         KernelWake wake;
         kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+        kernel_ptable_darwin_attach(&table);
         table.lock_host = getpid();
         kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
         Instance view = {.processes = &table, .inet_sockets = &shared->inet_sockets, .wake = &wake};

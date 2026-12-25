@@ -1,21 +1,25 @@
 // An imported task policy reference belongs to one live child image.
 #include "check.h"
-#include "core/instance/process_table.h"
+#include "core/instance/darwin_ptable.h"
 #include <stdlib.h>
 
 int main(void) {
     KernelProcessTable table;
-    KernelPidTable *records = calloc(1, sizeof(*records));
-    if (!records) return 1;
+    struct { KernelPidTable table; KernelDarwinProcessArea darwin; } *memory = calloc(1, sizeof(*memory));
+    KernelPidTable *records = &memory->table;
+    if (!memory) return 1;
     kernel_ptable_format(records);
+    kernel_ptable_darwin_format(records, &memory->darwin);
     kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_darwin_attach(&table);
     CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, 17, 500, 500, "/init"), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 2, 1, 17, 501, 0, NULL), 2);
     CHECK_EQ(kernel_ptable_add_process(&table, 3, 1, 17, 502, 0, NULL), 3);
     KernelPidRecord child;
-    CHECK_EQ(kernel_ptable_get(&table, 2, &child), 0);
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&table, 2, &child, &state), 0);
     uint64_t identity = child.identity;
-    uint32_t version = kernel_darwin_process_version(&child);
+    uint32_t version = kernel_darwin_process_version(&child, &state);
     KernelDarwinTaskPolicy policy = {.role = 2};
     CHECK_EQ(kernel_ptable_darwin_task_policy(&table, 1, 2, identity, version, 0, 1, &policy), 0);
     policy.role = 1;
@@ -27,10 +31,10 @@ int main(void) {
     CHECK(kernel_ptable_darwin_task_policy(&table, 1, 2, identity, version, 0, 1, &policy) < 0);
     CHECK_EQ(kernel_ptable_darwin_task_policy(&table, 2, 0, 0, 0, 0, 0, &policy), 0);
     CHECK_EQ(policy.role, 0);
-    CHECK_EQ(kernel_ptable_get(&table, 2, &child), 0);
-    version = kernel_darwin_process_version(&child);
+    CHECK_EQ(kernel_ptable_darwin_get(&table, 2, &child, &state), 0);
+    version = kernel_darwin_process_version(&child, &state);
     kernel_ptable_begin_exit(&table, 2);
     CHECK(kernel_ptable_darwin_task_policy(&table, 1, 2, identity, version, 0, 1, &policy) < 0);
-    free(records);
+    free(memory);
     return check_result();
 }

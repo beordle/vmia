@@ -15,13 +15,12 @@ core/fs/tmpfs.c 31
 core/fs/tmpfs.h 4
 core/instance/channel.c 3
 core/instance/image_table.h 6
-core/instance/instance.h 84
-core/instance/instance_local.c 22
+core/instance/instance.h 86
+core/instance/instance_local.c 23
 core/instance/launch.h 1
 core/instance/object.c 18
 core/instance/object.h 8
-core/instance/process_table.c 580
-core/instance/process_table.h 216
+core/instance/process_table.h 3
 core/instance/record.h 1
 core/instance/run_spec.c 4
 core/instance/run_spec.h 2
@@ -35,8 +34,8 @@ core/snapshot/preflight.c 1
 core/snapshot/session_coord.h 14
 core/snapshot/snapshot.c 112
 core/snapshot/snapshot.h 8
-core/snapshot/snapshot_process_table.c 86
-core/sys_misc.c 4
+core/snapshot/snapshot_process_table.c 45
+core/sys_misc.c 5
 core/syscall.c 4
 core/task/program.h 17
 core/task/sys_cred.c 2

@@ -3348,9 +3348,8 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     KernelProcess *process = restore->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return 0; // a host without one goes on with the pid it gave the process
-    KernelPidTable *saved = calloc(1, sizeof(*saved));
+    KernelPidTable *saved = kernel_snapshot_process_table_new(table->records);
     if (!saved) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
-    kernel_ptable_format(saved);
     const char *why = "";
     int error = kernel_snapshot_get_process_table(in, version, saved, &why);
     if (!error) {
@@ -3361,7 +3360,7 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
         uint64_t here[2];
         kernel_ptable_nofile(table, here);
         clamp_nofile(saved, here);
-        memcpy(table->records, saved, sizeof(*saved));
+        kernel_snapshot_process_table_take(table->records, saved);
         // The mappings restored so far hold their objects under the pid the worker had (none yet):
         // they are the snapshot's process's.
         kernel_objects_rename_holder(restore->memory->memory->objects, table->self, process->pid);

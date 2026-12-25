@@ -5,6 +5,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/instance/process_table.h"
+#include "core/instance/darwin_ptable.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
@@ -37,9 +38,12 @@ static int host_alive(void *context, int64_t host) { return (void)context, host 
 static const KernelProcessTableHost recording = {.alive = host_alive, .notify = record_notice};
 
 static KernelPidTable *new_table(KernelProcessTable *table, const KernelProcessTableHost *host) {
-    KernelPidTable *records = calloc(1, sizeof(*records));
+    struct { KernelPidTable table; KernelDarwinProcessArea darwin; } *memory = calloc(1, sizeof(*memory));
+    KernelPidTable *records = &memory->table;
     kernel_ptable_format(records);
+    kernel_ptable_darwin_format(records, &memory->darwin);
     kernel_ptable_attach(table, records, host, NULL);
+    kernel_ptable_darwin_attach(table);
     seen.count = 0;
     return records;
 }
@@ -916,6 +920,7 @@ static void check_serialization(void) {
     memset(records, 0xa5, sizeof(*records)); // the original is gone
     KernelPidTable *restored = malloc(sizeof(*restored));
     memcpy(restored, snapshot, sizeof(*restored));
+    restored->personality_area = 0; // the table alone was copied
     CHECK_EQ(kernel_ptable_check(restored), 0);
     KernelProcessTable again;
     kernel_ptable_attach(&again, restored, NULL, NULL);
@@ -983,6 +988,7 @@ static void check_dead_holder(void) {
     // The supervisor knows this host before its worker's guest record is published.
     KernelProcessTable starting;
     kernel_ptable_attach(&starting, records, &recording, NULL);
+    kernel_ptable_darwin_attach(&starting);
     starting.lock_host = 91000;
     kernel_ptable_lock_word(&starting, &records->lock);
     seen.dead = starting.lock_host;
@@ -994,6 +1000,7 @@ static void check_dead_holder(void) {
     // another worker tries to recover the lock.
     KernelProcessTable child;
     kernel_ptable_attach(&child, records, &recording, NULL);
+    kernel_ptable_darwin_attach(&child);
     child.lock_host = 91900;
     child.self = kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, child.lock_host, 0, NULL);
     CHECK(child.self > 1);
@@ -1298,6 +1305,53 @@ static void check_darwin_first_program(void) {
     free(records);
 }
 
+// Processes that no Darwin program has to do with never touch Darwin's area; one that has a state
+// hands it to its children, and it goes with the record.
+static void check_darwin_area(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    const KernelDarwinProcessArea *area = kernel_ptable_darwin_area(records);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "init"), 1);
+    for (int i = 0; i < 40; ++i) {
+        int32_t child = fork_of(&table, 1);
+        CHECK(child > 0 && kernel_ptable_add_thread(&table, child, 0, 77) > 0);
+        CHECK_EQ(kernel_ptable_set_program(&table, child, "sh", "/bin/sh", 0, NULL, NULL), 0);
+        KernelPidRecord record;
+        KernelDarwinRecord state;
+        CHECK_EQ(kernel_ptable_darwin_get(&table, child, &record, &state), 0);
+        CHECK_EQ(state.identity, 0);
+        CHECK_EQ(kernel_ptable_darwin_sandbox_fork(&table, child), 0);
+        if (i % 2) kernel_ptable_discard(&table, child);
+    }
+    const unsigned char *bytes = (const unsigned char *)area;
+    size_t touched = 0;
+    for (size_t i = 0; i < offsetof(KernelDarwinProcessArea, entitlements); ++i) touched += bytes[i] != 0;
+    for (size_t i = offsetof(KernelDarwinProcessArea, records); i < sizeof(*area); ++i) touched += bytes[i] != 0;
+    CHECK_EQ(touched, 0);
+
+    int32_t parent = fork_of(&table, 1);
+    const uint8_t uuid[16] = {1, 2, 3};
+    CHECK_EQ(kernel_ptable_set_program(&table, parent, "app", "/bin/app", 0, NULL, uuid), 0);
+    const uint8_t digest[20] = {1};
+    kernel_ptable_finish_darwin_exec(&table, parent, 0, NULL, 0, NULL, 0, digest, "org.example.test", NULL, 1, 7);
+    int32_t child = fork_of(&table, parent);
+    KernelPidRecord record;
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&table, child, &record, &state), 0);
+    CHECK_EQ(state.build_platform, 7);
+    CHECK(!memcmp(state.executable_uuid, uuid, sizeof(uuid)));
+    KernelDarwinEntitlements signature = {0};
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, child, child, 0, NULL, &signature, KERNEL_DARWIN_SIGNING_METADATA), 0);
+    CHECK(!strcmp(signature.identity, "org.example.test"));
+    KernelPidRecord *slot = NULL;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (records->records[i].state != KERNEL_PID_FREE && records->records[i].id == child) slot = &records->records[i];
+    CHECK(slot && kernel_ptable_darwin_peek(records, slot)->identity == slot->identity);
+    kernel_ptable_discard(&table, child);
+    CHECK_EQ(area->records[slot - records->records].identity, 0);
+    free(records);
+}
+
 static void check_darwin_coalitions(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -1321,9 +1375,10 @@ static void check_darwin_coalitions(void) {
     CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), -LINUX_EBUSY);
     int32_t grandchild = fork_of(&table, child);
     KernelPidRecord record;
-    CHECK_EQ(kernel_ptable_get(&table, grandchild, &record), 0);
-    CHECK_EQ(record.darwin_coalitions.id[0], resource);
-    CHECK_EQ(record.darwin_coalitions.role[0], 0);
+    KernelDarwinRecord state;
+    CHECK_EQ(kernel_ptable_darwin_get(&table, grandchild, &record, &state), 0);
+    CHECK_EQ(state.coalitions.id[0], resource);
+    CHECK_EQ(state.coalitions.role[0], 0);
     CHECK_EQ(kernel_ptable_join_spawn_coalitions(&table, fork_of(&table, 1), &membership), -LINUX_ESRCH);
     kernel_ptable_exit(&table, child, 0);
     kernel_ptable_exit(&table, grandchild, 0);
@@ -1783,6 +1838,7 @@ int main(void) {
     check_core_dumps();
     check_kernel_verdict();
     check_darwin_first_program();
+    check_darwin_area();
     check_darwin_coalitions();
     check_exit_drain();
     check_priority_and_rlimit();

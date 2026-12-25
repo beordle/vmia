@@ -473,6 +473,22 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   `host/darwin/fixed_native.c` 自己的 `GuestAbi`；状态里的指针和锁（3.9 第 2 项的检查）没有动。
 - 没有在 Mac 上运行：macOS 的两个 worker 和 iOS 库只编译、链接过。
 
+第 4 步已做的部分（2026-12）：
+
+- `process_table.c` 和 `process_table.h` 的结构里不再有 Darwin 的字段和函数；72 个函数在 `core/instance/darwin_ptable.c`，
+  两边共用的查找、锁和 pid 名字空间在 `core/instance/process_table_internal.h`。
+- 扩展区是 `KernelDarwinProcessArea`，在 `KernelInstanceShared` 的末尾；表头的 `personality_area` 是它离表头的字节数
+  （0 = 没有），所以共享内存里没有指针。跑 Darwin 程序的宿主（Linux、macOS）建实例时调 `kernel_ptable_darwin_add`；
+  Windows、WebAssembly 不调，Windows 也不提交那段内存。
+- 与 3.5 的设计不同的两处：扩展区的大小不由 personality 声明，而是固定的，Linux 实例保留地址但一个字节都不写
+  （检查 E 的 `check_darwin_area`）；core 不在分配和回收槽时清零它，因为那样每个 Linux 进程都要写它一次。
+  每槽的状态带着进程的 `identity`，与记录的不同就当作零，第一个要改它的调用才清零。
+- core 只经 `KernelPtablePersonality` 的三个函数通知它：`created`、`released`、`program`。
+- 授权仍是每槽定长；进程创建时只复制用到的字节，不再整个清零、复制约 64 KB。
+- 表头还没有 `personality` 编号，标志 `KERNEL_PID_TABLE_DARWIN_*` 还在 core 的头文件里：随第 5 步。
+- 快照格式没有变；没有扩展区的宿主读到 Darwin 实例的表时拒绝。
+- 没有在 Mac 上运行：只编译、链接过。
+
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 
 | 步 | 内容 | 检查 | 依赖 |

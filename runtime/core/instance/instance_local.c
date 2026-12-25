@@ -162,6 +162,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->dns_map = (KernelDnsMapAccess){.apply = local_dns_map};
     local->dns_cache = (KernelDnsCacheAccess){.apply = local_dns_cache};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
+    kernel_ptable_darwin_attach(&local->processes);
     kernel_cred_group_lists_attach(&shared->processes.group_lists);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
