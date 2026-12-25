@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Darwin personality in the shared kernel, which only shrinks (refactor/48-personality.md,
-section 3.9). core/ is Linux's kernel; Darwin's guest ABI is a personality above it, in files named
-darwin_*. This counts, in every other file of core/, the identifiers that name Darwin (comments and
+section 3.9). core/ is Linux's kernel; Darwin's guest ABI is a personality above it, in
+personality/darwin/. This counts, in every file of core/, the identifiers that name Darwin (comments and
 strings aside, included headers with them), and compares with tools/darwin_in_core.txt.
 
 usage: darwin_in_core.py [--write]     in runtime/; --write takes lower counts into the list
@@ -24,11 +24,9 @@ def count(path):
 def main():
     found = {}
     for directory, _, names in os.walk("core"):
-        if "darwin" in directory:
-            continue
         for name in names:
             path = os.path.join(directory, name).replace(os.sep, "/")
-            if name.endswith((".c", ".h")) and not name.startswith("darwin_") and count(path):
+            if name.endswith((".c", ".h")) and count(path):
                 found[path] = count(path)
     lines = open(LIST, encoding="utf-8").read().splitlines()
     head = [line for line in lines if not line or line.startswith("#")]

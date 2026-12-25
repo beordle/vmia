@@ -51,9 +51,9 @@ static const char *const exemptions[][2] = {
                                        "instance whose processes share one host process (M:1) has a GPU, where "
                                        "parent and child share the description (refactor/41-gpu.md)"},
     {"core/gpu/virtgpu.c:gpu_buffer_ops", "an exported buffer names its resource, of the same one GPU"},
-    {"core/task/darwin_mdns.c:darwin_mdns_ops", "a built-in mDNSResponder client socket holds only its per-connection "
+    {"personality/darwin/mdns.c:darwin_mdns_ops", "a built-in mDNSResponder client socket holds only its per-connection "
                                                 "request/response ring buffer; it is opened CLOEXEC and not shared"},
-    {"core/task/darwin_necp.c:darwin_necp_ops", "a Darwin NECP client fd is opened guarded/CLOEXEC and holds only "
+    {"personality/darwin/necp.c:darwin_necp_ops", "a Darwin NECP client fd is opened guarded/CLOEXEC and holds only "
                                                 "process-local client UUID sequence state"},
 };
 

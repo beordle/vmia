@@ -48,7 +48,7 @@ set -- -std=c11 -O1 -g -Wall -Wextra -Werror -UNDEBUG $extra_cflags ${CFLAGS:-} 
     -I "$runtime" -I "$runtime/core" -I "$root/tests/core" \
     $(runtime_cflags "$runtime" "$host_section" fetch)
 
-sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" "$host_section" archive fetch "$fetch_section" | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
+sources="$({ find "$runtime/core" "$runtime/personality" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" "$host_section" archive fetch "$fetch_section" | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086
 objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources)
 rm -f "$out/libcore.a"

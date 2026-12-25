@@ -12,7 +12,7 @@
 #include "core/host_sync.h"
 #include "core/task/clock.h"
 #include "core/linux_errno.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/state.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"

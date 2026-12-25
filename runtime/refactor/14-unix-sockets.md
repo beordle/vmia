@@ -310,7 +310,7 @@ Linux 的 `f_pos_lock` 下读完再移动它。这里：
 “打开的文件”）：早先的 vmia 写的版本 0 记录里是序号，恢复时换成同一处的 cookie，换不准就拒绝，
 早先的 vmia 拒绝版本 1 的记录。
 
-**macOS。** `KernelFsOps.owns` 现在认出 overlay 和 index 的目录，所以 `core/task/darwin_syscall.c`
+**macOS。** `KernelFsOps.owns` 现在认出 overlay 和 index 的目录，所以 `personality/darwin/syscall.c`
 的 `darwin_file_mount`（`fstat`、`fstatfs`、`fgetattrlist`、`getattrlistbulk` 的设备号、卷和 FSID）对这样的目录
 直接找到它的挂载，不再先调 `kernel_files_describe_file_mount`。按代码，两条路找到同一个挂载：
 overlay 和 index 对自己的目录的 `describe_file` 总是成功（已删除的给 “… (deleted)”），而且都按

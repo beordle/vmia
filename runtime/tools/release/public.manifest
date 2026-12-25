@@ -67,7 +67,7 @@ tests/perf/darwin_metadata.py
 # runtime/tools/check_build.sh, by tests/elf-runtime/suite.py, by layout_known.txt or
 # environment_known.txt, or compiled into every host through core/: see the audit, section 3.
 pending: runtime/abi/darwin/
-pending: runtime/core/task/darwin_*
+pending: runtime/personality/darwin/*
 pending: runtime/guest/darwin/
 pending: runtime/host/darwin/boot_ios.*
 pending: runtime/host/darwin/shared_cache.*

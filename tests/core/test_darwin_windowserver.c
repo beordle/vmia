@@ -4,7 +4,7 @@
 
 #include "abi/darwin/iokit.h"
 #include "check.h"
-#include "core/task/darwin_windowserver.h"
+#include "personality/darwin/windowserver.h"
 
 #include <math.h>
 #include <stdint.h>

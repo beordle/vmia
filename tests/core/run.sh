@@ -55,7 +55,7 @@ objects_init "$runtime"
 # Every file of core/ and abi/, on purpose not a target's: all of them must build.
 # And the archive and fetch sections (core/util/archive.h, core/fetch/fetch.h), whose zstd and
 # Mbed TLS lie outside core/, with Linux's part of fetching and the GLES test backend.
-sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
+sources="$({ find "$runtime/core" "$runtime/personality" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" $cc "$@" -- $sources); then
     # shellcheck disable=SC2086

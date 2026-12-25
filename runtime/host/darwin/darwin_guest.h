@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include "../../core/guest.h"
 #include "core/task/inprocess.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/state.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
 #include "core/event/futex.h"

@@ -374,6 +374,7 @@ runtime/core/util/archive*          *JF
 runtime/core/util/inflate*          *JF
 runtime/core/task/elf*              *JF
 runtime/core/*                      *J
+runtime/personality/*               *J
 runtime/abi/*                       *J
 runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
@@ -683,7 +684,7 @@ check_A() {
         return
     fi
     sed 's/^/  /' "$out/A.workflows.log"
-    files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+    files="$(find "$runtime/core" "$runtime/personality" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if ! compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
@@ -736,7 +737,7 @@ check_B() {
     }
     files=$(
         printf '%s\n' "$darwin_files"
-        find "$runtime/core" "$runtime/display" -type f -name '*.c'
+        find "$runtime/core" "$runtime/personality" "$runtime/display" -type f -name '*.c'
     )
     # display/'s Windows display includes <windows.h>: the Windows builds (C) compile it, not macOS.
     win32_files=$(runtime_sources "$runtime" display-win32) || {

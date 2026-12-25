@@ -42,9 +42,9 @@ guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_WIDTH
 # supervisor's environment, host/darwin/process.c), its translation cache's descriptors and the
 # virtual Metal device's trace. They move with that design (refactor/31-cli.md, section 8):
 # remove lines, never add them.
-core/task/darwin_syscall.c ELFRUN_GRAPHICS
-core/task/darwin_syscall.c ELFRUN_LAUNCHD_PLIST
-core/task/darwin_syscall.c ELFRUN_OSLOG_STDERR
+personality/darwin/syscall.c ELFRUN_GRAPHICS
+personality/darwin/syscall.c ELFRUN_LAUNCHD_PLIST
+personality/darwin/syscall.c ELFRUN_OSLOG_STDERR
 core/task/sys_exec.c ELFRUN_OSLOG_STDERR
 host/darwin/aarch64_guest.c ELFRUN_DARWIN_INIT
 host/darwin/fixed_native.c ELFRUN_DARWIN_INIT

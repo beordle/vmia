@@ -44,11 +44,11 @@
 
 | 文件 | 行数 |
 | --- | --- |
-| `core/task/darwin_syscall.c` | 15,408 |
-| `core/task/darwin_workqueue.c` | 1,577 |
-| `core/task/darwin_devices.c` | 1,325 |
-| `core/task/darwin_surface.c` | 524 |
-| `core/task/darwin_program.c` | 61 |
+| `personality/darwin/syscall.c` | 15,408 |
+| `personality/darwin/workqueue.c` | 1,577 |
+| `personality/darwin/devices.c` | 1,325 |
+| `personality/darwin/surface.c` | 524 |
+| `personality/darwin/program.c` | 61 |
 | `core/task/darwin_*.h`（5 个） | 734 |
 | `abi/darwin/*`（14 个） | 4,611 |
 | 合计 | 24,240 |
@@ -76,7 +76,7 @@
 
 ### 2.2 进程和线程对象
 
-- `core/task/task.h:15` 包含 `core/task/darwin_syscall.h`，后者又包含 `abi/darwin/` 的 5 个头
+- `core/task/task.h:15` 包含 `personality/darwin/syscall.h`，后者又包含 `abi/darwin/` 的 5 个头
   （`bootstrap.h`、`cache.h`、`iokit.h`、`wire.h`、`sandbox.h`）和 `core/gpu/gpu.h`。`task.h` 被
   102 个文件直接包含（其中 70 个在 `core/`），所以它们都编译进了 Darwin 的类型。
 - `KernelProcess`（`task.h:52-59`）嵌着 `DarwinAbiState darwin`、`DarwinAuditInfo darwin_audit`、
@@ -124,7 +124,7 @@
 
 ### 2.4 exec 和映像识别
 
-- `kernel_program_prepare_darwin`（`core/task/darwin_program.c:7-21`）：不是 Mach-O 的映像退回
+- `kernel_program_prepare_darwin`（`personality/darwin/program.c:7-21`）：不是 Mach-O 的映像退回
   `kernel_program_prepare(files, GUEST_AARCH64, …)`，按 Linux AArch64 ELF 准备。
 - `host/darwin/darwin_guest.c:783-796` 的 `prepare_program`：只要有 `DarwinHost`（arm64 worker 总有），
   首个程序和每次 exec 都走上面这条，所以**同一个实例里 ELF 和 Mach-O 可以互相 exec**。
@@ -464,7 +464,7 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 - `KernelProcess` 只有 `personality` 和 `personality_state`，`KernelTask` 只有 `personality_thread` 和
   `cred_override`（线程级身份）。x86-64 Linux 上 `KernelProcess` 从约 1.6 MB 降到 16.5 KB；`task.h` 里的静态断言
   不许它到 64 KiB。`task.h` 不再包含 Darwin 的头。
-- Darwin 的状态在 `core/task/darwin_state.h`：`kernel_darwin_attach` 建立，`kernel_darwin_state(process)` 取，Linux
+- Darwin 的状态在 `personality/darwin/state.h`：`kernel_darwin_attach` 建立，`kernel_darwin_state(process)` 取，Linux
   进程取到 NULL。Linux worker 在第一次装入 Mach-O 时建立；macOS worker 启动时就建立，因为那里的装载、快照和
   诊断代码不分映像种类都用它。
 - 线程状态由 `kernel_darwin_thread_attach` 建立，由 `kernel_task_release` 释放。macOS 上一个线程对象接替另一个时
@@ -475,7 +475,7 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 
 第 4 步已做的部分（2026-12）：
 
-- `process_table.c` 和 `process_table.h` 的结构里不再有 Darwin 的字段和函数；72 个函数在 `core/instance/darwin_ptable.c`，
+- `process_table.c` 和 `process_table.h` 的结构里不再有 Darwin 的字段和函数；72 个函数在 `personality/darwin/ptable.c`，
   两边共用的查找、锁和 pid 名字空间在 `core/instance/process_table_internal.h`。
 - 扩展区是 `KernelDarwinProcessArea`，在 `KernelInstanceShared` 的末尾；表头的 `personality_area` 是它离表头的字节数
   （0 = 没有），所以共享内存里没有指针。跑 Darwin 程序的宿主（Linux、macOS）建实例时调 `kernel_ptable_darwin_add`；
@@ -508,7 +508,7 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 
 - `core/policy.h`（问的函数在 `core/task/policy.h`）：core 用自己的说法问（文件、套接字、共享内存、进程、信号、exec、几项单独的操作），
   `KernelPersonality.policy` 答，答案是 0（放行）、正数（拒绝）或负的 errno（没能判断），由系统调用自己变成 errno。
-  没有策略的进程只多一次指针判断，不进进程表。Darwin 的回答在 `core/task/darwin_policy.c`，把每个问题换成 Sandbox
+  没有策略的进程只多一次指针判断，不进进程表。Darwin 的回答在 `personality/darwin/policy.c`，把每个问题换成 Sandbox
   自己的操作。`core/fd`、`core/net`、`core/fs`、`core/syscall.c`、`core/sys_misc.c`、`sys_cred.c`、`sys_process.c`
   不再提 Darwin，`darwin_in_core.txt` 因此少了 19 个文件；`sys_file.c` 剩的两处是一个扩展属性的名字。
 - 会不会放行只看调用者自己的人格：Linux 的程序不再经 Darwin 的策略。这要靠第 5 步（一个实例只跑一种程序），否则换成
@@ -525,13 +525,13 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   它的字段、它的映射、实例的共享对象、进程状态，以及它的节和区域种类的恢复。worker 把表放进
   `KernelSnapshotSave.personality` 和 `KernelSnapshotRestore.personality`；没有表的 worker 拒绝保存非 Linux
   程序，也拒绝恢复 29、30、31 号节和 4–7 号区域。Darwin 的表是 `kernel_darwin_snapshot`
-  （`core/task/darwin_snapshot.c`）。`core/snapshot/` 不再出现 Darwin。
+  （`personality/darwin/snapshot.c`）。`core/snapshot/` 不再出现 Darwin。
 - **与 3.8 不同：文件格式没有变，Darwin 的快照也没有关掉。** 3.8 写于 Darwin 快照能用之前；macOS 上它今天能存能取，
   所以保留。节号、区域号和其中的字节与以前相同，只有名字改了：29 `SNAPSHOT_PERSONALITY_PROCESS`、
   30 `SNAPSHOT_CHANNELS`、31 `SNAPSHOT_PERSONALITY_OBJECTS`、区域 7 `REGION_PERSONALITY_OBJECT`。不另设 33 号节。
 - 进程表节（第 4–13 版）里交织的 Darwin 字段成了 `KernelPtablePart` 的九处。core 只知道每处空着时是多少个零字节：
   没有 personality 的编解码时写零，读时要求是零，否则说"另一个系统的程序"。Darwin 的编解码是
-  `core/task/darwin_ptable_snapshot.c`。
+  `personality/darwin/ptable_snapshot.c`。
 - 共享缓存可写段的比较底页：读不到底页时，全零的页现在也写进快照。以前会略去，而恢复映射的是文件的页。
 - 检查 E：`test_snapshot_process_table` 的 `check_without_codec`（两种写法字节相同；Darwin 的盐或登录名被拒），
   `test_snapshot` 的 `check_missing_personality`、`check_cache_pieces`。在 macOS 上存取一个 Darwin 程序没有跑，只编译。
@@ -599,7 +599,7 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 
 ## 8. Linux 宿主上的 Darwin 程序
 
-Linux worker 装 Mach-O 程序，AArch64 和 x86-64 宿主用同一份代码；x86-64 宿主只差执行它的引擎（[06-hosts.md](06-hosts.md) 6.3.1 节）。`DarwinHost` 只有一份：`core/task/darwin_portable_host.c` 的缺省实现，加上 `worker/linux_x86_64.c` 填的几个（`linux_darwin_*`：线程、spawn、装共享缓存、换程序）。要点：
+Linux worker 装 Mach-O 程序，AArch64 和 x86-64 宿主用同一份代码；x86-64 宿主只差执行它的引擎（[06-hosts.md](06-hosts.md) 6.3.1 节）。`DarwinHost` 只有一份：`personality/darwin/portable_host.c` 的缺省实现，加上 `worker/linux_x86_64.c` 填的几个（`linux_darwin_*`：线程、spawn、装共享缓存、换程序）。要点：
 
 - **commpage**：`host/linux/program.c` 的 `install_darwin_commpage` 经 `mm_map` 放在客体的 `0xfffff4000`、`0xfffff8000`、`0xfffffc000`，在放程序和栈之前：64 GiB 的窗口里栈在最顶上，后放会盖掉它。
 - **CPU 数和内存**用给 Linux 客体看的同一组（`kernel_online_cpus`、`KERNEL_RAM_KB`），`hw.pagesize` 是客体的页大小。

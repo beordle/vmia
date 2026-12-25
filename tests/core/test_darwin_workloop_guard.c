@@ -1,7 +1,7 @@
 // Workloop changes can race address space edits by other threads, even under the ABI lock.
 #include "check.h"
-#include "core/task/darwin_workqueue.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/workqueue.h"
+#include "personality/darwin/state.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 #include <string.h>

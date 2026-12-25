@@ -2,7 +2,7 @@
 // the header, body and trailer have been delivered.
 #include "abi/darwin/wire.h"
 #include "check.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/state.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 

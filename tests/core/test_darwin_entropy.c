@@ -2,7 +2,7 @@
 // Observe the memory transaction without relying on a racing mprotect.
 #include "check.h"
 #include "core/linux_errno.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/state.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 

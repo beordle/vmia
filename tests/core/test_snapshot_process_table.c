@@ -7,10 +7,10 @@
 #include "check.h"
 #include "abi/darwin/sandbox.h"
 #include "linux_errno.h"
-#include "core/task/darwin_syscall.h"
+#include "personality/darwin/syscall.h"
 #include "core/fd/fd_table.h"
 #include "core/snapshot/snapshot_process_table.h"
-#include "core/instance/darwin_ptable.h"
+#include "personality/darwin/ptable.h"
 
 #include <stdlib.h>
 #include <string.h>

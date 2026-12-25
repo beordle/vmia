@@ -318,9 +318,9 @@ typedef struct KernelCloneArgs {
 
 不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空，快照恢复出来的映射也是）；`pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零，见 90-known-defects.md）；文件结尾之后（Linux 访问那里是 `SIGBUS`，这里是零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、`PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较（`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前 vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
 
-**Darwin 工作队列。** `core/task/darwin_workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
+**Darwin 工作队列。** `personality/darwin/workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
 
-**Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
+**Darwin `mincore`。** 系统调用 78 在 `personality/darwin/syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
 
 **客体地址布局（`core/mm/mm.h`）。** 快照恢复需要重建原来的客体虚拟地址。直接映射的 worker 还要在宿主保留对应地址，窗口和分页后端可以把客体地址翻译到别处。布局由 core 统一决定，宿主提供可用窗口和映射原语。
 

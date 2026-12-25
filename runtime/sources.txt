@@ -230,7 +230,7 @@ core/fd/fd_events.c
 core/net/socket_state.c
 core/instance/process_table.c
 abi/darwin/sandbox.c
-core/instance/darwin_ptable.c
+personality/darwin/ptable.c
 core/task/cred.c
 core/task/group_lists.c
 core/fs/posix_acl.c
@@ -254,7 +254,7 @@ core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c
-core/task/darwin_virtual_fb.c
+personality/darwin/virtual_fb.c
 
 # The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
 # core has it.
@@ -318,7 +318,7 @@ core/fd/file_lock.c
 core/instance/lease.c
 core/instance/process_table.c
 abi/darwin/sandbox.c
-core/instance/darwin_ptable.c
+personality/darwin/ptable.c
 core/instance/user_namespace.c
 core/event/waiter.c
 core/event/kernel_lock.c
@@ -496,37 +496,37 @@ core/gpu/air_mtlb.c
 core/gpu/air_spirv.c
 core/gpu/gpu.c
 core/gpu/gpu_soft.c
-core/task/darwin_bootstrap.c
-core/task/darwin_cfprefsd.c
-core/task/darwin_configd.c
-core/task/darwin_dnssd.c
-core/task/darwin_devices.c
-core/task/darwin_fs.c
-core/task/darwin_iokit.c
-core/task/darwin_kqueue.c
-core/task/darwin_libinfo.c
-core/task/darwin_lsd.c
-core/task/darwin_pasteboard.c
-core/task/darwin_portable_host.c
-core/task/darwin_psynch.c
-core/task/darwin_runningboard.c
-core/task/darwin_trustd.c
-core/task/darwin_xpc_launch.c
-core/task/darwin_mach.c
-core/task/darwin_mdns.c
-core/task/darwin_necp.c
-core/task/darwin_policy.c
-core/task/darwin_program.c
-core/task/darwin_ptable_snapshot.c
-core/task/darwin_snapshot.c
-core/task/darwin_socket.c
-core/task/darwin_spawn.c
-core/task/darwin_surface.c
-core/task/darwin_syscall.c
-core/task/darwin_sysctl.c
-core/task/darwin_windowserver.c
-core/task/darwin_workqueue.c
-core/task/darwin_xpc.c
+personality/darwin/bootstrap.c
+personality/darwin/cfprefsd.c
+personality/darwin/configd.c
+personality/darwin/dnssd.c
+personality/darwin/devices.c
+personality/darwin/fs.c
+personality/darwin/iokit.c
+personality/darwin/kqueue.c
+personality/darwin/libinfo.c
+personality/darwin/lsd.c
+personality/darwin/pasteboard.c
+personality/darwin/portable_host.c
+personality/darwin/psynch.c
+personality/darwin/runningboard.c
+personality/darwin/trustd.c
+personality/darwin/xpc_launch.c
+personality/darwin/mach.c
+personality/darwin/mdns.c
+personality/darwin/necp.c
+personality/darwin/policy.c
+personality/darwin/program.c
+personality/darwin/ptable_snapshot.c
+personality/darwin/snapshot.c
+personality/darwin/socket.c
+personality/darwin/spawn.c
+personality/darwin/surface.c
+personality/darwin/syscall.c
+personality/darwin/sysctl.c
+personality/darwin/windowserver.c
+personality/darwin/workqueue.c
+personality/darwin/xpc.c
 
 [macos-x86_64-compat]
 host/darwin/compat_x86.c
@@ -1456,18 +1456,18 @@ include host/posix
 include third_party/mbedtls/vmia
 include third_party/mbedtls/include
 ../tests/elf-runtime/fixtures/darwin_calendar.c
-core/task/darwin_bootstrap.c
-core/task/darwin_fs.c
-core/task/darwin_iokit.c
-core/task/darwin_kqueue.c
-core/task/darwin_mach.c
-core/task/darwin_psynch.c
-core/task/darwin_ptable_snapshot.c
-core/task/darwin_snapshot.c
-core/task/darwin_socket.c
-core/task/darwin_spawn.c
-core/task/darwin_syscall.c
-core/task/darwin_sysctl.c
+personality/darwin/bootstrap.c
+personality/darwin/fs.c
+personality/darwin/iokit.c
+personality/darwin/kqueue.c
+personality/darwin/mach.c
+personality/darwin/psynch.c
+personality/darwin/ptable_snapshot.c
+personality/darwin/snapshot.c
+personality/darwin/socket.c
+personality/darwin/spawn.c
+personality/darwin/syscall.c
+personality/darwin/sysctl.c
 
 [test-darwin-vp-store]
 include third_party/mbedtls/vmia

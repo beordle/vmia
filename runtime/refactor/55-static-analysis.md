@@ -108,8 +108,8 @@ clang 18）跑过；CI 的 Linux 运行器有没有 clang-tidy，见第 6 节。
 | `core/net/socket.c` `endpoint_of` | IPv4/IPv6 以外的族不写 `port`，调用者读到栈上的垃圾 | 先置 0 |
 | `core/task/sys_signal.c` `kernel_signal_park` | `KernelHoldWait` 未初始化，没有 hold 设截止时间时读到垃圾 `deadline_ns` | `{.deadline_ns = -1}` |
 | `core/net/transport.c` `kernel_transport_signal` | 用 `memcmp` 比较 `GuestFileAsync`，它在 `owner_identity` 前有填充：成员相同而填充不同时同一信号会排两次 | 逐成员比较（`same_async`） |
-| `core/task/darwin_workqueue.c` `arm_timer` | `timebase()` 失败时可能已写下分母 0，之后除以它 | 没有 timebase 时重置为 1/1 |
-| `core/task/darwin_syscall.c` | `darwin_file_mount` 对没有描述符表的进程解引用 NULL；spawn 在没有当前表时继续提交动作 | 判 NULL；`-EBADF` |
+| `personality/darwin/workqueue.c` `arm_timer` | `timebase()` 失败时可能已写下分母 0，之后除以它 | 没有 timebase 时重置为 1/1 |
+| `personality/darwin/syscall.c` | `darwin_file_mount` 对没有描述符表的进程解引用 NULL；spawn 在没有当前表时继续提交动作 | 判 NULL；`-EBADF` |
 | `core/fetch/fetch.c` `open_tunnel` | 代理 CONNECT 的回答后面跟着隧道数据时存进 `pending`，但循环不停：再读一次就覆盖（泄漏、丢字节） | 存下就 `break` |
 | `cli/oci.c` `oci_patch_html_template` | `ftell` 失败（-1）时 pack 按 `SIZE_MAX` 字节哈希和编码；`fseek` 的失败都没看 | `oci_file_size` 检查后返回 -1 |
 | `cli/oci.c` `parse_layer_digests` | 空的 manifest 回答（NULL）被解引用 | 返回 0 层 |
@@ -153,7 +153,7 @@ clang 18）跑过；CI 的 Linux 运行器有没有 clang-tidy，见第 6 节。
 **基线**（`tools/static_analysis_known.txt`，键是"路径: 消息 [检查器]"，不含行列号，行号变了也不失效）：
 一条新发现让检查失败，一条不再出现的基线行也让它失败，所以它只能减少。剩 8 条：
 `engine/shadow/x86_64.c` 7 条（这个文件正被另一项工作改动，等它合进来再修，以免冲突），
-`core/task/darwin_syscall.c` 1 条（`darwin_volume_parents` 用 `strrchr` 往回找 `/`，分析器不跟随
+`personality/darwin/syscall.c` 1 条（`darwin_volume_parents` 用 `strrchr` 往回找 `/`，分析器不跟随
 `strrchr` 的结果，试过的改写和断言都没能说服它）。
 
 ## 5. 检查 J
@@ -171,7 +171,7 @@ tests/cli）。moon 的 `check-linux-static` 跑它，`ci-linux` 依赖它。
   （`host/win32/`）、WebAssembly（`host/wasm/`、`worker/wasm_*`）、iOS、ESP32 的单元，以及
   AArch64 的 worker 和翻译器（`arch/aarch64/`、`engine/shadow/aarch64*`）。用 zig 或 clang 的
   目标选项分析它们要各自的系统头文件（Apple SDK 的桩、mingw），不便宜，没有做。
-  core/ 里的 Darwin 系统调用层（`core/task/darwin_syscall.c`）作为 core 单元是分析了的。
+  core/ 里的 Darwin 系统调用层（`personality/darwin/syscall.c`）作为 core 单元是分析了的。
 - **`#if` 关掉的代码**：只分析 Linux x86-64 宿主上编出来的那一面。
 - **跨翻译单元**：分析器一次只看一个单元，别的单元的函数当作未知；第 4 节的多数断言就是在
   告诉它另一个单元保证的事。

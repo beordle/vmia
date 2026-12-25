@@ -2,8 +2,8 @@
 #include "check.h"
 #include "core/linux_errno.h"
 #include "core/snapshot/snapshot.h"
-#include "core/task/darwin_workqueue.h"
-#include "core/task/darwin_state.h"
+#include "personality/darwin/workqueue.h"
+#include "personality/darwin/state.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 

@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 
 #include "../../core/guest.h"
-#include "core/task/darwin_syscall.h"
+#include "personality/darwin/syscall.h"
 #include "core/task/image.h"
 #include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
