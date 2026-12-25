@@ -1513,9 +1513,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
 
     DarwinGuestThread *previous = darwin_guest_thread_current();
     if (previous) {
-        main_t->dthread.task = previous->task;
-        kernel_seccomp_retain(atomic_load(&main_t->dthread.task.seccomp));
-        darwin_guest_thread_detach(previous);
+        darwin_guest_thread_take_over(&main_t->dthread, previous);
     } else {
         main_t->dthread.task.process = root_proc;
     }

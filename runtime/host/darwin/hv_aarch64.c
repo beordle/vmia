@@ -1155,6 +1155,7 @@ static int64_t hv_clone_thread(HvThread *parent, const KernelCloneArgs *req) {
 
     kernel_task_clone(&child->dthread.task, &parent->dthread.task, 1);
     int files_error = kernel_task_clone_files(&child->dthread.task, &parent->dthread.task, flags);
+    if (!files_error) files_error = kernel_darwin_thread_attach(&child->dthread.task, NULL);
     if (files_error) {
         kernel_task_release(&child->dthread.task);
         free(child);
@@ -1683,8 +1684,7 @@ int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
 
     DarwinGuestThread *prev = darwin_guest_thread_current();
     if (prev) {
-        main_t.dthread.task = prev->task;
-        darwin_guest_thread_detach(prev);
+        darwin_guest_thread_take_over(&main_t.dthread, prev);
     } else {
         main_t.dthread.task.process = darwin_guest_process();
     }

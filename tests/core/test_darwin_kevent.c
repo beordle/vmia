@@ -2,6 +2,8 @@
 #include "check.h"
 #include "core/fd/fd_events.h"
 #include "core/linux_errno.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 typedef struct {
@@ -26,7 +28,7 @@ static int on_access(void *context, uint64_t start, size_t size) {
     (void)context;
     (void)size;
     CHECK_EQ(kernel_current->locks_held, KERNEL_HELD_MM_READ);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     if (start == (uintptr_t)&buffers.change) touched |= 1;
     if (start == (uintptr_t)&buffers.result) touched |= 2;
     if (start == (uintptr_t)&buffers.timeout) touched |= 4;
@@ -48,7 +50,7 @@ static int64_t wait_ready(GuestFdTable *files, int queue, GuestFdEvent *events, 
     (void)queue;
     (void)deadline;
     CHECK_EQ(kernel_current->locks_held, 0);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     if (revoke_output && !kernel_current->locks_held) {
         kernel_lock_acquire(kernel_current, KSYS_LOCK_MM_WRITE);
         kernel_current->process->memory->regions[0].permissions = GUEST_READ;
@@ -88,6 +90,7 @@ int main(void) {
     kernel_locks_init(&process.locks);
     kernel_current = &task;
     task.process = &process;
+    CHECK(!kernel_darwin_attach(&process) && !kernel_darwin_thread_attach(&task, NULL));
     uint64_t args[8] = {q, (uintptr_t)&buffers.change, 1, (uintptr_t)&buffers.result, 1, 0, (uintptr_t)buffers.timeout};
     buffers.change = (Event){.ident = 1, .filter = -10, .flags = ADD | CLEAR | RECEIPT};
     CHECK_EQ(submit(369, args), 1);
@@ -119,8 +122,9 @@ int main(void) {
     args[1] = (uintptr_t)&buffers + sizeof(buffers);
     CHECK_EQ(submit(369, args), -LINUX_EFAULT);
     kernel_current = NULL;
+    kernel_task_release(&task);
+    kernel_darwin_detach(&process);
     guest_fd_table_close_all(&table);
-    kernel_mutex_destroy(&process.darwin.abi_lock);
     kernel_rwlock_destroy(&process.locks.mm);
     kernel_rwlock_destroy(&process.locks.files);
     kernel_mutex_destroy(&process.locks.signals);

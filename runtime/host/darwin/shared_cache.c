@@ -501,7 +501,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         else if (mapping != MAP_FAILED) munmap(mapping, span);
     } else {
         KernelProcess *proc = darwin_guest_process();
-        if (proc) proc->darwin.cache_backing_count = 0;
+        if (proc) kernel_darwin_state(proc)->cache_backing_count = 0;
         for (size_t i = 0; i < count; ++i) {
             const CacheMapping *map = &segments[i].mapping;
             unsigned perms = guest_permissions(map->init_prot);
@@ -509,10 +509,10 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
                 darwin_guest_notify_mapped_file(memory, guest_base + map->address - first, map->size,
                                                 map->file_offset, segments[i].fd);
             if (proc && (perms & GUEST_READ) && segments[i].fd >= 0 &&
-                proc->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
+                kernel_darwin_state(proc)->cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
                 char fpath[1024] = "";
                 if (fcntl(segments[i].fd, F_GETPATH, fpath) == 0 && fpath[0] == '/' && strlen(fpath) < 256) {
-                    DarwinCacheBacking *b = &proc->darwin.cache_backings[proc->darwin.cache_backing_count];
+                    DarwinCacheBacking *b = &kernel_darwin_state(proc)->cache_backings[kernel_darwin_state(proc)->cache_backing_count];
                     memset(b, 0, sizeof(*b));
                     b->guest_start = guest_base + map->address - first;
                     b->size = map->size;
@@ -542,7 +542,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
                             }
                         }
                     }
-                    if (ok) proc->darwin.cache_backing_count++;
+                    if (ok) kernel_darwin_state(proc)->cache_backing_count++;
                 }
             }
         }

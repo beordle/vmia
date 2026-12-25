@@ -188,7 +188,7 @@ static int darwin_map_shared_cache(KernelTask *task, const DarwinHost *darwin,
                                    const uint64_t args[6]) {
     enum { MAX_FILES = 64 };
     GuestMemory *memory = task->process->memory;
-    uint64_t *base = &task->process->darwin.shared_cache_base;
+    uint64_t *base = &kernel_darwin_state(task->process)->shared_cache_base;
     if (*base) return -LINUX_EEXIST;
     if (!args[0] || args[0] > MAX_FILES || args[2] < args[0] || args[2] > DARWIN_CACHE_MAX_MAPPINGS ||
         !guest_user_range((GuestAddress){args[1]}, args[0] * sizeof(CacheFile)) ||
@@ -205,7 +205,7 @@ static int darwin_map_shared_cache(KernelTask *task, const DarwinHost *darwin,
         if (error) return error;
     }
     int protected_code = 0;
-    int check_code = task->process->darwin.platform_code != DARWIN_PLATFORM_CODE_UNKNOWN;
+    int check_code = kernel_darwin_state(task->process)->platform_code != DARWIN_PLATFORM_CODE_UNKNOWN;
     int result = darwin->map_shared_cache(memory, files, file_count, args[3], (size_t)args[2], base,
                                           check_code ? &protected_code : NULL);
     if (!result && check_code)
@@ -239,7 +239,7 @@ void darwin_audit_sync_initial_flag(DarwinAuditInfo *info) {
 }
 
 DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
-    if (task->process->darwin_audit.session) return task->process->darwin_audit;
+    if (kernel_darwin_state(task->process)->audit.session) return kernel_darwin_state(task->process)->audit;
     enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1, TERMINAL_IPV4 = 4 };
     // The experimental instance has one initial audit session. Its identity is the instance's
     // launch identity, shared through fork and exec and independent of POSIX session changes.
@@ -253,11 +253,11 @@ DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
 }
 
 void kernel_darwin_initial_session(KernelTask *task, int32_t session) {
-    if (session <= 0 || task->process->darwin_audit.session) return;
+    if (session <= 0 || kernel_darwin_state(task->process)->audit.session) return;
     DarwinAuditInfo info = darwin_audit_info(task);
     info.session = session;
     darwin_audit_sync_initial_flag(&info);
-    task->process->darwin_audit = info;
+    kernel_darwin_state(task->process)->audit = info;
 }
 
 static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t length) {
@@ -274,7 +274,7 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
         return -LINUX_EINVAL;
     if (info.session == AU_ASSIGN_ASID) {
         if (kernel_getpid(task) == 1) {
-            if (task->process->darwin_audit.session || task->process->darwin.audit_refs)
+            if (kernel_darwin_state(task->process)->audit.session || kernel_darwin_state(task->process)->audit_refs)
                 return -LINUX_EOPNOTSUPP;
             info.session = current;
         } else {
@@ -284,7 +284,7 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
         }
     }
     darwin_audit_sync_initial_flag(&info);
-    task->process->darwin_audit = info;
+    kernel_darwin_state(task->process)->audit = info;
     return 0;
 }
 
@@ -430,7 +430,7 @@ static int darwin_access_extended(KernelTask *task, const GuestMemory *memory, c
 }
 
 static int darwin_thread_ids(KernelTask *task, int set, const uint64_t args[8]) {
-    DarwinAbiThread *thread = &task->darwin;
+    DarwinAbiThread *thread = kernel_darwin_thread(task);
     if (!set) {
         if (!thread->has_thread_ids) return -LINUX_ESRCH;
         uint32_t uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, thread->thread_cred.uid);
@@ -442,6 +442,7 @@ static int darwin_thread_ids(KernelTask *task, int set, const uint64_t args[8]) 
     const uint32_t none = UINT32_MAX - 100; // KAUTH_UID_NONE
     if ((uint32_t)args[0] == none) {
         if (!thread->has_thread_ids) return -LINUX_EPERM;
+        task->cred_override = NULL;
         thread->has_thread_ids = 0;
         thread->thread_cred = (KernelCredentials){0};
         return 0;
@@ -460,6 +461,7 @@ static int darwin_thread_ids(KernelTask *task, int set, const uint64_t args[8]) 
     if (error) return error;
     thread->thread_cred = cred;
     thread->has_thread_ids = 1;
+    task->cred_override = &thread->thread_cred;
     return 0;
 }
 
@@ -488,7 +490,7 @@ int darwin_external_service_allowed(const KernelTask *task) {
 
 static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *darwin) {
     enum { HEADLESS = 1, GRAPHICS = 2, HAS_GRAPHICS_ACCESS = 0x10 };
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinAuditInfo info = darwin_audit_info(task);
     darwin_audit_sync_initial_flag(&info);
     if (!state->audit_graphics) {
@@ -740,7 +742,7 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
         if (error) return error;
     } else if (self) {
         record.identity = (uint32_t)task->process->pid;
-        memcpy(record.darwin_executable_uuid, task->process->darwin.executable_uuid, sizeof(record.darwin_executable_uuid));
+        memcpy(record.darwin_executable_uuid, kernel_darwin_state(task->process)->executable_uuid, sizeof(record.darwin_executable_uuid));
     } else {
         return -LINUX_ESRCH;
     }
@@ -929,27 +931,89 @@ static void darwin_abi_lock_ensure(DarwinAbiState *state) {
     }
 }
 
-void kernel_darwin_abi_init(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
-    if (!state->abi_lock_ready) {
-        kernel_mutex_init_fair(&state->abi_lock);
-        state->abi_lock_ready = 1;
-    }
-    if (!state->gpu_lock_ready) {
-        kernel_mutex_init(&state->gpu_lock);
-        state->gpu_lock_ready = 1;
-    }
-    if (!state->psynch_lock_ready) {
-        kernel_mutex_init(&state->psynch_lock);
-        state->psynch_lock_ready = 1;
-    }
+static void darwin_signal_posting(KernelProcess *process, int signal) {
+    void (*wake)(KernelProcess *, int) =
+        __atomic_load_n(&kernel_darwin_state(process)->workqueue_signal, __ATOMIC_ACQUIRE);
+    if (wake) wake(process, signal);
+}
+
+static void darwin_thread_exit(KernelTask *task) {
+    DarwinAbiThread *thread = kernel_darwin_thread(task);
+    if (!thread->wait_blocker) return;
+    kernel_blocker_destroy(thread->wait_blocker);
+    free(thread->wait_blocker);
+    thread->wait_blocker = NULL;
+}
+
+// The child's signal frames are Darwin's as its parent's are, from a table of its own: the parent may
+// end first.
+static int darwin_process_forked(KernelProcess *child, const KernelProcess *parent) {
+    const DarwinAbiState *from = kernel_darwin_state(parent);
+    if (parent->abi != &from->abi) return 0; // it runs a Linux program, or its host has its own table
+    int error = kernel_darwin_attach(child);
+    if (error) return error;
+    DarwinAbiState *state = kernel_darwin_state(child);
+    state->abi = from->abi;
+    state->linux_abi = from->linux_abi;
+    child->abi = &state->abi;
+    return 0;
+}
+
+const KernelPersonality kernel_darwin_personality = {
+    .name = "darwin",
+    .process_forked = darwin_process_forked,
+    .signal_posting = darwin_signal_posting,
+    .thread_exit = darwin_thread_exit,
+};
+
+int kernel_darwin_attach(KernelProcess *process) {
+    if (kernel_darwin_state(process)) return 0;
+    DarwinAbiState *state = calloc(1, sizeof(*state));
+    if (!state) return -LINUX_ENOMEM;
+    state->process = process;
+    kernel_mutex_init_fair(&state->abi_lock);
+    kernel_mutex_init(&state->gpu_lock);
+    kernel_mutex_init(&state->psynch_lock);
+    state->abi_lock_ready = state->gpu_lock_ready = state->psynch_lock_ready = 1;
+    __atomic_store_n(&process->personality_state, state, __ATOMIC_RELEASE);
+    // The table after the state it works on: a signal may be posted meanwhile.
+    __atomic_store_n(&process->personality, &kernel_darwin_personality, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void kernel_darwin_detach(KernelProcess *process) {
+    DarwinAbiState *state = kernel_darwin_state(process);
+    if (!state) return;
+    if (process->abi == &state->abi) process->abi = state->linux_abi;
+    process->personality = NULL;
+    process->personality_state = NULL;
+    if (state->abi_lock_ready) kernel_mutex_destroy(&state->abi_lock);
+    if (state->gpu_lock_ready) kernel_mutex_destroy(&state->gpu_lock);
+    if (state->psynch_lock_ready) kernel_mutex_destroy(&state->psynch_lock);
+    free(state);
+}
+
+int kernel_darwin_thread_attach(KernelTask *task, const DarwinAbiThread *from) {
+    if (!task->personality_thread) task->personality_thread = calloc(1, sizeof(DarwinAbiThread));
+    DarwinAbiThread *thread = kernel_darwin_thread(task);
+    if (!thread) return -LINUX_ENOMEM;
+    if (from) *thread = *from;
+    else memset(thread, 0, sizeof(*thread));
+    task->cred_override = thread->has_thread_ids ? &thread->thread_cred : NULL;
+    return 0;
+}
+
+// The calling thread's Darwin state when it is one of `process`'s, or what the relay calls core as.
+static DarwinAbiThread *darwin_current_thread(const KernelProcess *process) {
+    return kernel_current && kernel_current->process == process ? kernel_darwin_thread(kernel_current) : NULL;
 }
 
 void kernel_darwin_abi_lock(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     darwin_abi_lock_ensure(state);
     kernel_mutex_lock(&state->abi_lock);
-    if (kernel_current && kernel_current->process == process) kernel_current->darwin.abi_lock_held = 1;
+    DarwinAbiThread *self = darwin_current_thread(process);
+    if (self) self->abi_lock_held = 1;
 }
 
 static inline void darwin_abi_unlock_raw(KernelProcess *process, DarwinAbiState *state) {
@@ -967,15 +1031,16 @@ static inline void darwin_abi_unlock_raw(KernelProcess *process, DarwinAbiState 
 }
 
 void kernel_darwin_abi_unlock(KernelProcess *process) {
-    DarwinAbiState *state = &process->darwin;
-    if (kernel_current && kernel_current->process == process) kernel_current->darwin.abi_lock_held = 0;
+    DarwinAbiState *state = kernel_darwin_state(process);
+    DarwinAbiThread *self = darwin_current_thread(process);
+    if (self) self->abi_lock_held = 0;
     if (state->abi_lock_ready) darwin_abi_unlock_raw(process, state);
 }
 
 void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
     if (task->record.log) record_step(task, REC_BLOCK, 0);
-    DarwinAbiState *state = &task->process->darwin;
-    if (task->darwin.abi_lock_held && state->abi_lock_ready) {
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    if (kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready) {
         darwin_abi_unlock_raw(task->process, state);
     }
     if (darwin && darwin->unlock_before_wait) darwin->unlock_before_wait();
@@ -984,17 +1049,17 @@ void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
 void kernel_darwin_wait_lock(KernelTask *task, const DarwinHost *darwin) {
     if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
     if (task->record.log) record_step(task, REC_UNBLOCK, 0);
-    DarwinAbiState *state = &task->process->darwin;
-    if (task->darwin.abi_lock_held && state->abi_lock_ready) {
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    if (kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready) {
         kernel_mutex_lock(&state->abi_lock);
     }
 }
 
 GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSyscall *call) {
-    DarwinAbiState *state = &task->process->darwin;
-    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
     if (relock) {
-        task->darwin.abi_lock_held = 0;
+        kernel_darwin_thread(task)->abi_lock_held = 0;
         darwin_abi_unlock_raw(task->process, state);
     }
     void *saved_regs = task->regs;
@@ -1006,7 +1071,7 @@ GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSysc
     if (relock) {
         darwin_abi_lock_ensure(state);
         kernel_mutex_lock(&state->abi_lock);
-        task->darwin.abi_lock_held = 1;
+        kernel_darwin_thread(task)->abi_lock_held = 1;
     }
     return r;
 }
@@ -1046,7 +1111,7 @@ static int darwin_syscall_needs_abi_lock(int64_t number) {
 
 static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *host, int fd, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
-    if (!task->process->darwin.executable_signer_verified)
+    if (!kernel_darwin_state(task->process)->executable_signer_verified)
         return host->validate_library ? host->validate_library(memory, fd, address) : -LINUX_ENOSYS;
 
     // fchecklv_t begins with the file offset of the Mach-O image selected by dyld.
@@ -1062,7 +1127,7 @@ static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *hos
         result = kernel_file_load(file, &bytes);
         if (!result) {
             DarwinCodesignResult verified;
-            const uint8_t *signer = task->process->darwin.executable_signer;
+            const uint8_t *signer = kernel_darwin_state(task->process)->executable_signer;
             if (!darwin_codesign_verify_arm64_at(bytes.data, bytes.size, offset, &verified) ||
                 memcmp(verified.signer, signer, sizeof(verified.signer)))
                 result = -LINUX_EACCES;
@@ -1083,7 +1148,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
     const GuestMemory *memory = task->process->memory;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     GuestSyscall call = {0};
     memcpy(call.args, args, sizeof(call.args));
     GuestSyscallResult result = {.value = -LINUX_ENOSYS};
@@ -1091,7 +1156,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     if (second_result && number >= 0 && (uint64_t)number < UINT64_C(0x80000000)) *second_result = 0;
     // Do not commit a thread-only identity to the whole process or lose it
     // across a program replacement. These transitions require reverting first.
-    if (task->darwin.has_thread_ids) {
+    if (kernel_darwin_thread(task)->has_thread_ids) {
         switch (number) {
         case 23: case 80: case 126: case 127: case 181: case 182: case 183: case 243:
             result.value = -LINUX_EPERM;
@@ -1110,7 +1175,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     if (locked || psynch_locked) darwin_abi_lock_ensure(state);
     if (locked) {
         kernel_mutex_lock(&state->abi_lock);
-        task->darwin.abi_lock_held = 1;
+        kernel_darwin_thread(task)->abi_lock_held = 1;
     }
     if (psynch_locked) kernel_mutex_lock(&state->psynch_lock);
     switch (number) {
@@ -1129,11 +1194,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case -24: result.value = darwin_port_construct(task, call.args); break;
     case -25:
         result.value = darwin_port_destruct(state, darwin, args);
-        if (!result.value && args[1] == task->darwin.special_reply_port) task->darwin.special_reply_port = 0;
+        if (!result.value && args[1] == kernel_darwin_thread(task)->special_reply_port) kernel_darwin_thread(task)->special_reply_port = 0;
         break;
     case -26: result.value = darwin_receive_port(state, 0, 5, 0); break;
     case -27: {
-        uint32_t name = task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
+        uint32_t name = kernel_darwin_thread(task)->self_port ? kernel_darwin_thread(task)->self_port : DARWIN_THREAD_SELF;
         DarwinPort *port = darwin_thread_right(state, name);
         if (port && port->send_refs < UINT16_MAX) ++port->send_refs;
         result.value = port ? name : DARWIN_MACH_PORT_NULL;
@@ -1151,8 +1216,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case -19:
         result.value = darwin_iokit_port_mod_refs(task, darwin, call.args);
-        if (!result.value && args[1] == task->darwin.special_reply_port && args[2] == 1)
-            task->darwin.special_reply_port = 0;
+        if (!result.value && args[1] == kernel_darwin_thread(task)->special_reply_port && args[2] == 1)
+            kernel_darwin_thread(task)->special_reply_port = 0;
         break;
     case -33: case -36: case -38:
         result.value = darwin_semaphore_trap(darwin, state, number, args);
@@ -1232,9 +1297,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case -50:
-        if (!kernel_darwin_receive_port(state, task->darwin.special_reply_port))
-            task->darwin.special_reply_port = darwin_receive_port(state, 0, 1, 0);
-        result.value = task->darwin.special_reply_port;
+        if (!kernel_darwin_receive_port(state, kernel_darwin_thread(task)->special_reply_port))
+            kernel_darwin_thread(task)->special_reply_port = darwin_receive_port(state, 0, 1, 0);
+        result.value = kernel_darwin_thread(task)->special_reply_port;
         break;
     case -59: // swtch_pri
     case -60: // swtch
@@ -1994,12 +2059,12 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 332: { // __pthread_markcancel(int thread_port)
         uint32_t port_name = (uint32_t)args[0];
-        if (!port_name || port_name == DARWIN_THREAD_SELF || port_name == task->darwin.self_port) {
-            task->darwin.cancel_state |= 1u;
+        if (!port_name || port_name == DARWIN_THREAD_SELF || port_name == kernel_darwin_thread(task)->self_port) {
+            kernel_darwin_thread(task)->cancel_state |= 1u;
         } else {
             for (KernelTask *t = task->process->tasks; t; t = t->next_task) {
-                if (t->darwin.self_port == port_name) {
-                    t->darwin.cancel_state |= 1u;
+                if (kernel_darwin_thread(t)->self_port == port_name) {
+                    kernel_darwin_thread(t)->cancel_state |= 1u;
                     break;
                 }
             }
@@ -2010,17 +2075,17 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 333: { // __pthread_canceled(int action)
         int action = (int)args[0];
         if (action == 0) { // check canceled
-            result.value = ((task->darwin.cancel_state & 1u) && !(task->darwin.cancel_state & 2u))
+            result.value = ((kernel_darwin_thread(task)->cancel_state & 1u) && !(kernel_darwin_thread(task)->cancel_state & 2u))
                                ? 0 : -LINUX_EINVAL;
         } else if (action == 1) { // ENABLE
-            task->darwin.cancel_state &= ~2u;
+            kernel_darwin_thread(task)->cancel_state &= ~2u;
             result.value = 0;
         } else if (action == 2) { // DISABLE
-            task->darwin.cancel_state |= 2u;
+            kernel_darwin_thread(task)->cancel_state |= 2u;
             result.value = 0;
         } else if (action == 3) { // DISABLE and check
-            int was = (task->darwin.cancel_state & 1u) != 0;
-            task->darwin.cancel_state |= 2u;
+            int was = (kernel_darwin_thread(task)->cancel_state & 1u) != 0;
+            kernel_darwin_thread(task)->cancel_state |= 2u;
             result.value = was ? 0 : -LINUX_EINVAL;
         } else {
             result.value = -LINUX_EINVAL;
@@ -2205,7 +2270,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                 DarwinAuditInfo info = darwin_audit_info(task);
                 info.session = ap->watch_pid;
                 darwin_audit_sync_initial_flag(&info);
-                task->process->darwin_audit = info;
+                kernel_darwin_state(task->process)->audit = info;
                 result.value = info.session;
             }
         }
@@ -2231,7 +2296,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 361: { // bsdthread_terminate
-        DarwinAbiThread *thread = &task->darwin;
+        DarwinAbiThread *thread = kernel_darwin_thread(task);
         result.value = -LINUX_EINVAL;
         if (args[2] && args[2] != thread->self_port && args[2] != DARWIN_THREAD_SELF) break;
         // dispatch_main may exit the initial pthread while its workqueue keeps the process alive.
@@ -2424,22 +2489,22 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
     }
     {
-        uint32_t pos = task->darwin.trace_ring_pos++;
-        int64_t enter_ns = task->darwin.trace_enter_ns;
+        uint32_t pos = kernel_darwin_thread(task)->trace_ring_pos++;
+        int64_t enter_ns = kernel_darwin_thread(task)->trace_enter_ns;
         int64_t now_ns = enter_ns ? kernel_clock_monotonic_ns() : 0;
-        task->darwin.trace_ring[pos & (DARWIN_TRACE_RING - 1)] = (DarwinTraceEntry){
+        kernel_darwin_thread(task)->trace_ring[pos & (DARWIN_TRACE_RING - 1)] = (DarwinTraceEntry){
             .number = number,
             .ret = result.value,
             .enter_ns = enter_ns,
             .dur_ns = enter_ns && now_ns >= enter_ns ? now_ns - enter_ns : 0,
             .arg0 = args[0],
             .arg1 = args[1],
-            .pc = task->darwin.trace_pc,
+            .pc = kernel_darwin_thread(task)->trace_pc,
         };
     }
     if (psynch_locked) kernel_mutex_unlock(&state->psynch_lock);
     if (locked) {
-        task->darwin.abi_lock_held = 0;
+        kernel_darwin_thread(task)->abi_lock_held = 0;
         darwin_abi_unlock_raw(task->process, state);
     }
     return result;
@@ -2527,9 +2592,9 @@ static void darwin_restore_registered(DarwinAbiState *state, KernelChannels *cha
     // When reused_page0 is provided, zero and reuse page 0 so up to 3 inherited ports import
     // without touching host malloc.
     kernel_darwin_surface_forget(state, 0);
-    // An unoptimized aggregate assignment puts a second, >1 MiB ABI
-    // state on the fork child's stack. Reset the existing storage in place.
-    memset(state, 0, sizeof(*state));
+    // Zeroed where it lies: an aggregate assignment may put a second one, over a megabyte, on the
+    // fork child's stack.
+    memset(state, 0, offsetof(DarwinAbiState, process));
     state->channels = channels;
     if (reused_page0) {
         memset(reused_page0, 0, DARWIN_PORT_PAGE * sizeof(*reused_page0));
@@ -2567,7 +2632,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->scratch_count = 0;
     state->pkt_pool = NULL;
     state->pkt_pool_count = 0;
-    if (kernel_current) kernel_current->darwin.wait_blocker = NULL;
+    if (kernel_current && kernel_darwin_thread(kernel_current)) kernel_darwin_thread(kernel_current)->wait_blocker = NULL;
     state->cfprefsd = NULL;
     state->pasteboard = NULL;
     state->trustd = NULL;
@@ -2591,7 +2656,9 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->psynch_lock_ready = 1;
 }
 
-void kernel_darwin_thread_forked(DarwinAbiThread *thread) {
+void kernel_darwin_thread_forked(KernelTask *task) {
+    DarwinAbiThread *thread = kernel_darwin_thread(task);
+    task->cred_override = NULL;
     // XNU's fork_create_child: no inherited workqueue or workloop binding, thread port (so that
     // thread_self_trap yields DARWIN_THREAD_SELF), special reply port, voucher or credentials.
     thread->stack_bottom = 0;
@@ -2613,8 +2680,9 @@ void kernel_darwin_thread_forked(DarwinAbiThread *thread) {
     thread->kevent_fault_pos = 0;
 }
 
-void kernel_darwin_relay_task(KernelTask *holder, KernelProcess *process) {
-    *holder = (KernelTask){.process = process, .darwin.abi_lock_held = 1};
+void kernel_darwin_relay_task(KernelTask *holder, DarwinAbiThread *thread, KernelProcess *process) {
+    *thread = (DarwinAbiThread){.abi_lock_held = 1};
+    *holder = (KernelTask){.process = process, .personality_thread = thread};
     holder->work = &holder->own_work;
     for (KernelTask *t = process->tasks; t; t = t->next_task) {
         if (!t->has_cred) continue;
@@ -2626,9 +2694,9 @@ void kernel_darwin_relay_task(KernelTask *holder, KernelProcess *process) {
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
-    enum DarwinPlatformCode old = process->darwin.platform_code;
+    enum DarwinPlatformCode old = kernel_darwin_state(process)->platform_code;
     if (old == code) return;
-    process->darwin.platform_code = code;
+    kernel_darwin_state(process)->platform_code = code;
     if (old == DARWIN_PLATFORM_CODE_VERIFIED || code == DARWIN_PLATFORM_CODE_VERIFIED)
         kernel_ptable_set_darwin_platform(kernel_cred_table(process), process->pid,
                                           code == DARWIN_PLATFORM_CODE_VERIFIED);
@@ -2670,7 +2738,7 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
     }
     if (state->channel_notify_armed || state->channel_writable_armed) {
         Instance *inst = state->memory_instance;
-        if (!inst && kernel_current && kernel_current->process && &kernel_current->process->darwin == state)
+        if (!inst && kernel_current && kernel_current->process && kernel_darwin_state(kernel_current->process) == state)
             inst = kernel_current->process->instance;
         if (inst && inst->wake && inst->events) {
             kernel_wake_disarm(inst->wake, &inst->events->channel_notify);
@@ -2696,9 +2764,10 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
 // A sibling in kevent64 may still be walking port_pages, and Mach waiters can retain
 // pointers into those pages across a sleep. Never destroy their mutex or reopen it.
 void kernel_darwin_worker_exit(KernelProcess *process, const DarwinHost *darwin) {
-    DarwinAbiState *state = &process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(process);
     darwin_abi_lock_ensure(state);
-    if (!kernel_current || kernel_current->process != process || !kernel_current->darwin.abi_lock_held) {
+    const DarwinAbiThread *self = darwin_current_thread(process);
+    if (!self || !self->abi_lock_held) {
         if (!kernel_mutex_trylock(&state->abi_lock)) {
             // A fatal signal can arrive with SIGNAL held. An ABI owner may need it to finish.
             kernel_block_begin_current();

@@ -25,11 +25,11 @@ static uint16_t darwin_snapshot_iokit_tag(uint16_t object) {
 
 void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *process) {
     if (!out || !process) return;
-    const DarwinAbiState *st = &process->darwin;
+    const DarwinAbiState *st = kernel_darwin_state(process);
     // Version 2 stores only the process identity. Never restore a restricted
     // worker with the process's potentially more privileged credentials.
     for (const KernelTask *t = process->tasks; t; t = t->next_task) {
-        if (t->darwin.has_thread_ids) {
+        if (t->cred_override) {
             if (!out->error) out->error = -LINUX_ENOTSUP;
             return;
         }
@@ -174,15 +174,15 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_put_u32(out, tcount);
     for (const KernelTask *t = process->tasks; t; t = t->next_task) {
         snapshot_put_u32(out, (uint32_t)t->tid);
-        snapshot_put_u64(out, t->darwin.stack_bottom);
-        snapshot_put_u64(out, t->darwin.pthread);
-        snapshot_put_u64(out, t->darwin.workloop);
-        snapshot_put_u32(out, t->darwin.self_port);
-        snapshot_put_u32(out, t->darwin.special_reply_port);
-        snapshot_put_u32(out, t->darwin.priority);
-        snapshot_put_u32(out, t->darwin.voucher);
-        snapshot_put_u32(out, t->darwin.restart_pending);
-        snapshot_put_u32(out, t->darwin.event_manager);
+        snapshot_put_u64(out, kernel_darwin_thread(t)->stack_bottom);
+        snapshot_put_u64(out, kernel_darwin_thread(t)->pthread);
+        snapshot_put_u64(out, kernel_darwin_thread(t)->workloop);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->self_port);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->special_reply_port);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->priority);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->voucher);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->restart_pending);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->event_manager);
     }
     snapshot_end(out);
 }
@@ -190,8 +190,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
 int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelProcess *process,
                                    KernelTask *const *tasks, size_t task_count) {
     if (!in || !process) return 0;
-    DarwinAbiState *st = &process->darwin;
-    kernel_darwin_abi_init(process);
+    if (kernel_darwin_attach(process)) return -LINUX_ENOMEM;
+    DarwinAbiState *st = kernel_darwin_state(process);
     if (!st->channels && process->instance) st->channels = process->instance->channels;
     st->shared_cache_base = snapshot_get_u64(in);
     st->platform_code = (enum DarwinPlatformCode)snapshot_get_u32(in);
@@ -378,15 +378,17 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
             }
         }
         if (matched) {
-            matched->darwin.stack_bottom = sb;
-            matched->darwin.pthread = pt;
-            matched->darwin.workloop = wl;
-            matched->darwin.self_port = sp;
-            matched->darwin.special_reply_port = srp;
-            matched->darwin.priority = prio;
-            matched->darwin.voucher = vch;
-            matched->darwin.restart_pending = rp;
-            matched->darwin.event_manager = em;
+            if (kernel_darwin_thread_attach(matched, NULL)) return -LINUX_ENOMEM;
+            DarwinAbiThread *thread = kernel_darwin_thread(matched);
+            thread->stack_bottom = sb;
+            thread->pthread = pt;
+            thread->workloop = wl;
+            thread->self_port = sp;
+            thread->special_reply_port = srp;
+            thread->priority = prio;
+            thread->voucher = vch;
+            thread->restart_pending = rp;
+            thread->event_manager = em;
         }
     }
     st->mach_poll_dirty = 1;

@@ -3,6 +3,8 @@
 #include "core/linux_errno.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/darwin_workqueue.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -45,10 +47,10 @@ static void check_snapshot(KernelProcess *process, unsigned version) {
     if (!copy) return;
     CHECK_EQ(kernel_darwin_snapshot_restore(&payload, version, copy, NULL, 0), 0);
     CHECK_EQ(payload.position, payload.size);
-    CHECK_EQ(copy->darwin.debug_control_channel, process->darwin.debug_control_channel);
-    CHECK_EQ(memcmp(copy->darwin.workqueue.pending, process->darwin.workqueue.pending,
-                    sizeof(copy->darwin.workqueue.pending)), 0);
-    kernel_mutex_destroy(&copy->darwin.abi_lock);
+    CHECK_EQ(kernel_darwin_state(copy)->debug_control_channel, kernel_darwin_state(process)->debug_control_channel);
+    CHECK_EQ(memcmp(kernel_darwin_state(copy)->workqueue.pending, kernel_darwin_state(process)->workqueue.pending,
+                    sizeof(kernel_darwin_state(copy)->workqueue.pending)), 0);
+    kernel_darwin_detach(copy);
     free(copy);
 }
 
@@ -66,14 +68,14 @@ static void check_pools(KernelTask *task) {
     const DarwinHost host = {.thread_start = unexpected_spawn, .unlock_before_wait = no_wait,
                              .lock_after_wait = no_wait};
     DarwinThreadStart start;
-    DarwinWorkqueue *queue = &task->process->darwin.workqueue;
+    DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;
     // At the worker limit all requests must survive until a worker returns.
     queue->opened = 1;
     queue->workers = 64;
     check_snapshot(task->process, 4);
-    task->process->darwin.debug_control_channel = 5;
+    kernel_darwin_state(task->process)->debug_control_channel = 5;
     check_snapshot(task->process, 4);
-    task->process->darwin.debug_control_channel = 0;
+    kernel_darwin_state(task->process)->debug_control_channel = 0;
     uint64_t request[8] = {COOPERATIVE, 0, 2, 0x800};
     CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), -LINUX_ENOTSUP);
     request[2] = 1;
@@ -119,9 +121,10 @@ int main(void) {
     process->memory = &memory;
     process->tasks = task;
     task->process = process;
-    task->darwin.stack_bottom = base;
-    task->darwin.pthread = base + sizeof(stack);
-    DarwinWorkqueue *queue = &process->darwin.workqueue;
+    CHECK(!kernel_darwin_attach(process) && !kernel_darwin_thread_attach(task, NULL));
+    kernel_darwin_thread(task)->stack_bottom = base;
+    kernel_darwin_thread(task)->pthread = base + sizeof(stack);
+    DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
     queue->pthread_size = 256;
     check_pools(task);
     const DarwinHost host = {.unlock_before_wait = no_wait, .lock_after_wait = no_wait};
@@ -139,7 +142,7 @@ int main(void) {
     stack[0] = role | enqueued | 0x17c;
     queue->pending[0][4] = 1;
     CHECK_EQ(kernel_darwin_workqueue(task, &host, WORKQ_KERNRETURN, args, &start), 0);
-    CHECK_EQ(task->darwin.workloop, 0);
+    CHECK_EQ(kernel_darwin_thread(task)->workloop, 0);
     CHECK_EQ(request->pending, 1);
     CHECK_EQ(queue->pending[0][4], 0);
 
@@ -147,7 +150,7 @@ int main(void) {
     stack[0] = role | enqueued | (UINT64_C(4) << 32);
     queue->pending[0][4] = 1;
     CHECK_EQ(kernel_darwin_workqueue(task, &host, WORKQ_KERNRETURN, args, &start), 0);
-    CHECK_EQ(task->darwin.workloop, base);
+    CHECK_EQ(kernel_darwin_thread(task)->workloop, base);
     CHECK_EQ(request->pending, 0);
 
     // A role change invalidates the next request even while the enqueue bit stays set.
@@ -156,7 +159,7 @@ int main(void) {
     kernel_darwin_workqueue_rebuild_index(queue);
     queue->pending[0][4] = 1;
     CHECK_EQ(kernel_darwin_workqueue(task, &host, WORKQ_KERNRETURN, args, &start), 0);
-    CHECK_EQ(task->darwin.workloop, 0);
+    CHECK_EQ(kernel_darwin_thread(task)->workloop, 0);
     CHECK_EQ(request->pending, 0);
     CHECK_EQ(queue->pending[0][4], 0);
 
@@ -177,6 +180,8 @@ int main(void) {
     CHECK_EQ(start.registers[5], 1);
     CHECK_EQ(kernel_signal_queue_take(&process->shared_pending, UINT64_MAX, NULL), SIGCHLD_LINUX);
     kernel_current = NULL;
+    kernel_task_release(task);
+    kernel_darwin_detach(process);
 
     kernel_rwlock_destroy(&process->locks.mm);
     kernel_rwlock_destroy(&process->locks.files);

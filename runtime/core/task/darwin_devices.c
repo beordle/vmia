@@ -1,5 +1,6 @@
 #include "core/task/darwin_devices.h"
 #include "core/instance/instance.h"
+#include "core/task/darwin_syscall.h"
 
 #include <stdatomic.h>
 #include <string.h>

@@ -801,8 +801,6 @@ static Esp32Process *make_process(void) {
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
-    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
-    // (core/task/task.h), more than a stack it may be built on holds.
     self->process.machine = GUEST_X86_64;
     self->process.abi = &guest_abi_x86_64;
     self->process.host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task);

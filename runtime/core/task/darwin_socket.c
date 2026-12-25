@@ -52,7 +52,7 @@ static void linux_sockaddr_to_darwin(uint8_t *buf, size_t len) {
 }
 
 static int64_t darwin_scratch_acquire(KernelTask *task) {
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     kernel_darwin_abi_lock(task->process);
     if (state->scratch_count) {
         uint64_t addr = state->scratch_pages[--state->scratch_count];
@@ -65,7 +65,7 @@ static int64_t darwin_scratch_acquire(KernelTask *task) {
 }
 
 static void darwin_scratch_release(KernelTask *task, uint64_t addr) {
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     kernel_darwin_abi_lock(task->process);
     if (state->scratch_count < 4u) {
         state->scratch_pages[state->scratch_count++] = addr;

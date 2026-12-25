@@ -581,8 +581,8 @@ static uint32_t ws_alloc_shmem_port(KernelTask *task, uint64_t size) {
             instance, KERNEL_OBJECT_DARWIN_MEMORY, handle, size, &key, &object);
     host_memory_close(handle);
     if (error) return 0;
-    uint32_t name = darwin_receive_port(&task->process->darwin, 0, 0, 0);
-    DarwinPort *port = darwin_port(&task->process->darwin, name);
+    uint32_t name = darwin_receive_port(kernel_darwin_state(task->process), 0, 0, 0);
+    DarwinPort *port = darwin_port(kernel_darwin_state(task->process), name);
     if (!port) return 0;
     port->kind = DARWIN_PORT_MEMORY_ENTRY;
     port->send_refs = 1;
@@ -690,7 +690,7 @@ static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
 int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
                             uint64_t receive_address, uint32_t local, uint32_t id,
                             uint32_t sent, uint32_t capacity) {
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
     unsigned char reply[128];
@@ -1255,7 +1255,7 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
                               uint32_t sent, uint32_t capacity) {
     (void)send_address;
     (void)sent;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
     unsigned char reply[160];
@@ -1421,7 +1421,7 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
 
 int darwin_windowserver_notify(KernelTask *task, uint64_t send_address,
                                uint32_t bits, uint32_t id, uint32_t sent) {
-    DarwinWindowServer *ws = ws_state(&task->process->darwin);
+    DarwinWindowServer *ws = ws_state(kernel_darwin_state(task->process));
     const GuestMemory *memory = task->process->memory;
     if (id == 0x7638 && sent >= 40) {
         // SLSSetWindowContext (30264): bind window ID to CARenderServer client ID.
@@ -1461,7 +1461,7 @@ int darwin_carenderserver_notify(KernelTask *task, uint32_t server_port,
                                  uint64_t send_address, uint32_t bits,
                                  uint32_t id, uint32_t sent) {
     (void)id;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinWindowServer *ws = ws_state(state);
     const GuestMemory *memory = task->process->memory;
     uint32_t target_wid = ws->active_wid;
@@ -1523,7 +1523,7 @@ int darwin_windowserver_has_event_port(DarwinAbiState *state) {
 
 void darwin_windowserver_poll_events(KernelTask *task, const DarwinHost *darwin) {
     if (!task || !task->process) return;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinWindowServer *ws = ws_state(state);
     if (!ws->event_port || ws->next_wid == 1000) return;
     DarwinVirtualEvent next_ev;

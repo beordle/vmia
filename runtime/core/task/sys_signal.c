@@ -13,6 +13,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/signalfd.h"
 #include "core/task/syscall_user_dispatch.h"
+#include "core/personality.h"
 #include "core/task/vfork.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
@@ -531,9 +532,8 @@ static int arrives(KernelProcess *process, uint64_t mask, int signal, int traced
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     if (signal < 1 || signal > 64) return 0;
-    void (*darwin_wq_sig)(KernelProcess *, int) =
-        __atomic_load_n(&process->darwin.workqueue_signal, __ATOMIC_ACQUIRE);
-    if (darwin_wq_sig) darwin_wq_sig(process, signal);
+    const KernelPersonality *personality = __atomic_load_n(&process->personality, __ATOMIC_ACQUIRE);
+    if (personality) personality->signal_posting(process, signal);
     if (task && to == HOST_SIGNAL_THREAD && task->process != process) {
         // For the thread as `process`'s while it runs a vfork child of it: the signal waits until
         // the thread is back (core/task/vfork.h), whatever its disposition, as Linux's parent thread

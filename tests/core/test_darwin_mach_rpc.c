@@ -4,6 +4,8 @@
 #include "abi/darwin/wire.h"
 #include "check.h"
 #include "core/linux_errno.h"
+#include "core/task/darwin_state.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <string.h>
@@ -28,7 +30,7 @@ static int64_t rpc(uint32_t port, uint32_t id, size_t body) {
                         (uint64_t)reply_port << 32, sizeof(message)};
     int64_t rc = kernel_darwin_syscall(kernel_current, &host, -47, args, NULL, NULL, NULL).value;
     CHECK_EQ(kernel_current->locks_held, 0);
-    CHECK(!kernel_current->darwin.abi_lock_held);
+    CHECK(!kernel_darwin_thread(kernel_current)->abi_lock_held);
     return rc;
 }
 
@@ -80,8 +82,8 @@ static void check_thread_suspend(KernelTask *task) {
     // A freeze does not wait for the resume: the call starts again after the thaw.
     atomic_store(&task->process->freezing, 1);
     CHECK_EQ(rpc(DARWIN_THREAD_SELF, 3605, 0), -LINUX_ERESTARTNOINTR);
-    CHECK_EQ(task->darwin.suspend_count, 0);
-    CHECK(!task->darwin.suspend_blocker);
+    CHECK_EQ(kernel_darwin_thread(task)->suspend_count, 0);
+    CHECK(!kernel_darwin_thread(task)->suspend_blocker);
     atomic_store(&task->process->freezing, 0);
 }
 
@@ -119,6 +121,7 @@ int main(void) {
     process.tasks = &task;
     kernel_locks_init(&process.locks);
     task.process = &process;
+    CHECK(!kernel_darwin_attach(&process) && !kernel_darwin_thread_attach(&task, NULL));
     kernel_current = &task;
     uint64_t allocate[8] = {DARWIN_TASK_SELF, 1, (uintptr_t)&message};
     CHECK_EQ(kernel_darwin_syscall(&task, &host, -16, allocate, NULL, NULL, NULL).value, 0);
@@ -135,9 +138,10 @@ int main(void) {
     CHECK_EQ(region_at((uintptr_t)&message + sizeof(message)), 0);
     check_access_modes();
 
-    kernel_darwin_reset(&process.darwin, &host, 0);
-    kernel_mutex_destroy(&process.darwin.abi_lock);
+    kernel_darwin_reset(kernel_darwin_state(&process), &host, 0);
     kernel_current = NULL;
+    kernel_task_release(&task);
+    kernel_darwin_detach(&process);
     kernel_rwlock_destroy(&process.locks.mm);
     kernel_rwlock_destroy(&process.locks.files);
     kernel_mutex_destroy(&process.locks.signals);

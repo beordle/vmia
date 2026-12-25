@@ -5,6 +5,7 @@
 // does not run: AArch64 and ARM ones on x86-64, ARM ones on AArch64 (refactor/58-aarch32.md).
 
 #include "core/instance/run_spec.h"
+#include "core/task/darwin_syscall.h"
 #include "host/linux/engine.h"
 #include "worker/cross_elf.h"
 

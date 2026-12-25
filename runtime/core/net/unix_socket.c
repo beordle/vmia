@@ -1855,8 +1855,8 @@ int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
                                          struct KernelSnapshotObject **shared_objects,
                                          SnapshotReader *in, int *out_fd) {
     if (!service || !service->instance || !service->files || !in || !out_fd) return -LINUX_EINVAL;
-    // The process the restore is for: nothing but the instance. On the heap, never the stack: a
-    // KernelProcess is over a megabyte (core/task/task.h).
+    // The process the restore is for: nothing but the instance. On the heap:
+    // it is 16 KB (core/task/task.h).
     KernelProcess *proc = calloc(1, sizeof(*proc));
     if (!proc) return -LINUX_ENOMEM;
     proc->instance = service->instance;

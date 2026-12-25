@@ -1463,8 +1463,7 @@ static const HostTask host_task = {
 static const Host host_system = {.thread = &windows_host_thread, .proc = &windows_host_proc, .mem = &host_mem,
                                  .task = &host_task, .events = &windows_fd_events};
 
-// Clears self->process and sets what makes it this worker's, in place: KernelProcess is over a
-// megabyte (core/task/task.h), never built as a value or returned by one on a stack.
+// Clears self->process and sets what makes it this worker's.
 static void process_record(WorkerProcess *self) {
     memset(&self->process, 0, sizeof(self->process));
     if (engine) { // the root is made before the engine is known (choose_engine)

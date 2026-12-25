@@ -1,3 +1,4 @@
+#include "core/personality.h"
 #include "core/task/sys_task.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
@@ -261,6 +262,12 @@ void kernel_task_release(KernelTask *task) {
     kernel_call_memory_release(task);
     kernel_isa_release(task);
     linux_syscall_stats_release(task);
+    // What its personality still holds for it goes with it, on the ways that never end the thread.
+    if (task->personality_thread && task->process && task->process->personality)
+        task->process->personality->thread_exit(task);
+    free(task->personality_thread);
+    task->personality_thread = NULL;
+    task->cred_override = NULL;
 }
 
 void kernel_task_link(KernelTask *task) {

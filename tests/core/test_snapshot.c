@@ -6,6 +6,7 @@
 #include "linux_errno.h"
 #include "core/snapshot/format.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/darwin_state.h"
 #include "core/task/seccomp.h"
 
 #include <stdlib.h>
@@ -282,19 +283,26 @@ static void check_seccomp_snapshot(void) {
 // after the writer header, even when only a dyld cache backing is present.
 static void check_missing_darwin_extension(void) {
     KernelProcess *process = calloc(1, sizeof(*process));
-    CHECK(process != NULL);
-    if (!process) return;
+    DarwinAbiState *state = calloc(1, sizeof(*state));
+    CHECK(process && state);
+    if (!process || !state) {
+        free(state);
+        free(process);
+        return;
+    }
+    process->personality_state = state;
     KernelSnapshotSave save = {.process = process};
     Stream stream = {0};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     size_t header_size = stream.size;
-    process->darwin.cache_backing_count = 1;
+    state->cache_backing_count = 1;
     CHECK_EQ(kernel_snapshot_save(&save, &writer), -LINUX_ENOTSUP);
     CHECK(strstr(save.message, "Darwin") != NULL);
     CHECK_EQ(stream.size, header_size);
     snapshot_writer_release(&writer);
     free(stream.data);
+    free(state);
     free(process);
 }
 

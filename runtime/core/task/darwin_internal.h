@@ -4,7 +4,7 @@
 // Internal interfaces shared across Darwin personality compilation units in core/task/
 // (darwin_syscall.c, darwin_iokit.c, darwin_socket.c, ...). Not part of the public kernel API.
 
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "core/instance/channel.h"
 #include "core/task/task.h"
 

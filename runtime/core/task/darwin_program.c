@@ -5,7 +5,7 @@
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 #include "core/linux_errno.h"
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "core/task/task.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
@@ -125,23 +125,27 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
                                    KernelProcessTable *ptable, KernelWake *wake,
                                    int start_client) {
     if (!process) return -LINUX_EINVAL;
-    if (is_macho && process->abi && process->abi != &process->darwin_abi) {
-        process->linux_abi = process->abi;
-        process->darwin_abi = *process->abi;
-        process->darwin_abi.signal_frame_push = kernel_darwin_signal_frame;
-        process->abi = &process->darwin_abi;
-    } else if (!is_macho && process->abi == &process->darwin_abi) {
-        process->abi = process->linux_abi;
+    int error = kernel_darwin_attach(process);
+    if (error) return error;
+    DarwinAbiState *state = kernel_darwin_state(process);
+    if (is_macho && process->abi && process->abi != &state->abi) {
+        state->linux_abi = process->abi;
+        state->abi = *process->abi;
+        state->abi.signal_frame_push = kernel_darwin_signal_frame;
+        process->abi = &state->abi;
+    } else if (!is_macho && process->abi == &state->abi) {
+        process->abi = state->linux_abi;
     }
-    kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
+    kernel_darwin_reset(state, darwin, is_macho ? 1 : 0);
     if (main_task) {
-        struct KernelThreadBlocker *saved_blocker = main_task->darwin.wait_blocker;
-        memset(&main_task->darwin, 0, sizeof(main_task->darwin));
-        main_task->darwin.wait_blocker = saved_blocker;
+        const DarwinAbiThread *old = kernel_darwin_thread(main_task);
+        const DarwinAbiThread fresh = {.wait_blocker = old ? old->wait_blocker : NULL};
+        error = kernel_darwin_thread_attach(main_task, &fresh);
+        if (error) return error;
     }
-    process->darwin.active = is_macho ? 1u : 0u;
+    state->active = is_macho ? 1u : 0u;
     if (!is_macho) return 0;
-    if (envp && envc) kernel_darwin_set_env_meta(&process->darwin, envp, envc);
+    if (envp && envc) kernel_darwin_set_env_meta(state, envp, envc);
     if (start_client && process->pid == 1 && ptable && ptable->records &&
         !(ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
         int dpid = kernel_ptable_darwin_start_client(ptable);

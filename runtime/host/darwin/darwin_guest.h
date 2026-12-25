@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include "../../core/guest.h"
 #include "core/task/inprocess.h"
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
 #include "core/event/futex.h"
@@ -204,6 +204,10 @@ void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
 void darwin_guest_process_set_engine(KernelProcess *process, const DarwinGuestEngine *engine,
                                      const DarwinSignalEngine *signals);
 void darwin_guest_set_engine(const DarwinGuestEngine *engine);
+
+// The thread goes on as `previous`, this host thread's, which it detaches: its task is `thread`'s
+// from here on (then darwin_guest_thread_attach).
+void darwin_guest_thread_take_over(DarwinGuestThread *thread, DarwinGuestThread *previous);
 
 // `thread` (its task and tid set) is one of its process's, run by host thread `host`, from now
 // until it is detached. Attach with the creator's clone holding the process's ALL locks, detach with

@@ -124,9 +124,9 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
     }
     if (error) return error;
     if (request->disclaim_responsibility) kernel_ptable_darwin_responsibility_on_exec(table, task->process->pid, 1);
-    if (request->set_bootstrap) task->process->darwin.bootstrap = request->bootstrap;
+    if (request->set_bootstrap) kernel_darwin_state(task->process)->bootstrap = request->bootstrap;
     if (request->set_registered) {
-        DarwinAbiState *dstate = &task->process->darwin;
+        DarwinAbiState *dstate = kernel_darwin_state(task->process);
         for (size_t i = 0; i < 3; ++i) {
             uint32_t prev = dstate->registered_ports[i];
             dstate->registered_ports[i] = 0;
@@ -152,7 +152,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         DarwinAuditInfo info = darwin_audit_info(task);
         info.session = request->audit_session;
         darwin_audit_sync_initial_flag(&info);
-        task->process->darwin_audit = info;
+        kernel_darwin_state(task->process)->audit = info;
     }
     if (request->flags & 0x0400 /* POSIX_SPAWN_SETSID */) {
         GuestSyscall sid = {.number = 157};
@@ -206,7 +206,7 @@ static int darwin_spawn_ports(KernelTask *task, uint64_t address, uint64_t size,
     DarwinSpawnPortAction actions[DARWIN_SPAWN_PORT_ACTION_MAX];
     if (header.count && guest_copy_in(memory, address + sizeof(header), actions, header.count * sizeof(actions[0])))
         return -LINUX_EFAULT;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     for (uint32_t i = 0; i < header.count; ++i) {
         const DarwinSpawnPortAction *action = &actions[i];
         uint32_t name = action->name;
@@ -261,7 +261,7 @@ static void darwin_spawn_attach_watchports(KernelTask *task, int32_t child, cons
     KernelPidRecord record;
     if (!pid || kernel_ptable_get(table, pid, &record) || record.state == KERNEL_PID_ZOMBIE ||
         record.kind != KERNEL_PID_PROCESS || record.parent != task->process->pid) return;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     kernel_darwin_abi_lock(task->process);
     for (uint32_t i = 0; i < count; ++i) {
         DarwinPort *port = kernel_darwin_receive_port(state, names[i]);
@@ -551,7 +551,7 @@ static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
     uint32_t kind = 0;
     if (!strcmp(label, "folders")) {
         if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 ||
-            !task->process->darwin.storage_folders) return -LINUX_EPERM;
+            !kernel_darwin_state(task->process)->storage_folders) return -LINUX_EPERM;
         kind = KERNEL_STORAGE_LABEL_FOLDERS;
     } else if (*label) {
         if (strchr(label, '/')) return -LINUX_EINVAL;
@@ -562,7 +562,7 @@ static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
     DarwinStorageRequest scope = {.task = task, .label = label};
     error = kernel_files_set_dir_attribute(task->process->files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL, kind,
                                            label, darwin_check_storage_scope, &scope);
-    if (!error) task->process->darwin.pending_vault = scope.pending;
+    if (!error) kernel_darwin_state(task->process)->pending_vault = scope.pending;
     return error;
 }
 
@@ -694,7 +694,7 @@ static int darwin_sandbox_reference_retain(KernelTask *task, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     struct { uint64_t pid, version, output; } request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     uint64_t handle = DARWIN_SANDBOX_DENIED_REFERENCE;
     DarwinSandboxReference *reference = NULL;
     if (request.pid && request.pid <= INT32_MAX && request.version && request.version <= INT32_MAX &&
@@ -744,7 +744,7 @@ static int darwin_sandbox_reference_release(KernelTask *task, uint64_t address) 
     uint64_t handle;
     if (guest_copy_in(task->process->memory, address, &handle, sizeof(handle))) return -LINUX_EFAULT;
     if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 0;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinSandboxReference **slot = darwin_sandbox_reference_slot(state, handle);
     if (!*slot) return -LINUX_ESRCH;
     DarwinSandboxReference *reference = *slot;
@@ -759,7 +759,7 @@ static int darwin_sandbox_reference_check(KernelTask *task, uint64_t handle, uns
                                            unsigned filter, const char *argument, const char *mount_path) {
     if (!darwin_sandbox_reference_authorized(task)) return -LINUX_EPERM;
     if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 1;
-    const DarwinSandboxReference *reference = *darwin_sandbox_reference_slot(&task->process->darwin, handle);
+    const DarwinSandboxReference *reference = *darwin_sandbox_reference_slot(kernel_darwin_state(task->process), handle);
     if (!reference) return -LINUX_ESRCH;
     int result = darwin_sandbox_query_decision(reference->bytes, reference->size,
         reference->platform ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN, operation, filter,
@@ -1255,8 +1255,8 @@ int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]) {
     int fd = (int)args[0];
     uint64_t out_addr = args[1];
     if (!out_addr) return -LINUX_EFAULT;
-    DarwinAbiState *state = &task->process->darwin;
-    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
     if (relock) kernel_darwin_abi_unlock(task->process);
 
     GuestFileDescription *desc = guest_fd_acquire(task->process->files->table, fd);
@@ -1367,14 +1367,14 @@ int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]) {
 int64_t darwin_fileport_makefd(KernelTask *task, const uint64_t args[8]) {
     Instance *instance = task->process->instance;
     if (!instance || !instance->objects || !task->process->files) return -LINUX_EOPNOTSUPP;
-    DarwinAbiState *state = &task->process->darwin;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinPort *port = darwin_port(state, (uint32_t)args[0]);
     if (!port || port->kind != DARWIN_PORT_FILEPORT || !port->send_refs) return -LINUX_EINVAL;
     KernelObjectKey key;
     if (kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_DARWIN_FILEPORT)
         return -LINUX_EINVAL;
 
-    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
+    int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
     if (relock) kernel_darwin_abi_unlock(task->process);
 
     uint32_t subkind = (uint32_t)key.key[1];

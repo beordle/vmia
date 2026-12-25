@@ -5,7 +5,7 @@
 #include "core/snapshot/format.h"
 #include "core/snapshot/preflight.h"
 #include "core/snapshot/lazy.h"
-#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_state.h"
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
@@ -585,8 +585,9 @@ static const DarwinCacheBacking *find_darwin_cache_piece(const KernelProcess *pr
     }
     int want_writable = (region.permissions & GUEST_WRITE) ? 1 : 0;
     uint64_t next_start = reg_end;
-    for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
-        const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
+    uint32_t count;
+    const DarwinCacheBacking *b = kernel_darwin_cache_backings(process, &count);
+    for (const DarwinCacheBacking *end = b + count; b < end; ++b) {
         if (b->path[0] != '/' || !b->size || (int)b->writable != want_writable) continue;
         uint64_t b_end = b->guest_start + b->size;
         if (cur >= b->guest_start && cur < b_end) {
@@ -604,11 +605,12 @@ static const DarwinCacheBacking *find_darwin_cache_piece(const KernelProcess *pr
 }
 
 static int darwin_region_overlaps_cache(const KernelProcess *process, GuestRegion region) {
-    if (!process || !process->darwin.cache_backing_count) return 0;
+    uint32_t count = 0;
+    const DarwinCacheBacking *b = process ? kernel_darwin_cache_backings(process, &count) : NULL;
+    if (!count) return 0;
     int want_writable = (region.permissions & GUEST_WRITE) ? 1 : 0;
     uint64_t reg_start = region.start.value, reg_end = reg_start + region.size;
-    for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
-        const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
+    for (const DarwinCacheBacking *end = b + count; b < end; ++b) {
         if (b->path[0] == '/' && b->size && (int)b->writable == want_writable &&
             b->guest_start < reg_end && b->guest_start + b->size > reg_start)
             return 1;
@@ -1313,9 +1315,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
         plan->tier_save.heat = &plan->default_policy;
     }
     const GuestMemory *memory = save->memory->memory;
-    bool darwin_proc = save->process &&
-                       (save->process->darwin.channels || save->process->darwin.shared_cache_base ||
-                        save->process->darwin.port_slots);
+    bool darwin_proc = save->process && kernel_darwin_in_use(save->process);
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
         GuestRegion region = stack ? memory->stack : *guest_region_at(memory, i);
@@ -2131,9 +2131,7 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     int by_object = of_tmpfs || kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
     int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
                           : put_path_file(save, out, file);
-    bool darwin_proc = save->process &&
-                       (save->process->darwin.channels || save->process->darwin.shared_cache_base ||
-                        save->process->darwin.port_slots);
+    bool darwin_proc = save->process && kernel_darwin_in_use(save->process);
     if (error == -LINUX_ENOENT && !save->message[0]) { // no mount names it
         out->used = start;
         if (file->ops && file->ops->snapshot) {
@@ -2280,9 +2278,10 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
 int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     save->message[0] = 0;
     KernelProcess *process = save->process;
-    bool darwin_state = process->darwin.shared_cache_base || process->darwin.port_slots ||
-                        process->darwin.workqueue.opened;
-    if (!save->darwin && (darwin_state || process->darwin.cache_backing_count || process->darwin.channels))
+    const DarwinAbiState *darwin = kernel_darwin_state(process);
+    KernelChannels *channels = darwin ? darwin->channels : NULL;
+    bool darwin_state = darwin && (darwin->shared_cache_base || darwin->port_slots || darwin->workqueue.opened);
+    if (!save->darwin && (darwin_state || channels || (darwin && darwin->cache_backing_count)))
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save Darwin state");
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
@@ -2351,8 +2350,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
-    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->darwin.channels)
-        kernel_channels_snapshot_save(out, process->darwin.channels);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && channels) kernel_channels_snapshot_save(out, channels);
     if (!error && darwin_state) save->darwin->save(out, process);
     if (!error && save->extra_save) {
         error = save->extra_save(save->host, out);
@@ -2792,8 +2790,8 @@ static int restore_ro_file_region(KernelSnapshotRestore *restore, RestoreState *
     guest_file_release(description);
     if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
     if (error) return FAIL(restore, error, "cannot map %s back at 0x%llx", path, (unsigned long long)region.start.value);
-    if (restore->process && restore->process->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
-        DarwinCacheBacking *b = &restore->process->darwin.cache_backings[restore->process->darwin.cache_backing_count++];
+    DarwinCacheBacking *b = restore->process ? kernel_darwin_cache_backing_new(restore->process) : NULL;
+    if (b) {
         b->guest_start = region.start.value;
         b->size = region.size;
         b->file_offset = file_offset;
@@ -2881,8 +2879,8 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
         error = space->host->protect(space, region.start.value, region.size, mm_host_access(region.permissions));
     if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
     if (error) return FAIL(restore, error, "cannot rebase %s at 0x%llx", path, (unsigned long long)region.start.value);
-    if (restore->process && restore->process->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
-        DarwinCacheBacking *b = &restore->process->darwin.cache_backings[restore->process->darwin.cache_backing_count++];
+    DarwinCacheBacking *b = restore->process ? kernel_darwin_cache_backing_new(restore->process) : NULL;
+    if (b) {
         memset(b, 0, sizeof(*b));
         b->guest_start = region.start.value;
         b->size = region.size;
@@ -4348,9 +4346,8 @@ static int restore_darwin_channels(KernelSnapshotRestore *restore, RestoreState 
     (void)state;
     if (version != 2) return -LINUX_ENOTSUP;
     if (!restore->process || !restore->process->instance) return 0;
-    KernelChannels *channels = restore->process->darwin.channels
-                                   ? restore->process->darwin.channels
-                                   : restore->process->instance->channels;
+    const DarwinAbiState *darwin = kernel_darwin_state(restore->process);
+    KernelChannels *channels = darwin && darwin->channels ? darwin->channels : restore->process->instance->channels;
     return channels ? kernel_channels_snapshot_restore(in, channels) : 0;
 }
 

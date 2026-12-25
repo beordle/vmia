@@ -13,7 +13,6 @@
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
 #include "core/instance/record.h"
-#include "core/task/darwin_syscall.h"
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
@@ -51,10 +50,10 @@ typedef struct KernelProcess {
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
-    // While it runs a Darwin program, `abi` is darwin_abi: the architecture's Linux one, kept in
-    // linux_abi, with Darwin's signal frame (kernel_darwin_activate_process).
-    GuestAbi darwin_abi;
-    const GuestAbi *linux_abi;
+    // Another system's programs: its table, and what it keeps of the process, which only its own
+    // code reads (core/personality.h). NULL: a Linux process.
+    const struct KernelPersonality *personality;
+    void *personality_state;
     const Host *host;
     // Its files: the descriptor table (files->table), the mount table, working directory and umask
     // over it (core/fd/files.h), and its sockets over them (core/net/socket.h). A vfork child has
@@ -66,14 +65,6 @@ typedef struct KernelProcess {
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
-    // Mach names belong to the process. Exec installs a fresh namespace for the new image.
-    // It makes a KernelProcess over a megabyte (1.6 MB on x86-64), more than a thread's dispatch
-    // stack holds (1 MB in the Linux worker): a KernelProcess is set field by field where it lies
-    // (in calloc's zeros), never built as a value, a compound literal or a return, which is a
-    // temporary on the stack. A fork in a window makes the child's on a guest thread's stack.
-    DarwinAbiState darwin;
-    DarwinAuditInfo darwin_audit; // the guest audit session survives exec
-    uint32_t darwin_task_qos[2]; // base latency and throughput policies of the task
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
@@ -184,6 +175,9 @@ typedef struct KernelProcess {
     KernelCpuTime cpu_ended;
     _Atomic uint32_t cpu_lock;
 } KernelProcess;
+// What a personality keeps is not in it: it is a value like any other (a megabyte's dispatch stack
+// holds it), and a Linux process pays for nothing else.
+_Static_assert(sizeof(KernelProcess) < 64 * 1024, "KernelProcess holds what belongs to a personality or a subsystem");
 
 enum { KERNEL_PROCESS_END_SET = 1u << 31 };
 
@@ -244,7 +238,10 @@ typedef struct KernelTask {
     KernelFiles private_files; // after unshare(CLONE_NEWNS), also owns the task's cwd and root
     struct KernelTaskFdTable *private_fd_table; // CLONE_THREAD without CLONE_FILES
     KernelProcess *files_owner; // a vfork temporarily changes process on this same task
-    DarwinAbiThread darwin;
+    void *personality_thread; // what its process's personality keeps of it, freed with the task; or NULL
+    // Credentials that this thread alone acts with, over its own, or NULL (kernel_task_cred). They
+    // are the personality's.
+    const KernelCredentials *cred_override;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
@@ -409,11 +406,6 @@ static inline int kernel_compat_call(const KernelTask *task) { return task && ta
 static inline void kernel_process_inherit_kind(KernelProcess *child, const KernelProcess *parent) {
     child->machine = parent->machine;
     child->abi = parent->abi;
-    if (parent->abi == &parent->darwin_abi) {
-        child->darwin_abi = parent->darwin_abi;
-        child->linux_abi = parent->linux_abi;
-        child->abi = &child->darwin_abi;
-    }
     child->dual_isa = parent->dual_isa;
     child->compat = parent->compat;
     child->vdso_sigreturn = parent->vdso_sigreturn;
