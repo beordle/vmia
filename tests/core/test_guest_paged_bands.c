@@ -13,6 +13,7 @@
 #include "core/mm/guest_paged_bands.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -195,12 +196,13 @@ static unsigned long churn(const Bands *ops, unsigned long rounds, int until_mis
 // (base_of(2 * i + 1)), in their runs.
 enum { STAYING = 256, GROWTHS = 6, GROWTH_ROUNDS = 12, MOST = 4096 };
 static GuestPagedBands growing;
-static int growing_on;
+static int growing_on, growing_readers; // those that have looked every band up once
 static unsigned long growing_missed, growing_looked;
 
 static void *growing_reader(void *unused) {
     (void)unused;
     unsigned long miss = 0, look = 0;
+    int begun = 0;
     while (__atomic_load_n(&growing_on, __ATOMIC_ACQUIRE)) {
         for (unsigned i = 0; i < STAYING; ++i, ++look) {
             const GuestPagedBand *band = guest_paged_bands_find(&growing, base_of(2 * i) + PAGE);
@@ -208,6 +210,8 @@ static void *growing_reader(void *unused) {
         }
         size_t count = guest_paged_bands_count(&growing);
         for (size_t n = 0; n < count; ++n) (void)guest_paged_bands_at(&growing, n);
+        if (!begun) __atomic_fetch_add(&growing_readers, 1, __ATOMIC_RELEASE);
+        begun = 1;
     }
     __atomic_fetch_add(&growing_missed, miss, __ATOMIC_RELAXED);
     __atomic_fetch_add(&growing_looked, look, __ATOMIC_RELAXED);
@@ -220,8 +224,10 @@ static void grow_under_readers(void) {
         guest_paged_bands_init(&growing, &host, SHIFT, BAND_SHIFT);
         for (unsigned i = 0; i < STAYING; ++i) CHECK(guest_paged_bands_make(&growing, base_of(2 * i)) != NULL);
         growing_on = 1;
+        growing_readers = 0;
         pthread_t threads[READERS];
         for (int i = 0; i < READERS; ++i) CHECK_EQ(pthread_create(&threads[i], NULL, growing_reader, NULL), 0);
+        while (__atomic_load_n(&growing_readers, __ATOMIC_ACQUIRE) < READERS) sched_yield(); // or it is over before they run
         for (unsigned round = 0; round < GROWTH_ROUNDS; ++round) {
             unsigned many = round < 7 ? 64u << round : MOST; // 64 to 4096: 512 slots to 16384
             if (many > MOST) many = MOST;
