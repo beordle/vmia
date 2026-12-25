@@ -67,6 +67,13 @@ typedef struct {
     uint8_t failed, readable, mapped;
 } DarwinGuardFault;
 
+// What the system call a thread is in returns beside its value (kernel_darwin_call).
+typedef struct {
+    int64_t number;
+    uint64_t second;         // x1
+    DarwinThreadStart start; // where the thread goes on instead, unless pc is 0
+} DarwinCallEnd;
+
 typedef struct {
     uint64_t stack_bottom, pthread;
     uint64_t workloop;
@@ -98,6 +105,7 @@ typedef struct {
     struct KernelThreadBlocker *wait_blocker; // reusable per-thread blocker for mach_msg/kevent
     uint32_t suspend_count;
     void *suspend_blocker; // KernelThreadBlocker * when self-suspended via thread_suspend
+    DarwinCallEnd call_end;
 } DarwinAbiThread;
 
 enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
@@ -619,8 +627,8 @@ typedef struct {
     DarwinAuditInfo audit; // the guest audit session
     uint32_t task_qos[2];  // base latency and throughput policies of the task
     // While the process runs a Mach-O program that kernel_darwin_activate_process started,
-    // KernelProcess.abi is `abi`: the architecture's Linux one, kept in linux_abi, with Darwin's
-    // signal frame.
+    // KernelProcess.abi is `abi`, which kernel_darwin_abi_from makes of the architecture's Linux one,
+    // kept in linux_abi.
     GuestAbi abi;
     const GuestAbi *linux_abi;
 } DarwinAbiState;
@@ -636,14 +644,17 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
-// Unified Darwin ARM64 syscall return encoding (carry flag, darwin_abi_errno, ulock ULF_NO_ERRNO,
-// Mach trap KERN_NOT_SUPPORTED, ERESTARTNOINTR rewind, and workqueue continuation upcall).
-// Shared by every worker so macOS and portable hosts never diverge on ABI writeback. `first` is the
-// call's first argument: x[0] may hold its raw result by now.
-void kernel_darwin_apply_syscall_result(int64_t number, uint64_t first, GuestSyscallResult result,
-                                        uint64_t second_result, const DarwinThreadStart *continuation,
-                                        uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
-                                        uint64_t *pc);
+// System call `call` of a thread of a Darwin program, its registers in call->regs: kernel_darwin_syscall
+// with what the call returns beside its value kept for the call's end (DarwinAbiThread.call_end). The
+// host gives the result to core's end of the call (kernel_thread_syscall_end) and writes no register
+// itself.
+GuestSyscallResult kernel_darwin_call(struct KernelTask *task, const DarwinHost *darwin, const GuestSyscall *call,
+                                      uint64_t *tls);
+// KernelPersonality.syscall_return: x0, x1, the carry flag, or the thread's start in its workqueue.
+void kernel_darwin_syscall_return(struct KernelTask *task, GuestContext *regs, int64_t value);
+// The ABI of a process that runs a Darwin program: the architecture's Linux one with Darwin's signal
+// frame and restart of an interrupted call.
+void kernel_darwin_abi_from(GuestAbi *abi, const GuestAbi *linux_abi);
 // Portable XNU ARM64 signal frame push & sigreturn(184) shared by every worker.
 int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,
                                const KernelSignalDelivery *d);

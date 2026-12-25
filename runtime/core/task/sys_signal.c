@@ -991,6 +991,15 @@ static inline uint32_t queued_work(const KernelTask *task) {
     return task->work ? atomic_load_explicit(task->work, memory_order_acquire) & KERNEL_WORK_QUEUED : 0;
 }
 
+void kernel_syscall_return(KernelTask *task, GuestContext *regs, int64_t result) {
+    const KernelProcess *process = task->process;
+    const KernelPersonality *personality = process->personality;
+    if (__builtin_expect(personality != NULL, 0) && personality->syscall_return)
+        personality->syscall_return(task, regs, result);
+    else
+        process->abi->syscall_return(regs, result);
+}
+
 int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     GuestContext *quiet = task->regs;
     KernelProcess *process = task->process;
@@ -1003,7 +1012,7 @@ int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
                          1) &&
         quiet && result != -LINUX_EINTR && result != -LINUX_ERESTARTNOINTR && delivers(process)) {
         task->regs = NULL;
-        process->abi->syscall_return(quiet, result);
+        kernel_syscall_return(task, quiet, result);
         return 0;
     }
     // Taken before what the bits stand for is looked at: one added meanwhile stays for the next.
@@ -1035,7 +1044,7 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         task->seccomp_trap.ssi_signo = 0;
         if (task->regs && delivers(task->process)) {
             kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-            task->process->abi->syscall_return(task->regs, result);
+            kernel_syscall_return(task, task->regs, result);
             force_signal(task, &info);
         } else {
             kernel_signal_fatal(task->process, (int)info.ssi_signo);
@@ -1065,7 +1074,7 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         restart = GUEST_RESTART_ALWAYS;
         result = -LINUX_EINTR;
     }
-    abi->syscall_return(regs, result);
+    kernel_syscall_return(task, regs, result);
     int traced = task->trace_stop.in_call || kernel_ptrace_traced(task);
     if (traced || kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     int interrupted = result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER;
