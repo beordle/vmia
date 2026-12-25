@@ -962,8 +962,16 @@ static int darwin_process_forked(KernelProcess *child, const KernelProcess *pare
     return 0;
 }
 
+static int darwin_runs(const KernelProcess *process) {
+    if (kernel_darwin_active(process) || kernel_darwin_in_use(process)) return 1;
+    const KernelProcessTable *table = kernel_process_table(process);
+    return table && table->records && (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0;
+}
+
 const KernelPersonality kernel_darwin_personality = {
     .name = "darwin",
+    .number = KERNEL_PERSONALITY_DARWIN,
+    .runs = darwin_runs,
     .process_forked = darwin_process_forked,
     .signal_posting = darwin_signal_posting,
     .thread_exit = darwin_thread_exit,

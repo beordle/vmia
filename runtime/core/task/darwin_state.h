@@ -10,6 +10,7 @@
 #include "core/task/task.h"
 
 extern const KernelPersonality kernel_darwin_personality;
+enum { KERNEL_PERSONALITY_DARWIN = 2 }; // KernelPidTable.instance_personality
 
 // The process's, NULL without one. Another thread (a worker's relay) may look while it is made.
 static inline DarwinAbiState *kernel_darwin_state(const KernelProcess *process) {

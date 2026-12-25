@@ -20,6 +20,9 @@
 
 - **WebAssembly 内存冷块换出**（本机；34-wasm.md 4.0 节）：块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回（私有文件 `MADV_DONTNEED` 重载与 `imagefs`/`tmpfs` 共享文件映射已在 `host/nommu/map_file.c` 为 WASM 和 ESP32 统一补齐）。
 - **macOS 程序的系统调用读客体内存时的保护**（要 Apple 芯片的 Mac）。#173 的合并 `c74e836dc` 丢掉的改动里，与宿主无关的部分已经补回（#196），这一项还没有。Mach 陷阱和 BSD 系统调用调用 `guest_copy_in`、`guest_copy_out`、`guest_memory_prefix` 时大多不持有内存锁，另一个线程同时改映射，就会偶尔得到 `KERN_INVALID_ADDRESS`，或在 `accessible()` 里崩溃。原来的做法见 `c4f2bbe68` 和 `b002df239`：`guest_memory_*` 自己取读锁，直接取内存锁的地方要告诉 `kernel_lock.c`。main 上直接取锁的地方比当时多（`host/win32/shadow_x86_64.c`、`worker/darwin_cross_engine.c`、`worker/darwin_x86_64.c` 等），漏一处就会死锁，所以要在 Mac 上跑过 `moon run vmia:live-macos` 才能合入。这是正确性问题，先于第 6 节的两项做。
+- **Darwin 策略下已有套接字的接收规则的测试**（要 Mac）。一个实例只跑一种程序后（`48-personality.md` 3.4），原来由 Linux
+  程序在 Darwin 策略下跑的那一半 `tests/elf-runtime/fixtures/darwin_sandbox_namespace_child.c` 去掉了。其中"策略装上之前
+  就有的套接字按接收规则走"（监听、未连接和已连接的 UDP、本地套接字对）要用 Mach-O 重写，并由 `darwin_abi_smoke.sh` 跑。
 
 ## 3. 要查的
 

@@ -25,6 +25,9 @@ The first public development line. Everything below is new to users of this repo
   runs, as the x86-64 one does (`runtime/refactor/27-shared-translations.md`, section 17).
 - The AArch64 Linux `vmia` starts Mach-O programs' threads and child processes and maps their commpage
   (`runtime/refactor/48-personality.md`, section 8). Only small static programs have been run there.
+- An instance runs the programs of one system, which its first program decides: a macOS program started
+  in an instance of Linux programs is `ENOEXEC`, as on Linux, and so is a Linux one among macOS programs;
+  `vmia exec` says which of the two it was (`runtime/refactor/48-personality.md`, section 3.4).
 - `vmia run --isa aarch64` (x86-64 Linux hosts): an x86-64 guest process may run AArch64 code on its
   own threads through the device `/dev/vmia-isa` (three requests: what runs, which AArch64 system
   calls the caller answers, and run from a register state until `hvc`, a forwarded call, a signal or

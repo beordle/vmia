@@ -1564,6 +1564,14 @@ int kernel_ptable_inherit_thread(KernelProcessTable *table, int32_t child, int32
     return record && from ? 0 : -LINUX_ESRCH;
 }
 
+int kernel_ptable_admit(KernelProcessTable *table, uint32_t number) {
+    uint32_t runs = 0;
+    if (__atomic_compare_exchange_n(&table->records->instance_personality, &runs, number, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return 0;
+    return runs == number ? 0 : -LINUX_ENOEXEC;
+}
+
 int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t tid, uint32_t persona) {
     lock(table);
     KernelPidRecord *record = find(table->records, tid);

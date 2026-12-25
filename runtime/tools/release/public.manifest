@@ -48,7 +48,6 @@ tests/elf-runtime/fixtures/darwin_boot_metal.m
 tests/elf-runtime/fixtures/darwin_bootstrap_child.c
 tests/elf-runtime/fixtures/darwin_exec_parent.c
 tests/elf-runtime/fixtures/darwin_file_flags_child.c
-tests/elf-runtime/fixtures/darwin_launchd_parent.c
 tests/elf-runtime/fixtures/darwin_libsystem_child.c
 tests/elf-runtime/fixtures/darwin_mach_child.c
 tests/elf-runtime/fixtures/darwin_pipe_child.S

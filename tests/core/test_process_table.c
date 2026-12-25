@@ -4,6 +4,7 @@
 
 #include "check.h"
 #include "linux_errno.h"
+#include "core/personality.h"
 #include "core/instance/process_table.h"
 #include "core/instance/darwin_ptable.h"
 
@@ -1305,6 +1306,21 @@ static void check_darwin_first_program(void) {
     free(records);
 }
 
+// The first program decides whose programs an instance runs.
+static void check_admit(void) {
+    enum { OTHER = KERNEL_PERSONALITY_LINUX + 1 };
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_admit(&table, KERNEL_PERSONALITY_LINUX), 0);
+    CHECK_EQ(kernel_ptable_admit(&table, OTHER), -LINUX_ENOEXEC);
+    CHECK_EQ(kernel_ptable_admit(&table, KERNEL_PERSONALITY_LINUX), 0);
+    free(records);
+    records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_admit(&table, OTHER), 0);
+    CHECK_EQ(kernel_ptable_admit(&table, KERNEL_PERSONALITY_LINUX), -LINUX_ENOEXEC);
+    free(records);
+}
+
 // Processes that no Darwin program has to do with never touch Darwin's area; one that has a state
 // hands it to its children, and it goes with the record.
 static void check_darwin_area(void) {
@@ -1838,6 +1854,7 @@ int main(void) {
     check_core_dumps();
     check_kernel_verdict();
     check_darwin_first_program();
+    check_admit();
     check_darwin_area();
     check_darwin_coalitions();
     check_exit_drain();

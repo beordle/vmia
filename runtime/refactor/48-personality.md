@@ -230,7 +230,7 @@ Darwin 快照文件，本文没有查到。
 
 ### 2.10 现存的混合路径
 
-决定 4 不许的东西，今天存在的：
+决定 4 不许的东西，写本文时存在的（第 5 步已去掉第 1–4 条）：
 
 1. **macOS arm64 worker 里 ELF 与 Mach-O 互相 exec**（2.4）。同一实例、同一进程表，父子可以是两种
    personality；`kernel_darwin_wait_status` 让 Linux 父进程的 `wait` 看见 Mach-O 子进程的状态。
@@ -485,9 +485,24 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
   每槽的状态带着进程的 `identity`，与记录的不同就当作零，第一个要改它的调用才清零。
 - core 只经 `KernelPtablePersonality` 的三个函数通知它：`created`、`released`、`program`。
 - 授权仍是每槽定长；进程创建时只复制用到的字节，不再整个清零、复制约 64 KB。
-- 表头还没有 `personality` 编号，标志 `KERNEL_PID_TABLE_DARWIN_*` 还在 core 的头文件里：随第 5 步。
+- 标志 `KERNEL_PID_TABLE_DARWIN_*` 还在 core 的头文件里。
 - 快照格式没有变；没有扩展区的宿主读到 Darwin 实例的表时拒绝。
 - 没有在 Mac 上运行：只编译、链接过。
+
+第 5 步已做的部分（2026-12）：
+
+- 表头有了编号 `instance_personality`（0 = 还没定，1 = Linux，Darwin 的 2 由它自己的头定义）。`kernel_ptable_admit`
+  原子地定它：第一个装好计划的程序决定，之后另一种得 `ENOEXEC`。`boot-darwin` 的实例建立时就定；恢复快照时由恢复出的
+  进程定。两个会跑 Darwin 的 worker 的每条装入路径都经 `kernel_program_admit`；其余 worker 本来就不认 Mach-O。
+- 与 3.4 不同：没有 `recognize`，因为只有 Mach-O 的识别要问，仍在 `kernel_program_prepare_darwin`；guest 的 exec
+  被拒时 trace 里只有返回的 `ENOEXEC`，没有另记一行，`vmia exec` 则说明是哪一种程序。没有 Darwin 的 worker 对 Mach-O
+  仍只说"Exec format error"。
+- 去掉了随之成为死代码的一条：进程从 Darwin 程序换回 Linux 程序（`kernel_darwin_activate_process` 的 `is_macho`）。
+- 不能保存 Darwin 状态的 worker 现在拒绝保存任何 Darwin 程序，不只是用了 Mach 端口的：恢复出来的会被当成 Linux 程序。
+- 测试：`exec-foreign-*`（检查 L，原生 Linux 是对照），`check_admit`（检查 E）。`darwin_abi_smoke.sh` 的父进程改用
+  Mach-O；`launchd`、`launchd-external` 两种模式去掉了，由 `boot-darwin` 代替。`darwin_sandbox_namespace_child.c` 里由
+  Linux 程序在 Darwin 策略下跑的一半也去掉了；其中"策略装上之前就有的套接字按接收规则走"还没有 Darwin 版本的测试。
+- 没有在 Mac 上运行：macOS 的 worker 只编译、链接过，改过的 smoke 脚本只查过语法。
 
 每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
 

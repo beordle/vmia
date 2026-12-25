@@ -38,6 +38,6 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Mach-O child wait status %#x, pipe bytes %zu\n", status, used);
         return 6;
     }
-    puts("Linux fork/exec Mach-O pipe and wait OK");
+    puts("Darwin fork/exec Mach-O pipe and wait OK");
     return 0;
 }

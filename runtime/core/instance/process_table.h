@@ -69,7 +69,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 30,
+    KERNEL_PID_TABLE_VERSION = 31,
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
@@ -452,6 +452,8 @@ typedef struct {
     // What a personality keeps beside the table in the same memory: its bytes from the table's
     // first, 0 for none (KernelPtablePersonality).
     uint64_t personality_area;
+    uint32_t instance_personality; // whose programs the instance runs (kernel_ptable_admit); 0: none yet
+    uint32_t reserved_personality;
 } KernelPidTable;
 
 enum {
@@ -828,6 +830,10 @@ int kernel_ptable_set_sched(KernelProcessTable *table, int32_t caller_tid, const
 // A new thread `child` takes the scheduling and personality of thread `creator` that made it, not
 // its process's (kernel_ptable_add_thread's default): kernel_clone_task. Ids are the instance's own.
 int kernel_ptable_inherit_thread(KernelProcessTable *table, int32_t child, int32_t creator);
+// A program of personality `number` (core/personality.h) is to run in the instance. The first one
+// decides whose programs the instance runs from then on; another's is refused with -LINUX_ENOEXEC,
+// as a file of no format the kernel knows.
+int kernel_ptable_admit(KernelProcessTable *table, uint32_t number);
 // personality(2) of thread `tid`: the old persona, then `persona` set unless it is 0xffffffff (a
 // query). Linux keeps any value and acts on none of its flags here. -ESRCH for no such thread.
 int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t tid, uint32_t persona);

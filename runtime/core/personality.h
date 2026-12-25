@@ -7,11 +7,21 @@
 // KernelTask.personality_thread. A process without a table is Linux's: core/'s own paths are taken
 // with one test of a pointer.
 
+#include <stdint.h>
+
 struct KernelProcess;
 struct KernelTask;
 
+// An instance runs the programs of one personality, by its number in KernelPidTable.instance_personality: 0
+// until its first program says which (kernel_ptable_admit).
+enum { KERNEL_PERSONALITY_LINUX = 1 }; // the others' numbers are theirs
+
 typedef struct KernelPersonality {
     const char *name;
+    uint32_t number;
+    // The program `process` runs is one of this personality's: a host may give its processes the
+    // personality before their first program, and those then run Linux's.
+    int (*runs)(const struct KernelProcess *process);
     // A signal is about to be posted to `process`, whatever becomes of it. Called where the post is,
     // also in a host signal handler: async-signal-safe.
     void (*signal_posting)(struct KernelProcess *process, int signal);
@@ -22,5 +32,8 @@ typedef struct KernelPersonality {
     // core/ frees with the task (kernel_task_release).
     void (*thread_exit)(struct KernelTask *task);
 } KernelPersonality;
+
+// The number of the personality whose program `process` runs.
+uint32_t kernel_process_personality(const struct KernelProcess *process);
 
 #endif

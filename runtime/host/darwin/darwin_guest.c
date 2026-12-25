@@ -888,7 +888,8 @@ static void measure_platform_code(KernelProgram *program) {
                 program->darwin_platform_exec, program->exec.program);
 }
 
-static int prepare_program(KernelFiles *files, KernelProgram *program) {
+static int plan_program(KernelFiles *files, KernelProgram *program) {
+    if (root.process.machine != GUEST_AARCH64) return kernel_program_prepare(files, root.process.machine, program);
     // A 32-bit program is Linux's alone.
     GuestMachine machine = kernel_program_machine(&current()->process, &program->exec);
     if (guest_machine_is_32bit(machine)) return kernel_program_prepare(files, machine, program);
@@ -910,15 +911,18 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
     return error;
 }
 
+static int prepare_program(KernelFiles *files, KernelProgram *program) {
+    int error = plan_program(files, program);
+    return error ? error : kernel_program_admit(&shared_instance.processes, program, NULL);
+}
+
 #if defined(__aarch64__)
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->process->files;
     int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], 8, &program.exec);
     if (!result)
-        result = root.process.machine == GUEST_AARCH64
-                     ? prepare_program(files, &program)
-                     : kernel_program_prepare(files, root.process.machine, &program);
+        result = prepare_program(files, &program);
     if (!result && program.darwin_macho && kernel_seccomp_mode(caller)) result = -LINUX_ENOEXEC;
     if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
     int ready = -1;
@@ -971,9 +975,7 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
         program->machine = GUEST_AARCH64;
         return 0;
     }
-    return root.process.machine == GUEST_AARCH64
-               ? prepare_program(files, program)
-               : kernel_program_prepare(files, root.process.machine, program);
+    return prepare_program(files, program);
 }
 
 static int exec_check(void *context, const KernelProgram *program) {
@@ -1059,9 +1061,7 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
     *program = (KernelProgram){0};
     int error = kernel_exec_search(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
     if (error) return error;
-    error = root.process.machine == GUEST_AARCH64
-                ? prepare_program(&root.kernel_files, program)
-                : kernel_program_prepare(&root.kernel_files, root.process.machine, program);
+    error = prepare_program(&root.kernel_files, program);
     if (!error && program->darwin_macho && root.process.pid == 1 &&
         !(shared_instance.processes.records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
         int pid = kernel_ptable_darwin_start_client(&shared_instance.processes);
