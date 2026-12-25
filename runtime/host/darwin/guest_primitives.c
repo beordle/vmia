@@ -1122,7 +1122,6 @@ const DarwinHost darwin_guest_primitives = {
     .service_memory_entry = host_service_memory_entry,
     .thread_start = fixed_native_start_darwin_thread,
     .thread_rendezvous = fixed_native_darwin_rendezvous,
-    .futex_wait_until = fixed_native_darwin_futex_wait_until,
     .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
     .diag_log = host_diag_log,
 };

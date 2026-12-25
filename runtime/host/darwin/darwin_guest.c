@@ -222,7 +222,6 @@ const DarwinHost *darwin_guest_mach_host(void) {
                 .lock_after_wait = given->mach->lock_after_wait,
                 .thread_start = given->mach->thread_start,
                 .thread_rendezvous = given->mach->thread_rendezvous,
-                .futex_wait_until = given->mach->futex_wait_until,
                 .absolute_ticks = given->mach->absolute_ticks,
                 .timebase = given->mach->timebase,
                 .gpu_backend = sel_gpu,
@@ -2950,6 +2949,14 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return darwin_guest_futex(task, args);
 }
 
+// HostTask.futex_wait_until: in the process's table, where darwin_guest_futex's private keys wait.
+static int64_t task_futex_wait_until(KernelTask *task, uint64_t address, uint32_t expected,
+                                     const KernelTimespec *deadline) {
+    if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+    return kernel_futex_wait_private(darwin_guest_futex_table(task->process), task->process->memory, address, expected,
+                                     deadline, &kernel_block_hooks, (uint32_t)task->tid);
+}
+
 // HostMem.map_file: shmat's mapping of a System V segment's file, a tmpfs file of the instance
 // (core/ipc/sysvipc.h), which is mapped as a memfd is.
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
@@ -2966,7 +2973,8 @@ const HostMem darwin_guest_mem = {
     .memfd_create = darwin_guest_memfd_create,
 };
 const HostTask darwin_guest_task = {
-    .fork = darwin_guest_fork, .execve = darwin_guest_execve, .futex = task_futex, .prlimit = darwin_guest_prlimit,
+    .fork = darwin_guest_fork, .execve = darwin_guest_execve, .futex = task_futex,
+    .futex_wait_until = task_futex_wait_until, .prlimit = darwin_guest_prlimit,
     .usage = darwin_guest_usage,
 };
 

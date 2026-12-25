@@ -3725,12 +3725,6 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
     mprotect(guest_memory_data(engine_memory(), guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
-int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
-                                        const KernelTimespec *deadline, uint32_t tid) {
-    return darwin_futex_wait_until(darwin_guest_futex_table(kernel_current->process), memory, NULL,
-                                   address, expected, deadline, tid);
-}
-
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }
 
 // The engine's host of every process, but for its memory, window and fixed bias (init_host); .watch

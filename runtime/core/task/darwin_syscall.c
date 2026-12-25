@@ -2391,7 +2391,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 500: result.value = darwin_entropy(task, darwin, call.args[0], call.args[1]); break; // getentropy
-    case 515: case 516: case 544: result.value = darwin_ulock(task, darwin, number, args); break;
+    case 515: case 516: case 544: result.value = darwin_ulock(task, number, args); break;
     case 0x80000000:                           // ARM64 fast traps (x3 = subcode)
         if (args[3] == 2) {                    // thread_set_tsd_base
             *tls = args[0];
@@ -2445,7 +2445,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     return result;
 }
 
-void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult result,
+void kernel_darwin_apply_syscall_result(int64_t number, uint64_t first, GuestSyscallResult result,
                                         uint64_t second_result, const DarwinThreadStart *continuation,
                                         uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
                                         uint64_t *pc) {
@@ -2457,7 +2457,8 @@ void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult resul
         // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
         // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
         // For WQOPS_THREAD_KEVENT_RETURN (0x100), kevent changes were already applied.
-        if (number == 368 && x[0] == 0x100) {
+        x[0] = first;
+        if (number == 368 && first == 0x100) {
             x[0] = 0x40;
             x[1] = 0;
             x[2] = 0;
@@ -2467,7 +2468,7 @@ void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult resul
         x[0] = result.value < 0 ? DARWIN_KERN_NOT_SUPPORTED_VAL : (uint64_t)result.value;
     } else if ((uint64_t)number >= UINT64_C(0x80000000)) {
         x[0] = (uint64_t)result.value;
-    } else if ((number == 515 || number == 516 || number == 544) && (x[0] & 0x1000000u)) {
+    } else if ((number == 515 || number == 516 || number == 544) && (first & 0x1000000u)) {
         *nzcv &= ~carry;
         x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value)
                                 : (uint64_t)result.value;

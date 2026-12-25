@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "abi_wire.h"
+#include "types.h"
 
 struct KernelProcess;
 struct KernelTask;
@@ -194,6 +195,13 @@ typedef struct HostTask {
     int64_t (*execve)(struct KernelTask *task, const uint64_t args[6]);
     // futex(2), but for the PI commands where core/ keeps the futex words (core/event/futex.h).
     int64_t (*futex)(struct KernelTask *task, const uint64_t args[6]);
+    // Sleeps while the word at `address` holds `expected`, on the key FUTEX_PRIVATE_FLAG names, so
+    // that a private FUTEX_WAKE ends it, until `deadline` (NULL: none), an absolute time of the
+    // guest's CLOCK_MONOTONIC. For waits that are not a guest's futex(2) (Darwin's ulock): their
+    // deadline is not in guest memory. 0, -LINUX_EAGAIN (the word holds something else),
+    // -LINUX_ETIMEDOUT, -LINUX_EINTR, or the word's error. Lets go of what the call holds.
+    int64_t (*futex_wait_until)(struct KernelTask *task, uint64_t address, uint32_t expected,
+                                const KernelTimespec *deadline);
     // set_tid_address(2)'s word, which the worker clears and wakes as the thread ends; core/
     // answers the tid.
     int64_t (*set_tid_address)(struct KernelTask *task, uint64_t address);

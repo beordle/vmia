@@ -665,3 +665,10 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 
 - 计算着色器不写缓冲区：入口参数的绑定（`mod->bindings`，连同哪个缓冲区可写）只在顶点和片段阶段登记，所以只要计算着色器列出了绑定，`AIR_OP_STORE` 就找不到可写的缓冲区，整条丢掉，各个缓冲区参数也都当作同一个。未修：这里没有能对照的 Metal 画面。`tests/core/test_air_spirv.c` 的随机控制流因此不列绑定。
 - 控制流的结构化（`spv_cfg_build_dag_plan`）只管没有回边的图；有循环、一个 case 被落入两次、或 switch 的 case 要复制时，仍用按变量分派的形式。
+
+## Linux 主机上 Mach-O 程序的系统调用返回
+
+- 信号处理函数在一个出错的系统调用返回时投递，帧里存的 x0 是没有换成 Darwin 编码的负 errno，进位标志也没有置位，所以处理
+  函数返回后程序看到的是成功的 `-4` 而不是 `EINTR`。原因：`worker/linux_x86_64.c` 的 `handle_syscall` 先走 Linux 的返回
+  （`kernel_thread_syscall_end`，写 x0 并投递信号），后做 Darwin 的编码。读代码得出，没有写复现。返回值的写法应是
+  personality 的一项（48-personality.md 3.2，第 2 步），不在 worker 里再改一次。

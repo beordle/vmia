@@ -789,15 +789,6 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
     return 0;
 }
 
-static int portable_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
-                                     const KernelTimespec *deadline, uint32_t tid) {
-    (void)tid;
-    KernelTask *task = kernel_current;
-    if (!task || !task->process || !task->process->futex_words || !task->process->futex_words->wait)
-        return -LINUX_ENOSYS;
-    return task->process->futex_words->wait(task->process->futex_words, task, memory, address, expected, deadline, 0);
-}
-
 static void portable_unlock_before_wait(void) {
     kernel_block_begin_current();
 }
@@ -827,7 +818,6 @@ const DarwinHost darwin_portable_host = {
     .release_guard_at = portable_release_guard_at,
     .remap_private = portable_remap_private,
     .remap_shared = portable_remap_shared,
-    .futex_wait_until = portable_futex_wait_until,
     .gpu_backend = &kernel_gpu_soft_backend,
 };
 

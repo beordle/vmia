@@ -93,8 +93,6 @@ int fixed_native_exec_ready(void);
 int fixed_native_start_darwin_thread(struct KernelTask *parent, const DarwinThreadStart *start,
                                       const DarwinAbiThread *thread);
 int fixed_native_darwin_rendezvous(struct KernelTask *caller);
-int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
-                                        const KernelTimespec *deadline, uint32_t tid);
 int fixed_native_subscribe_memory_pressure(void);
 void fixed_native_poll_mach_locked(void);
 int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
