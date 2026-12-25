@@ -10,6 +10,8 @@
 #include "fs/builtin.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
+#include "core/task/darwin_state.h"
+#include "core/task/policy.h"
 #include "core/task/task.h"
 
 #include <stdio.h>
@@ -672,6 +674,7 @@ static void test_container_resolution(void) {
     instance.leases = &leases;
     instance.processes = &processes;
     process.pid = 42;
+    process.personality = &kernel_darwin_personality;
     kernel_current = &task;
     CHECK_EQ(open_path(file, KOPEN_RDONLY, 0), -LINUX_EPERM);
     CHECK_EQ(open_path("/data/alias", KOPEN_RDONLY, 0), -LINUX_EPERM);
@@ -696,10 +699,93 @@ static void test_container_resolution(void) {
     CHECK_EQ(kernel_ptable_release_darwin_container(&processes, 42, 100), 0);
     CHECK_EQ(open_at(dirfd, "value", KOPEN_RDONLY, 0), -LINUX_EPERM);
     kernel_current = NULL;
+    process.personality = NULL;
     instance.processes = NULL;
     instance.leases = NULL;
     free(records);
     close_fd(dirfd);
+}
+
+// A process's own policy (core/policy.h): each call asks, of the file it is about and by its name,
+// before it does the thing, and only what was refused fails.
+static struct { KernelPolicyFileOp refuse; int asked; } policy;
+
+static int policy_file(KernelProcess *asking, KernelPolicyFileOp op, const KernelPolicyFile *file) {
+    CHECK(asking == &process);
+    if (op != policy.refuse) return 0;
+    if (!file->path) return 1; // not every file
+    ++policy.asked;
+    return !strcmp(file->path, "/policy/held") || !strcmp(file->path, "/policy/new");
+}
+
+static int policy_operation(KernelProcess *asking, KernelPolicyOp op) {
+    CHECK(asking == &process);
+    return op == KERNEL_POLICY_SETUGID;
+}
+
+static int policy_walk(KernelProcess *asking, uint32_t uid, const char *path) {
+    (void)asking, (void)uid;
+    return strcmp(path, "/policy/walled") ? 0 : -LINUX_EPERM;
+}
+
+static int64_t chmod_path(const char *path, uint32_t mode) {
+    return call(KFILE_FCHMODAT, CWD, guest_string(path), mode, 0, 0);
+}
+
+static void test_policy(void) {
+    static const KernelPolicy rules = {.file = policy_file, .operation = policy_operation, .walk = policy_walk};
+    static const KernelPersonality personality = {.name = "test", .policy = &rules};
+    CHECK_EQ(make_dir("/policy", 0755), 0);
+    make_file("/policy/held", "held");
+    make_file("/policy/free", "free");
+    make_file("/policy/walled", "walled");
+    KernelLeaseTable leases = {0};
+    kernel_lease_format(&leases);
+    instance.leases = &leases;
+    process.personality = &personality;
+    kernel_current = &task;
+
+    policy.refuse = KERNEL_POLICY_READ_DATA;
+    CHECK_EQ(open_path("/policy/held", KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(policy.asked, 1);
+    int64_t fd = open_path("/policy/held", KOPEN_WRONLY, 0);
+    CHECK(fd >= 0);
+    close_fd(fd);
+    fd = open_path("/policy/free", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    close_fd(fd);
+    policy.refuse = KERNEL_POLICY_WRITE_DATA;
+    CHECK_EQ(open_path("/policy/held", KOPEN_RDWR, 0), -LINUX_EPERM);
+    policy.refuse = KERNEL_POLICY_CREATE;
+    CHECK_EQ(open_path("/policy/new", KOPEN_WRONLY | KOPEN_CREAT, 0644), -LINUX_EPERM);
+    CHECK_EQ(make_dir("/policy/new", 0755), -LINUX_EPERM);
+    CHECK_EQ(symlink_at("free", "/policy/new"), -LINUX_EPERM);
+    CHECK_EQ(link_at("/policy/free", "/policy/new", 0), -LINUX_EPERM);
+    CHECK_EQ(rename_at("/policy/free", "/policy/new", 0), -LINUX_EPERM);
+    policy.refuse = KERNEL_POLICY_UNLINK;
+    CHECK_EQ(unlink_at("/policy/held", 0), -LINUX_EPERM);
+    CHECK_EQ(rename_at("/policy/held", "/policy/other", 0), -LINUX_EPERM);
+    policy.refuse = KERNEL_POLICY_WRITE_MODE;
+    CHECK_EQ(chmod_path("/policy/held", 0600), -LINUX_EPERM);
+    CHECK_EQ(chmod_path("/policy/free", 0600), 0);
+    policy.refuse = KERNEL_POLICY_WRITE_TIMES;
+    CHECK_EQ(set_times("/policy/held", 1, 1, 0), -LINUX_EPERM);
+    CHECK_EQ(set_times("/policy/free", 1, 1, 0), 0);
+
+    policy.refuse = KERNEL_POLICY_EXEC; // asked by none of the calls below
+    CHECK_EQ(open_path("/policy/walled", KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(chmod_path("/policy/free", 04755), -LINUX_EPERM);
+    fd = open_path("/policy/new", KOPEN_WRONLY | KOPEN_CREAT, 04755); // made, without the bit
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_fd(fd, &status), 0);
+    CHECK_EQ(status.st_mode & 07777, 0755);
+    close_fd(fd);
+
+    process.personality = NULL; // and Linux's own processes are asked of nothing
+    CHECK_EQ(unlink_at("/policy/held", 0), 0);
+    CHECK_EQ(unlink_at("/policy/walled", 0), 0);
+    kernel_current = NULL;
+    instance.leases = NULL;
 }
 
 int main(void) {
@@ -716,6 +802,7 @@ int main(void) {
     test_shared_calls();
     test_whole_paths();
     test_container_resolution();
+    test_policy();
     guest_fd_table_close_all(&table);
     return check_result();
 }

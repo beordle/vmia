@@ -1,5 +1,4 @@
 #include "guest.h"
-#include "abi/darwin/sandbox.h"
 #include "abi/guest_abi.h"
 #include "abi_wire.h"
 #include "core/task/clock.h"
@@ -16,6 +15,7 @@
 #include "core/fs/mount_space.h"
 #include "net/identity.h"
 #include "core/net/socket.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
@@ -484,7 +484,7 @@ static int64_t clone_checked(KernelTask *task, KernelCloneArgs request, int kind
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;
     if (kind == KERNEL_TASK_PROCESS) {
-        error = kernel_ptable_darwin_sandbox_fork(kernel_cred_table(task->process), task->process->pid);
+        error = kernel_policy_errno(kernel_policy_operation(KERNEL_POLICY_FORK));
         if (error) return error;
     }
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
@@ -1565,9 +1565,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
     case 101: {
-        int32_t pid = task->process->pid;
-        int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, 0,
-                                                    DARWIN_SANDBOX_SYSTEM_DEBUG);
+        int error = kernel_policy_errno(kernel_policy_process(0, KERNEL_POLICY_PROCESS_TRACE));
         return (GuestSyscallResult){.value = error ? error : kernel_sys_ptrace(task, args)};
     }
     case 310: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};

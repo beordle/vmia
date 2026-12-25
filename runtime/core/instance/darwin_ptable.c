@@ -1410,31 +1410,31 @@ int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t calle
     return result;
 }
 
-int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, KernelPolicyFileOp op,
                                      const DarwinSandboxFile *file) {
     static const unsigned operations[] = {
-        [KERNEL_DARWIN_SANDBOX_FLAGS] = DARWIN_SANDBOX_FILE_WRITE_FLAGS,
-        [KERNEL_DARWIN_SANDBOX_UNLINK] = DARWIN_SANDBOX_FILE_WRITE_UNLINK,
-        [KERNEL_DARWIN_SANDBOX_CREATE] = DARWIN_SANDBOX_FILE_WRITE_CREATE,
-        [KERNEL_DARWIN_SANDBOX_READ_DATA] = DARWIN_SANDBOX_FILE_READ_DATA,
-        [KERNEL_DARWIN_SANDBOX_WRITE_DATA] = DARWIN_SANDBOX_FILE_WRITE_DATA,
-        [KERNEL_DARWIN_SANDBOX_WRITE_MODE] = DARWIN_SANDBOX_FILE_WRITE_MODE,
-        [KERNEL_DARWIN_SANDBOX_WRITE_OWNER] = DARWIN_SANDBOX_FILE_WRITE_OWNER,
-        [KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
-        [KERNEL_DARWIN_SANDBOX_WRITE_TIMES] = DARWIN_SANDBOX_FILE_WRITE_TIMES,
-        [KERNEL_DARWIN_SANDBOX_IOCTL] = DARWIN_SANDBOX_FILE_IOCTL,
-        [KERNEL_DARWIN_SANDBOX_EXEC] = DARWIN_SANDBOX_PROCESS_EXEC,
-        [KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER] = DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER,
-        [KERNEL_DARWIN_SANDBOX_READ_XATTR] = DARWIN_SANDBOX_FILE_READ_XATTR,
-        [KERNEL_DARWIN_SANDBOX_WRITE_XATTR] = DARWIN_SANDBOX_FILE_WRITE_XATTR,
-        [KERNEL_DARWIN_SANDBOX_WRITE_ACL] = DARWIN_SANDBOX_FILE_WRITE_ACL,
-        [KERNEL_DARWIN_SANDBOX_MOUNT] = DARWIN_SANDBOX_FILE_MOUNT,
-        [KERNEL_DARWIN_SANDBOX_UNMOUNT] = DARWIN_SANDBOX_FILE_UNMOUNT,
-        [KERNEL_DARWIN_SANDBOX_CHROOT] = DARWIN_SANDBOX_FILE_CHROOT,
+        [KERNEL_POLICY_WRITE_FLAGS] = DARWIN_SANDBOX_FILE_WRITE_FLAGS,
+        [KERNEL_POLICY_UNLINK] = DARWIN_SANDBOX_FILE_WRITE_UNLINK,
+        [KERNEL_POLICY_CREATE] = DARWIN_SANDBOX_FILE_WRITE_CREATE,
+        [KERNEL_POLICY_READ_DATA] = DARWIN_SANDBOX_FILE_READ_DATA,
+        [KERNEL_POLICY_WRITE_DATA] = DARWIN_SANDBOX_FILE_WRITE_DATA,
+        [KERNEL_POLICY_WRITE_MODE] = DARWIN_SANDBOX_FILE_WRITE_MODE,
+        [KERNEL_POLICY_WRITE_OWNER] = DARWIN_SANDBOX_FILE_WRITE_OWNER,
+        [KERNEL_POLICY_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
+        [KERNEL_POLICY_WRITE_TIMES] = DARWIN_SANDBOX_FILE_WRITE_TIMES,
+        [KERNEL_POLICY_IOCTL] = DARWIN_SANDBOX_FILE_IOCTL,
+        [KERNEL_POLICY_EXEC] = DARWIN_SANDBOX_PROCESS_EXEC,
+        [KERNEL_POLICY_EXEC_INTERPRETER] = DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER,
+        [KERNEL_POLICY_READ_XATTR] = DARWIN_SANDBOX_FILE_READ_XATTR,
+        [KERNEL_POLICY_WRITE_XATTR] = DARWIN_SANDBOX_FILE_WRITE_XATTR,
+        [KERNEL_POLICY_WRITE_ACL] = DARWIN_SANDBOX_FILE_WRITE_ACL,
+        [KERNEL_POLICY_MOUNT] = DARWIN_SANDBOX_FILE_MOUNT,
+        [KERNEL_POLICY_UNMOUNT] = DARWIN_SANDBOX_FILE_UNMOUNT,
+        [KERNEL_POLICY_CHROOT] = DARWIN_SANDBOX_FILE_CHROOT,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     // Do not let rename or unlink detach a protected subtree from its registered name.
-    if (op == KERNEL_DARWIN_SANDBOX_UNLINK && table && kernel_ptable_darwin_area(table->records)) {
+    if (op == KERNEL_POLICY_UNLINK && table && kernel_ptable_darwin_area(table->records)) {
         const KernelPidTable *records = table->records;
         uint32_t count = atomic_load_explicit(&area(records)->container_count, memory_order_acquire);
         if (count && (!file || !file->path)) return 1;
@@ -1452,7 +1452,7 @@ int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, en
     return access;
 }
 
-int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, KernelPolicyFileOp op,
                                      const char *path, const char *mount_path) {
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path};
     return kernel_ptable_darwin_sandbox_file(table, pid, op, &file);
@@ -1467,12 +1467,12 @@ int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, 
 }
 
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
-                                    enum KernelDarwinSandboxShmOp op, const char *name) {
+                                    KernelPolicyShmOp op, const char *name) {
     static const unsigned operations[] = {
-        [KERNEL_DARWIN_SHM_READ] = DARWIN_SANDBOX_SHM_READ,
-        [KERNEL_DARWIN_SHM_CREATE] = DARWIN_SANDBOX_SHM_CREATE,
-        [KERNEL_DARWIN_SHM_WRITE] = DARWIN_SANDBOX_SHM_WRITE_DATA,
-        [KERNEL_DARWIN_SHM_UNLINK] = DARWIN_SANDBOX_SHM_UNLINK,
+        [KERNEL_POLICY_SHM_READ] = DARWIN_SANDBOX_SHM_READ,
+        [KERNEL_POLICY_SHM_CREATE] = DARWIN_SANDBOX_SHM_CREATE,
+        [KERNEL_POLICY_SHM_WRITE] = DARWIN_SANDBOX_SHM_WRITE_DATA,
+        [KERNEL_POLICY_SHM_UNLINK] = DARWIN_SANDBOX_SHM_UNLINK,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0, NULL, NULL);

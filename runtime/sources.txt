@@ -229,6 +229,7 @@ core/fd/file_io.c
 core/fd/fd_events.c
 core/net/socket_state.c
 core/instance/process_table.c
+abi/darwin/sandbox.c
 core/instance/darwin_ptable.c
 core/task/cred.c
 core/task/group_lists.c
@@ -261,7 +262,6 @@ core/task/darwin_virtual_fb.c
 abi/cpu_model.c
 abi/isa_policy.c
 abi/signal_layout.c
-abi/darwin/sandbox.c
 
 # What tests need beyond the sections they test.
 [test-support]
@@ -317,6 +317,7 @@ core/fd/fd_table.c
 core/fd/file_lock.c
 core/instance/lease.c
 core/instance/process_table.c
+abi/darwin/sandbox.c
 core/instance/darwin_ptable.c
 core/instance/user_namespace.c
 core/event/waiter.c
@@ -514,6 +515,7 @@ core/task/darwin_xpc_launch.c
 core/task/darwin_mach.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
+core/task/darwin_policy.c
 core/task/darwin_program.c
 core/task/darwin_snapshot.c
 core/task/darwin_socket.c

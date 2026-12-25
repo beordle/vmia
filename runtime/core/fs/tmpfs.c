@@ -29,6 +29,7 @@
 #include "core/event/pipe.h"
 #include "core/snapshot/snapshot.h"
 #include "core/fs/posix_acl.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/util/spare_pool.h"
 
@@ -118,20 +119,13 @@ static KernelTmpMount *node_mount(const KernelTmpFs *fs, const Node *node) {
 }
 static uint32_t root_of(const KernelTmpFs *fs) { return mount_of(fs)->root; }
 
-static int is_darwin_shm(const KernelTmpFs *fs) {
-    return !strcmp(mount_of(fs)->name, KERNEL_TMPFS_DARWIN_SHM);
+static int is_shm_object(const KernelTmpFs *fs) {
+    return !strcmp(mount_of(fs)->name, KERNEL_TMPFS_SHM_OBJECTS);
 }
 
-static int shm_policy(enum KernelDarwinSandboxShmOp operation, const char *name) {
-    if (!kernel_current) return 0;
-    KernelProcess *process = kernel_current->process;
-    int result = kernel_ptable_darwin_sandbox_shm(kernel_cred_table(process), process->pid, operation, name);
-    return result > 0 ? -LINUX_EPERM : result;
-}
-
-static int shm_file_policy(const TmpFile *file, enum KernelDarwinSandboxShmOp operation) {
+static int shm_file_policy(const TmpFile *file, KernelPolicyShmOp operation) {
     // The open description retains the original name even after shm_unlink.
-    return file->entry ? shm_policy(operation, entry_at(file->fs, file->entry)->name) : -LINUX_EPERM;
+    return file->entry ? kernel_policy_errno(kernel_policy_shm(operation, entry_at(file->fs, file->entry)->name)) : -LINUX_EPERM;
 }
 
 static int is_type(const Node *node, uint32_t type) { return (node->mode & MODE_TYPE) == type; }
@@ -1212,7 +1206,7 @@ static int entry_path(const KernelTmpFs *fs, uint32_t entry, const char *suffix,
 // boot, the instance's processes waiting for one another.
 static int64_t file_size(void *object) {
     TmpFile *file = object;
-    if (is_darwin_shm(file->fs)) return -LINUX_ENOTSUP;
+    if (is_shm_object(file->fs)) return -LINUX_ENOTSUP;
     const Node *node = node_at(file->fs, file->node);
     if (__atomic_load_n(&node->ashmem, __ATOMIC_RELAXED) || !is_type(node, MODE_REGULAR)) return -LINUX_ENOTSUP;
     uint64_t size = __atomic_load_n(&node->size, __ATOMIC_RELAXED);
@@ -1383,7 +1377,7 @@ static KernelTmpFileState *file_state(TmpFile *file) {
 
 static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int64_t offset) {
     KernelTmpFs *fs = file->fs;
-    if (is_darwin_shm(fs)) return -LINUX_ENXIO;
+    if (is_shm_object(fs)) return -LINUX_ENXIO;
     Node *node = node_at(fs, file->node);
     if (is_directory(node)) return -LINUX_EISDIR;
     if (!is_type(node, MODE_REGULAR)) return -LINUX_EINVAL;
@@ -1399,7 +1393,7 @@ static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int
 
 static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t length, int64_t offset) {
     KernelTmpFs *fs = file->fs;
-    if (is_darwin_shm(fs)) return -LINUX_ENXIO;
+    if (is_shm_object(fs)) return -LINUX_ENXIO;
     Node *node = node_at(fs, file->node);
     if (is_directory(node)) return -LINUX_EISDIR;
     if (!is_type(node, MODE_REGULAR)) return -LINUX_EINVAL;
@@ -1501,7 +1495,7 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     enum { SET, CURRENT, END, DATA, HOLE };
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
-    if (is_darwin_shm(file->fs)) return -LINUX_ESPIPE;
+    if (is_shm_object(file->fs)) return -LINUX_ESPIPE;
     lock(file->fs);
     KernelTmpFileState *state = file_state(file);
     const Node *node = node_at(file->fs, file->node);
@@ -1581,9 +1575,9 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     return !record && !written ? -LINUX_EINVAL : (int64_t)written;
 }
 
-static int resize_darwin_shm(TmpFile *file, Node *node, uint64_t length) {
+static int resize_shm_object(TmpFile *file, Node *node, uint64_t length) {
     if (node->shm_allocated || !kernel_current || !kernel_current->process->memory) return -LINUX_EINVAL;
-    int error = shm_file_policy(file, KERNEL_DARWIN_SHM_WRITE);
+    int error = shm_file_policy(file, KERNEL_POLICY_SHM_WRITE);
     if (error) return error;
     uint64_t mask = kernel_current->process->memory->page_size - 1;
     if (length > INT64_MAX - mask) return -LINUX_EFBIG;
@@ -1595,12 +1589,12 @@ static int resize_darwin_shm(TmpFile *file, Node *node, uint64_t length) {
 static int file_ftruncate(void *object, int64_t length) {
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
-    int shm = is_darwin_shm(file->fs);
+    int shm = is_shm_object(file->fs);
     if (length < 0 || (!shm && !writable(file))) return -LINUX_EINVAL;
     lock(file->fs);
     Node *node = node_at(file->fs, file->node);
     int error = node->ashmem ? -LINUX_EINVAL
-                : shm ? resize_darwin_shm(file, node, (uint64_t)length)
+                : shm ? resize_shm_object(file, node, (uint64_t)length)
                 : is_directory(node)              ? -LINUX_EISDIR
                 : !is_type(node, MODE_REGULAR) ? -LINUX_EINVAL
                 : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
@@ -1615,7 +1609,7 @@ static int file_ftruncate(void *object, int64_t length) {
 static int file_stat(void *object, KernelStat *out) {
     TmpFile *file = object;
     lock(file->fs);
-    int error = is_darwin_shm(file->fs) ? shm_file_policy(file, KERNEL_DARWIN_SHM_READ) : 0;
+    int error = is_shm_object(file->fs) ? shm_file_policy(file, KERNEL_POLICY_SHM_READ) : 0;
     if (node_at(file->fs, file->node)->ashmem) kernel_ashmem_stat(out);
     else if (!error) fill_stat(file->fs, file->node, out);
     unlock(file->fs);
@@ -1643,7 +1637,7 @@ static int file_fsync(void *object, int data_only) {
 
 static int file_chmod(void *object, uint32_t mode) {
     TmpFile *file = object;
-    if (is_darwin_shm(file->fs)) return -LINUX_EINVAL;
+    if (is_shm_object(file->fs)) return -LINUX_EINVAL;
     KernelTmpFs *fs = file->fs;
     lock(fs);
     Node *node = node_at(fs, file->node);
@@ -1655,7 +1649,7 @@ static int file_chmod(void *object, uint32_t mode) {
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
     TmpFile *file = object;
-    if (is_darwin_shm(file->fs)) return -LINUX_EINVAL;
+    if (is_shm_object(file->fs)) return -LINUX_EINVAL;
     lock(file->fs);
     set_owner(file->fs, file->node, uid, gid, mode);
     unlock(file->fs);
@@ -1664,7 +1658,7 @@ static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
 
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     TmpFile *file = object;
-    if (is_darwin_shm(file->fs)) return -LINUX_EINVAL;
+    if (is_shm_object(file->fs)) return -LINUX_EINVAL;
     lock(file->fs);
     set_times(node_at(file->fs, file->node), times);
     unlock(file->fs);
@@ -1728,7 +1722,7 @@ static int file_memory_object(void *object, uint64_t end, uint64_t *offset, int6
     (void)offset; // the file's bytes are the object's
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
-    if (is_darwin_shm(file->fs)) return -LINUX_ENODEV;
+    if (is_shm_object(file->fs)) return -LINUX_ENODEV;
     lock(file->fs);
     int error = memory_object_locked(file->fs, file->node, end, 0, handle, capacity, inode);
     unlock(file->fs);
@@ -1808,8 +1802,8 @@ int kernel_tmpfs_is_memfd(const GuestFdResource *resource) {
     return node_at(file->fs, file->node)->memfd;
 }
 
-int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource) {
-    return resource && resource->ops == &file_ops && is_darwin_shm(((const TmpFile *)resource->metadata)->fs);
+int kernel_tmpfs_is_shm_object(const GuestFdResource *resource) {
+    return resource && resource->ops == &file_ops && is_shm_object(((const TmpFile *)resource->metadata)->fs);
 }
 
 int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t args[6],
@@ -1817,7 +1811,7 @@ int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t 
     TmpFile *file = resource->metadata;
     if (is_path_only(file)) return -LINUX_EBADF;
     KernelTmpFs *fs = file->fs;
-    int shm = is_darwin_shm(fs);
+    int shm = is_shm_object(fs);
     if (!shm && !readable(file)) return -LINUX_EACCES;
     int shared = (args[3] & 0x0f) != 2;
     uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
@@ -1829,8 +1823,8 @@ int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t 
     int64_t result = 0;
     if (shm) {
         if (!shared || !node->shm_allocated || end > node->size || !node->size) result = -LINUX_EINVAL;
-        else result = shm_file_policy(file, KERNEL_DARWIN_SHM_READ);
-        if (!result && source.writable && shm_file_policy(file, KERNEL_DARWIN_SHM_WRITE))
+        else result = shm_file_policy(file, KERNEL_POLICY_SHM_READ);
+        if (!result && source.writable && shm_file_policy(file, KERNEL_POLICY_SHM_WRITE))
             source.writable = 0;
     } else if (node->ashmem) {
         uint64_t page = kernel_current && kernel_current->process->memory
@@ -1995,7 +1989,7 @@ static int file_after_fork(void *object, int in_child) {
 static int file_snapshot(void *object, SnapshotWriter *out) {
     TmpFile *file = object;
     KernelTmpFs *fs = file->fs;
-    if (is_darwin_shm(fs)) return -LINUX_EOPNOTSUPP; // This name space is not in the snapshot's mount table.
+    if (is_shm_object(fs)) return -LINUX_EOPNOTSUPP; // This name space is not in the snapshot's mount table.
     lock(fs);
     // A file the runtime supplies is not in the snapshot (kernel_tmpfs_supply).
     if (node_at(fs, file->node)->ashmem || mount_of(fs)->supplied) {
@@ -2322,9 +2316,9 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
     return 0;
 }
 
-int kernel_tmpfs_darwin_shm_open(KernelTmpFs *fs, GuestFdTable *files, const char *name, uint64_t flags, uint32_t mode) {
+int kernel_tmpfs_shm_open(KernelTmpFs *fs, GuestFdTable *files, const char *name, uint64_t flags, uint32_t mode) {
     if (!fs) return -LINUX_ENOSYS;
-    int error = flags & KOPEN_CREAT ? shm_policy(KERNEL_DARWIN_SHM_CREATE, name) : 0;
+    int error = flags & KOPEN_CREAT ? kernel_policy_errno(kernel_policy_shm(KERNEL_POLICY_SHM_CREATE, name)) : 0;
     if (error) return error;
     lock(fs);
     uint32_t root = root_of(fs);
@@ -2340,8 +2334,8 @@ int kernel_tmpfs_darwin_shm_open(KernelTmpFs *fs, GuestFdTable *files, const cha
             unsigned access = 0;
             if ((flags & KOPEN_ACCMODE) != KOPEN_WRONLY) access |= KERNEL_MAY_READ;
             if ((flags & KOPEN_ACCMODE) != KOPEN_RDONLY) access |= KERNEL_MAY_WRITE;
-            if (access & KERNEL_MAY_READ) error = shm_policy(KERNEL_DARWIN_SHM_READ, name);
-            if (!error && (access & KERNEL_MAY_WRITE)) error = shm_policy(KERNEL_DARWIN_SHM_WRITE, name);
+            if (access & KERNEL_MAY_READ) error = kernel_policy_errno(kernel_policy_shm(KERNEL_POLICY_SHM_READ, name));
+            if (!error && (access & KERNEL_MAY_WRITE)) error = kernel_policy_errno(kernel_policy_shm(KERNEL_POLICY_SHM_WRITE, name));
             if (!error) error = kernel_cred_permission(cred, node->mode, node->uid, node->gid, access);
         }
     } else if (!(flags & KOPEN_CREAT)) {
@@ -2374,7 +2368,7 @@ int kernel_tmpfs_darwin_shm_open(KernelTmpFs *fs, GuestFdTable *files, const cha
     return fd;
 }
 
-int kernel_tmpfs_darwin_shm_unlink(KernelTmpFs *fs, const char *name) {
+int kernel_tmpfs_shm_unlink(KernelTmpFs *fs, const char *name) {
     if (!fs) return -LINUX_ENOSYS;
     lock(fs);
     uint32_t entry = find(fs, root_of(fs), name);
@@ -2382,7 +2376,7 @@ int kernel_tmpfs_darwin_shm_unlink(KernelTmpFs *fs, const char *name) {
     if (entry) {
         const Node *node = node_at(fs, entry_at(fs, entry)->node);
         const KernelCredentials *cred = kernel_cred_current();
-        error = shm_policy(KERNEL_DARWIN_SHM_UNLINK, name);
+        error = kernel_policy_errno(kernel_policy_shm(KERNEL_POLICY_SHM_UNLINK, name));
         if (!error && cred->euid != node->uid)
             error = kernel_cred_permission(cred, node->mode, node->uid, node->gid, KERNEL_MAY_WRITE);
         if (!error) unlink_entry(fs, entry);

@@ -69,7 +69,7 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
             return "cannot mount a host directory at its guest path";
     }
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS |
-                        KERNEL_BUILTIN_TRACE | KERNEL_BUILTIN_IDENTITY | KERNEL_BUILTIN_DARWIN_SHM;
+                        KERNEL_BUILTIN_TRACE | KERNEL_BUILTIN_IDENTITY | KERNEL_BUILTIN_SHM_OBJECTS;
     // A host directory holds its own /tmp, read-only or not, as a bind mount of it would: how a mount
     // caches (immutable or not) never changes what the guest sees below it.
     if (!has_dir(plan, "/tmp") && !(plan->root.ops && plan->root_is_host)) builtins |= KERNEL_BUILTIN_TMP;

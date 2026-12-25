@@ -7,6 +7,7 @@
 #include "core/fs/mount_space.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/perf/perf_abi.h"
 #include "core/task/task.h"
@@ -435,7 +436,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         size_t length;
         int hide_link_address = !strcmp(attribute, "address") &&
-                                kernel_cred_darwin_system_info(kernel_current, "net.link.addr");
+                                kernel_policy_operation(KERNEL_POLICY_LINK_ADDRESS);
         char *data = kernel_net_render_sys(device->name, attribute, &length, hide_link_address);
         return data ? named_blob(full, data, length, ino, kflags, out) : -LINUX_ENOMEM;
     }

@@ -31,6 +31,7 @@ typedef struct KernelPersonality {
     // `task` ends, still in its process: what it holds beside the block at personality_thread, which
     // core/ frees with the task (kernel_task_release).
     void (*thread_exit)(struct KernelTask *task);
+    const struct KernelPolicy *policy; // what it refuses of its own (core/policy.h); NULL: nothing
 } KernelPersonality;
 
 // The number of the personality whose program `process` runs.

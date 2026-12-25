@@ -6,6 +6,7 @@
 // (KernelPidTable.personality_area). core/ knows it only as a KernelPtablePersonality.
 
 #include "core/instance/process_table.h"
+#include "core/policy.h"
 
 enum {
     KERNEL_DARWIN_LOGIN_BYTES = 255,
@@ -213,29 +214,15 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path);
 int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                         uint8_t *out, size_t capacity, size_t *out_size, int *platform);
-enum KernelDarwinSandboxPathOp {
-    KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
-    KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_DARWIN_SANDBOX_WRITE_DATA,
-    KERNEL_DARWIN_SANDBOX_WRITE_MODE, KERNEL_DARWIN_SANDBOX_WRITE_OWNER,
-    KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, KERNEL_DARWIN_SANDBOX_IOCTL,
-    KERNEL_DARWIN_SANDBOX_EXEC, KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
-    KERNEL_DARWIN_SANDBOX_READ_XATTR, KERNEL_DARWIN_SANDBOX_WRITE_XATTR,
-    KERNEL_DARWIN_SANDBOX_WRITE_ACL,
-    KERNEL_DARWIN_SANDBOX_MOUNT, KERNEL_DARWIN_SANDBOX_UNMOUNT,
-    KERNEL_DARWIN_SANDBOX_CHROOT,
-};
 // With no file path, checks whether the operation is unconditionally allowed.
-int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, KernelPolicyFileOp op,
                                      const struct DarwinSandboxFile *file);
-int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, KernelPolicyFileOp op,
                                      const char *path, const char *mount_path);
 int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
                                        const char *path, unsigned socket);
-enum KernelDarwinSandboxShmOp {
-    KERNEL_DARWIN_SHM_READ, KERNEL_DARWIN_SHM_CREATE, KERNEL_DARWIN_SHM_WRITE, KERNEL_DARWIN_SHM_UNLINK,
-};
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
-                                    enum KernelDarwinSandboxShmOp op, const char *name);
+                                    KernelPolicyShmOp op, const char *name);
 enum KernelDarwinSandboxSysVOp {
     KERNEL_DARWIN_SYSV_MSG, KERNEL_DARWIN_SYSV_SEM, KERNEL_DARWIN_SYSV_SHM,
 };

@@ -1868,7 +1868,7 @@ static int64_t map_managed_guest(GuestFileDescription *file, const uint64_t args
     const GuestFdResource *resource = guest_file_resource(file);
     MmFileMap call = {&space, managed_map, mm_file_mapping(file, args[5])};
     if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, mm_map_backing, &call);
-    if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource))
+    if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_shm_object(resource))
         return kernel_tmpfs_object_map(resource, args, mm_map_backing, &call);
     const void *pack_bytes;
     size_t pack_size;
@@ -2223,7 +2223,7 @@ static int64_t map_guest(GuestFileDescription *file, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_file_resource(file);
     if (resource && resource->ops && resource->ops->mmap)
         return resource->ops->mmap(resource->metadata, args, map_guest_backing, file);
-    if (resource && (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource)))
+    if (resource && (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_shm_object(resource)))
         return kernel_tmpfs_object_map(resource, args, map_guest_backing, file);
     return map_guest_backing(file, args, NULL);
 }
@@ -2972,7 +2972,7 @@ static int64_t task_futex_wait_until(KernelTask *task, uint64_t address, uint32_
 // (core/ipc/sysvipc.h), which is mapped as a memfd is.
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
-    if (!kernel_tmpfs_is_memfd(file) && !kernel_tmpfs_is_darwin_shm(file)) return -LINUX_ENODEV;
+    if (!kernel_tmpfs_is_memfd(file) && !kernel_tmpfs_is_shm_object(file)) return -LINUX_ENODEV;
     if (!memory_managed()) return kernel_tmpfs_object_map(file, args, map_guest_backing, NULL);
     MmSpace space = memory_space();
     return kernel_tmpfs_object_map(file, args, managed_map, &space);

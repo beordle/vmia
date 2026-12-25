@@ -28,7 +28,7 @@ enum {
     // devpts in devfs: /dev/ptmx and /dev/pts/N are the instance's pseudo-terminals (core/tty/pty.h)
     // and /dev/tty opens one that is the caller's controlling terminal, not the host's.
     KERNEL_BUILTIN_PTS = 1u << 9,
-    KERNEL_BUILTIN_DARWIN_SHM = 1u << 10, // named objects, outside the pathname namespace
+    KERNEL_BUILTIN_SHM_OBJECTS = 1u << 10, // named objects, outside the pathname namespace
 };
 
 typedef struct {
@@ -39,7 +39,7 @@ typedef struct {
     KernelTmpFs dev_storage; // writable entries in /dev
     KernelTmpFs tmp; // /tmp (KERNEL_BUILTIN_TMP)
     KernelTmpFs shm; // /dev/shm (KERNEL_BUILTIN_DEV)
-    KernelTmpFs darwin_shm;
+    KernelTmpFs shm_objects;
     KernelTmpFs udev; // /run/udev (KERNEL_BUILTIN_UDEV)
     struct KernelBinfmtMisc *binfmt; // /proc/sys/fs/binfmt_misc (instance-wide, KERNEL_BUILTIN_PROC)
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).

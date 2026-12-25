@@ -165,7 +165,7 @@ int64_t kernel_child_subreaper(KernelTask *task, int set, uint64_t argument);
 // JOB_SET_SESSION, with Linux's arguments.
 int64_t kernel_job_control(KernelTask *task, enum GuestJobOperation operation, int32_t pid, int32_t pgid);
 
-int kernel_process_may_signal(const KernelTask *sender, KernelProcessTable *table, int32_t session,
+int kernel_process_may_signal(const KernelTask *sender, int32_t session,
                               const KernelSignalTarget *target, int signal);
 
 // Sends `info` to guest process or thread ids: `target` and `group` as kill and tgkill take them.

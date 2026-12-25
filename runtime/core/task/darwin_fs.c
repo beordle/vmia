@@ -621,7 +621,7 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
         GuestFileDescription *file = guest_fd_acquire(files->table, (int)args[0]);
         if (!file) return -LINUX_EBADF;
         error = kernel_file_stat(file, &st);
-        if (!error && kernel_tmpfs_is_darwin_shm(guest_file_resource(file))) {
+        if (!error && kernel_tmpfs_is_shm_object(guest_file_resource(file))) {
             st = (KernelStat){.mode = st.mode & 07777, .uid = st.uid, .gid = st.gid, .size = st.size};
         }
         if (!error && !st.dev) mount = darwin_file_mount(files, guest_file_resource(file));
@@ -819,7 +819,7 @@ static int darwin_check_file_flags(void *context, const char *path, const char *
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path,
                                     .mode = status->mode ? status->mode : 0040000};
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, &file);
+                                                  KERNEL_POLICY_WRITE_FLAGS, &file);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
@@ -828,7 +828,7 @@ static int darwin_apply_file_flags(KernelTask *task, int dirfd, const char *path
     int user = kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0;
     if (user && flags != DARWIN_UF_DATAVAULT) return -LINUX_EPERM;
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
+                                                  KERNEL_POLICY_WRITE_FLAGS, NULL);
     if (access < 0) return access;
     uint32_t kflags = (flags & DARWIN_SF_NOUNLINK ? KERNEL_FILE_NOUNLINK : 0) |
                       (flags & DARWIN_UF_DATAVAULT ? KERNEL_FILE_DATAVAULT : 0);
@@ -2446,20 +2446,20 @@ int darwin_shm(KernelTask *task, const uint64_t args[8], int unlink) {
     if (error) return unlink && error == -LINUX_ENAMETOOLONG ? -LINUX_EINVAL : error;
     if (!*name) return -LINUX_EINVAL;
     KernelFiles *files = task->process->files;
-    if (!files || !files->darwin_shm) return -LINUX_ENOSYS;
-    KernelTmpFs *shm = files->darwin_shm;
+    if (!files || !files->shm_objects) return -LINUX_ENOSYS;
+    KernelTmpFs *shm = files->shm_objects;
     if (!shm->store) {
-        error = kernel_tmpfs_attach(shm, task->process->instance, KERNEL_TMPFS_DARWIN_SHM);
+        error = kernel_tmpfs_attach(shm, task->process->instance, KERNEL_TMPFS_SHM_OBJECTS);
         if (error) return error;
         shm->track_regular_opens = 1;
     }
-    if (unlink) return kernel_tmpfs_darwin_shm_unlink(shm, name);
+    if (unlink) return kernel_tmpfs_shm_unlink(shm, name);
     uint64_t flags;
     error = darwin_open_flags(args[1], &flags);
     if (error) return error;
     const uint64_t supported = KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC |
                                KOPEN_CLOEXEC | KOPEN_NONBLOCK | KOPEN_APPEND;
     if ((flags & ~supported) || (flags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
-    return kernel_tmpfs_darwin_shm_open(shm, files->table, name, flags, (uint32_t)args[2]);
+    return kernel_tmpfs_shm_open(shm, files->table, name, flags, (uint32_t)args[2]);
 }
 

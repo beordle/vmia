@@ -554,7 +554,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
     // The object's offset may be another than the file's (KernelFileOps.memory_object).
     uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, mm_map_backing, &call);
-    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_shm_object(file))
         return kernel_tmpfs_object_map(file, args, mm_map_backing, &call);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
     const void *bytes;

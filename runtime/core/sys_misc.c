@@ -2,7 +2,7 @@
 // process's name, getrandom, personality, chroot,
 // signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
-#include "abi/darwin/sandbox.h"
+#include "core/task/policy.h"
 #include "core/task/seccomp.h"
 #include "core/task/syscall_user_dispatch.h"
 #include "core/task/clock.h"
@@ -10,7 +10,6 @@
 #include "fs/kernfs.h"
 #include "net/identity.h"
 #include "core/instance/process_table.h"
-#include "core/instance/darwin_ptable.h"
 #include "core/task/signalfd.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
@@ -59,8 +58,7 @@ int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine)
     // The node and domain names are the guest's network identity's (core/net/identity.h).
     char hostname[KERNEL_HOSTNAME_BYTES] = {0};
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (table && kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, "kern.hostname", 0))
-        return -LINUX_EPERM;
+    if (kernel_policy_operation(KERNEL_POLICY_HOSTNAME)) return -LINUX_EPERM;
     kernel_ptable_hostname(table, hostname, 0);
     const char *name = hostname[0] ? hostname : kernel_net_identity.hostname;
     snprintf(fields.nodename, sizeof(fields.nodename), "%.*s", (int)sizeof(fields.nodename) - 1, name);
@@ -139,9 +137,7 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
         guest_memory_write(memory, address, task->comm, sizeof(task->comm));
         return 0;
     }
-    int32_t pid = task->process->pid;
-    int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, pid,
-                                                DARWIN_SANDBOX_PROCESS_SETCONTROL);
+    int error = kernel_policy_errno(kernel_policy_process(task->process->pid, KERNEL_POLICY_PROCESS_CONTROL));
     if (error) return error;
     char name[sizeof(task->comm)] = {0};
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);

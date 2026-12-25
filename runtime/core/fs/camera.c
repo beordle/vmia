@@ -3,6 +3,7 @@
 #include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/policy.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -138,11 +139,7 @@ static bool online(const CameraFile *file) {
     return file->generation && kernel_camera_generation(file->instance) == file->generation;
 }
 
-static int camera_access(void) {
-    KernelTask *task = kernel_current;
-    if (!task || !task->process) return 0;
-    return kernel_ptable_darwin_sandbox_camera(kernel_cred_table(task->process), task->process->pid);
-}
+static int camera_access(void) { return kernel_policy_errno(kernel_policy_operation(KERNEL_POLICY_CAMERA)); }
 
 static int64_t camera_read(void *object, void *buffer, size_t size, unsigned open_flags) {
     (void)open_flags;
