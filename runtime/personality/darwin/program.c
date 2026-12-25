@@ -141,8 +141,7 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
     DarwinAbiState *state = kernel_darwin_state(process);
     if (process->abi && process->abi != &state->abi) {
         state->linux_abi = process->abi;
-        state->abi = *process->abi;
-        state->abi.signal_frame_push = kernel_darwin_signal_frame;
+        kernel_darwin_abi_from(&state->abi, process->abi);
         process->abi = &state->abi;
     }
     kernel_darwin_reset(state, darwin, 1);

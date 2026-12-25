@@ -973,6 +973,7 @@ const KernelPersonality kernel_darwin_personality = {
     .name = "darwin",
     .number = KERNEL_PERSONALITY_DARWIN,
     .runs = darwin_runs,
+    .syscall_return = kernel_darwin_syscall_return,
     .process_forked = darwin_process_forked,
     .signal_posting = darwin_signal_posting,
     .thread_exit = darwin_thread_exit,
@@ -2522,50 +2523,6 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         darwin_abi_unlock_raw(task->process, state);
     }
     return result;
-}
-
-void kernel_darwin_apply_syscall_result(int64_t number, uint64_t first, GuestSyscallResult result,
-                                        uint64_t second_result, const DarwinThreadStart *continuation,
-                                        uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
-                                        uint64_t *pc) {
-    enum { DARWIN_SIGRETURN_NR = 184, DARWIN_KERN_NOT_SUPPORTED_VAL = 46 };
-    const uint64_t carry = UINT64_C(1) << 29;
-    if (number == DARWIN_SIGRETURN_NR && !result.value) {
-        // The trampoline restored x0, x1 and NZCV along with the other registers.
-    } else if (result.value == -LINUX_ERESTARTNOINTR) {
-        // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
-        // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
-        // For WQOPS_THREAD_KEVENT_RETURN (0x100), kevent changes were already applied.
-        x[0] = first;
-        if (number == 368 && first == 0x100) {
-            x[0] = 0x40;
-            x[1] = 0;
-            x[2] = 0;
-        }
-        if (pc) *pc -= 4;
-    } else if (number < 0) {
-        x[0] = result.value < 0 ? DARWIN_KERN_NOT_SUPPORTED_VAL : (uint64_t)result.value;
-    } else if ((uint64_t)number >= UINT64_C(0x80000000)) {
-        x[0] = (uint64_t)result.value;
-    } else if ((number == 515 || number == 516 || number == 544) && (first & 0x1000000u)) {
-        *nzcv &= ~carry;
-        x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value)
-                                : (uint64_t)result.value;
-    } else if (result.value < 0) {
-        *nzcv |= carry;
-        x[0] = (uint64_t)darwin_abi_errno((int)-result.value);
-    } else {
-        *nzcv &= ~carry;
-        x[0] = (uint64_t)result.value;
-        x[1] = second_result;
-    }
-    if (continuation && continuation->pc) {
-        memset(x, 0, 31 * sizeof(uint64_t));
-        memcpy(x, continuation->registers, sizeof(continuation->registers));
-        if (sp) *sp = continuation->sp;
-        if (tls) *tls = continuation->tls;
-        if (pc) *pc = continuation->pc;
-    }
 }
 
 int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,

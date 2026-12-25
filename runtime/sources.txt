@@ -524,6 +524,7 @@ personality/darwin/socket.c
 personality/darwin/spawn.c
 personality/darwin/surface.c
 personality/darwin/syscall.c
+personality/darwin/syscall_end.c
 personality/darwin/sysctl.c
 personality/darwin/windowserver.c
 personality/darwin/workqueue.c
@@ -1469,6 +1470,7 @@ personality/darwin/snapshot.c
 personality/darwin/socket.c
 personality/darwin/spawn.c
 personality/darwin/syscall.c
+personality/darwin/syscall_end.c
 personality/darwin/sysctl.c
 
 [test-darwin-vp-store]

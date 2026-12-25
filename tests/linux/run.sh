@@ -337,18 +337,20 @@ done
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
 # Darwin programs that need no file of macOS, in Mach-O files (macho_static.py): what a program sees
 # of the CPU, signals and threads (darwin_bare.c), and of a fault amid a block (darwin_fault.c), and
-# the calls the AArch64 host's tests check (darwin_calls.c, aarch64.sh).
+# the calls the AArch64 host's tests check (darwin_calls.c, darwin_signal.c, aarch64.sh).
 for name in darwin_bare darwin_fault; do
     "$zig" cc -target aarch64-linux-musl -O1 -ffreestanding -fno-stack-protector -fno-sanitize=all -fno-pie -nostdlib \
         -static -Wall -Wextra -Werror -Wl,--image-base=0x100010000 -Wl,-z,max-page-size=16384 "$here/$name.c" \
         -o "$out/$name.elf"
 done
-"$zig" cc -target aarch64-freestanding-none -mcpu=generic+pauth -O1 -ffreestanding -fno-stack-protector -nostdlib \
-    -static -Wall -Wextra -Werror -Wl,--image-base=0x100004000 -Wl,-z,max-page-size=16384 -Wl,-e,_start \
-    "$here/darwin_calls.c" -o "$out/darwin_calls.elf"
+for name in darwin_calls darwin_signal; do
+    "$zig" cc -target aarch64-freestanding-none -mcpu=generic+pauth -O1 -ffreestanding -fno-stack-protector -nostdlib \
+        -static -Wall -Wextra -Werror -Wl,--image-base=0x100004000 -Wl,-z,max-page-size=16384 -Wl,-e,_start \
+        "$here/$name.c" -o "$out/$name.elf"
+done
 "$zig" cc -target aarch64-linux-musl -O2 -static "$here/exec_format.c" -o "$out/exec_format_a64"
 "$zig" cc -target x86_64-linux-musl -O2 -static "$here/exec_format.c" -o "$out/exec_format"
-for name in darwin_bare darwin_fault darwin_calls; do
+for name in darwin_bare darwin_fault darwin_calls darwin_signal; do
     python3 "$here/macho_static.py" "$out/$name.elf" "$out/$name"
     chmod +x "$out/$name"
 done
@@ -3915,6 +3917,7 @@ done
 expect irjit-darwin-fault-bus 0 $run --root / "$out/darwin_fault" bus "$out/darwin_fault.file"
 expect_line irjit-darwin-fault-bus stdout 'ok a load past the file'"'"'s end is SIGBUS'
 expect irjit-darwin-calls 0 $run --root / "$out/darwin_calls"
+expect irjit-darwin-signal 0 $run --root / "$out/darwin_signal"
 # An instance runs the programs of one system (refactor/48-personality.md, section 3.4): the other's
 # is a file of no format it knows, as on Linux itself (the native run).
 expect irjit-darwin-from-x86-64 126 $run --root / /bin/sh -c 'exec "$1"' sh "$out/darwin_bare"

@@ -2290,42 +2290,16 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     if (__builtin_expect(kernel_darwin_active(task->process), 0)) {
         KernelTask *prev_current = kernel_current;
         kernel_current = task;
-        task->regs = call->regs;
-        const GuestAarch64Registers regs = guest_aarch64_registers(call->regs);
-        int64_t number = (int64_t)call->number;
-        const uint64_t first = regs.x[0];
-        uint64_t second_result = regs.x[1];
-        uint64_t tls_before = thread->guest_fs;
-        uint64_t saved_pc = *regs.pc;
-        DarwinThreadStart continuation = {0};
-        GuestSyscallResult result = kernel_darwin_syscall(
-            task, linux_darwin_host(), number, regs.x, &thread->guest_fs, &second_result, &continuation);
-        if (number == 2 && result.value >= 0) second_result = (result.value == 0);
+        const uint64_t tls_before = thread->guest_fs;
+        GuestSyscallResult result = kernel_darwin_call(task, linux_darwin_host(), call, &thread->guest_fs);
         if (thread->guest_fs != tls_before) {
             uint64_t bases[2] = {thread->guest_fs, 0};
             worker.engine->thread_bases(thread, 1, bases);
         }
-        // The end of a call writes its value to x0; sigreturn's is what the frame had there
-        // (kernel_sigreturn does as much for Linux's).
-        GuestSyscallResult ended = result;
-        if (number == 184 && !result.value) ended.value = (int64_t)regs.x[0];
-        if (end_call(thread, call, ended)) {
-            task->regs = NULL;
-            kernel_current = prev_current;
-            worker.engine->enter(thread, call->regs);
-            return;
-        }
-        if (*regs.pc == saved_pc) {
-            kernel_darwin_apply_syscall_result(
-                number, first, result, second_result, &continuation,
-                regs.x, regs.sp, regs.pstate, &thread->guest_fs, regs.pc);
-            if (thread->guest_fs != tls_before) {
-                uint64_t bases[2] = {thread->guest_fs, 0};
-                worker.engine->thread_bases(thread, 1, bases);
-            }
-        }
+        const int engine_changed = end_call(thread, call, result);
         task->regs = NULL;
         kernel_current = prev_current;
+        if (engine_changed) worker.engine->enter(thread, call->regs);
         return;
     }
     GuestSyscallResult result = task->process->abi->machine == GUEST_AARCH32 ? linux_aarch32_syscall(task, call)
