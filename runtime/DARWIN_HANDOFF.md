@@ -2,7 +2,7 @@
 
 实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `658fa75f`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，默认**彻底隔离宿主原生 `IOAccelerator` / `IOSurfaceRoot` 直通**（杜绝宿主屏幕 GPU MMU fault 死机），改为自研 **100% 宿主安全、零拷贝的跨进程虚拟 Metal GPU 栈**（`VMIAMetal.bundle` → 跨平台 `runtime/core/gpu/` → 独立 supervisor `AF_UNIX` Metal 服务 → 宿主官方 `Metal.framework`）。
 
-目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
+目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。一个实例只跑一种系统的程序，父进程也是 Mach-O（`refactor/48-personality.md` 3.4）。
 
 ## 内核与宿主边界
 

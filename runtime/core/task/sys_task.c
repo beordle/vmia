@@ -255,6 +255,11 @@ void kernel_task_files_become_process(KernelTask *task, KernelFiles *files, Gues
     }
 }
 
+uint32_t kernel_process_personality(const KernelProcess *process) {
+    const KernelPersonality *personality = process->personality;
+    return personality && personality->runs(process) ? personality->number : KERNEL_PERSONALITY_LINUX;
+}
+
 void kernel_task_release(KernelTask *task) {
     release_private_files(task);
     kernel_seccomp_clear(task);

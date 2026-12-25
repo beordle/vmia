@@ -653,7 +653,7 @@ int kernel_darwin_sigreturn(struct KernelTask *task, GuestContext *regs, uint64_
 #include "core/event/wake.h"
 struct KernelProcessTable;
 int kernel_darwin_activate_process(struct KernelProcess *process, struct KernelTask *main_task,
-                                   const DarwinHost *darwin, int is_macho,
+                                   const DarwinHost *darwin,
                                    char *const *envp, size_t envc,
                                    struct KernelProcessTable *ptable, KernelWake *wake,
                                    int start_client);

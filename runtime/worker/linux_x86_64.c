@@ -1028,11 +1028,11 @@ static int64_t write_console(const void *buffer, size_t length) {
     return written < 0 ? -errno : (int64_t)written;
 }
 
-// The program now in `process` as a Darwin one, or no longer one: `first` when it is the instance's,
+// The program now in `process`, when it is a Darwin one: `first` when it is the instance's,
 // before which launchd's processes start.
 static void linux_activate_program(KernelProcess *process, KernelTask *task, const LinuxProgram *program,
                                    const KernelExec *exec, LinuxDarwinExecInfo *info, int first) {
-    if (!program->darwin_macho && !kernel_darwin_active(process)) { // Linux's, as before
+    if (!program->darwin_macho) { // the instance runs Linux's: kernel_program_admit
         linux_drop_darwin_exec(info);
         return;
     }
@@ -1040,7 +1040,7 @@ static void linux_activate_program(KernelProcess *process, KernelTask *task, con
         kernel_darwin_kevent_proc_reset(process);
         kernel_darwin_workqueue_proc_reset(process);
     }
-    const int error = kernel_darwin_activate_process(process, task, linux_darwin_host(), program->darwin_macho,
+    const int error = kernel_darwin_activate_process(process, task, linux_darwin_host(),
                                                      exec->envp, exec->envc, first ? processes() : NULL,
                                                      first ? &worker.instance.wake : NULL, first);
     if (error) { // the program before it is gone: there is none to go back to
@@ -1048,9 +1048,8 @@ static void linux_activate_program(KernelProcess *process, KernelTask *task, con
         _exit(EXIT_WORKER_FAILURE);
     }
     linux_apply_darwin_exec(process, info);
-    if (!program->darwin_macho) return;
-    // A Linux process that execs a Darwin binary had its wake relay sleeping with timeout=-1
-    // (linux_darwin_service saw !darwin.active); ring our doorbell so Mach polling starts.
+    // The wake relay sleeps without a timeout until the program is Darwin's (linux_darwin_service):
+    // ring our doorbell so that Mach polling starts.
     kernel_wake_ring_self(&worker.instance.wake);
     worker.mounts.vfs.dev.write_console = write_console; // it stays: a descriptor of the device may be open
     if (debug_option("darwin-virtual-frame"))
@@ -2069,9 +2068,11 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
 // KernelExecHost.replace: the engine forgets the old program's code, the address space its
 // mappings, and the new program is installed in it.
 // The plan of a program file for `machine`; an AArch64 process takes Mach-O files as well.
-static int prepare_program(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
-    return machine == GUEST_AARCH64 ? kernel_program_prepare_darwin(files, machine, program)
-                                    : kernel_program_prepare(files, machine, program);
+// `why` (or NULL) gets the reason, for the user, of a program the instance does not run.
+static int prepare_program(KernelFiles *files, GuestMachine machine, KernelProgram *program, const char **why) {
+    int error = machine == GUEST_AARCH64 ? kernel_program_prepare_darwin(files, machine, program)
+                                         : kernel_program_prepare(files, machine, program);
+    return error ? error : kernel_program_admit(processes(), program, why);
 }
 
 static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
@@ -2081,7 +2082,7 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
         return 0;
     }
     GuestMachine target = proc ? kernel_program_machine(proc, &program->exec) : LINUX_GUEST_MACHINE;
-    return prepare_program(files, target, program);
+    return prepare_program(files, target, program, NULL);
 }
 
 static const LinuxEngine *engine_of(const WorkerProcess *self, GuestMachine program);
@@ -3830,7 +3831,7 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     kernel_files_after_fork(&self->kernel_files, 1);
     GuestMachine target_machine = LINUX_GUEST_MACHINE;
     if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-    if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program);
+    if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program, NULL);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
     LinuxDarwinExecInfo dinfo = {0};
     if (!error) {
@@ -3887,7 +3888,8 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     GuestMachine target_machine = LINUX_GUEST_MACHINE;
     if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
     kernel_current = task; // the credentials that prepare and install the program
-    if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program);
+    const char *why = NULL;
+    if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program, &why);
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
@@ -3904,7 +3906,7 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     }
     kernel_current = NULL;
     if (error) {
-        fprintf(stderr, "vmia: %s: %s\n", what, strerror(-error));
+        fprintf(stderr, "vmia: %s: %s\n", what, why ? why : strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }
     kernel_control_exec_free(&exec);
@@ -4524,7 +4526,7 @@ int instance_run(const RunSpec *spec) {
         }
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
         if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-        if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program);
+        if (!error) error = prepare_program(&self->kernel_files, target_machine, &prepared->program, NULL);
         if (!error) darwin_arena(&self->space, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));

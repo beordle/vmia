@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|mach-platform|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|mach-platform|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|boot-darwin [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -17,21 +17,16 @@ if [ "$mode" = mach-platform ]; then
     platform_test=1
 fi
 macos_root=${4-/}
-external_root=0
-if [ "$mode" = launchd-external ]; then
-    mode=launchd
-    external_root=1
-fi
 if [ "$#" -eq 4 ]; then
     case "$mode" in
-        overlay|launchd|sandbox-mmap|shm|boot-darwin)
+        overlay|sandbox-mmap|shm|boot-darwin)
             if [ ! -d "$macos_root" ]; then
                 echo "macOS rootfs directory not found: $macos_root" >&2
                 exit 2
             fi
             ;;
         *)
-            echo "MACOS_ROOTFS is supported by overlay, launchd, sandbox-mmap, shm and boot-darwin" >&2
+            echo "MACOS_ROOTFS is supported by overlay, sandbox-mmap, shm and boot-darwin" >&2
             exit 2
             ;;
     esac
@@ -83,26 +78,15 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 fixtures="$here/fixtures"
 mkdir -p "$out/root"
 
-if [ "$mode" = launchd ]; then
-    parent_source="$fixtures/darwin_launchd_parent.c"
-    parent_elf=${LINUX_PID1_ELF:-}
-else
-    parent_source="$fixtures/darwin_exec_parent.c"
-    parent_elf=${LINUX_PARENT_ELF:-}
-fi
-if [ -n "$parent_elf" ]; then
-    cp "$parent_elf" "$out/root/parent"
-else
-    "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
-        "$parent_source" -o "$out/root/parent"
-fi
+# The parent is a Darwin program as well: an instance runs the programs of one system.
+xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$fixtures/darwin_exec_parent.c" -o "$out/root/parent"
 
 case "$mode" in
 static)
     xcrun clang -arch arm64 -mmacosx-version-min=13.0 -c "$fixtures/darwin_pipe_child.S" -o "$out/pipe.o"
     xcrun ld -arch arm64 -platform_version macos 13.0 13.0 -e _start -static \
         -o "$out/root/pipe-child" "$out/pipe.o"
-    exec "$elfrun" run --rootfs "$out/root" /parent /pipe-child
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/pipe-child"
     ;;
 libsystem)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_libsystem_child.c" -o "$out/root/libsystem-child"
@@ -169,7 +153,7 @@ mach)
         "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     exec "$elfrun" run --engine shadow --egress deny --root /:ro --upper "$out/root" /parent /mach-child
     ;;
-iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
+iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm)
     if [ "$mode" = iokit ]; then
         xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
             -framework IOSurface -o "$out/root/iokit-child"
@@ -189,12 +173,12 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
         printf 'r' > "$out/root/vmia-read-policy/AB-19/blocked"
         touch "$out/root/vmia-read-policy/AB-19/blocked-extra"
         ln -s /vmia-read-policy/AB-19/blocked "$out/root/vmia-read-policy/alias"
-        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" -framework IOKit \
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_sandbox_namespace_child.c" -framework IOKit \
             -framework CoreFoundation \
             -o "$out/root/namespace-child"
         cp "$out/root/namespace-child" "$out/root/namespace-exec-interpreter"
         "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
-            "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"
+            "$here/../linux/exec_format.c" -o "$out/root/linux-program"
     elif [ "$mode" = sandbox-mmap ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_sandbox_map_child.c" -o "$out/root/sandbox-map-child"
     elif [ "$mode" = sandbox-sysctl ]; then
@@ -202,26 +186,11 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     elif [ "$mode" = shm ]; then
         xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$fixtures/darwin_shm_child.c" -o "$out/root/shm-child"
         exec "$elfrun" run --engine shadow --egress deny --root "$macos_root:ro" --upper "$out/root" /parent /shm-child
-    else
-        # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
-        cache=/System/Library/dyld
-        cryptex_cache=/System/Cryptexes/OS$cache
-        if [ ! -d "${macos_root%/}$cache" ] && [ -d "${macos_root%/}$cryptex_cache" ] && [ ! -e "$out/root$cache" ] &&
-           [ ! -L "$out/root$cache" ]; then
-            mkdir -p "$out/root/System/Library"
-            ln -s "$cryptex_cache" "$out/root$cache"
-        fi
-        if [ "$external_root" -eq 1 ]; then
-            # tzinit replaces data-volume symlinks. Precreate its writable directory in the upper
-            # so that the host broker can update entries even when the lower directory has mode 0555.
-            mkdir -p "$out/root/private/var/db/timezone"
-        fi
     fi
     instance=$(mktemp -d /tmp/vmia-overlay.XXXXXX)
     control="$instance/control"
     set -- "$elfrun" instance --rootfs "$macos_root"
-    if [ "$external_root" -eq 1 ]; then set -- "$@" --darwin-external-root; fi
-    if [ "$mode" = launchd ] || [ "$mode" = file-flags ] || [ "$mode" = sandbox-sysctl ]; then
+    if [ "$mode" = file-flags ] || [ "$mode" = sandbox-sysctl ]; then
         ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
     else
         ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
@@ -242,14 +211,11 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
         attempt=$((attempt + 1))
         sleep 0.1
     done
-    if [ "$mode" = launchd ]; then
-        "$elfrun" run --instance "$control" /parent
-    elif [ "$mode" = file-flags ]; then
+    if [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
     elif [ "$mode" = sandbox-files ]; then
         "$elfrun" instance-camera "$control" attach
         "$elfrun" run --instance "$control" /parent /namespace-child
-        "$elfrun" run --instance "$control" /namespace-linux inbound-start
     elif [ "$mode" = sandbox-mmap ]; then
         "$elfrun" run --instance "$control" /parent /sandbox-map-child
     elif [ "$mode" = sandbox-sysctl ]; then

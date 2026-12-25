@@ -59,6 +59,11 @@ GuestMachine kernel_program_machine(const struct KernelProcess *process, const K
 struct Instance;
 // kernel_program_prepare, or for a Mach-O file, which is always arm64, its own plan.
 int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, KernelProgram *program);
+// Whether the instance runs programs of `program`'s personality (kernel_ptable_admit): 0, or
+// -LINUX_ENOEXEC with `why` said for the user. For every program a worker has prepared, before it
+// is installed.
+struct KernelProcessTable;
+int kernel_program_admit(struct KernelProcessTable *table, const KernelProgram *program, const char **why);
 void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size);
 void kernel_program_verify_darwin_signer(KernelProgram *program);
 void kernel_program_verify_darwin_signer_cached(KernelProgram *program, struct Instance *instance);

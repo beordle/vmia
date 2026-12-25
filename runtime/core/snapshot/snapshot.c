@@ -5,6 +5,7 @@
 #include "core/snapshot/format.h"
 #include "core/snapshot/preflight.h"
 #include "core/snapshot/lazy.h"
+#include "core/personality.h"
 #include "core/task/darwin_state.h"
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
@@ -2281,7 +2282,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     const DarwinAbiState *darwin = kernel_darwin_state(process);
     KernelChannels *channels = darwin ? darwin->channels : NULL;
     bool darwin_state = darwin && (darwin->shared_cache_base || darwin->port_slots || darwin->workqueue.opened);
-    if (!save->darwin && (darwin_state || channels || (darwin && darwin->cache_backing_count)))
+    if (!save->darwin && (kernel_process_personality(process) != KERNEL_PERSONALITY_LINUX || darwin_state || channels || (darwin && darwin->cache_backing_count)))
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save Darwin state");
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
@@ -3835,6 +3836,13 @@ static int retake_file_locks(KernelSnapshotRestore *restore, const RestoredFile 
 // descriptors' soft limit, which its PROCESS section had, at most that hard limit. Where they
 // differ from the record's (a table of version 9 or before has no limits, and the process then has
 // the instance's, this worker's), they are the process's own from now.
+// The instance runs what the restored process runs: a snapshot does not say it otherwise.
+static void finish_personality(const KernelSnapshotRestore *restore) {
+    KernelProcessTable *table = kernel_process_table(restore->process);
+    if (!table) return;
+    (void)kernel_ptable_admit(table, kernel_process_personality(restore->process));
+}
+
 static void finish_nofile(KernelSnapshotRestore *restore, const RestoreState *state) {
     KernelProcess *process = restore->process;
     KernelProcessTable *table = kernel_process_table(process);
@@ -4482,6 +4490,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error) error = finish_memory(restore, &state);
     if (!error) kernel_process_sigchld_changed(restore->process);
     if (!error) finish_nofile(restore, &state);
+    if (!error) finish_personality(restore);
     free(state.lazy_toc);
     free(state.tasks);
     free(state.files);
@@ -4812,6 +4821,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     free(sb.buf);
     if (!error) kernel_process_sigchld_changed(restore->process);
     if (!error) finish_nofile(restore, &state);
+    if (!error) finish_personality(restore);
     for (unsigned i = 0; i < SNAPSHOT_LAZY_MAX_BASES; ++i)
         if (state.eager_bases[i].active && state.eager_bases[i].close)
             state.eager_bases[i].close(state.eager_bases[i].handle);

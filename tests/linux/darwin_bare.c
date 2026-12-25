@@ -161,6 +161,12 @@ __attribute__((used, noinline)) static void start(uint64_t *sp) {
         say("ok execve\n");
         call(SYS_exit, 5, 0, 0, 0, 0, 0);
     }
+    if (argc > 2 && argv[1][0] == 'l') { // a Linux program, which this instance does not run
+        const char *const next[] = {argv[2], 0};
+        Result refused = call(SYS_execve, (uint64_t)argv[2], (uint64_t)next, (uint64_t)(next + 1), 0, 0, 0);
+        check(refused.failed && refused.value == 8, "a Linux program is ENOEXEC");
+        call(SYS_exit, failures ? 1 : 0, 0, 0, 0, 0, 0);
+    }
     Result r = call(SYS_write, 99, 0, 0, 0, 0, 0);
     check(r.failed && r.value == 9, "a failed call: EBADF and the carry flag");
     pointer_test();

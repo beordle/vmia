@@ -90,6 +90,14 @@ int kernel_program_prepare_darwin(KernelFiles *files, GuestMachine machine, Kern
     return error;
 }
 
+int kernel_program_admit(KernelProcessTable *table, const KernelProgram *program, const char **why) {
+    int error = kernel_ptable_admit(table, program->darwin_macho ? KERNEL_PERSONALITY_DARWIN : KERNEL_PERSONALITY_LINUX);
+    if (error && why)
+        *why = program->darwin_macho ? "it is a Darwin (Mach-O) program, and this instance runs Linux programs"
+                                     : "it is a Linux (ELF) program, and this instance runs Darwin programs";
+    return error;
+}
+
 void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size) {
     if (!page || size < 0x100) return;
     memset(page, 0, size);
@@ -120,7 +128,7 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
 }
 
 int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task,
-                                   const DarwinHost *darwin, int is_macho,
+                                   const DarwinHost *darwin,
                                    char *const *envp, size_t envc,
                                    KernelProcessTable *ptable, KernelWake *wake,
                                    int start_client) {
@@ -128,23 +136,20 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
     int error = kernel_darwin_attach(process);
     if (error) return error;
     DarwinAbiState *state = kernel_darwin_state(process);
-    if (is_macho && process->abi && process->abi != &state->abi) {
+    if (process->abi && process->abi != &state->abi) {
         state->linux_abi = process->abi;
         state->abi = *process->abi;
         state->abi.signal_frame_push = kernel_darwin_signal_frame;
         process->abi = &state->abi;
-    } else if (!is_macho && process->abi == &state->abi) {
-        process->abi = state->linux_abi;
     }
-    kernel_darwin_reset(state, darwin, is_macho ? 1 : 0);
+    kernel_darwin_reset(state, darwin, 1);
     if (main_task) {
         const DarwinAbiThread *old = kernel_darwin_thread(main_task);
         const DarwinAbiThread fresh = {.wait_blocker = old ? old->wait_blocker : NULL};
         error = kernel_darwin_thread_attach(main_task, &fresh);
         if (error) return error;
     }
-    state->active = is_macho ? 1u : 0u;
-    if (!is_macho) return 0;
+    state->active = 1;
     if (envp && envc) kernel_darwin_set_env_meta(state, envp, envc);
     if (start_client && process->pid == 1 && ptable && ptable->records &&
         !(ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {

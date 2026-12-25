@@ -10,17 +10,11 @@
 #include <unistd.h>
 #include <sys/xattr.h>
 
-enum {
-    INBOUND_LISTENER = 20, INBOUND_UNCONNECTED, INBOUND_CONNECTED, INBOUND_LOCAL_PAIR,
-};
-
 static int verify_sysv_denied(void) {
     return msgget(IPC_PRIVATE, 0600) != -1 || errno != EPERM ||
            semget(IPC_PRIVATE, 1, 0600) != -1 || errno != EPERM ||
            shmget(IPC_PRIVATE, 4096, 0600) != -1 || errno != EPERM;
 }
-
-#if defined(__APPLE__)
 
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
@@ -433,13 +427,6 @@ static int verify_process_signals(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && !strcmp(argv[1], "inbound-policy")) {
-        if (apply_policy("(version 1) (allow default) "
-                         "(deny network-inbound socket-option* socket-option-get socket-option-set syscall* system-socket)"))
-            return 1;
-        execl("/namespace-linux", "namespace-linux", "inbound-check", (char *)NULL);
-        return 2;
-    }
     if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-drop")) return sandbox_check(getpid(), NULL, 0) != 0;
     if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-keep")) return sandbox_check(getpid(), NULL, 0) != 1;
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
@@ -538,218 +525,10 @@ int main(int argc, char **argv) {
     if (times) return 21 + times;
     if (close(timestamps) || close(metadata) || close(metadata_dir)) return 26;
 
-#ifdef VMIA_MIXED_EXEC
-    // The shared process policy still applies after replacing a Mach-O with a Linux ELF.
-    pid_t child = fork();
-    if (!child) {
-        execl("/namespace-linux", "namespace-linux", (char *)NULL);
-        _exit(127);
-    }
-    int status;
-    if (child < 0 || waitpid(child, &status, 0) != child || status || access("blocked/keep", F_OK)) return 9;
-#endif
+    // The instance runs Darwin programs: a Linux one is a file of no format it knows, so none escapes
+    // the policy by it.
+    if (execl("/linux-program", "linux-program", (char *)NULL) != -1 || errno != ENOEXEC) return 9;
 
     static const char message[] = "Darwin child wrote this\n";
     return write(9, message, sizeof(message) - 1) != sizeof(message) - 1;
 }
-
-#else
-
-#include <dirent.h>
-#include <linux/netlink.h>
-#include <net/if.h>
-#include <netinet/in.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/mount.h>
-#include <sys/prctl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-
-static int prepare_inbound_sockets(void) {
-    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    int client = socket(AF_INET, SOCK_STREAM, 0);
-    int unconnected = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    int connected = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    int routing = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    int pair[2];
-    if (listener < 0 || client < 0 || unconnected < 0 || connected < 0 || routing < 0 ||
-        socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) || close(routing)) return 1;
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    socklen_t length = sizeof(address);
-    if (bind(listener, (const void *)&address, length) || getsockname(listener, (void *)&address, &length) ||
-        listen(listener, 2) || connect(client, (const void *)&address, length) || write(client, "t", 1) != 1)
-        return 1;
-    address.sin_port = 0;
-    if (bind(unconnected, (const void *)&address, length) || getsockname(unconnected, (void *)&address, &length) ||
-        connect(connected, (const void *)&address, length) || send(connected, "u", 1, 0) != 1 ||
-        getsockname(connected, (void *)&address, &length) ||
-        sendto(unconnected, "c", 1, 0, (const void *)&address, length) != 1 || send(pair[0], "l", 1, 0) != 1)
-        return 1;
-    if (dup2(listener, INBOUND_LISTENER) < 0 || dup2(unconnected, INBOUND_UNCONNECTED) < 0 ||
-        dup2(connected, INBOUND_CONNECTED) < 0 || dup2(pair[1], INBOUND_LOCAL_PAIR) < 0)
-        return 1;
-    execl("/namespace-child", "namespace-child", "inbound-policy", (char *)NULL);
-    return 1;
-}
-
-static int verify_inbound_policy(void) {
-    if (listen(INBOUND_LISTENER, 2) != -1 || errno != EPERM ||
-        socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) != -1 || errno != EPERM)
-        return 1;
-    int option = 1;
-    socklen_t option_size = sizeof(option);
-    if (setsockopt(INBOUND_CONNECTED, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option)) != -1 || errno != EPERM ||
-        getsockopt(INBOUND_CONNECTED, SOL_SOCKET, SO_REUSEADDR, &option, &option_size) != -1 || errno != EPERM)
-        return 1;
-    char byte;
-    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
-    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
-    if (recv(INBOUND_UNCONNECTED, &byte, 1, MSG_PEEK) != -1 || errno != EPERM ||
-        recvmsg(INBOUND_UNCONNECTED, &msg, MSG_PEEK) != -1 || errno != EPERM ||
-        read(INBOUND_UNCONNECTED, &byte, 1) != 1 || byte != 'u' ||
-        recv(INBOUND_CONNECTED, &byte, 1, 0) != 1 || byte != 'c' ||
-        recv(INBOUND_LOCAL_PAIR, &byte, 1, 0) != 1 || byte != 'l')
-        return 1;
-    int accepted = accept(INBOUND_LISTENER, NULL, NULL);
-    if (accepted < 0 || read(accepted, &byte, 1) != 1 || byte != 't' || close(accepted)) return 1;
-    puts("Inherited sockets preserve Darwin receive rules through Linux exec");
-    return 0;
-}
-
-static int verify_network_policy(void) {
-    struct sockaddr_un allowed = {.sun_family = AF_UNIX, .sun_path = "policy-listen"};
-    struct sockaddr_un denied = {.sun_family = AF_UNIX, .sun_path = "policy-listen-denied"};
-    struct sockaddr_un alias = {.sun_family = AF_UNIX, .sun_path = "policy-alias"};
-    struct sockaddr_un blocked_bind = {.sun_family = AF_UNIX, .sun_path = "policy-bind-denied"};
-    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-    int other = socket(AF_UNIX, SOCK_STREAM, 0);
-    int client = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listener < 0 || other < 0 || client < 0 ||
-        bind(other, (const void *)&blocked_bind, sizeof(blocked_bind)) != -1 || errno != EPERM ||
-        bind(other, (const void *)&denied, sizeof(denied)) || listen(other, 1) ||
-        bind(listener, (const void *)&allowed, sizeof(allowed)) || listen(listener, 1) ||
-        connect(client, (const void *)&denied, sizeof(denied)) != -1 || errno != EPERM ||
-        symlink(allowed.sun_path, alias.sun_path) || connect(client, (const void *)&alias, sizeof(alias))) return 1;
-    char byte;
-    int accepted = accept(listener, NULL, NULL);
-    if (accepted < 0 || write(client, "x", 1) != 1 || read(accepted, &byte, 1) != 1 || byte != 'x' ||
-        close(client) || close(accepted) || close(listener)) return 1;
-    client = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (client < 0 || unlink(allowed.sun_path) || symlink(denied.sun_path, allowed.sun_path) ||
-        connect(client, (const void *)&allowed, sizeof(allowed)) != -1 || errno != EPERM || close(client) ||
-        close(other)) return 1;
-
-    int packet = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-    const struct sockaddr_un abstract = {.sun_family = AF_UNIX, .sun_path = "\0vmia-policy"};
-    if (packet < 0 || connect(packet, (const void *)&abstract, sizeof(abstract)) != -1 || errno != EPERM ||
-        close(packet)) return 1;
-
-    const struct sockaddr_in loopback = {
-        .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
-    };
-    int udp = socket(AF_INET, SOCK_DGRAM, 0);
-    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
-    struct msghdr msg = {.msg_name = (void *)&loopback, .msg_namelen = sizeof(loopback),
-                         .msg_iov = &iov, .msg_iovlen = 1};
-    return udp < 0 || connect(udp, (const void *)&loopback, sizeof(loopback)) != -1 || errno != EPERM ||
-           sendto(udp, &byte, 1, 0, (const void *)&loopback, sizeof(loopback)) != -1 || errno != EPERM ||
-           sendmsg(udp, &msg, 0) != -1 || errno != EPERM || close(udp);
-}
-
-static int verify_mounts(void) {
-    int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return 1;
-    char options[96];
-    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u", fd, getuid(), getgid());
-    if (mount("vmia", "mount-blocked", "fuse", 0, options) != -1 || errno != EPERM ||
-        mount("vmia", "mount-alias", "fuse", 0, options) != -1 || errno != EPERM ||
-        mount("vmia", "mount-allowed", "fuse", 0, options) ||
-        umount2("mount-allowed", MNT_DETACH) || close(fd)) return 1;
-
-    fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return 1;
-    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u", fd, getuid(), getgid());
-    return mount("vmia", "unmount-blocked", "fuse", 0, options) ||
-           umount2("unmount-blocked", MNT_DETACH) != -1 || errno != EPERM || close(fd);
-}
-
-static int verify_process_info_policy(void) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/status", getppid());
-    if (open(path, O_RDONLY) != -1 || errno != EPERM ||
-        open("/proc/self/stat", O_RDONLY) != -1 || errno != EPERM ||
-        open("/proc/self/fdinfo/1", O_RDONLY) != -1 || errno != EPERM ||
-        readlink("/proc/self/fd/1", path, sizeof(path)) != -1 || errno != EPERM ||
-        prctl(PR_SET_NAME, "vmia-sandbox", 0, 0, 0) != -1 || errno != EPERM) return 1;
-    int status = open("/proc/self/status", O_RDONLY);
-    DIR *proc = opendir("/proc");
-    if (status < 0 || close(status) || !proc) return 1;
-    int listed = 0;
-    for (struct dirent *entry; (entry = readdir(proc));)
-        if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') listed = 1;
-    return closedir(proc) || listed;
-}
-
-static int verify_link_address_policy(void) {
-    char address[32] = {0};
-    int sys = open("/sys/class/net/eth0/address", O_RDONLY);
-    if (sys < 0 || read(sys, address, sizeof(address)) != 18 || close(sys) ||
-        strcmp(address, "02:00:00:00:00:00\n")) return 1;
-    struct ifreq interface = {.ifr_name = "eth0"};
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    return sock < 0 || ioctl(sock, SIOCGIFHWADDR, &interface) || close(sock) ||
-           memcmp(interface.ifr_hwaddr.sa_data, (const char[6]){2}, 6);
-}
-
-int main(int argc, char **argv) {
-    if (argc >= 2 && !strcmp(argv[1], "inbound-start")) return prepare_inbound_sockets();
-    if (argc >= 2 && !strcmp(argv[1], "inbound-check")) return verify_inbound_policy();
-    if (verify_process_info_policy()) return 9;
-    if (verify_link_address_policy()) return 10;
-    if (verify_network_policy()) {
-        perror("Darwin sandbox on Linux sockets");
-        return 7;
-    }
-    if (verify_mounts()) {
-        perror("Darwin sandbox on Linux mount namespace");
-        return 5;
-    }
-    if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 4;
-    if (verify_sysv_denied()) return 6;
-    // A denied Darwin PTY extension does not deny opening the guest device.
-    int terminal = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK);
-    if (terminal < 0 || close(terminal) ||
-        open("/dev/pts/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK) != -1 || errno != EPERM) return 8;
-    int fd = open("write-blocked/keep", O_RDONLY);
-    if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
-        errno != EPERM || close(fd)) return 1;
-    struct timespec times[2] = {{600000, 0}, {600000, 0}};
-    fd = open("metadata-blocked/linux-keep", O_RDONLY);
-    struct winsize size = {0};
-    if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM ||
-        ioctl(fd, TIOCSWINSZ, &size) != -1 || errno != EPERM || close(fd)) return 1;
-    if (execl("/parent", "parent", (char *)NULL) != -1 || errno != EPERM) return 2;
-    if (getxattr("/vmia-xattr-open", "com.example.vmia.attribute", NULL, 0) != 6 ||
-        getxattr("/vmia-xattr-restricted", "com.example.vmia.attribute", NULL, 0) != -1 || errno != EPERM)
-        return 3;
-    fd = open("/vmia-xattr-open", O_RDONLY);
-    if (fd < 0 || fsetxattr(fd, "system.posix_acl_access", "x", 1, XATTR_CREATE) != -1 || errno != EPERM ||
-        fremovexattr(fd, "system.posix_acl_default") != -1 || errno != EPERM || close(fd)) return 3;
-    fd = open("/vmia-xattr-restricted", O_RDONLY);
-    if (fd < 0 ||
-        setxattr("/vmia-xattr-alias", "com.example.vmia.attribute", "x", 1, XATTR_REPLACE) != -1 ||
-        errno != EPERM ||
-        removexattr("/vmia-xattr-pattern", "com.example.vmia.attribute") != -1 || errno != EPERM ||
-        fremovexattr(fd, "com.example.vmia.attribute") != -1 || errno != EPERM || close(fd)) return 3;
-    return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
-           unlink("blocked/keep") != -1 || errno != EPERM ||
-           open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||
-           open("write-blocked/keep", O_WRONLY) != -1 || errno != EPERM ||
-           truncate("write-blocked/keep", 0) != -1 || errno != EPERM ||
-           chmod("metadata-blocked/linux-keep", 0644) != -1 || errno != EPERM ||
-           chown("metadata-blocked/linux-keep", -1, -1) != -1 || errno != EPERM;
-}
-
-#endif

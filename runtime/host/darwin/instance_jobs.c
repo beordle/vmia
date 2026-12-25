@@ -9,6 +9,7 @@
 #include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
+#include "core/task/darwin_state.h"
 #include "core/task/darwin_syscall.h"
 
 #include <errno.h>
@@ -243,7 +244,10 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
         uuid_copy(id->platform, instance->vp_store.platform);
         uuid_unparse_upper(id->platform, id->platform_string);
     }
-    if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    if (boot_darwin) {
+        shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+        shared->processes.instance_personality = KERNEL_PERSONALITY_DARWIN; // before launchd is there
+    }
     if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
     shared->personality_processes.sandbox_schema = sandbox_schema;
