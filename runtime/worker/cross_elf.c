@@ -409,6 +409,23 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
 static size_t thread_read_code(void *ctx, uint64_t at, unsigned char *out, size_t max) {
     return read_code(((CrossThread *)ctx)->memory, at, out, max);
 }
+static int thread_same_code(void *ctx, uint64_t at, const unsigned char *code, size_t len) {
+    const GuestMemory *mem = ((CrossThread *)ctx)->memory;
+    if (guest_memory_prefix(mem, (GuestAddress){at}, len, GUEST_EXEC) < len) return 0;
+    if (guest_memory_piece(mem, at, len) >= len) {
+        const void *host_ptr = guest_memory_data(mem, at);
+        if (host_ptr) return memcmp(host_ptr, code, len) == 0;
+    }
+    unsigned char buf[256];
+    for (size_t off = 0; off < len; ) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        guest_memory_read(mem, at + off, buf, chunk);
+        if (memcmp(buf, code + off, chunk) != 0) return 0;
+        off += chunk;
+    }
+    return 1;
+}
 static int thread_writable(void *ctx, uint64_t at, size_t len) {
     return guest_code_writable(((CrossThread *)ctx)->space, at, len);
 }
@@ -550,6 +567,7 @@ int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, 
         .ctx = t,
         .guest = guest->ir,
         .read_code = thread_read_code,
+        .same_code = thread_same_code,
         .lift = thread_lift,
         .generation = &t->space->jit.code.count,
         .writable = thread_writable,

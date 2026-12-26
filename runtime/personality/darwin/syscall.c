@@ -677,12 +677,24 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
 }
 
 static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
-    enum { LISTPIDS = 1, PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
+    enum { LISTPIDS = 1, PIDINFO = 2, SETCONTROL = 5, TERMINATE = 7, DIRTYCONTROL = 8,
+           SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
+           DIRTY_TRACKED = 1, DIRTY_IS_DIRTY = 4,
            BSD_INFO = 3, TASK_INFO = 4, VNODE_PATH_INFO = 9, PATH_INFO = 11, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18, COALITION_INFO = 20,
            PLATFORM_INFO = 30, LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
            RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t pid = task->process->pid;
+    if (args[0] == TERMINATE) {
+        int32_t target = (int32_t)args[1];
+        if (target <= 0) return -LINUX_EINVAL;
+        // XNU proc_terminate(): SIGKILL when tracked and clean, otherwise SIGTERM; returns signal sent.
+        int flags = table ? kernel_ptable_darwin_dirty(table, pid, target, kernel_task_cred(task),
+                                                       KERNEL_DARWIN_DIRTY_GET, 0) : -1;
+        int sig = (flags >= 0 && (flags & DIRTY_TRACKED) && !(flags & DIRTY_IS_DIRTY)) ? 9 : 15;
+        int err = kernel_kill(task, target, sig);
+        return err < 0 ? err : sig;
+    }
     if (args[0] == LISTPIDS) {
         unsigned type = (uint32_t)args[1];
         uint32_t filter = (uint32_t)args[2];
