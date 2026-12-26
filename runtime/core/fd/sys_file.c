@@ -2650,8 +2650,9 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
                       KernelPath *path, int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
-    *nofollow = args[5] == KFILE_XATTR_LINK;
-    if (args[5] == KFILE_XATTR_FD) {
+    uint64_t form = args[5] & KFILE_XATTR_FORM_MASK;
+    *nofollow = form == KFILE_XATTR_LINK;
+    if (form == KFILE_XATTR_FD) {
         const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
         if (!resource) return -LINUX_EBADF;
         if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
@@ -2722,7 +2723,7 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
     const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
         !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     const int restricted_acl = acl && policy_path(KERNEL_POLICY_WRITE_ACL, NULL, 0);
-    if (args[5] == KFILE_XATTR_FD) {
+    if ((args[5] & KFILE_XATTR_FORM_MASK) == KFILE_XATTR_FD) {
         const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
         if (!file) return -LINUX_EBADF;
         if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr)
@@ -2840,6 +2841,42 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     }
     int64_t result = !strcmp(name, KERNEL_FCAPS_XATTR) ? fcaps_xattr(files, memory, op, args, buffer, size)
                                                         : xattr_at(files, memory, op, args, name, buffer, size, 0);
+    // Guests whose personality allows unprefixed xattr names (e.g. com.apple.*) fail with
+    // EOPNOTSUPP on Linux hosts because Linux VFS requires a namespace prefix; retry under
+    // "user.guest." so missing attrs return ENODATA and writes persist cleanly.
+    static const char unprefixed_xattr_prefix[] = "user.guest.";
+    if ((args[5] & KFILE_XATTR_UNPREFIXED) && op != KFILE_LISTXATTR && result == -LINUX_EOPNOTSUPP &&
+        strncmp(name, "user.", 5) && strncmp(name, "security.", 9) &&
+        strncmp(name, "system.", 7) && strncmp(name, "trusted.", 8)) {
+        size_t plen = sizeof(unprefixed_xattr_prefix) - 1;
+        size_t nlen = strlen(name);
+        if (plen + nlen <= KXATTR_NAME_MAX) {
+            char mapped[KXATTR_NAME_MAX + 1];
+            memcpy(mapped, unprefixed_xattr_prefix, plen);
+            memcpy(mapped + plen, name, nlen + 1);
+            result = xattr_at(files, memory, op, args, mapped, buffer, size, 0);
+        }
+    }
+    if ((args[5] & KFILE_XATTR_UNPREFIXED) && op == KFILE_LISTXATTR && result > 0 && size) {
+        size_t plen = sizeof(unprefixed_xattr_prefix) - 1;
+        size_t out_len = 0;
+        size_t src = 0;
+        size_t total = (size_t)result <= size ? (size_t)result : size;
+        while (src < total) {
+            size_t len = strnlen((const char *)buffer + src, total - src);
+            if (src + len >= total) break;
+            const char *entry = (const char *)buffer + src;
+            size_t entry_len = len + 1;
+            if (len > plen && !memcmp(entry, unprefixed_xattr_prefix, plen)) {
+                entry += plen;
+                entry_len -= plen;
+            }
+            memmove(buffer + out_len, entry, entry_len);
+            out_len += entry_len;
+            src += len + 1;
+        }
+        result = (int64_t)out_len;
+    }
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;

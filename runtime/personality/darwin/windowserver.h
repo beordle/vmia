@@ -54,6 +54,11 @@ void kernel_darwin_windowserver_present(const GuestMemory *memory, uint32_t surf
                                         uint32_t width, uint32_t height,
                                         uint32_t bytes_per_row, uint32_t pixel_format,
                                         uint64_t guest_pixels_va, size_t size);
+int kernel_darwin_windowserver_has_frame_target(void);
+void kernel_darwin_windowserver_present_host_pixels(uint32_t window_id, uint32_t surface_id,
+                                                    uint32_t width, uint32_t height,
+                                                    uint32_t bytes_per_row, uint32_t pixel_format,
+                                                    const void *pixels, size_t size);
 
 // Host display window metadata & lifecycle hooks (registered by runtime/display/).
 typedef struct {

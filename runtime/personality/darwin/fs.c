@@ -541,10 +541,20 @@ int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
 
 int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
     KernelFiles *files = task->process->files;
-    const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
-    if (!file) return -LINUX_EBADF;
+    GuestFileDescription *desc = guest_fd_acquire(files->table, (int)args[0]);
+    if (!desc) return -LINUX_EBADF;
+    const GuestFdResource *file = guest_file_resource(desc);
     char path[DARWIN_PATH_MAX];
     int error = kernel_files_describe_file(files, file, path, sizeof(path));
+    if (error) {
+        uint64_t number = 0;
+        struct DarwinOpenedPaths *paths = __atomic_load_n(&kernel_darwin_state(task->process)->opened_paths, __ATOMIC_ACQUIRE);
+        if (paths && !file_number(desc, &number) && number) {
+            int64_t got = kernel_ino_path_table_get(&paths->table, number, path, sizeof(path));
+            if (got > 0) error = 0;
+        }
+    }
+    guest_file_release(desc);
     return error ? error : guest_copy_out(memory, args[2], path, strlen(path) + 1);
 }
 
@@ -611,6 +621,28 @@ void darwin_volume_identity(KernelStat *st, const KernelMount *mount) {
     if (st->dev && !(st->dev & 0xff000000u)) st->dev |= 0x01000000u;
 }
 
+static void darwin_aux_volume_override(const char *pathname, const char **on, uint64_t *dev) {
+    if (!pathname || !on || !*on || strcmp(*on, "/") != 0) return;
+    static const struct { const char *prefix; size_t len; uint32_t tag; } aux_vols[] = {
+        {"/System/Volumes/Preboot", 23, 0x00100000u},
+        {"/System/Volumes/VM", 18, 0x00200000u},
+        {"/System/Volumes/Update", 22, 0x00300000u},
+        {"/System/Volumes/Hardware", 24, 0x00400000u},
+        {"/System/Volumes/xarts", 21, 0x00500000u},
+        {"/System/Volumes/iSCPreboot", 26, 0x00600000u},
+        {"/System/Volumes/Recovery", 24, 0x00700000u},
+        {"/System/Volumes/BaseSystem", 26, 0x00800000u},
+    };
+    for (size_t i = 0; i < sizeof(aux_vols) / sizeof(aux_vols[0]); ++i) {
+        if (!strncmp(pathname, aux_vols[i].prefix, aux_vols[i].len) &&
+            (pathname[aux_vols[i].len] == '\0' || pathname[aux_vols[i].len] == '/')) {
+            *on = aux_vols[i].prefix;
+            if (dev) *dev = (*dev ^ aux_vols[i].tag) | 0x01000000u;
+            return;
+        }
+    }
+}
+
 static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const uint64_t args[6],
                             int64_t syscall, int allow_null_output) {
     KernelFiles *files = task->process->files;
@@ -618,6 +650,8 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
     const KernelMount *mount = NULL;
     int error;
     uint64_t output = args[1];
+    char stat_path[DARWIN_PATH_MAX];
+    stat_path[0] = '\0';
     if (syscall == 339) { // fstat64
         GuestFileDescription *file = guest_fd_acquire(files->table, (int)args[0]);
         if (!file) return -LINUX_EBADF;
@@ -626,6 +660,7 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
             st = (KernelStat){.mode = st.mode & 07777, .uid = st.uid, .gid = st.gid, .size = st.size};
         }
         if (!error && !st.dev) mount = darwin_file_mount(files, guest_file_resource(file));
+        if (!error) (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
         guest_file_release(file);
     } else if (syscall == 469 || syscall == 470) { // fstatat, fstatat64
         enum {
@@ -644,19 +679,26 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
             if (!file) return -LINUX_EBADF;
             error = kernel_file_stat(file, &st);
             if (!error && !st.dev) mount = darwin_file_mount(files, guest_file_resource(file));
+            if (!error) (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
             guest_file_release(file);
         } else {
             unsigned flags = (args[3] & (DARWIN_AT_SYMLINK_NOFOLLOW | DARWIN_AT_SYMLINK_NOFOLLOW_ANY))
                              ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+            if (dirfd == KERNEL_AT_FDCWD) (void)guest_copy_string(memory, args[1], stat_path, sizeof(stat_path));
             error = kernel_files_stat_at(files, memory, dirfd, args[1], flags, &st, &mount);
         }
         output = args[2];
     } else {
         unsigned flags = syscall == 340 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+        (void)guest_copy_string(memory, args[0], stat_path, sizeof(stat_path));
         error = kernel_files_stat_at(files, memory, KERNEL_AT_FDCWD, args[0], flags, &st, &mount);
     }
     if (error) return error;
     darwin_volume_identity(&st, mount);
+    if (stat_path[0] == '/' && !strncmp(stat_path, "/System/Volumes/", 16)) {
+        const char *synthetic_on = "/";
+        darwin_aux_volume_override(stat_path, &synthetic_on, &st.dev);
+    }
     DarwinStat64 result = {
         .dev = (int32_t)st.dev, .ino = st.ino, .mode = (uint16_t)st.mode,
         .nlink = (uint16_t)st.nlink, .uid = st.uid, .gid = st.gid, .rdev = (int32_t)st.rdev,
@@ -999,11 +1041,7 @@ int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t name, ui
         // CarbonCore's FSNodeServer_PreWarmVolumeCache unconditionally mounts both "/" and
         // "/System/Volumes/Preboot/" and aborts if they report the same device id. On a
         // single-filesystem non-macOS rootfs, synthesize a distinct Preboot volume id.
-        if (!strcmp(on, "/") &&
-            (!strcmp(pathname, "/System/Volumes/Preboot") || !strncmp(pathname, "/System/Volumes/Preboot/", 24))) {
-            on = "/System/Volumes/Preboot";
-            dev = (st.dev ^ 0x00100000u) | 0x01000000u;
-        }
+        darwin_aux_volume_override(pathname, &on, &dev);
         error = darwin_put_statfs(memory, output, mount, on, &status, dev);
     }
     kernel_path_release(&path);
@@ -1029,7 +1067,9 @@ int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, uint64_t
         darwin_volume_identity(&st, mount);
         char storage[DARWIN_PATH_MAX];
         const char *on = mount ? darwin_volume_root(files, mount, pathname, st.dev, storage) : NULL;
-        error = darwin_put_statfs(memory, output, mount, on, &status, st.dev);
+        uint64_t dev = st.dev;
+        darwin_aux_volume_override(pathname, &on, &dev);
+        error = darwin_put_statfs(memory, output, mount, on, &status, dev);
     }
     guest_file_release(file);
     return error;
@@ -1053,6 +1093,10 @@ static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, 
     if (!mount->ops->stat || mount->ops->stat(mount->fs, node, rest, 1, &st) ||
         (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) return 0;
     darwin_volume_identity(&st, mount);
+    if (name && list->count && st.dev == list->devices[0]) {
+        const char *synthetic_on = "/";
+        darwin_aux_volume_override(name, &synthetic_on, &st.dev);
+    }
     uint64_t dev_key = (name && !strcmp(name, "/System/Volumes/Data")) ? (st.dev ^ 1u) : st.dev;
     for (size_t i = 0; i < list->count; ++i)
         if (list->devices[i] == dev_key) return 0;
@@ -1769,7 +1813,9 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
                             : -LINUX_EOPNOTSUPP;
             if (error == -LINUX_EOPNOTSUPP) {
                 if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) volume.mount_flags |= DARWIN_MNT_RDONLY;
-                if (lookup_path && !strncmp(lookup_path, "/System/", 8) && !darwin_is_system_volume_path(lookup_path)) {
+                if (lookup_path &&
+                    (!strcmp(lookup_path, "/") ||
+                     (!strncmp(lookup_path, "/System/", 8) && !darwin_is_system_volume_path(lookup_path)))) {
                     volume.mount_flags |= DARWIN_MNT_RDONLY | DARWIN_MNT_ROOTFS;
                     volume.volume_format = volume.volume_format_valid = DARWIN_VOL_CAP_FMT_SEALED;
                 }

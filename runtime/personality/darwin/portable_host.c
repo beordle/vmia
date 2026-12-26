@@ -226,6 +226,7 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("26.0", data, size);
     if (!strcmp(name, "kern.osreleasetype")) return copy_sysctl_str("RELEASE", data, size);
     if (!strcmp(name, "kern.iossupportversion")) return copy_sysctl_str("19.0", data, size);
+    if (!strcmp(name, "kern.bootargs")) return copy_sysctl_str("", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
     if (!strcmp(name, "hw.model") || !strcmp(name, "hw.product")) return copy_sysctl_str("VirtualMac2,1", data, size);
     if (!strcmp(name, "hw.targettype")) return copy_sysctl_str("J314c", data, size);
@@ -284,14 +285,10 @@ static int portable_immutable_code(const GuestFdResource *file) {
 
 static int portable_file_volume(const GuestFdResource *file, DarwinFileVolume *volume) {
     (void)file;
-    if (!volume) return -LINUX_EINVAL;
-    *volume = (DarwinFileVolume){
-        .mount_flags = PORTABLE_MNT_LOCAL,
-        .volume_format = 0,
-        .volume_format_valid = 0,
-        .extended_flags = 0,
-    };
-    return 0;
+    (void)volume;
+    // Defer to darwin_fs.c's portable fallback so /System/* reports
+    // DARWIN_MNT_RDONLY | DARWIN_MNT_ROOTFS and DARWIN_VOL_CAP_FMT_SEALED.
+    return -LINUX_EOPNOTSUPP;
 }
 
 static int portable_root_device_status(uint64_t *status) {

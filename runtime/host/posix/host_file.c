@@ -576,6 +576,7 @@ static int (*futimens_broker)(int fd, const struct timespec times[2]);
 static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
+int host_file_is_caged(void) { return host_file_caged; }
 // A cage whose worker opens no host path itself (Linux without Landlock): its broker opens a
 // descriptor's file again for it (reopen_file).
 static int (*reopen_broker)(int fd, int host_flags);

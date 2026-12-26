@@ -586,6 +586,7 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
+    if (table && !kernel_ptable_darwin_sandbox_schema(table)) return 0;
     if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
@@ -621,6 +622,9 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
 
 static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, uint64_t address, int install) {
     KernelProcessTable *table = kernel_cred_table(task->process);
+    if (!darwin->sandbox_builtin && table &&
+        (!kernel_ptable_darwin_sandbox_schema(table) || (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)))
+        return 0;
     if (!darwin->sandbox_builtin || !table || kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362)
         return install ? -LINUX_EINVAL : -LINUX_ENOENT;
     struct { uint64_t name, container, container_size; } request = {0};

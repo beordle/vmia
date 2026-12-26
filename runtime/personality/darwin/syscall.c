@@ -145,15 +145,16 @@ static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
 
 static int64_t darwin_xattr(KernelTask *task, const GuestMemory *memory, const uint64_t args[8],
                             KernelFileCall operation, int fd_form) {
-    enum { NOFOLLOW = 1, CREATE = 2, REPLACE = 4 };
+    enum { NOFOLLOW = 1, CREATE = 2, REPLACE = 4, NOSECURITY = 8, NODEFAULT = 16, SHOWCOMPRESSION = 32 };
     if (!task->process->files) return -LINUX_ENOSYS;
     int remove = operation == KFILE_REMOVEXATTR;
     uint64_t options = args[remove ? 2 : 5];
-    uint64_t supported = fd_form ? 0 : NOFOLLOW;
+    uint64_t supported = (fd_form ? 0 : NOFOLLOW) | NOSECURITY | NODEFAULT | SHOWCOMPRESSION;
     if (operation == KFILE_SETXATTR) supported |= CREATE | REPLACE;
     if ((!remove && args[4]) || (options & ~supported)) return -LINUX_EOPNOTSUPP;
     if ((options & (CREATE | REPLACE)) == (CREATE | REPLACE)) return -LINUX_EINVAL;
-    uint64_t form = fd_form ? KFILE_XATTR_FD : (options & NOFOLLOW) ? KFILE_XATTR_LINK : KFILE_XATTR_PATH;
+    uint64_t form = (fd_form ? KFILE_XATTR_FD : (options & NOFOLLOW) ? KFILE_XATTR_LINK : KFILE_XATTR_PATH) |
+                    KFILE_XATTR_UNPREFIXED;
     uint64_t request[6] = {args[0], args[1], remove ? 0 : args[2], remove ? 0 : args[3],
                            (options & (CREATE | REPLACE)) >> 1, form};
     return kernel_files_operation(task->process->files, memory, operation, request);
@@ -496,8 +497,11 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
     darwin_audit_sync_initial_flag(&info);
     if (!state->audit_graphics) {
         state->audit_graphics = HEADLESS;
-        if (kernel_ptable_darwin_external_root(kernel_cred_table(task->process)) &&
-            (getenv("ELFRUN_GRAPHICS") || getenv("ELFRUN_LAUNCHD_PLIST"))) {
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        if (ptable && ptable->records && (ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+            state->audit_graphics = GRAPHICS;
+        } else if (kernel_ptable_darwin_external_root(ptable) &&
+                   (getenv("ELFRUN_GRAPHICS") || getenv("ELFRUN_LAUNCHD_PLIST"))) {
             state->audit_graphics = GRAPHICS;
         } else if (darwin_external_service_allowed(task) && darwin->service_has_graphics &&
                    darwin->service_has_graphics()) {
@@ -1786,12 +1790,21 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 310: call.number = 156; break;        // getsid
     case 187: call.number = 83; break;         // fdatasync
     case 240:                                  // listxattr
-        if (args[3] & ~1u) result.value = -LINUX_EOPNOTSUPP;
-        else call.number = (args[3] & 1u) ? 12 : 11;
+        if (!task->process->files) result.value = -LINUX_ENOSYS;
+        else if (args[3] & ~(uint64_t)(1u | 8u | 16u | 32u)) result.value = -LINUX_EOPNOTSUPP;
+        else {
+            uint64_t req[6] = {args[0], args[1], args[2], 0, 0,
+                               ((args[3] & 1u) ? KFILE_XATTR_LINK : KFILE_XATTR_PATH) | KFILE_XATTR_UNPREFIXED};
+            result.value = kernel_files_operation(task->process->files, memory, KFILE_LISTXATTR, req);
+        }
         break;
     case 241:                                  // flistxattr
-        if (args[3]) result.value = -LINUX_EOPNOTSUPP;
-        else call.number = 13;
+        if (!task->process->files) result.value = -LINUX_ENOSYS;
+        else if (args[3] & ~(uint64_t)(8u | 16u | 32u)) result.value = -LINUX_EOPNOTSUPP;
+        else {
+            uint64_t req[6] = {args[0], args[1], args[2], 0, 0, KFILE_XATTR_FD | KFILE_XATTR_UNPREFIXED};
+            result.value = kernel_files_operation(task->process->files, memory, KFILE_LISTXATTR, req);
+        }
         break;
     case 466: { // faccessat
         int fd = (int)args[0] == DARWIN_AT_FDCWD ? KERNEL_AT_FDCWD : (int)args[0];
