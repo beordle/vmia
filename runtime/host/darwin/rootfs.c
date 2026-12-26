@@ -612,6 +612,12 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         ensure_upper_dir(upper, "private/var/db/mds/system", 0755) ||
         ensure_upper_marker(upper, "private/var/db/mds/system/.wh..wh..opq"))
         return -1;
+    // Pre-create ConfigurationProfiles/{Settings,Store} so ManagedClient and mdmclient don't
+    // spin-retry open(.createStore.lock, O_CREAT|O_EXCL) for 4s per process on ENOENT.
+    if (ensure_upper_dir(upper, "private/var/db/ConfigurationProfiles", 0755) ||
+        ensure_upper_dir(upper, "private/var/db/ConfigurationProfiles/Settings", 0755) ||
+        ensure_upper_dir(upper, "private/var/db/ConfigurationProfiles/Store", 0755))
+        return -1;
     // Isolate /private/var/protected/{trustd,sfanalytics} so guest trustd (uid 282) creates its own
     // SQLite caches instead of blocking on host live trustd's WAL locks or SIP-protected private/.
     if (ensure_upper_dir(upper, "private/var/protected", 0755) ||
