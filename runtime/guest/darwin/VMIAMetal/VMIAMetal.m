@@ -2243,8 +2243,7 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
         [dev waitFence:fence];
         [self vmiaMarkCompleted];
     } else {
-        _retainedObjects = nil;
-        memset(_retainedSeen, 0, sizeof(_retainedSeen));
+        [self vmiaMarkCompleted];
     }
 }
 - (void)waitUntilScheduled {

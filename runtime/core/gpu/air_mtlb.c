@@ -1459,6 +1459,9 @@ void air_bc_destroy(AirBcModule *mod) {
         free(mod->funcs);
     }
     free(mod->consts);
+    for (uint32_t k = 0; k < mod->const_arr_count && k < 16u; ++k) {
+        free(mod->const_arr_data[k]);
+    }
     if (mod->insts) {
         for (size_t i = 0; i < mod->inst_count; ++i) {
             free(mod->insts[i].switch_vals);

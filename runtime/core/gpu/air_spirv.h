@@ -123,6 +123,9 @@ typedef struct {
     uint8_t is_null;
     uint8_t is_undef;
     uint8_t vec_len;          // 0 = scalar, 2..4 = float vector constant (lanes in vec_bits[0..vec_len-1])
+    uint8_t is_tg_gep;        // 1 = constant GEP into addrspace(3) threadgroup global array
+    uint8_t tg_idx;           // index into mod->tg_global_*
+    uint32_t tg_elem;         // constant element index inside the threadgroup array
     uint64_t bits;            // raw integer or IEEE754 float/half bits
     uint32_t vec_bits[4];     // IEEE754 f32 lane bits when vec_len >= 2
 } AirConst;
@@ -149,6 +152,14 @@ typedef enum {
     AIR_BIND_GLOBAL_INVOCATION_ID = 12,
     AIR_BIND_FRONT_FACING = 13,
     AIR_BIND_COLOR_IN = 14,
+    AIR_BIND_LOCAL_INVOCATION_ID = 15,
+    AIR_BIND_WORKGROUP_ID = 16,
+    AIR_BIND_LOCAL_INVOCATION_INDEX = 17,
+    AIR_BIND_POINT_SIZE_OUT = 18,
+    AIR_BIND_THREADGROUP_MEM = 19,
+    AIR_BIND_SUBGROUP_SIZE = 20,
+    AIR_BIND_SUBGROUP_LOCAL_ID = 21,
+    AIR_BIND_SUBGROUP_ID = 22,
 } AirBindingKind;
 
 typedef struct {
@@ -180,7 +191,18 @@ typedef struct {
     AirFuncConstGlobal func_consts[128];
     uint32_t func_const_count;
     uint32_t inline_sampler_ssas[32]; // SSA IDs of constexpr @__air_sampler_state* globals
+    uint64_t inline_sampler_bits[32]; // low 64-bit state word of each @__air_sampler_state* global
     uint32_t inline_sampler_count;
+    uint32_t tg_global_ssas[8];       // SSA IDs of addrspace(3) threadgroup shared arrays
+    uint32_t tg_global_lens[8];       // element count of each threadgroup array
+    uint32_t tg_global_elem_tys[8];   // AirType index of each threadgroup array element
+    uint32_t tg_global_count;
+    uint32_t const_arr_ssas[16];      // SSA IDs of addrspace(2) constant global arrays (blur weights/offsets/LUTs)
+    uint32_t const_arr_lens[16];      // element count (1..256)
+    uint8_t const_arr_comps[16];      // 1 = scalar, 2..4 = vector lanes per element
+    uint8_t const_arr_is_int[16];     // 1 = u32 scalar elements, 0 = f32 scalar/vector elements
+    uint32_t *const_arr_data[16];     // owned IEEE754 f32 or u32 bits (len * comps words)
+    uint32_t const_arr_count;
     uint32_t global_val_base; // number of global values (globals + funcs) before module constants
     uint32_t func_arg_count;  // parameter count of entry function
     uint32_t param_types[32]; // AirType indices for entry function parameters
@@ -286,6 +308,8 @@ typedef struct {
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;
+    uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 4..7
+    uint8_t inline_sampler_mask;       // bit k (0..3) => slot (4 + k) is a constexpr inline sampler
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.
