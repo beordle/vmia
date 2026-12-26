@@ -4383,6 +4383,8 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     host_file_set_owner_broker(linux_broker_owner);
     // A guest's own extended attributes: the cage has no attribute calls (BIO_XATTR).
     host_file_set_xattr_broker(linux_broker_xattr);
+    // Internal VMIA directory/storage attributes (user.vmia.dirflags, user.vmia.rootless) for Darwin datavaults.
+    host_file_set_internal_xattr_broker(linux_broker_internal_xattr);
     host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);

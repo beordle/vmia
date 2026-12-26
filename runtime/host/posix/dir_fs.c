@@ -426,10 +426,7 @@ static ssize_t fd_getxattr(int fd, const char *attr, void *value, size_t size) {
 #ifdef __APPLE__
     return fgetxattr(fd, attr, value, size, 0, 0);
 #else
-    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
-    return getxattr(proc_path, attr, value, size);
+    return host_file_internal_xattr(fd, KXATTR_GET, attr, value, size);
 #endif
 }
 
@@ -437,10 +434,7 @@ static int fd_setxattr(int fd, const char *attr, const void *value, size_t size)
 #ifdef __APPLE__
     return fsetxattr(fd, attr, value, size, 0, 0);
 #else
-    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
-    return setxattr(proc_path, attr, value, size, 0);
+    return host_file_internal_xattr(fd, KXATTR_SET, attr, (void *)value, size) < 0 ? -1 : 0;
 #endif
 }
 
@@ -448,10 +442,7 @@ static int fd_removexattr(int fd, const char *attr) {
 #ifdef __APPLE__
     return fremovexattr(fd, attr, 0);
 #else
-    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
-    return removexattr(proc_path, attr);
+    return host_file_internal_xattr(fd, KXATTR_REMOVE, attr, NULL, 0) < 0 ? -1 : 0;
 #endif
 }
 
@@ -505,9 +496,6 @@ static int read_dir_flags_at_cb(void *context, uint32_t *out) {
 }
 
 static void apply_dir_flags_fd(int fd, KernelStat *out) {
-#ifdef __linux__
-    if (host_file_is_caged()) return;
-#endif
     DirFlagsReadCtx ctx = {.parent = fd};
     uint32_t flags = 0;
     if (!kernel_dir_flags_resolve(out, read_dir_flags_fd_cb, &ctx, &flags))
@@ -516,9 +504,6 @@ static void apply_dir_flags_fd(int fd, KernelStat *out) {
 
 static void apply_dir_flags_at(int parent, const char *name, int nofollow, uint32_t mode, KernelStat *out) {
     (void)mode;
-#ifdef __linux__
-    if (host_file_is_caged()) return;
-#endif
     if (!strcmp(name, ".")) {
         apply_dir_flags_fd(parent, out);
         return;

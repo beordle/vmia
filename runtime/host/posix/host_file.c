@@ -572,6 +572,7 @@ static int (*fchmod_broker)(int fd, unsigned mode);
 static int (*fchmodat_broker)(int dir, const char *name, unsigned mode);
 static HostOwnerBroker owner_broker;
 static HostXattrBroker xattr_broker;
+static HostInternalXattrBroker internal_xattr_broker;
 static int (*futimens_broker)(int fd, const struct timespec times[2]);
 static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
@@ -585,6 +586,7 @@ void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_brok
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode)) { fchmodat_broker = fn; }
 void host_file_set_owner_broker(HostOwnerBroker broker) { owner_broker = broker; }
 void host_file_set_xattr_broker(HostXattrBroker broker) { xattr_broker = broker; }
+void host_file_set_internal_xattr_broker(HostInternalXattrBroker broker) { internal_xattr_broker = broker; }
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2])) { futimens_broker = fn; }
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap)) { fd_locks_broker = fn; }
 
@@ -870,6 +872,17 @@ int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrO
     ssize_t result = host_file_caged ? xattr_broker(dir, name, nofollow, op, attribute, value, size, flags)
                                      : host_xattr_at(dir, name, nofollow, op, attribute, value, size, flags);
     return result < 0 ? -linux_errno_from_posix(errno) : (int64_t)result;
+}
+
+ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size) {
+    if (host_file_caged) {
+        if (!internal_xattr_broker) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return internal_xattr_broker(fd, op, attribute, value, size);
+    }
+    return host_xattr_at(fd, ".", 0, op, attribute, value, size, 0);
 }
 
 // The owner calls, made where this process may: by itself, or by the broker for a caged worker,
@@ -1817,9 +1830,10 @@ int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, vo
     if (!strcmp(name, ROOTLESS_XATTR)) {
         if (op == KXATTR_SET || op == KXATTR_REMOVE) return -LINUX_EPERM;
         if (op == KXATTR_GET) {
-            // A caged worker's broker answers no internal attribute: ENODATA, and the name itself below.
-            int64_t got = host_file_xattr_at(fd, NULL, 0, KXATTR_GET, INTERNAL_ROOTLESS_XATTR, value, size, 0);
-            if (got != -LINUX_ENODATA) return got;
+            ssize_t got = host_file_internal_xattr(fd, KXATTR_GET, INTERNAL_ROOTLESS_XATTR, value, size);
+            if (got >= 0) return (int64_t)got;
+            int err = linux_errno_from_posix(errno);
+            if (err != LINUX_ENODATA && err != LINUX_EOPNOTSUPP) return -err;
         }
     }
     if (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_REMOVE) return -LINUX_EINVAL;

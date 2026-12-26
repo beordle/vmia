@@ -946,8 +946,9 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
 }
 
 int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path) {
-    if (!table || !(table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) ||
-        kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362) return -LINUX_EOPNOTSUPP;
+    if (!table || !(table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) return -LINUX_EOPNOTSUPP;
+    if (!kernel_ptable_darwin_sandbox_schema(table)) return 0;
+    if (kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362) return -LINUX_EOPNOTSUPP;
     KernelDarwinContainer entry = {.owner = owner};
     if (strlen(path) >= sizeof(entry.path) ||
         !darwin_sandbox_container_id(path, entry.identity, sizeof(entry.identity))) return -LINUX_EINVAL;
