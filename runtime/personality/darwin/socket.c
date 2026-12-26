@@ -295,6 +295,19 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
         if (guest_copy_in(memory, addr_arg, buf, addr_len)) return -LINUX_EFAULT;
         int err = darwin_sockaddr_to_linux(buf, addr_len);
         if (err) return err;
+        // Route /var/run/mDNSResponder to the built-in portable mDNSResponder stub so
+        // launchd creating the socket path on Linux does not intercept DNS/Bonjour IPC
+        // into a guest mDNSResponder that lacks macOS kernel networking.
+        if ((number == 98 || number == 409) && addr_len > 2 && buf[0] == 1 && buf[1] == 0) {
+            char upath[128];
+            size_t ulen = addr_len - 2;
+            if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
+            memcpy(upath, buf + 2, ulen);
+            upath[ulen] = '\0';
+            if (!strcmp(upath, "/var/run/mDNSResponder") || !strcmp(upath, "/private/var/run/mDNSResponder")) {
+                if (!darwin_mdns_connect(task, (int)args[0])) return 0;
+            }
+        }
         int64_t scratch = darwin_scratch_acquire(task);
         if (scratch < 0) return scratch;
         int64_t ret = guest_copy_out(memory, (uint64_t)scratch, buf, addr_len) ? -LINUX_EFAULT : 0;
@@ -304,18 +317,6 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
             ret = kernel_darwin_linux_syscall(task, &call).value;
         }
         darwin_scratch_release(task, (uint64_t)scratch);
-        if ((number == 98 || number == 409) && (ret == -LINUX_ENOENT || ret == -LINUX_ECONNREFUSED) &&
-            addr_len > 2 && buf[0] == 1 && buf[1] == 0) {
-            char upath[128];
-            size_t ulen = addr_len - 2;
-            if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
-            memcpy(upath, buf + 2, ulen);
-            upath[ulen] = '\0';
-            if (!strcmp(upath, "/var/run/mDNSResponder") || !strcmp(upath, "/private/var/run/mDNSResponder")) {
-                int merr = darwin_mdns_connect(task, (int)args[0]);
-                if (!merr) ret = 0;
-            }
-        }
         return (unix_dgram_noblock && ret == -LINUX_EAGAIN) ? -LINUX_ENOBUFS : ret;
     }
     case 30: case 404: case 31: case 32: case 29: case 403: { // accept[_nocancel], getpeername, getsockname, recvfrom[_nocancel]

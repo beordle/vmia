@@ -2543,6 +2543,12 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     if (relock) kernel_darwin_abi_unlock(task->process);
     // WAIT_FENCE is lock-free on the host backend (shared fence page + wakeup pipe)
     // and must not serialize against concurrent SUBMIT calls on the GPU main thread.
+    // For ops that drain the async Vulkan worker, flush lock-free before taking gpu_lock
+    // so WindowServer's ws_main_thread never stalls behind an in-flight software draw/JIT.
+    if (request.selector == VMIA_GPU_OP_SUBMIT ||
+        request.selector == VMIA_GPU_OP_UPLOAD_TEXTURE ||
+        request.selector == VMIA_GPU_OP_READ_TEXTURE)
+        kernel_gpu_flush(&state->gpu);
     int need_gpu_lock = state->gpu_lock_ready && request.selector != VMIA_GPU_OP_WAIT_FENCE;
     if (need_gpu_lock) kernel_mutex_lock(&state->gpu_lock);
     int err = kernel_gpu_dispatch(&state->gpu, request.selector,
