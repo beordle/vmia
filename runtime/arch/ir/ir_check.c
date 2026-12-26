@@ -126,7 +126,8 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             stored = 1;
             break;
         case IR_CMPXCHG:
-            if (!is_int(ty) || ta != IR_I64 || tb != ty || tc != ty) bad = "two integers at an i64 address";
+            if ((!is_int(ty) && ty != IR_V128) || ta != IR_I64 || tb != ty || tc != ty)
+                bad = "two integers or v128s at an i64 address";
             swapped = stored ? IR_NONE : i;
             stored = 1;
             break;

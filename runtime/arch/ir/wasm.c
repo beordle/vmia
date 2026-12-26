@@ -2505,6 +2505,7 @@ static int emit_operation(Fn *f, uint32_t i) {
         return 0;
     }
     case IR_ATOMIC_RMW: case IR_CMPXCHG: {
+        if (ty == IR_V128) return -1;
         // A read and a write (wasm.h, "Atomics"). A fault of the read is a read's, of the alignment a
         // write's, as the interpreter has them.
         uint32_t address = f->t64[0], host = f->t32[0];

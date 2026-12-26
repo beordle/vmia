@@ -389,6 +389,53 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
             fill_fault(b, op, state, values, IR_FAULT_GENERAL, a, 1, exit);
             return 1;
         }
+        if (op->op == IR_CMPXCHG && ty == IR_V128) {
+            IrV128 exp = val_get_v128(values, op->b);
+            IrV128 rep = val_get_v128(values, op->c);
+            void *direct = ir_jit_direct_ptr(mem, fast, a, 16, 1);
+            if (direct && ((uintptr_t)direct & 15u) == 0) {
+#if defined(__aarch64__)
+                uint64_t old_lo, old_hi;
+                uint32_t st_fail;
+                __asm__ __volatile__("1:\n\t"
+                                     "ldaxp %0, %1, [%3]\n\t"
+                                     "cmp %0, %4\n\t"
+                                     "ccmp %1, %5, #0, eq\n\t"
+                                     "b.ne 2f\n\t"
+                                     "stlxp %w2, %6, %7, [%3]\n\t"
+                                     "cbnz %w2, 1b\n\t"
+                                     "b 3f\n\t"
+                                     "2:\n\t"
+                                     "clrex\n\t"
+                                     "3:\n\t"
+                                     : "=&r"(old_lo), "=&r"(old_hi), "=&r"(st_fail)
+                                     : "r"(direct), "r"(exp.lo), "r"(exp.hi), "r"(rep.lo), "r"(rep.hi)
+                                     : "cc", "memory");
+                val_set_v128(values, op_idx, (IrV128){old_lo, old_hi});
+                return 0;
+#endif
+            }
+            unsigned char buf[16] = {0};
+            a64_unaligned_atomic_lock();
+            int f = mem_read_slow(mem, fast, a, buf, 16);
+            if (f) {
+                a64_unaligned_atomic_unlock();
+                fill_fault(b, op, state, values, f, a, 0, exit);
+                return 1;
+            }
+            IrV128 old = ir_v128_from(buf);
+            if (old.lo == exp.lo && old.hi == exp.hi) {
+                ir_v128_bytes(rep, buf);
+                f = mem_write_slow(mem, fast, a, buf, 16);
+            }
+            a64_unaligned_atomic_unlock();
+            if (f) {
+                fill_fault(b, op, state, values, f, a, 1, exit);
+                return 1;
+            }
+            val_set_v128(values, op_idx, old);
+            return 0;
+        }
         void *direct = ir_jit_direct_ptr(mem, fast, a, bytes, 1);
         if (direct) {
             int done = 0;

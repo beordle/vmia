@@ -1705,8 +1705,15 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 IrType pty = (size == 3) ? IR_I64 : IR_I32;
                 IrValue addr2 = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, eb));
                 if (L) {
-                    IrValue v1 = ir_load(b, pty, addr, fl);
-                    IrValue v2 = ir_load(b, pty, addr2, fl);
+                    IrValue v1, v2;
+                    if (size == 3) {
+                        IrValue pair = ir_load(b, IR_V128, addr, fl);
+                        v1 = ir_conv(b, IR_TRUNC, IR_I64, pair);
+                        v2 = ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, pair, pair));
+                    } else {
+                        v1 = ir_load(b, pty, addr, fl);
+                        v2 = ir_load(b, pty, addr2, fl);
+                    }
                     ir_put(b, AARCH64_SLOT_EXCL_ADDR, addr);
                     ir_put(b, AARCH64_SLOT_EXCL_VAL0, size == 3 ? v1 : ir_conv(b, IR_ZEXT, IR_I64, v1));
                     ir_put(b, AARCH64_SLOT_EXCL_VAL1, size == 3 ? v2 : ir_conv(b, IR_ZEXT, IR_I64, v2));
@@ -1734,21 +1741,19 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                     ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                     put_reg(b, rs, 0, 0, fail);
                 } else {
-                    ir_load_state(b, addr, AARCH64_SLOT_SCRATCH, 16u, fl);
-                    IrValue cur0 = ir_get(b, IR_I64, AARCH64_SLOT_SCRATCH);
-                    IrValue cur1 = ir_get(b, IR_I64, AARCH64_SLOT_SCRATCH + 8u);
                     IrValue same_addr = ir_cmp(b, IR_EQ, addr, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_ADDR));
                     IrValue same_size = ir_cmp(b, IR_EQ, ir_get(b, IR_I32, AARCH64_SLOT_EXCL_SIZE),
                                                ir_const(b, IR_I32, 16u));
-                    IrValue match0 = ir_cmp(b, IR_EQ, cur0, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL0));
-                    IrValue match1 = ir_cmp(b, IR_EQ, cur1, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL1));
-                    IrValue ok = ir_bin(b, IR_AND, ir_bin(b, IR_AND, same_addr, same_size),
-                                        ir_bin(b, IR_AND, match0, match1));
-                    IrValue v1 = get_reg(b, rd, 1, 0);
-                    IrValue v2 = get_reg(b, rt2, 1, 0);
-                    ir_put(b, AARCH64_SLOT_SCRATCH, v1);
-                    ir_put(b, AARCH64_SLOT_SCRATCH + 8u, v2);
-                    ir_store_state(b, addr, AARCH64_SLOT_SCRATCH, 16u, ok, fl);
+                    IrValue armed = ir_bin(b, IR_AND, same_addr, same_size);
+                    IrValue exp = ir_vec(b, IR_VUNPCKL, 3,
+                                         ir_conv(b, IR_ZEXT, IR_V128, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL0)),
+                                         ir_conv(b, IR_ZEXT, IR_V128, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL1)));
+                    IrValue rep = ir_vec(b, IR_VUNPCKL, 3,
+                                         ir_conv(b, IR_ZEXT, IR_V128, get_reg(b, rd, 1, 0)),
+                                         ir_conv(b, IR_ZEXT, IR_V128, get_reg(b, rt2, 1, 0)));
+                    IrValue eff_rep = ir_select(b, armed, rep, exp);
+                    IrValue old = ir_cmpxchg(b, addr, exp, eff_rep, fl);
+                    IrValue ok = ir_bin(b, IR_AND, armed, ir_cmp(b, IR_EQ, old, exp));
                     IrValue fail = ir_bin(b, IR_XOR, ok, ir_const(b, IR_I32, 1));
                     ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                     put_reg(b, rs, 0, 0, fail);
@@ -1794,8 +1799,19 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             if (!V) {
                 IrType mty = (opc == 2) ? IR_I64 : IR_I32;
                 if (L) {
-                    IrValue v1 = ir_load(b, mty, addr1, fl);
-                    IrValue v2 = ir_load(b, mty, addr2, fl);
+                    IrValue v1, v2;
+                    if (opc == 2) {
+                        // 64-bit LDP (e.g. objc_msgSend's `ldp x17, x9, [x13], #-16`): ARMv8.4
+                        // FEAT_LSE2 guarantees 16-byte aligned LDP is single-copy atomic. Split
+                        // 64-bit loads allow torn reads of lock-free pairs (e.g. ObjC bucket_t
+                        // {imp, sel}, jumping to imp=0). Load as one IR_V128 (movdqu on x86-64).
+                        IrValue pair = ir_load(b, IR_V128, addr1, fl);
+                        v1 = ir_conv(b, IR_TRUNC, IR_I64, pair);
+                        v2 = ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, pair, pair));
+                    } else {
+                        v1 = ir_load(b, mty, addr1, fl);
+                        v2 = ir_load(b, mty, addr2, fl);
+                    }
                     if (mode == 1 || mode == 3) put_reg(b, rn, 1, 1, wb_addr);
                     if (opc == 1) { // LDPSW
                         put_reg(b, rd, 1, 0, ir_conv(b, IR_SEXT, IR_I64, v1));
@@ -1888,22 +1904,18 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_reg(b, rs, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, old64));
                 put_reg(b, (rs + 1u) & 31u, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, ir_bin(b, IR_SHR, old64, ir_const(b, IR_I64, 32))));
             } else {
-                IrValue addr2 = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, 8));
                 IrValue elo = get_reg(b, rs, 1, 0);
                 IrValue ehi = get_reg(b, (rs + 1u) & 31u, 1, 0);
                 IrValue rlo = get_reg(b, rt, 1, 0);
                 IrValue rhi = get_reg(b, (rt + 1u) & 31u, 1, 0);
-                IrValue clo = ir_load(b, IR_I64, addr, fl);
-                IrValue chi = ir_load(b, IR_I64, addr2, fl);
-                IrValue eq_lo = ir_cmp(b, IR_EQ, clo, elo);
-                IrValue eq_hi = ir_cmp(b, IR_EQ, chi, ehi);
-                IrValue eq = ir_bin(b, IR_AND, eq_lo, eq_hi);
-                IrValue nlo = ir_select(b, eq, rlo, elo);
-                IrValue nhi = ir_select(b, eq, rhi, ehi);
-                (void)ir_cmpxchg(b, addr, elo, nlo, fl);
-                (void)ir_cmpxchg(b, addr2, ehi, nhi, fl);
-                put_reg(b, rs, 1, 0, clo);
-                put_reg(b, (rs + 1u) & 31u, 1, 0, chi);
+                IrValue exp = ir_vec(b, IR_VUNPCKL, 3, ir_conv(b, IR_ZEXT, IR_V128, elo),
+                                     ir_conv(b, IR_ZEXT, IR_V128, ehi));
+                IrValue rep = ir_vec(b, IR_VUNPCKL, 3, ir_conv(b, IR_ZEXT, IR_V128, rlo),
+                                     ir_conv(b, IR_ZEXT, IR_V128, rhi));
+                IrValue old = ir_cmpxchg(b, addr, exp, rep, fl);
+                put_reg(b, rs, 1, 0, ir_conv(b, IR_TRUNC, IR_I64, old));
+                put_reg(b, (rs + 1u) & 31u, 1, 0,
+                        ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, old, old)));
             }
             return 0;
         }
@@ -2425,6 +2437,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
                 return 0;
             }
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
@@ -2433,6 +2446,8 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
         // 5g2. Scalar FP16 (ftype == 3): FMOV/FADD/FSUB/FMUL/FDIV/FCVT/FCMP/FCSEL/FMADD/int<->H
         if ((insn & 0x5e000000u) == 0x1e000000u && ftype == 3) {
+            // FP16 FCMP/FCMPE/FCCMP/FCCMPE update NZCV inside the helper; drop any superblock flag hint.
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP

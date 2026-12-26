@@ -48,4 +48,21 @@ int air_llvm_mtlb_translate_to_spirv_linked(const AirMtlb *lib, const char *name
                                             const AirLlvmLinkedFn *linked_fns, uint32_t linked_count,
                                             AirSpirvModule *out);
 
+typedef struct {
+    uint32_t kind;
+    uint32_t flags;
+    uint64_t value0;
+    uint64_t value1;
+    const char *name;
+    const uint32_t *args;
+    uint32_t arg_count;
+} AirLlvmStitchNode;
+
+// Synthesize an LLVM IR compute kernel from a Metal MTLFunctionStitchingGraph, link and inline
+// its stitchable AIR bitcode functions, and emit SPIR-V 1.3 onto the unified 3-Set ABI.
+int air_llvm_stitch_graph_to_spirv(const AirLlvmLinkedFn *funcs, uint32_t func_count,
+                                   const char *graph_name,
+                                   const AirLlvmStitchNode *nodes, uint32_t node_count,
+                                   AirSpirvModule *out);
+
 #endif
