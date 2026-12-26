@@ -2861,7 +2861,7 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
                 char svbuf[2048];
                 size_t svn = fread(svbuf, 1, sizeof(svbuf) - 1, sv);
                 svbuf[svn] = '\0';
-                fclose(sv);
+                (void)fclose(sv);
                 char os_ver[32] = {0}, os_bld[32] = {0};
                 const char *pv = strstr(svbuf, "<key>ProductVersion</key>");
                 if (pv) {
@@ -2879,25 +2879,28 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
                 }
                 if (os_ver[0] && os_bld[0]) {
                     unsigned vmaj = 0, vmin = 0, vpat = 0;
-                    sscanf(os_ver, "%u.%u.%u", &vmaj, &vmin, &vpat);
-                    uint32_t sys_num = ((vmaj & 0xffu) << 24) | ((vmin & 0xffu) << 16) | ((vpat & 0xffu) << 8);
-                    unsigned bmaj = 0, bmin = 0;
-                    char blet = 'A';
-                    sscanf(os_bld, "%u%c%u", &bmaj, &blet, &bmin);
-                    uint32_t bld_num = ((bmaj & 0xffu) << 21) | (((unsigned)(blet >= 'A' ? blet - 'A' : 0) & 0x1fu) << 16) | ((bmin & 0x7ffu) << 5);
-                    char lw_plist[1024];
-                    snprintf(lw_plist, sizeof(lw_plist),
-                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                             "<plist version=\"1.0\">\n<dict>\n"
-                             "  <key>SystemVersionStampAsNumber</key><integer>%u</integer>\n"
-                             "  <key>SystemVersionStampAsString</key><string>%s</string>\n"
-                             "  <key>BuildVersionStampAsNumber</key><integer>%u</integer>\n"
-                             "  <key>BuildVersionStampAsString</key><string>%s</string>\n"
-                             "</dict>\n</plist>\n",
-                             sys_num, os_ver, bld_num, os_bld);
-                    if (darwin_upper_write(upper, "Users/vmia/Library/Preferences/loginwindow.plist", lw_plist) == 0)
-                        darwin_upper_chown(upper, "Users/vmia/Library/Preferences/loginwindow.plist", 501u, 20u);
+                    if (sscanf(os_ver, "%u.%u.%u", &vmaj, &vmin, &vpat) >= 1) {
+                        uint32_t sys_num = ((vmaj & 0xffu) << 24) | ((vmin & 0xffu) << 16) | ((vpat & 0xffu) << 8);
+                        unsigned bmaj = 0, bmin = 0;
+                        char blet = 'A';
+                        if (sscanf(os_bld, "%u%c%u", &bmaj, &blet, &bmin) >= 2) {
+                            uint32_t bld_num = ((bmaj & 0xffu) << 21) | (((unsigned)(blet >= 'A' ? blet - 'A' : 0) & 0x1fu) << 16) | ((bmin & 0x7ffu) << 5);
+                            char lw_plist[1024];
+                            int lw_n = snprintf(lw_plist, sizeof(lw_plist),
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                                     "<plist version=\"1.0\">\n<dict>\n"
+                                     "  <key>SystemVersionStampAsNumber</key><integer>%u</integer>\n"
+                                     "  <key>SystemVersionStampAsString</key><string>%s</string>\n"
+                                     "  <key>BuildVersionStampAsNumber</key><integer>%u</integer>\n"
+                                     "  <key>BuildVersionStampAsString</key><string>%s</string>\n"
+                                     "</dict>\n</plist>\n",
+                                     sys_num, os_ver, bld_num, os_bld);
+                            if (lw_n > 0 && (size_t)lw_n < sizeof(lw_plist) &&
+                                darwin_upper_write(upper, "Users/vmia/Library/Preferences/loginwindow.plist", lw_plist) == 0)
+                                darwin_upper_chown(upper, "Users/vmia/Library/Preferences/loginwindow.plist", 501u, 20u);
+                        }
+                    }
                 }
             }
         }
