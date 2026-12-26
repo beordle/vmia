@@ -129,6 +129,7 @@ host/posix/host_file.c futimens_broker instance  brokered futimens() hook of a c
 host/posix/host_file.c fd_locks_broker instance  brokered read of a descriptor's host locks for a caged worker
 host/posix/host_file.c owner_broker instance  brokered owner records (user attributes) of a caged worker
 host/posix/host_file.c xattr_broker instance  brokered guest extended attributes (BIO_XATTR) of a caged worker
+host/posix/host_file.c internal_xattr_broker instance  brokered internal directory/storage attributes (BIO_INTERNAL_XATTR) of a caged worker
 host/posix/host_net.c offline_net instance  the sockets of an instance with no network (--egress deny; host/common/offline_net.h), set once before any guest socket; each host process has its copy, as of its descriptors
 host/posix/host_socket.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
 host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker

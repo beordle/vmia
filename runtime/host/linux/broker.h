@@ -178,6 +178,8 @@ ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp 
 // for a caged worker (BIO_XATTR).
 ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
                            void *value, size_t size, unsigned flags);
+// Internal VMIA directory/storage attributes (user.vmia.dirflags, user.vmia.rootless) on a held fd (BIO_INTERNAL_XATTR).
+ssize_t linux_broker_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size);
 void linux_broker_add_mount(const char *host_path, int read_only);
 void linux_broker_set_caged(int caged);
 int linux_broker_is_caged(void);
