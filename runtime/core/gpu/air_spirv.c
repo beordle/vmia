@@ -4364,15 +4364,20 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const SpvVal *lv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
                 uint32_t max_lane = 3u;
                 uint32_t vec_id = cur_vec4;
+                int is_bvec = 0;
                 if (vv && vv->kind == SPV_VAL_VEC2) { vec_id = vv->spv_id; max_lane = 1u; }
                 else if (vv && vv->kind == SPV_VAL_VEC3) { vec_id = vv->spv_id; max_lane = 2u; }
                 else if (vv && vv->kind == SPV_VAL_VEC4) { vec_id = vv->spv_id; max_lane = 3u; }
+                else if (vv && vv->kind == SPV_VAL_BVEC2) { vec_id = vv->spv_id; max_lane = 1u; is_bvec = 1; }
+                else if (vv && vv->kind == SPV_VAL_BVEC3) { vec_id = vv->spv_id; max_lane = 2u; is_bvec = 1; }
+                else if (vv && vv->kind == SPV_VAL_BVEC4) { vec_id = vv->spv_id; max_lane = 3u; is_bvec = 1; }
+                uint32_t elt_ty = is_bvec ? id_bool : id_f32;
                 uint32_t res = next_id++;
                 if (lv && !lv->has_const_u32 && lv->spv_id &&
                     (lv->kind == SPV_VAL_U32 || lv->kind == SPV_VAL_I32)) {
                     uint32_t dyn_idx = spv_as_u32(&ctx, lv, id_c_u32_zero);
                     spv_op(&body, SPV_OP_VECTOR_EXTRACT_DYNAMIC, 5);
-                    spv_push(&body, id_f32);
+                    spv_push(&body, elt_ty);
                     spv_push(&body, res);
                     spv_push(&body, vec_id);
                     spv_push(&body, dyn_idx);
@@ -4380,25 +4385,29 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t lane = (lv && lv->has_const_u32) ? lv->const_u32 : ((ins->op_count >= 2) ? (ins->ops[1] & 3u) : 0u);
                     if (lane > max_lane) lane &= max_lane;
                     spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-                    spv_push(&body, id_f32);
+                    spv_push(&body, elt_ty);
                     spv_push(&body, res);
                     spv_push(&body, vec_id);
                     spv_push(&body, lane);
                 }
-                cur_scalar = res;
-                if (ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_INT) {
-                    uint32_t ui = next_id++;
-                    // 32-bit integer vectors (e.g. load <2 x i32> from float[] SSBO or bitcast <2 x float> to <2 x i32>)
-                    // carry raw 32-bit words in SPV_VAL_VEC2/3/4, whereas i8/i16 vectors carry numeric floats.
-                    uint32_t op_i = (mod->types[ins->type_idx].bits >= 32u && !(vv && vv->is_num_int_vec))
-                                        ? SPV_OP_BITCAST : SPV_OP_CONVERT_F_TO_U;
-                    spv_op(&body, op_i, 4);
-                    spv_push(&body, id_u32);
-                    spv_push(&body, ui);
-                    spv_push(&body, res);
-                    PUB_V(this_val, SPV_VAL_U32, ui);
+                if (is_bvec) {
+                    PUB_V(this_val, SPV_VAL_BOOL, res);
                 } else {
-                    PUB_V(this_val, SPV_VAL_F32, res);
+                    cur_scalar = res;
+                    if (ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_INT) {
+                        uint32_t ui = next_id++;
+                        // 32-bit integer vectors (e.g. load <2 x i32> from float[] SSBO or bitcast <2 x float> to <2 x i32>)
+                        // carry raw 32-bit words in SPV_VAL_VEC2/3/4, whereas i8/i16 vectors carry numeric floats.
+                        uint32_t op_i = (mod->types[ins->type_idx].bits >= 32u && !(vv && vv->is_num_int_vec))
+                                            ? SPV_OP_BITCAST : SPV_OP_CONVERT_F_TO_U;
+                        spv_op(&body, op_i, 4);
+                        spv_push(&body, id_u32);
+                        spv_push(&body, ui);
+                        spv_push(&body, res);
+                        PUB_V(this_val, SPV_VAL_U32, ui);
+                    } else {
+                        PUB_V(this_val, SPV_VAL_F32, res);
+                    }
                 }
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_INSERTELT) {

@@ -2468,7 +2468,7 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
             break;
         }
     } else if (lib && lib->has_mtlb && desc && desc->name[0]) {
-        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v3", 11);
+        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v4", 11);
         spv_key = vk_fnv1a(spv_key, &lib->mtlb_hash, sizeof(lib->mtlb_hash));
         spv_key = vk_fnv1a(spv_key, desc->name, strlen(desc->name) + 1u);
         for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
@@ -2912,7 +2912,8 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_bpp) *out_bpp = 8u;
         return 96u; // VK_FORMAT_R16G16B16A16_SINT
     }
-    if (mtl_fmt == 115u) { // MTLPixelFormatRGBA16Float
+    if (mtl_fmt == 115u || mtl_fmt == 550u || mtl_fmt == 552u || mtl_fmt == 554u || mtl_fmt == 555u) {
+        // MTLPixelFormatRGBA16Float and extended-range BGRA10_XR / BGR10_XR (preserve values outside [0,1])
         if (out_bpp) *out_bpp = 8u;
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
@@ -3287,7 +3288,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 air_llvm_available() && c->create_shader_module) {
                 AirLlvmLinkedFn lfns[16];
                 uint32_t lcnt = 0;
-                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v3-linked", 18);
+                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v4-linked", 18);
                 lkey = vk_fnv1a(lkey, &ffn->lib_ref->mtlb_hash, sizeof(ffn->lib_ref->mtlb_hash));
                 lkey = vk_fnv1a(lkey, ffn->fn_name, strlen(ffn->fn_name) + 1u);
                 for (uint32_t fi = 0; fi < ffn->fc_cnt; ++fi) {
@@ -3339,6 +3340,20 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                         };
                         if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_fmod) == VK_SUCCESS && pso->owned_fmod) {
                             eff_fmod = pso->owned_fmod;
+                            for (uint32_t bi = 0; bi < lspv.binding_count; ++bi) {
+                                if (lspv.bindings[bi].kind == AIR_RES_STORAGE_IMAGE_2D &&
+                                    lspv.bindings[bi].metal_index < 8u) {
+                                    pso->fs_simg_mask |= (uint8_t)(1u << lspv.bindings[bi].metal_index);
+                                }
+                            }
+                            if (lspv.inline_sampler_mask) {
+                                pso->fs_inline_smp_mask |= lspv.inline_sampler_mask;
+                                for (uint32_t k = 0; k < 4u; ++k) {
+                                    if ((lspv.inline_sampler_mask & (1u << k)) && !pso->fs_inline_smps[k]) {
+                                        pso->fs_inline_smps[k] = vk_create_inline_sampler(c, lspv.inline_sampler_states[k]);
+                                    }
+                                }
+                            }
                         }
                     }
                     air_spirv_destroy(&lspv);
