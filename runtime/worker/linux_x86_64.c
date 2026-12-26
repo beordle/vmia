@@ -2809,7 +2809,7 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
                         (void)darwin_upper_write(upper, dst, body);
                     }
                 }
-                fclose(fp);
+                (void)fclose(fp);
             }
         }
         // Seed standard loginable console user vmia (uid 501, gid 20).
@@ -2873,7 +2873,7 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
                         (void)darwin_upper_write(upper, dst, body);
                     }
                 }
-                fclose(fp);
+                (void)fclose(fp);
             }
         }
         static const char kdc_plist[] =

@@ -117,6 +117,7 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
 // and the fchmodat broker; an open file's times (futimens) go to the futimens
 // broker, which, as fchmod's, refuses a file on a read-only mount.
 void host_file_set_caged(int caged);
+int host_file_is_caged(void);
 // The worker opens no host path itself: its broker does (Linux without Landlock), and opens a
 // descriptor's file again for a magic link's reopen (KernelFileOps.reopen): `fn` takes the
 // descriptor and the host's open flags and returns a new descriptor, or -1 with errno.

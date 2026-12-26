@@ -426,6 +426,7 @@ static ssize_t fd_getxattr(int fd, const char *attr, void *value, size_t size) {
 #ifdef __APPLE__
     return fgetxattr(fd, attr, value, size, 0, 0);
 #else
+    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
     snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
     return getxattr(proc_path, attr, value, size);
@@ -436,6 +437,7 @@ static int fd_setxattr(int fd, const char *attr, const void *value, size_t size)
 #ifdef __APPLE__
     return fsetxattr(fd, attr, value, size, 0, 0);
 #else
+    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
     snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
     return setxattr(proc_path, attr, value, size, 0);
@@ -446,9 +448,18 @@ static int fd_removexattr(int fd, const char *attr) {
 #ifdef __APPLE__
     return fremovexattr(fd, attr, 0);
 #else
+    if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
     snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
     return removexattr(proc_path, attr);
+#endif
+}
+
+static int is_noattr_or_unsupported_errno(int err) {
+#ifdef __APPLE__
+    return err == ENOATTR || err == ENOTSUP || err == EOPNOTSUPP;
+#else
+    return err == ENODATA || err == EOPNOTSUPP;
 #endif
 }
 
@@ -471,7 +482,7 @@ static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
     uint32_t value = 0;
     ssize_t got = fd_getxattr(c->parent, "user.vmia.dirflags", &value, sizeof(value));
     if (got < 0) {
-        if (!is_noattr_errno(errno) && errno != ENOTSUP && errno != EOPNOTSUPP) return -LINUX_EIO;
+        if (!is_noattr_or_unsupported_errno(errno)) return -LINUX_EIO;
         *out = 0;
         return 0;
     }
@@ -494,6 +505,9 @@ static int read_dir_flags_at_cb(void *context, uint32_t *out) {
 }
 
 static void apply_dir_flags_fd(int fd, KernelStat *out) {
+#ifdef __linux__
+    if (host_file_is_caged()) return;
+#endif
     DirFlagsReadCtx ctx = {.parent = fd};
     uint32_t flags = 0;
     if (!kernel_dir_flags_resolve(out, read_dir_flags_fd_cb, &ctx, &flags))
@@ -502,6 +516,9 @@ static void apply_dir_flags_fd(int fd, KernelStat *out) {
 
 static void apply_dir_flags_at(int parent, const char *name, int nofollow, uint32_t mode, KernelStat *out) {
     (void)mode;
+#ifdef __linux__
+    if (host_file_is_caged()) return;
+#endif
     if (!strcmp(name, ".")) {
         apply_dir_flags_fd(parent, out);
         return;
