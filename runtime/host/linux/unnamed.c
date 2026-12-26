@@ -22,8 +22,8 @@ int host_unnamed_create(int64_t dir, uint64_t kflags, uint32_t mode, int64_t *fi
 }
 
 int host_unnamed_link(int64_t file, int64_t dir, const char *name) {
-    char source[32];
-    snprintf(source, sizeof(source), "/proc/self/fd/%d", (int)file);
+    char source[48];
+    snprintf(source, sizeof(source), "/proc/thread-self/fd/%d", (int)file);
     return linkat(AT_FDCWD, source, (int)dir, name, AT_SYMLINK_FOLLOW) ? failure() : 0;
 }
 

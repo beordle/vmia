@@ -2717,6 +2717,7 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
         {"zyxvpxvq6csfxvn_n00000b000002r", 88u, 88u},   // _windowserver
         {"zyxvpxvq6csfxvn_n00000bh00002w", 92u, 92u},   // _securityagent
         {"zyxvpxvq6csfxvn_n000013800008t", 282u, 282u}, // _trustd
+        {"zyxvpxvq6csfxvn_n00001ym0000gn", 501u, 20u},  // vmia (uid 501, gid 20)
     };
     for (size_t i = 0; i < sizeof(var_users) / sizeof(var_users[0]); ++i) {
         char base[128], sub[140];
@@ -2841,13 +2842,15 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
         const char *u501_dirs[] = {
             "Users", "Users/vmia", "Users/vmia/Desktop", "Users/vmia/Documents", "Users/vmia/Downloads",
             "Users/vmia/Movies", "Users/vmia/Music", "Users/vmia/Pictures", "Users/vmia/Public",
-            "Users/vmia/Library", "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches",
-            "Users/vmia/Library/Application Support",
+            "Users/vmia/Library", "Users/vmia/Library/Preferences", "Users/vmia/Library/Preferences/ByHost",
+            "Users/vmia/Library/Caches", "Users/vmia/Library/Application Support",
         };
         for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
             (void)darwin_upper_mkdir(upper, u501_dirs[i], 0755);
             if (i > 0) darwin_upper_chown(upper, u501_dirs[i], 501u, 20u);
         }
+        // /private/tmp must be world-writable with sticky bit (1777) for uid 501 GUI agents.
+        (void)fchmodat(upper, "private/tmp", 01777, 0);
 
         // Project /private/etc/group into dslocal groups.
         if (snprintf(ppath, sizeof(ppath), "%s/private/etc/group", root_path) < (int)sizeof(ppath)) {

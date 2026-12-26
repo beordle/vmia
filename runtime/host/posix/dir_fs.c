@@ -428,7 +428,7 @@ static ssize_t fd_getxattr(int fd, const char *attr, void *value, size_t size) {
 #else
     if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
     return getxattr(proc_path, attr, value, size);
 #endif
 }
@@ -439,7 +439,7 @@ static int fd_setxattr(int fd, const char *attr, const void *value, size_t size)
 #else
     if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
     return setxattr(proc_path, attr, value, size, 0);
 #endif
 }
@@ -450,7 +450,7 @@ static int fd_removexattr(int fd, const char *attr) {
 #else
     if (host_file_is_caged()) { errno = EOPNOTSUPP; return -1; }
     char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    snprintf(proc_path, sizeof(proc_path), "/proc/thread-self/fd/%d", fd);
     return removexattr(proc_path, attr);
 #endif
 }
@@ -1077,8 +1077,8 @@ static int host_path_of(int fd, char *out, size_t cap) {
     if (dir_fs_broker && dir_fs_broker->fdpath) {
         size = dir_fs_broker->fdpath(fd, out, cap);
     } else {
-        char link[32];
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        char link[48];
+        snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", fd);
         size = readlink(link, out, cap);
     }
     if (size < 0) return failure();
@@ -1468,8 +1468,8 @@ static int create_unnamed(int parent, const char *name, uint32_t mode, uint64_t 
                       (mode_t)(mode & HOST_FILE_PERMISSIONS));
     if (made < 0) return errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL ? KERNEL_HOSTFS_STAGES : failure();
     int error = host_owner_write_fd(made, record);
-    char link[32];
-    snprintf(link, sizeof(link), "/proc/self/fd/%d", made);
+    char link[48];
+    snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", made);
     if (!error && linkat(AT_FDCWD, link, parent, name, AT_SYMLINK_FOLLOW)) error = failure();
     if (!error && access == O_RDONLY) {
         // O_TMPFILE writes; the guest's file reads only.
