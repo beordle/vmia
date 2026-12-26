@@ -2425,6 +2425,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
                 return 0;
             }
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
@@ -2433,6 +2434,8 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
         // 5g2. Scalar FP16 (ftype == 3): FMOV/FADD/FSUB/FMUL/FDIV/FCVT/FCMP/FCSEL/FMADD/int<->H
         if ((insn & 0x5e000000u) == 0x1e000000u && ftype == 3) {
+            // FP16 FCMP/FCMPE/FCCMP/FCCMPE update NZCV inside the helper; drop any superblock flag hint.
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP

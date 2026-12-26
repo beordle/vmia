@@ -93,6 +93,7 @@ enum {
     LLVM_OP_SHUFFLEVEC = 52,
     LLVM_OP_EXTRACTVAL = 53,
     LLVM_OP_INSERTVAL = 54,
+    LLVM_OP_ADDRSPACECAST = 60,
     LLVM_OP_FNEG = 66,
 };
 
@@ -193,6 +194,36 @@ typedef struct {
     int (*link_modules2)(LLVMModuleRef, LLVMModuleRef);
     LLVMTypeRef (*get_allocated_type)(LLVMValueRef);
     unsigned (*ptr_addr_space)(LLVMTypeRef);
+    // Stitched library synthesis APIs
+    LLVMModuleRef (*mod_create)(const char *, LLVMContextRef);
+    LLVMValueRef (*get_named_fn)(LLVMModuleRef, const char *);
+    LLVMValueRef (*add_fn)(LLVMModuleRef, const char *, LLVMTypeRef);
+    LLVMTypeRef (*fn_type)(LLVMTypeRef, LLVMTypeRef *, unsigned, int);
+    LLVMTypeRef (*void_ty_in_ctx)(LLVMContextRef);
+    LLVMTypeRef (*int8_ty_in_ctx)(LLVMContextRef);
+    LLVMTypeRef (*int32_ty_in_ctx)(LLVMContextRef);
+    LLVMTypeRef (*int64_ty_in_ctx)(LLVMContextRef);
+    LLVMTypeRef (*vec_type)(LLVMTypeRef, unsigned);
+    LLVMTypeRef (*ptr_type_in_ctx)(LLVMContextRef, unsigned);
+    LLVMTypeRef (*ptr_type)(LLVMTypeRef, unsigned);
+    LLVMTypeRef (*get_ret_ty)(LLVMTypeRef);
+    unsigned (*count_param_tys)(LLVMTypeRef);
+    void (*get_param_tys)(LLVMTypeRef, LLVMTypeRef *);
+    LLVMBasicBlockRef (*append_bb_in_ctx)(LLVMContextRef, LLVMValueRef, const char *);
+    void (*pos_builder_at_end)(void *, LLVMBasicBlockRef);
+    LLVMValueRef (*build_gep2)(void *, LLVMTypeRef, LLVMValueRef, LLVMValueRef *, unsigned, const char *);
+    LLVMValueRef (*build_load2)(void *, LLVMTypeRef, LLVMValueRef, const char *);
+    LLVMValueRef (*build_icmp)(void *, unsigned, LLVMValueRef, LLVMValueRef, const char *);
+    LLVMValueRef (*build_cond_br)(void *, LLVMValueRef, LLVMBasicBlockRef, LLVMBasicBlockRef);
+    LLVMValueRef (*build_ret_void)(void *);
+    LLVMValueRef (*build_addrspace_cast)(void *, LLVMValueRef, LLVMTypeRef, const char *);
+    LLVMValueRef (*build_bitcast)(void *, LLVMValueRef, LLVMTypeRef, const char *);
+    LLVMValueRef (*build_shuffle_vec)(void *, LLVMValueRef, LLVMValueRef, LLVMValueRef, const char *);
+    LLVMValueRef (*build_extract_elem)(void *, LLVMValueRef, LLVMValueRef, const char *);
+    LLVMValueRef (*build_trunc)(void *, LLVMValueRef, LLVMTypeRef, const char *);
+    LLVMValueRef (*build_extract_val)(void *, LLVMValueRef, unsigned, const char *);
+    LLVMValueRef (*build_insert_val)(void *, LLVMValueRef, LLVMValueRef, unsigned, const char *);
+    LLVMValueRef (*get_undef)(LLVMTypeRef);
 } AirLlvmApi;
 
 static AirLlvmApi g_llvm;
@@ -365,6 +396,35 @@ static int air_llvm_load(void) {
     g_llvm.link_modules2 = air_llvm_dlsym(h, "LLVMLinkModules2");
     g_llvm.get_allocated_type = air_llvm_dlsym(h, "LLVMGetAllocatedType");
     g_llvm.ptr_addr_space = air_llvm_dlsym(h, "LLVMGetPointerAddressSpace");
+    g_llvm.mod_create = air_llvm_dlsym(h, "LLVMModuleCreateWithNameInContext");
+    g_llvm.get_named_fn = air_llvm_dlsym(h, "LLVMGetNamedFunction");
+    g_llvm.add_fn = air_llvm_dlsym(h, "LLVMAddFunction");
+    g_llvm.fn_type = air_llvm_dlsym(h, "LLVMFunctionType");
+    g_llvm.void_ty_in_ctx = air_llvm_dlsym(h, "LLVMVoidTypeInContext");
+    g_llvm.int8_ty_in_ctx = air_llvm_dlsym(h, "LLVMInt8TypeInContext");
+    g_llvm.int32_ty_in_ctx = air_llvm_dlsym(h, "LLVMInt32TypeInContext");
+    g_llvm.int64_ty_in_ctx = air_llvm_dlsym(h, "LLVMInt64TypeInContext");
+    g_llvm.vec_type = air_llvm_dlsym(h, "LLVMVectorType");
+    g_llvm.ptr_type_in_ctx = air_llvm_dlsym(h, "LLVMPointerTypeInContext");
+    g_llvm.ptr_type = air_llvm_dlsym(h, "LLVMPointerType");
+    g_llvm.get_ret_ty = air_llvm_dlsym(h, "LLVMGetReturnType");
+    g_llvm.count_param_tys = air_llvm_dlsym(h, "LLVMCountParamTypes");
+    g_llvm.get_param_tys = air_llvm_dlsym(h, "LLVMGetParamTypes");
+    g_llvm.append_bb_in_ctx = air_llvm_dlsym(h, "LLVMAppendBasicBlockInContext");
+    g_llvm.pos_builder_at_end = air_llvm_dlsym(h, "LLVMPositionBuilderAtEnd");
+    g_llvm.build_gep2 = air_llvm_dlsym(h, "LLVMBuildGEP2");
+    g_llvm.build_load2 = air_llvm_dlsym(h, "LLVMBuildLoad2");
+    g_llvm.build_icmp = air_llvm_dlsym(h, "LLVMBuildICmp");
+    g_llvm.build_cond_br = air_llvm_dlsym(h, "LLVMBuildCondBr");
+    g_llvm.build_ret_void = air_llvm_dlsym(h, "LLVMBuildRetVoid");
+    g_llvm.build_addrspace_cast = air_llvm_dlsym(h, "LLVMBuildAddrSpaceCast");
+    g_llvm.build_bitcast = air_llvm_dlsym(h, "LLVMBuildBitCast");
+    g_llvm.build_shuffle_vec = air_llvm_dlsym(h, "LLVMBuildShuffleVector");
+    g_llvm.build_extract_elem = air_llvm_dlsym(h, "LLVMBuildExtractElement");
+    g_llvm.build_trunc = air_llvm_dlsym(h, "LLVMBuildTrunc");
+    g_llvm.build_extract_val = air_llvm_dlsym(h, "LLVMBuildExtractValue");
+    g_llvm.build_insert_val = air_llvm_dlsym(h, "LLVMBuildInsertValue");
+    g_llvm.get_undef = air_llvm_dlsym(h, "LLVMGetUndef");
 #undef LOAD_SYM
 
     g_llvm.ready = 1;
@@ -1182,86 +1242,12 @@ static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
     }
 }
 
-static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t bc_size,
-                                  const char *preferred_entry, int specialize,
-                                  const uint32_t *fc_ids, const char *const *fc_names,
-                                  const AirLlvmFcVal *fc_raw, uint32_t fc_count,
-                                  const AirLlvmLinkedFn *linked_fns, uint32_t linked_count) {
-    if (!out || !bc_data || bc_size < 16) return -1;
-    if (!air_llvm_load()) return -2;
-
-    memset(out, 0, sizeof(*out));
-    out->entry_func_idx = UINT32_MAX;
-
-    LLVMContextRef lctx = g_llvm.ctx_create();
-    if (!lctx) return -3;
-    LLVMMemoryBufferRef mb = g_llvm.mb_create((const char *)bc_data, bc_size, "air", 0);
-    if (!mb) {
-        g_llvm.ctx_dispose(lctx);
-        return -4;
-    }
-    LLVMModuleRef lmod = NULL;
-    int prc = g_llvm.parse_bc2(lctx, mb, &lmod);
-    g_llvm.mb_dispose(mb);
-    if (prc != 0 || !lmod) {
-        g_llvm.ctx_dispose(lctx);
-        return -5;
-    }
-
-    // 0. Link MTLLinkedFunctions / visible functions into lmod and resolve *.MTL_VISIBLE_FN_REF declarations.
-    if (linked_fns && linked_count > 0 && g_llvm.link_modules2 && g_llvm.replace_all_uses) {
-        LLVMValueRef linked_defs[16];
-        uint32_t linked_def_cnt = 0;
-        for (uint32_t li = 0; li < linked_count && li < 16u; ++li) {
-            if (!linked_fns[li].bc_data || linked_fns[li].bc_size < 16 || !linked_fns[li].name) continue;
-            LLVMMemoryBufferRef lmb = g_llvm.mb_create((const char *)linked_fns[li].bc_data,
-                                                       linked_fns[li].bc_size, "air_linked", 0);
-            if (!lmb) continue;
-            LLVMModuleRef smod = NULL;
-            int lrc = g_llvm.parse_bc2(lctx, lmb, &smod);
-            g_llvm.mb_dispose(lmb);
-            if (lrc == 0 && smod) {
-                if (g_llvm.link_modules2(lmod, smod) == 0) {
-                    for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
-                        if (g_llvm.is_decl(fn)) continue;
-                        size_t nlen = 0;
-                        const char *fnm = g_llvm.val_name2(fn, &nlen);
-                        if (fnm && strcmp(fnm, linked_fns[li].name) == 0) {
-                            linked_defs[linked_def_cnt++] = fn;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if (linked_def_cnt > 0) {
-            unsigned k_always = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("alwaysinline", 12) : 0;
-            unsigned k_noinline = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("noinline", 8) : 0;
-            void *a_always = (k_always && g_llvm.create_enum_attr) ? g_llvm.create_enum_attr(lctx, k_always, 0) : NULL;
-            for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
-                if (!g_llvm.is_decl(fn)) continue;
-                size_t nlen = 0;
-                const char *fnm = g_llvm.val_name2(fn, &nlen);
-                if (!fnm || !strstr(fnm, ".MTL_VISIBLE_FN_REF")) continue;
-                unsigned dparams = g_llvm.count_params(fn);
-                LLVMValueRef target = NULL;
-                for (uint32_t di = 0; di < linked_def_cnt; ++di) {
-                    if (g_llvm.count_params(linked_defs[di]) == dparams) {
-                        target = linked_defs[di];
-                        break;
-                    }
-                }
-                if (target) {
-                    if (k_noinline && g_llvm.remove_enum_attr_at_idx)
-                        g_llvm.remove_enum_attr_at_idx(target, 0xFFFFFFFFu, k_noinline);
-                    if (a_always && g_llvm.add_attr_at_idx)
-                        g_llvm.add_attr_at_idx(target, 0xFFFFFFFFu, a_always);
-                    g_llvm.replace_all_uses(fn, target);
-                }
-            }
-        }
-    }
-
+static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModuleRef lmod,
+                                 const char *preferred_entry, int specialize,
+                                 const uint32_t *fc_ids, const char *const *fc_names,
+                                 const AirLlvmFcVal *fc_raw, uint32_t fc_count,
+                                 const AirBindingDesc *override_bindings,
+                                 uint32_t override_binding_count) {
     LlvmLowerCtx lc;
     memset(&lc, 0, sizeof(lc));
     lc.mod = out;
@@ -1416,9 +1402,46 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
     }
 
     // 2. Parse !air.vertex / !air.fragment / !air.kernel metadata + Pitfall 3 varying location alignment.
-    lower_parse_named_md(out, lmod, "air.vertex", 0);
-    lower_parse_named_md(out, lmod, "air.fragment", 1);
-    lower_parse_named_md(out, lmod, "air.kernel", 0);
+    if (override_bindings && override_binding_count > 0) {
+        uint32_t ncopy = override_binding_count < 64u ? override_binding_count : 64u;
+        for (uint32_t bi = 0; bi < ncopy; ++bi) out->bindings[out->binding_count++] = override_bindings[bi];
+        // Upgrade any AIR_BIND_TEXTURE_2D parameter written via air.write_texture_* to STORAGE_IMAGE_2D.
+        if (chosen_fn) {
+            unsigned nparams = g_llvm.count_params(chosen_fn);
+            for (LLVMBasicBlockRef b = g_llvm.first_bb(chosen_fn); b; b = g_llvm.next_bb(b)) {
+                for (LLVMValueRef ii = g_llvm.first_inst(b); ii; ii = g_llvm.next_inst(ii)) {
+                    if (g_llvm.inst_opcode(ii) != LLVM_OP_CALL) continue;
+                    LLVMValueRef cv = g_llvm.get_called_val(ii);
+                    if (!cv) continue;
+                    size_t cnlen = 0;
+                    const char *cnm = g_llvm.val_name2(cv, &cnlen);
+                    if (!cnm || strncmp(cnm, "air.write_texture", 17) != 0) continue;
+                    if (g_llvm.num_operands(ii) < 1) continue;
+                    LLVMValueRef tex_arg = g_llvm.get_operand(ii, 0);
+                    // Walk through up to 4 bitcasts / addrspacecasts to find the kernel param.
+                    for (int hop = 0; hop < 4 && tex_arg; ++hop) {
+                        unsigned opc = g_llvm.inst_opcode(tex_arg);
+                        if (opc == LLVM_OP_BITCAST || opc == LLVM_OP_ADDRSPACECAST) {
+                            tex_arg = g_llvm.get_operand(tex_arg, 0);
+                        } else {
+                            break;
+                        }
+                    }
+                    for (uint32_t bi = 0; bi < out->binding_count; ++bi) {
+                        if (out->bindings[bi].kind == AIR_BIND_TEXTURE_2D &&
+                            out->bindings[bi].arg_index < nparams &&
+                            g_llvm.get_param(chosen_fn, out->bindings[bi].arg_index) == tex_arg) {
+                            out->bindings[bi].kind = AIR_BIND_STORAGE_IMAGE_2D;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        lower_parse_named_md(out, lmod, "air.vertex", 0);
+        lower_parse_named_md(out, lmod, "air.fragment", 1);
+        lower_parse_named_md(out, lmod, "air.kernel", 0);
+    }
     air_vk_assign_varying_locations(out->bindings, out->binding_count);
 
     // 2b. Pitfall 7: Collect all Metal [[function_constant(N)]] globals (@...MTL_FC_INIT_<N>_...).
@@ -1840,6 +1863,90 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
     return 0;
 }
 
+static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t bc_size,
+                                  const char *preferred_entry, int specialize,
+                                  const uint32_t *fc_ids, const char *const *fc_names,
+                                  const AirLlvmFcVal *fc_raw, uint32_t fc_count,
+                                  const AirLlvmLinkedFn *linked_fns, uint32_t linked_count) {
+    if (!out || !bc_data || bc_size < 16) return -1;
+    if (!air_llvm_load()) return -2;
+
+    memset(out, 0, sizeof(*out));
+    out->entry_func_idx = UINT32_MAX;
+
+    LLVMContextRef lctx = g_llvm.ctx_create();
+    if (!lctx) return -3;
+    LLVMMemoryBufferRef mb = g_llvm.mb_create((const char *)bc_data, bc_size, "air", 0);
+    if (!mb) {
+        g_llvm.ctx_dispose(lctx);
+        return -4;
+    }
+    LLVMModuleRef lmod = NULL;
+    int prc = g_llvm.parse_bc2(lctx, mb, &lmod);
+    g_llvm.mb_dispose(mb);
+    if (prc != 0 || !lmod) {
+        g_llvm.ctx_dispose(lctx);
+        return -5;
+    }
+
+    // 0. Link MTLLinkedFunctions / visible functions into lmod and resolve *.MTL_VISIBLE_FN_REF declarations.
+    if (linked_fns && linked_count > 0 && g_llvm.link_modules2 && g_llvm.replace_all_uses) {
+        LLVMValueRef linked_defs[16];
+        uint32_t linked_def_cnt = 0;
+        for (uint32_t li = 0; li < linked_count && li < 16u; ++li) {
+            if (!linked_fns[li].bc_data || linked_fns[li].bc_size < 16 || !linked_fns[li].name) continue;
+            LLVMMemoryBufferRef lmb = g_llvm.mb_create((const char *)linked_fns[li].bc_data,
+                                                       linked_fns[li].bc_size, "air_linked", 0);
+            if (!lmb) continue;
+            LLVMModuleRef smod = NULL;
+            int lrc = g_llvm.parse_bc2(lctx, lmb, &smod);
+            g_llvm.mb_dispose(lmb);
+            if (lrc == 0 && smod) {
+                if (g_llvm.link_modules2(lmod, smod) == 0) {
+                    for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
+                        if (g_llvm.is_decl(fn)) continue;
+                        size_t nlen = 0;
+                        const char *fnm = g_llvm.val_name2(fn, &nlen);
+                        if (fnm && strcmp(fnm, linked_fns[li].name) == 0) {
+                            linked_defs[linked_def_cnt++] = fn;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (linked_def_cnt > 0) {
+            unsigned k_always = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("alwaysinline", 12) : 0;
+            unsigned k_noinline = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("noinline", 8) : 0;
+            void *a_always = (k_always && g_llvm.create_enum_attr) ? g_llvm.create_enum_attr(lctx, k_always, 0) : NULL;
+            for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
+                if (!g_llvm.is_decl(fn)) continue;
+                size_t nlen = 0;
+                const char *fnm = g_llvm.val_name2(fn, &nlen);
+                if (!fnm || !strstr(fnm, ".MTL_VISIBLE_FN_REF")) continue;
+                unsigned dparams = g_llvm.count_params(fn);
+                LLVMValueRef target = NULL;
+                for (uint32_t di = 0; di < linked_def_cnt; ++di) {
+                    if (g_llvm.count_params(linked_defs[di]) == dparams) {
+                        target = linked_defs[di];
+                        break;
+                    }
+                }
+                if (target) {
+                    if (k_noinline && g_llvm.remove_enum_attr_at_idx)
+                        g_llvm.remove_enum_attr_at_idx(target, 0xFFFFFFFFu, k_noinline);
+                    if (a_always && g_llvm.add_attr_at_idx)
+                        g_llvm.add_attr_at_idx(target, 0xFFFFFFFFu, a_always);
+                    g_llvm.replace_all_uses(fn, target);
+                }
+            }
+        }
+    }
+
+    return air_llvm_lower_module(out, lctx, lmod, preferred_entry, specialize,
+                                 fc_ids, fc_names, fc_raw, fc_count, NULL, 0);
+}
+
 int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, const char *preferred_entry) {
     return air_llvm_bc_parse_impl(out, bc_data, bc_size, preferred_entry, 0, NULL, NULL, NULL, 0, NULL, 0);
 }
@@ -1902,6 +2009,482 @@ int air_llvm_mtlb_translate_to_spirv(const AirMtlb *lib, const char *name, AirSp
                                     fn->name, 0, NULL, NULL, NULL, 0, NULL, 0);
     if (rc != 0) return rc;
     rc = air_spirv_emit(out, &bc, fn->type, fn->name);
+    air_bc_destroy(&bc);
+    return rc;
+}
+
+static LLVMValueRef stitch_adapt_arg(void *bdr, LLVMContextRef lctx, LLVMValueRef val, LLVMTypeRef dst_ty) {
+    if (!val || !dst_ty) return val;
+    LLVMTypeRef src_ty = g_llvm.type_of(val);
+    if (!src_ty || src_ty == dst_ty) return val;
+    unsigned sk = g_llvm.type_kind(src_ty);
+    unsigned dk = g_llvm.type_kind(dst_ty);
+    // Pointer addrspace cast (e.g. addrspace(2) constant -> addrspace(0/1) device/thread)
+    if (sk == LLVM_TK_PTR && dk == LLVM_TK_PTR) {
+        unsigned sas = g_llvm.ptr_addrspace(src_ty);
+        unsigned das = g_llvm.ptr_addrspace(dst_ty);
+        if (sas != das && g_llvm.build_addrspace_cast)
+            return g_llvm.build_addrspace_cast(bdr, val, dst_ty, "");
+        if (g_llvm.build_bitcast)
+            return g_llvm.build_bitcast(bdr, val, dst_ty, "");
+        return val;
+    }
+    // Vector narrowing/widening (e.g. TPIG <3 x i32> -> <2 x i32>, <2 x i16>, or i32)
+    if (sk == LLVM_TK_VEC && dk == LLVM_TK_VEC && g_llvm.build_shuffle_vec && g_llvm.get_undef && g_llvm.const_vec) {
+        unsigned sn = g_llvm.vec_size(src_ty);
+        unsigned dn = g_llvm.vec_size(dst_ty);
+        LLVMValueRef cur = val;
+        if (sn != dn && dn <= 4u) {
+            LLVMTypeRef i32_ty = g_llvm.int32_ty_in_ctx(lctx);
+            LLVMValueRef mask_elems[4];
+            for (unsigned i = 0; i < dn; ++i)
+                mask_elems[i] = g_llvm.const_int(i32_ty, i < sn ? i : 0u, 0);
+            LLVMValueRef mask = g_llvm.const_vec(mask_elems, dn);
+            cur = g_llvm.build_shuffle_vec(bdr, cur, g_llvm.get_undef(src_ty), mask, "");
+        }
+        LLVMTypeRef cur_ty = g_llvm.type_of(cur);
+        if (cur_ty != dst_ty && g_llvm.type_kind(g_llvm.elem_type(cur_ty)) == LLVM_TK_INT &&
+            g_llvm.type_kind(g_llvm.elem_type(dst_ty)) == LLVM_TK_INT &&
+            g_llvm.int_width(g_llvm.elem_type(cur_ty)) > g_llvm.int_width(g_llvm.elem_type(dst_ty)) &&
+            g_llvm.build_trunc) {
+            cur = g_llvm.build_trunc(bdr, cur, dst_ty, "");
+        }
+        return cur;
+    }
+    if (sk == LLVM_TK_VEC && dk == LLVM_TK_INT && g_llvm.build_extract_elem) {
+        LLVMTypeRef i32_ty = g_llvm.int32_ty_in_ctx(lctx);
+        LLVMValueRef e0 = g_llvm.build_extract_elem(bdr, val, g_llvm.const_int(i32_ty, 0, 0), "");
+        if (g_llvm.type_of(e0) != dst_ty && g_llvm.int_width(g_llvm.type_of(e0)) > g_llvm.int_width(dst_ty) && g_llvm.build_trunc)
+            e0 = g_llvm.build_trunc(bdr, e0, dst_ty, "");
+        return e0;
+    }
+    // Struct-to-struct conversion across separately linked modules (e.g. metal::texture2d -> metal::texture2d.127)
+    if (sk == LLVM_TK_STRUCT && dk == LLVM_TK_STRUCT && g_llvm.build_extract_val && g_llvm.build_insert_val && g_llvm.get_undef) {
+        unsigned sn = g_llvm.count_struct_elems(src_ty);
+        unsigned dn = g_llvm.count_struct_elems(dst_ty);
+        if (sn == dn && sn > 0) {
+            LLVMValueRef res = g_llvm.get_undef(dst_ty);
+            for (unsigned i = 0; i < sn; ++i) {
+                LLVMValueRef fv = g_llvm.build_extract_val(bdr, val, i, "");
+                LLVMTypeRef dft = g_llvm.struct_elem_at(dst_ty, i);
+                fv = stitch_adapt_arg(bdr, lctx, fv, dft);
+                res = g_llvm.build_insert_val(bdr, res, fv, i, "");
+            }
+            return res;
+        }
+    }
+    // Single-field wrapper struct <-> inner value (e.g. ptr addrspace(1) <-> %"struct.metal::texture2d")
+    if (dk == LLVM_TK_STRUCT && g_llvm.count_struct_elems(dst_ty) == 1u && g_llvm.build_insert_val && g_llvm.get_undef) {
+        LLVMTypeRef inner_ty = g_llvm.struct_elem_at(dst_ty, 0u);
+        LLVMValueRef iv = stitch_adapt_arg(bdr, lctx, val, inner_ty);
+        return g_llvm.build_insert_val(bdr, g_llvm.get_undef(dst_ty), iv, 0u, "");
+    }
+    if (sk == LLVM_TK_STRUCT && g_llvm.count_struct_elems(src_ty) == 1u && g_llvm.build_extract_val) {
+        LLVMValueRef iv = g_llvm.build_extract_val(bdr, val, 0u, "");
+        return stitch_adapt_arg(bdr, lctx, iv, dst_ty);
+    }
+    return val;
+}
+
+static uint64_t stitch_type_align(LLVMTypeRef ty);
+static uint64_t stitch_type_size(LLVMTypeRef ty) {
+    if (!ty) return 4u;
+    switch (g_llvm.type_kind(ty)) {
+    case LLVM_TK_HALF: case LLVM_TK_BFLOAT: return 2u;
+    case LLVM_TK_FLOAT: return 4u;
+    case LLVM_TK_DOUBLE: return 8u;
+    case LLVM_TK_INT: {
+        unsigned w = g_llvm.int_width(ty);
+        return w <= 8u ? 1u : (w <= 16u ? 2u : (w <= 32u ? 4u : 8u));
+    }
+    case LLVM_TK_PTR: return 8u;
+    case LLVM_TK_VEC: {
+        unsigned n = g_llvm.vec_size(ty);
+        uint64_t es = stitch_type_size(g_llvm.elem_type(ty));
+        // Metal/AIR pads 3-component vectors (float3/int3) to 4-component alignment/size.
+        return (n == 3u ? 4u : (uint64_t)n) * es;
+    }
+    case LLVM_TK_ARRAY: {
+        uint64_t es = stitch_type_size(g_llvm.elem_type(ty));
+        uint64_t ea = stitch_type_align(g_llvm.elem_type(ty));
+        uint64_t stride = (es + ea - 1u) & ~(ea - 1u);
+        return (uint64_t)g_llvm.array_len(ty) * stride;
+    }
+    case LLVM_TK_STRUCT: {
+        int packed = g_llvm.is_packed_struct ? g_llvm.is_packed_struct(ty) : 0;
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        uint64_t off = 0, max_a = 1u;
+        for (unsigned i = 0; i < nf; ++i) {
+            LLVMTypeRef ft = g_llvm.struct_elem_at(ty, i);
+            uint64_t fa = packed ? 1u : stitch_type_align(ft);
+            if (fa > max_a) max_a = fa;
+            off = (off + fa - 1u) & ~(fa - 1u);
+            off += stitch_type_size(ft);
+        }
+        return (off + max_a - 1u) & ~(max_a - 1u);
+    }
+    default: return 4u;
+    }
+}
+
+static uint64_t stitch_type_align(LLVMTypeRef ty) {
+    if (!ty) return 4u;
+    switch (g_llvm.type_kind(ty)) {
+    case LLVM_TK_HALF: case LLVM_TK_BFLOAT: return 2u;
+    case LLVM_TK_FLOAT: return 4u;
+    case LLVM_TK_DOUBLE: return 8u;
+    case LLVM_TK_INT: {
+        unsigned w = g_llvm.int_width(ty);
+        return w <= 8u ? 1u : (w <= 16u ? 2u : (w <= 32u ? 4u : 8u));
+    }
+    case LLVM_TK_PTR: return 8u;
+    case LLVM_TK_VEC: return stitch_type_size(ty);
+    case LLVM_TK_ARRAY: return stitch_type_align(g_llvm.elem_type(ty));
+    case LLVM_TK_STRUCT: {
+        if (g_llvm.is_packed_struct && g_llvm.is_packed_struct(ty)) return 1u;
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        uint64_t max_a = 1u;
+        for (unsigned i = 0; i < nf; ++i) {
+            uint64_t fa = stitch_type_align(g_llvm.struct_elem_at(ty, i));
+            if (fa > max_a) max_a = fa;
+        }
+        return max_a;
+    }
+    default: return 4u;
+    }
+}
+
+static LLVMValueRef stitch_load_typed(void *bdr, LLVMContextRef lctx, LLVMValueRef base_ptr,
+                                      uint64_t byte_off, LLVMTypeRef ty) {
+    unsigned tk = g_llvm.type_kind(ty);
+    if (tk == LLVM_TK_STRUCT && g_llvm.build_insert_val && g_llvm.get_undef) {
+        int packed = g_llvm.is_packed_struct ? g_llvm.is_packed_struct(ty) : 0;
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        LLVMValueRef agg = g_llvm.get_undef(ty);
+        uint64_t off = 0;
+        for (unsigned i = 0; i < nf; ++i) {
+            LLVMTypeRef ft = g_llvm.struct_elem_at(ty, i);
+            uint64_t fa = packed ? 1u : stitch_type_align(ft);
+            off = (off + fa - 1u) & ~(fa - 1u);
+            LLVMValueRef fv = stitch_load_typed(bdr, lctx, base_ptr, byte_off + off, ft);
+            agg = g_llvm.build_insert_val(bdr, agg, fv, i, "");
+            off += stitch_type_size(ft);
+        }
+        return agg;
+    }
+    if (tk == LLVM_TK_ARRAY && g_llvm.build_insert_val && g_llvm.get_undef) {
+        unsigned n = g_llvm.array_len(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        uint64_t es = stitch_type_size(et);
+        uint64_t ea = stitch_type_align(et);
+        uint64_t stride = (es + ea - 1u) & ~(ea - 1u);
+        LLVMValueRef agg = g_llvm.get_undef(ty);
+        for (unsigned i = 0; i < n; ++i) {
+            LLVMValueRef ev = stitch_load_typed(bdr, lctx, base_ptr, byte_off + (uint64_t)i * stride, et);
+            agg = g_llvm.build_insert_val(bdr, agg, ev, i, "");
+        }
+        return agg;
+    }
+    LLVMValueRef ptr = base_ptr;
+    if (byte_off != 0) {
+        LLVMTypeRef i8_ty = g_llvm.int8_ty_in_ctx(lctx);
+        LLVMTypeRef i64_ty = g_llvm.int64_ty_in_ctx(lctx);
+        LLVMValueRef offv = g_llvm.const_int(i64_ty, (unsigned long long)byte_off, 0);
+        ptr = g_llvm.build_gep2(bdr, i8_ty, base_ptr, &offv, 1u, "");
+    }
+    return g_llvm.build_load2(bdr, ty, ptr, "");
+}
+
+int air_llvm_stitch_graph_to_spirv(const AirLlvmLinkedFn *funcs, uint32_t func_count,
+                                   const char *graph_name,
+                                   const AirLlvmStitchNode *nodes, uint32_t node_count,
+                                   AirSpirvModule *out) {
+    if (!funcs || func_count == 0 || !graph_name || !graph_name[0] || !nodes || node_count == 0 || !out)
+        return -1;
+    if (!air_llvm_load()) return -2;
+    if (!g_llvm.mod_create || !g_llvm.link_modules2 || !g_llvm.get_named_fn || !g_llvm.add_fn ||
+        !g_llvm.fn_type || !g_llvm.void_ty_in_ctx || !g_llvm.int8_ty_in_ctx || !g_llvm.int32_ty_in_ctx ||
+        !g_llvm.int64_ty_in_ctx || !g_llvm.vec_type || !g_llvm.append_bb_in_ctx || !g_llvm.pos_builder_at_end ||
+        !g_llvm.builder_create || !g_llvm.builder_dispose || !g_llvm.build_call2 || !g_llvm.build_gep2 ||
+        !g_llvm.build_load2 || !g_llvm.build_icmp || !g_llvm.build_cond_br || !g_llvm.build_ret_void ||
+        !g_llvm.global_val_ty || !g_llvm.count_param_tys || !g_llvm.get_param_tys)
+        return -3;
+
+    LLVMContextRef lctx = g_llvm.ctx_create();
+    if (!lctx) return -4;
+    LLVMModuleRef lmod = g_llvm.mod_create("vmia_stitched", lctx);
+    if (!lmod) {
+        g_llvm.ctx_dispose(lctx);
+        return -5;
+    }
+
+    // 1. Parse and link every input stitchable AIR bitcode slice into lmod.
+    typedef struct {
+        const char *name;
+        LLVMValueRef fn;
+    } StitchFnEntry;
+    StitchFnEntry *fn_table = calloc(func_count, sizeof(*fn_table));
+    if (!fn_table) {
+        g_llvm.mod_dispose(lmod);
+        g_llvm.ctx_dispose(lctx);
+        return -6;
+    }
+    uint32_t fn_table_cnt = 0;
+    for (uint32_t fi = 0; fi < func_count; ++fi) {
+        if (!funcs[fi].bc_data || funcs[fi].bc_size < 16 || !funcs[fi].name) continue;
+        LLVMValueRef existing = g_llvm.get_named_fn(lmod, funcs[fi].name);
+        if (existing && !g_llvm.is_decl(existing)) {
+            fn_table[fn_table_cnt++] = (StitchFnEntry){funcs[fi].name, existing};
+            continue;
+        }
+        LLVMMemoryBufferRef mb = g_llvm.mb_create((const char *)funcs[fi].bc_data, funcs[fi].bc_size, "stitch_fn", 0);
+        if (!mb) continue;
+        LLVMModuleRef smod = NULL;
+        int prc = g_llvm.parse_bc2(lctx, mb, &smod);
+        g_llvm.mb_dispose(mb);
+        if (prc != 0 || !smod) continue;
+        // Find the defined function name inside smod before linking (handles mangled names).
+        char def_name[256] = {0};
+        for (LLVMValueRef sf = g_llvm.first_fn(smod); sf; sf = g_llvm.next_fn(sf)) {
+            if (g_llvm.is_decl(sf)) continue;
+            size_t slen = 0;
+            const char *sn = g_llvm.val_name2(sf, &slen);
+            if (sn && slen > 0) {
+                if (strcmp(sn, funcs[fi].name) == 0 || !def_name[0]) {
+                    size_t cp = slen < sizeof(def_name) - 1 ? slen : sizeof(def_name) - 1;
+                    memcpy(def_name, sn, cp);
+                    def_name[cp] = '\0';
+                    if (strcmp(sn, funcs[fi].name) == 0) break;
+                }
+            }
+        }
+        if (g_llvm.link_modules2(lmod, smod) == 0 && def_name[0]) {
+            LLVMValueRef linked = g_llvm.get_named_fn(lmod, def_name);
+            if (linked && !g_llvm.is_decl(linked))
+                fn_table[fn_table_cnt++] = (StitchFnEntry){funcs[fi].name, linked};
+        }
+    }
+
+    // Helper: resolve a node's callee LLVMValueRef by name.
+    LLVMValueRef *node_callee = calloc(node_count, sizeof(*node_callee));
+    LLVMTypeRef *node_inferred_ty = calloc(node_count, sizeof(*node_inferred_ty));
+    if (!node_callee || !node_inferred_ty) {
+        free(node_callee); free(node_inferred_ty); free(fn_table);
+        g_llvm.mod_dispose(lmod); g_llvm.ctx_dispose(lctx);
+        return -7;
+    }
+    for (uint32_t ni = 0; ni < node_count; ++ni) {
+        if ((nodes[ni].kind == 1u || nodes[ni].kind == 3u) && nodes[ni].name && nodes[ni].name[0]) {
+            LLVMValueRef cf = g_llvm.get_named_fn(lmod, nodes[ni].name);
+            if (!cf || g_llvm.is_decl(cf)) {
+                for (uint32_t fi = 0; fi < fn_table_cnt; ++fi) {
+                    if (strcmp(fn_table[fi].name, nodes[ni].name) == 0) {
+                        cf = fn_table[fi].fn;
+                        break;
+                    }
+                }
+            }
+            node_callee[ni] = cf;
+            if (cf) {
+                LLVMTypeRef cfty = g_llvm.global_val_ty(cf);
+                unsigned npt = cfty ? g_llvm.count_param_tys(cfty) : 0u;
+                LLVMTypeRef ptys[64];
+                if (npt > 0 && npt <= 64u) {
+                    g_llvm.get_param_tys(cfty, ptys);
+                    for (uint32_t ai = 0; ai < nodes[ni].arg_count && ai < npt; ++ai) {
+                        uint32_t arg_idx = nodes[ni].args[ai];
+                        if (arg_idx < ni && !node_inferred_ty[arg_idx])
+                            node_inferred_ty[arg_idx] = ptys[ai];
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collect unique kernel parameters & AirBcBindingDesc entries.
+    LLVMTypeRef i8_ty = g_llvm.int8_ty_in_ctx(lctx);
+    LLVMTypeRef i32_ty = g_llvm.int32_ty_in_ctx(lctx);
+    LLVMTypeRef i64_ty = g_llvm.int64_ty_in_ctx(lctx);
+    LLVMTypeRef void_ty = g_llvm.void_ty_in_ctx(lctx);
+    LLVMTypeRef uvec3_ty = g_llvm.vec_type(i32_ty, 3u);
+    LLVMTypeRef ptr_as2 = g_llvm.ptr_type_in_ctx ? g_llvm.ptr_type_in_ctx(lctx, 2u) : g_llvm.ptr_type(i8_ty, 2u);
+
+    LLVMTypeRef param_tys[64];
+    AirBindingDesc bindings[64];
+    uint32_t param_cnt = 0;
+    int32_t tpig_param = -1;
+    int32_t tpitg_param = -1;
+    int32_t buf_param[32];
+    int32_t tex_param[32];
+    int32_t samp_param[32];
+    for (int i = 0; i < 32; ++i) { buf_param[i] = -1; tex_param[i] = -1; samp_param[i] = -1; }
+
+    for (uint32_t ni = 0; ni < node_count && param_cnt < 64u; ++ni) {
+        uint32_t k = nodes[ni].kind;
+        uint32_t v0 = (uint32_t)nodes[ni].value0;
+        if (k == 5u && tpig_param < 0) { // BUILTIN_TPIG
+            tpig_param = (int32_t)param_cnt;
+            param_tys[param_cnt] = uvec3_ty;
+            bindings[param_cnt] = (AirBindingDesc){
+                .kind = AIR_BIND_GLOBAL_INVOCATION_ID, .arg_index = param_cnt,
+            };
+            param_cnt++;
+        } else if (k == 6u && tpitg_param < 0) { // BUILTIN_TPITG
+            tpitg_param = (int32_t)param_cnt;
+            param_tys[param_cnt] = uvec3_ty;
+            bindings[param_cnt] = (AirBindingDesc){
+                .kind = AIR_BIND_LOCAL_INVOCATION_ID, .arg_index = param_cnt,
+            };
+            param_cnt++;
+        } else if ((k == 7u || k == 8u) && v0 < 32u && buf_param[v0] < 0) { // INPUT_BUFFER / INPUT_BUFFER_ADDR
+            buf_param[v0] = (int32_t)param_cnt;
+            param_tys[param_cnt] = ptr_as2;
+            bindings[param_cnt] = (AirBindingDesc){
+                .kind = AIR_BIND_BUFFER, .arg_index = param_cnt, .location_index = v0, .addr_space = 2u,
+            };
+            param_cnt++;
+        } else if (k == 9u && v0 < 32u && tex_param[v0] < 0) { // INPUT_TEXTURE
+            tex_param[v0] = (int32_t)param_cnt;
+            param_tys[param_cnt] = node_inferred_ty[ni] ? node_inferred_ty[ni]
+                                                        : (g_llvm.ptr_type_in_ctx ? g_llvm.ptr_type_in_ctx(lctx, 1u)
+                                                                                  : g_llvm.ptr_type(i8_ty, 1u));
+            bindings[param_cnt] = (AirBindingDesc){
+                .kind = AIR_BIND_TEXTURE_2D, .arg_index = param_cnt, .location_index = v0,
+            };
+            param_cnt++;
+        } else if (k == 10u && v0 < 32u && samp_param[v0] < 0) { // INPUT_SAMPLER
+            samp_param[v0] = (int32_t)param_cnt;
+            param_tys[param_cnt] = node_inferred_ty[ni] ? node_inferred_ty[ni] : ptr_as2;
+            bindings[param_cnt] = (AirBindingDesc){
+                .kind = AIR_BIND_SAMPLER, .arg_index = param_cnt, .location_index = v0,
+            };
+            param_cnt++;
+        }
+    }
+
+    // 3. Build the synthesized compute kernel function body.
+    LLVMTypeRef kfn_ty = g_llvm.fn_type(void_ty, param_tys, param_cnt, 0);
+    LLVMValueRef kfn = g_llvm.add_fn(lmod, graph_name, kfn_ty);
+    LLVMBasicBlockRef cur_bb = g_llvm.append_bb_in_ctx(lctx, kfn, "entry");
+    void *bdr = g_llvm.builder_create(lctx);
+    g_llvm.pos_builder_at_end(bdr, cur_bb);
+
+    LLVMValueRef *node_val = calloc(node_count, sizeof(*node_val));
+    uint8_t *node_deref = calloc(node_count, 1);
+    int build_ok = (kfn && cur_bb && bdr && node_val && node_deref);
+    for (uint32_t ni = 0; build_ok && ni < node_count; ++ni) {
+        const AirLlvmStitchNode *nd = &nodes[ni];
+        uint32_t v0 = (uint32_t)nd->value0;
+        switch (nd->kind) {
+        case 5u: // BUILTIN_TPIG
+            if (tpig_param >= 0) node_val[ni] = g_llvm.get_param(kfn, (unsigned)tpig_param);
+            break;
+        case 6u: // BUILTIN_TPITG
+            if (tpitg_param >= 0) node_val[ni] = g_llvm.get_param(kfn, (unsigned)tpitg_param);
+            break;
+        case 7u: // INPUT_BUFFER
+        case 8u: { // INPUT_BUFFER_ADDR
+            if (v0 < 32u && buf_param[v0] >= 0) {
+                LLVMValueRef base = g_llvm.get_param(kfn, (unsigned)buf_param[v0]);
+                if (nd->value1 != 0) {
+                    LLVMValueRef off = g_llvm.const_int(i64_ty, (unsigned long long)nd->value1, 0);
+                    node_val[ni] = g_llvm.build_gep2(bdr, i8_ty, base, &off, 1u, "");
+                } else {
+                    node_val[ni] = base;
+                }
+                if (nd->flags & 1u) node_deref[ni] = 1; // VMIA_GPU_STITCH_NODE_DEREF
+            }
+            break;
+        }
+        case 9u: // INPUT_TEXTURE
+            if (v0 < 32u && tex_param[v0] >= 0) node_val[ni] = g_llvm.get_param(kfn, (unsigned)tex_param[v0]);
+            break;
+        case 10u: // INPUT_SAMPLER
+            if (v0 < 32u && samp_param[v0] >= 0) node_val[ni] = g_llvm.get_param(kfn, (unsigned)samp_param[v0]);
+            break;
+        case 2u: { // EARLY_RETURN
+            if (nd->arg_count >= 1u && nd->args[0] < ni && node_val[nd->args[0]]) {
+                LLVMValueRef cond = node_val[nd->args[0]];
+                LLVMTypeRef cty = g_llvm.type_of(cond);
+                if (cty && g_llvm.type_kind(cty) == LLVM_TK_INT && g_llvm.int_width(cty) > 1u) {
+                    cond = g_llvm.build_icmp(bdr, 33u /* LLVMIntNE */, cond, g_llvm.const_null(cty), "");
+                }
+                LLVMBasicBlockRef ret_bb = g_llvm.append_bb_in_ctx(lctx, kfn, "early_ret");
+                LLVMBasicBlockRef cont_bb = g_llvm.append_bb_in_ctx(lctx, kfn, "cont");
+                g_llvm.build_cond_br(bdr, cond, ret_bb, cont_bb);
+                g_llvm.pos_builder_at_end(bdr, ret_bb);
+                g_llvm.build_ret_void(bdr);
+                g_llvm.pos_builder_at_end(bdr, cont_bb);
+                cur_bb = cont_bb;
+            }
+            break;
+        }
+        case 1u: // FUNCTION
+        case 3u: { // FUNCTION_SPI
+            LLVMValueRef cf = node_callee[ni];
+            if (!cf) { build_ok = 0; break; }
+            LLVMTypeRef cfty = g_llvm.global_val_ty(cf);
+            unsigned npt = cfty ? g_llvm.count_param_tys(cfty) : 0u;
+            if (npt > 64u) { build_ok = 0; break; }
+            LLVMTypeRef ptys[64];
+            if (npt > 0) g_llvm.get_param_tys(cfty, ptys);
+            LLVMValueRef call_args[64];
+            unsigned p = 0;
+            for (unsigned ai = 0; ai < nd->arg_count; ++ai) {
+                uint32_t arg_idx = nd->args[ai];
+                if (arg_idx >= ni || !node_val[arg_idx] || p >= npt) { build_ok = 0; break; }
+                LLVMValueRef av = node_val[arg_idx];
+                LLVMTypeRef av_ty = g_llvm.type_of(av);
+                // AIR flattens by-value struct arguments (e.g. coreimage::Sampler = {tex, samp, mat_ptr, coord})
+                // into consecutive LLVM parameters of the callee.
+                if (!node_deref[arg_idx] && av_ty && g_llvm.type_kind(av_ty) == LLVM_TK_STRUCT &&
+                    av_ty != ptys[p] && g_llvm.build_extract_val) {
+                    unsigned nfields = g_llvm.count_struct_elems(av_ty);
+                    if (nfields > 1u && p + nfields <= npt) {
+                        for (unsigned fi = 0; fi < nfields; ++fi) {
+                            LLVMValueRef fv = g_llvm.build_extract_val(bdr, av, fi, "");
+                            call_args[p] = stitch_adapt_arg(bdr, lctx, fv, ptys[p]);
+                            p++;
+                        }
+                        continue;
+                    }
+                }
+                if (node_deref[arg_idx]) {
+                    av = stitch_load_typed(bdr, lctx, av, 0, ptys[p]);
+                } else {
+                    av = stitch_adapt_arg(bdr, lctx, av, ptys[p]);
+                }
+                call_args[p++] = av;
+            }
+            if (!build_ok || p != npt) { build_ok = 0; break; }
+            node_val[ni] = g_llvm.build_call2(bdr, cfty, cf, call_args, npt, "");
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (build_ok) g_llvm.build_ret_void(bdr);
+    if (bdr) g_llvm.builder_dispose(bdr);
+    free(node_val);
+    free(node_deref);
+    free(node_callee);
+    free(node_inferred_ty);
+    free(fn_table);
+
+    if (!build_ok) {
+        g_llvm.mod_dispose(lmod);
+        g_llvm.ctx_dispose(lctx);
+        return -8;
+    }
+
+    // 4. Lower the synthesized module (inlining all stitched helpers!) and emit SPIR-V 1.3.
+    AirBcModule bc;
+    memset(&bc, 0, sizeof(bc));
+    bc.entry_func_idx = UINT32_MAX;
+    int rc = air_llvm_lower_module(&bc, lctx, lmod, graph_name, 1, NULL, NULL, NULL, 0, bindings, param_cnt);
+    if (rc != 0) return rc;
+    rc = air_spirv_emit(out, &bc, AIR_FUNC_KERNEL, graph_name);
     air_bc_destroy(&bc);
     return rc;
 }

@@ -1270,6 +1270,7 @@ static const SpvVal *spv_read_val(SpvEmitCtx *c, SpvVal *vals, size_t cap, uint3
         tmp_out->res_slot = v->res_slot;
         tmp_out->has_const_u32 = v->has_const_u32;
         tmp_out->const_u32 = v->const_u32;
+        tmp_out->is_num_int_vec = v->is_num_int_vec;
         tmp_out->def_bb = cur_bb;
         return tmp_out;
     }
@@ -1883,7 +1884,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         else if (stage == AIR_FUNC_KERNEL && b->kind == AIR_BIND_SUBGROUP_SIZE) { has_sg_sz = 1; cap_gn_base = 1; }
         else if (stage == AIR_FUNC_KERNEL && b->kind == AIR_BIND_SUBGROUP_LOCAL_ID) { has_sg_lid = 1; cap_gn_base = 1; }
         else if (stage == AIR_FUNC_KERNEL && b->kind == AIR_BIND_SUBGROUP_ID) { has_sg_id = 1; cap_gn_base = 1; }
-        else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_COLOR_IN && b->location_index < 2u &&
+        else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_COLOR_IN && b->location_index < 4u &&
                  b->arg_index != UINT32_MAX) {
             uint32_t target_ssa = (uint32_t)(pre_ssa_base_arg + b->arg_index);
             int used = 0;
@@ -4433,6 +4434,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 }
                 if (vk == SPV_VAL_VEC4) cur_vec4 = res;
                 PUB_V(this_val, vk, res);
+                if (this_val < ssa_cap && vv && vv->is_num_int_vec)
+                    ssa_vals[this_val].is_num_int_vec = 1;
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_SHUFFLEVEC) {
                 const SpvVal *v0 = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
@@ -4458,6 +4461,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 }
                 if (out_k == SPV_VAL_VEC4) cur_vec4 = res;
                 PUB_V(this_val, out_k, res);
+                if (this_val < ssa_cap && ((v0 && v0->is_num_int_vec) || (v1 && v1->is_num_int_vec)))
+                    ssa_vals[this_val].is_num_int_vec = 1;
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_PHI) {
                 if (use_cfg && phi_var_by_inst && phi_var_by_inst[i] != 0u) {
@@ -4898,6 +4903,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     if (fk == SPV_VAL_F32) cur_scalar = res;
                     else if (fk == SPV_VAL_VEC4) cur_vec4 = res;
                     PUB_V(this_val, fk, res);
+                    if (this_val < ssa_cap && fk >= SPV_VAL_VEC2 && fk <= SPV_VAL_VEC4 &&
+                        ((vl && vl->is_num_int_vec) || (vr && vr->is_num_int_vec)))
+                        ssa_vals[this_val].is_num_int_vec = 1;
                 }
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_UNOP) {
@@ -4919,6 +4927,37 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const SpvVal *vr = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
                 uint32_t bres = next_id++;
                 if (ins->subop >= 32) {
+                    SpvValKind vcmp_k = SPV_VAL_NONE;
+                    if (ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_VEC) {
+                        uint32_t vc_n = mod->types[ins->type_idx].count;
+                        if (vc_n == 2u) vcmp_k = SPV_VAL_VEC2;
+                        else if (vc_n == 3u) vcmp_k = SPV_VAL_VEC3;
+                        else if (vc_n >= 4u) vcmp_k = SPV_VAL_VEC4;
+                    }
+                    if (vcmp_k != SPV_VAL_NONE) {
+                        uint16_t fcmp_op = SPV_OP_FORD_EQUAL;
+                        switch (ins->subop) {
+                        case 32: fcmp_op = SPV_OP_FORD_EQUAL; break;
+                        case 33: fcmp_op = SPV_OP_FORD_NOT_EQUAL; break;
+                        case 34: case 38: fcmp_op = SPV_OP_FORD_GREATER_THAN; break;
+                        case 35: case 39: fcmp_op = SPV_OP_FORD_GREATER_THAN_EQUAL; break;
+                        case 36: case 40: fcmp_op = SPV_OP_FORD_LESS_THAN; break;
+                        case 37: case 41: fcmp_op = SPV_OP_FORD_LESS_THAN_EQUAL; break;
+                        default: fcmp_op = SPV_OP_FORD_EQUAL; break;
+                        }
+                        SpvValKind bk = (vcmp_k == SPV_VAL_VEC2) ? SPV_VAL_BVEC2 :
+                                        (vcmp_k == SPV_VAL_VEC3) ? SPV_VAL_BVEC3 : SPV_VAL_BVEC4;
+                        uint32_t lhs = spv_as_kind(&ctx, vl, vcmp_k, id_c_zero);
+                        uint32_t rhs = spv_as_kind(&ctx, vr, vcmp_k, id_c_zero);
+                        spv_op(&body, fcmp_op, 5);
+                        spv_push(&body, spv_kind_type_id(&ctx, bk));
+                        spv_push(&body, bres);
+                        spv_push(&body, lhs);
+                        spv_push(&body, rhs);
+                        PUB_V(this_val, bk, bres);
+                        out->translated_insts++;
+                        continue;
+                    }
                     int is_signed = (ins->subop >= 38);
                     uint16_t cmp_op = SPV_OP_IEQUAL;
                     switch (ins->subop) {
@@ -5422,7 +5461,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t img_var = id_var_img;
                     uint32_t smp_var = id_var_smp;
                     uint32_t smp_slot = smp_binding;
-                    int has_bound_smp = 0;
+                    int has_bound_smp = (id_var_smp != 0u) ? 1 : 0;
                     int is_inline_smp = 0;
                     uint32_t inline_smp_bits = 0;
                     uint32_t raw_uv = 0;
@@ -5440,6 +5479,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             smp_slot = (uint32_t)ov->res_slot;
                             if (ov->has_const_u32) {
                                 is_inline_smp = 1;
+                                has_bound_smp = 0;
                                 inline_smp_bits = ov->const_u32;
                             } else {
                                 has_bound_smp = 1;
