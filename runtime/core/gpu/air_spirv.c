@@ -6248,7 +6248,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     if (has_tex && img_var && smp_var && img_ty && simg_ty &&
                         (stage == AIR_FUNC_FRAGMENT || stage == AIR_FUNC_KERNEL)) {
-                        uint32_t coord_v3 = id_c_vec3_zero;
+                        uint32_t coord_v3;
                         int is_depth_s = (cname && strstr(cname, "sample_depth_") != NULL);
                         uint32_t exp_lod_idx = 0u, lod_val_idx = 0u;
                         if (ik == AIR_INTRIN_SAMPLE_CUBE) {
