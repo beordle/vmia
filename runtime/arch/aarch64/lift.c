@@ -1508,6 +1508,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 return 0;
             }
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
+            // PSTATE immediate writes: MSR DIT/SSBS/TCO, #imm (ARMv8.4-DIT / SSBS / MTE TCO hints).
+            if ((insn & 0xfffff0ffu) == 0xd503405fu || (insn & 0xfffff0ffu) == 0xd503403fu ||
+                (insn & 0xfffff0ffu) == 0xd503409fu)
+                return 0;
             // IC IVAU: the guest says its line may have changed (CTR_EL0 shows DIC clear, so it
             // must before the code runs). The line widens what is named: NOT of the lowest, the end.
             if ((insn & 0xffffffe0u) == 0xd50b7520u) {
@@ -1561,6 +1565,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                         put_reg(b, rd, 1, 0, v);
                         return 0;
                     }
+                }
+                if (sysreg == 0xda15u || sysreg == 0xda16u || sysreg == 0xda17u) { // DIT, SSBS, TCO
+                    if (is_read) put_reg(b, rd, 1, 0, ir_const(b, IR_I64, 0));
+                    return 0;
                 }
                 if (sysreg == 0xde82u || sysreg == 0x5e82u) { // TPIDR_EL0
                     if (is_read) put_reg(b, rd, 1, 0, ir_get(b, IR_I64, AARCH64_SLOT_TPIDR));
