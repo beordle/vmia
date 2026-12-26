@@ -3958,9 +3958,12 @@ static void vk_readback_rts(VkGpuCtx *c, void *const *rts, uint32_t n) {
         if (c->map_mem(c->device, rbt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
             const uint8_t *src = (const uint8_t *)mapped;
             uint32_t row_bytes = rbt->width * bpp;
+            uint32_t copy_bytes = (rbt->bytes_per_row && rbt->bytes_per_row < row_bytes)
+                                      ? rbt->bytes_per_row : row_bytes;
             for (uint32_t y = 0; y < rbt->height; ++y) {
-                memcpy(rbt->host_pixels + (uint64_t)y * rbt->bytes_per_row,
-                       src + (uint64_t)y * row_bytes, row_bytes);
+                uint64_t dst_off = (uint64_t)y * rbt->bytes_per_row;
+                if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
+                memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
             }
             c->unmap_mem(c->device, rbt->readback_mem);
         }
@@ -4059,22 +4062,29 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     if (c && c->async_ready) {
         (void)pthread_mutex_lock(&c->async_mu);
         if (c->async_busy) {
-            if (c->retired_count == c->retired_cap) {
-                uint32_t ncap = c->retired_cap ? c->retired_cap * 2u : 32u;
-                void *nr = realloc(c->retired, (size_t)ncap * sizeof(*c->retired));
-                if (nr) {
-                    c->retired = nr;
-                    c->retired_cap = ncap;
+            // Textures and buffers borrow guest VAs (host_pixels / host_va) that the guest may
+            // munmap immediately after destroy returns. Wait for any in-flight async readback to
+            // finish before returning so vk_readback_rts never writes to unmapped guest memory.
+            if (kind == VMIA_GPU_OBJ_TEXTURE || kind == VMIA_GPU_OBJ_BUFFER) {
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+            } else {
+                if (c->retired_count == c->retired_cap) {
+                    uint32_t ncap = c->retired_cap ? c->retired_cap * 2u : 32u;
+                    void *nr = realloc(c->retired, (size_t)ncap * sizeof(*c->retired));
+                    if (nr) {
+                        c->retired = nr;
+                        c->retired_cap = ncap;
+                    }
                 }
+                if (c->retired_count < c->retired_cap) {
+                    c->retired[c->retired_count].kind = kind;
+                    c->retired[c->retired_count].obj = backend_obj;
+                    c->retired_count++;
+                    (void)pthread_mutex_unlock(&c->async_mu);
+                    return;
+                }
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
             }
-            if (c->retired_count < c->retired_cap) {
-                c->retired[c->retired_count].kind = kind;
-                c->retired[c->retired_count].obj = backend_obj;
-                c->retired_count++;
-                (void)pthread_mutex_unlock(&c->async_mu);
-                return;
-            }
-            while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
         }
         (void)pthread_mutex_unlock(&c->async_mu);
     }

@@ -420,6 +420,43 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
             fill_fault(b, op, state, values, IR_FAULT_GENERAL, a, 1, exit);
             return 1;
         }
+        if (op->op == IR_CMPXCHG && ty == IR_V128) {
+            IrV128 exp = val_get_v128(values, op->b);
+            IrV128 rep = val_get_v128(values, op->c);
+            void *direct = ir_jit_direct_ptr(mem, fast, a, 16, 1);
+            if (direct && ((uintptr_t)direct & 15u) == 0) {
+#if defined(__x86_64__)
+                uint64_t old_lo = exp.lo, old_hi = exp.hi;
+                __asm__ __volatile__("lock cmpxchg16b %0"
+                                     : "+m"(*(volatile struct { uint64_t lo, hi; } *)direct),
+                                       "+a"(old_lo), "+d"(old_hi)
+                                     : "b"(rep.lo), "c"(rep.hi)
+                                     : "cc", "memory");
+                val_set_v128(values, op_idx, (IrV128){old_lo, old_hi});
+                return 0;
+#endif
+            }
+            unsigned char buf[16] = {0};
+            x64_unaligned_atomic_lock();
+            int f = mem_read_slow(mem, fast, a, buf, 16);
+            if (f) {
+                x64_unaligned_atomic_unlock();
+                fill_fault(b, op, state, values, f, a, 0, exit);
+                return 1;
+            }
+            IrV128 old = ir_v128_from(buf);
+            if (old.lo == exp.lo && old.hi == exp.hi) {
+                ir_v128_bytes(rep, buf);
+                f = mem_write_slow(mem, fast, a, buf, 16);
+            }
+            x64_unaligned_atomic_unlock();
+            if (f) {
+                fill_fault(b, op, state, values, f, a, 1, exit);
+                return 1;
+            }
+            val_set_v128(values, op_idx, old);
+            return 0;
+        }
         void *direct = ir_jit_direct_ptr(mem, fast, a, bytes, 1);
         if (direct) {
             int done = 0;

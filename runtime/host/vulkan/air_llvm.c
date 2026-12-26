@@ -2415,7 +2415,6 @@ int air_llvm_stitch_graph_to_spirv(const AirLlvmLinkedFn *funcs, uint32_t func_c
                 g_llvm.pos_builder_at_end(bdr, ret_bb);
                 g_llvm.build_ret_void(bdr);
                 g_llvm.pos_builder_at_end(bdr, cont_bb);
-                cur_bb = cont_bb;
             }
             break;
         }

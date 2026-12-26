@@ -93,6 +93,47 @@ static int check_capabilities(void) {
            !(reply.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_ATTRLIST);
 }
 
+// XNU packs ATTR_VOL_SPACEUSED right after ATTR_VOL_SPACEAVAIL (before MINALLOCATION),
+// and ATTR_VOL_QUOTA_SIZE / RESERVED_SIZE / ATTRIBUTES before FSTYPENAME / FSSUBTYPE / OWNER.
+// TimeMachine.AttrList.get (called by lsd during _LSBindingCreateWithURL) relies on this exact
+// layout; shifting it turns ATTR_VOL_CAPABILITIES into FSTYPENAME's attr_dataoffset and crashes lsd.
+static int check_vol_packing_order(void) {
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID,
+        .volattr = ATTR_VOL_INFO | ATTR_VOL_FSTYPE | ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE |
+                   ATTR_VOL_SPACEAVAIL | ATTR_VOL_SPACEUSED | ATTR_VOL_MINALLOCATION |
+                   ATTR_VOL_MOUNTFLAGS | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES |
+                   ATTR_VOL_FSTYPENAME | ATTR_VOL_FSSUBTYPE | ATTR_VOL_OWNER,
+    };
+    struct __attribute__((packed)) {
+        uint32_t size;
+        attribute_set_t returned;
+        dev_t dev;
+        uint32_t fstype;
+        off_t vol_size;
+        off_t spacefree;
+        off_t spaceavail;
+        off_t spaceused;
+        off_t minalloc;
+        uint32_t mountflags;
+        vol_capabilities_attr_t caps;
+        vol_attributes_attr_t attrs;
+        attrreference_t fstypename;
+        uint32_t fssubtype;
+        uid_t owner;
+        char strings[256];
+    } reply = {0};
+    if (getattrlist("/", &request, &reply, sizeof(reply), 0) != 0) return 1;
+    if (!(reply.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_ATTRLIST)) return 2;
+    if (!(reply.attrs.validattr.volattr & ATTR_VOL_FSTYPENAME)) return 3;
+    if (reply.fstypename.attr_dataoffset < (int32_t)(sizeof(attrreference_t) + sizeof(uint32_t) + sizeof(uid_t)) ||
+        reply.fstypename.attr_length < 2 || reply.fstypename.attr_length > 64) return 4;
+    const char *fsname = (const char *)&reply.fstypename + reply.fstypename.attr_dataoffset;
+    if (fsname[0] == '\0' || fsname[reply.fstypename.attr_length - 1] != '\0') return 5;
+    return 0;
+}
+
 // Reproduce the HomeNode lookup without relying on an active GUI session.
 static int check_directory_url(const char *path, const char *expected_volume) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), true);
@@ -691,8 +732,8 @@ int main(int argc, char **argv) {
         fputs("Incorrect directory mount status or full-path layout\n", stderr);
         return 7;
     }
-    if (check_capabilities()) {
-        fputs("Missing standalone volume capabilities\n", stderr);
+    if (check_capabilities() || check_vol_packing_order()) {
+        fputs("Missing standalone volume capabilities or wrong ATTR_VOL packing order\n", stderr);
         return 8;
     }
     if (check_directory_fields() || check_directory_url("/", "/")) {

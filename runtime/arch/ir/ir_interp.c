@@ -509,6 +509,52 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
                 fault = mem_write(in, mem, a, buf, size);
             }
             if (!fault) return 0;
+        } else if (op->op == IR_CMPXCHG && mty == IR_V128) {
+            void *p = !fault ? direct(in, mem, a, 16, 1) : NULL;
+            if (p && ((uintptr_t)p & 15u) == 0) {
+#if defined(__x86_64__)
+                uint64_t old_lo = vb.lo, old_hi = vb.hi;
+                __asm__ __volatile__("lock cmpxchg16b %0"
+                                     : "+m"(*(volatile struct { uint64_t lo, hi; } *)p),
+                                       "+a"(old_lo), "+d"(old_hi)
+                                     : "b"(vc.lo), "c"(vc.hi)
+                                     : "cc", "memory");
+                set_value(code, r, k, (IrV128){old_lo, old_hi});
+                return 0;
+#elif defined(__aarch64__)
+                uint64_t old_lo, old_hi;
+                uint32_t st_fail;
+                __asm__ __volatile__("1:\n\t"
+                                     "ldaxp %0, %1, [%3]\n\t"
+                                     "cmp %0, %4\n\t"
+                                     "ccmp %1, %5, #0, eq\n\t"
+                                     "b.ne 2f\n\t"
+                                     "stlxp %w2, %6, %7, [%3]\n\t"
+                                     "cbnz %w2, 1b\n\t"
+                                     "b 3f\n\t"
+                                     "2:\n\t"
+                                     "clrex\n\t"
+                                     "3:\n\t"
+                                     : "=&r"(old_lo), "=&r"(old_hi), "=&r"(st_fail)
+                                     : "r"(p), "r"(vb.lo), "r"(vb.hi), "r"(vc.lo), "r"(vc.hi)
+                                     : "cc", "memory");
+                set_value(code, r, k, (IrV128){old_lo, old_hi});
+                return 0;
+#endif
+            }
+            if (!fault) fault = mem_read(in, mem, a, buf, 16), write = 0;
+            if (!fault) {
+                IrV128 old = ir_v128_from(buf);
+                if (old.lo == vb.lo && old.hi == vb.hi) {
+                    ir_v128_bytes(vc, buf);
+                    write = 1;
+                    fault = mem_write(in, mem, a, buf, 16);
+                }
+                if (!fault) {
+                    set_value(code, r, k, old);
+                    return 0;
+                }
+            }
         } else {
             void *p = op->op != IR_LOAD && !fault ? direct(in, mem, a, size, 1) : NULL;
             if (p) {
