@@ -2705,6 +2705,8 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
     // logind, loginwindow, securityd, and trustd find their expected writable directories and
     // dslocal records on a Linux host.
     const char *dirs[] = {
+        "Applications",
+        "Library",
         "private", "private/var", "private/var/empty", "private/var/db", "private/var/db/timezone",
         "private/var/folders", "private/var/root", "private/var/root/Library",
         "private/var/root/Library/Preferences", "private/var/root/Library/Caches",
@@ -2724,6 +2726,11 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
         (void)darwin_upper_mkdir(upper, dirs[i], 0755);
+    // macOS /Library/Caches is 01777 (drwxrwxrwt) and com.apple.iconservices.store is owned by
+    // _iconservices (uid 240, gid 80 admin) so iconservicesd can write .isdata icon caches for Dock/Finder.
+    (void)darwin_upper_mkdir(upper, "Library/Caches", 01777);
+    (void)darwin_upper_mkdir(upper, "Library/Caches/com.apple.iconservices.store", 0755);
+    darwin_upper_chown(upper, "Library/Caches/com.apple.iconservices.store", 240u, 80u);
     // Mark first-boot setup complete so loginwindow launches SecurityAgent directly instead of
     // waiting for Setup Assistant on a clean rootfs.
     (void)darwin_upper_marker(upper, "private/var/db/.AppleSetupDone");

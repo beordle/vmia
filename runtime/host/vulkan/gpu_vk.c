@@ -1035,8 +1035,8 @@ typedef struct {
     uint32_t ds_variant_count;
     uint32_t has_depth;
     uint32_t sample_count;
-    char vname[64];
-    char fname[64];
+    char vname[128];
+    char fname[128];
     uint32_t na, nb;
     VkShaderModule vmod, fmod;
     VkShaderModule owned_fmod;
@@ -1090,10 +1090,17 @@ typedef struct {
 } VkGpuSampler;
 
 typedef struct {
+    char name[128];
+    AirSpirvModule spv;
+} VkStitchedFn;
+
+typedef struct {
     _Atomic uint32_t refs;
     AirMtlb mtlb;
     int has_mtlb;
     uint64_t mtlb_hash;
+    VkStitchedFn *stitched_fns;
+    uint32_t stitched_count;
 } VkGpuLibrary;
 
 static inline void vk_library_retain(VkGpuLibrary *lib) {
@@ -1104,6 +1111,9 @@ static void vk_library_release(VkGpuLibrary *lib) {
     if (!lib) return;
     if (atomic_fetch_sub(&lib->refs, 1u) != 1u) return;
     if (lib->has_mtlb) air_mtlb_destroy(&lib->mtlb);
+    for (uint32_t i = 0; i < lib->stitched_count; ++i)
+        air_spirv_destroy(&lib->stitched_fns[i].spv);
+    free(lib->stitched_fns);
     free(lib);
 }
 
@@ -2193,14 +2203,24 @@ static void *vk_library_create_opts(void *ctx, const void *data, size_t size, in
 static int vk_library_get_functions(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
     (void)ctx;
     VkGpuLibrary *lib = (VkGpuLibrary *)lib_obj;
-    if (!lib || !lib->has_mtlb || !out_buf || out_cap == 0) {
+    if (!lib || (!lib->has_mtlb && lib->stitched_count == 0) || !out_buf || out_cap == 0) {
         if (out_len) *out_len = 0;
         return 0;
     }
     size_t pos = 0;
-    for (size_t i = 0; i < lib->mtlb.func_count; ++i) {
-        const char *name = lib->mtlb.funcs[i].name;
-        if (!name) continue;
+    if (lib->has_mtlb) {
+        for (size_t i = 0; i < lib->mtlb.func_count; ++i) {
+            const char *name = lib->mtlb.funcs[i].name;
+            if (!name) continue;
+            size_t nlen = strlen(name);
+            if (pos + nlen + 1 > out_cap) break;
+            memcpy(out_buf + pos, name, nlen + 1);
+            pos += nlen + 1;
+        }
+    }
+    for (uint32_t i = 0; i < lib->stitched_count; ++i) {
+        const char *name = lib->stitched_fns[i].name;
+        if (!name[0]) continue;
         size_t nlen = strlen(name);
         if (pos + nlen + 1 > out_cap) break;
         memcpy(out_buf + pos, name, nlen + 1);
@@ -2213,13 +2233,20 @@ static int vk_library_get_functions(void *ctx, void *lib_obj, char *out_buf, siz
 static uint32_t vk_get_function_type(void *ctx, void *lib_obj, const char *name) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuLibrary *lib = (VkGpuLibrary *)lib_obj;
-    if (lib && lib->has_mtlb && name) {
-        const AirMtlbFunction *fn = air_mtlb_find(&lib->mtlb, name);
-        if (fn) {
-            if (fn->type == AIR_FUNC_VERTEX) return 1u;
-            if (fn->type == AIR_FUNC_FRAGMENT) return 2u;
-            if (fn->type == AIR_FUNC_KERNEL) return 3u;
-            if (fn->type == AIR_FUNC_VISIBLE) return 5u;
+    if (lib && name) {
+        if (lib->stitched_count > 0) {
+            for (uint32_t i = 0; i < lib->stitched_count; ++i) {
+                if (strcmp(lib->stitched_fns[i].name, name) == 0) return 3u; // AIR_FUNC_KERNEL
+            }
+        }
+        if (lib->has_mtlb) {
+            const AirMtlbFunction *fn = air_mtlb_find(&lib->mtlb, name);
+            if (fn) {
+                if (fn->type == AIR_FUNC_VERTEX) return 1u;
+                if (fn->type == AIR_FUNC_FRAGMENT) return 2u;
+                if (fn->type == AIR_FUNC_KERNEL) return 3u;
+                if (fn->type == AIR_FUNC_VISIBLE) return 5u;
+            }
         }
     }
     return kernel_gpu_soft_backend.get_function_type(c ? c->soft_ctx : NULL, NULL, name);
@@ -2329,6 +2356,19 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     VkGpuLibrary *lib = (gctx && desc)
                             ? (VkGpuLibrary *)kernel_gpu_lookup(gctx, desc->library, VMIA_GPU_OBJ_LIBRARY)
                             : NULL;
+    // Match real Metal semantics: return NULL (nil) when the requested function name is not in
+    // this library so callers like CoreImage probe their fallback metallibs (e.g. ci_filters_stitchable).
+    if (lib && desc && desc->name[0]) {
+        if (lib->stitched_count > 0) {
+            int found = 0;
+            for (uint32_t si = 0; si < lib->stitched_count; ++si) {
+                if (strcmp(lib->stitched_fns[si].name, desc->name) == 0) { found = 1; break; }
+            }
+            if (!found) return NULL;
+        } else if (lib->has_mtlb && !air_mtlb_find(&lib->mtlb, desc->name)) {
+            return NULL;
+        }
+    }
     VkGpuFunction *fn = calloc(1, sizeof(*fn));
     if (!fn) return NULL;
     atomic_init(&fn->refs, 1u);
@@ -2403,8 +2443,32 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
             fn->fc_ids = NULL; fn->fc_names = NULL; fn->fc_raw = NULL;
         }
     }
-    if (lib && lib->has_mtlb && desc && desc->name[0]) {
-        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v2", 11);
+    if (lib && lib->stitched_count > 0 && desc && desc->name[0]) {
+        for (uint32_t si = 0; si < lib->stitched_count; ++si) {
+            if (strcmp(lib->stitched_fns[si].name, desc->name) != 0) continue;
+            const AirSpirvModule *src = &lib->stitched_fns[si].spv;
+            if (src->words && src->word_count >= 5u) {
+                fn->spv = *src;
+                fn->spv.words = malloc(src->word_count * sizeof(uint32_t));
+                if (fn->spv.words) {
+                    memcpy(fn->spv.words, src->words, src->word_count * sizeof(uint32_t));
+                    fn->has_spv = 1;
+                    if (c && c->device && c->create_shader_module) {
+                        VkShaderModuleCreateInfo smci = {
+                            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            .codeSize = fn->spv.word_count * sizeof(uint32_t),
+                            .pCode = fn->spv.words,
+                        };
+                        (void)c->create_shader_module(c->device, &smci, NULL, &fn->shader_module);
+                    }
+                } else {
+                    memset(&fn->spv, 0, sizeof(fn->spv));
+                }
+            }
+            break;
+        }
+    } else if (lib && lib->has_mtlb && desc && desc->name[0]) {
+        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v3", 11);
         spv_key = vk_fnv1a(spv_key, &lib->mtlb_hash, sizeof(lib->mtlb_hash));
         spv_key = vk_fnv1a(spv_key, desc->name, strlen(desc->name) + 1u);
         for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
@@ -3223,7 +3287,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 air_llvm_available() && c->create_shader_module) {
                 AirLlvmLinkedFn lfns[16];
                 uint32_t lcnt = 0;
-                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v2-linked", 18);
+                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v3-linked", 18);
                 lkey = vk_fnv1a(lkey, &ffn->lib_ref->mtlb_hash, sizeof(ffn->lib_ref->mtlb_hash));
                 lkey = vk_fnv1a(lkey, ffn->fn_name, strlen(ffn->fn_name) + 1u);
                 for (uint32_t fi = 0; fi < ffn->fc_cnt; ++fi) {
@@ -3435,7 +3499,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .pViewportState = &vps,
                 .pRasterizationState = &rs,
                 .pMultisampleState = &ms,
-                .pDepthStencilState = pso_has_depth ? &dss : NULL,
+                .pDepthStencilState = &dss,
                 .pColorBlendState = &cb,
                 .pDynamicState = &ds,
                 .layout = c->empty_layout,
@@ -3522,6 +3586,10 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     VkPipelineMultisampleStateCreateInfo ms = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
     };
+    VkPipelineDepthStencilStateCreateInfo dss = {
+        .sType = 25u,
+        .depthCompareOp = 3u, // VK_COMPARE_OP_LESS_OR_EQUAL
+    };
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = pso->natt ? pso->natt : 1u, .pAttachments = pso->cbas,
@@ -3538,6 +3606,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
         .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
+        .pDepthStencilState = &dss,
         .pColorBlendState = &cb, .pDynamicState = &ds, .layout = c->empty_layout,
         .renderPass = pso->rp, .basePipelineIndex = -1,
     };
@@ -3663,7 +3732,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
         .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
-        .pDepthStencilState = pso->has_depth ? &dss : NULL, .pColorBlendState = &cb, .pDynamicState = &ds,
+        .pDepthStencilState = &dss, .pColorBlendState = &cb, .pDynamicState = &ds,
         .layout = c->empty_layout, .renderPass = (res_bit && active_rp) ? active_rp : pso->rp, .basePipelineIndex = -1,
     };
     VkPipeline np = 0;
@@ -6068,8 +6137,225 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
     VkGpuTexture *t = (VkGpuTexture *)tex;
     vk_ctx_lock(c);
     vk_async_drain(c);
+    // Read back rendered/uploaded pixels from the real VkImage via staging buffer + vkCmdCopyImageToBuffer.
+    if (c && t && d && out && t->img && t->readback_buf && t->readback_mem &&
+        (t->rt_initialized || t->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED) &&
+        c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
+        c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd && c->cmd_barrier &&
+        c->cmd_copy_img_to_buf && c->queue_submit && c->queue_wait_idle) {
+        uint32_t mips = t->mip_levels ? t->mip_levels : 1u;
+        uint32_t lays = t->array_layers ? t->array_layers : 1u;
+        uint32_t tdepth = (t->texture_type == 7u && t->depth) ? t->depth : 1u;
+        uint32_t mw = (d->level < mips && (t->width >> d->level) > 0u) ? (t->width >> d->level) : 1u;
+        uint32_t mh = (d->level < mips && (t->height >> d->level) > 0u) ? (t->height >> d->level) : 1u;
+        uint32_t md = (t->texture_type == 7u && d->level < mips && (tdepth >> d->level) > 0u) ? (tdepth >> d->level) : 1u;
+        uint32_t uw = d->width ? d->width : mw;
+        uint32_t uh = d->height ? d->height : mh;
+        uint32_t ud = (t->texture_type == 7u && d->depth) ? d->depth : 1u;
+        uint32_t bpp = t->bpp ? t->bpp : 4u;
+        uint64_t rb_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)ud * (uint64_t)bpp;
+        uint64_t cap_bytes = (uint64_t)t->width * (uint64_t)t->height * (uint64_t)tdepth * (uint64_t)bpp;
+        if (d->level < mips && d->slice < lays && d->z + ud <= md &&
+            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0 &&
+            rb_bytes > 0 && rb_bytes <= cap_bytes) {
+            VkCommandBuffer cb = NULL;
+            VkCommandBufferAllocateInfo cbai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = c->cmd_pool,
+                .commandBufferCount = 1,
+            };
+            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = 0x1,
+                };
+                (void)c->begin_cmd(cb, &bi);
+                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkBufferImageCopy bic = {
+                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
+                    .imageExtent = {uw, uh, ud},
+                };
+                c->cmd_copy_img_to_buf(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->readback_buf, 1, &bic);
+                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                (void)c->end_cmd(cb);
+                VkSubmitInfo si = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cb,
+                };
+                int ok = 0;
+                if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                    (void)c->queue_wait_idle(c->queue);
+                    void *mapped = NULL;
+                    if (c->map_mem(c->device, t->readback_mem, 0, rb_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                        uint32_t src_stride = uw * bpp;
+                        uint32_t dst_stride = d->bytes_per_row ? d->bytes_per_row : src_stride;
+                        uint32_t copy_w = src_stride < dst_stride ? src_stride : dst_stride;
+                        uint64_t src_slice = (uint64_t)src_stride * uh;
+                        uint64_t dst_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)dst_stride * uh);
+                        for (uint32_t z = 0; z < ud; ++z) {
+                            for (uint32_t y = 0; y < uh; ++y) {
+                                memcpy((uint8_t *)out + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
+                                       (const uint8_t *)mapped + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                            }
+                        }
+                        c->unmap_mem(c->device, t->readback_mem);
+                        ok = 1;
+                    }
+                }
+                if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                if (ok) {
+                    vk_ctx_unlock(c);
+                    return 0;
+                }
+            }
+        }
+    }
     vk_ctx_unlock(c);
     return kernel_gpu_soft_backend.texture_read(c ? c->soft_ctx : NULL, t ? t->soft_tex : NULL, d, out);
+}
+
+static void *vk_stitched_library_create(void *ctx, const KernelGpuContext *gctx, const void *data, size_t size) {
+    (void)ctx;
+    if (!gctx || !data || size < sizeof(VmiaGpuStitchedHeader)) return NULL;
+    const uint8_t *buf = (const uint8_t *)data;
+    size_t pos = 0;
+    VmiaGpuStitchedHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    pos += sizeof(hdr);
+    if (hdr.magic != VMIA_GPU_STITCH_MAGIC || hdr.function_count == 0 || hdr.function_count > 4096u ||
+        hdr.graph_count == 0 || hdr.graph_count > 256u)
+        return NULL;
+
+    AirLlvmLinkedFn *linked = calloc(hdr.function_count, sizeof(*linked));
+    if (!linked) return NULL;
+    uint32_t linked_cnt = 0;
+    uint64_t libs_hash = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0; i < hdr.function_count; ++i) {
+        if (pos + 4u > size) { free(linked); return NULL; }
+        uint32_t fh = 0;
+        memcpy(&fh, buf + pos, 4u);
+        pos += 4u;
+        VkGpuFunction *f = (VkGpuFunction *)kernel_gpu_lookup(gctx, fh, VMIA_GPU_OBJ_FUNCTION);
+        if (!f || !f->lib_ref || !f->lib_ref->has_mtlb || !f->fn_name[0]) { free(linked); return NULL; }
+        const AirMtlbFunction *mf = air_mtlb_find(&f->lib_ref->mtlb, f->fn_name);
+        if (!mf || mf->bitcode_offset > f->lib_ref->mtlb.slice_size ||
+            mf->bitcode_size > f->lib_ref->mtlb.slice_size - mf->bitcode_offset) {
+            free(linked);
+            return NULL;
+        }
+        linked[linked_cnt++] = (AirLlvmLinkedFn){
+            .bc_data = f->lib_ref->mtlb.slice + mf->bitcode_offset,
+            .bc_size = (size_t)mf->bitcode_size,
+            .name = f->fn_name,
+        };
+        libs_hash = vk_fnv1a(libs_hash, &f->lib_ref->mtlb_hash, sizeof(f->lib_ref->mtlb_hash));
+        libs_hash = vk_fnv1a(libs_hash, f->fn_name, strlen(f->fn_name) + 1u);
+    }
+
+    VkGpuLibrary *lib = calloc(1, sizeof(*lib));
+    if (!lib) { free(linked); return NULL; }
+    atomic_init(&lib->refs, 1u);
+    lib->stitched_fns = calloc(hdr.graph_count, sizeof(VkStitchedFn));
+    if (!lib->stitched_fns) { free(lib); free(linked); return NULL; }
+
+    for (uint32_t gi = 0; gi < hdr.graph_count; ++gi) {
+        if (pos + sizeof(VmiaGpuStitchedGraphHeader) > size) { vk_library_release(lib); free(linked); return NULL; }
+        size_t g_start = pos;
+        VmiaGpuStitchedGraphHeader gh;
+        memcpy(&gh, buf + pos, sizeof(gh));
+        pos += sizeof(gh);
+        if (gh.name_len > 4096u || gh.total_node_count == 0 || gh.total_node_count > 4096u ||
+            gh.graph_node_count > 4096u || pos + gh.name_len > size) {
+            vk_library_release(lib);
+            free(linked);
+            return NULL;
+        }
+        char gname[128] = {0};
+        uint32_t gn = gh.name_len < sizeof(gname) - 1u ? gh.name_len : (uint32_t)(sizeof(gname) - 1u);
+        if (gn) memcpy(gname, buf + pos, gn);
+        pos += gh.name_len;
+
+        AirLlvmStitchNode *nodes = calloc(gh.total_node_count, sizeof(*nodes));
+        uint32_t *arg_pool = calloc((size_t)gh.total_node_count * 16u + 64u, sizeof(uint32_t));
+        char **name_pool = calloc(gh.total_node_count, sizeof(char *));
+        if (!nodes || !arg_pool || !name_pool) {
+            free(nodes); free(arg_pool); free(name_pool);
+            vk_library_release(lib); free(linked); return NULL;
+        }
+        size_t arg_used = 0;
+        size_t arg_cap = (size_t)gh.total_node_count * 16u + 64u;
+        int parse_ok = 1;
+        for (uint32_t ni = 0; ni < gh.total_node_count; ++ni) {
+            if (pos + sizeof(VmiaGpuStitchedNodeHeader) > size) { parse_ok = 0; break; }
+            VmiaGpuStitchedNodeHeader nh;
+            memcpy(&nh, buf + pos, sizeof(nh));
+            pos += sizeof(nh);
+            if (nh.name_len > 4096u || nh.arg_count > 64u || nh.ctrl_dep_count > 64u ||
+                pos + nh.name_len > size) { parse_ok = 0; break; }
+            if (nh.name_len > 0) {
+                name_pool[ni] = malloc(nh.name_len + 1u);
+                if (!name_pool[ni]) { parse_ok = 0; break; }
+                memcpy(name_pool[ni], buf + pos, nh.name_len);
+                name_pool[ni][nh.name_len] = '\0';
+            }
+            pos += nh.name_len;
+            if (pos + (size_t)(nh.arg_count + nh.ctrl_dep_count) * 4u > size) { parse_ok = 0; break; }
+            if (arg_used + nh.arg_count > arg_cap) { parse_ok = 0; break; }
+            uint32_t *nargs = arg_pool + arg_used;
+            for (uint32_t ai = 0; ai < nh.arg_count; ++ai) {
+                memcpy(&nargs[ai], buf + pos, 4u);
+                pos += 4u;
+            }
+            arg_used += nh.arg_count;
+            pos += (size_t)nh.ctrl_dep_count * 4u;
+            nodes[ni] = (AirLlvmStitchNode){
+                .kind = nh.kind,
+                .flags = nh.flags,
+                .value0 = nh.value0,
+                .value1 = nh.value1,
+                .name = name_pool[ni],
+                .args = nargs,
+                .arg_count = nh.arg_count,
+            };
+        }
+        if (parse_ok && pos + (size_t)gh.graph_node_count * 4u <= size) {
+            pos += (size_t)gh.graph_node_count * 4u;
+        } else {
+            parse_ok = 0;
+        }
+
+        if (parse_ok) {
+            uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-stitch-v6", 14);
+            spv_key = vk_fnv1a(spv_key, &libs_hash, sizeof(libs_hash));
+            spv_key = vk_fnv1a(spv_key, buf + g_start, pos - g_start);
+            AirSpirvModule spv;
+            memset(&spv, 0, sizeof(spv));
+            int rc = vk_spv_cache_load(spv_key, &spv);
+            int from_cache = (rc == 0);
+            if (!from_cache) {
+                rc = air_llvm_stitch_graph_to_spirv(linked, linked_cnt, gname, nodes, gh.total_node_count, &spv);
+            }
+            if (rc == 0 && air_spirv_validate_basic(spv.words, spv.word_count) == 0) {
+                if (!from_cache) vk_spv_cache_save(spv_key, &spv);
+                snprintf(lib->stitched_fns[lib->stitched_count].name,
+                         sizeof(lib->stitched_fns[lib->stitched_count].name), "%s", gname);
+                lib->stitched_fns[lib->stitched_count].spv = spv;
+                lib->stitched_count++;
+            } else {
+                air_spirv_destroy(&spv);
+                parse_ok = 0;
+            }
+        }
+        for (uint32_t ni = 0; ni < gh.total_node_count; ++ni) free(name_pool[ni]);
+        free(name_pool);
+        free(arg_pool);
+        free(nodes);
+        if (!parse_ok) { vk_library_release(lib); free(linked); return NULL; }
+    }
+    free(linked);
+    return lib;
 }
 
 const KernelGpuBackend kernel_gpu_vulkan_backend = {
@@ -6081,6 +6367,7 @@ const KernelGpuBackend kernel_gpu_vulkan_backend = {
     .texture_create = vk_texture_create,
     .library_create = vk_library_create,
     .library_create_opts = vk_library_create_opts,
+    .stitched_library_create = vk_stitched_library_create,
     .library_get_functions = vk_library_get_functions,
     .get_function_type = vk_get_function_type,
     .function_create = vk_function_create,
