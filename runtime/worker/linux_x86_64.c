@@ -919,8 +919,14 @@ static const DarwinHost *linux_darwin_host(void) {
         if (gtrace_opt) kernel_gpu_vulkan_set_trace(atoi(gtrace_opt));
         const char *gpu_opt = debug_option("darwin-gpu");
         if (!gpu_opt || strcmp(gpu_opt, "auto") == 0 || strcmp(gpu_opt, "vulkan") == 0) {
+#ifdef __ANDROID__
+            // Defer dlopen("libvulkan.so") until a process actually opens IOAccelVMIA:
+            // Android Vulkan drivers initialize libbinder ProcessState, which aborts after fork().
+            overrides.gpu_backend = &kernel_gpu_vulkan_backend;
+#else
             const KernelGpuBackend *vk = kernel_gpu_vulkan_backend_probe();
             if (vk) overrides.gpu_backend = vk;
+#endif
         }
         kernel_darwin_host_with_defaults(&overrides, &resolved);
         ready = 1;
@@ -1121,9 +1127,15 @@ static int linux_darwin_service(void *context) {
 
 // Where a Darwin program's memory goes, in an address space that holds none yet. macOS's arm64
 // MACH_VM_MAX_ADDRESS is 0x70_0000_0000 (39 bits), and SwiftUI and AttributeGraph pack an enum's
-// spare bits above bit 38: the arena is [32 GiB, 40 GiB).
+// spare bits above bit 38: the arena is [32 GiB, 40 GiB). Darwin arm64 also reserves [0, 4 GiB)
+// as __PAGEZERO (Swift ABI LEAST_VALID_POINTER = 0x1_0000_0000 uses addresses < 4 GiB as enum
+// extra-inhabitant tags), so in guest-window mode (e.g. 39-bit VA Android) keep arena_low >= 4 GiB.
 static void darwin_arena(LinuxAddressSpace *space, const KernelProgram *program) {
-    if (!kernel_darwin_program(program) || guest_window_active(&space->window.view)) return;
+    if (!kernel_darwin_program(program)) return;
+    if (guest_window_active(&space->window.view)) {
+        if (space->arena_low < UINT64_C(0x100000000)) space->arena_low = UINT64_C(0x100000000);
+        return;
+    }
     // Place the Darwin executable/shared-cache/stack arena above xzone_malloc's
     // 16..63 GiB (0x0400000000..0x1000000000) guard reservation range while staying
     // strictly below IR_DIRECT_BITS (39 bits = 512 GiB = 0x8000000000).
@@ -1970,6 +1982,7 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
     self->current_program = *(LinuxPreparedProgram *)program;
     WorkerThread *first = &self->main_thread;
     LinuxDarwinExecInfo dinfo;
+    darwin_arena(&self->space, &self->current_program.program);
     linux_capture_darwin_exec(&dinfo, &self->current_program.program);
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program,
                                       &worker.cpu_aux, &first->start_program);
@@ -2147,6 +2160,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     *program = (KernelProgram){0};
     LinuxProgram start;
     LinuxDarwinExecInfo dinfo;
+    darwin_arena(&self->space, &self->current_program.program);
     linux_capture_darwin_exec(&dinfo, &self->current_program.program);
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
                                       &start);

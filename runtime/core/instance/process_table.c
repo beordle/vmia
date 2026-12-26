@@ -15,6 +15,12 @@ enum {
     // After the ids wrap around, they start again here, as Linux's RESERVED_PIDS.
     FIRST_AFTER_WRAP = 300,
     LINUX_SIGCHLD = 17,
+#undef CLD_EXITED
+#undef CLD_KILLED
+#undef CLD_DUMPED
+#undef CLD_TRAPPED
+#undef CLD_STOPPED
+#undef CLD_CONTINUED
     CLD_EXITED = 1, CLD_KILLED, CLD_DUMPED, CLD_TRAPPED, CLD_STOPPED, CLD_CONTINUED,
     // A process can have this many notices from one change: its parent, and the reaper its
     // children go to; ending several host processes at once (a vfork child and its parent) more.
@@ -2108,15 +2114,15 @@ int kernel_ptable_ptrace_event(KernelProcessTable *table, int32_t tid, int32_t e
         trace->event_message = message;
         trace->event_call = call;
     } else if (traced) {
-        enum { SIGTRAP = 5 };
-        int32_t code = SIGTRAP | (event << 8);
+        enum { GUEST_SIGTRAP = 5 };
+        int32_t code = GUEST_SIGTRAP | (event << 8);
         trace->stopped = trace->report = 1;
         trace->listening = 0;
         trace->status = (code << 8) | 0x7f;
         trace->resume = 0;
         trace->message = message;
-        trace->siginfo = (LinuxSignalfdSiginfo){.ssi_signo = SIGTRAP, .ssi_code = code};
-        notice_parent(table, &notices, trace->tracer_tgid, tracee, CLD_TRAPPED, SIGTRAP);
+        trace->siginfo = (LinuxSignalfdSiginfo){.ssi_signo = GUEST_SIGTRAP, .ssi_code = code};
+        notice_parent(table, &notices, trace->tracer_tgid, tracee, CLD_TRAPPED, GUEST_SIGTRAP);
     }
     unlock_and_deliver(table, &notices);
     return traced;
@@ -2361,10 +2367,10 @@ static int reaped_at_once(KernelPidTable *records, const KernelPidRecord *child)
 
 // Whether `signal`'s default action dumps core (Linux's SIG_KERNEL_COREDUMP_MASK).
 static int dumps_core(int signal) {
-    enum { SIGQUIT = 3, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV = 11, SIGXCPU = 24, SIGXFSZ, SIGSYS = 31 };
+    enum { G_SIGQUIT = 3, G_SIGILL, G_SIGTRAP, G_SIGABRT, G_SIGBUS, G_SIGFPE, G_SIGSEGV = 11, G_SIGXCPU = 24, G_SIGXFSZ, G_SIGSYS = 31 };
     switch (signal) {
-    case SIGQUIT: case SIGILL: case SIGTRAP: case SIGABRT: case SIGBUS: case SIGFPE: case SIGSEGV:
-    case SIGXCPU: case SIGXFSZ: case SIGSYS: return 1;
+    case G_SIGQUIT: case G_SIGILL: case G_SIGTRAP: case G_SIGABRT: case G_SIGBUS: case G_SIGFPE: case G_SIGSEGV:
+    case G_SIGXCPU: case G_SIGXFSZ: case G_SIGSYS: return 1;
     default: return 0;
     }
 }

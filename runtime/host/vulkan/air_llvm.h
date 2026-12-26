@@ -21,6 +21,17 @@ int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, con
 // Returns 0 on success, <0 if libLLVM is unavailable or translation fails (caller falls back to Route A).
 int air_llvm_mtlb_translate_to_spirv(const AirMtlb *lib, const char *name, AirSpirvModule *out);
 
+typedef struct {
+    const void *bc_data;
+    size_t bc_size;
+    const char *name;
+} AirLlvmLinkedFn;
+
+typedef struct {
+    uint8_t bytes[16];
+    uint32_t len;
+} AirLlvmFcVal;
+
 // Specialized Route B translation with concrete Metal [[function_constant(id)]] values:
 // folds all .MTL_FC_INIT_<id> globals + air.is_function_constant_defined at compile time and runs
 // LLVM's sccp/simplifycfg/adce + always-inline pipeline so 500-BB uber-shaders collapse to ~15 BBs.
@@ -28,5 +39,13 @@ int air_llvm_mtlb_translate_to_spirv_specialized(const AirMtlb *lib, const char 
                                                  const uint32_t *fc_ids, const char *const *fc_names,
                                                  const uint32_t *fc_vals, uint32_t fc_count,
                                                  AirSpirvModule *out);
+
+// Specialized Route B translation with full 16-byte vector function constants (e.g. uint4 shader_state)
+// and optional linked MTLLinkedFunctions / *.MTL_VISIBLE_FN_REF bitcode modules.
+int air_llvm_mtlb_translate_to_spirv_linked(const AirMtlb *lib, const char *name,
+                                            const uint32_t *fc_ids, const char *const *fc_names,
+                                            const AirLlvmFcVal *fc_raw, uint32_t fc_count,
+                                            const AirLlvmLinkedFn *linked_fns, uint32_t linked_count,
+                                            AirSpirvModule *out);
 
 #endif
