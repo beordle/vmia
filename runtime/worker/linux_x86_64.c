@@ -2803,16 +2803,19 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
                                  "  <key>home</key><array><string>%s</string></array>\n"
                                  "  <key>shell</key><array><string>%s</string></array>\n"
                                  "  <key>realname</key><array><string>%s</string></array>\n"
+                                 "%s"
                                  "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA%08X</string></array>\n"
                                  "</dict>\n</plist>\n",
-                                 f[0], f[2], f[3], f[5], f[6], rn, uid_u);
+                                 f[0], f[2], f[3], f[5], f[6], rn,
+                                 uid_u < 500u ? "  <key>IsHidden</key><array><string>1</string></array>\n" : "",
+                                 uid_u);
                         (void)darwin_upper_write(upper, dst, body);
                     }
                 }
                 (void)fclose(fp);
             }
         }
-        // Seed standard loginable console user vmia (uid 501, gid 20).
+        // Seed standard loginable console user vmia (uid 501, gid 20, password "vmia").
         static const char user501[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -2825,6 +2828,13 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
             "  <key>realname</key><array><string>VMIA User</string></array>\n"
             "  <key>passwd</key><array><string>********</string></array>\n"
             "  <key>authentication_authority</key><array><string>;ShadowHash;HASHLIST:&lt;SALTED-SHA512-PBKDF2&gt;</string></array>\n"
+            "  <key>ShadowHashData</key><array><data>\n"
+            "YnBsaXN0MDDRAQJfEBRTQUxURUQtU0hBNTEyLVBCS0RGMtMDBAUGBwhXZW50cm9weVppdGVyYXRp\n"
+            "b25zVHNhbHRPEIDB1NNXeXO9vuVuLo/kDurtNOzzQlYmGcTSEOBPt5Oj3bYR3vOgLoYPJCSYRTx7\n"
+            "h4q+UFBxu6RufUeUd3IqFXgs35eZt2T5XhuvLrB2nzXZXnqhcCd5lQ6MbM9etApEeZi7NQhmh6xz\n"
+            "eT5Y08y//8spr2kp5Wed3s9NJzyVAiF5YRFOIE8QIBEiM0RVZneIESIzRFVmd4gRIjNEVWZ3iBEi\n"
+            "M0RVZneICAsiKTE8QcTHAAAAAAAAAQEAAAAAAAAACQAAAAAAAAAAAAAAAAAAAOo=\n"
+            "  </data></array>\n"
             "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
             "</dict>\n</plist>\n";
         (void)darwin_upper_write(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
