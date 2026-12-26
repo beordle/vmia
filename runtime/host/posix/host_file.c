@@ -937,7 +937,17 @@ int host_file_fchmod(int fd, unsigned mode) {
 
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow) {
     if (fchmodat_broker) return fchmodat_broker(dir, name, mode);
-    return fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    int r = fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    if (r && nofollow && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        struct stat st;
+        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+        if (S_ISLNK(st.st_mode)) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return fchmodat(dir, name, (mode_t)mode, 0);
+    }
+    return r;
 }
 
 // The host's permission bits of the file (never a set-ID or sticky bit: host_file.h).
