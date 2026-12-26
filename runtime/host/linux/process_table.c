@@ -5,6 +5,7 @@
 #include "host/posix/errno_map.h"
 #include "host/posix/snapshot_session.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/wake.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
@@ -44,9 +45,17 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
 // mailbox wakes the recipient's watch thread with a host SIGCHLD, even when the guest and host
 // parents are different.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
-    (void)context;
-    syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
-    if (notice->host > 0 && notice->child_receiver) syscall(SYS_tgkill, notice->host, notice->child_receiver, SIGCHLD);
+    LinuxProcessHost *host = context;
+    KernelWake *wake = host && host->instance ? host->instance->wake : NULL;
+    if (wake && notice->channel && notice->pid > 0 && kernel_wake_channel_notify(wake, notice->pid, notice->channel))
+        return;
+    if (notice->events) syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    if (notice->host > 0 && notice->child_receiver) {
+        syscall(SYS_tgkill, notice->host, notice->child_receiver, SIGCHLD);
+    } else if (wake) {
+        if (notice->host > 0) kernel_wake_ring_host(wake, notice->host);
+        if (notice->pid > 0) kernel_wake_ring_pid(wake, notice->pid);
+    }
 }
 
 // Under the process's SIGNAL locks, which the watch thread holds as it hands the signal over: a

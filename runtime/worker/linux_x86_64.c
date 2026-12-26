@@ -1113,7 +1113,8 @@ static int linux_darwin_service(void *context) {
     KernelProcess *process = context;
     int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
     if (!kernel_darwin_active(process)) return next_ms;
-    return next_ms >= 0 && next_ms < 1 ? next_ms : 1;
+    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 1 : 20;
+    return next_ms >= 0 && next_ms < poll_ms ? next_ms : poll_ms;
 }
 
 // Where a Darwin program's memory goes, in an address space that holds none yet. macOS's arm64
@@ -2831,9 +2832,9 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
             "  <key>authentication_authority</key><array><string>;ShadowHash;HASHLIST:&lt;SALTED-SHA512-PBKDF2&gt;</string></array>\n"
             "  <key>ShadowHashData</key><array><data>\n"
             "YnBsaXN0MDDRAQJfEBRTQUxURUQtU0hBNTEyLVBCS0RGMtMDBAUGBwhXZW50cm9weVppdGVyYXRp\n"
-            "b25zVHNhbHRPEIDB1NNXeXO9vuVuLo/kDurtNOzzQlYmGcTSEOBPt5Oj3bYR3vOgLoYPJCSYRTx7\n"
-            "h4q+UFBxu6RufUeUd3IqFXgs35eZt2T5XhuvLrB2nzXZXnqhcCd5lQ6MbM9etApEeZi7NQhmh6xz\n"
-            "eT5Y08y//8spr2kp5Wed3s9NJzyVAiF5YRFOIE8QIBEiM0RVZneIESIzRFVmd4gRIjNEVWZ3iBEi\n"
+            "b25zVHNhbHRPEICLzwWV9gVRUBmVaF813VpxjCsjwC/TvlvEb4TRqZ+PfDcMO/uk2MyYdUeeEPWq\n"
+            "m/0+ye9k/P0YMIFrf1S3rd4t1IB9n2LJoC5qQKmyO/gWzFc/5ApCmsFmt5b30md2Dw3t0LBrUP6v\n"
+            "TWbaKvlhys0lYsPoXhTYtbYdBE3MTNH2uBED6E8QIBEiM0RVZneIESIzRFVmd4gRIjNEVWZ3iBEi\n"
             "M0RVZneICAsiKTE8QcTHAAAAAAAAAQEAAAAAAAAACQAAAAAAAAAAAAAAAAAAAOo=\n"
             "  </data></array>\n"
             "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
