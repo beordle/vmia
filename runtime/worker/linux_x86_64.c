@@ -1113,7 +1113,9 @@ static int linux_darwin_service(void *context) {
     KernelProcess *process = context;
     int next_ms = kernel_host_ready_sample(&worker.instance.host_ready);
     if (!kernel_darwin_active(process)) return next_ms;
-    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 1 : 20;
+    // Mach messages wake the target immediately via kernel_wake_channel_notify/ring_pid;
+    // the timer is only a fallback for HID/proc/remote-map sweeps.
+    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 10 : 50;
     return next_ms >= 0 && next_ms < poll_ms ? next_ms : poll_ms;
 }
 
@@ -2849,6 +2851,58 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
         for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
             (void)darwin_upper_mkdir(upper, u501_dirs[i], 0755);
             if (i > 0) darwin_upper_chown(upper, u501_dirs[i], 501u, 20u);
+        }
+        // Stamp the synthetic user's loginwindow.plist with the guest rootfs OS/build version
+        // (matching sysadminctl/Setup Assistant) so loginwindow does not run 37 legacy OS-upgrade
+        // UserAccountUpdater migration plugins on a newly provisioned user account.
+        if (snprintf(ppath, sizeof(ppath), "%s/System/Library/CoreServices/SystemVersion.plist", root_path) < (int)sizeof(ppath)) {
+            FILE *sv = fopen(ppath, "r");
+            if (sv) {
+                char svbuf[2048];
+                size_t svn = fread(svbuf, 1, sizeof(svbuf) - 1, sv);
+                svbuf[svn] = '\0';
+                (void)fclose(sv);
+                char os_ver[32] = {0}, os_bld[32] = {0};
+                const char *pv = strstr(svbuf, "<key>ProductVersion</key>");
+                if (pv) {
+                    const char *s1 = strstr(pv, "<string>");
+                    const char *s2 = s1 ? strstr(s1 + 8, "</string>") : NULL;
+                    if (s1 && s2 && (size_t)(s2 - (s1 + 8)) < sizeof(os_ver))
+                        memcpy(os_ver, s1 + 8, (size_t)(s2 - (s1 + 8)));
+                }
+                const char *pb = strstr(svbuf, "<key>ProductBuildVersion</key>");
+                if (pb) {
+                    const char *s1 = strstr(pb, "<string>");
+                    const char *s2 = s1 ? strstr(s1 + 8, "</string>") : NULL;
+                    if (s1 && s2 && (size_t)(s2 - (s1 + 8)) < sizeof(os_bld))
+                        memcpy(os_bld, s1 + 8, (size_t)(s2 - (s1 + 8)));
+                }
+                if (os_ver[0] && os_bld[0]) {
+                    unsigned vmaj = 0, vmin = 0, vpat = 0;
+                    if (sscanf(os_ver, "%u.%u.%u", &vmaj, &vmin, &vpat) >= 1) {
+                        uint32_t sys_num = ((vmaj & 0xffu) << 24) | ((vmin & 0xffu) << 16) | ((vpat & 0xffu) << 8);
+                        unsigned bmaj = 0, bmin = 0;
+                        char blet = 'A';
+                        if (sscanf(os_bld, "%u%c%u", &bmaj, &blet, &bmin) >= 2) {
+                            uint32_t bld_num = ((bmaj & 0xffu) << 21) | (((unsigned)(blet >= 'A' ? blet - 'A' : 0) & 0x1fu) << 16) | ((bmin & 0x7ffu) << 5);
+                            char lw_plist[1024];
+                            int lw_n = snprintf(lw_plist, sizeof(lw_plist),
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                                     "<plist version=\"1.0\">\n<dict>\n"
+                                     "  <key>SystemVersionStampAsNumber</key><integer>%u</integer>\n"
+                                     "  <key>SystemVersionStampAsString</key><string>%s</string>\n"
+                                     "  <key>BuildVersionStampAsNumber</key><integer>%u</integer>\n"
+                                     "  <key>BuildVersionStampAsString</key><string>%s</string>\n"
+                                     "</dict>\n</plist>\n",
+                                     sys_num, os_ver, bld_num, os_bld);
+                            if (lw_n > 0 && (size_t)lw_n < sizeof(lw_plist) &&
+                                darwin_upper_write(upper, "Users/vmia/Library/Preferences/loginwindow.plist", lw_plist) == 0)
+                                darwin_upper_chown(upper, "Users/vmia/Library/Preferences/loginwindow.plist", 501u, 20u);
+                        }
+                    }
+                }
+            }
         }
         // /private/tmp must be world-writable with sticky bit (1777) for uid 501 GUI agents.
         (void)fchmodat(upper, "private/tmp", 01777, 0);
