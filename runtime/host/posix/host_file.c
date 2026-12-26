@@ -616,8 +616,8 @@ typedef struct {
 static int owner_name(int dir, const char *name, int nofollow, OwnerName *out) {
     out->nofollow = nofollow;
 #ifdef __linux__
-    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d/%s", dir, name)
-                                   : snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d", dir);
+    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/thread-self/fd/%d/%s", dir, name)
+                                   : snprintf(out->path, sizeof(out->path), "/proc/thread-self/fd/%d", dir);
     if (!strcmp(name, ".")) out->nofollow = 0; // the magic link is the file
 #else
     char directory[PATH_MAX];
@@ -913,8 +913,8 @@ int host_file_fchmod(int fd, unsigned mode) {
     int result = fchmod(fd, (mode_t)mode);
 #ifdef __linux__
     if (result && errno == EBADF) {
-        char link[32];
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        char link[48];
+        snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", fd);
         result = chmod(link, (mode_t)mode);
         if (result && errno == ENOENT) errno = EBADF; // no such descriptor
     }
@@ -1121,7 +1121,7 @@ static int file_is_anon_pipe(const HostFile *file) {
 static int reopen_fd(int source, uint64_t flags) {
     if (reopen_broker) return reopen_broker(source, host_open_flags(flags));
     char path[48];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
+    snprintf(path, sizeof(path), "/proc/thread-self/fd/%d", source);
     return open(path, host_open_flags(flags));
 }
 
@@ -1352,7 +1352,7 @@ static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) 
         if (fd_locks_broker(file->fd, text, sizeof(text)) < 0) return (int)result_of(-1);
     } else {
         char path[64];
-        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+        snprintf(path, sizeof(path), "/proc/thread-self/fdinfo/%d", file->fd);
         int info = open(path, O_RDONLY | O_CLOEXEC);
         if (info < 0) return (int)result_of(-1);
         size_t size = 0;
