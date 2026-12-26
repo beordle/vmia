@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#undef PAGE_SIZE
 enum {
     SVC_ARM_BYTES = 4, SVC_THUMB_BYTES = 2,
     PAGE_SIZE = 4096,

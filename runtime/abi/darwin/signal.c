@@ -6,6 +6,10 @@
 #include <stddef.h>
 #include <string.h>
 
+#undef si_pid
+#undef si_uid
+#undef si_status
+#undef si_addr
 typedef struct {
     int32_t si_signo;
     int32_t si_errno;
