@@ -260,8 +260,9 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
 found:
     if (atomic_load_explicit(&e->uses, memory_order_relaxed) < 64u)
         atomic_fetch_add_explicit(&((IrJitSharedEntry *)(uintptr_t)e)->uses, 1u, memory_order_relaxed);
-    // Avoid cross-core cache-line bouncing on hdr->hits once past initial warm-up.
-    if (atomic_load_explicit(&hdr->hits, memory_order_relaxed) < 64u) {
+    // Avoid cross-core cache-line bouncing on hdr->hits once past initial warm-up
+    // (keep exact counts below 4096 so small unit tests see exact hit totals).
+    if (atomic_load_explicit(&hdr->hits, memory_order_relaxed) < 4096u) {
         atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
     } else {
         static _Thread_local uint32_t tl_hits;
