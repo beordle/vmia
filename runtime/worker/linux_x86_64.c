@@ -1412,6 +1412,10 @@ static void open_instance(WorkerProcess *self) {
         fail("cannot open the process table");
     if (worker.multi) kernel_darwin_instance_add(&worker.instance);
     else kernel_darwin_instance_attach(&worker.instance);
+    // Allow Darwin guests to register HOST_NOTIFY_CALENDAR_{CHANGE,SET} watches on Linux
+    // instead of failing with KERN_NOT_SUPPORTED + immediate MACH_NOTIFY_SEND_ONCE spin-loops.
+    if (kernel_darwin_shared(&worker.instance.instance))
+        atomic_store(&kernel_darwin_shared(&worker.instance.instance)->host_ports.calendar_mask, 3u);
     kernel_ptable_set_nofile(processes(), nofile[0], nofile[1]);
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
