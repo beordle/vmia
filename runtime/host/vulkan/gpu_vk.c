@@ -1011,6 +1011,7 @@ typedef struct {
     } *pending_uploads;
     uint32_t pending_upload_count;
     uint32_t pending_upload_cap;
+    uint64_t submit_seq;
 } VkGpuCtx;
 
 typedef struct {
@@ -1066,8 +1067,10 @@ typedef struct {
 typedef struct {
     VkBuffer buf;
     VkDeviceMemory mem;
+    void *mapped;
     void *host_va;
     uint64_t length;
+    uint64_t last_sync_seq;
     void *soft_buf;
 } VkGpuBuffer;
 
@@ -2570,6 +2573,10 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
     if (!backend_obj) return;
     if (kind == VMIA_GPU_OBJ_BUFFER) {
         VkGpuBuffer *b = (VkGpuBuffer *)backend_obj;
+        if (b->mapped && b->mem && c && c->device && c->unmap_mem) {
+            c->unmap_mem(c->device, b->mem);
+            b->mapped = NULL;
+        }
         if (b->buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, b->buf, NULL);
         if (b->mem && c && c->device && c->free_mem) c->free_mem(c->device, b->mem, NULL);
         if (b->soft_buf) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, b->soft_buf);
@@ -2676,6 +2683,12 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
                 };
                 if (c->alloc_mem(c->device, &mai, NULL, &b->mem) == VK_SUCCESS && b->mem) {
                     (void)c->bind_buf_mem(c->device, b->buf, b->mem, 0);
+                    if (c->map_mem) {
+                        void *p = NULL;
+                        if (c->map_mem(c->device, b->mem, 0, len, 0, &p) == VK_SUCCESS && p) {
+                            b->mapped = p;
+                        }
+                    }
                 }
             }
         }
@@ -4223,8 +4236,15 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
 }
 #endif
 
-static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, const VkGpuBuffer *b) {
-    if (!c || !b || !b->mem || !b->host_va || b->length == 0 || !c->map_mem || !c->unmap_mem) return;
+static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, VkGpuBuffer *b) {
+    if (!c || !b || !b->mem || !b->host_va || b->length == 0) return;
+    if (c->submit_seq && b->last_sync_seq == c->submit_seq) return;
+    b->last_sync_seq = c->submit_seq;
+    if (b->mapped) {
+        memcpy(b->mapped, b->host_va, (size_t)b->length);
+        return;
+    }
+    if (!c->map_mem || !c->unmap_mem) return;
     void *mapped = NULL;
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(mapped, b->host_va, (size_t)b->length);
@@ -4233,7 +4253,12 @@ static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, const VkGpuBuffer *b) 
 }
 
 static void vk_sync_buffer_dev_to_host(const VkGpuCtx *c, const VkGpuBuffer *b) {
-    if (!c || !b || !b->mem || !b->host_va || b->length == 0 || !c->map_mem || !c->unmap_mem) return;
+    if (!c || !b || !b->mem || !b->host_va || b->length == 0) return;
+    if (b->mapped) {
+        memcpy(b->host_va, b->mapped, (size_t)b->length);
+        return;
+    }
+    if (!c->map_mem || !c->unmap_mem) return;
     void *mapped = NULL;
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(b->host_va, mapped, (size_t)b->length);
@@ -4572,6 +4597,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
     int vk_rendered = 0;
     vk_ctx_lock(c);
     vk_async_drain(c);
+    if (c) ++c->submit_seq;
     // Execute bound real Vulkan Graphics RenderPasses & Compute dispatches on the host VkQueue.
     if (c && c->device && c->queue && c->cmd_pool && c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd &&
         c->cmd_bind_pipeline && c->queue_submit && c->queue_wait_idle && cmd && len >= sizeof(VmiaGpuCmdHeader)) {
