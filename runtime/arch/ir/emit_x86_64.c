@@ -605,7 +605,10 @@ enum {
 enum { X64_HF_NONE = 0, X64_HF_CMP, X64_HF_ADD };
 #define X64_HF_ZERO (UINT32_MAX - 1u) // an operand: the constant 0
 
+enum { X64_RA_INLINE_OPS = 512u, X64_RA_PERSIST_BYTES = 18u * X64_RA_INLINE_OPS + 16u };
+
 typedef struct {
+    void *heap_slab;
     int8_t *reg_of;
     int8_t *vreg_of;
     uint8_t *need_mem;
@@ -626,6 +629,7 @@ typedef struct {
     unsigned ncaller;
     unsigned ncallee;
     unsigned vreg_cap;
+    _Alignas(8) uint8_t inline_slab[X64_RA_PERSIST_BYTES];
 } X64RegAlloc;
 
 static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
@@ -847,44 +851,61 @@ static int x64_is_direct_standalone_mem(const IrBlock *block, const IrJitMemEnv 
 static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, unsigned nvpinned,
                        unsigned npinned, const uint16_t *pin_off, const uint8_t *pin_reg,
                        int has_self_loop, const IrJitMemEnv *env) {
-    memset(ra, 0, sizeof(*ra));
+    memset(ra, 0, offsetof(X64RegAlloc, inline_slab));
     uint32_t n = block->nops;
     size_t alloc_n = n ? n : 1u;
-    ra->reg_of = (int8_t *)malloc(alloc_n * sizeof(int8_t));
-    ra->vreg_of = (int8_t *)malloc(alloc_n * sizeof(int8_t));
-    ra->need_mem = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
-    ra->dead = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
-    ra->defer = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
-    ra->want_flags = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
-    ra->gpr_live = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
-    ra->last_use = (uint32_t *)calloc(alloc_n, sizeof(uint32_t));
-    ra->alias = (IrValue *)malloc(alloc_n * sizeof(IrValue));
-    ra->vreg_live_mask = (uint16_t *)calloc(alloc_n, sizeof(uint16_t));
-    uint32_t *call_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
-    uint32_t *vcall_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
-    uint8_t *vflags = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));   // X64_VAL_*
-    uint32_t *nuses = (uint32_t *)calloc(alloc_n, sizeof(uint32_t)); // uses, the cold ones too
-    uint32_t *zuses = (uint32_t *)calloc(alloc_n, sizeof(uint32_t)); // uses by a deferred x64_zero_cmp
-    if (!ra->reg_of || !ra->vreg_of || !ra->need_mem || !ra->dead || !ra->defer || !ra->gpr_live || !ra->want_flags ||
-        !ra->last_use || !ra->alias || !ra->vreg_live_mask || !call_pfx || !vcall_pfx || !vflags || !nuses || !zuses) {
-        free(zuses);
-        free(nuses);
-        free(vflags);
-        free(vcall_pfx);
-        free(call_pfx);
-        free(ra->reg_of);
-        free(ra->vreg_of);
-        free(ra->need_mem);
-        free(ra->dead);
-        free(ra->defer);
-        free(ra->want_flags);
-        free(ra->gpr_live);
-        free(ra->last_use);
-        free(ra->alias);
-        free(ra->vreg_live_mask);
-        memset(ra, 0, sizeof(*ra));
-        return -1;
+    // Pack all 10 persistent RA arrays into a single contiguous slab (inline for <= 512 ops, 1 calloc otherwise).
+    size_t off_alias = alloc_n * sizeof(uint32_t);
+    size_t off_vmask = off_alias + alloc_n * sizeof(IrValue);
+    size_t off_bytes = off_vmask + alloc_n * sizeof(uint16_t);
+    size_t persist_sz = off_bytes + 7u * alloc_n;
+    uint8_t *pslab = NULL;
+    if (alloc_n <= X64_RA_INLINE_OPS && persist_sz <= sizeof(ra->inline_slab)) {
+        pslab = ra->inline_slab;
+        memset(pslab, 0, persist_sz);
+    } else {
+        pslab = (uint8_t *)calloc(1, persist_sz);
+        if (!pslab) return -1;
+        ra->heap_slab = pslab;
     }
+    ra->last_use = (uint32_t *)pslab;
+    ra->alias = (IrValue *)(pslab + off_alias);
+    ra->vreg_live_mask = (uint16_t *)(pslab + off_vmask);
+    ra->reg_of = (int8_t *)(pslab + off_bytes);
+    ra->vreg_of = (int8_t *)(pslab + off_bytes + alloc_n);
+    ra->need_mem = pslab + off_bytes + 2u * alloc_n;
+    ra->dead = pslab + off_bytes + 3u * alloc_n;
+    ra->defer = pslab + off_bytes + 4u * alloc_n;
+    ra->want_flags = pslab + off_bytes + 5u * alloc_n;
+    ra->gpr_live = pslab + off_bytes + 6u * alloc_n;
+
+    // Pack all 5 temporary RA arrays into a single stack/heap slab.
+    _Alignas(8) uint8_t tmp_inline[18u * X64_RA_INLINE_OPS + 32u];
+    size_t pfx_n = alloc_n + 2u;
+    size_t off_vpfx = pfx_n * sizeof(uint32_t);
+    size_t off_nuses = off_vpfx + pfx_n * sizeof(uint32_t);
+    size_t off_zuses = off_nuses + alloc_n * sizeof(uint32_t);
+    size_t off_vflags = off_zuses + alloc_n * sizeof(uint32_t);
+    size_t tmp_sz = off_vflags + alloc_n;
+    uint8_t *tslab = NULL;
+    void *tmp_heap = NULL;
+    if (alloc_n <= X64_RA_INLINE_OPS && tmp_sz <= sizeof(tmp_inline)) {
+        tslab = tmp_inline;
+        memset(tslab, 0, tmp_sz);
+    } else {
+        tslab = (uint8_t *)calloc(1, tmp_sz);
+        if (!tslab) {
+            free(ra->heap_slab);
+            memset(ra, 0, offsetof(X64RegAlloc, inline_slab));
+            return -1;
+        }
+        tmp_heap = tslab;
+    }
+    uint32_t *call_pfx = (uint32_t *)tslab;
+    uint32_t *vcall_pfx = (uint32_t *)(tslab + off_vpfx);
+    uint32_t *nuses = (uint32_t *)(tslab + off_nuses); // uses, the cold ones too
+    uint32_t *zuses = (uint32_t *)(tslab + off_zuses); // uses by a deferred x64_zero_cmp
+    uint8_t *vflags = tslab + off_vflags;              // X64_VAL_*
     memset(ra->reg_of, -1, alloc_n);
     memset(ra->vreg_of, -1, alloc_n);
     for (uint32_t i = 0; i < n; ++i) ra->alias[i] = i;
@@ -981,9 +1002,9 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             }
         }
     }
-    free(zuses);
-    free(nuses);
-    free(vflags);
+    (void)zuses;
+    (void)nuses;
+    (void)vflags;
 
     // 3. Where each value is last read, and which values a C helper reads from values[].
     for (uint32_t i = 0; i < n; ++i) {
@@ -1184,22 +1205,13 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
         }
     }
 
-    free(vcall_pfx);
-    free(call_pfx);
+    free(tmp_heap);
     return 0;
 }
 
 static void x64_ra_destroy(X64RegAlloc *ra) {
-    free(ra->reg_of);
-    free(ra->vreg_of);
-    free(ra->need_mem);
-    free(ra->dead);
-    free(ra->defer);
-    free(ra->want_flags);
-    free(ra->gpr_live);
-    free(ra->last_use);
-    free(ra->alias);
-    free(ra->vreg_live_mask);
+    free(ra->heap_slab);
+    ra->heap_slab = NULL;
 }
 
 typedef struct {
@@ -1237,6 +1249,9 @@ typedef struct {
     X64MemStub *stubs;
     size_t stub_len;
     size_t stub_cap;
+    X64Fixup exits_inline[16];
+    X64Fixup no_spill_inline[8];
+    X64MemStub stubs_inline[16];
     int oom;
     const IrBlock *block;
     X64RegAlloc ra;
@@ -1322,11 +1337,13 @@ static void push_exit(X64EmitState *e, X64Fixup fx) {
     if (e->oom) return;
     if (e->exit_len == e->exit_cap) {
         size_t nc = e->exit_cap ? e->exit_cap * 2 : 32;
-        X64Fixup *p = (X64Fixup *)realloc(e->exits, nc * sizeof(*p));
+        X64Fixup *p = e->exits == e->exits_inline ? (X64Fixup *)malloc(nc * sizeof(*p))
+                                                  : (X64Fixup *)realloc(e->exits, nc * sizeof(*p));
         if (!p) {
             e->oom = 1;
             return;
         }
+        if (e->exits == e->exits_inline && e->exit_len) memcpy(p, e->exits_inline, e->exit_len * sizeof(*p));
         e->exits = p;
         e->exit_cap = nc;
     }
@@ -1337,11 +1354,15 @@ static void push_exit_no_spill(X64EmitState *e, X64Fixup fx) {
     if (e->oom) return;
     if (e->no_spill_len == e->no_spill_cap) {
         size_t nc = e->no_spill_cap ? e->no_spill_cap * 2 : 16;
-        X64Fixup *p = (X64Fixup *)realloc(e->no_spill_exits, nc * sizeof(*p));
+        X64Fixup *p = e->no_spill_exits == e->no_spill_inline
+                          ? (X64Fixup *)malloc(nc * sizeof(*p))
+                          : (X64Fixup *)realloc(e->no_spill_exits, nc * sizeof(*p));
         if (!p) {
             e->oom = 1;
             return;
         }
+        if (e->no_spill_exits == e->no_spill_inline && e->no_spill_len)
+            memcpy(p, e->no_spill_inline, e->no_spill_len * sizeof(*p));
         e->no_spill_exits = p;
         e->no_spill_cap = nc;
     }
@@ -1352,11 +1373,13 @@ static void push_mem_stub(X64EmitState *e, X64MemStub stub) {
     if (e->oom) return;
     if (e->stub_len == e->stub_cap) {
         size_t nc = e->stub_cap ? e->stub_cap * 2 : 16;
-        X64MemStub *p = (X64MemStub *)realloc(e->stubs, nc * sizeof(*p));
+        X64MemStub *p = e->stubs == e->stubs_inline ? (X64MemStub *)malloc(nc * sizeof(*p))
+                                                    : (X64MemStub *)realloc(e->stubs, nc * sizeof(*p));
         if (!p) {
             e->oom = 1;
             return;
         }
+        if (e->stubs == e->stubs_inline && e->stub_len) memcpy(p, e->stubs_inline, e->stub_len * sizeof(*p));
         e->stubs = p;
         e->stub_cap = nc;
     }
@@ -3708,12 +3731,21 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     st.has_self_loop = can_chain &&
                        ((t->kind == IR_TERM_JUMP && t->pc == block->pc && t->hint != IR_HINT_CALL) ||
                         (t->kind == IR_TERM_BRANCH && (t->pc == block->pc || t->pc_false == block->pc)));
-    IrJitMemEnv *env_buf = (IrJitMemEnv *)calloc(block->nops ? block->nops : 1u, sizeof(*env_buf));
+    st.exits = st.exits_inline;
+    st.exit_cap = sizeof(st.exits_inline) / sizeof(st.exits_inline[0]);
+    st.no_spill_exits = st.no_spill_inline;
+    st.no_spill_cap = sizeof(st.no_spill_inline) / sizeof(st.no_spill_inline[0]);
+    st.stubs = st.stubs_inline;
+    st.stub_cap = sizeof(st.stubs_inline) / sizeof(st.stubs_inline[0]);
+    IrJitMemEnv env_inline[X64_RA_INLINE_OPS];
+    size_t env_n = block->nops ? block->nops : 1u;
+    IrJitMemEnv *env_buf = env_n <= X64_RA_INLINE_OPS ? (memset(env_inline, 0, env_n * sizeof(*env_buf)), env_inline)
+                                                      : (IrJitMemEnv *)calloc(env_n, sizeof(*env_buf));
     if (!env_buf) return -1;
     ir_jit_analyze_mem_envelopes(block, with_fast, x64_op_uses_val_helper, env_buf);
     if (x64_ra_init(&st.ra, block, with_fast, st.nvpinned, st.npinned, st.pin_off, st.pin_reg,
                     st.has_self_loop, env_buf) != 0) {
-        free(env_buf);
+        if (env_buf != env_inline) free(env_buf);
         return -1;
     }
     st.env = env_buf;
@@ -5180,10 +5212,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     // Out-of-line cold memory stubs (4 KiB TLB fallback + C miss helpers), keeping hot loops tight.
     emit_x64_mem_stubs(&st, block, epilogue_restore);
 
-    free(st.exits);
-    free(st.no_spill_exits);
-    free(st.stubs);
-    free(st.env);
+    if (st.exits != st.exits_inline) free(st.exits);
+    if (st.no_spill_exits != st.no_spill_inline) free(st.no_spill_exits);
+    if (st.stubs != st.stubs_inline) free(st.stubs);
+    if (st.env != env_inline) free(st.env);
     x64_ra_destroy(&st.ra);
 
     if (st.oom || !x64_ok(b)) return -1;
