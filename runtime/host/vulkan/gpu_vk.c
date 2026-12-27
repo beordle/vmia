@@ -5588,20 +5588,26 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                cur_rts[1]->readback_buf, 1, &bic1);
                         vk_transition_image(c, cb, cur_rts[1], VK_IMAGE_LAYOUT_GENERAL);
                     }
-                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    VkBufferImageCopy bic = {
-                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                        .imageExtent = {cur_rt->width, cur_rt->height, 1},
-                    };
-                    c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                           cur_rt->readback_buf, 1, &bic);
-                    if (cur_rt->host_pixels && cur_rt->readback_mem) {
-                        int dup = 0;
-                        for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                            if (readback_rts[ri] == cur_rt) dup = 1;
-                        if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                    int need_rt_rb = (cur_rt->host_pixels && cur_rt->readback_mem) || g_vk_trace >= 2;
+                    int need_resolve = (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt && c->cmd_copy_img);
+                    if (need_rt_rb || need_resolve) {
+                        vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     }
-                    if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt && c->cmd_copy_img) {
+                    if (need_rt_rb) {
+                        VkBufferImageCopy bic = {
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .imageExtent = {cur_rt->width, cur_rt->height, 1},
+                        };
+                        c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                               cur_rt->readback_buf, 1, &bic);
+                        if (cur_rt->host_pixels && cur_rt->readback_mem) {
+                            int dup = 0;
+                            for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                if (readback_rts[ri] == cur_rt) dup = 1;
+                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                        }
+                    }
+                    if (need_resolve) {
                         uint32_t cw = cur_rt->width < cur_resolve_rt->width ? cur_rt->width : cur_resolve_rt->width;
                         uint32_t ch = cur_rt->height < cur_resolve_rt->height ? cur_rt->height : cur_resolve_rt->height;
                         if (cw > 0 && ch > 0) {
@@ -5613,7 +5619,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             };
                             c->cmd_copy_img(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-                            if (cur_resolve_rt->readback_buf) {
+                            if (cur_resolve_rt->readback_buf && cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
                                 vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy rbic = {
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -5621,12 +5627,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 };
                                 c->cmd_copy_img_to_buf(cb, cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                        cur_resolve_rt->readback_buf, 1, &rbic);
-                                if (cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
-                                    int dup = 0;
-                                    for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                                        if (readback_rts[ri] == cur_resolve_rt) dup = 1;
-                                    if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
-                                }
+                                int dup = 0;
+                                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                    if (readback_rts[ri] == cur_resolve_rt) dup = 1;
+                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
                             }
                             vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             cur_resolve_rt->rt_initialized = 1;
