@@ -712,15 +712,43 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.fragment_input") == 0) {
             b.kind = AIR_BIND_FRAGMENT_INPUT;
             matched = 1;
+        } else if (strcmp(s, "air.flat") == 0) {
+            b.is_flat = 1;
         } else if (strcmp(s, "air.position") == 0) {
             b.kind = AIR_BIND_POSITION_OUT;
             matched = 1;
+        } else if (strcmp(s, "air.point_size") == 0) {
+            b.kind = AIR_BIND_POINT_SIZE_OUT;
+            matched = 1;
+        } else if (strcmp(s, "air.point_coord") == 0) {
+            b.kind = AIR_BIND_POINT_COORD;
+            matched = 1;
+        } else if (strcmp(s, "air.depth") == 0 && is_output) {
+            b.kind = AIR_BIND_FRAG_DEPTH_OUT;
+            matched = 1;
+        } else if (strcmp(s, "air.clip_distance") == 0 && is_output) {
+            b.kind = AIR_BIND_CLIP_DISTANCE_OUT;
+            if (b.clip_count == 0) b.clip_count = 1;
+            matched = 1;
+        } else if (strcmp(s, "air.clip_distance_array_size") == 0) {
+            if (i + 1 < node->count) {
+                const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
+                uint32_t cc = 0;
+                if (nv && nv->kind == MD_VAL && bc_const_u32(p, nv->val_id, &cc) && cc > 0 && cc <= 8)
+                    b.clip_count = (uint8_t)cc;
+            }
         } else if (strcmp(s, "air.render_target") == 0) {
             b.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             matched = 1;
             if (i + 1 < node->count) {
                 const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
                 if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.location_index);
+            }
+            if (is_output && i + 2 < node->count) {
+                const BcMdSlot *nv2 = bc_md_get(p, node->elems[i + 2]);
+                uint32_t dsi = 0;
+                if (nv2 && nv2->kind == MD_VAL && bc_const_u32(p, nv2->val_id, &dsi) && dsi == 1u)
+                    b.dual_src_index = 1u;
             }
         } else if (strcmp(s, "air.vertex_id") == 0) {
             b.kind = AIR_BIND_VERTEX_ID;

@@ -809,14 +809,32 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_VERTEX_OUTPUT; has_kind = 1;
         } else if (slen == 18 && memcmp(s, "air.fragment_input", 18) == 0) {
             desc.kind = AIR_BIND_FRAGMENT_INPUT; has_kind = 1;
+        } else if (slen == 8 && memcmp(s, "air.flat", 8) == 0) {
+            desc.is_flat = 1;
         } else if (slen == 12 && memcmp(s, "air.position", 12) == 0) {
             desc.kind = AIR_BIND_POSITION_OUT; has_kind = 1;
         } else if (slen == 14 && memcmp(s, "air.point_size", 14) == 0) {
             desc.kind = AIR_BIND_POINT_SIZE_OUT; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.point_coord", 15) == 0) {
+            desc.kind = AIR_BIND_POINT_COORD; has_kind = 1;
+        } else if (slen == 9 && memcmp(s, "air.depth", 9) == 0 && is_output) {
+            desc.kind = AIR_BIND_FRAG_DEPTH_OUT; has_kind = 1;
+        } else if (slen == 17 && memcmp(s, "air.clip_distance", 17) == 0 && is_output) {
+            desc.kind = AIR_BIND_CLIP_DISTANCE_OUT; has_kind = 1;
+            if (desc.clip_count == 0) desc.clip_count = 1;
+        } else if (slen == 28 && memcmp(s, "air.clip_distance_array_size", 28) == 0) {
+            if (has_next_u && next_u > 0 && next_u <= 8) desc.clip_count = (uint8_t)next_u;
         } else if (slen == 17 && memcmp(s, "air.render_target", 17) == 0) {
             desc.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             has_kind = 1;
             if (has_next_u) desc.location_index = next_u;
+            if (is_output && i + 2 < n && ops[i + 2] && g_llvm.is_const(ops[i + 2])) {
+                LLVMTypeRef t2 = g_llvm.type_of(ops[i + 2]);
+                if (t2 && g_llvm.type_kind(t2) == LLVM_TK_INT &&
+                    (uint32_t)g_llvm.const_int_zext(ops[i + 2]) == 1u) {
+                    desc.dual_src_index = 1u;
+                }
+            }
         } else if (slen == 13 && memcmp(s, "air.vertex_id", 13) == 0) {
             desc.kind = AIR_BIND_VERTEX_ID; has_kind = 1;
         } else if (slen == 15 && memcmp(s, "air.instance_id", 15) == 0) {
@@ -1484,7 +1502,15 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                 LLVMTypeRef gvty = g_llvm.global_val_ty ? g_llvm.global_val_ty(g) : g_llvm.elem_type(gpty);
                 if (gvty && g_llvm.type_kind(gvty) == LLVM_TK_ARRAY) {
                     unsigned alen = g_llvm.array_len(gvty);
+                    unsigned inner_len = 0u;
                     LLVMTypeRef ety = g_llvm.elem_type(gvty);
+                    if (ety && g_llvm.type_kind(ety) == LLVM_TK_ARRAY) {
+                        inner_len = g_llvm.array_len(ety);
+                        if (inner_len >= 1u && inner_len <= 1024u) {
+                            alen *= inner_len;
+                            ety = g_llvm.elem_type(ety);
+                        }
+                    }
                     if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
                         g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
                         g_llvm.count_struct_elems(ety) == 1u) {
@@ -1496,6 +1522,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         uint32_t idx = out->tg_global_count++;
                         out->tg_global_ssas[idx] = sid;
                         out->tg_global_lens[idx] = alen;
+                        out->tg_global_inner[idx] = inner_len;
                         out->tg_global_elem_tys[idx] = lower_add_type(&lc, ety);
                         lower_put_val(&lc, g, sid);
                     }
