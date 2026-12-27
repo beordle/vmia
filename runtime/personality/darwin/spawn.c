@@ -278,21 +278,31 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     struct { uint32_t allocated, count; } header;
     if (size < sizeof(header)) return -LINUX_EINVAL;
     if (guest_copy_in(memory, address, &header, sizeof(header))) return -LINUX_EFAULT;
-    if (header.count > header.allocated ||
+    if (header.count > header.allocated || header.count > 16 ||
         size != sizeof(header) + (uint64_t)header.count * sizeof(DarwinSpawnMacExtension)) return -LINUX_EINVAL;
     if (!header.count) return 0;
-    if (header.count != 1) return -LINUX_EOPNOTSUPP;
-    DarwinSpawnMacExtension extension;
-    if (guest_copy_in(memory, address + sizeof(header), &extension, sizeof(extension))) return -LINUX_EFAULT;
-    if (strncmp(extension.policy, "Quarantine", sizeof(extension.policy)) ||
-        extension.size != sizeof(DarwinSpawnResponsibility)) return -LINUX_EOPNOTSUPP;
-    // libquarantine's responsibility_spawnattrs_setdisclaim emits this record.
-    // Only the self-attribution request is handled here.
-    DarwinSpawnResponsibility policy;
-    if (guest_copy_in(memory, extension.data, &policy, sizeof(policy))) return -LINUX_EFAULT;
-    if (policy.version != 1 || policy.size != sizeof(policy) || policy.disclaim > 1 ||
-        policy.reserved[0] || policy.reserved[1] || policy.reserved[2]) return -LINUX_EOPNOTSUPP;
-    request->disclaim_responsibility = policy.disclaim;
+    for (uint32_t i = 0; i < header.count; ++i) {
+        DarwinSpawnMacExtension extension;
+        if (guest_copy_in(memory, address + sizeof(header) + (uint64_t)i * sizeof(extension),
+                          &extension, sizeof(extension)))
+            return -LINUX_EFAULT;
+        if (!strncmp(extension.policy, "Quarantine", sizeof(extension.policy))) {
+            if (extension.size == sizeof(DarwinSpawnResponsibility)) {
+                // libquarantine's responsibility_spawnattrs_setdisclaim emits this record.
+                DarwinSpawnResponsibility policy;
+                if (guest_copy_in(memory, extension.data, &policy, sizeof(policy))) return -LINUX_EFAULT;
+                if (policy.version != 1 || policy.size != sizeof(policy) || policy.disclaim > 1 ||
+                    policy.reserved[0] || policy.reserved[1] || policy.reserved[2]) return -LINUX_EOPNOTSUPP;
+                request->disclaim_responsibility = policy.disclaim;
+            }
+        } else if (!strncmp(extension.policy, "Sandbox", sizeof(extension.policy)) ||
+                   !strncmp(extension.policy, "AMFI", sizeof(extension.policy))) {
+            // ExtensionKit / xpcproxy passes Sandbox container and AMFI launch-constraint
+            // extensions when spawning .appex services; accept them without failing spawn.
+        } else {
+            return -LINUX_EOPNOTSUPP;
+        }
+    }
     return 0;
 }
 
@@ -551,8 +561,13 @@ static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
     if (error) return error;
     uint32_t kind = 0;
     if (!strcmp(label, "folders")) {
+        KernelProcessTable *table = kernel_cred_table(task->process);
+        int unsandboxed = table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED);
         if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 ||
-            !kernel_darwin_state(task->process)->storage_folders) return -LINUX_EPERM;
+            (!kernel_darwin_state(task->process)->storage_folders &&
+             !unsandboxed &&
+             !darwin_has_entitlement(task, "com.apple.rootless.storage.folders")))
+            return -LINUX_EPERM;
         kind = KERNEL_STORAGE_LABEL_FOLDERS;
     } else if (*label) {
         if (strchr(label, '/')) return -LINUX_EINVAL;
@@ -586,7 +601,8 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (table && !kernel_ptable_darwin_sandbox_schema(table)) return 0;
+    if (table && !kernel_ptable_darwin_sandbox_schema(table))
+        return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
     if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
@@ -623,8 +639,10 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
 static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, uint64_t address, int install) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     if (!darwin->sandbox_builtin && table &&
-        (!kernel_ptable_darwin_sandbox_schema(table) || (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)))
+        (!kernel_ptable_darwin_sandbox_schema(table) || (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))) {
+        if (install) (void)kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, 1);
         return 0;
+    }
     if (!darwin->sandbox_builtin || !table || kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362)
         return install ? -LINUX_EINVAL : -LINUX_ENOENT;
     struct { uint64_t name, container, container_size; } request = {0};
@@ -858,11 +876,12 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
                 return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
             }
             if (!by_reference) {
+                KernelProcessTable *table = kernel_cred_table(task->process);
                 int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
-                int sandboxed = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process),
+                int sandboxed = kernel_ptable_check_darwin_sandbox(table,
                     task->process->pid, (int32_t)request.pid, version, 0, 0, NULL, NULL);
                 if (sandboxed < 0) return sandboxed;
-                if (sandboxed == 0) {
+                if (sandboxed == 0 || (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))) {
                     uint64_t decision = 0;
                     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
                 }
@@ -934,9 +953,167 @@ static int darwin_sandbox_passthrough_access(KernelTask *task, uint64_t address)
     return 0;
 }
 
+static int darwin_copy_out_attr_str(const GuestMemory *memory, uint64_t len_addr, uint64_t buf_addr,
+                                    const char *str) {
+    if (!len_addr) return 0;
+    uint64_t cap = 0;
+    if (guest_copy_in(memory, len_addr, &cap, sizeof(cap))) return -LINUX_EFAULT;
+    if (!buf_addr || !str || !str[0]) {
+        uint64_t zero = 0;
+        return guest_copy_out(memory, len_addr, &zero, sizeof(zero)) ? -LINUX_EFAULT : 0;
+    }
+    uint64_t need = strlen(str) + 1;
+    if (guest_copy_out(memory, len_addr, &need, sizeof(need))) return -LINUX_EFAULT;
+    if (cap < need) return -LINUX_ERANGE;
+    return guest_copy_out(memory, buf_addr, str, (size_t)need) ? -LINUX_EFAULT : 0;
+}
+
+// __mac_syscall("Quarantine", 182, &req): backing syscall for
+// responsibility_get_responsible_audit_token_for_audit_token and
+// responsibility_get_attribution_for_audittoken (used by tccd, ControlCenter, Spotlight, etc.).
+static int darwin_responsibility_attribution(KernelTask *task, uint64_t req_addr) {
+    const GuestMemory *memory = task->process->memory;
+    struct {
+        uint64_t pid, pidversion;
+        uint64_t out_audit_token;
+        uint64_t out_path_len, out_path;
+        uint64_t out_binary_offset;
+        uint64_t out_team_id_len, out_team_id;
+        uint64_t out_signing_id_len, out_signing_id;
+        uint64_t out_user_uuid;
+        uint64_t out_is_platform;
+        uint64_t out_entitlements_len, out_entitlements;
+        uint64_t out_hosted_path_len, out_hosted_path;
+        uint64_t out_persistent_id;
+        uint64_t out_platform, out_sdk, out_csflags;
+        uint64_t out_fsid, out_fileid;
+        uint64_t out_hosted_team_len, out_hosted_team;
+        uint64_t out_has_fileid;
+    } req;
+    if (guest_copy_in(memory, req_addr, &req, sizeof(req))) return -LINUX_EFAULT;
+    if (req.pid < 1 || req.pid > INT32_MAX) return -LINUX_EINVAL;
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    if (!table) return -LINUX_EOPNOTSUPP;
+    int32_t observer = task->process->pid;
+    int32_t query_pid = (int32_t)req.pid;
+
+    KernelPidRecord qrec;
+    KernelDarwinRecord qdrec;
+    int error = kernel_ptable_darwin_get(table, query_pid, &qrec, &qdrec);
+    if (error) return error;
+    if (req.pidversion && kernel_darwin_process_version(&qrec, &qdrec) != (uint32_t)req.pidversion)
+        return -LINUX_ESRCH;
+
+    uint64_t resp_pid64 = 0, resp_identity = 0;
+    error = kernel_ptable_darwin_responsibility(table, observer, query_pid, &resp_pid64, &resp_identity);
+    if (error) return error;
+    int32_t target_pid = (resp_pid64 >= 1 && resp_pid64 <= INT32_MAX) ? (int32_t)resp_pid64 : query_pid;
+
+    KernelPidRecord rec = qrec;
+    KernelDarwinRecord drec = qdrec;
+    if (target_pid != query_pid && kernel_ptable_darwin_get(table, target_pid, &rec, &drec) != 0) {
+        target_pid = query_pid;
+        rec = qrec;
+        drec = qdrec;
+    }
+
+    if (req.out_audit_token) {
+        uint32_t token[8];
+        token[0] = rec.cred.uid;
+        token[1] = rec.cred.euid;
+        token[2] = rec.cred.egid;
+        token[3] = rec.cred.uid;
+        token[4] = rec.cred.gid;
+        token[5] = (uint32_t)target_pid;
+        token[6] = (uint32_t)(rec.sid > 0 ? rec.sid : 100000);
+        token[7] = kernel_darwin_process_version(&rec, &drec);
+        if (guest_copy_out(memory, req.out_audit_token, token, sizeof(token))) return -LINUX_EFAULT;
+    }
+
+    char path[KERNEL_PID_EXE];
+    path[0] = '\0';
+    if (req.out_path) {
+        (void)kernel_ptable_darwin_pidpath(table, observer, target_pid, path, sizeof(path));
+    }
+    error = darwin_copy_out_attr_str(memory, req.out_path_len, req.out_path, path);
+    if (error) return error;
+
+    uint32_t csflags = 0;
+    KernelDarwinEntitlements *ent = NULL;
+    int need_sig = req.out_team_id || req.out_signing_id || req.out_is_platform ||
+                   req.out_csflags || req.out_persistent_id;
+    if (need_sig) {
+        ent = calloc(1, sizeof(*ent));
+        if (!ent) return -LINUX_ENOMEM;
+        if (kernel_ptable_darwin_signature(table, observer, target_pid, 0, &csflags, ent,
+                                           KERNEL_DARWIN_SIGNING_METADATA) != 0) {
+            csflags = 0;
+            memset(ent, 0, sizeof(*ent));
+        }
+    }
+
+    if (req.out_binary_offset) {
+        uint64_t zero = 0;
+        if (guest_copy_out(memory, req.out_binary_offset, &zero, sizeof(zero))) { free(ent); return -LINUX_EFAULT; }
+    }
+    error = darwin_copy_out_attr_str(memory, req.out_team_id_len, req.out_team_id, ent ? ent->team_id : "");
+    if (error) { free(ent); return error; }
+    error = darwin_copy_out_attr_str(memory, req.out_signing_id_len, req.out_signing_id, ent ? ent->identity : "");
+    if (error) { free(ent); return error; }
+
+    if (req.out_user_uuid) {
+        if (guest_copy_out(memory, req.out_user_uuid, drec.executable_uuid, sizeof(drec.executable_uuid))) {
+            free(ent); return -LINUX_EFAULT;
+        }
+    }
+    if (req.out_is_platform) {
+        uint64_t is_plat = (drec.platform_binary || (csflags & 0x04000000u)) ? 1u : 0u;
+        if (guest_copy_out(memory, req.out_is_platform, &is_plat, sizeof(is_plat))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_entitlements_len) {
+        uint64_t zero = 0;
+        if (guest_copy_out(memory, req.out_entitlements_len, &zero, sizeof(zero))) { free(ent); return -LINUX_EFAULT; }
+    }
+    error = darwin_copy_out_attr_str(memory, req.out_hosted_path_len, req.out_hosted_path, "");
+    if (error) { free(ent); return error; }
+    if (req.out_persistent_id) {
+        uint8_t pid_buf[32] = {0};
+        if (ent && ent->has_cdhash) memcpy(pid_buf, ent->cdhash, sizeof(ent->cdhash));
+        if (guest_copy_out(memory, req.out_persistent_id, pid_buf, sizeof(pid_buf))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_platform) {
+        uint32_t plat = drec.build_platform ? drec.build_platform : 1u; // PLATFORM_MACOS
+        if (guest_copy_out(memory, req.out_platform, &plat, sizeof(plat))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_sdk) {
+        uint32_t sdk = 0x001a0000u; // macOS 26.0
+        if (guest_copy_out(memory, req.out_sdk, &sdk, sizeof(sdk))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_csflags) {
+        uint64_t flags64 = csflags;
+        if (guest_copy_out(memory, req.out_csflags, &flags64, sizeof(flags64))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_fsid) {
+        uint32_t zero = 0;
+        if (guest_copy_out(memory, req.out_fsid, &zero, sizeof(zero))) { free(ent); return -LINUX_EFAULT; }
+    }
+    if (req.out_fileid) {
+        uint64_t zero = 0;
+        if (guest_copy_out(memory, req.out_fileid, &zero, sizeof(zero))) { free(ent); return -LINUX_EFAULT; }
+    }
+    error = darwin_copy_out_attr_str(memory, req.out_hosted_team_len, req.out_hosted_team, "");
+    if (error) { free(ent); return error; }
+    if (req.out_has_fileid) {
+        uint8_t zero = 0;
+        if (guest_copy_out(memory, req.out_has_fileid, &zero, sizeof(zero))) { free(ent); return -LINUX_EFAULT; }
+    }
+    free(ent);
+    return 0;
+}
+
 int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
                               const uint64_t args[8]) {
-    enum { RESPONSIBILITY_GET = 180 };
+    enum { RESPONSIBILITY_GET = 180, RESPONSIBILITY_GET_ATTRIBUTION = 182 };
     const GuestMemory *memory = task->process->memory;
     char policy[128];
     int error = guest_copy_string(memory, args[0], policy, sizeof(policy));
@@ -984,6 +1161,8 @@ int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
     }
     if (!strcmp(policy, "AMFI") && args[1] == 102) return 0; // LWCR constraint validation
     if (!strcmp(policy, "Quarantine") && (args[1] == 84 || args[1] == 87 || args[1] == 181)) return 0;
+    if (!strcmp(policy, "Quarantine") && args[1] == RESPONSIBILITY_GET_ATTRIBUTION)
+        return darwin_responsibility_attribution(task, args[2]);
     if (strcmp(policy, "Quarantine") || args[1] != RESPONSIBILITY_GET) return -LINUX_ENOSYS;
     struct { int64_t pid; uint64_t out_pid, out_identity, reserved[2]; } query;
     if (guest_copy_in(memory, args[2], &query, sizeof(query))) return -LINUX_EFAULT;

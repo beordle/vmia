@@ -141,6 +141,8 @@ typedef struct {
     uint32_t event_manager_dispatching;
     uint32_t pending[DARWIN_WORKQ_POOLS][7];
     struct DarwinWorkqueueWait *idle;
+    struct DarwinWorkqueueWait *timer_waiter;
+    int64_t timer_waiter_deadline;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
     uint16_t workloop_head[DARWIN_WORKQ_WORKLOOPS_MAX]; // 1-based hash head into workloops[]
     uint16_t workloop_free_head;                        // 1-based free list of workloops[]

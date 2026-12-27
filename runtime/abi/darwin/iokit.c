@@ -144,7 +144,8 @@ static int parse_binary_value(const uint8_t **bytes, size_t *size, int depth, Da
 }
 
 static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTable *table,
-                            uint32_t *out_tag, DarwinSurfacePlaneLayout *plane) {
+                            uint32_t *out_tag, DarwinSurfacePlaneLayout *plane,
+                            uint32_t *out_elem_w, uint32_t *out_elem_h) {
     uint32_t tag;
     if (*size < 4) return 0;
     memcpy(&tag, *bytes, 4);
@@ -157,6 +158,8 @@ static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTab
     if (table->count >= sizeof(table->items) / sizeof(table->items[0])) return 0;
     table->items[table->count++] = (DarwinBinaryObject){.type = DICTIONARY};
     *plane = (DarwinSurfacePlaneLayout){0};
+    if (out_elem_w) *out_elem_w = 1;
+    if (out_elem_h) *out_elem_h = 1;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t ktag, vtag;
         const DarwinBinaryObject *kobj = NULL, *vobj = NULL;
@@ -174,15 +177,20 @@ static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTab
         else if (!strcmp(k, "IOSurfacePlaneBytesPerRow")) plane->bytes_per_row = (uint32_t)vobj->number;
         else if (!strcmp(k, "IOSurfacePlaneOffset")) plane->offset = vobj->number;
         else if (!strcmp(k, "IOSurfacePlaneSize")) plane->size = vobj->number;
+        else if (!strcmp(k, "IOSurfacePlaneElementWidth") && out_elem_w && vobj->number)
+            *out_elem_w = (uint32_t)vobj->number;
+        else if (!strcmp(k, "IOSurfacePlaneElementHeight") && out_elem_h && vobj->number)
+            *out_elem_h = (uint32_t)vobj->number;
     }
     return 1;
 }
 
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out) {
-    enum { WIDTH, HEIGHT, ELEMENT, ROW, ALLOCATION, FORMAT, NAME, CASTING, PLANES,
+    enum { WIDTH, HEIGHT, ELEMENT, ELEM_WIDTH, ELEM_HEIGHT, ROW, ALLOCATION, FORMAT, NAME, CASTING, PLANES,
            WINDOW_ID, SCALE, SCREEN_X, SCREEN_Y, POPUP_PARENT, POPUP_X, POPUP_Y, KEYS };
     static const char *const keys[KEYS] = {
         [WIDTH] = "IOSurfaceWidth", [HEIGHT] = "IOSurfaceHeight", [ELEMENT] = "IOSurfaceBytesPerElement",
+        [ELEM_WIDTH] = "IOSurfaceElementWidth", [ELEM_HEIGHT] = "IOSurfaceElementHeight",
         [ROW] = "IOSurfaceBytesPerRow", [ALLOCATION] = "IOSurfaceAllocSize", [FORMAT] = "IOSurfacePixelFormat",
         [NAME] = "IOSurfaceName", [CASTING] = "IOSurfacePixelSizeCastingAllowed",
         [PLANES] = "IOSurfacePlaneInfo",
@@ -205,6 +213,8 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
     unsigned seen = 0;
     uint32_t plane_count = 0;
     DarwinSurfacePlaneLayout planes[DARWIN_SURFACE_MAX_PLANES] = {{0}};
+    uint32_t plane_ew[DARWIN_SURFACE_MAX_PLANES] = {0};
+    uint32_t plane_eh[DARWIN_SURFACE_MAX_PLANES] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t tag;
         const DarwinBinaryObject *key_obj = NULL, *val_obj = NULL;
@@ -231,7 +241,7 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
             table.items[table.count++] = (DarwinBinaryObject){.type = ARRAY};
             for (uint32_t p = 0; p < alen; ++p) {
                 uint32_t ptag = 0;
-                if (!parse_plane_dict(&bytes, &size, &table, &ptag, &planes[p]) ||
+                if (!parse_plane_dict(&bytes, &size, &table, &ptag, &planes[p], &plane_ew[p], &plane_eh[p]) ||
                     (ptag & END) != (p + 1 == alen ? END : 0))
                     return DARWIN_IO_RETURN_BAD_ARGUMENT;
             }
@@ -244,7 +254,7 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         if (seen & (1u << field)) return DARWIN_IO_RETURN_BAD_ARGUMENT;
         seen |= 1u << field;
         if (field == NAME) {
-            if (val_obj->type != DARWIN_IO_PROPERTY_STRING) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+            if (val_obj->type != STRING && val_obj->type != SYMBOL) return DARWIN_IO_RETURN_BAD_ARGUMENT;
             continue;
         }
         if (field == CASTING) {
@@ -266,12 +276,14 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
                 !pl->height || pl->height > DARWIN_SURFACE_MAX_DIMENSION)
                 return DARWIN_IO_RETURN_BAD_ARGUMENT;
             if (!pl->bytes_per_element) pl->bytes_per_element = 1;
-            uint64_t min_row = (uint64_t)pl->width * pl->bytes_per_element;
+            uint64_t ew = plane_ew[p] ? plane_ew[p] : 1;
+            uint64_t eh = plane_eh[p] ? plane_eh[p] : 1;
+            uint64_t min_row = (((uint64_t)pl->width + ew - 1) / ew) * pl->bytes_per_element;
             if (!pl->bytes_per_row)
                 pl->bytes_per_row = (uint32_t)((min_row + DARWIN_SURFACE_ROW_ALIGNMENT - 1) & ~(uint64_t)(DARWIN_SURFACE_ROW_ALIGNMENT - 1));
             if (pl->bytes_per_row < min_row || pl->bytes_per_row > DARWIN_SURFACE_MAX_ROW)
                 return DARWIN_IO_RETURN_BAD_ARGUMENT;
-            uint64_t min_sz = (uint64_t)pl->bytes_per_row * pl->height;
+            uint64_t min_sz = (uint64_t)pl->bytes_per_row * (((uint64_t)pl->height + eh - 1) / eh);
             if (!pl->size || pl->size < min_sz) pl->size = min_sz;
             if (!pl->offset && p > 0) pl->offset = cur_off;
             cur_off = pl->offset + pl->size;
@@ -287,10 +299,12 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         !values[HEIGHT] || values[HEIGHT] > DARWIN_SURFACE_MAX_DIMENSION ||
         !values[ELEMENT] || values[ELEMENT] > UINT8_MAX || values[FORMAT] > UINT32_MAX)
         return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    uint64_t row = values[ROW], minimum = values[WIDTH] * values[ELEMENT];
+    uint64_t ew = values[ELEM_WIDTH] ? values[ELEM_WIDTH] : 1;
+    uint64_t eh = values[ELEM_HEIGHT] ? values[ELEM_HEIGHT] : 1;
+    uint64_t row = values[ROW], minimum = ((values[WIDTH] + ew - 1) / ew) * values[ELEMENT];
     if (!row) row = (minimum + DARWIN_SURFACE_ROW_ALIGNMENT - 1) & ~(uint64_t)(DARWIN_SURFACE_ROW_ALIGNMENT - 1);
     if (row < minimum || row > DARWIN_SURFACE_MAX_ROW) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    uint64_t size_needed = row * values[HEIGHT];
+    uint64_t size_needed = row * ((values[HEIGHT] + eh - 1) / eh);
     if (planes_end > size_needed) size_needed = planes_end;
     if (!plane_count && !(seen & (1u << ELEMENT)) && !(seen & (1u << ROW)) && values[ALLOCATION] && values[ALLOCATION] < size_needed) {
         values[ELEMENT] = 1;
@@ -299,7 +313,8 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         size_needed = row * values[HEIGHT];
     }
     uint64_t allocation = values[ALLOCATION] ? values[ALLOCATION] : size_needed;
-    if (allocation < size_needed && !(seen & (1u << ELEMENT)) && !(seen & (1u << ROW))) allocation = size_needed;
+    if (allocation < size_needed && (plane_count || (!(seen & (1u << ELEMENT)) && !(seen & (1u << ROW)))))
+        allocation = size_needed;
     if (allocation < size_needed || allocation > (uint64_t)DARWIN_SURFACE_MAX_ROW * DARWIN_SURFACE_MAX_DIMENSION)
         return DARWIN_IO_RETURN_BAD_ARGUMENT;
     *out = (DarwinSurfaceLayout){

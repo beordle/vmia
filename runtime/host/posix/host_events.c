@@ -159,12 +159,10 @@ static int can_epoll(GuestFdResource resource) {
 
 // KernelHostPollOps.wait_native.
 static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
-#ifdef __APPLE__
     if (!count) {
         kernel_blocker_wait_interruptible(blocker, deadline_ns);
         return;
     }
-#endif
     struct pollfd local[33];
     struct pollfd *entries = count < 33 ? local : malloc((count + 1) * sizeof(*entries));
     if (entries)

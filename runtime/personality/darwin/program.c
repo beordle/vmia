@@ -1,6 +1,7 @@
 #include "personality/darwin/program.h"
 #include "personality/darwin/shared.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
@@ -130,6 +131,99 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     page[0x092] = 1;
 }
 
+// On a read-only macOS System Volume (paired with an ephemeral --upper), Data-volume
+// system daemon home directories (e.g. /var/db/biome, /var/db/locationd, /var/db/analyticsd)
+// may not exist yet. Daemons such as biomed call realpath(getpwuid(getuid())->pw_dir) at
+// startup and exit(1) on ENOENT, which cascades into corebrightnessd and ControlCenter
+// hanging. Populate any missing system-daemon home directories (0 < uid < 500) from
+// /private/etc/passwd once on PID 1 Darwin boot through the guest VFS.
+static void darwin_ensure_system_daemon_homes(KernelProcess *process, KernelTask *task) {
+    if (!process || !process->files) return;
+    KernelTask *prev_current = kernel_current;
+    if (!kernel_current && task) kernel_current = task;
+    KernelFiles *files = process->files;
+    GuestFileDescription *file = NULL;
+    if (kernel_files_open(files, "/private/etc/passwd", 0, &file) != 0 || !file) {
+        kernel_current = prev_current;
+        return;
+    }
+    const GuestFdResource *res = guest_file_resource(file);
+    char *buf = malloc(65536u);
+    size_t total = 0;
+    if (buf && res && res->ops && res->ops->pread) {
+        while (total + 1u < 65536u) {
+            int64_t got = res->ops->pread(res->metadata, buf + total, 65535u - total, (int64_t)total);
+            if (got <= 0) break;
+            total += (size_t)got;
+        }
+        buf[total] = '\0';
+    }
+    guest_file_release(file);
+    if (!buf || !total) {
+        free(buf);
+        kernel_current = prev_current;
+        return;
+    }
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (line[0] && line[0] != '#') {
+            char *fields[7] = {0};
+            char *p = line;
+            int nf = 0;
+            while (nf < 7) {
+                fields[nf++] = p;
+                char *colon = strchr(p, ':');
+                if (!colon) break;
+                *colon = '\0';
+                p = colon + 1;
+            }
+            if (nf >= 6 && fields[2] && fields[3] && fields[5] && fields[5][0] == '/') {
+                char *end_u = NULL, *end_g = NULL;
+                unsigned long uid = strtoul(fields[2], &end_u, 10);
+                unsigned long gid = strtoul(fields[3], &end_g, 10);
+                const char *home = fields[5];
+                if (end_u && *end_u == '\0' && end_g && *end_g == '\0' &&
+                    uid > 0ul && uid < 500ul &&
+                    strcmp(home, "/") != 0 &&
+                    strcmp(home, "/var/empty") != 0 &&
+                    strcmp(home, "/private/var/empty") != 0 &&
+                    strcmp(home, "/nonexistent") != 0 &&
+                    strcmp(home, "/dev/null") != 0) {
+                    KernelPath kp = {0};
+                    int exists = 0;
+                    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, home, KERNEL_PATH_FOLLOW, &kp) == 0) {
+                        const KernelMount *m = kp.mount;
+                        KernelStat st;
+                        if (m && m->ops && m->ops->stat && !m->ops->stat(m->fs, kp.node, kp.rest, 1, &st))
+                            exists = 1;
+                        else if (m && m->fallback && m->fallback->ops && m->fallback->ops->stat &&
+                                 !m->fallback->ops->stat(m->fallback->fs, kp.node, kp.rest, 1, &st))
+                            exists = 1;
+                        kernel_path_release(&kp);
+                    }
+                    if (!exists) {
+                        if (kernel_files_mkdir_path(files, home, 0755u) == 0) {
+                            KernelPath ckp = {0};
+                            if (kernel_path_resolve(files, KERNEL_AT_FDCWD, home, KERNEL_PATH_ENTRY, &ckp) == 0) {
+                                if (ckp.mount && ckp.mount->ops && ckp.mount->ops->chown && ckp.rest[0]) {
+                                    (void)ckp.mount->ops->chown(ckp.mount->fs, ckp.node, ckp.rest,
+                                                                (uint32_t)uid, (uint32_t)gid, 0755u, 1);
+                                }
+                                kernel_path_release(&ckp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(buf);
+    kernel_current = prev_current;
+}
+
 int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task,
                                    const DarwinHost *darwin,
                                    char *const *envp, size_t envc,
@@ -154,6 +248,10 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
     }
     state->active = 1;
     if (envp && envc) kernel_darwin_set_env_meta(state, envp, envc);
+    if (process->pid == 1 && ptable && ptable->records &&
+        (ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+        darwin_ensure_system_daemon_homes(process, main_task);
+    }
     if (start_client && process->pid == 1 && ptable && ptable->records &&
         !(ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
         int dpid = kernel_ptable_darwin_start_client(ptable);
