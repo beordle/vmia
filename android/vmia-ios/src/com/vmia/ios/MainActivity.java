@@ -9,6 +9,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,7 +22,6 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -30,7 +31,9 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -40,6 +43,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.LinkedBlockingQueue;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String PREFS = "vmia_ios_prefs";
@@ -56,6 +60,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Process vmiaProcess;
     private Thread renderThread;
     private Thread logThread;
+    private Thread pointerThread;
+    private final LinkedBlockingQueue<String> pointerQueue = new LinkedBlockingQueue<>(256);
+    private boolean touchDown = false;
+    private int lastTouchRx = -1;
+    private int lastTouchRy = -1;
+    private long lastMoveSendMs = 0;
 
     private String baseDir;
     private final List<String> recentLogs = new ArrayList<>();
@@ -95,29 +105,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             baseDir = sp.getString(KEY_BASE_DIR, getFilesDir().getAbsolutePath());
         }
 
-        FrameLayout root = new FrameLayout(this);
+        // Vertical layout: docked compact control bar above unobstructed iOS SurfaceView.
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
 
-        surfaceView = new SurfaceView(this);
-        surfaceView.getHolder().addCallback(this);
-        surfaceView.setOnTouchListener((v, ev) -> handleTouch(ev));
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-
-        // Compact floating HUD at top
         hudBar = new LinearLayout(this);
         hudBar.setOrientation(LinearLayout.HORIZONTAL);
-        hudBar.setPadding(16, 12, 16, 12);
-        hudBar.setBackgroundColor(0x99111111);
+        hudBar.setPadding(14, 8, 14, 8);
+        hudBar.setBackgroundColor(0xFF141414);
         hudBar.setGravity(Gravity.CENTER_VERTICAL);
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
-        statusText.setTextSize(12f);
+        statusText.setTextSize(11f);
+        statusText.setSingleLine(true);
         statusText.setText("VMIA iOS | Idle");
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         hudBar.addView(statusText, stLp);
+
+        hudBar.addView(makeHudButton("Home", v -> sendHomeGesture()));
 
         toggleBtn = makeHudButton("Start", v -> {
             if (running) stopVmia();
@@ -138,16 +145,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         hudBar.addView(snapBtn);
 
-        hudBar.addView(makeHudButton("Path", v -> showPathDialog()));
-        hudBar.addView(makeHudButton("Log", v -> showLogDialog()));
+        hudBar.addView(makeHudButton("⋯", v -> showMenuDialog()));
 
-        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP);
-        root.addView(hudBar, hudLp);
+        root.addView(hudBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        surfaceView.setOnTouchListener((v, ev) -> handleTouch(ev));
+        root.addView(surfaceView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f));
 
         setContentView(root);
+        startPointerWorker();
 
         // Auto-start if decoupled rootfs is already deployed
         if (new File(baseDir, "ios-full/sbin/launchd_sim").exists()) {
@@ -163,8 +176,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         b.setTextSize(11f);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(0xAA333333);
-        b.setPadding(18, 6, 18, 6);
+        b.setBackgroundColor(0xFF2C2C2E);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(20, 10, 20, 10);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -172,6 +189,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         b.setLayoutParams(lp);
         b.setOnClickListener(l);
         return b;
+    }
+
+    private void showMenuDialog() {
+        String[] items = new String[] {
+            "View VMIA Log",
+            "Configure Rootfs Path",
+            "Delete Snapshot (Cold Boot Next)",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("VMIA iOS")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        showLogDialog();
+                    } else if (which == 1) {
+                        showPathDialog();
+                    } else if (which == 2) {
+                        File snap = new File(baseDir, "ios_home.snap");
+                        new File(baseDir, "ios_home.rgba").delete();
+                        if (snap.exists() && snap.delete()) {
+                            setStatus("Deleted ios_home.snap (next Start = cold boot)");
+                        } else {
+                            setStatus("No ios_home.snap to delete");
+                        }
+                    }
+                })
+                .show();
     }
 
     private void setStatus(String msg) {
@@ -465,7 +508,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         frameCount++;
                         drawCurrentFrame();
                         long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
-                        setStatus("iOS 26.1 | " + sec + "s | frames=" + frameCount);
+                        setStatus("iOS · " + sec + "s · " + frameCount + "f");
                     } else if (shmMap == null && fbFile.exists()) {
                         long mt = fbFile.lastModified();
                         long sz = fbFile.length();
@@ -476,7 +519,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 frameCount++;
                                 drawCurrentFrame();
                                 long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
-                                setStatus("iOS 26.1 | " + sec + "s | frames=" + frameCount);
+                                setStatus("iOS · " + sec + "s · " + frameCount + "f");
                             }
                         }
                     }
@@ -620,32 +663,110 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private boolean handleTouch(MotionEvent ev) {
-        if (ev.getAction() != MotionEvent.ACTION_DOWN) return true;
-        if (!running || dstRect.width() <= 0 || dstRect.height() <= 0) return true;
-        float fx = (ev.getX() - dstRect.left) / (float) dstRect.width();
-        float fy = (ev.getY() - dstRect.top) / (float) dstRect.height();
-        if (fx < 0f || fx > 1f || fy < 0f || fy > 1f) return true;
-        int ppmX = srcCrop.left + Math.round(fx * srcCrop.width());
-        int ppmY = srcCrop.top + Math.round(fy * srcCrop.height());
-        writeTapAsync(ppmX, ppmY);
-        return true;
+    private void startPointerWorker() {
+        pointerThread = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    String cmd = pointerQueue.take();
+                    sendControlCommand(cmd);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }, "vmia-pointer");
+        pointerThread.setDaemon(true);
+        pointerThread.start();
     }
 
-    private void writeTapAsync(int x, int y) {
+    private void sendControlCommand(String cmd) {
+        File sockFile = new File(baseDir, "vmia-home/run/ios");
+        if (!sockFile.exists()) return;
+        try (LocalSocket sock = new LocalSocket()) {
+            sock.connect(new LocalSocketAddress(sockFile.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            sock.setSoTimeout(500);
+            OutputStream out = sock.getOutputStream();
+            out.write((cmd + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            InputStream in = sock.getInputStream();
+            byte[] hdr = new byte[5];
+            int got = 0;
+            while (got < hdr.length) {
+                int r = in.read(hdr, got, hdr.length - got);
+                if (r <= 0) break;
+                got += r;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void enqueuePointer(int rx, int ry, int buttons) {
+        if (rx < 0) rx = 0;
+        else if (rx > 32767) rx = 32767;
+        if (ry < 0) ry = 0;
+        else if (ry > 32767) ry = 32767;
+        String cmd = "pointer " + rx + " " + ry + " " + buttons;
+        if (!pointerQueue.offer(cmd)) {
+            pointerQueue.poll();
+            pointerQueue.offer(cmd);
+        }
+    }
+
+    private void sendHomeGesture() {
+        if (!running) return;
         new Thread(() -> {
             try {
-                File tmpDir = new File(baseDir, "ios-full/private/var/mobile/tmp");
-                tmpDir.mkdirs();
-                File tmp = new File(tmpDir, ".vmia_tap.tmp");
-                File dst = new File(tmpDir, "vmia_tap.txt");
-                try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                    fos.write((x + " " + y + "\n").getBytes(StandardCharsets.UTF_8));
-                }
-                tmp.renameTo(dst);
-            } catch (Exception ignored) {
+                // Global iOS hardware-keyboard Cmd+H (Left GUI 0xE3 + H 0x0B in report[2..3])
+                // returns to Home Screen from any app via SpringBoard.
+                pointerQueue.offer("keyboard 0000000000e30000");
+                Thread.sleep(40);
+                pointerQueue.offer("keyboard 000000000be30000");
+                Thread.sleep(70);
+                pointerQueue.offer("keyboard 0000000000000000");
+            } catch (InterruptedException ignored) {
             }
-        }).start();
+        }, "vmia-home").start();
+    }
+
+    private boolean handleTouch(MotionEvent ev) {
+        if (!running || dstRect.width() <= 0 || dstRect.height() <= 0) return true;
+        int action = ev.getActionMasked();
+        float fx = (ev.getX() - dstRect.left) / (float) dstRect.width();
+        float fy = (ev.getY() - dstRect.top) / (float) dstRect.height();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (fx < 0f || fx > 1f || fy < 0f || fy > 1f) {
+                touchDown = false;
+                return true;
+            }
+            touchDown = true;
+            int rx = Math.round(fx * 32767f);
+            int ry = Math.round(fy * 32767f);
+            lastTouchRx = rx;
+            lastTouchRy = ry;
+            lastMoveSendMs = System.currentTimeMillis();
+            enqueuePointer(rx, ry, 1);
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            if (!touchDown) return true;
+            long now = System.currentTimeMillis();
+            if (now - lastMoveSendMs < 20L) return true;
+            fx = Math.max(0f, Math.min(1f, fx));
+            fy = Math.max(0f, Math.min(1f, fy));
+            int rx = Math.round(fx * 32767f);
+            int ry = Math.round(fy * 32767f);
+            if (Math.abs(rx - lastTouchRx) < 60 && Math.abs(ry - lastTouchRy) < 60) return true;
+            lastTouchRx = rx;
+            lastTouchRy = ry;
+            lastMoveSendMs = now;
+            enqueuePointer(rx, ry, 1);
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (!touchDown) return true;
+            touchDown = false;
+            fx = Math.max(0f, Math.min(1f, fx));
+            fy = Math.max(0f, Math.min(1f, fy));
+            int rx = Math.round(fx * 32767f);
+            int ry = Math.round(fy * 32767f);
+            enqueuePointer(rx, ry, 0);
+        }
+        return true;
     }
 
     @Override
@@ -668,6 +789,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onDestroy() {
         stopVmia();
+        if (pointerThread != null) pointerThread.interrupt();
         super.onDestroy();
     }
 }

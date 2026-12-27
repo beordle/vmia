@@ -3785,6 +3785,30 @@ static void stop_first(void *host) {
 
 static int other_command(void *host, const char *command, char *message, size_t capacity) {
     WorkerProcess *self = host;
+    if (!strncmp(command, "pointer ", 8)) {
+        unsigned x = 0, y = 0, buttons = 0;
+        if (sscanf(command + 8, "%u %u %u", &x, &y, &buttons) != 3 ||
+            x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
+            ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS))
+            return -LINUX_EINVAL;
+        KernelDarwinShared *dshared = kernel_darwin_shared(self->process.instance);
+        if (!dshared) return -LINUX_ENOENT;
+        uint64_t report = (uint64_t)x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32);
+        atomic_store(&dshared->pointer, report);
+        KernelDarwinDevices *devices = &dshared->devices;
+        uint64_t next = atomic_load(&devices->pointer_sequence) + 1;
+        atomic_store(&devices->pointer_reports[next % KERNEL_DARWIN_POINTER_HISTORY], report);
+        atomic_store(&devices->pointer_sequence, next);
+        return 0;
+    }
+    if (!strncmp(command, "keyboard ", 9)) {
+        unsigned long long report = 0;
+        if (sscanf(command + 9, "%llx", &report) != 1) return -LINUX_EINVAL;
+        KernelDarwinShared *dshared = kernel_darwin_shared(self->process.instance);
+        if (!dshared) return -LINUX_ENOENT;
+        atomic_store(&dshared->keyboard, (uint64_t)report);
+        return 0;
+    }
     int attach = !strcmp(command, "camera-attach");
     if (!attach && strcmp(command, "camera-detach")) return -LINUX_EINVAL;
     int error = kernel_camera_set(self->process.instance, attach);
