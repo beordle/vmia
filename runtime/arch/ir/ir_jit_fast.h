@@ -185,6 +185,7 @@ typedef struct IrJitFastCtx {
     // Set by the host's SIGBUS handler for the access whose slow path runs next (IrBlock.direct):
     // the page is the guest's, what is behind it is gone (IR_FAULT_BUS). That slow path clears it.
     uint32_t host_bus;
+    const IrMemory *mem;                 // current IrMemory pointer when x86-64 pins GPRs in R12/R13
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {

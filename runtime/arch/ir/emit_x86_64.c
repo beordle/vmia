@@ -1208,6 +1208,9 @@ typedef struct {
     const IrBlock *block;
     X64RegAlloc ra;
     IrJitMemEnv *env;
+    uint16_t pin_off[2];
+    uint8_t pin_reg[2];
+    unsigned npinned;
     uint16_t vpin_off[8];
     uint8_t vpin_reg[8];
     unsigned nvpinned;
@@ -1328,11 +1331,15 @@ static void push_mem_stub(X64EmitState *e, X64MemStub stub) {
 }
 
 static void emit_x64_vpins_load(X64EmitState *e) {
+    for (unsigned p = 0; p < e->npinned; ++p)
+        x64_load_disp(&e->buf, 3, e->pin_reg[p], RX_STATE, (int32_t)e->pin_off[p]);
     for (unsigned p = 0; p < e->nvpinned; ++p)
         x64_movdqu_load_disp(&e->buf, e->vpin_reg[p], RX_STATE, (int32_t)e->vpin_off[p]);
 }
 
 static void emit_x64_vpins_spill(X64EmitState *e) {
+    for (unsigned p = 0; p < e->npinned; ++p)
+        x64_store_disp(&e->buf, 3, RX_STATE, (int32_t)e->pin_off[p], e->pin_reg[p]);
     for (unsigned p = 0; p < e->nvpinned; ++p)
         x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
 }
@@ -1340,15 +1347,28 @@ static void emit_x64_vpins_spill(X64EmitState *e) {
 // The pinned registers that hold some of the state's [off, off + bytes), and only those: to the
 // state, and from it.
 static void emit_x64_vpins_spill_span(X64EmitState *e, uint64_t off, unsigned bytes) {
+    for (unsigned p = 0; p < e->npinned; ++p)
+        if (off < e->pin_off[p] + 8u && off + bytes > e->pin_off[p])
+            x64_store_disp(&e->buf, 3, RX_STATE, (int32_t)e->pin_off[p], e->pin_reg[p]);
     for (unsigned p = 0; p < e->nvpinned; ++p)
         if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
             x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
 }
 
 static void emit_x64_vpins_load_span(X64EmitState *e, uint64_t off, unsigned bytes) {
+    for (unsigned p = 0; p < e->npinned; ++p)
+        if (off < e->pin_off[p] + 8u && off + bytes > e->pin_off[p])
+            x64_load_disp(&e->buf, 3, e->pin_reg[p], RX_STATE, (int32_t)e->pin_off[p]);
     for (unsigned p = 0; p < e->nvpinned; ++p)
         if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
             x64_movdqu_load_disp(&e->buf, e->vpin_reg[p], RX_STATE, (int32_t)e->vpin_off[p]);
+}
+
+static int find_exact_pin(const X64EmitState *e, uint64_t off) {
+    for (unsigned p = 0; p < e->npinned; ++p) {
+        if (off == e->pin_off[p]) return (int)p;
+    }
+    return -1;
 }
 
 static int find_exact_vpin(const X64EmitState *e, uint64_t off) {
@@ -1359,11 +1379,25 @@ static int find_exact_vpin(const X64EmitState *e, uint64_t off) {
 }
 
 static int has_any_vpin_overlap(const X64EmitState *e, uint64_t off, unsigned bytes) {
+    for (unsigned p = 0; p < e->npinned; ++p) {
+        uint64_t base = e->pin_off[p];
+        if (off < base + 8u && off + bytes > base) return 1;
+    }
     for (unsigned p = 0; p < e->nvpinned; ++p) {
         uint64_t base = e->vpin_off[p];
         if (off < base + 16u && off + bytes > base) return 1;
     }
     return 0;
+}
+
+static void emit_load_mem(X64EmitState *e, unsigned dst) {
+    if (e->npinned) x64_load_disp(&e->buf, 3, dst, RX_FAST, (int32_t)offsetof(IrJitFastCtx, mem));
+    else x64_mov_rr(&e->buf, 1, dst, RX_MEM);
+}
+
+static void emit_load_exit(X64EmitState *e, unsigned dst) {
+    if (e->npinned) x64_load_disp(&e->buf, 3, dst, RX_FAST, (int32_t)offsetof(IrJitFastCtx, exit));
+    else x64_mov_rr(&e->buf, 1, dst, RX_EXIT);
 }
 
 static int has_partial_vpin_overlap(const X64EmitState *e, uint64_t off, unsigned bytes) {
@@ -2683,7 +2717,7 @@ static void emit_call_op_helper(X64EmitState *e, const IrBlock *block, uint32_t 
     emit_x64_ptr(e, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
     x64_mov_ri32(b, X64_RSI, op_idx);
     x64_mov_rr(b, 1, X64_RDX, RX_STATE);
-    x64_mov_rr(b, 1, X64_RCX, RX_MEM);
+    emit_load_mem(e, X64_RCX);
     if (e->with_fast) {
         x64_mov_rr(b, 1, X64_R8, RX_FAST);
         emit_x64_ptr(e, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_fast, IR_JIT_RELOC_EXE_X64);
@@ -2810,14 +2844,16 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
         x64_alu_mi8(b, 0, 1, RX_FAST, budget_off, 1);
     }
 
+    unsigned ex = st->npinned ? X64_RDX : RX_EXIT;
+    if (st->npinned) emit_load_exit(st, ex);
     uint64_t hdr = (uint64_t)IR_EXIT_JUMP | ((uint64_t)hint << 16);
     x64_mov_ri64(b, X64_RCX, hdr);
-    x64_store_disp(b, 3, RX_EXIT, 0, X64_RCX);
+    x64_store_disp(b, 3, ex, 0, X64_RCX);
     x64_mov_ri32(b, X64_RCX, insn);
-    x64_store_disp(b, 2, RX_EXIT, (int32_t)offsetof(IrExit, insn), X64_RCX);
-    x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, pc), pc_reg);
+    x64_store_disp(b, 2, ex, (int32_t)offsetof(IrExit, insn), X64_RCX);
+    x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, pc), pc_reg);
     x64_mov_ri32(b, X64_RCX, 0);
-    x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, info), X64_RCX);
+    x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, info), X64_RCX);
 }
 
 static void emit_x64_sync_loop_budget(X64EmitState *st) {
@@ -2842,16 +2878,18 @@ static void emit_x64_self_loop_latch(X64EmitState *st, const IrBlock *block, siz
     x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
     x64_patch_fixup(b, f_skip_zero, x64_pos(b));
 
+    unsigned ex = st->npinned ? X64_RDX : RX_EXIT;
+    if (st->npinned) emit_load_exit(st, ex);
     emit_x64_guest_addr(st, X64_RAX, block->pc);
     x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, X64_RAX);
     uint64_t hdr = (uint64_t)IR_EXIT_JUMP | ((uint64_t)hint << 16);
     x64_mov_ri64(b, X64_RCX, hdr);
-    x64_store_disp(b, 3, RX_EXIT, 0, X64_RCX);
+    x64_store_disp(b, 3, ex, 0, X64_RCX);
     x64_mov_ri32(b, X64_RCX, insn);
-    x64_store_disp(b, 2, RX_EXIT, (int32_t)offsetof(IrExit, insn), X64_RCX);
-    x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, pc), X64_RAX);
+    x64_store_disp(b, 2, ex, (int32_t)offsetof(IrExit, insn), X64_RCX);
+    x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, pc), X64_RAX);
     x64_mov_ri32(b, X64_RCX, 0);
-    x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, info), X64_RCX);
+    x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, info), X64_RCX);
 }
 
 static void emit_x64_fp_nan_canon(X64Buf *b, int is64, unsigned dst_gpr, unsigned xmm) {
@@ -3326,7 +3364,7 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
             emit_x64_ptr(st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
             x64_mov_ri32(b, X64_RSI, i);
             x64_mov_rr(b, 1, X64_RDX, RX_STATE);
-            x64_mov_rr(b, 1, X64_RCX, RX_MEM);
+            emit_load_mem(st, X64_RCX);
             x64_mov_rr(b, 1, X64_R8, RX_FAST);
             emit_x64_ptr(st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_fast, IR_JIT_RELOC_EXE_X64);
             x64_call_reg(b, X64_RAX);
@@ -3349,7 +3387,7 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
             }
             emit_x64_ptr(st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
             x64_mov_rr(b, 1, X64_RSI, RX_STATE);
-            x64_mov_rr(b, 1, X64_RDX, RX_MEM);
+            emit_load_mem(st, X64_RDX);
             x64_mov_rr(b, 1, X64_RCX, RX_FAST);
             uintptr_t fn_ptr = s->is_store_state
                 ? (uintptr_t)&ir_x64_tlb_store_state_miss
@@ -3378,7 +3416,12 @@ static void emit_x64_mem_stubs(X64EmitState *st, const IrBlock *block, size_t ep
             x64_add_ri(b, 1, X64_RSP, save_bytes);
         }
         if (!s->is_store && !s->is_v128 && !s->is_atomic) {
-            x64_load_disp(b, 0, X64_RCX, RX_EXIT, (int32_t)offsetof(IrExit, kind));
+            if (st->npinned) {
+                emit_load_exit(st, X64_RCX);
+                x64_load_disp(b, 0, X64_RCX, X64_RCX, (int32_t)offsetof(IrExit, kind));
+            } else {
+                x64_load_disp(b, 0, X64_RCX, RX_EXIT, (int32_t)offsetof(IrExit, kind));
+            }
             x64_test_rr(b, 0, X64_RCX, X64_RCX);
             X64Fixup f_flt = x64_jcc_placeholder(b, X64_NE);
             x64_patch_fixup(b, f_flt, epilogue_restore);
@@ -3447,6 +3490,35 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             }
         }
     }
+    if (with_fast && block->guest && block->guest->pinned_count > 0) {
+        unsigned np = block->guest->pinned_count > 2u ? 2u : block->guest->pinned_count;
+        int valid = 1;
+        uint64_t pc_off = block->guest->pc_offset;
+        uint64_t scr_off = block->guest->scratch_offset;
+        uint64_t scr_end = scr_off + block->guest->scratch_size;
+        for (unsigned p = 0; p < np; ++p) {
+            uint64_t off = block->guest->pinned_offsets[p];
+            if ((off & 7u) != 0) valid = 0;
+            if (off < pc_off + 8u && off + 8u > pc_off) valid = 0;
+            if (block->guest->scratch_size > 0 && off < scr_end && off + 8u > scr_off) valid = 0;
+            for (unsigned q = 0; q < p; ++q) {
+                uint64_t prev = block->guest->pinned_offsets[q];
+                if (off < prev + 8u && off + 8u > prev) valid = 0;
+            }
+            for (unsigned q = 0; q < st.nvpinned; ++q) {
+                uint64_t voff = st.vpin_off[q];
+                if (off < voff + 16u && off + 8u > voff) valid = 0;
+            }
+        }
+        if (valid) {
+            st.npinned = np;
+            static const uint8_t k_pin_regs[2] = {X64_R12, X64_R13};
+            for (unsigned p = 0; p < np; ++p) {
+                st.pin_off[p] = block->guest->pinned_offsets[p];
+                st.pin_reg[p] = k_pin_regs[p];
+            }
+        }
+    }
     const IrTerm *t = &block->term;
     int can_chain = with_fast && !t->no_chain;
     st.has_self_loop = can_chain &&
@@ -3473,12 +3545,17 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     x64_sub_ri(b, 1, X64_RSP, 8);
 
     x64_mov_rr(b, 1, RX_STATE, X64_RDI);
-    x64_mov_rr(b, 1, RX_MEM, X64_RSI);
-    x64_mov_rr(b, 1, RX_EXIT, X64_RDX);
     x64_mov_rr(b, 1, RX_VALS, X64_RCX);
 
     if (with_fast) {
         x64_mov_rr(b, 1, RX_FAST, X64_R8);
+        if (st.npinned) {
+            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, mem), X64_RSI);
+            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, exit), X64_RDX);
+        } else {
+            x64_mov_rr(b, 1, RX_MEM, X64_RSI);
+            x64_mov_rr(b, 1, RX_EXIT, X64_RDX);
+        }
         emit_x64_vpins_load(&st);
         while (x64_pos(b) < IR_JIT_BODY_OFFSET) x64_u8(b, 0x90u); // NOP
         if (x64_pos(b) != IR_JIT_BODY_OFFSET) {
@@ -3487,6 +3564,8 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             return -1;
         }
     } else {
+        x64_mov_rr(b, 1, RX_MEM, X64_RSI);
+        x64_mov_rr(b, 1, RX_EXIT, X64_RDX);
         // Cache linear direct path: delta = mem->delta; limit = mem->paged ? 0 : mem->limit.
         x64_load_disp(b, 3, RX_DELTA, RX_MEM, (int32_t)offsetof(IrMemory, delta));
         x64_load_disp(b, 3, RX_LIMIT, RX_MEM, (int32_t)offsetof(IrMemory, limit));
@@ -3549,8 +3628,13 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             break;
 
         case IR_GET: {
+            int gpin = find_exact_pin(&st, op->imm);
             int vpin = find_exact_vpin(&st, op->imm);
-            if (ty == IR_I32 && x64_bool_slot(block, op->imm)) { // 0 or 1: its low byte
+            if (gpin >= 0 && (ty == IR_I64 || ty == IR_I32)) {
+                unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
+                x64_mov_rr(b, ty == IR_I64, dst, st.pin_reg[gpin]);
+                emit_store_val(b, dst, i);
+            } else if (ty == IR_I32 && x64_bool_slot(block, op->imm)) { // 0 or 1: its low byte
                 unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
                 x64_load_disp(b, 0, dst, RX_STATE, (int32_t)op->imm);
                 emit_store_val(b, dst, i);
@@ -3577,7 +3661,13 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         }
 
         case IR_PUT: {
+            int gpin = find_exact_pin(&st, op->imm);
             int vpin = find_exact_vpin(&st, op->imm);
+            if (gpin >= 0 && sty == IR_I64) {
+                emit_load_val_ex(&st, st.pin_reg[gpin], op->a, 1);
+                x64_flags_kept(&st, op_pos);
+                break;
+            }
             if (sty == IR_I32 && x64_bool_slot(block, op->imm)) {
                 // A flag's slot holds 0 or 1 in its low byte, the bytes above stay 0: a comparison
                 // goes there as the host's condition, anything else by its low byte.
@@ -4672,7 +4762,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_ri32(b, X64_RSI, i);
                 x64_mov_rr(b, 1, X64_RDX, RX_STATE);
-                x64_mov_rr(b, 1, X64_RCX, RX_EXIT);
+                emit_load_exit(&st, X64_RCX);
                 x64_mov_rr(b, 1, X64_R8, RX_VALS);
                 emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_exit_trap, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
@@ -4853,23 +4943,26 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         emit_x64_jump_or_chain(&st, block, can_chain, 0, 0, X64_RAX, t->hint,
                                t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn, IR_JIT_LINK_TAKEN);
         break;
-    case IR_TERM_SYSCALL:
+    case IR_TERM_SYSCALL: {
+        unsigned ex = st.npinned ? X64_RDX : RX_EXIT;
+        if (st.npinned) emit_load_exit(&st, ex);
         emit_x64_guest_addr(&st, X64_RAX, t->pc);
         x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, X64_RAX);
         x64_mov_ri32(b, X64_RCX, IR_EXIT_SYSCALL);
-        x64_store_disp(b, 3, RX_EXIT, 0, X64_RCX);
+        x64_store_disp(b, 3, ex, 0, X64_RCX);
         x64_mov_ri32(b, X64_RCX, t->insn);
-        x64_store_disp(b, 2, RX_EXIT, (int32_t)offsetof(IrExit, insn), X64_RCX);
-        x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, pc), X64_RAX);
+        x64_store_disp(b, 2, ex, (int32_t)offsetof(IrExit, insn), X64_RCX);
+        x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, pc), X64_RAX);
         x64_mov_ri32(b, X64_RCX, 0);
-        x64_store_disp(b, 3, RX_EXIT, (int32_t)offsetof(IrExit, info), X64_RCX);
+        x64_store_disp(b, 3, ex, (int32_t)offsetof(IrExit, info), X64_RCX);
         break;
+    }
     case IR_TERM_TRAP:
     default:
         emit_x64_vpins_spill(&st);
         emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
         x64_mov_rr(b, 1, X64_RSI, RX_STATE);
-        x64_mov_rr(b, 1, X64_RDX, RX_EXIT);
+        emit_load_exit(&st, X64_RDX);
         x64_mov_ri32(b, X64_RCX, 0);
         emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_term, IR_JIT_RELOC_EXE_X64);
         x64_call_reg(b, X64_RAX);
