@@ -561,8 +561,13 @@ static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
     if (error) return error;
     uint32_t kind = 0;
     if (!strcmp(label, "folders")) {
+        KernelProcessTable *table = kernel_cred_table(task->process);
+        int unsandboxed = table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED);
         if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 ||
-            !kernel_darwin_state(task->process)->storage_folders) return -LINUX_EPERM;
+            (!kernel_darwin_state(task->process)->storage_folders &&
+             !unsandboxed &&
+             !darwin_has_entitlement(task, "com.apple.rootless.storage.folders")))
+            return -LINUX_EPERM;
         kind = KERNEL_STORAGE_LABEL_FOLDERS;
     } else if (*label) {
         if (strchr(label, '/')) return -LINUX_EINVAL;
