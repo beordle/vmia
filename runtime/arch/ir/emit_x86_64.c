@@ -1362,59 +1362,59 @@ static void push_mem_stub(X64EmitState *e, X64MemStub stub) {
 }
 
 static void emit_x64_vpins_load(X64EmitState *e) {
-    for (unsigned p = 0; p < e->npinned; ++p)
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p)
         x64_load_disp(&e->buf, 3, e->pin_reg[p], RX_STATE, (int32_t)e->pin_off[p]);
-    for (unsigned p = 0; p < e->nvpinned; ++p)
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p)
         x64_movdqu_load_disp(&e->buf, e->vpin_reg[p], RX_STATE, (int32_t)e->vpin_off[p]);
 }
 
 static void emit_x64_vpins_spill(X64EmitState *e) {
-    for (unsigned p = 0; p < e->npinned; ++p)
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p)
         x64_store_disp(&e->buf, 3, RX_STATE, (int32_t)e->pin_off[p], e->pin_reg[p]);
-    for (unsigned p = 0; p < e->nvpinned; ++p)
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p)
         x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
 }
 
 // The pinned registers that hold some of the state's [off, off + bytes), and only those: to the
 // state, and from it.
 static void emit_x64_vpins_spill_span(X64EmitState *e, uint64_t off, unsigned bytes) {
-    for (unsigned p = 0; p < e->npinned; ++p)
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p)
         if (off < e->pin_off[p] + 8u && off + bytes > e->pin_off[p])
             x64_store_disp(&e->buf, 3, RX_STATE, (int32_t)e->pin_off[p], e->pin_reg[p]);
-    for (unsigned p = 0; p < e->nvpinned; ++p)
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p)
         if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
             x64_movdqu_store_disp(&e->buf, RX_STATE, (int32_t)e->vpin_off[p], e->vpin_reg[p]);
 }
 
 static void emit_x64_vpins_load_span(X64EmitState *e, uint64_t off, unsigned bytes) {
-    for (unsigned p = 0; p < e->npinned; ++p)
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p)
         if (off < e->pin_off[p] + 8u && off + bytes > e->pin_off[p])
             x64_load_disp(&e->buf, 3, e->pin_reg[p], RX_STATE, (int32_t)e->pin_off[p]);
-    for (unsigned p = 0; p < e->nvpinned; ++p)
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p)
         if (off < e->vpin_off[p] + 16u && off + bytes > e->vpin_off[p])
             x64_movdqu_load_disp(&e->buf, e->vpin_reg[p], RX_STATE, (int32_t)e->vpin_off[p]);
 }
 
 static int find_exact_pin(const X64EmitState *e, uint64_t off) {
-    for (unsigned p = 0; p < e->npinned; ++p) {
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p) {
         if (off == e->pin_off[p]) return (int)p;
     }
     return -1;
 }
 
 static int find_exact_vpin(const X64EmitState *e, uint64_t off) {
-    for (unsigned p = 0; p < e->nvpinned; ++p) {
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p) {
         if (off == e->vpin_off[p]) return (int)p;
     }
     return -1;
 }
 
 static int has_any_vpin_overlap(const X64EmitState *e, uint64_t off, unsigned bytes) {
-    for (unsigned p = 0; p < e->npinned; ++p) {
+    for (unsigned p = 0; p < e->npinned && p < 2u; ++p) {
         uint64_t base = e->pin_off[p];
         if (off < base + 8u && off + bytes > base) return 1;
     }
-    for (unsigned p = 0; p < e->nvpinned; ++p) {
+    for (unsigned p = 0; p < e->nvpinned && p < 8u; ++p) {
         uint64_t base = e->vpin_off[p];
         if (off < base + 16u && off + bytes > base) return 1;
     }
