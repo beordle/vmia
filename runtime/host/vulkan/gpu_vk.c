@@ -20,7 +20,16 @@ static void vk_dlclose(VmiaDlHandle h) { if (h) FreeLibrary(h); }
 typedef void *VmiaDlHandle;
 static VmiaDlHandle vk_dlopen(const char *name) { return dlopen(name, RTLD_LAZY | RTLD_GLOBAL); }
 static void *vk_dlsym(VmiaDlHandle h, const char *sym) { return dlsym(h, sym); }
-static void vk_dlclose(VmiaDlHandle h) { if (h) dlclose(h); }
+#if !defined(__APPLE__)
+static VmiaDlHandle g_vk_sws_handle = NULL;
+#endif
+static void vk_dlclose(VmiaDlHandle h) {
+    if (!h) return;
+#if !defined(__APPLE__)
+    if (h == g_vk_sws_handle) return; // keep SwiftShader loaded across probe() -> worker sandbox/chroot
+#endif
+    dlclose(h);
+}
 #endif
 
 // Minimal ABI-stable Vulkan 1.1 definitions (zero Vulkan SDK build dependency).
@@ -766,6 +775,12 @@ typedef void (*PFN_vkCmdSetStencilReference)(VkCommandBuffer, uint32_t, uint32_t
 typedef void (*PFN_vkCmdSetBlendConstants)(VkCommandBuffer, const float[4]);
 typedef void (*PFN_vkCmdSetDepthBias)(VkCommandBuffer, float, float, float);
 typedef void (*PFN_vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
+typedef struct {
+    VkDeviceSize srcOffset;
+    VkDeviceSize dstOffset;
+    VkDeviceSize size;
+} VkBufferCopy;
+typedef void (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
 typedef uint64_t VkQueryPool;
 typedef struct {
     uint32_t sType; // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11
@@ -963,6 +978,7 @@ typedef struct {
     PFN_vkCmdSetBlendConstants cmd_set_blend_constants;
     PFN_vkCmdSetDepthBias cmd_set_depth_bias;
     PFN_vkCmdFillBuffer cmd_fill_buf;
+    PFN_vkCmdCopyBuffer cmd_copy_buf;
     PFN_vkCreateQueryPool create_query_pool;
     PFN_vkDestroyQueryPool destroy_query_pool;
     PFN_vkCmdResetQueryPool cmd_reset_query_pool;
@@ -1179,11 +1195,12 @@ static char g_vk_cache_dir[512];
 
 static VmiaDlHandle vk_open_swiftshader(void) {
 #if !defined(_WIN32) && !defined(__APPLE__)
+    if (g_vk_sws_handle) return g_vk_sws_handle;
     if (g_vk_cache_dir[0]) { // $VMIA_HOME/lib; never the cache itself, which a sandboxed worker can write
         char path[640];
         if (snprintf(path, sizeof(path), "%s/../../lib/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
             VmiaDlHandle h = vk_dlopen(path);
-            if (h) return h;
+            if (h) { g_vk_sws_handle = h; return h; }
         }
     }
     static const char *const kSwsLibs[] = {
@@ -1194,7 +1211,7 @@ static VmiaDlHandle vk_open_swiftshader(void) {
     };
     for (size_t i = 0; i < sizeof(kSwsLibs) / sizeof(kSwsLibs[0]); ++i) {
         VmiaDlHandle h = vk_dlopen(kSwsLibs[i]);
-        if (h) return h;
+        if (h) { g_vk_sws_handle = h; return h; }
     }
 #endif
     return NULL;
@@ -1696,6 +1713,7 @@ static void *vk_context_create(void) {
     c->cmd_set_blend_constants = (PFN_vkCmdSetBlendConstants)gipa(inst, "vkCmdSetBlendConstants");
     c->cmd_set_depth_bias = (PFN_vkCmdSetDepthBias)gipa(inst, "vkCmdSetDepthBias");
     c->cmd_fill_buf = (PFN_vkCmdFillBuffer)gipa(inst, "vkCmdFillBuffer");
+    c->cmd_copy_buf = (PFN_vkCmdCopyBuffer)gipa(inst, "vkCmdCopyBuffer");
     c->create_query_pool = (PFN_vkCreateQueryPool)gipa(inst, "vkCreateQueryPool");
     c->destroy_query_pool = (PFN_vkDestroyQueryPool)gipa(inst, "vkDestroyQueryPool");
     c->cmd_reset_query_pool = (PFN_vkCmdResetQueryPool)gipa(inst, "vkCmdResetQueryPool");
@@ -2984,7 +3002,9 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
     }
     if (out_bpp) *out_bpp = 4u;
     if (mtl_fmt == 90u) return 64u; // MTLPixelFormatRGB10A2Unorm -> VK_FORMAT_A2B10G10R10_UNORM_PACK32
-    if (mtl_fmt == 70u || mtl_fmt == 71u) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (mtl_fmt == 70u) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (mtl_fmt == 71u) return 43u; // MTLPixelFormatRGBA8Unorm_sRGB -> VK_FORMAT_R8G8B8A8_SRGB
+    if (mtl_fmt == 81u) return 50u; // MTLPixelFormatBGRA8Unorm_sRGB -> VK_FORMAT_B8G8R8A8_SRGB
     return VK_FORMAT_B8G8R8A8_UNORM;
 }
 
@@ -3214,10 +3234,19 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
 
 static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     switch (mtl_fmt) {
+    case 1:  return 20u;                             // MTLVertexFormatUChar2 -> R8G8_UINT
+    case 2:  return 27u;                             // MTLVertexFormatUChar3 -> R8G8B8_UINT
+    case 3:  return 41u;                             // MTLVertexFormatUChar4 -> R8G8B8A8_UINT
+    case 4:  return 21u;                             // MTLVertexFormatChar2 -> R8G8_SINT
+    case 5:  return 28u;                             // MTLVertexFormatChar3 -> R8G8B8_SINT
+    case 6:  return 42u;                             // MTLVertexFormatChar4 -> R8G8B8A8_SINT
     case 7:  return 16u;                             // MTLVertexFormatUChar2Normalized -> R8G8_UNORM
     case 9:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
     case 10: return 17u;                             // MTLVertexFormatChar2Normalized -> R8G8_SNORM
     case 12: return 38u;                             // MTLVertexFormatChar4Normalized -> R8G8B8A8_SNORM
+    case 13: return 81u;                             // MTLVertexFormatUShort2 -> R16G16_UINT
+    case 14: return 88u;                             // MTLVertexFormatUShort3 -> R16G16B16_UINT
+    case 15: return 95u;                             // MTLVertexFormatUShort4 -> R16G16B16A16_UINT
     case 16: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
     case 18: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
     case 19: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
@@ -3230,6 +3259,14 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     case 29: return VK_FORMAT_R32G32_SFLOAT;         // MTLVertexFormatFloat2
     case 30: return VK_FORMAT_R32G32B32_SFLOAT;      // MTLVertexFormatFloat3
     case 31: return VK_FORMAT_R32G32B32A32_SFLOAT;   // MTLVertexFormatFloat4
+    case 32: return 99u;                             // MTLVertexFormatInt -> R32_SINT
+    case 33: return 102u;                            // MTLVertexFormatInt2 -> R32G32_SINT
+    case 34: return 105u;                            // MTLVertexFormatInt3 -> R32G32B32_SINT
+    case 35: return 108u;                            // MTLVertexFormatInt4 -> R32G32B32A32_SINT
+    case 36: return 98u;                             // MTLVertexFormatUInt -> R32_UINT
+    case 37: return 101u;                            // MTLVertexFormatUInt2 -> R32G32_UINT
+    case 38: return 104u;                            // MTLVertexFormatUInt3 -> R32G32B32_UINT
+    case 39: return 107u;                            // MTLVertexFormatUInt4 -> R32G32B32A32_UINT
     case 42: return VK_FORMAT_B8G8R8A8_UNORM;        // MTLVertexFormatUChar4Normalized_BGRA
     case 45: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
     case 49: return 70u;                             // MTLVertexFormatUShortNormalized -> R16_UNORM
@@ -6082,9 +6119,46 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 memcpy(&bb, p, sizeof(bb));
                 VkGpuBuffer *sb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.src_buffer, VMIA_GPU_OBJ_BUFFER);
                 VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.dst_buffer, VMIA_GPU_OBJ_BUFFER);
-                if (sb && sb->host_va && db && db->host_va && bb.size > 0 &&
+                if (sb && db && bb.size > 0 &&
                     bb.src_offset + bb.size <= sb->length && bb.dst_offset + bb.size <= db->length) {
-                    memcpy((uint8_t *)db->host_va + bb.dst_offset, (const uint8_t *)sb->host_va + bb.src_offset, (size_t)bb.size);
+                    if (!in_rp && sb->buf && db->buf && c->cmd_copy_buf) {
+                        int src_gpu_dirty = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == sb) src_gpu_dirty = 1;
+                        for (uint32_t bi = 0; bi < 32u; ++bi) if (cur_cbs[bi] == sb) src_gpu_dirty = 1;
+                        if (!src_gpu_dirty) vk_sync_buffer_host_to_dev(c, sb);
+                        if (!cb) {
+                            VkCommandBufferAllocateInfo cbai = {
+                                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                .commandPool = c->cmd_pool, .commandBufferCount = 1,
+                            };
+                            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                                VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0x1};
+                                (void)c->begin_cmd(cb, &bi);
+                            }
+                        }
+                        if (cb) {
+                            VkBufferCopy bc = {
+                                .srcOffset = bb.src_offset,
+                                .dstOffset = bb.dst_offset,
+                                .size = bb.size,
+                            };
+                            c->cmd_copy_buf(cb, sb->buf, db->buf, 1, &bc);
+                            if (c->cmd_barrier) {
+                                VkMemoryBarrier mb = {
+                                    .sType = 46u,
+                                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                };
+                                c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               0, 1, &mb, 0, NULL, 0, NULL);
+                            }
+                            int dup = 0;
+                            for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dup = 1;
+                            if (!dup && blit_out_n < 16u) blit_out_bufs[blit_out_n++] = db;
+                        }
+                    } else if (sb->host_va && db->host_va) {
+                        memcpy((uint8_t *)db->host_va + bb.dst_offset, (const uint8_t *)sb->host_va + bb.src_offset, (size_t)bb.size);
+                    }
                 }
             } else if (hdr.op == VMIA_GPU_CMD_BEGIN_COMPUTE || hdr.op == VMIA_GPU_CMD_END_COMPUTE) {
                 // Compute encoder lifecycle markers (command buffer allocated lazily on dispatch)
@@ -6251,7 +6325,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
             }
 #ifndef _WIN32
-            if (c->async_ready && g_vk_trace < 2) {
+            int has_buf_rb = (blit_out_n > 0u || occ_bool_fixup_n > 0u);
+            for (uint32_t bi = 0; !has_buf_rb && bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                if (cur_cbs[bi]) has_buf_rb = 1;
+            }
+            if (c->async_ready && g_vk_trace < 2 && !has_buf_rb) {
                 if (c->async_ready == 1) {
                     if (pthread_create(&c->async_thread, NULL, vk_async_worker, c) == 0) {
                         c->async_ready = 2;

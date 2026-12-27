@@ -505,6 +505,7 @@ static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
         break;
     case LLVM_TK_STRUCT: {
         at->kind = AIR_TY_STRUCT;
+        if (g_llvm.count_struct_elems) at->count = g_llvm.count_struct_elems(ty);
         const char *sn = g_llvm.struct_name(ty);
         if (sn && sn[0]) at->name = air_llvm_strdup(sn, strlen(sn));
         break;

@@ -338,6 +338,20 @@ typedef struct {
     size_t md_count;
     size_t md_cap;
     char *md_last_name;
+
+    // Global variables and constant-expression bitcasts (for @__air_sampler_state*)
+    struct {
+        uint32_t val_id;
+        uint64_t off;
+        uint64_t len;
+        uint32_t init_id; // 1-based value ID (0 = none)
+    } globals[64];
+    uint32_t global_rec_count;
+    struct {
+        uint32_t val_id;
+        uint32_t src_val_id;
+    } ce_casts[64];
+    uint32_t ce_cast_count;
 } BcParser;
 
 static void bc_abbrev_free(BcAbbrev *a) {
@@ -573,7 +587,14 @@ static void bc_record_global_val(BcParser *p, uint32_t func_idx) {
 
 static void bc_handle_module_record(BcParser *p, uint32_t code, const uint64_t *v, size_t n) {
     AirBcModule *m = p->mod;
-    if (code == 7) { // MODULE_CODE_GLOBALVAR
+    if (code == 7) { // MODULE_CODE_GLOBALVAR [strtab_off, strtab_len, type, isconst, initid, ...]
+        if (n >= 5 && p->global_rec_count < 64u) {
+            uint32_t gi = p->global_rec_count++;
+            p->globals[gi].val_id = p->global_val_count;
+            p->globals[gi].off = v[0];
+            p->globals[gi].len = v[1];
+            p->globals[gi].init_id = (uint32_t)v[4];
+        }
         bc_record_global_val(p, UINT32_MAX);
         return;
     }
@@ -860,6 +881,21 @@ static void bc_handle_const_record(BcParser *p, uint32_t code, const uint64_t *v
     } else if (code == 6 && n >= 1) { // CST_CODE_FLOAT
         c->is_float = 1;
         c->bits = v[0];
+    } else if (code == 7 && n >= 1) { // CST_CODE_AGGREGATE [val0, val1, ...]
+        uint32_t v0 = (uint32_t)v[0];
+        if (v0 >= p->global_val_count) {
+            uint32_t cidx = v0 - p->global_val_count;
+            if (cidx < p->mod->const_count) c->bits = p->mod->consts[cidx].bits;
+        }
+    } else if (code == 22 && n >= 1) { // CST_CODE_DATA [el0, el1, ...]
+        c->bits = v[0];
+    } else if (code == 11 && n >= 3) { // CST_CODE_CE_CAST [opcode, opty, opval]
+        if (p->ce_cast_count < 64u) {
+            uint32_t vid = p->in_fn_body ? (p->fn_ssa_next - 1u) : (p->mod_val_count - 1u);
+            p->ce_casts[p->ce_cast_count].val_id = vid;
+            p->ce_casts[p->ce_cast_count].src_val_id = (uint32_t)v[2];
+            p->ce_cast_count++;
+        }
     }
 }
 
@@ -1004,19 +1040,67 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         p->cur_bb++;
         break;
     }
+    case 12: { // FUNC_CODE_INST_SWITCH [opty, cond, default_bb, val0, bb0, ...]
+        AirInst *ins = bc_add_inst(p, AIR_OP_SWITCH, 0);
+        if (ins && n >= 3) {
+            ins->type_idx = (uint32_t)(v[0] & 0xFFFFu);
+            ins->ops[0] = bc_resolve_rel_val(p, v[1]);
+            ins->ops[1] = (uint32_t)v[2];
+            ins->op_count = 2;
+            if ((v[0] >> 16) == 0 && n >= 5) {
+                uint32_t ncases = (uint32_t)((n - 3) / 2);
+                ins->switch_vals = malloc(ncases * sizeof(uint32_t));
+                ins->switch_bbs = malloc(ncases * sizeof(uint32_t));
+                if (ins->switch_vals && ins->switch_bbs) {
+                    uint32_t sc = 0;
+                    for (uint32_t k = 0; k < ncases; ++k) {
+                        uint32_t cv = 0;
+                        uint32_t vid = (uint32_t)v[3 + k * 2];
+                        (void)bc_const_u32(p, vid, &cv);
+                        ins->switch_vals[sc] = cv;
+                        ins->switch_bbs[sc] = (uint32_t)v[4 + k * 2];
+                        sc++;
+                    }
+                    ins->switch_count = sc;
+                } else {
+                    free(ins->switch_vals);
+                    free(ins->switch_bbs);
+                    ins->switch_vals = NULL;
+                    ins->switch_bbs = NULL;
+                }
+            }
+        }
+        p->cur_bb++;
+        break;
+    }
     case 16: { // PHI [ty, val0, bb0, val1, bb1, ...]
         AirInst *ins = bc_add_inst(p, AIR_OP_PHI, 0);
         if (ins && n >= 1) {
             ins->type_idx = (uint32_t)v[0];
-            uint32_t cnt = 0;
-            for (size_t i = 1; i + 1 < n && cnt + 2 <= 8; i += 2) {
+            uint32_t npairs = (uint32_t)((n - 1) / 2);
+            if (npairs > 0) {
+                ins->phi_vals = malloc(npairs * sizeof(uint32_t));
+                ins->phi_bbs = malloc(npairs * sizeof(uint32_t));
+            }
+            uint32_t cnt = 0, pc = 0;
+            for (size_t i = 1; i + 1 < n; i += 2) {
                 uint64_t raw = v[i];
                 int64_t sdelta = (raw & 1u) ? -(int64_t)(raw >> 1) : (int64_t)(raw >> 1);
                 int64_t abs_v = (int64_t)p->fn_ssa_next - sdelta;
-                ins->ops[cnt++] = abs_v >= 0 ? (uint32_t)abs_v : 0u;
-                ins->ops[cnt++] = (uint32_t)v[i + 1];
+                uint32_t pv = abs_v >= 0 ? (uint32_t)abs_v : 0u;
+                uint32_t pbb = (uint32_t)v[i + 1];
+                if (cnt + 2 <= 8) {
+                    ins->ops[cnt++] = pv;
+                    ins->ops[cnt++] = pbb;
+                }
+                if (ins->phi_vals && ins->phi_bbs && pc < npairs) {
+                    ins->phi_vals[pc] = pv;
+                    ins->phi_bbs[pc] = pbb;
+                    pc++;
+                }
             }
             ins->op_count = cnt;
+            ins->phi_count = pc;
         }
         bc_assign_ssa(p, ins);
         break;
@@ -1406,16 +1490,45 @@ int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size) {
         p.br.bitpos = send;
     }
 
-    // Resolve function names from STRTAB_BLOCK.
-    if (rc == 0 && p.strtab && p.fn_spans) {
-        for (size_t i = 0; i < out->func_count; ++i) {
-            uint64_t off = p.fn_spans[i].off;
-            uint64_t flen = p.fn_spans[i].len;
-            if (off <= p.strtab_len && flen <= p.strtab_len - off) {
-                out->funcs[i].name = air_strdup_n((const char *)(p.strtab + off), (size_t)flen);
-                if (out->funcs[i].name) {
-                    if (strncmp(out->funcs[i].name, "air.", 4) == 0) out->air_intrinsic_count++;
-                    else if (strncmp(out->funcs[i].name, "llvm.", 5) == 0) out->llvm_intrinsic_count++;
+    // Resolve function names and @__air_sampler_state* inline samplers from STRTAB_BLOCK.
+    if (rc == 0 && p.strtab) {
+        if (p.fn_spans) {
+            for (size_t i = 0; i < out->func_count; ++i) {
+                uint64_t off = p.fn_spans[i].off;
+                uint64_t flen = p.fn_spans[i].len;
+                if (off <= p.strtab_len && flen <= p.strtab_len - off) {
+                    out->funcs[i].name = air_strdup_n((const char *)(p.strtab + off), (size_t)flen);
+                    if (out->funcs[i].name) {
+                        if (strncmp(out->funcs[i].name, "air.", 4) == 0) out->air_intrinsic_count++;
+                        else if (strncmp(out->funcs[i].name, "llvm.", 5) == 0) out->llvm_intrinsic_count++;
+                    }
+                }
+            }
+        }
+        for (uint32_t gi = 0; gi < p.global_rec_count; ++gi) {
+            uint64_t off = p.globals[gi].off;
+            uint64_t glen = p.globals[gi].len;
+            if (off <= p.strtab_len && glen <= p.strtab_len - off &&
+                glen >= 19u && memcmp(p.strtab + off, "__air_sampler_state", 19u) == 0) {
+                uint64_t sbits = 0;
+                if (p.globals[gi].init_id > 0) {
+                    uint32_t iv = p.globals[gi].init_id - 1u;
+                    if (iv >= p.global_val_count) {
+                        uint32_t cidx = iv - p.global_val_count;
+                        if (cidx < out->const_count) sbits = out->consts[cidx].bits;
+                    }
+                }
+                if (out->inline_sampler_count < 32u) {
+                    out->inline_sampler_ssas[out->inline_sampler_count] = p.globals[gi].val_id;
+                    out->inline_sampler_bits[out->inline_sampler_count] = sbits;
+                    out->inline_sampler_count++;
+                }
+                for (uint32_t ci = 0; ci < p.ce_cast_count; ++ci) {
+                    if (p.ce_casts[ci].src_val_id == p.globals[gi].val_id && out->inline_sampler_count < 32u) {
+                        out->inline_sampler_ssas[out->inline_sampler_count] = p.ce_casts[ci].val_id;
+                        out->inline_sampler_bits[out->inline_sampler_count] = sbits;
+                        out->inline_sampler_count++;
+                    }
                 }
             }
         }
