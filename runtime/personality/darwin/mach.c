@@ -5530,6 +5530,49 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                 if (darwin_bootstrap_request(req_buf, sent, destination, &svc_name, &svc_user) &&
                     svc_name && svc_name[0] && strlen(svc_name) < sizeof(neg_svc)) {
                     memcpy(neg_svc, svc_name, strlen(svc_name) + 1);
+                    // Serve com.apple.diagnosticd via an in-kernel null-sink port when no real
+                    // diagnosticd daemon is registered, so libsystem_trace caches the xpc_pipe
+                    // once instead of retrying bootstrap_look_up thousands of times per second.
+                    if (!strcmp(neg_svc, "com.apple.diagnosticd") &&
+                        (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
+                        DarwinPort *sink = NULL;
+                        for (uint16_t cur = state->service_port_head; cur;) {
+                            DarwinPort *p = darwin_port_at(state, (size_t)(cur - 1u));
+                            cur = p->kind_next;
+                            if (p->kind == DARWIN_PORT_SERVICE && p->service_flags == DARWIN_SERVICE_FLAG_SINK &&
+                                p->endpoint == 0 && p->send_refs < UINT16_MAX) {
+                                sink = p;
+                                break;
+                            }
+                        }
+                        if (!sink) {
+                            uint32_t sname = darwin_receive_port(state, 0, 0, 0);
+                            if (sname) {
+                                sink = darwin_port(state, sname);
+                                darwin_port_set_kind(state, sink, DARWIN_PORT_SERVICE);
+                                sink->service_flags = DARWIN_SERVICE_FLAG_SINK;
+                                sink->endpoint = 0;
+                            }
+                        }
+                        DarwinPort *rp = darwin_port(state, local);
+                        if (sink && rp && sink->send_refs < UINT16_MAX) {
+                            unsigned char rbuf[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                            size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, rp->sequence,
+                                                                        (uint32_t)kernel_getpid(task), 0,
+                                                                        sink->name, 0);
+                            size_t xpc_off = (id == DARWIN_BOOTSTRAP_XPC_LOOKUP) ? sizeof(DarwinMachHeader) : 40u;
+                            if (sent >= xpc_off + 4 && rlen >= 44) {
+                                uint32_t req_magic = 0;
+                                memcpy(&req_magic, req_buf + xpc_off, 4);
+                                if (req_magic == 0x7870633fu) memcpy(rbuf + 40, &req_magic, 4);
+                            }
+                            if (capacity >= rlen && !guest_copy_out(memory, receive_address, rbuf, rlen)) {
+                                ++sink->send_refs;
+                                ++rp->sequence;
+                                return 0;
+                            }
+                        }
+                    }
                     uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
                     for (unsigned ni = 0; ni < 32; ++ni) {
                         if (state->neg_lookups[ni].reply_len &&
@@ -5537,15 +5580,19 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                             !strcmp(state->neg_lookups[ni].name, neg_svc) &&
                             (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
                             uint32_t rlen = state->neg_lookups[ni].reply_len;
-                            if (capacity >= rlen) {
-                                unsigned char rbuf[160];
+                            if (capacity >= rlen && rlen <= sizeof(state->neg_lookups[0].reply)) {
+                                unsigned char rbuf[256];
                                 memcpy(rbuf, state->neg_lookups[ni].reply, rlen);
                                 DarwinMachHeader rhdr;
                                 memcpy(&rhdr, rbuf, sizeof(rhdr));
                                 rhdr.local_port = local;
                                 memcpy(rbuf, &rhdr, sizeof(rhdr));
+                                DarwinPort *rp = darwin_port(state, local);
+                                if (rp && rhdr.size + 12 <= rlen) {
+                                    uint32_t seq = rp->sequence;
+                                    memcpy(rbuf + rhdr.size + 8, &seq, sizeof(seq));
+                                }
                                 if (!guest_copy_out(memory, receive_address, rbuf, rlen)) {
-                                    DarwinPort *rp = darwin_port(state, local);
                                     if (rp) ++rp->sequence;
                                     return 0;
                                 }
@@ -5563,18 +5610,18 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         int rret = darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
         if (rret == -LINUX_ERESTARTNOINTR && dthread) dthread->mach_send_done = 1;
         if (!rret && neg_svc[0]) {
-            unsigned char rbuf[160];
+            unsigned char rbuf[256];
             uint32_t peek = capacity < sizeof(rbuf) ? capacity : (uint32_t)sizeof(rbuf);
             if (peek >= sizeof(DarwinMachHeader) + 32 && !guest_copy_in(memory, receive_address, rbuf, peek)) {
                 DarwinMachHeader rhdr;
                 memcpy(&rhdr, rbuf, sizeof(rhdr));
-                // Simple XPC reply { "error": int64(3 /* ESRCH */) } with trailer fits in <= 160 bytes.
+                // Simple XPC reply { [rec_execcnt, req_pid,] "error": int64(3 /* ESRCH */) } with trailer fits in <= 256 bytes.
                 if (!(rhdr.bits & 0x80000000u) && (uint32_t)rhdr.id == 0x20000000u &&
-                    rhdr.size >= 56 && rhdr.size <= 96) {
-                    // Check for XPC_MAGIC ("@XPC"), "error\0", XPC_INT64 (0x3000), value == 3 (ESRCH).
+                    rhdr.size >= 56 && rhdr.size <= 160) {
+                    // Check for XPC magic ("@XPC" or iOS 26 "?cpx"), "error\0", XPC_INT64 (0x3000), value == 3 (ESRCH) or 113.
                     uint32_t magic = 0;
                     memcpy(&magic, rbuf + sizeof(DarwinMachHeader), 4);
-                    if (magic == 0x40585043u) {
+                    if (magic == 0x40585043u || magic == 0x7870633fu) {
                         int is_esrch = 0;
                         for (uint32_t off = (uint32_t)sizeof(DarwinMachHeader) + 20; off + 20 <= rhdr.size; off += 4) {
                             if (!memcmp(rbuf + off, "error\0\0\0", 8)) {
@@ -5582,7 +5629,7 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                                 uint64_t xval = 0;
                                 memcpy(&xtype, rbuf + off + 8, 4);
                                 memcpy(&xval, rbuf + off + 12, 8);
-                                if (xtype == 0x3000u && xval == 3u) is_esrch = 1;
+                                if (xtype == 0x3000u && (xval == 3u || xval == 113u)) is_esrch = 1;
                                 break;
                             }
                         }
@@ -5617,6 +5664,35 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
     DarwinPort *reply = darwin_port(state, local);
     if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_SERVICE &&
         (server->send_refs || ((bits & 255) == MACH_MOVE_SEND_ONCE && server->send_once_refs))) {
+        if (server->service_flags & DARWIN_SERVICE_FLAG_SINK) {
+            if ((bits & 0x80000000u) && sent >= sizeof(DarwinMachHeader) + sizeof(uint32_t)) {
+                uint32_t dcount = 0;
+                if (!guest_copy_in(memory, send_address + sizeof(DarwinMachHeader), &dcount, sizeof(dcount)) &&
+                    dcount <= 4) {
+                    size_t off = sizeof(DarwinMachHeader) + sizeof(dcount);
+                    for (uint32_t di = 0; di < dcount && off + sizeof(DarwinMachPortDescriptor) <= sent; ++di) {
+                        DarwinMachPortDescriptor d;
+                        if (guest_copy_in(memory, send_address + off, &d, sizeof(d))) break;
+                        off += sizeof(d);
+                        if (d.type != 0) continue;
+                        DarwinPort *dp = darwin_port(state, d.name);
+                        if (!dp) continue;
+                        if (d.disposition == MACH_MOVE_RECEIVE && dp->kind == DARWIN_PORT_RECEIVE) {
+                            darwin_port_set_kind(state, dp, DARWIN_PORT_SERVICE);
+                            dp->service_flags = DARWIN_SERVICE_FLAG_SINK;
+                            dp->endpoint = 0;
+                        } else if (d.disposition == MACH_MOVE_SEND && dp->send_refs) {
+                            --dp->send_refs;
+                        } else if (d.disposition == MACH_MOVE_SEND_ONCE && dp->send_once_refs) {
+                            --dp->send_once_refs;
+                        }
+                    }
+                }
+            }
+            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) --server->send_refs;
+            if ((bits & 255) == MACH_MOVE_SEND_ONCE && server->send_once_refs) --server->send_once_refs;
+            return DARWIN_KERN_SUCCESS;
+        }
         if (local && (!reply || reply->kind != DARWIN_PORT_RECEIVE)) return MACH_SEND_INVALID_RIGHT;
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, 0, bits, options, id);
     }
@@ -5804,8 +5880,24 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                                           DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
         }
     }
-    if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
+    if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address) {
+        if (server->service_flags & DARWIN_SERVICE_FLAG_SINK) {
+            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) --server->send_refs;
+            if (reply && reply->kind == DARWIN_PORT_RECEIVE) {
+                unsigned char rbuf[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, reply->sequence,
+                                                            (uint32_t)kernel_getpid(task), 0, 0, 3);
+                uint32_t v5 = 0x7870633fu;
+                if (rlen >= 28) memcpy(rbuf + sizeof(DarwinMachHeader), &v5, 4);
+                if (capacity >= rlen && !guest_copy_out(memory, receive_address, rbuf, rlen)) {
+                    ++reply->sequence;
+                    return DARWIN_KERN_SUCCESS;
+                }
+            }
+            return MACH_RECEIVE_TIMED_OUT;
+        }
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, capacity, bits, options, id);
+    }
     if (server && server->kind == DARWIN_PORT_CONFIGD && server->send_refs)
         return darwin_configd_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_FSEVENTS && server->send_refs)

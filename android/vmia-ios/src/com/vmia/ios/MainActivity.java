@@ -362,7 +362,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             String vmiaBin = getApplicationInfo().nativeLibraryDir + "/libvmia.so";
             try {
                 ProcessBuilder pb = new ProcessBuilder(
-                        vmiaBin, "snapshot", "--same-cpu", "ios", snapFile.getAbsolutePath());
+                        vmiaBin, "snapshot", "--same-cpu", "--exit", "ios", snapFile.getAbsolutePath());
                 pb.redirectErrorStream(true);
                 pb.environment().put("VMIA_HOME", vmiaHome.getAbsolutePath());
                 Process p = pb.start();

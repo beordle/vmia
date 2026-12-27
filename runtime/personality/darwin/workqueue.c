@@ -676,7 +676,7 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     KernelProcess *process = task->process;
     DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
     kernel_darwin_workqueue_flush_signals(process);
-    int64_t now_mono = kernel_clock_monotonic_ns();
+    int64_t now_mono = 0;
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
     for (size_t w = 0; w < max_w; ++w) {
@@ -692,6 +692,7 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
         while (bits) {
             unsigned bit = (unsigned)__builtin_ctzll(bits);
             bits &= bits - 1;
+            if (!now_mono) now_mono = kernel_clock_monotonic_ns();
             refresh_timer(queue, &queue->events[(w << 6) | bit], now_mono);
         }
     }

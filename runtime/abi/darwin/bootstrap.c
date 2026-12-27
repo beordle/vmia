@@ -3,7 +3,7 @@
 #include <string.h>
 
 enum {
-    XPC_MAGIC = 0x40585043u, XPC_VERSION = 5, XPC_REPLY = 0x20000000u,
+    XPC_MAGIC = 0x40585043u, XPC_MAGIC_V5 = 0x7870633fu, XPC_VERSION = 5, XPC_REPLY = 0x20000000u,
     XPC_INT64 = 0x3000, XPC_UINT64 = 0x4000, XPC_STRING = 0x9000,
     XPC_UUID = 0xa000, XPC_MACH_SEND = 0xd000, XPC_DICTIONARY = 0xf000, XPC_MACH_RECEIVE = 0x15000,
 };
@@ -43,7 +43,8 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
                data[38] != 19 || data[39] != 0) return 0;
     const unsigned char *xpc = data + prefix;
     size_t xpc_size = size - prefix;
-    if (read_u32(xpc) != XPC_MAGIC || read_u32(xpc + 4) != XPC_VERSION ||
+    uint32_t magic = read_u32(xpc);
+    if ((magic != XPC_MAGIC && magic != XPC_MAGIC_V5) || read_u32(xpc + 4) != XPC_VERSION ||
         read_u32(xpc + 8) != XPC_DICTIONARY || read_u32(xpc + 12) != xpc_size - 16)
         return 0;
     size_t pos = XPC_PREFIX;
@@ -132,7 +133,8 @@ int darwin_bootstrap_register_request(const void *message, size_t size, uint32_t
     if (data[39] != 0 || data[51] != 0) return 0;
     const unsigned char *xpc = data + COMPLEX2_PREFIX;
     size_t xpc_size = size - COMPLEX2_PREFIX;
-    if (read_u32(xpc) != XPC_MAGIC || read_u32(xpc + 4) != XPC_VERSION ||
+    uint32_t magic = read_u32(xpc);
+    if ((magic != XPC_MAGIC && magic != XPC_MAGIC_V5) || read_u32(xpc + 4) != XPC_VERSION ||
         read_u32(xpc + 8) != XPC_DICTIONARY || read_u32(xpc + 12) != xpc_size - 16)
         return 0;
     size_t pos = XPC_PREFIX;

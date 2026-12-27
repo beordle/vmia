@@ -207,6 +207,7 @@ enum {
     DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,    // accepts a new connection receive right
     DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,         // host notification center, separate shared memory namespace
     DARWIN_SERVICE_FLAG_IMMOVABLE_SEND = 1u << 4, // host send right cannot be transferred in a message descriptor
+    DARWIN_SERVICE_FLAG_SINK = 1u << 5,           // in-kernel null-sink service (e.g. com.apple.diagnosticd)
 };
 
 typedef struct {
@@ -624,7 +625,7 @@ typedef struct {
         char name[64];
         uint64_t until_ns;
         uint32_t reply_len;
-        unsigned char reply[160];
+        unsigned char reply[256];
     } neg_lookups[32];
     uint32_t neg_lookup_next;
     // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
