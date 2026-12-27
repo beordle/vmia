@@ -204,11 +204,13 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         if (st->gpu_ready) kernel_gpu_snapshot_save((KernelGpuContext *)&st->gpu, out);
         KernelProcessTable *ptable = kernel_process_table(process);
         KernelDarwinEntitlements *ent = calloc(1, sizeof(*ent));
+        uint32_t audit_ver = 0;
         int has_ent = ent && ptable &&
-                      kernel_ptable_darwin_get_entitlements(ptable, process->pid, ent) == 0 &&
-                      (ent->identity_verified || ent->has_cdhash || ent->identity[0] || ent->size || ent->xml_size);
+                      kernel_ptable_darwin_get_entitlements(ptable, process->pid, ent, &audit_ver) == 0 &&
+                      (audit_ver || ent->identity_verified || ent->has_cdhash || ent->identity[0] || ent->size || ent->xml_size);
         snapshot_put_u8(out, has_ent ? 1 : 0);
         if (has_ent) {
+            snapshot_put_u32(out, audit_ver);
             snapshot_put_u8(out, ent->identity_verified);
             snapshot_put_u8(out, ent->has_cdhash);
             snapshot_put_bytes(out, ent->cdhash, sizeof(ent->cdhash));
@@ -442,6 +444,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         if (has_ent) {
             KernelDarwinEntitlements *ent = calloc(1, sizeof(*ent));
             if (!ent) return -LINUX_ENOMEM;
+            uint32_t audit_ver = snapshot_get_u32(in);
             ent->identity_verified = snapshot_get_u8(in);
             ent->has_cdhash = snapshot_get_u8(in);
             snapshot_get_bytes(in, ent->cdhash, sizeof(ent->cdhash));
@@ -454,7 +457,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
             if (ent->xml_size > sizeof(ent->xml_bytes) || in->error) { free(ent); return -LINUX_EINVAL; }
             if (ent->xml_size) snapshot_get_bytes(in, ent->xml_bytes, ent->xml_size);
             if (!in->error && kernel_process_table(process))
-                kernel_ptable_darwin_restore_entitlements(kernel_process_table(process), process->pid, ent);
+                kernel_ptable_darwin_restore_entitlements(kernel_process_table(process), process->pid, ent, audit_ver);
             free(ent);
         }
     }

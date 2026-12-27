@@ -205,8 +205,10 @@ enum KernelDarwinSignatureQuery { KERNEL_DARWIN_SIGNING_BLOBS, KERNEL_DARWIN_SIG
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                   uint32_t *status, KernelDarwinEntitlements *entitlements,
                                   enum KernelDarwinSignatureQuery query);
-int kernel_ptable_darwin_get_entitlements(KernelProcessTable *table, int32_t pid, KernelDarwinEntitlements *out);
-void kernel_ptable_darwin_restore_entitlements(KernelProcessTable *table, int32_t pid, const KernelDarwinEntitlements *in);
+int kernel_ptable_darwin_get_entitlements(KernelProcessTable *table, int32_t pid, KernelDarwinEntitlements *out,
+                                          uint32_t *audit_version);
+void kernel_ptable_darwin_restore_entitlements(KernelProcessTable *table, int32_t pid,
+                                               const KernelDarwinEntitlements *in, uint32_t audit_version);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path);
