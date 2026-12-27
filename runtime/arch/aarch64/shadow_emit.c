@@ -202,6 +202,9 @@ static inline uint32_t str_x28(unsigned reg, unsigned byte_off) {
 static inline uint32_t mov_reg64(unsigned dst, unsigned src) {
     return 0xaa0003e0u | (src << 16) | dst;
 }
+static inline uint32_t add_reg64(unsigned dst, unsigned rn, unsigned rm) {
+    return 0x8b000000u | (rm << 16) | (rn << 5) | dst;
+}
 
 // The counting build (shadow_emit.h, AARCH64_SHADOW_COUNTERS): adds one to the thread's count of
 // `kind` through `reg`, which the code around does not need. Flag-free. Nothing otherwise.
@@ -1781,14 +1784,26 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             // Apple Silicon EL0 system registers used by Darwin dyld/libSystem:
             // S3_4_C15_C10_6 (monotonic timebase) and S3_6_C15_C1_5 (APRR/TPRO).
             if (sysop == 0xd53cfac0u) {
-                RegPlan plan = {0};
-                plan_add(&plan, 0, raw_rd, RU_WRITE);
+                if (raw_rd != 31) {
 #ifdef __APPLE__
-                emit_wrapped_plain(c, insn, &plan);
+                    uint32_t mrs_base = 0xd53cfac0u;
 #else
-                // Portable ARMv8 fallback: read architectural CNTVCT_EL0 instead of Apple-private sysreg.
-                emit_wrapped_plain(c, 0xd53be040u | raw_rd, &plan);
+                    uint32_t mrs_base = 0xd53be040u; // CNTVCT_EL0
 #endif
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, str_x28(16, FN_SCRATCH0));
+                        emit(c, mrs_base | 26u);
+                        emit(c, ldr_x28(16, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(26, 26, 16));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                        emit(c, ldr_x28(16, FN_SCRATCH0));
+                    } else {
+                        emit(c, mrs_base | raw_rd);
+                        emit(c, ldr_x28(26, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(raw_rd, raw_rd, 26));
+                    }
+                }
                 return;
             }
             if (sysop == 0xd53ef1a0u) {
@@ -1818,6 +1833,29 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                         emit(c, str_x28(26, FN_GUEST_APRR));
                     } else {
                         emit(c, str_x28(raw_rd, FN_GUEST_APRR));
+                    }
+                }
+                return;
+            }
+        }
+        if ((insn & 0xffc00000u) == 0xd5000000u) {
+            uint32_t sysop = insn & ~31u;
+            if (sysop == 0xd53be040u /* CNTVCT_EL0 */ || sysop == 0xd53be0c0u /* CNTVCTSS_EL0 */) {
+                if (raw_rd != 31) {
+                    // Use architectural CNTVCT_EL0 (works on ARMv8.0-A+) plus per-thread tick offset.
+                    uint32_t mrs_base = 0xd53be040u;
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, str_x28(16, FN_SCRATCH0));
+                        emit(c, mrs_base | 26u);
+                        emit(c, ldr_x28(16, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(26, 26, 16));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                        emit(c, ldr_x28(16, FN_SCRATCH0));
+                    } else {
+                        emit(c, mrs_base | raw_rd);
+                        emit(c, ldr_x28(26, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(raw_rd, raw_rd, 26));
                     }
                 }
                 return;

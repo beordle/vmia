@@ -72,6 +72,7 @@ typedef struct {
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
     unsigned restart_pending, event_manager;
+    uint8_t mach_send_done;
     // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
     int64_t trace_syscall;
     int64_t trace_enter_ns;

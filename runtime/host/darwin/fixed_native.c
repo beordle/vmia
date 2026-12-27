@@ -1408,6 +1408,7 @@ static void *fn_thread_start(void *opaque) {
     unlock_engine();
     if (!shadow) fatal_guest_stop(st->start_pc, st->start_pc, SIGSEGV, "invalid thread start PC");
     darwin_jit_write_protect(1);
+    st->arch.cntvct_offset = kernel_clock_cntvct_offset();
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
@@ -3854,6 +3855,7 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
         darwin_host_end(125);
     }
     darwin_jit_write_protect(1);
+    thread->arch.cntvct_offset = kernel_clock_cntvct_offset();
     aarch64_shadow_enter_asm(&thread->arch, shadow);
 }
 

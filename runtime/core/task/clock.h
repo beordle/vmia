@@ -68,6 +68,13 @@ int64_t host_clock_coarse_ns(void);
 int64_t kernel_clock_offset_ns(void);
 void kernel_clock_set_offset_ns(int64_t offset);
 
+// Virtualized AArch64 CNTVCT_EL0 tick offset so userland mach_absolute_time() / CNTVCT_EL0
+// and Darwin kernel ticks remain monotonic and continuous across snapshot/restore without syscalls.
+uint64_t kernel_clock_host_cntvct(void);
+int64_t kernel_clock_cntvct_offset(void);
+void kernel_clock_set_cntvct_offset(int64_t value);
+uint64_t kernel_clock_cntvct(void);
+
 // ---- The instance's wall clock --------------------------------------------------------------------
 //
 // The instance is the guest's kernel, so the wall clock is the instance's, as Linux's is the
@@ -112,6 +119,8 @@ int64_t kernel_settimeofday_guest(struct KernelTask *task, const uint64_t args[6
 typedef struct {
     _Atomic int64_t offset;
     _Atomic uint32_t state; // 0 none, 1 being published, 2 published
+    _Atomic int64_t cntvct_offset;
+    _Atomic uint32_t cntvct_state; // 0 none, 1 being published, 2 published
     KernelClockWall wall;   // the instance's wall clock, time zone and RTC (below): the guest's state
 } KernelClockShare;
 
@@ -125,6 +134,7 @@ int kernel_clock_published(KernelClockShare *share);
 // offset, and each later one makes it the larger of the two (no member's clock goes back), takes it
 // and so has the latest; kernel_clock_join after all of them did gives every member the same clock.
 void kernel_clock_restore(KernelClockShare *share, int64_t guest_ns);
+void kernel_clock_restore_cntvct(KernelClockShare *share, uint64_t saved_cntvct);
 
 // Whether `clock` (a Linux clock id) is one of the guest's monotonic clocks, which carry the
 // offset.

@@ -196,7 +196,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u32(out, kernel_darwin_thread(t)->priority);
         snapshot_put_u32(out, kernel_darwin_thread(t)->voucher);
         snapshot_put_u32(out, kernel_darwin_thread(t)->restart_pending);
-        snapshot_put_u32(out, kernel_darwin_thread(t)->event_manager);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->event_manager |
+                                  (kernel_darwin_thread(t)->mach_send_done ? 0x80000000u : 0u));
     }
     if (version >= 6) {
         kernel_darwin_surfaces_snapshot_save(out, st);
@@ -430,7 +431,8 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
             thread->priority = prio;
             thread->voucher = vch;
             thread->restart_pending = rp;
-            thread->event_manager = em;
+            thread->event_manager = em & ~0x80000000u;
+            thread->mach_send_done = (em & 0x80000000u) != 0;
         }
     }
     if (version >= 6) {

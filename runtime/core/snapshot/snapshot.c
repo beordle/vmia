@@ -592,6 +592,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u32(out, (uint32_t)atomic_load(&wall->tz_minuteswest));
     snapshot_put_u32(out, (uint32_t)atomic_load(&wall->tz_dsttime));
     snapshot_put_u8(out, (uint8_t)atomic_load(&wall->tz_set));
+    snapshot_put_u64(out, kernel_clock_cntvct());
     snapshot_end(out);
 }
 
@@ -2386,6 +2387,12 @@ static int restore_clock(KernelSnapshotRestore *restore, RestoreState *state, ui
         atomic_store(&wall->tz_dsttime, dsttime);
         atomic_store(&wall->tz_set, tz_set != 0);
         atomic_fetch_add(&wall->generation, 1);
+        if (in->position < in->size) {
+            uint64_t saved_cntvct = snapshot_get_u64(in);
+            if (in->error) return FAIL(restore, in->error, "the snapshot's counter is damaged");
+            if (saved_cntvct)
+                kernel_clock_restore_cntvct(process && process->instance ? process->instance->clock : NULL, saved_cntvct);
+        }
     }
     return 0;
 }

@@ -5451,8 +5451,17 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         sent = message.sent;
         capacity = message.capacity;
     }
-    if ((options & 3) == MACH_RECEIVE)
-        return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+    DarwinAbiThread *dthread = kernel_darwin_thread(task);
+    int skip_send = 0;
+    if (dthread && dthread->mach_send_done) {
+        dthread->mach_send_done = 0;
+        skip_send = 1;
+    }
+    if ((options & 3) == MACH_RECEIVE || (skip_send && (options & MACH_RECEIVE))) {
+        int rret = darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        if (skip_send && rret == -LINUX_ERESTARTNOINTR && dthread) dthread->mach_send_done = 1;
+        return rret;
+    }
     const uint32_t bits = (uint32_t)args[2] | ((uint32_t)args[5] ? 0x80000000u : 0u);
     DarwinPort *target = kernel_darwin_receive_port(state, destination);
     if ((options & MACH_SEND) && target) {
@@ -5463,7 +5472,9 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                                                   darwin_mach_send_local(task, darwin, target, send_address, header,
                                                                          options, (uint32_t)args[7]);
         if (result || !(options & MACH_RECEIVE)) return result;
-        return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        int rret = darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        if (rret == -LINUX_ERESTARTNOINTR && dthread) dthread->mach_send_done = 1;
+        return rret;
     }
     DarwinPort *server = darwin_port(state, destination);
     // Resolve the destination before validating the synchronous RPC shape.
@@ -5550,6 +5561,7 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         int result = darwin_mach_send_wait(task, darwin, server, send_address, header, options, (uint32_t)args[7]);
         if (result || !(options & MACH_RECEIVE)) return result;
         int rret = darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        if (rret == -LINUX_ERESTARTNOINTR && dthread) dthread->mach_send_done = 1;
         if (!rret && neg_svc[0]) {
             unsigned char rbuf[160];
             uint32_t peek = capacity < sizeof(rbuf) ? capacity : (uint32_t)sizeof(rbuf);

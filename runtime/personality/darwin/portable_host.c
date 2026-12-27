@@ -61,9 +61,7 @@ static int portable_timebase(uint32_t result[2]) {
 
 static uint64_t portable_ticks(void) {
 #if defined(__aarch64__)
-    uint64_t vct = 0;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(vct));
-    return vct;
+    return kernel_clock_cntvct();
 #else
     return (uint64_t)kernel_clock_monotonic_ns();
 #endif

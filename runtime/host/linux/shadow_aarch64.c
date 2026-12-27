@@ -624,6 +624,7 @@ static void shadow_resume(LinuxGuestThread *thread) {
     uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, &st->arch, pc);
     unlock_engine();
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
+    st->arch.cntvct_offset = kernel_clock_cntvct_offset();
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
