@@ -1030,6 +1030,8 @@ typedef struct {
     VkDeviceMemory ahb_mem[2];
     uint32_t ahb_layout[2];
     uint32_t ahb_w, ahb_h, ahb_slot;
+    const void *ahb_vas[8];
+    uint32_t ahb_va_count;
     int ahb_sock;
     int ahb_failed;
 #endif
@@ -3160,10 +3162,21 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             if (pt && pt->host_pixels) {
                 t->host_pixels = pt->host_pixels;
                 t->host_pixels_size = pt->host_pixels_size;
+                if (pt->skip_readback) t->skip_readback = 1;
                 if (!d->bytes_per_row && pt->bytes_per_row) t->bytes_per_row = pt->bytes_per_row;
             }
         }
     }
+#ifdef __ANDROID__
+    if (c && c->ahb_va_count && t->host_pixels && t->width == c->ahb_w && t->height == c->ahb_h) {
+        for (uint32_t ai = 0; ai < c->ahb_va_count; ++ai) {
+            if (c->ahb_vas[ai] == t->host_pixels) {
+                t->skip_readback = 1;
+                break;
+            }
+        }
+    }
+#endif
     if (c && c->device && c->create_img && c->get_img_mem_req && c->alloc_mem && c->bind_img_mem &&
         c->create_img_view && d && t->width <= 8192 && t->height <= 8192) {
         uint32_t swiz[4] = {0, 0, 0, 0};
@@ -6977,6 +6990,13 @@ int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_
         return 0;
     }
     tex->skip_readback = 1;
+    {
+        int seen = 0;
+        for (uint32_t ai = 0; ai < c->ahb_va_count; ++ai) {
+            if (c->ahb_vas[ai] == pixels_va) { seen = 1; break; }
+        }
+        if (!seen && c->ahb_va_count < 8u) c->ahb_vas[c->ahb_va_count++] = pixels_va;
+    }
     c->frame_gen++;
     uint32_t slot = c->ahb_slot;
     c->ahb_slot ^= 1u;
