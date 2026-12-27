@@ -69,10 +69,12 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task, i
         else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
         // A host timeout can end marginally before the deadline; only the deadline decides.
         if (result == -LINUX_ETIMEDOUT && kernel_clock_monotonic_ns() < deadline_ns) result = 0;
-        // A non-fatal kick (e.g. a normal signal delivered to a sibling or blocked by this worker)
-        // leaves the Linux host's `interrupted` flag latched; clear it via kernel_signal_recalc()
-        // before re-sleeping so control_only waits (like Darwin WORKQ_RETURN) do not busy-spin.
-        if (result == -LINUX_EINTR && task && control_only &&
+        // A non-deliverable kick (e.g. a signal blocked by this thread or a stale kick) leaves the
+        // Linux host's `interrupted` flag latched; clear it via kernel_signal_recalc() (which also
+        // forwards blocked process-directed signals to an eligible sibling) before re-sleeping so
+        // neither control_only waits (WORKQ_RETURN) nor interruptible waits (select/poll/CFSocket)
+        // busy-spin at 100% CPU.
+        if (result == -LINUX_EINTR && task &&
             !wait_interrupted(task, control_only) &&
             !atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
             kernel_mutex_unlock(&b->lock);
