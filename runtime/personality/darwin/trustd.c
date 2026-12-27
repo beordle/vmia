@@ -66,10 +66,34 @@ int darwin_trustd_add_roots_pem(DarwinTrustdState *state, const unsigned char *p
     return -1;
 }
 
+static void trustd_load_certs_table(DarwinTrustStore *store, KernelFiles *files) {
+    static const char *const kTablePaths[] = {
+        "/System/Library/Security/Certificates.bundle/Contents/Resources/certsTable.data",
+    };
+    for (size_t i = 0; i < sizeof(kTablePaths) / sizeof(kTablePaths[0]); ++i) {
+        size_t len = 0;
+        unsigned char *buf = NULL;
+        if (kernel_files_read(files, kTablePaths[i], TRUSTD_ROOTS_FILE_MAX, &buf, &len)) continue;
+        size_t off = 0;
+        int loaded = 0;
+        while (off + 8u <= len) {
+            uint32_t rec_len = 0, der_len = 0;
+            memcpy(&rec_len, buf + off, 4u);
+            memcpy(&der_len, buf + off + 4u, 4u);
+            if (rec_len < 8u || off + rec_len > len || der_len == 0u || (size_t)der_len + 8u > rec_len) break;
+            if (darwin_trust_store_add_der(store, buf + off + 8u, der_len) == 0) loaded++;
+            off += rec_len;
+        }
+        free(buf);
+        if (loaded > 0) return;
+    }
+}
+
 static void trustd_ensure_system_roots(DarwinTrustdState *state, KernelTask *task) {
     if (state->roots_loaded) return;
     state->roots_loaded = 1;
     if (!task || !task->process || !task->process->files) return;
+    trustd_load_certs_table(state->store, task->process->files);
     static const char *const kPaths[] = {
         "/etc/ssl/cert.pem",
         "/private/etc/ssl/cert.pem",

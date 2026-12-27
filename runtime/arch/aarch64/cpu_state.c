@@ -53,6 +53,8 @@ static uint64_t helper_mrs(void *state, uint64_t sysreg, uint64_t b, uint64_t c)
     case 0xdf01: // CNTVCT_EL0 (op0=3 op1=3 CRn=14 CRm=0 op2=2 -> enc bits [20:5])
     case 0xdf02: // CNTVCT_EL0 (standard encoding 0x5f02 / 0xdf02)
     case 0x5f02:
+    case 0xdf06: // CNTVCTSS_EL0 (self-synchronized virtual counter)
+    case 0x5f06:
     case 0xe7d6: // S3_4_C15_C10_6: Apple's copy of the counter, which reads without a barrier
         return (s->env && s->env->cntvct) ? s->env->cntvct(s->env->ctx) : 0;
     case 0x5f00: // CNTFRQ_EL0

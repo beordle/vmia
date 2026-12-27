@@ -489,6 +489,81 @@ static void test_surface_layout_vmia_window_keys(void) {
     CHECK_EQ(layout.popup_y, 48);
 }
 
+static size_t append_io_kv_str(uint8_t *buf, size_t off, const char *key, const char *val, int is_last) {
+    enum { IO_SYMBOL = 0x08000000u, IO_STRING = 0x09000000u, IO_END = 0x80000000u };
+    uint32_t klen = (uint32_t)strlen(key) + 1u;
+    off = append_u32_le(buf, off, IO_SYMBOL | klen);
+    memcpy(buf + off, key, klen);
+    off += (klen + 3u) & ~3u;
+    uint32_t vlen = (uint32_t)strlen(val) + 1u;
+    off = append_u32_le(buf, off, (is_last ? IO_END : 0u) | IO_STRING | vlen);
+    memcpy(buf + off, val, vlen);
+    off += (vlen + 3u) & ~3u;
+    return off;
+}
+
+static void test_surface_layout_planar_hevc_x420(void) {
+    enum {
+        IO_SIG = 0x000000d3u,
+        IO_DICT = 0x01000000u,
+        IO_ARRAY = 0x02000000u,
+        IO_SYMBOL = 0x08000000u,
+        IO_END = 0x80000000u,
+    };
+    uint8_t blob[1024];
+    memset(blob, 0, sizeof(blob));
+    size_t off = 0;
+    off = append_u32_le(blob, off, IO_SIG);
+    // 7 top-level keys: Width, Height, BytesPerRow, AllocSize, PixelFormat, Name (STRING), PlaneInfo (ARRAY)
+    off = append_u32_le(blob, off, IO_END | IO_DICT | 7u);
+    off = append_io_kv_u32(blob, off, "IOSurfaceWidth", 3840, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceHeight", 2160, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceBytesPerRow", 12804, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceAllocSize", 27656704, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePixelFormat", 0x78343230u /* 'x420' */, 0);
+    off = append_io_kv_str(blob, off, "IOSurfaceName", "VCPHEVC-4K", 0);
+
+    const char *pikey = "IOSurfacePlaneInfo";
+    uint32_t pklen = (uint32_t)strlen(pikey) + 1u;
+    off = append_u32_le(blob, off, IO_SYMBOL | pklen);
+    memcpy(blob + off, pikey, pklen);
+    off += (pklen + 3u) & ~3u;
+    off = append_u32_le(blob, off, IO_END | IO_ARRAY | 2u);
+
+    // Plane 0: Y 10-bit (3840x2160, bpe=2, bpr=7680, offset=0, size=16588800)
+    off = append_u32_le(blob, off, IO_DICT | 7u);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneWidth", 3840, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneHeight", 2160, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneBytesPerElement", 2, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneElementWidth", 1, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneBytesPerRow", 7680, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneOffset", 0, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneSize", 16588800, 1);
+
+    // Plane 1: CbCr 10-bit (1920x1080, bpe=4, bpr=7680, offset=16588800, size=8294400)
+    off = append_u32_le(blob, off, IO_END | IO_DICT | 7u);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneWidth", 1920, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneHeight", 1080, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneBytesPerElement", 4, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneElementHeight", 1, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneBytesPerRow", 7680, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneOffset", 16588800, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePlaneSize", 8294400, 1);
+
+    DarwinSurfaceLayout layout = {0};
+    uint32_t kr = darwin_iokit_surface_layout(blob, off, 4096, &layout);
+    CHECK_EQ(kr, 0);
+    CHECK_EQ(layout.width, 3840);
+    CHECK_EQ(layout.height, 2160);
+    CHECK_EQ(layout.pixel_format, 0x78343230u);
+    CHECK_EQ(layout.plane_count, 2);
+    CHECK_EQ(layout.planes[0].width, 3840);
+    CHECK_EQ(layout.planes[0].bytes_per_row, 7680);
+    CHECK_EQ(layout.planes[1].width, 1920);
+    CHECK_EQ(layout.planes[1].offset, 16588800);
+    CHECK(layout.size >= 27656704u);
+}
+
 static void test_text_input_and_keypad_encoding(void) {
     unsigned char raw[248];
     DecodedSlsEvent dec = {0};
@@ -858,6 +933,7 @@ int main(void) {
     test_modifier_shortcuts_and_window_close();
     test_explicit_wid_isolation_and_popup_lifecycle();
     test_surface_layout_vmia_window_keys();
+    test_surface_layout_planar_hevc_x420();
     test_text_input_and_keypad_encoding();
     test_window_resize_sentinel_encoding();
     test_popup_click_screen_origin_and_unregister();

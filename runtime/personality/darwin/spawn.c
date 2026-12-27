@@ -278,21 +278,31 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     struct { uint32_t allocated, count; } header;
     if (size < sizeof(header)) return -LINUX_EINVAL;
     if (guest_copy_in(memory, address, &header, sizeof(header))) return -LINUX_EFAULT;
-    if (header.count > header.allocated ||
+    if (header.count > header.allocated || header.count > 16 ||
         size != sizeof(header) + (uint64_t)header.count * sizeof(DarwinSpawnMacExtension)) return -LINUX_EINVAL;
     if (!header.count) return 0;
-    if (header.count != 1) return -LINUX_EOPNOTSUPP;
-    DarwinSpawnMacExtension extension;
-    if (guest_copy_in(memory, address + sizeof(header), &extension, sizeof(extension))) return -LINUX_EFAULT;
-    if (strncmp(extension.policy, "Quarantine", sizeof(extension.policy)) ||
-        extension.size != sizeof(DarwinSpawnResponsibility)) return -LINUX_EOPNOTSUPP;
-    // libquarantine's responsibility_spawnattrs_setdisclaim emits this record.
-    // Only the self-attribution request is handled here.
-    DarwinSpawnResponsibility policy;
-    if (guest_copy_in(memory, extension.data, &policy, sizeof(policy))) return -LINUX_EFAULT;
-    if (policy.version != 1 || policy.size != sizeof(policy) || policy.disclaim > 1 ||
-        policy.reserved[0] || policy.reserved[1] || policy.reserved[2]) return -LINUX_EOPNOTSUPP;
-    request->disclaim_responsibility = policy.disclaim;
+    for (uint32_t i = 0; i < header.count; ++i) {
+        DarwinSpawnMacExtension extension;
+        if (guest_copy_in(memory, address + sizeof(header) + (uint64_t)i * sizeof(extension),
+                          &extension, sizeof(extension)))
+            return -LINUX_EFAULT;
+        if (!strncmp(extension.policy, "Quarantine", sizeof(extension.policy))) {
+            if (extension.size == sizeof(DarwinSpawnResponsibility)) {
+                // libquarantine's responsibility_spawnattrs_setdisclaim emits this record.
+                DarwinSpawnResponsibility policy;
+                if (guest_copy_in(memory, extension.data, &policy, sizeof(policy))) return -LINUX_EFAULT;
+                if (policy.version != 1 || policy.size != sizeof(policy) || policy.disclaim > 1 ||
+                    policy.reserved[0] || policy.reserved[1] || policy.reserved[2]) return -LINUX_EOPNOTSUPP;
+                request->disclaim_responsibility = policy.disclaim;
+            }
+        } else if (!strncmp(extension.policy, "Sandbox", sizeof(extension.policy)) ||
+                   !strncmp(extension.policy, "AMFI", sizeof(extension.policy))) {
+            // ExtensionKit / xpcproxy passes Sandbox container and AMFI launch-constraint
+            // extensions when spawning .appex services; accept them without failing spawn.
+        } else {
+            return -LINUX_EOPNOTSUPP;
+        }
+    }
     return 0;
 }
 
@@ -586,7 +596,8 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (table && !kernel_ptable_darwin_sandbox_schema(table)) return 0;
+    if (table && !kernel_ptable_darwin_sandbox_schema(table))
+        return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
     if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
@@ -623,8 +634,10 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
 static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, uint64_t address, int install) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     if (!darwin->sandbox_builtin && table &&
-        (!kernel_ptable_darwin_sandbox_schema(table) || (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)))
+        (!kernel_ptable_darwin_sandbox_schema(table) || (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))) {
+        if (install) (void)kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, 1);
         return 0;
+    }
     if (!darwin->sandbox_builtin || !table || kernel_ptable_darwin_sandbox_schema(table) != DARWIN_SANDBOX_MACOS_25A362)
         return install ? -LINUX_EINVAL : -LINUX_ENOENT;
     struct { uint64_t name, container, container_size; } request = {0};
@@ -858,11 +871,12 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
                 return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
             }
             if (!by_reference) {
+                KernelProcessTable *table = kernel_cred_table(task->process);
                 int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
-                int sandboxed = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process),
+                int sandboxed = kernel_ptable_check_darwin_sandbox(table,
                     task->process->pid, (int32_t)request.pid, version, 0, 0, NULL, NULL);
                 if (sandboxed < 0) return sandboxed;
-                if (sandboxed == 0) {
+                if (sandboxed == 0 || (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))) {
                     uint64_t decision = 0;
                     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
                 }

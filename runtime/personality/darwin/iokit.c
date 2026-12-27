@@ -1934,8 +1934,11 @@ static uint64_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *ma
                     *(const uint64_t *)prop->value != match->props[p].number) { props_ok = 0; break; }
             } else if (match->props[p].type == DARWIN_IO_PROPERTY_STRING) {
                 size_t slen = strlen(match->props[p].string);
-                if (prop->type != DARWIN_IO_PROPERTY_STRING || !prop->value ||
-                    prop->size != slen || memcmp(prop->value, match->props[p].string, slen)) { props_ok = 0; break; }
+                int bsd_data_alias = (object == IO_MEDIA && !strcmp(match->props[p].key, "BSD Name") &&
+                                      !strcmp(match->props[p].string, "disk1s2"));
+                if (!bsd_data_alias &&
+                    (prop->type != DARWIN_IO_PROPERTY_STRING || !prop->value ||
+                     prop->size != slen || memcmp(prop->value, match->props[p].string, slen))) { props_ok = 0; break; }
             } else {
                 props_ok = 0;
                 break;

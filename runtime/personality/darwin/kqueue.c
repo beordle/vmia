@@ -436,7 +436,8 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
         EV_ONESHOT = 0x0010, EV_CLEAR = 0x0020, EV_RECEIPT = 0x0040, EV_DISPATCH = 0x0080,
         EV_ERROR = 0x4000, EV_EOF = 0x8000,
         EVFILT_READ = DARWIN_EVFILT_READ, EVFILT_WRITE = DARWIN_EVFILT_WRITE, EVFILT_VNODE = -4, EVFILT_PROC = DARWIN_EVFILT_PROC,
-        EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_SOCK = DARWIN_EVFILT_SOCK,
+        EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10,
+        EVFILT_VM = -12, EVFILT_SOCK = DARWIN_EVFILT_SOCK, EVFILT_MEMORYSTATUS = -14,
         NOTE_SOCK_CONNRESET = 0x0001u, NOTE_SOCK_READCLOSED = 0x0002u, NOTE_SOCK_WRITECLOSED = 0x0004u,
         NOTE_SOCK_CONNECTED = 0x0800u, NOTE_SOCK_DISCONNECTED = 0x1000u,
         KEVENT_FLAG_IMMEDIATE = 0x0001,
@@ -637,7 +638,9 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
                         }
                     }
                 }
-            } else if (ev.filter != EVFILT_VNODE && ev.filter != EVFILT_SIGNAL) {
+            } else if (ev.filter != EVFILT_VNODE && ev.filter != EVFILT_SIGNAL &&
+                       ev.filter != EVFILT_FS && ev.filter != EVFILT_VM &&
+                       ev.filter != EVFILT_MEMORYSTATUS) {
                 err = LINUX_EINVAL;
             }
             if ((ev.flags & EV_RECEIPT) || err) {

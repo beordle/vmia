@@ -52,8 +52,12 @@ static int portable_timebase(uint32_t result[2]) {
         return 0;
     }
 #endif
-    result[0] = 1;
-    result[1] = 1;
+    // Apple Silicon macOS arm64 binaries (including libswift_Concurrency's
+    // swift_dispatchEnqueueWithDeadline) hardcode the 24 MHz Apple timebase
+    // (125/3 ns per tick). Match it on non-AArch64 hosts so Swift Task.sleep
+    // and dispatch_after deadlines agree with mach_continuous_time / CNTVCT_EL0.
+    result[0] = 125;
+    result[1] = 3;
     return 0;
 }
 
@@ -63,7 +67,7 @@ static uint64_t portable_ticks(void) {
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(vct));
     return vct;
 #else
-    return (uint64_t)kernel_clock_monotonic_ns();
+    return (uint64_t)((__uint128_t)(uint64_t)kernel_clock_monotonic_ns() * 3u / 125u);
 #endif
 }
 

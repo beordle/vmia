@@ -38,8 +38,8 @@ enum {
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
     EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4,
-    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10,
-    EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10,
+    EVFILT_VM = -12, EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
     NOTE_SOCK_CONNRESET = 0x0001u, NOTE_SOCK_READCLOSED = 0x0002u, NOTE_SOCK_WRITECLOSED = 0x0004u,
     NOTE_SOCK_CONNECTED = 0x0800u, NOTE_SOCK_DISCONNECTED = 0x1000u,
     MEMORY_PRESSURE_NOTES = 7,
@@ -1219,7 +1219,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             (!task->process->files || !task->process->files->table ||
              !guest_fd_get(task->process->files->table, (int)event.ident)))
             return -LINUX_EBADF;
-    } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
+    } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS &&
+               event.filter != EVFILT_FS && event.filter != EVFILT_VM) {
         return -LINUX_EOPNOTSUPP;
     }
     DarwinWorkqueueEvent *found = event_hash_find(queue, workloop, event.filter, event.ident, event.udata);
@@ -1246,9 +1247,10 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             found->process_watch = (unsigned)watch;
         }
         if (event.filter == EVFILT_MEMORYSTATUS && !queue->memory_pressure_started) {
-            if (!darwin->memory_pressure_subscribe) return -LINUX_EOPNOTSUPP;
-            int error = darwin->memory_pressure_subscribe();
-            if (error) return error;
+            if (darwin->memory_pressure_subscribe) {
+                int error = darwin->memory_pressure_subscribe();
+                if (error) return error;
+            }
             queue->memory_pressure_started = 1;
         }
         const uint32_t user_notes = found->event.fflags;
@@ -1290,7 +1292,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         }
         return 0;
     }
-    if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE) {
+    if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE ||
+        event.filter == EVFILT_FS || event.filter == EVFILT_VM) {
         return 0;
     }
     if (event.filter == EVFILT_MEMORYSTATUS) {
