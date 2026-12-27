@@ -1005,6 +1005,12 @@ typedef struct {
     uint32_t retired_count;
     uint32_t retired_cap;
 #endif
+    struct {
+        void *tex;
+        VkBufferImageCopy bic;
+    } *pending_uploads;
+    uint32_t pending_upload_count;
+    uint32_t pending_upload_cap;
 } VkGpuCtx;
 
 typedef struct {
@@ -1080,6 +1086,7 @@ typedef struct {
     uint32_t cur_layout;
     uint32_t bpp;
     int rt_initialized;
+    uint8_t upload_pending;
     int has_storage_usage;
     int is_depth;
     int has_stencil;
@@ -2115,6 +2122,10 @@ static void vk_context_destroy(void *ctx) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!c) return;
     vk_async_shutdown(c);
+    free(c->pending_uploads);
+    c->pending_uploads = NULL;
+    c->pending_upload_count = 0;
+    c->pending_upload_cap = 0;
 #ifndef _WIN32
     if (c->submit_mu_ready) {
         (void)pthread_mutex_destroy(&c->submit_mu);
@@ -4099,9 +4110,80 @@ static void vk_async_shutdown(VkGpuCtx *c) {
     c->async_ready = 0;
 }
 
+static void vk_record_pending_uploads(VkGpuCtx *c, VkCommandBuffer cb) {
+    if (!c || !cb || !c->pending_upload_count || !c->cmd_barrier || !c->cmd_copy_buf_to_img) return;
+    for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+        VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+        if (!t || !t->img || !t->readback_buf) continue;
+        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &c->pending_uploads[i].bic);
+        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->rt_initialized = 1;
+        t->upload_pending = 0;
+    }
+    c->pending_upload_count = 0;
+}
+
+static void vk_flush_pending_uploads(VkGpuCtx *c) {
+    if (!c || !c->pending_upload_count) return;
+    vk_async_drain(c);
+    if (!c->device || !c->queue || !c->cmd_pool || !c->alloc_cmd_bufs || !c->begin_cmd || !c->end_cmd ||
+        !c->cmd_barrier || !c->cmd_copy_buf_to_img || !c->queue_submit || !c->queue_wait_idle) {
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+            if (t) t->upload_pending = 0;
+        }
+        c->pending_upload_count = 0;
+        return;
+    }
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->cmd_pool,
+        .commandBufferCount = 1,
+    };
+    if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = 0x1,
+        };
+        (void)c->begin_cmd(cb, &bi);
+        vk_record_pending_uploads(c, cb);
+        (void)c->end_cmd(cb);
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+        };
+        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            (void)c->queue_wait_idle(c->queue);
+        }
+        if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+    } else {
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+            if (t) t->upload_pending = 0;
+        }
+        c->pending_upload_count = 0;
+    }
+}
+
 static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!backend_obj) return;
+    if (c && kind == VMIA_GPU_OBJ_TEXTURE && ((VkGpuTexture *)backend_obj)->upload_pending) {
+        vk_ctx_lock(c);
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            if (c->pending_uploads[i].tex != backend_obj) {
+                c->pending_uploads[w++] = c->pending_uploads[i];
+            }
+        }
+        c->pending_upload_count = w;
+        ((VkGpuTexture *)backend_obj)->upload_pending = 0;
+        vk_ctx_unlock(c);
+    }
     if (c && c->async_ready) {
         (void)pthread_mutex_lock(&c->async_mu);
         if (c->async_busy) {
@@ -4562,6 +4644,21 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stage_smps[s][i] = (VkDescriptorImageInfo){c->dummy_sampler, 0, 0};
         }
         VkCommandBuffer cb = NULL;
+        if (c->pending_upload_count > 0 && c->cmd_barrier && c->cmd_copy_buf_to_img) {
+            VkCommandBufferAllocateInfo cbai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = c->cmd_pool,
+                .commandBufferCount = 1,
+            };
+            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = 0x1,
+                };
+                (void)c->begin_cmd(cb, &bi);
+                vk_record_pending_uploads(c, cb);
+            }
+        }
 
         while (p + sizeof(VmiaGpuCmdHeader) <= end) {
             VmiaGpuCmdHeader hdr;
@@ -6288,7 +6385,12 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
     vk_ctx_lock(c);
-    vk_async_drain(c);
+    if (t && t->upload_pending) {
+        vk_flush_pending_uploads(c);
+    }
+    if (t && (t->rt_initialized || t->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
+        vk_async_drain(c);
+    }
     // Upload pixels into the real VkImage via staging buffer + vkCmdCopyBufferToImage.
     if (c && t && d && px && t->img && t->readback_buf && t->readback_mem &&
         c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
@@ -6322,46 +6424,67 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                 }
                 c->unmap_mem(c->device, t->readback_mem);
 
-                VkCommandBuffer cb = NULL;
-                VkCommandBufferAllocateInfo cbai = {
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                    .commandPool = c->cmd_pool,
-                    .commandBufferCount = 1,
+                VkBufferImageCopy bic = {
+                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
+                    .imageExtent = {uw, uh, ud},
                 };
-                if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
-                    VkCommandBufferBeginInfo bi = {
-                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                        .flags = 0x1,
-                    };
-                    (void)c->begin_cmd(cb, &bi);
-                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                    VkBufferImageCopy bic = {
-                        .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
-                        .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
-                        .imageExtent = {uw, uh, ud},
-                    };
-                    c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    t->rt_initialized = 1;
-                    (void)c->end_cmd(cb);
-                    VkSubmitInfo si = {
-                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                int queued = 0;
+                if (g_vk_trace < 2) {
+                    if (c->pending_upload_count == c->pending_upload_cap) {
+                        uint32_t ncap = c->pending_upload_cap ? c->pending_upload_cap * 2u : 32u;
+                        void *np = realloc(c->pending_uploads, (size_t)ncap * sizeof(*c->pending_uploads));
+                        if (np) {
+                            c->pending_uploads = np;
+                            c->pending_upload_cap = ncap;
+                        }
+                    }
+                    if (c->pending_upload_count < c->pending_upload_cap) {
+                        c->pending_uploads[c->pending_upload_count].tex = t;
+                        c->pending_uploads[c->pending_upload_count].bic = bic;
+                        c->pending_upload_count++;
+                        t->upload_pending = 1;
+                        queued = 1;
+                    }
+                }
+                if (!queued) {
+                    vk_async_drain(c);
+                    VkCommandBuffer cb = NULL;
+                    VkCommandBufferAllocateInfo cbai = {
+                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                        .commandPool = c->cmd_pool,
                         .commandBufferCount = 1,
-                        .pCommandBuffers = &cb,
                     };
-                    if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
-                        (void)c->queue_wait_idle(c->queue);
+                    if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                        VkCommandBufferBeginInfo bi = {
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                            .flags = 0x1,
+                        };
+                        (void)c->begin_cmd(cb, &bi);
+                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        t->rt_initialized = 1;
+                        (void)c->end_cmd(cb);
+                        VkSubmitInfo si = {
+                            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .commandBufferCount = 1,
+                            .pCommandBuffers = &cb,
+                        };
+                        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                            (void)c->queue_wait_idle(c->queue);
+                        }
+                        if (g_vk_trace >= 2) {
+                            const uint8_t *b = (const uint8_t *)px;
+                            fprintf(stderr, "[vk-upload] %ux%u fmt=%u bpp=%u first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                    uw, uh, t->pixel_format, bpp,
+                                    up_bytes > 0 ? b[0] : 0, up_bytes > 1 ? b[1] : 0, up_bytes > 2 ? b[2] : 0, up_bytes > 3 ? b[3] : 0,
+                                    up_bytes > 4 ? b[4] : 0, up_bytes > 5 ? b[5] : 0, up_bytes > 6 ? b[6] : 0, up_bytes > 7 ? b[7] : 0,
+                                    up_bytes > 8 ? b[8] : 0, up_bytes > 9 ? b[9] : 0, up_bytes > 10 ? b[10] : 0, up_bytes > 11 ? b[11] : 0,
+                                    up_bytes > 12 ? b[12] : 0, up_bytes > 13 ? b[13] : 0, up_bytes > 14 ? b[14] : 0, up_bytes > 15 ? b[15] : 0);
+                        }
+                        if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
                     }
-                    if (g_vk_trace >= 2) {
-                        const uint8_t *b = (const uint8_t *)px;
-                        fprintf(stderr, "[vk-upload] %ux%u fmt=%u bpp=%u first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-                                uw, uh, t->pixel_format, bpp,
-                                up_bytes > 0 ? b[0] : 0, up_bytes > 1 ? b[1] : 0, up_bytes > 2 ? b[2] : 0, up_bytes > 3 ? b[3] : 0,
-                                up_bytes > 4 ? b[4] : 0, up_bytes > 5 ? b[5] : 0, up_bytes > 6 ? b[6] : 0, up_bytes > 7 ? b[7] : 0,
-                                up_bytes > 8 ? b[8] : 0, up_bytes > 9 ? b[9] : 0, up_bytes > 10 ? b[10] : 0, up_bytes > 11 ? b[11] : 0,
-                                up_bytes > 12 ? b[12] : 0, up_bytes > 13 ? b[13] : 0, up_bytes > 14 ? b[14] : 0, up_bytes > 15 ? b[15] : 0);
-                    }
-                    if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
                 }
             }
         }
@@ -6374,6 +6497,9 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
     vk_ctx_lock(c);
+    if (t && t->upload_pending) {
+        vk_flush_pending_uploads(c);
+    }
     vk_async_drain(c);
     // Read back rendered/uploaded pixels from the real VkImage via staging buffer + vkCmdCopyImageToBuffer.
     if (c && t && d && out && t->img && t->readback_buf && t->readback_mem &&
