@@ -843,6 +843,7 @@ static int x64_is_direct_standalone_mem(const IrBlock *block, const IrJitMemEnv 
 }
 
 static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, unsigned nvpinned,
+                       unsigned npinned, const uint16_t *pin_off, const uint8_t *pin_reg,
                        int has_self_loop, const IrJitMemEnv *env) {
     memset(ra, 0, sizeof(*ra));
     uint32_t n = block->nops;
@@ -1092,49 +1093,79 @@ static int x64_ra_init(X64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             uint32_t lu = ra->last_use[i];
             int no_calls = (call_pfx[lu + 1u] == call_pfx[i + 1u]);
             int picked = -1;
-            // The register of an operand that ends here first: the first operand's, then the others'
-            // (SELECT: one of the two values').
-            int order[3] = {0, 1, 2};
-            if (op->op == IR_SELECT) {
-                order[0] = 1;
-                order[1] = 2;
-                order[2] = 0;
-            }
-            for (int q = 0; q < 3 && picked < 0; ++q) {
-                int want = freed[order[q]];
-                if (want < 0) continue;
-                for (unsigned r = 0; r < ra->ncaller; ++r) {
-                    if (no_calls && !ra->caller_busy[r] && (int)ra->caller_regs[r] == want) {
-                        ra->caller_busy[r] = 1;
-                        ra->caller_val[r] = i;
-                        picked = want;
-                    }
-                }
-                for (unsigned r = 0; r < ra->ncallee; ++r) {
-                    if (picked < 0 && !ra->callee_busy[r] && (int)ra->callee_regs[r] == want) {
-                        ra->callee_busy[r] = 1;
-                        ra->callee_val[r] = i;
-                        picked = want;
-                    }
-                }
-            }
-            if (picked < 0 && no_calls) {
-                for (unsigned r = 0; r < ra->ncaller; ++r) {
-                    if (!ra->caller_busy[r]) {
-                        ra->caller_busy[r] = 1;
-                        ra->caller_val[r] = i;
-                        picked = (int)ra->caller_regs[r];
+            // Zero-copy direct use of a cross-block pinned guest GPR (R12/R13) when unmodified
+            // across [i+1, lu]. R12/R13 are outside the pool so no downstream op can overwrite them.
+            if (op->op == IR_GET && ty == IR_I64 && npinned > 0) {
+                for (unsigned p = 0; p < npinned; ++p) {
+                    if (op->imm == pin_off[p]) {
+                        int safe = 1;
+                        uint32_t end = lu < n ? lu : (n - 1u);
+                        for (uint32_t k = i + 1u; k <= end; ++k) {
+                            const IrOp *ko = &block->ops[k];
+                            if ((ko->flags & IR_OP_COLD) || ra->dead[k]) continue;
+                            if (ko->op == IR_PUT) {
+                                if (ko->imm < (uint64_t)pin_off[p] + 8u &&
+                                    ko->imm + ir_type_bytes((IrType)ko->sty) > (uint64_t)pin_off[p]) {
+                                    if (k < lu) {
+                                        safe = 0;
+                                        break;
+                                    }
+                                }
+                            } else if (ko->op == IR_CALL || ko->op == IR_CALL_IF) {
+                                safe = 0;
+                                break;
+                            }
+                        }
+                        if (safe) picked = (int)pin_reg[p];
                         break;
                     }
                 }
             }
             if (picked < 0) {
-                for (unsigned r = 0; r < ra->ncallee; ++r) {
-                    if (!ra->callee_busy[r]) {
-                        ra->callee_busy[r] = 1;
-                        ra->callee_val[r] = i;
-                        picked = (int)ra->callee_regs[r];
-                        break;
+                // The register of an operand that ends here first: the first operand's, then the others'
+                // (SELECT: one of the two values').
+                int order[3] = {0, 1, 2};
+                if (op->op == IR_SELECT) {
+                    order[0] = 1;
+                    order[1] = 2;
+                    order[2] = 0;
+                }
+                for (int q = 0; q < 3 && picked < 0; ++q) {
+                    int want = freed[order[q]];
+                    if (want < 0) continue;
+                    for (unsigned r = 0; r < ra->ncaller; ++r) {
+                        if (no_calls && !ra->caller_busy[r] && (int)ra->caller_regs[r] == want) {
+                            ra->caller_busy[r] = 1;
+                            ra->caller_val[r] = i;
+                            picked = want;
+                        }
+                    }
+                    for (unsigned r = 0; r < ra->ncallee; ++r) {
+                        if (picked < 0 && !ra->callee_busy[r] && (int)ra->callee_regs[r] == want) {
+                            ra->callee_busy[r] = 1;
+                            ra->callee_val[r] = i;
+                            picked = want;
+                        }
+                    }
+                }
+                if (picked < 0 && no_calls) {
+                    for (unsigned r = 0; r < ra->ncaller; ++r) {
+                        if (!ra->caller_busy[r]) {
+                            ra->caller_busy[r] = 1;
+                            ra->caller_val[r] = i;
+                            picked = (int)ra->caller_regs[r];
+                            break;
+                        }
+                    }
+                }
+                if (picked < 0) {
+                    for (unsigned r = 0; r < ra->ncallee; ++r) {
+                        if (!ra->callee_busy[r]) {
+                            ra->callee_busy[r] = 1;
+                            ra->callee_val[r] = i;
+                            picked = (int)ra->callee_regs[r];
+                            break;
+                        }
                     }
                 }
             }
@@ -3527,7 +3558,8 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     IrJitMemEnv *env_buf = (IrJitMemEnv *)calloc(block->nops ? block->nops : 1u, sizeof(*env_buf));
     if (!env_buf) return -1;
     ir_jit_analyze_mem_envelopes(block, with_fast, x64_op_uses_val_helper, env_buf);
-    if (x64_ra_init(&st.ra, block, with_fast, st.nvpinned, st.has_self_loop, env_buf) != 0) {
+    if (x64_ra_init(&st.ra, block, with_fast, st.nvpinned, st.npinned, st.pin_off, st.pin_reg,
+                    st.has_self_loop, env_buf) != 0) {
         free(env_buf);
         return -1;
     }
@@ -3631,9 +3663,13 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             int gpin = find_exact_pin(&st, op->imm);
             int vpin = find_exact_vpin(&st, op->imm);
             if (gpin >= 0 && (ty == IR_I64 || ty == IR_I32)) {
-                unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
-                x64_mov_rr(b, ty == IR_I64, dst, st.pin_reg[gpin]);
-                emit_store_val(b, dst, i);
+                if (ty == IR_I64 && st.ra.reg_of[i] == (int8_t)st.pin_reg[gpin]) {
+                    if (st.ra.need_mem[i]) emit_raw_store_val(b, st.pin_reg[gpin], i);
+                } else {
+                    unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
+                    x64_mov_rr(b, ty == IR_I64, dst, st.pin_reg[gpin]);
+                    emit_store_val(b, dst, i);
+                }
             } else if (ty == IR_I32 && x64_bool_slot(block, op->imm)) { // 0 or 1: its low byte
                 unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : X64_RAX;
                 x64_load_disp(b, 0, dst, RX_STATE, (int32_t)op->imm);
