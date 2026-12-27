@@ -4710,12 +4710,14 @@ int instance_run(const RunSpec *spec) {
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     const char *window_error = window_setting_from_debug(&worker.window);
     if (window_error) fail(window_error);
+    int auto_window = 0;
     if (worker.window.kind == WINDOW_SETTING_NONE && lowest_mapping() < MM_ARENA_END) {
 #if defined(__aarch64__)
         // An address space of 39 bits, which ends below the arena (some AArch64 kernels'): the
-        // guest's addresses are then not the host's, but those of a window.
-        worker.window = (WindowSetting){.kind = WINDOW_SETTING_CHUNKED, .shift = WINDOW_SETTING_DEFAULT_SHIFT,
-                                        .bytes = UINT64_C(16) << 30, .fork_host = 1};
+        // guest's addresses are then not the host's, but those of a window. Prefer a 64 GiB linear
+        // window (single-instruction [x27, xN] addressing) and fall back to chunked if unavailable.
+        worker.window = (WindowSetting){.kind = WINDOW_SETTING_LINEAR, .bytes = UINT64_C(64) << 30, .fork_host = 1};
+        auto_window = 1;
 #else
         fail("the worker must be a position-independent executable loaded above the guest arena");
 #endif
@@ -4733,7 +4735,15 @@ int instance_run(const RunSpec *spec) {
     // for comparison, else a fork makes a guest process in this host process.
     worker.multi = worker.window.kind != WINDOW_SETTING_NONE && !restore && !worker.window.fork_host;
     if (worker.window.kind != WINDOW_SETTING_NONE) {
-        if (open_window(self)) fail("cannot reserve the guest window");
+        if (open_window(self)) {
+            if (auto_window && worker.window.kind == WINDOW_SETTING_LINEAR) {
+                worker.window = (WindowSetting){.kind = WINDOW_SETTING_CHUNKED, .shift = WINDOW_SETTING_DEFAULT_SHIFT,
+                                                .bytes = UINT64_C(16) << 30, .fork_host = 1};
+                if (open_window(self)) fail("cannot reserve the guest window");
+            } else {
+                fail("cannot reserve the guest window");
+            }
+        }
     } else {
         linux_memory_init(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, LINUX_GUEST_ABI.task_size,
                           MM_ARENA_END, &self->process.locks.mm);
