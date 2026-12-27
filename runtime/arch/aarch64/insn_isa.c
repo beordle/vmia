@@ -250,8 +250,6 @@ static GuestIsaRequirement advanced_simd(uint32_t insn) {
 }
 
 GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
-    GuestIsaRequirement r;
-    if (crypto(insn, &r)) return r;
     unsigned op0 = bits(insn, 25, 4);
     switch (op0) {
     case 0x0: return need(bits(insn, 31, 1) ? GUEST_A64_SME : UNRECORDED); // SME; UDF
@@ -260,7 +258,11 @@ GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
     case 0x8: case 0x9: return data_immediate(insn);
     case 0xa: case 0xb: return branch_system(insn);
     case 0x5: case 0xd: return data_register(insn);
-    case 0x7: case 0xf: return bits(insn, 28, 1) && !bits(insn, 30, 1) ? scalar_fp(insn) : advanced_simd(insn);
+    case 0x7: case 0xf: {
+        GuestIsaRequirement r;
+        if (crypto(insn, &r)) return r;
+        return bits(insn, 28, 1) && !bits(insn, 30, 1) ? scalar_fp(insn) : advanced_simd(insn);
+    }
     default: return load_store(insn); // x1x0
     }
 }

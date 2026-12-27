@@ -619,6 +619,13 @@ typedef struct {
         char name[128];
         uint64_t launched_ns;
     } xpc_launched[16];
+    struct {
+        char name[64];
+        uint64_t until_ns;
+        uint32_t reply_len;
+        unsigned char reply[160];
+    } neg_lookups[32];
+    uint32_t neg_lookup_next;
     // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
     struct KernelProcess *process; // whose state this is
     DarwinAuditInfo audit; // the guest audit session

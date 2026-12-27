@@ -5496,11 +5496,104 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                 darwin->trace_stderr(rtr, (size_t)rtn);
             }
         }
+        // Self-learning negative cache for repeated launchd_sim bootstrap_look_up misses
+        // (e.g. com.apple.diagnosticd / com.apple.sleepd.sleepserver returning XPC error=3 ESRCH).
+        char neg_svc[64] = {0};
+        if ((options & 3u) == (MACH_SEND | MACH_RECEIVE) && local && local == receive &&
+            (id == DARWIN_BOOTSTRAP_LOOKUP || id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+            sent >= sizeof(DarwinMachHeader) + 20 && sent <= DARWIN_BOOTSTRAP_MESSAGE_MAX) {
+            unsigned char req_buf[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+            if (!guest_copy_in(memory, send_address, req_buf, sent)) {
+                DarwinMachHeader req_hdr = {.bits = bits, .size = sent, .remote_port = destination,
+                                            .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
+                memcpy(req_buf, &req_hdr, sizeof(req_hdr));
+                const char *svc_name = NULL;
+                uint32_t svc_user = 0;
+                if (darwin_bootstrap_request(req_buf, sent, destination, &svc_name, &svc_user) &&
+                    svc_name && svc_name[0] && strlen(svc_name) < sizeof(neg_svc)) {
+                    memcpy(neg_svc, svc_name, strlen(svc_name) + 1);
+                    uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+                    for (unsigned ni = 0; ni < 32; ++ni) {
+                        if (state->neg_lookups[ni].reply_len &&
+                            now_ns < state->neg_lookups[ni].until_ns &&
+                            !strcmp(state->neg_lookups[ni].name, neg_svc) &&
+                            (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
+                            uint32_t rlen = state->neg_lookups[ni].reply_len;
+                            if (capacity >= rlen) {
+                                unsigned char rbuf[160];
+                                memcpy(rbuf, state->neg_lookups[ni].reply, rlen);
+                                DarwinMachHeader rhdr;
+                                memcpy(&rhdr, rbuf, sizeof(rhdr));
+                                rhdr.local_port = local;
+                                memcpy(rbuf, &rhdr, sizeof(rhdr));
+                                if (!guest_copy_out(memory, receive_address, rbuf, rlen)) {
+                                    DarwinPort *rp = darwin_port(state, local);
+                                    if (rp) ++rp->sequence;
+                                    return 0;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         DarwinMachHeader header = {.bits = bits, .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
         int result = darwin_mach_send_wait(task, darwin, server, send_address, header, options, (uint32_t)args[7]);
         if (result || !(options & MACH_RECEIVE)) return result;
-        return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        int rret = darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
+        if (!rret && neg_svc[0]) {
+            unsigned char rbuf[160];
+            uint32_t peek = capacity < sizeof(rbuf) ? capacity : (uint32_t)sizeof(rbuf);
+            if (peek >= sizeof(DarwinMachHeader) + 32 && !guest_copy_in(memory, receive_address, rbuf, peek)) {
+                DarwinMachHeader rhdr;
+                memcpy(&rhdr, rbuf, sizeof(rhdr));
+                // Simple XPC reply { "error": int64(3 /* ESRCH */) } with trailer fits in <= 160 bytes.
+                if (!(rhdr.bits & 0x80000000u) && (uint32_t)rhdr.id == 0x20000000u &&
+                    rhdr.size >= 56 && rhdr.size <= 96) {
+                    // Check for XPC_MAGIC ("@XPC"), "error\0", XPC_INT64 (0x3000), value == 3 (ESRCH).
+                    uint32_t magic = 0;
+                    memcpy(&magic, rbuf + sizeof(DarwinMachHeader), 4);
+                    if (magic == 0x40585043u) {
+                        int is_esrch = 0;
+                        for (uint32_t off = (uint32_t)sizeof(DarwinMachHeader) + 20; off + 20 <= rhdr.size; off += 4) {
+                            if (!memcmp(rbuf + off, "error\0\0\0", 8)) {
+                                uint32_t xtype = 0;
+                                uint64_t xval = 0;
+                                memcpy(&xtype, rbuf + off + 8, 4);
+                                memcpy(&xval, rbuf + off + 12, 8);
+                                if (xtype == 0x3000u && xval == 3u) is_esrch = 1;
+                                break;
+                            }
+                        }
+                        if (is_esrch) {
+                            // Include trailer (usually 52 bytes) if present within capacity.
+                            uint32_t tsize = 0;
+                            if (rhdr.size + 8 <= peek) memcpy(&tsize, rbuf + rhdr.size + 4, 4);
+                            uint32_t total = rhdr.size + (tsize >= 8 && rhdr.size + tsize <= peek ? tsize : 8u);
+                            if (total <= sizeof(state->neg_lookups[0].reply)) {
+                                unsigned slot = 32;
+                                for (unsigned ni = 0; ni < 32; ++ni) {
+                                    if (state->neg_lookups[ni].reply_len &&
+                                        !strcmp(state->neg_lookups[ni].name, neg_svc)) {
+                                        slot = ni;
+                                        break;
+                                    }
+                                }
+                                if (slot == 32) slot = state->neg_lookup_next++ & 31u;
+                                memcpy(state->neg_lookups[slot].name, neg_svc, strlen(neg_svc) + 1);
+                                state->neg_lookups[slot].until_ns =
+                                    (uint64_t)kernel_clock_monotonic_ns() + UINT64_C(60000000000);
+                                state->neg_lookups[slot].reply_len = total;
+                                memcpy(state->neg_lookups[slot].reply, rbuf, total);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return rret;
     }
     DarwinPort *reply = darwin_port(state, local);
     if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_SERVICE &&
