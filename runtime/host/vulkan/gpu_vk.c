@@ -1014,6 +1014,7 @@ typedef struct {
     uint32_t retired_cap;
     pthread_mutex_t tex_mu;
     void *tex_head;
+    uint64_t frame_gen;
 #ifdef __ANDROID__
     int has_ahb_ext;
     void *get_ahb_props; // PFN_vkGetAndroidHardwareBufferPropertiesANDROID
@@ -1103,6 +1104,9 @@ typedef struct {
     uint32_t bpp;
     int rt_initialized;
     int skip_readback;
+    int has_uploaded;
+    uint64_t uploaded_hash;
+    uint64_t uploaded_frame_gen;
     int has_storage_usage;
     int is_depth;
     int has_stencil;
@@ -4380,6 +4384,34 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
     c->cmd_bind_desc_sets(cb, bind_point, c->empty_layout, set, 1, &ds, 0, NULL);
 }
 
+static uint64_t vk_hash_host_pixels(const uint8_t *p, uint32_t w, uint32_t h, uint32_t bpp,
+                                    uint32_t src_stride, uint64_t max_size) {
+    uint64_t hash = 14695981039346656037ull;
+    uint32_t row_bytes = w * bpp;
+    uint32_t copy_w = row_bytes < src_stride ? row_bytes : src_stride;
+    uint64_t total = (uint64_t)copy_w * (uint64_t)h;
+    uint32_t step = (total > 65536u) ? 64u : 8u;
+    for (uint32_t y = 0; y < h; ++y) {
+        uint64_t row_off = (uint64_t)y * src_stride;
+        if (max_size && row_off + copy_w > max_size) break;
+        const uint8_t *row = p + row_off;
+        uint32_t x = 0;
+        for (; x + 8u <= copy_w; x += step) {
+            uint64_t v;
+            memcpy(&v, row + x, 8);
+            hash ^= v;
+            hash *= 1099511628211ull;
+        }
+        if (step > 8u && copy_w >= 8u) {
+            uint64_t tail;
+            memcpy(&tail, row + copy_w - 8u, 8);
+            hash ^= tail;
+            hash *= 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
 static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuContext *gctx, VkCommandBuffer cb,
                                              const void *cmd, size_t len, const VkGpuTexture *skip_rt) {
     if (!c || !gctx || !cb || !cmd || !c->map_mem || !c->unmap_mem || !c->cmd_barrier || !c->cmd_copy_buf_to_img)
@@ -4446,40 +4478,66 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
                     if (!tex->rt_initialized && tex->host_pixels && tex->readback_buf && tex->readback_mem &&
                         tex->width > 0 && tex->height > 0) {
                         uint32_t bpp = tex->bpp ? tex->bpp : 4u;
-                        uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
-                        void *mapped = NULL;
-                        if (c->map_mem(c->device, tex->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
-                            uint32_t dst_stride = tex->width * bpp;
-                            uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
-                            uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
-                            for (uint32_t y = 0; y < tex->height; ++y) {
-                                uint64_t src_off = (uint64_t)y * src_stride;
-                                if (tex->host_pixels_size && src_off + copy_w > tex->host_pixels_size) break;
-                                memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
-                                       tex->host_pixels + src_off, copy_w);
+                        uint32_t dst_stride = tex->width * bpp;
+                        uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
+                        uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
+                        int need_upload = 1;
+                        uint64_t cur_hash = 0;
+                        if (tex->has_uploaded && c->frame_gen && tex->uploaded_frame_gen == c->frame_gen) {
+                            need_upload = 0;
+                        } else {
+                            cur_hash = vk_hash_host_pixels(tex->host_pixels, tex->width, tex->height,
+                                                           bpp, src_stride, tex->host_pixels_size);
+                            if (tex->has_uploaded && cur_hash == tex->uploaded_hash) {
+                                tex->uploaded_frame_gen = c->frame_gen;
+                                need_upload = 0;
                             }
-                            c->unmap_mem(c->device, tex->readback_mem);
-                            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                            VkBufferImageCopy bic = {
-                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .imageExtent = {tex->width, tex->height, 1},
-                            };
-                            c->cmd_copy_buf_to_img(cb, tex->readback_buf, tex->img,
-                                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                            vk_transition_image(c, cb, tex, target_layout);
-                            if (g_vk_trace >= 3) {
-                                fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u\n",
-                                        bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp);
-                                fflush(stderr);
-                            }
-                            if (g_vk_trace >= 2 && tex->width == 256 && tex->height == 1) {
-                                const uint16_t *h = (const uint16_t *)tex->host_pixels;
-                                fprintf(stderr, "[vk-ios-256x1] handle=%u fmt=%u bpp=%u h[0..7]=%04x %04x %04x %04x | %04x %04x %04x %04x h[512..515]=%04x %04x %04x %04x\n",
-                                        bs.handle, tex->pixel_format, bpp,
-                                        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-                                        h[512], h[513], h[514], h[515]);
-                            }
+                        }
+                        if (!need_upload) {
+                            if (tex->cur_layout != target_layout)
+                                vk_transition_image(c, cb, tex, target_layout);
                             synced_handles[synced_n++] = bs.handle;
+                        } else {
+                            uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
+                            void *mapped = NULL;
+                            if (c->map_mem(c->device, tex->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                                if (src_stride == dst_stride &&
+                                    (!tex->host_pixels_size || up_bytes <= tex->host_pixels_size)) {
+                                    memcpy(mapped, tex->host_pixels, (size_t)up_bytes);
+                                } else {
+                                    for (uint32_t y = 0; y < tex->height; ++y) {
+                                        uint64_t src_off = (uint64_t)y * src_stride;
+                                        if (tex->host_pixels_size && src_off + copy_w > tex->host_pixels_size) break;
+                                        memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
+                                               tex->host_pixels + src_off, copy_w);
+                                    }
+                                }
+                                c->unmap_mem(c->device, tex->readback_mem);
+                                vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                                VkBufferImageCopy bic = {
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {tex->width, tex->height, 1},
+                                };
+                                c->cmd_copy_buf_to_img(cb, tex->readback_buf, tex->img,
+                                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                                vk_transition_image(c, cb, tex, target_layout);
+                                tex->uploaded_hash = cur_hash;
+                                tex->uploaded_frame_gen = c->frame_gen;
+                                tex->has_uploaded = 1;
+                                if (g_vk_trace >= 3) {
+                                    fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u\n",
+                                            bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp);
+                                    fflush(stderr);
+                                }
+                                if (g_vk_trace >= 2 && tex->width == 256 && tex->height == 1) {
+                                    const uint16_t *h = (const uint16_t *)tex->host_pixels;
+                                    fprintf(stderr, "[vk-ios-256x1] handle=%u fmt=%u bpp=%u h[0..7]=%04x %04x %04x %04x | %04x %04x %04x %04x h[512..515]=%04x %04x %04x %04x\n",
+                                            bs.handle, tex->pixel_format, bpp,
+                                            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+                                            h[512], h[513], h[514], h[515]);
+                                }
+                                synced_handles[synced_n++] = bs.handle;
+                            }
                         }
                     } else if (tex->cur_layout != target_layout) {
                         // Pitfall 6: Offscreen RT or storage image -> transition to required layout.
@@ -5614,7 +5672,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (cur_rt && cur_rt->img && cur_rt->sample_count > 1u) {
                     vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt) {
-                        if (!cur_resolve_rt->skip_readback && cur_resolve_rt->readback_buf && c->cmd_copy_img_to_buf) {
+                        if (cur_resolve_rt->host_pixels && !cur_resolve_rt->skip_readback &&
+                            cur_resolve_rt->readback_buf && c->cmd_copy_img_to_buf) {
                             vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             VkBufferImageCopy rbic = {
                                 .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -5632,7 +5691,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         cur_resolve_rt->rt_initialized = 1;
                     }
-                } else if (cur_rt && cur_rt->img && !cur_rt->skip_readback && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
+                } else if (cur_rt && cur_rt->img &&
+                           ((cur_rt->host_pixels && !cur_rt->skip_readback) || g_vk_trace >= 2) &&
+                           cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
                     if (g_vk_trace >= 2 && cur_natt > 1u && cur_rts[1] && cur_rts[1]->img && cur_rts[1]->readback_buf) {
                         vk_transition_image(c, cb, cur_rts[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                         VkBufferImageCopy bic1 = {
@@ -6857,6 +6918,7 @@ int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_
         return 0;
     }
     tex->skip_readback = 1;
+    c->frame_gen++;
     uint32_t slot = c->ahb_slot;
     c->ahb_slot ^= 1u;
 
