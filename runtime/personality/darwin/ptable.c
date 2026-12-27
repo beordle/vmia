@@ -945,6 +945,32 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
     return result;
 }
 
+int kernel_ptable_darwin_get_entitlements(KernelProcessTable *table, int32_t pid, KernelDarwinEntitlements *out) {
+    if (!table || !out || pid <= 0) return -LINUX_EINVAL;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        copy_entitlements(out, entitlements_of(records, process));
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_darwin_restore_entitlements(KernelProcessTable *table, int32_t pid, const KernelDarwinEntitlements *in) {
+    if (!table || !in || pid <= 0) return;
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    if (process) {
+        (void)kernel_ptable_darwin_record(records, process);
+        copy_entitlements(entitlements_of(records, process), in);
+    }
+    unlock(table);
+}
+
 int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path) {
     if (!table || !(table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) return -LINUX_EOPNOTSUPP;
     if (!kernel_ptable_darwin_sandbox_schema(table)) return 0;

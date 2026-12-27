@@ -4251,7 +4251,6 @@ static void start_restored_threads(WorkerProcess *self) {
     // The process, then its first thread here, which is not the process's own when that one ended.
     kernel_ptable_set_host(processes(), self->process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), self->main_thread.task.tid, getpid(), gettid());
-    receive_signals(&self->process);
     if (kernel_ptable_needs_child_receiver(processes(), self->process.pid) &&
         linux_signals_watch_children(&self->process))
         fail("cannot watch the restored worker's children");
@@ -4263,6 +4262,7 @@ static void start_restored_threads(WorkerProcess *self) {
     }
     free(self->restoring.threads);
     self->restoring.threads = NULL;
+    receive_signals(&self->process);
 }
 
 #if !defined(__aarch64__)

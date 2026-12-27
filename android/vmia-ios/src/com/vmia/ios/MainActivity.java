@@ -128,6 +128,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Button snapBtn = makeHudButton("Snap", v -> takeSnapshot());
         snapBtn.setOnLongClickListener(v -> {
             File snap = new File(baseDir, "ios_home.snap");
+            new File(baseDir, "ios_home.rgba").delete();
             if (snap.exists() && snap.delete()) {
                 setStatus("Deleted ios_home.snap (next Start = cold boot)");
             } else {
@@ -248,15 +249,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         new File(rootfs, "private/var/mobile/Library/Logs/sfb.log").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_tap.txt").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_stop.txt").delete();
-        new File(vmiaHome, "display.rgba").delete();
+        File snapFile = new File(baseDir, "ios_home.snap");
+        boolean useRestore = snapFile.exists() && snapFile.length() > 0;
+        File displayRgba = new File(vmiaHome, "display.rgba");
+        File savedRgba = new File(baseDir, "ios_home.rgba");
+        if (useRestore && savedRgba.exists() && savedRgba.length() > 0) {
+            copyFileQuiet(savedRgba, displayRgba);
+        } else {
+            displayRgba.delete();
+        }
         shmMap = null;
         shmPixels = null;
         shmMapW = 0;
         shmMapH = 0;
         lastShmSeq = 0;
-
-        File snapFile = new File(baseDir, "ios_home.snap");
-        boolean useRestore = snapFile.exists() && snapFile.length() > 0;
 
         List<String> cmd = new ArrayList<>();
         cmd.add(vmiaBin);
@@ -368,6 +374,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 int rc = p.waitFor();
                 long dt = (System.currentTimeMillis() - t0) / 1000L;
                 if (rc == 0 && snapFile.exists()) {
+                    File displayRgba = new File(vmiaHome, "display.rgba");
+                    if (displayRgba.exists() && displayRgba.length() > 0) {
+                        copyFileQuiet(displayRgba, new File(baseDir, "ios_home.rgba"));
+                    }
                     long mb = snapFile.length() / (1024L * 1024L);
                     setStatus("Snapshot saved: " + mb + " MB in " + dt + "s");
                 } else {
@@ -377,6 +387,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 setStatus("Snapshot error: " + ex.getMessage());
             }
         }, "vmia-snap").start();
+    }
+
+    private static void copyFileQuiet(File src, File dst) {
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(src);
+             FileOutputStream fos = new FileOutputStream(dst)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+        } catch (Exception ignored) {
+        }
     }
 
     private void pumpLogs(Process proc, File logFile) {

@@ -614,6 +614,9 @@ static void shadow_resume(LinuxGuestThread *thread) {
         st->start_pc = pc;
     }
     lock_engine();
+    if (!st->space->darwin_syscalls && thread->task && thread->task->process &&
+        kernel_darwin_active(thread->task->process))
+        follow_program(st->space, 1);
     if (engine.gdb_first_stop) {
         engine.gdb_first_stop = 0;
         aarch64_shadow_gdb_stop_locked(st->space->shadow, &st->arch, &pc, SIGTRAP, 0, thread->task);
@@ -632,7 +635,12 @@ static void shadow_enter(LinuxGuestThread *thread, GuestContext *regs) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *st = shadow_of(thread);
-    follow_program(st->space, kernel_darwin_active(thread->task->process));
+    int darwin = kernel_darwin_active(thread->task->process);
+    if (darwin && !st->space->darwin_syscalls) {
+        lock_engine();
+        if (!st->space->darwin_syscalls) follow_program(st->space, 1);
+        unlock_engine();
+    }
     int err = aarch64_shadow_thread_restore(&st->arch, record, size, thread->guest_fs, &st->start_pc);
     return err ? -LINUX_EINVAL : 0;
 }
@@ -723,9 +731,12 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
 void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
     ShadowThread *st = shadow_of(thread);
     if (!st || !regs) return;
-    if (thread->task && thread->task->process &&
-        kernel_process_personality(thread->task->process) == KERNEL_PERSONALITY_DARWIN)
-        follow_program(st->space, 1);
+    if (!st->space->darwin_syscalls && thread->task && thread->task->process &&
+        kernel_process_personality(thread->task->process) == KERNEL_PERSONALITY_DARWIN) {
+        lock_engine();
+        if (!st->space->darwin_syscalls) follow_program(st->space, 1);
+        unlock_engine();
+    }
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
     st->arch.tls = tls;

@@ -2864,6 +2864,12 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     if (restore->required_pid && pid != restore->required_pid)
         return FAIL(restore, -LINUX_EINVAL, "the instance reserved a different guest process ID");
     process->pid = pid;
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table && table->self != pid) {
+        if (restore->memory && restore->memory->memory && restore->memory->memory->objects)
+            kernel_objects_rename_holder(restore->memory->memory->objects, table->self, pid);
+        table->self = pid;
+    }
     process->vdso_sigreturn = snapshot_get_u64(in);
     for (int signal = 0; signal < 64; ++signal) {
         LinuxSigAction *action = &process->actions[signal];
@@ -3914,7 +3920,7 @@ static const struct {
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
     {SNAPSHOT_LAZY_TOC, 1, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
-    {SNAPSHOT_PERSONALITY_PROCESS, 5, "personality process", restore_personality_process},
+    {SNAPSHOT_PERSONALITY_PROCESS, 6, "personality process", restore_personality_process},
     {SNAPSHOT_CHANNELS, 2, "channels", restore_channels},
     {SNAPSHOT_PERSONALITY_OBJECTS, 1, "personality objects", restore_personality_objects},
 };

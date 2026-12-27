@@ -292,6 +292,7 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
     state->iokit_port_head = 0;
     state->task_port_head = 0;
     state->active_channel_count = 0;
+    state->notify_watch_count = 0;
     memset(state->ready_ports, 0, sizeof(state->ready_ports));
     memset(state->armed_timers, 0, sizeof(state->armed_timers));
     state->ready_port_count = 0;
@@ -307,6 +308,12 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
             darwin_port_link_name(state, port);
             darwin_port_link_channel(state, port);
             darwin_bind_channel_owner(state, port);
+            if (port->channel_owner || port->dead_name_notify || port->send_possible_notify ||
+                port->send_possible_armed || port->no_senders_notify)
+                darwin_track_channel_port(state, port);
+            if (port->dead_name_notify || port->send_possible_notify || port->send_possible_armed ||
+                port->no_senders_notify)
+                ++state->notify_watch_count;
             if (port->members) darwin_port_link_set(state, port);
             uint16_t *head = darwin_port_kind_head(state, port->kind);
             if (head) {

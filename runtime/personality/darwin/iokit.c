@@ -2549,8 +2549,11 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
         request.selector == VMIA_GPU_OP_UPLOAD_TEXTURE ||
         request.selector == VMIA_GPU_OP_READ_TEXTURE)
         kernel_gpu_flush(&state->gpu);
-    int need_gpu_lock = state->gpu_lock_ready && request.selector != VMIA_GPU_OP_WAIT_FENCE;
+    int need_gpu_lock = state->gpu_lock_ready &&
+                        (request.selector != VMIA_GPU_OP_WAIT_FENCE || state->gpu.restored_pending);
     if (need_gpu_lock) kernel_mutex_lock(&state->gpu_lock);
+    if (state->gpu.restored_pending)
+        (void)kernel_gpu_ensure_restored(&state->gpu, darwin ? darwin->gpu_backend : NULL, &rops);
     int err = kernel_gpu_dispatch(&state->gpu, request.selector,
                                   &rops,
                                   in_scalars, request.scalar_count,

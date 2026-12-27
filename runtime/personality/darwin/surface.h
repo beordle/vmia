@@ -26,4 +26,10 @@ int kernel_darwin_surface_present_object(struct KernelTask *task, KernelObjectId
 int kernel_darwin_surface_present_object_for_window(struct KernelTask *task, KernelObjectId object, uint32_t window_id);
 int kernel_darwin_surface_present_dirty(struct KernelTask *task, uint32_t window_id);
 
+struct SnapshotWriter;
+struct SnapshotReader;
+struct KernelProcess;
+void kernel_darwin_surfaces_snapshot_save(struct SnapshotWriter *out, const DarwinAbiState *state);
+int kernel_darwin_surfaces_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process);
+
 #endif
