@@ -824,9 +824,10 @@ int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, u
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size) {
     if (!table) return -LINUX_EOPNOTSUPP;
     KernelPidTable *records = table->records;
-    if (!kernel_ptable_darwin_sandbox_schema(table)) return 0;
     int permissive = 0;
-    if (!bytes || size > DARWIN_SANDBOX_PROFILE_MAX) {
+    if (!kernel_ptable_darwin_sandbox_schema(table)) {
+        permissive = 1;
+    } else if (!bytes || size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (!(records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)) return -LINUX_E2BIG;
         permissive = 1;
     } else {
@@ -1288,9 +1289,10 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             (!strcmp(area(records)->entitlements[at].identity, "com.apple.opendirectoryd") ||
              !strcmp(records->programs[at].exe, "/usr/libexec/opendirectoryd"))) {
             result = 1;
-        } else if (!state->sandbox && state->sandbox_permissive && (!operation || mount_path)) {
-            // An unsupported profile is still present. Its path restrictions are unknown.
-            result = operation ? -LINUX_ENOSYS : 1;
+        } else if (!state->sandbox && state->sandbox_permissive) {
+            // Permissive sandbox (--unsandboxed / host without builtin profiles):
+            // report sandboxed for NULL-op queries, allow operations.
+            result = operation ? 0 : 1;
         } else {
             const KernelDarwinSandboxPolicy *policy = state->sandbox
                 ? &area(records)->sandbox_policies[state->sandbox - 1] : NULL;

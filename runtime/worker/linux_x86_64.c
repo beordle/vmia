@@ -857,7 +857,10 @@ static void linux_mkdir_p(const char *path, mode_t mode) {
 // Auto-stage VMIACompositor.dylib & VMIAMetal.bundle beside the vmia binary into
 // spec->upper so Darwin GUI apps run with zero manual cp / DYLD_INSERT_LIBRARIES boilerplate.
 static int linux_stage_darwin_gui_plugins(const RunSpec *spec) {
-    if (!spec || !spec->gui || !spec->upper || !spec->upper[0]) return 0;
+    if (!spec || !spec->upper || !spec->upper[0]) return 0;
+    int want_gui = spec->gui != 0;
+    int want_metal = want_gui || debug_option("darwin-virtual-frame") != NULL || debug_option("darwin-gpu") != NULL;
+    if (!want_gui && !want_metal) return 0;
     char exe[PATH_MAX];
     ssize_t elen = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (elen <= 0) return 0;
@@ -868,7 +871,8 @@ static int linux_stage_darwin_gui_plugins(const RunSpec *spec) {
 
     int staged_comp = 0;
     char src[PATH_MAX], dst_dir[PATH_MAX], dst[PATH_MAX];
-    if (snprintf(src, sizeof(src), "%s/VMIACompositor.dylib", exe) < (int)sizeof(src) &&
+    if (want_gui &&
+        snprintf(src, sizeof(src), "%s/VMIACompositor.dylib", exe) < (int)sizeof(src) &&
         access(src, R_OK) == 0 &&
         snprintf(dst_dir, sizeof(dst_dir), "%s/run/vmia", spec->upper) < (int)sizeof(dst_dir) &&
         snprintf(dst, sizeof(dst), "%s/VMIACompositor.dylib", dst_dir) < (int)sizeof(dst)) {
@@ -878,7 +882,7 @@ static int linux_stage_darwin_gui_plugins(const RunSpec *spec) {
     }
 
     const char *gpu_opt = debug_option("darwin-gpu");
-    if ((!gpu_opt || strcmp(gpu_opt, "soft") != 0) &&
+    if (want_metal && (!gpu_opt || strcmp(gpu_opt, "soft") != 0) &&
         snprintf(src, sizeof(src), "%s/VMIAMetal.bundle/Contents/MacOS/VMIAMetal", exe) < (int)sizeof(src) &&
         access(src, R_OK) == 0 &&
         snprintf(dst_dir, sizeof(dst_dir), "%s/System/Library/Extensions/VMIAMetal.bundle/Contents/MacOS", spec->upper) < (int)sizeof(dst_dir) &&

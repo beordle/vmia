@@ -38,8 +38,8 @@ enum {
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
     EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4,
-    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10,
-    EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_FS = -9, EVFILT_USER = -10,
+    EVFILT_VM = -12, EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
     NOTE_SOCK_CONNRESET = 0x0001u, NOTE_SOCK_READCLOSED = 0x0002u, NOTE_SOCK_WRITECLOSED = 0x0004u,
     NOTE_SOCK_CONNECTED = 0x0800u, NOTE_SOCK_DISCONNECTED = 0x1000u,
     MEMORY_PRESSURE_NOTES = 7,
@@ -60,6 +60,13 @@ typedef struct DarwinWorkqueueWait {
     KernelThreadBlocker blocker;
     int woken;
 } DarwinWorkqueueWait;
+
+static uint64_t count_woken_idle_workers(const DarwinWorkqueue *queue) {
+    uint64_t woken = 0;
+    for (const DarwinWorkqueueWait *wait = queue->idle; wait; wait = wait->next)
+        if (wait->woken) ++woken;
+    return woken;
+}
 
 static int wake_idle_worker(DarwinWorkqueue *queue) {
     for (DarwinWorkqueueWait *wait = queue->idle; wait; wait = wait->next) {
@@ -574,10 +581,28 @@ static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
         }
     }
     if (has_fd_watch) {
-        int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll (head idle worker only)
+        int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll (timer_waiter only)
         if (earliest < 0 || poll_at < earliest) earliest = poll_at;
     }
     return earliest;
+}
+
+static void ensure_timer_waiter_deadline(KernelProcess *process, int64_t wanted_deadline) {
+    DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
+    if (wanted_deadline <= 0 || !queue->idle) return;
+    if (queue->timer_waiter) {
+        if (queue->timer_waiter_deadline > 0 && queue->timer_waiter_deadline <= wanted_deadline)
+            return;
+        if (!queue->timer_waiter->woken) {
+            queue->timer_waiter->woken = 1;
+            kernel_blocker_signal(&queue->timer_waiter->blocker, 0);
+        }
+        return;
+    }
+    if (!queue->idle->woken) {
+        queue->idle->woken = 1;
+        kernel_blocker_signal(&queue->idle->blocker, 0);
+    }
 }
 
 static int is_event_manager_event(const DarwinKevent *ev, uint64_t workloop) {
@@ -985,6 +1010,9 @@ static uint64_t total_pending_jobs(const DarwinWorkqueue *queue) {
 static void dispatch_pending_jobs(KernelTask *task, const DarwinHost *darwin) {
     DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;
     uint64_t need = total_pending_jobs(queue);
+    uint64_t already = count_woken_idle_workers(queue);
+    if (need <= already) return;
+    need -= already;
     while (need && wake_idle_worker(queue)) --need;
     while (need && queue->opened && darwin->thread_start && queue->workers < WORKQ_WORKERS_MAX) {
         uint32_t job = take_job(queue);
@@ -1025,13 +1053,27 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
                 frozen_out = 1;
                 break;
             }
-            int64_t deadline = next_timer_deadline(task->process, queue->idle == &wait);
+            int64_t deadline = -1;
+            if (!queue->timer_waiter || queue->timer_waiter == &wait) {
+                deadline = next_timer_deadline(task->process, 1);
+                if (deadline > 0) {
+                    // Never busy-spin on an already-expired timer whose workloop/manager is busy.
+                    int64_t min_dl = kernel_clock_monotonic_ns() + 1000000LL;
+                    if (deadline < min_dl) deadline = min_dl;
+                    queue->timer_waiter = &wait;
+                    queue->timer_waiter_deadline = deadline;
+                } else if (queue->timer_waiter == &wait) {
+                    queue->timer_waiter = NULL;
+                    queue->timer_waiter_deadline = -1;
+                }
+            }
             kernel_darwin_wait_unlock(task, darwin);
             // WORKQ_RETURN has no EINTR return. A pending signal would otherwise
             // send every idle worker around the ABI lock until another thread drains it.
             kernel_blocker_wait_control(&wait.blocker, deadline);
             kernel_darwin_wait_lock(task, darwin);
             wait.woken = 1;
+            if (queue->timer_waiter == &wait) queue->timer_waiter_deadline = -1;
             if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) || task->exiting) {
                 frozen_out = 1;
                 break;
@@ -1050,11 +1092,14 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         }
         *entry = wait.next;
         kernel_blocker_destroy(&wait.blocker);
-        // If we were the head idle worker (the only one polling timers/FDs) and another idle
-        // worker is now head, wake it so it recalculates its timer/FD deadline instead of
-        // sleeping indefinitely with deadline == -1.
-        if (queue->idle && next_timer_deadline(task->process, 1) > 0)
-            kernel_blocker_signal(&queue->idle->blocker, 0);
+        // If we were the sole timer/FD polling worker and another idle worker remains,
+        // hand off polling to it so timers/FDs are not orphaned with deadline == -1.
+        if (queue->timer_waiter == &wait) {
+            queue->timer_waiter = NULL;
+            queue->timer_waiter_deadline = -1;
+            if (queue->idle)
+                ensure_timer_waiter_deadline(task->process, next_timer_deadline(task->process, 1));
+        }
         if (frozen_out) return -LINUX_ERESTARTNOINTR;
     }
     thread->voucher = 0;
@@ -1220,7 +1265,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             (!task->process->files || !task->process->files->table ||
              !guest_fd_get(task->process->files->table, (int)event.ident)))
             return -LINUX_EBADF;
-    } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
+    } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS &&
+               event.filter != EVFILT_FS && event.filter != EVFILT_VM) {
         return -LINUX_EOPNOTSUPP;
     }
     DarwinWorkqueueEvent *found = event_hash_find(queue, workloop, event.filter, event.ident, event.udata);
@@ -1247,9 +1293,10 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             found->process_watch = (unsigned)watch;
         }
         if (event.filter == EVFILT_MEMORYSTATUS && !queue->memory_pressure_started) {
-            if (!darwin->memory_pressure_subscribe) return -LINUX_EOPNOTSUPP;
-            int error = darwin->memory_pressure_subscribe();
-            if (error) return error;
+            if (darwin->memory_pressure_subscribe) {
+                int error = darwin->memory_pressure_subscribe();
+                if (error) return error;
+            }
             queue->memory_pressure_started = 1;
         }
         const uint32_t user_notes = found->event.fflags;
@@ -1282,16 +1329,12 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         }
         refresh_fd_watch(task->process, found);
         if (!found->pending && found->enabled && queue->idle) {
-            for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
-                if (!w->woken) {
-                    kernel_blocker_signal(&w->blocker, 0);
-                    break;
-                }
-            }
+            ensure_timer_waiter_deadline(task->process, kernel_clock_monotonic_ns() + 20000000LL);
         }
         return 0;
     }
-    if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE) {
+    if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE ||
+        event.filter == EVFILT_FS || event.filter == EVFILT_VM) {
         return 0;
     }
     if (event.filter == EVFILT_MEMORYSTATUS) {
@@ -1306,12 +1349,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             arm_timer(found, darwin, &event);
             wq_sync_slot_bits(queue, found);
             if (!found->pending && found->timer_deadline_ns > 0 && queue->idle) {
-                for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
-                    if (!w->woken) {
-                        kernel_blocker_signal(&w->blocker, 0);
-                        break;
-                    }
-                }
+                ensure_timer_waiter_deadline(task->process, found->timer_deadline_ns);
             }
         }
         return 0;
@@ -1439,11 +1477,11 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
     for (;;) {
         DarwinWorkqueueEvent *event = pending_event(task);
         if (!event) {
-            if (next_timer_deadline(task->process, 1) > 0 && queue->idle) {
-                kernel_blocker_signal(&queue->idle->blocker, 0);
-            }
+            if (queue->idle)
+                ensure_timer_waiter_deadline(task->process, next_timer_deadline(task->process, 1));
             return 0;
         }
+        if (count_woken_idle_workers(queue) > 0) return 0;
         if (wake_idle_worker(queue)) return 0;
         if (queue->workers >= WORKQ_WORKERS_MAX) return 0;
         // Reserve this event and its workloop across spawn_worker's mmap/mprotect unlock.

@@ -38,6 +38,7 @@ typedef struct {
 DarwinTrustStore *darwin_trust_store_create(void);
 void darwin_trust_store_destroy(DarwinTrustStore *store);
 int darwin_trust_store_add_pem(DarwinTrustStore *store, const unsigned char *pem, size_t pem_len);
+int darwin_trust_store_add_der(DarwinTrustStore *store, const unsigned char *der, size_t der_len);
 int darwin_trust_store_has_roots(const DarwinTrustStore *store);
 
 void darwin_trust_evaluate(DarwinTrustStore *store,

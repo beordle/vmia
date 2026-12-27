@@ -80,7 +80,7 @@ static const size_t SHARED_META_BYTES = (size_t)3 << 30;
 static const size_t SHARED_CODE_BYTES = (size_t)3 << 30;
 
 enum {
-    PRIVATE_JIT_BYTES = 2u * 1024u * 1024u,
+    PRIVATE_JIT_BYTES = 8u * 1024u * 1024u,
 };
 
 static struct {

@@ -38,7 +38,7 @@
 // translations kept from before took the wrong side of such a condition
 // 20: AArch32's blocks are movable and found without their pc
 // 21: a Darwin guest's accesses at its own addresses (flavor bit 63; refactor/56-host-emit.md, section 7)
-#define IR_JIT_SHARE_DISK_VERSION 21u
+#define IR_JIT_SHARE_DISK_VERSION 22u
 
 enum {
     IR_JIT_SHARE_HOST_AARCH64 = 1u,

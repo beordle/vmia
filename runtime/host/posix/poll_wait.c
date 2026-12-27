@@ -1,5 +1,6 @@
 #include "poll_wait.h"
 #include "waiting_call.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -163,5 +164,10 @@ int host_posix_poll_wait(struct pollfd *entries, nfds_t count, KernelThreadBlock
         ready = wait_poll(entries, count, deadline);
     kernel_blocker_leave_interruptible();
     set_wake_callback(blocker, NULL, NULL, NULL);
+    // Clear any latched host kick (e.g. a blocked process-directed signal) so a caller that
+    // re-enters poll_wait without returning to user space does not spin on immediate -EINTR.
+    if (ready == -LINUX_EINTR && kernel_current && !kernel_signal_deliverable(kernel_current) &&
+        !atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
+        kernel_signal_recalc(kernel_current);
     return ready > 0 && !entries[0].revents;
 }

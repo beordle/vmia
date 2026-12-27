@@ -1064,6 +1064,7 @@ const uint8_t darwin_device_media_uuid[16] = {
     0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0x02, 0x56, 0x4d, 0x49, 0x41, 0x10,
 };
 static const char media_uuid_string[] = "00000000-0000-1000-8000-02564D494110";
+static const uint64_t stor_role_data = 0x40; // APFS_VOL_ROLE_DATA
 
 static const DarwinIOProperty darwin_dev_media_props[] = {
     {"IOClass", "AppleAPFSVolume", DARWIN_IO_PROPERTY_STRING, sizeof("AppleAPFSVolume") - 1},
@@ -1071,6 +1072,7 @@ static const DarwinIOProperty darwin_dev_media_props[] = {
     {"BSD Major", &stor_bsd_major, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_major)},
     {"BSD Minor", &stor_bsd_minor, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_minor)},
     {"BSD Unit", &stor_bsd_unit, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_unit)},
+    {"RoleValue", &stor_role_data, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_role_data)},
     {"Content", "41504653-0000-11AA-AA11-00306543ECAC", DARWIN_IO_PROPERTY_STRING, sizeof("41504653-0000-11AA-AA11-00306543ECAC") - 1},
     {"Content Hint", "41504653-0000-11AA-AA11-00306543ECAC", DARWIN_IO_PROPERTY_STRING, sizeof("41504653-0000-11AA-AA11-00306543ECAC") - 1},
     {"FullName", "Macintosh HD", DARWIN_IO_PROPERTY_STRING, sizeof("Macintosh HD") - 1},

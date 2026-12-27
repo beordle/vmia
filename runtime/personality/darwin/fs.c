@@ -743,9 +743,10 @@ static int darwin_is_data_volume_path(const char *path) {
 
 static const char *darwin_apfs_device_name(const char *mounted_on, char out[32]) {
     if (!mounted_on || !strcmp(mounted_on, "/")) return "/dev/disk1s1";
+    if (!strcmp(mounted_on, "/System/Volumes/Data")) return "/dev/disk1s2";
     uint32_t h = 2166136261u;
     for (const char *s = mounted_on; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
-    uint32_t slice = 2u + (h % 240u);
+    uint32_t slice = 3u + (h % 240u);
     static const char prefix[] = "/dev/disk1s";
     memcpy(out, prefix, sizeof(prefix) - 1);
     char *p = out + sizeof(prefix) - 1;
