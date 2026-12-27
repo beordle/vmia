@@ -165,7 +165,7 @@ const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
 // infinities, subnormals, overflow, underflow, a zero divisor). FMULX differs from FMUL only for
 // an infinity times a zero, which the guard rules out. The maximum and minimum of numbers neither
 // round nor raise a flag when FZ is clear (no input is flushed): they need no FPSR.IXC.
-enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPSR_IXC = 0x10u };
+enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPCR_FZ16 = 1u << 19, FPCR_AHP = 1u << 26, FPSR_IXC = 0x10u };
 
 // The scalar floating point a back end may run itself (Arm ARM, "Floating-point data-processing
 // (1 source)", "(2 source)", "(3 source)", "Conversion between floating-point and integer"), single
@@ -181,10 +181,38 @@ enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPSR_IXC = 0x10u };
 // conversions, an inexact: only FZ must be clear (a flushed operand is another value, and IDC).
 // FRINTX is FRINTI with the inexact raised: FPSR.IXC must be set already. A back end's own guard
 // sends NaNs, and results that raise another flag, to the helper.
-static int scalar_fp_call(uint32_t insn, IrSimdCall *out) {
+static int scalar_fp_call(uint32_t insn, unsigned features, IrSimdCall *out) {
     enum { FPCR_ROUNDS = 0x00c00000u }; // RMode
     unsigned ftype = (insn >> 22) & 3u, rm = (insn >> 16) & 31u, rn = (insn >> 5) & 31u, rd = insn & 31u;
-    if (ftype > 1u) return 0; // half precision: not in the model
+    if (ftype == 3u) { // half precision (FP16)
+        if ((insn & 0xff207c00u) == 0x1e204000u) { // FCVT Sd/Dd, Hn (1 source, opc 4=S, 5=D; baseline ARMv8.0)
+            unsigned opcode = (insn >> 15) & 0x3fu;
+            if (opcode == 4u || opcode == 5u) {
+                *out = (IrSimdCall){.op = IR_SIMD_FP16,
+                                    .dst = AARCH64_SLOT_VREG(rd),
+                                    .lhs = AARCH64_SLOT_VREG(rd),
+                                    .src = AARCH64_SLOT_VREG(rn),
+                                    .control = AARCH64_SLOT_FPCR,
+                                    .mask = FPCR_DEFAULTS | FPCR_AHP | FPCR_FZ16,
+                                    .expected = 0,
+                                    .sha_kind = opcode == 5u ? IR_F16_SCALAR_TO_F64 : IR_F16_SCALAR_TO_F32};
+                return 1;
+            }
+        } else if ((features & AARCH64_FEATURE_FP16) && (insn & 0xff20fc07u) == 0x1e202000u) { // FCMP/FCMPE Hn, Hm | #0.0
+            *out = (IrSimdCall){.op = IR_SIMD_FP16,
+                                .dst = AARCH64_SLOT_N,
+                                .lhs = AARCH64_SLOT_VREG(rn),
+                                .src = AARCH64_SLOT_VREG(rm),
+                                .rhs_zero = (uint8_t)((insn >> 3) & 1u),
+                                .control = AARCH64_SLOT_FPCR,
+                                .mask = FPCR_AHP | FPCR_FZ16,
+                                .expected = 0,
+                                .sha_kind = IR_F16_SCALAR_CMP};
+            return 1;
+        }
+        return 0;
+    }
+    if (ftype > 1u) return 0;
     IrSimdCall v = {.dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn), .src = AARCH64_SLOT_VREG(rm),
                     .control = AARCH64_SLOT_FPCR, .mask = FPCR_DEFAULTS, .expected = 0,
                     .scalar = 1, .zero_rest = 1, .lane64 = (uint8_t)ftype};
@@ -273,13 +301,20 @@ static int scalar_fp_call(uint32_t insn, IrSimdCall *out) {
 }
 
 int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
-    (void)b;
     (void)c;
-    if (id == AARCH64_HELPER_FP_OP) return scalar_fp_call((uint32_t)a, out);
+    if (id == AARCH64_HELPER_FP_OP) return scalar_fp_call((uint32_t)a, (unsigned)b, out);
     if (id != AARCH64_HELPER_SIMD_OP) return 0;
     uint32_t insn = (uint32_t)a;
     unsigned q = (insn >> 30) & 1u, u = (insn >> 29) & 1u, hi = (insn >> 23) & 1u, sz = (insn >> 22) & 1u;
     unsigned rm = (insn >> 16) & 31u, rn = (insn >> 5) & 31u, rd = insn & 31u;
+    // AES single-round instructions: AESE(4), AESD(5), AESMC(6), AESIMC(7). Exact, no guard.
+    if ((insn & 0xffffcc00u) == 0x4e284800u) {
+        unsigned op2 = (insn >> 12) & 3u;
+        static const uint8_t kinds[4] = {5u, 6u, 7u, 4u}; // AESE, AESD, AESMC, AESIMC
+        *out = (IrSimdCall){.op = IR_SIMD_AES, .dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rd),
+                            .src = AARCH64_SLOT_VREG(rn), .aes_kind = kinds[op2]};
+        return 1;
+    }
     // SHA256H, SHA256H2, SHA256SU1 ("Cryptographic three-register SHA", opcode 4..6) and SHA256SU0
     // ("Cryptographic two-register SHA", opcode 2): exact, no guard (IR_SIMD_SHA256, ir.h).
     if ((insn & 0xffe08c00u) == 0x5e000000u || (insn & 0xfffffc00u) == 0x5e282800u) {
@@ -345,6 +380,19 @@ int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCal
             v.truncate = 1;
             v.int_unsigned = (uint8_t)u;
             v.lhs = v.dst;
+        } else if (!u && !hi && !sz && (opcode == 0x16u || opcode == 0x17u)) {
+            // FCVTN/FCVTN2 (0x16): 4S -> 4H/8H; FCVTL/FCVTL2 (0x17): 4H/8H -> 4S
+            v.op = IR_SIMD_FP16;
+            v.lhs = v.dst;
+            v.mask = FPCR_DEFAULTS | FPCR_AHP | FPCR_FZ16;
+            v.half = 0;
+            if (opcode == 0x17u) {
+                v.sha_kind = q ? IR_F16_VEC_TO_F32_HI : IR_F16_VEC_TO_F32_LO;
+                rounds = 0;
+            } else {
+                v.sha_kind = q ? IR_F16_VEC_FROM_F32_HI : IR_F16_VEC_FROM_F32_LO;
+                rounds = 1;
+            }
         } else if (opcode == 0x18u || opcode == 0x19u) {
             // FRINTN (0x18), FRINTM (0x19), FRINTP (0x38), FRINTZ (0x39),
             // FRINTA (0x58), FRINTX (0x59), FRINTI (0x79)

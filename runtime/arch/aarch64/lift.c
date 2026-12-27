@@ -774,6 +774,33 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             }
             return 1;
         }
+        // Pairwise integer SMAXP/UMAXP(20), SMINP/UMINP(21), ADDP(23, U=0)
+        if (((opcode == 20 || opcode == 21) && size <= 2) || (opcode == 23 && !u && (size <= 2 || q))) {
+            unsigned bytes = q ? 16u : 8u;
+            unsigned esize = 1u << size;
+            unsigned lanes = bytes / esize;
+            unsigned half_lanes = lanes / 2u;
+            int8_t fe[16], fo[16];
+            uint8_t ae[16], ao[16];
+            for (unsigned i = 0; i < 16u; ++i) { fe[i] = -1; fo[i] = -1; ae[i] = 0; ao[i] = 0; }
+            for (unsigned k = 0; k < lanes; ++k) {
+                int8_t src = k >= half_lanes ? 1 : 0;
+                unsigned idx = (k % half_lanes) * 2u;
+                for (unsigned j = 0; j < esize; ++j) {
+                    fe[k * esize + j] = src;
+                    ae[k * esize + j] = (uint8_t)(idx * esize + j);
+                    fo[k * esize + j] = src;
+                    ao[k * esize + j] = (uint8_t)((idx + 1u) * esize + j);
+                }
+            }
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue even = permute_bytes(b, vn, vm, fe, ae);
+            IrValue odd = permute_bytes(b, vn, vm, fo, ao);
+            IrOpcode vop = opcode == 23 ? IR_VADD : (opcode == 20 ? (u ? IR_VMAXU : IR_VMAXS) : (u ? IR_VMINU : IR_VMINS));
+            put_vreg_q(b, rd, q, ir_vec(b, vop, size, even, odd));
+            return 1;
+        }
     }
 
     // 3. Three-different widening: S/U MULL(12), MLAL(8), MLSL(10) (+ *2) via native Wasm SIMD128 extmul;

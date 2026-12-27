@@ -44,6 +44,7 @@ enum {
     X64_FEAT_AVX2   = 1u << 6,
     X64_FEAT_SHA    = 1u << 7,
     X64_FEAT_FMA    = 1u << 8,
+    X64_FEAT_F16C   = 1u << 9,
 };
 
 static uint32_t g_x64_host_feats;
@@ -74,6 +75,7 @@ static uint32_t x64_host_features(void) {
             __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
             if ((xcr0_lo & 6u) == 6u) {
                 if (ecx & (1u << 12)) f |= X64_FEAT_FMA;
+                if (ecx & (1u << 29)) f |= X64_FEAT_F16C;
                 eax = 7u;
                 ecx = 0u;
                 __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
@@ -2729,11 +2731,22 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
     }
 
     if (sc.op == IR_SIMD_AES) {
-        if (!(feats & X64_FEAT_AES) || sc.aes_kind > 4u) return 0;
+        if (!(feats & X64_FEAT_AES) || sc.aes_kind > 7u) return 0;
         static const uint8_t aes_ops[5] = {0xdcu, 0xddu, 0xdeu, 0xdfu, 0xdbu};
         if (sc.aes_kind == 4u) {
             emit_x64_simd_load_q(st, b, 1, sc.src);
             x64_sse_0f38(b, 0xdbu, 0, 1);
+        } else if (sc.aes_kind == 5u || sc.aes_kind == 6u) { // ARM64 AESE / AESD
+            emit_x64_simd_load_q(st, b, 0, sc.dst);
+            emit_x64_simd_load_q(st, b, 1, sc.src);
+            x64_sse_pbin(b, 0xefu, 0, 1); // pxor xmm0, xmm1
+            x64_sse_pbin(b, 0xefu, 1, 1); // zero round key
+            x64_sse_0f38(b, sc.aes_kind == 5u ? 0xddu : 0xdfu, 0, 1); // aesenclast / aesdeclast
+        } else if (sc.aes_kind == 7u) { // ARM64 AESMC: AESENC(AESDECLAST(src, 0), 0) = MixColumns(src)
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            x64_sse_pbin(b, 0xefu, 1, 1);
+            x64_sse_0f38(b, 0xdfu, 0, 1);
+            x64_sse_0f38(b, 0xdcu, 0, 1);
         } else {
             emit_x64_simd_load_q(st, b, 0, sc.dst);
             emit_x64_simd_load_q(st, b, 1, sc.src);
@@ -2744,6 +2757,103 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
             x64_mov_ri32(b, X64_RAX, 0);
             emit_store_val_st(st, X64_RAX, op_idx);
         }
+        return 1;
+    }
+
+    if (sc.op == IR_SIMD_FP16) {
+        if (!(feats & X64_FEAT_F16C) || sc.sha_kind > IR_F16_SCALAR_CMP ||
+            has_partial_vpin_overlap(st, sc.lhs, 16u) ||
+            (sc.sha_kind == IR_F16_SCALAR_CMP && has_any_vpin_overlap(st, sc.dst, 16u)) ||
+            (sc.mask && has_any_vpin_overlap(st, sc.control, 4u)) ||
+            (sc.mask2 && has_any_vpin_overlap(st, sc.control2, 4u)))
+            return 0;
+        X64Fixup slow[4];
+        unsigned nslow = 0;
+        if (sc.mask) x64_control_check(st, b, sc.control, sc.mask, sc.expected, slow, &nslow);
+        if (sc.mask2) x64_control_check(st, b, sc.control2, sc.mask2, sc.expected2, slow, &nslow);
+        if (sc.sha_kind == IR_F16_SCALAR_CMP) {
+            emit_x64_simd_load_q(st, b, 0, sc.lhs);
+            x64_vcvtph2ps(b, 0, 0);
+            if (sc.rhs_zero) {
+                x64_sse_pbin(b, 0xefu, 1, 1);
+            } else {
+                emit_x64_simd_load_q(st, b, 1, sc.src);
+                x64_vcvtph2ps(b, 1, 1);
+            }
+            x64_mov_ri32(b, X64_RAX, 0);
+            x64_mov_ri32(b, X64_RCX, 0);
+            x64_mov_ri32(b, X64_RDX, 0);
+            x64_ucomi(b, 0, 0, 1);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_P); // NaN -> helper
+            x64_setcc(b, X64_B, X64_RAX);  // N = lt
+            x64_setcc(b, X64_E, X64_RCX);  // Z = eq
+            x64_setcc(b, X64_AE, X64_RDX); // C = !lt
+            x64_store_disp(b, 2, RX_STATE, (int32_t)sc.dst, X64_RAX);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 4u), X64_RCX);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 8u), X64_RDX);
+            x64_mov_ri32(b, X64_RAX, 0);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 12u), X64_RAX);
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        if (sc.sha_kind == IR_F16_SCALAR_TO_F32 || sc.sha_kind == IR_F16_SCALAR_TO_F64) {
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            x64_vcvtph2ps(b, 2, 0);
+            x64_ucomi(b, 0, 2, 2);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_P); // NaN -> helper
+            if (sc.sha_kind == IR_F16_SCALAR_TO_F64) {
+                x64_cvtss2sd(b, 2, 2);
+                x64_movq_rr(b, 2, 2);
+                emit_x64_simd_store_q(st, b, sc.dst, 2);
+            } else {
+                x64_sse_pbin(b, 0xefu, 3, 3);
+                x64_sse_bin(b, 0, 0x10u, 3, 2); // movss xmm3, xmm2: lane 0 alone
+                emit_x64_simd_store_q(st, b, sc.dst, 3);
+            }
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        if (sc.sha_kind == IR_F16_VEC_TO_F32_LO || sc.sha_kind == IR_F16_VEC_TO_F32_HI) {
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            if (sc.sha_kind == IR_F16_VEC_TO_F32_HI) x64_psrldq(b, 0, 8u);
+            x64_vcvtph2ps(b, 2, 0);
+            x64_movdqa_rr(b, 3, 2);
+            x64_cmpp(b, 0, 3, 2, 7u); // CMPORDPS: all 1s iff non-NaN
+            x64_movmskp(b, 0, X64_RAX, 3);
+            x64_cmp_ri(b, 0, X64_RAX, 15);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+            emit_x64_simd_store_q(st, b, sc.dst, 2);
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        // IR_F16_VEC_FROM_F32_LO / HI (FCVTN / FCVTN2): allow +-0.0 or normal strictly in FP16 normal range
+        // [2^-14, 65504.0), i.e. abs_bits == 0 or 0x38800000 <= abs_bits < 0x477fe000.
+        emit_x64_simd_load_q(st, b, 0, sc.src);
+        x64_movdqa_rr(b, 1, 0);
+        x64_pshift_imm(b, 0, 6, 1, 1); // pslld 1
+        x64_pshift_imm(b, 0, 2, 1, 1); // psrld 1 -> abs_bits (non-negative int32)
+        x64_movdqa_rr(b, 3, 1);
+        x64_sse_pbin(b, 0xefu, 4, 4); // zero
+        x64_sse_pbin(b, 0x76u, 3, 4); // pcmpeqd: abs_bits == 0
+        x64_movdqa_rr(b, 2, 1);
+        x64_bcast(b, 0, 4, UINT64_C(0x387fffff387fffff));
+        x64_sse_pbin(b, 0x66u, 2, 4); // pcmpgtd: abs_bits >= 0x38800000
+        x64_bcast(b, 0, 4, UINT64_C(0x477fe000477fe000));
+        x64_sse_pbin(b, 0x66u, 4, 1); // pcmpgtd: 0x477fe000 > abs_bits
+        x64_sse_pbin(b, 0xdbu, 2, 4); // in_range
+        x64_sse_pbin(b, 0xebu, 3, 2); // zero || in_range
+        x64_movmskp(b, 0, X64_RAX, 3);
+        x64_cmp_ri(b, 0, X64_RAX, 15);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+        x64_vcvtps2ph(b, 2, 0, 0u); // round to nearest even, high 64 bits zeroed
+        if (sc.sha_kind == IR_F16_VEC_FROM_F32_HI) {
+            emit_x64_simd_load_q(st, b, 3, sc.dst);
+            x64_sse_pbin(b, 0x6cu, 3, 2); // punpcklqdq: keep low 64 of dst, place 4H in high 64
+            emit_x64_simd_store_q(st, b, sc.dst, 3);
+        } else {
+            emit_x64_simd_store_q(st, b, sc.dst, 2);
+        }
+        emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
         return 1;
     }
 
