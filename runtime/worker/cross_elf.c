@@ -491,7 +491,7 @@ CrossThread *cross_thread_new(const CrossGuest *guest, CrossSpace *space, const 
     t->memory = space->memory;
     t->space = space;
     t->model = model;
-    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 15) != 0) {
+    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 16) != 0) {
         aligned_free(t);
         return NULL;
     }
@@ -607,7 +607,7 @@ _Noreturn void cross_thread_run(CrossThread *t, KernelTask *task, const CrossRun
         GuestSyscall call = {.regs = regs, .abi = t->guest->abi->machine == GUEST_AARCH32 ? GUEST_AARCH32 : 0};
         kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         const KernelTask *first = task->process->tasks;
-        uint64_t budget = first && first->next_task ? 256u : 1024u; // others wait for the lock
+        uint64_t budget = first && first->next_task ? 2048u : 4095u; // others wait for the lock
         int error = cross_thread_run_slice(t, budget, &ex, &call.number, call.args, &fault);
         kernel_lock_release(task);
         if (host->ran) host->ran(context);

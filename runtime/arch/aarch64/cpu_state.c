@@ -392,7 +392,7 @@ const IrGuest aarch64_ir_guest = {
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
     .simd_call = aarch64_simd_call,
-    .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30), AARCH64_SLOT_SP},
+    .pinned_offsets = {AARCH64_SLOT_SP, AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30)},
     .pinned_count = 4,
     .vpinned_offsets = {AARCH64_SLOT_VREG(0), AARCH64_SLOT_VREG(1), AARCH64_SLOT_VREG(2), AARCH64_SLOT_VREG(3),
                         AARCH64_SLOT_VREG(4), AARCH64_SLOT_VREG(5), AARCH64_SLOT_VREG(6), AARCH64_SLOT_VREG(7)},

@@ -1086,8 +1086,10 @@ static int run_lockstep(const char *elf_path, uint64_t *out_blocks, char *out_ms
 // Test Self-Modifying Code (SMC) invalidation + exact IR_EXIT_FAULT parity
 static int test_smc_and_fault(void) {
     GuestImage img = {0};
-    img.mem = (uint8_t *)calloc(1, 65536);
-    img.size = 65536;
+    size_t img_size = (size_t)1u << (IR_JIT_CHAIN_BITS + 3);
+    if (img_size < 65536u) img_size = 65536u;
+    img.mem = (uint8_t *)calloc(1, img_size);
+    img.size = img_size;
     uint64_t code_pc = 0x1000;
     uint64_t fault_pc = 0x2000;
 

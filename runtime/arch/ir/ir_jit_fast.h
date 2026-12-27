@@ -26,13 +26,13 @@ enum {
     IR_JIT_ENV_MAX_SPAN = 256,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
-    IR_JIT_CHAIN_BITS = 12,
-    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 4096 entries
+    IR_JIT_CHAIN_BITS = 14,
+    IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 16384 entries
     IR_JIT_RAS_BITS = 5,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
     IR_JIT_LINK_BITS = 16,
     IR_JIT_LINK_SIZE = 1u << IR_JIT_LINK_BITS,     // 65536 slots, of which a page costs memory once used
-    IR_JIT_LINK_NOTES = 1u << 15,                  // links made before all are dropped at once
+    IR_JIT_LINK_NOTES = 1u << 17,                  // links made before all are dropped at once
 };
 
 // Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
@@ -185,6 +185,7 @@ typedef struct IrJitFastCtx {
     // Set by the host's SIGBUS handler for the access whose slow path runs next (IrBlock.direct):
     // the page is the guest's, what is behind it is gone (IR_FAULT_BUS). That slow path clears it.
     uint32_t host_bus;
+    const IrMemory *mem;                 // current IrMemory pointer when x86-64 pins GPRs in R12/R13
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {

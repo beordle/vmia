@@ -186,7 +186,7 @@ const IrGuest x86_ir_guest = {
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
     .simd_call = simd_call,
-    .pinned_offsets = {X86_SLOT_GPR(X86_RAX), X86_SLOT_GPR(X86_RCX), X86_SLOT_GPR(X86_RSP), X86_SLOT_GPR(X86_RDI)},
+    .pinned_offsets = {X86_SLOT_GPR(X86_RSP), X86_SLOT_GPR(X86_RAX), X86_SLOT_GPR(X86_RCX), X86_SLOT_GPR(X86_RDI)},
     .pinned_count = 4,
     .vpinned_offsets = {X86_SLOT_XMM(0),  X86_SLOT_XMM(1),  X86_SLOT_XMM(2),  X86_SLOT_XMM(3),
                         X86_SLOT_YMMH(0), X86_SLOT_YMMH(1), X86_SLOT_YMMH(2), X86_SLOT_YMMH(3)},
