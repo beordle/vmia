@@ -42,7 +42,8 @@ static void *linux_gui_pump(void *arg) {
         int ms = display_gui_dispatch(g->gui, &moved);
         pthread_mutex_unlock(&g->lock);
         if (moved) continue;
-        int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
+        int cap = (g->x11 || display_gui_wayland(g->gui)) ? 8 : 100;
+        int wait_ms = (ms >= 0 && ms < cap) ? ms : cap;
         if (wait_ms <= 0) wait_ms = 1;
         struct timespec ts = {.tv_sec = wait_ms / 1000, .tv_nsec = (long)(wait_ms % 1000) * 1000000L};
         nanosleep(&ts, NULL);

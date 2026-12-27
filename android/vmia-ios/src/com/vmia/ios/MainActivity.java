@@ -273,6 +273,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-4000-8000-000000000001",
             "HOME=/var/mobile",
             "CFFIXED_USER_HOME=/var/mobile",
+            "OS_ACTIVITY_MODE=disable",
+            "OS_ACTIVITY_DT_MODE=0",
         };
         for (String e : envs) {
             cmd.add("-e");
@@ -321,13 +323,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void pumpLogs(Process proc, File logFile) {
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-             FileOutputStream fos = new FileOutputStream(logFile, false)) {
+        final long MAX_LOG_BYTES = 4L * 1024L * 1024L;
+        long written = 0;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8), 32768);
+             java.io.BufferedOutputStream bos = new java.io.BufferedOutputStream(new FileOutputStream(logFile, false), 65536)) {
             String line;
+            long lastFlushMs = System.currentTimeMillis();
             while ((line = br.readLine()) != null) {
-                fos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                if (written < MAX_LOG_BYTES) {
+                    byte[] b = (line + "\n").getBytes(StandardCharsets.UTF_8);
+                    bos.write(b);
+                    written += b.length;
+                    long now = System.currentTimeMillis();
+                    if (now - lastFlushMs >= 1000L) {
+                        bos.flush();
+                        lastFlushMs = now;
+                    }
+                }
                 appendLog(line);
             }
+            bos.flush();
         } catch (Exception ignored) {
         }
         int code = -1;

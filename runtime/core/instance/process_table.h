@@ -424,6 +424,7 @@ typedef struct {
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
     unsigned process_watches_used;
+    _Atomic uint64_t process_watch_seq;
     KernelProcessWatch process_watches[KERNEL_PROC_WATCHES];
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:
     // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
@@ -656,6 +657,11 @@ int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid
 static inline int kernel_ptable_watch_ready(const KernelProcessTable *table, unsigned watch) {
     return table && watch && watch <= KERNEL_PROC_WATCHES &&
            atomic_load_explicit(&table->records->process_watches[watch - 1].ready, memory_order_acquire);
+}
+static inline uint64_t kernel_ptable_watch_seq(const KernelProcessTable *table) {
+    return table && table->records
+               ? atomic_load_explicit(&table->records->process_watch_seq, memory_order_acquire)
+               : 0;
 }
 int kernel_ptable_process_events(KernelProcessTable *table, int32_t observer, unsigned watch,
                                  KernelProcessLifecycle *event);

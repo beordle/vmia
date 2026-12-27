@@ -7,6 +7,8 @@
 #include "syscall_filter.h"
 
 #include "abi/aarch64/context.h"
+#include "arch/aarch64/advsimd.h"
+#include "arch/aarch64/cpu_state.h"
 #include "arch/aarch64/insn_isa.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
@@ -186,6 +188,18 @@ static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const 
             (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal",
             pid, (unsigned long long)x0, (unsigned long long)x8, (unsigned long long)lr);
     _exit(128 + (signal & 0x7f));
+}
+
+static int emulate_illegal_cb(GuestContext *regs, uint32_t insn) {
+    AArch64CpuState emu;
+    memset(&emu, 0, sizeof(emu));
+    aarch64_cpu_state_load(&emu, regs);
+    if (aarch64_advsimd_exec(&emu, insn,
+                             AARCH64_FEATURE_FP16 | AARCH64_FEATURE_DOTPROD | AARCH64_FEATURE_SHA3) != 0)
+        return -1;
+    emu.pc += 4;
+    aarch64_cpu_state_save(&emu, regs);
+    return 0;
 }
 
 static void safe_point_cb(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
@@ -444,6 +458,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         .trylock = trylock_engine,
         .wait = wait_engine,
         .wake = wake_engine,
+        .emulate_illegal = emulate_illegal_cb,
         .task = task_of_state,
         .fatal = fatal_signal,
         .safe_point = safe_point_cb,

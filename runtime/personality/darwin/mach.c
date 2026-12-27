@@ -1943,14 +1943,17 @@ int kernel_darwin_needs_mach_poll(KernelProcess *process) {
                 return 1;
         }
     }
-    if (__atomic_load_n(&state->kevent_proc_count, __ATOMIC_RELAXED))
-        return 1;
-    const DarwinWorkqueue *wq = &state->workqueue;
-    size_t max_w = (__atomic_load_n(&wq->event_high_water, __ATOMIC_RELAXED) + 63) >> 6;
-    if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
-    for (size_t w = 0; w < max_w; ++w)
-        if (__atomic_load_n(&wq->proc_watch_bits[w], __ATOMIC_RELAXED))
+    if (table && table->records &&
+        kernel_ptable_watch_seq(table) + 1 != __atomic_load_n(&state->last_proc_watch_seq, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&state->kevent_proc_count, __ATOMIC_RELAXED))
             return 1;
+        const DarwinWorkqueue *wq = &state->workqueue;
+        size_t max_w = (__atomic_load_n(&wq->event_high_water, __ATOMIC_RELAXED) + 63) >> 6;
+        if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
+        for (size_t w = 0; w < max_w; ++w)
+            if (__atomic_load_n(&wq->proc_watch_bits[w], __ATOMIC_RELAXED))
+                return 1;
+    }
     return 0;
 }
 

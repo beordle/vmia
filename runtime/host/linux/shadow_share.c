@@ -265,6 +265,19 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     if (!fstat(fd, &status)) {
         ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
         shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
+#if defined(__aarch64__)
+        if (shared.loaded > 0) {
+            const ShadowShareArea *sa = (const ShadowShareArea *)area->bytes;
+            for (size_t i = 0; i < shared.count; ++i) {
+                uint32_t handed = sa->banks[i].code;
+                if (handed > SHADOW_SHARED_HEADER_BYTES) {
+                    size_t bytes = (size_t)(handed - SHADOW_SHARED_HEADER_BYTES);
+                    char *rx = (char *)shared.base + i * (size_t)SHADOW_SHARED_BANK_BYTES + SHADOW_SHARED_HEADER_BYTES;
+                    __builtin___clear_cache(rx, rx + bytes);
+                }
+            }
+        }
+#endif
         linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED,
                            LINUX_BROKER_CACHE_SHADOW, NULL);
         if (debug_option("shadow-trace"))

@@ -1139,8 +1139,11 @@ static __attribute__((noinline)) void linux_darwin_relay(KernelProcess *process)
             kernel_darwin_relay_task(&holder, &holder_state, process);
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, linux_darwin_host());
+            KernelProcessTable *pt = kernel_cred_table(process);
+            uint64_t wseq = pt ? kernel_ptable_watch_seq(pt) + 1 : 0;
             kernel_darwin_kevent_proc_ready(process);
             kernel_darwin_workqueue_proc_ready(&holder, linux_darwin_host());
+            if (wseq) __atomic_store_n(&kernel_darwin_state(process)->last_proc_watch_seq, wseq, __ATOMIC_RELAXED);
             kernel_current = NULL;
         }
         kernel_darwin_abi_unlock(process);
@@ -1174,7 +1177,7 @@ static int linux_darwin_service(void *context) {
     if (!kernel_darwin_active(process)) return next_ms;
     // Mach messages wake the target immediately via kernel_wake_channel_notify/ring_pid;
     // the timer is only a fallback for HID/proc/remote-map sweeps.
-    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 10 : 50;
+    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 10 : 100;
     return next_ms >= 0 && next_ms < poll_ms ? next_ms : poll_ms;
 }
 

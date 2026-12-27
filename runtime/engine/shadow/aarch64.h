@@ -109,6 +109,9 @@ typedef struct {
     // waits for another's translation of the same code does (engine/shadow/translation.h).
     void (*wait)(void);
     void (*wake)(void);
+    // Optional fast-path emulator for host-missing ARMv8.1+ AdvSIMD instructions (FP16/DotProd/SHA3)
+    // when isa->enforced == 0. Returns 0 if emulated (advancing regs->pc), non-zero to deliver SIGILL.
+    int (*emulate_illegal)(GuestContext *regs, uint32_t insn);
     // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
     // engine's own pace (the watch's holds and audits, the kicks of request_reentry) runs on it, not on the guest's clock,
     // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the

@@ -512,6 +512,7 @@ typedef struct {
     uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
+    uint64_t last_proc_watch_seq;
     uint32_t notify_watch_count;
     uint8_t channel_notify_armed, channel_writable_armed;
     struct DarwinKeventWait *kevent_waiters;
