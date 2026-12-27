@@ -1367,6 +1367,9 @@ guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m
 [guest-sim-hid]
 guest/darwin/VMIASimHID/VMIASimHID.m
 
+[guest-dyld-accel]
+guest/darwin/VMIADyldAccel/VMIADyldAccel.c
+
 [display-cocoa]
 display/display_cocoa.m
 
