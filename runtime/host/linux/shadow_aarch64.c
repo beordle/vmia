@@ -160,6 +160,7 @@ static void write_code(void *destination, const void *source, size_t size) {
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
+    if (linux_shadow_share_readonly(site)) return;
     uint32_t *shared = (uint32_t *)(void *)linux_shadow_share_writable(site);
     __atomic_store_n(shared ? shared : site, instruction, __ATOMIC_RELEASE);
     __builtin___clear_cache((char *)site, (char *)site + sizeof(uint32_t));

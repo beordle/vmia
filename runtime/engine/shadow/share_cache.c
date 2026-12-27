@@ -28,6 +28,32 @@ static void fill_cells(const ShadowCacheBanks *banks, const ShadowShareArea *are
     }
 }
 
+enum { SHADOW_CACHE_PAGE = 4096 };
+
+static uint64_t page_up(uint64_t n) {
+    return (n + SHADOW_CACHE_PAGE - 1u) & ~(uint64_t)(SHADOW_CACHE_PAGE - 1u);
+}
+
+static int skip_pad(ShadowCacheRead read, void *context, uint64_t pad) {
+    unsigned char sink[256];
+    while (pad) {
+        size_t chunk = pad < sizeof(sink) ? (size_t)pad : sizeof(sink);
+        if (read(context, sink, chunk)) return -1;
+        pad -= chunk;
+    }
+    return 0;
+}
+
+static int write_pad(ShadowCacheWrite write, void *context, uint64_t pad) {
+    static const unsigned char zeros[256];
+    while (pad) {
+        size_t chunk = pad < sizeof(zeros) ? (size_t)pad : sizeof(zeros);
+        if (write(context, zeros, chunk)) return -1;
+        pad -= chunk;
+    }
+    return 0;
+}
+
 long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void *context, uint64_t file_size) {
     ShadowCacheHeader header;
     if (file_size < sizeof(header) || read(context, &header, sizeof(header))) return -1;
@@ -38,10 +64,11 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
         header.region_bytes != sizeof(ShadowShareRegionKey) || header.total_bytes != file_size ||
         header.bank_count > SHADOW_SHARED_MAX_BANKS)
         return -1;
-    uint64_t total = sizeof(header) + header.index_bytes;
+    uint64_t index_end = sizeof(header) + header.index_bytes;
+    uint64_t total = page_up(index_end);
     for (uint32_t i = 0; i < header.bank_count; ++i) {
         if (header.code_bytes[i] > banks->layout.code_end - SHADOW_SHARED_HEADER_BYTES) return -1;
-        total += header.code_bytes[i];
+        total += page_up(header.code_bytes[i]);
     }
     if (total != file_size || header.index_bytes > sizeof(ShadowShareArea)) return -1;
     unsigned char *index = malloc(header.index_bytes ? header.index_bytes : 1);
@@ -49,13 +76,33 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
     ShadowShareArea *area = banks->area;
     long entries = -1;
     if (!read(context, index, header.index_bytes) &&
+        !skip_pad(read, context, page_up(index_end) - index_end) &&
         !shadow_share_import(area, index, header.index_bytes, header.bank_count, &banks->layout)) {
         entries = area->entry_count;
+        uint64_t offset = page_up(index_end);
         // What each bank handed out is what the file holds of it.
-        for (uint32_t i = 0; i < header.bank_count && entries >= 0; ++i)
-            if (bank_code_bytes(area->banks[i].code) != header.code_bytes[i] ||
-                read(context, bank_code(banks, i), header.code_bytes[i]))
+        for (uint32_t i = 0; i < header.bank_count && entries >= 0; ++i) {
+            uint64_t len = header.code_bytes[i];
+            if (bank_code_bytes(area->banks[i].code) != len) {
                 entries = -1;
+                break;
+            }
+            size_t mapped = (size_t)(len & ~(uint64_t)(SHADOW_CACHE_PAGE - 1u));
+            int did_map = 0;
+            if (mapped > 0 && banks->map_bank) {
+                int mr = banks->map_bank(context, i, offset, mapped);
+                if (mr < 0) {
+                    entries = -1;
+                    break;
+                }
+                did_map = (mr == 0);
+            }
+            size_t rem = did_map ? (size_t)(len - mapped) : (size_t)len;
+            unsigned char *dst = bank_code(banks, i) + (did_map ? mapped : 0);
+            if ((rem && read(context, dst, rem)) || skip_pad(read, context, page_up(len) - len))
+                entries = -1;
+            offset += page_up(len);
+        }
     }
     free(index);
     if (entries < 0) {
@@ -79,8 +126,13 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
                              .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),
                              .entry_bytes = sizeof(ShadowShareEntry), .region_bytes = sizeof(ShadowShareRegionKey)};
     memcpy(header.build, banks->build, sizeof(header.build));
-    uint64_t code = 0;
-    for (uint32_t i = 0; i < area->bank_count; ++i) code += header.code_bytes[i] = bank_code_bytes(area->banks[i].code);
+    uint64_t code = 0, padded_code = 0;
+    for (uint32_t i = 0; i < area->bank_count; ++i) {
+        uint64_t cb = bank_code_bytes(area->banks[i].code);
+        header.code_bytes[i] = cb;
+        code += cb;
+        padded_code += page_up(cb);
+    }
     // A file the next instance loads takes that much of its banks before it runs: more than half of
     // them would leave it less room for what it translates anew than the file takes (code of a region
     // at other addresses next time, refactor/30-persistent-translations.md section 4.5), and a full
@@ -91,13 +143,18 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
         goto done;
     }
     header.index_bytes = shadow_share_export(area, NULL, 0);
-    header.total_bytes = sizeof(header) + header.index_bytes + code;
+    uint64_t index_end = sizeof(header) + header.index_bytes;
+    header.total_bytes = page_up(index_end) + padded_code;
     result = SHADOW_CACHE_FAILED;
     if (!(index = malloc(header.index_bytes)) || shadow_share_export(area, index, header.index_bytes) != header.index_bytes ||
-        write(context, &header, sizeof(header)) || write(context, index, header.index_bytes))
+        write(context, &header, sizeof(header)) || write(context, index, header.index_bytes) ||
+        write_pad(write, context, page_up(index_end) - index_end))
         goto done;
-    for (uint32_t i = 0; i < area->bank_count; ++i)
-        if (write(context, bank_code(banks, i), header.code_bytes[i])) goto done;
+    for (uint32_t i = 0; i < area->bank_count; ++i) {
+        uint64_t cb = header.code_bytes[i];
+        if ((cb && write(context, bank_code(banks, i), (size_t)cb)) || write_pad(write, context, page_up(cb) - cb))
+            goto done;
+    }
     result = SHADOW_CACHE_SAVED;
 done:
     banks->unlock();
