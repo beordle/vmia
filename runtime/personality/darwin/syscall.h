@@ -503,7 +503,7 @@ typedef struct {
     // Cached 4096-byte guest scratch pages for socket sockaddr/msghdr translation (avoids per-call mmap/munmap).
     uint64_t scratch_pages[4];
     uint32_t scratch_count;
-    unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
+    unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill, mach_bitmap_dirty;
     uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
     uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
     uint16_t object_port_head;  // 1-based head of active surface/memory/fileport/semaphore slots (0 = empty)
@@ -591,6 +591,7 @@ typedef struct {
     uint32_t pkt_pool_count;
     uint16_t port_name_head[2048]; // 1-based head slot per port name hash bucket (0 = empty)
     uint16_t channel_head[256];    // 1-based head slot per channel hash bucket (0 = empty)
+    uint16_t channel_owner_slot[KERNEL_CHANNELS]; // 1-based port slot for channel index when channel_owner != 0
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;

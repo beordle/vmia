@@ -64,11 +64,17 @@ static int exclusive_receiver(const KernelChannel *channel, int32_t pid) {
 
 static inline void bump_channel_pid_seq(KernelChannelArea *area, const KernelChannel *ch) {
     if (!area || !ch) return;
+    size_t cidx = (size_t)(ch - area->channels);
+    if (cidx >= KERNEL_CHANNELS) return;
+    uint64_t bit = UINT64_C(1) << (cidx & 63u);
+    size_t word = cidx >> 6;
     for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h) {
         int32_t pid = ch->holders[h].pid;
-        if (pid > 0)
-            atomic_fetch_add_explicit(&area->pid_activity_seq[(unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1)], 1,
-                                      memory_order_release);
+        if (pid > 0) {
+            unsigned b = (unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1);
+            atomic_fetch_or_explicit(&area->pid_ready_bits[b][word], bit, memory_order_release);
+            atomic_fetch_add_explicit(&area->pid_activity_seq[b], 1, memory_order_release);
+        }
     }
 }
 
@@ -170,6 +176,7 @@ static void wake_slot_waiters(Wakeups *wakeups, KernelChannelArea *area) {
     atomic_fetch_add_explicit(&area->change_event, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
+    atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
             wakeups->notices[wakeups->count++] =
@@ -382,6 +389,8 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     channel->state = KERNEL_CHANNEL_ABORTED;
     wakeups->aborted = 1;
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
+    if (atomic_load_explicit(&channel->has_dead_watcher, memory_order_acquire))
+        atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
     if (atomic_load_explicit(&area->used_slots, memory_order_relaxed)) {
@@ -1340,10 +1349,46 @@ uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_
         memory_order_acquire);
 }
 
+uint64_t kernel_channels_pid_ready_word(const KernelChannels *channels, int32_t pid, size_t word) {
+    if (!channels || !channels->area || pid <= 0 || word >= KERNEL_CHANNEL_WORDS) return 0;
+    return atomic_load_explicit(
+        &channels->area->pid_ready_bits[(unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1)][word],
+        memory_order_acquire);
+}
+
+void kernel_channels_pid_ready_clear(KernelChannels *channels, int32_t pid, size_t cidx) {
+    if (!channels || !channels->area || pid <= 0 || cidx >= KERNEL_CHANNELS) return;
+    unsigned b = (unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1);
+    atomic_fetch_and_explicit(&channels->area->pid_ready_bits[b][cidx >> 6], ~(UINT64_C(1) << (cidx & 63u)),
+                              memory_order_acq_rel);
+}
+
+void kernel_channels_pid_ready_set(KernelChannels *channels, int32_t pid, size_t cidx) {
+    if (!channels || !channels->area || pid <= 0 || cidx >= KERNEL_CHANNELS) return;
+    unsigned b = (unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1);
+    atomic_fetch_or_explicit(&channels->area->pid_ready_bits[b][cidx >> 6], UINT64_C(1) << (cidx & 63u),
+                             memory_order_release);
+}
+
 uint64_t kernel_channels_notify_seq(const KernelChannels *channels) {
     return channels && channels->area
                ? atomic_load_explicit(&channels->area->notify_seq, memory_order_acquire)
                : 0;
+}
+
+uint64_t kernel_channels_dead_seq(const KernelChannels *channels) {
+    return channels && channels->area
+               ? atomic_load_explicit(&channels->area->dead_seq, memory_order_acquire)
+               : 0;
+}
+
+void kernel_channel_mark_dead_watch(KernelChannels *channels, uint32_t handle) {
+    if (!channels || !channels->area || !handle) return;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return;
+    KernelChannel *ch = &channels->area->channels[index];
+    if (ch->generation == (handle >> HANDLE_INDEX_BITS))
+        atomic_store_explicit(&ch->has_dead_watcher, 1, memory_order_release);
 }
 
 int32_t kernel_channel_receiver_pid(const KernelChannels *channels, uint32_t handle) {
@@ -1561,8 +1606,12 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
     }
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
-    for (unsigned b = 0; b < KERNEL_CHANNEL_PID_BUCKETS; ++b)
+    atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
+    for (unsigned b = 0; b < KERNEL_CHANNEL_PID_BUCKETS; ++b) {
+        for (size_t w = 0; w < KERNEL_CHANNEL_WORDS; ++w)
+            atomic_store_explicit(&area->pid_ready_bits[b][w], area->channel_used_bitmap[w], memory_order_relaxed);
         atomic_fetch_add_explicit(&area->pid_activity_seq[b], 1, memory_order_release);
+    }
     return in->error;
 }
 

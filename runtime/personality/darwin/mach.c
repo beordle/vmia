@@ -185,8 +185,23 @@ static inline void darwin_port_clear_timer_armed(DarwinAbiState *state, uint32_t
     }
 }
 
+static inline void darwin_bind_channel_owner(DarwinAbiState *state, const DarwinPort *port) {
+    if (!state || !port || !port->channel || !port->channel_owner) return;
+    uint32_t cidx = (port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+    if (cidx < KERNEL_CHANNELS) state->channel_owner_slot[cidx] = (uint16_t)(port->slot + 1u);
+}
+
+static inline void darwin_unbind_channel_owner(DarwinAbiState *state, const DarwinPort *port) {
+    if (!state || !port || !port->channel) return;
+    uint32_t cidx = (port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+    if (cidx < KERNEL_CHANNELS && state->channel_owner_slot[cidx] == (uint16_t)(port->slot + 1u))
+        state->channel_owner_slot[cidx] = 0;
+}
+
 static void darwin_track_channel_port(DarwinAbiState *state, DarwinPort *port) {
-    if (!port || port->active_channel_pos) return;
+    if (!port) return;
+    darwin_bind_channel_owner(state, port);
+    if (port->active_channel_pos) return;
     if (state->active_channel_count == state->active_channel_cap) {
         size_t next_cap = state->active_channel_cap ? state->active_channel_cap * 2 : 32;
         uint32_t *next = realloc(state->active_channel_ports, next_cap * sizeof(*next));
@@ -211,7 +226,9 @@ static void darwin_drop_active_channel(DarwinAbiState *state, size_t pos) {
 }
 
 static void darwin_untrack_channel_port(DarwinAbiState *state, DarwinPort *port) {
-    if (!port || !port->active_channel_pos) return;
+    if (!port) return;
+    darwin_unbind_channel_owner(state, port);
+    if (!port->active_channel_pos) return;
     size_t pos = (size_t)(port->active_channel_pos - 1u);
     port->active_channel_pos = 0;
     if (pos < state->active_channel_count) darwin_drop_active_channel(state, pos);
@@ -267,6 +284,7 @@ static void darwin_port_replace_keep_name(DarwinAbiState *state, DarwinPort *por
 void darwin_rebuild_port_indices(DarwinAbiState *state) {
     memset(state->port_name_head, 0, sizeof(state->port_name_head));
     memset(state->channel_head, 0, sizeof(state->channel_head));
+    memset(state->channel_owner_slot, 0, sizeof(state->channel_owner_slot));
     state->free_port_head = 0;
     state->port_set_head = 0;
     state->object_port_head = 0;
@@ -288,6 +306,7 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
             if (port->timer == DARWIN_TIMER_ARMED) darwin_port_mark_timer_armed(state, slot);
             darwin_port_link_name(state, port);
             darwin_port_link_channel(state, port);
+            darwin_bind_channel_owner(state, port);
             if (port->members) darwin_port_link_set(state, port);
             uint16_t *head = darwin_port_kind_head(state, port->kind);
             if (head) {
@@ -479,12 +498,14 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     }
     --port->message_count;
     if (port->senders) kernel_blocker_signal(port->senders->blocker, 0);
-    // Removing a packet only creates queue capacity. It does not change
-    // membership in the active port list. Recheck for messages already
-    // present at the last poll, including pending no-senders delivery.
-    if (port->channel_owner && (port->no_senders_notify ||
-        (port->channel && state->channels && kernel_channel_may_receive(state->channels, port->channel))))
-        state->mach_refill = 1;
+    // Removing a packet only creates queue capacity. Mark just this channel's bit in the
+    // per-PID ready bitmap instead of setting mach_refill (which forces an O(N) full scan).
+    if (port->channel_owner && port->channel && state->channels &&
+        (port->no_senders_notify || kernel_channel_may_receive(state->channels, port->channel))) {
+        size_t cidx = (port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+        kernel_channels_pid_ready_set(state->channels, port->channel_owner, cidx);
+        state->mach_bitmap_dirty = 1;
+    }
     darwin_mach_release_objects(state, &packet->objects);
     if (packet->forwarded) {
         if (darwin->service_discard) darwin->service_discard(packet->forwarded);
@@ -1126,7 +1147,6 @@ int darwin_mach_export(KernelTask *task, DarwinPort *port) {
     port->channel_owner = pid;
     darwin_port_link_channel(kernel_darwin_state(task->process), port);
     darwin_track_channel_port(kernel_darwin_state(task->process), port);
-    kernel_darwin_state(task->process)->mach_refill = 1;
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -1417,7 +1437,7 @@ int darwin_port_request_notification(KernelTask *task, const DarwinHost *darwin,
             if (notify) {
                 ++state->notify_watch_count;
                 darwin_track_channel_port(state, port);
-                state->mach_refill = 1;
+                if (port->channel && state->channels) kernel_channel_mark_dead_watch(state->channels, port->channel);
                 darwin_sync_channel_notify_arm(task, state);
             }
             if (notify && (port->kind == DARWIN_PORT_DEAD ||
@@ -1429,7 +1449,6 @@ int darwin_port_request_notification(KernelTask *task, const DarwinHost *darwin,
             port->no_senders_sync = (uint32_t)args[3];
             if (notify) {
                 darwin_track_channel_port(state, port);
-                state->mach_refill = 1;
             }
             uint32_t mscount = 0;
             if (notify && !port->send_refs && !port->message_count && port->channel && state->channels &&
@@ -1442,7 +1461,7 @@ int darwin_port_request_notification(KernelTask *task, const DarwinHost *darwin,
             if (notify) {
                 ++state->notify_watch_count;
                 darwin_track_channel_port(state, port);
-                state->mach_refill = 1;
+                if (port->channel && state->channels) kernel_channel_mark_dead_watch(state->channels, port->channel);
                 darwin_sync_channel_notify_arm(task, state);
             }
             if (notify && (port->kind == DARWIN_PORT_DEAD ||
@@ -1888,7 +1907,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             port->kind = DARWIN_PORT_RECEIVE;
             port->channel_owner = task->process->pid;
             darwin_track_channel_port(state, port);
-            state->mach_refill = 1;
+            if (port->channel && state->channels) {
+                size_t cidx = (port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+                kernel_channels_pid_ready_set(state->channels, port->channel_owner, cidx);
+                state->mach_bitmap_dirty = 1;
+            }
             port->queue_limit = received[i].metadata &
                 ~(MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_ENFORCE_REPLY | MACH_CHANNEL_SERVICE_RETURN);
             port->options = (received[i].metadata & MACH_CHANNEL_ENFORCE_REPLY) ? DARWIN_MPO_ENFORCE_REPLY_PORT : 0;
@@ -1931,14 +1954,17 @@ int kernel_darwin_needs_mach_poll(KernelProcess *process) {
         __atomic_load_n(&state->hid_queues[1].queue_addr, __ATOMIC_RELAXED))
         return 1;
     if (__atomic_load_n(&state->mach_poll_dirty, __ATOMIC_RELAXED) ||
-        __atomic_load_n(&state->mach_refill, __ATOMIC_RELAXED))
+        __atomic_load_n(&state->mach_refill, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&state->mach_bitmap_dirty, __ATOMIC_RELAXED))
         return 1;
     if (state->channels) {
         uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, process->pid) + 1;
         if (pseq != __atomic_load_n(&state->last_mach_poll_seq, __ATOMIC_RELAXED))
             return 1;
         if (__atomic_load_n(&state->notify_watch_count, __ATOMIC_RELAXED)) {
-            uint64_t nseq = kernel_channels_notify_seq(state->channels) + 1;
+            uint64_t nseq = (__atomic_load_n(&state->channel_writable_armed, __ATOMIC_RELAXED)
+                                 ? kernel_channels_notify_seq(state->channels)
+                                 : kernel_channels_dead_seq(state->channels)) + 1;
             if (nseq != __atomic_load_n(&state->last_mach_notify_seq, __ATOMIC_RELAXED))
                 return 1;
         }
@@ -1966,16 +1992,148 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     if (!state->channels) return;
     if (state->polling_mach) {
         state->poll_mach_again = 1;
-        state->mach_refill = 1;
         return;
     }
     uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
-    uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
-    if (!state->mach_poll_dirty && !state->mach_refill && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
+    uint64_t nseq = state->notify_watch_count
+                        ? ((state->channel_writable_armed ? kernel_channels_notify_seq(state->channels)
+                                                          : kernel_channels_dead_seq(state->channels)) + 1)
+                        : 0;
+    if (!state->mach_poll_dirty && !state->mach_refill && !state->mach_bitmap_dirty &&
+        pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
     state->polling_mach = 1;
     unsigned char *message = state->poll_mach_buf;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
     const int32_t self_pid = task->process->pid;
+    // O(1) lock-free bitmap fast path: when only channel receive/no-senders activity occurred
+    // (no mach_poll_dirty, no mach_refill, no dead_seq/writable notify_seq change), scan the 32-word
+    // (256-byte) per-PID-bucket ready bitmap instead of linearly scanning all active_channel_ports.
+    if (!state->mach_poll_dirty && !state->mach_refill && state->last_mach_poll_seq != 0 &&
+        nseq == state->last_mach_notify_seq) {
+        int fallback_full = 0;
+        do {
+            state->poll_mach_again = 0;
+            state->mach_bitmap_dirty = 0;
+            pseq = kernel_channels_pid_activity_seq(state->channels, self_pid) + 1;
+            state->last_mach_poll_seq = pseq;
+            const _Atomic uint64_t *ready_words = kernel_channels_pid_ready_words(state->channels, self_pid);
+            for (size_t w = 0; ready_words && w < KERNEL_CHANNEL_WORDS; ++w) {
+                uint64_t bits = atomic_load_explicit(&ready_words[w], memory_order_acquire);
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    size_t cidx = (w << 6) | bit;
+                    uint16_t slot1 = state->channel_owner_slot[cidx];
+                    if (!slot1 || slot1 > state->port_slots) continue;
+                    DarwinPort *port = darwin_port_at(state, slot1 - 1u);
+                    if (port->channel_owner != self_pid || !port->channel ||
+                        ((port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u) != cidx)
+                        continue;
+                    // Clear the ready bit BEFORE draining so any concurrent send after this clear
+                    // re-sets the bit and bumps pid_activity_seq, guaranteeing zero lost wakeups.
+                    kernel_channels_pid_ready_clear(state->channels, self_pid, cidx);
+                    uint32_t mscount = 0;
+                    if (port->no_senders_notify && port->kind == DARWIN_PORT_RECEIVE && !port->send_refs &&
+                        !port->message_count && !kernel_channel_ready(state->channels, port->channel) &&
+                        kernel_channel_no_senders(state->channels, port->channel, &mscount)) {
+                        darwin_deliver_no_senders(task, darwin, port, mscount);
+                        continue;
+                    }
+                    uint32_t limit = port->queue_limit ? port->queue_limit : 1;
+                    if (port->message_count >= limit) {
+                        if (kernel_channel_may_receive(state->channels, port->channel))
+                            kernel_channels_pid_ready_set(state->channels, self_pid, cidx);
+                        continue;
+                    }
+                    if (!kernel_channel_may_receive(state->channels, port->channel)) continue;
+                    if (!message) {
+                        message = malloc(capacity);
+                        state->poll_mach_buf = message;
+                    }
+                    if (!message) {
+                        kernel_channels_pid_ready_set(state->channels, self_pid, cidx);
+                        state->poll_mach_again = 0;
+                        break;
+                    }
+                    uint32_t saved_name = port->name;
+                    uint32_t saved_channel = port->channel;
+                    do {
+                        KernelChannelObjects objects = {0};
+                        uint64_t sequence;
+                        int64_t length = kernel_channel_receive_tracked(state->channels, port->channel, message,
+                                                                         capacity, task, &objects, &sequence);
+                        if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
+                            darwin_mach_release_objects(state, &objects);
+                            if (length == -LINUX_EINVAL) kernel_instance_reap_backings(state->memory_instance);
+                            break;
+                        }
+                        DarwinMachEnvelope envelope;
+                        memcpy(&envelope, message, sizeof(envelope));
+                        size_t body = (size_t)length - sizeof(envelope);
+                        if (objects.count) state->memory_instance = task->process->instance;
+                        if (envelope.header.size != sizeof(DarwinMachHeader) + body) {
+                            if (envelope.header.bits & 0x80000000u)
+                                darwin_mach_discard_moves(state, port->channel, message + sizeof(envelope), body);
+                            darwin_mach_release_objects(state, &objects);
+                            continue;
+                        }
+                        size_t padded_body = (body + 3) & ~(size_t)3;
+                        DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded_body);
+                        if (!packet) {
+                            if (envelope.header.bits & 0x80000000u)
+                                darwin_mach_discard_moves(state, port->channel, message + sizeof(envelope), body);
+                            darwin_mach_release_objects(state, &objects);
+                            state->poll_mach_again = 0;
+                            break;
+                        }
+                        if (padded_body > body) memset(packet->body + body, 0, padded_body - body);
+                        packet->from_channel = 1;
+                        packet->record_sequence = sequence;
+                        packet->objects = objects;
+                        packet->header = envelope.header;
+                        packet->header.local_port = port->name;
+                        if (envelope.reply_channel) {
+                            int reply_so = (envelope.header.bits & 255u) == MACH_MOVE_SEND_ONCE;
+                            packet->header.remote_port = reply_so
+                                ? darwin_mach_import(state, envelope.reply_channel, 1)
+                                : darwin_mach_import_send(state, envelope.reply_channel);
+                            if (!packet->header.remote_port) {
+                                if (envelope.header.bits & 0x80000000u)
+                                    darwin_mach_discard_moves(state, port->channel, message + sizeof(envelope), body);
+                                darwin_mach_release_objects(state, &objects);
+                                darwin_mach_packet_free(state, packet);
+                                state->poll_mach_again = 0;
+                                break;
+                            }
+                        }
+                        memcpy(packet->audit, envelope.audit, sizeof(packet->audit));
+                        packet->backup_name = envelope.backup_name;
+                        packet->backup_guard = envelope.backup_guard;
+                        memcpy(packet->body, message + sizeof(envelope), body);
+                        if (envelope.header.bits & 0x80000000u)
+                            darwin_mach_stage_moves(state, port->channel, packet->body, body);
+                        darwin_mach_enqueue(task, darwin, port, packet);
+                        if (port->name != saved_name || port->channel != saved_channel || port->channel_owner != self_pid)
+                            break;
+                    } while (port->message_count < limit && kernel_channel_may_receive(state->channels, port->channel));
+                    // If the port filled up with more messages still queued on the channel, re-set the bit.
+                    if (port->name == saved_name && port->channel == saved_channel && port->channel_owner == self_pid &&
+                        port->message_count >= limit && kernel_channel_may_receive(state->channels, port->channel))
+                        kernel_channels_pid_ready_set(state->channels, self_pid, cidx);
+                }
+            }
+            if (state->mach_poll_dirty || state->mach_refill) {
+                fallback_full = 1;
+                break;
+            }
+            if (kernel_channels_pid_activity_seq(state->channels, self_pid) + 1 != state->last_mach_poll_seq)
+                state->poll_mach_again = 1;
+        } while (state->poll_mach_again);
+        if (!fallback_full) {
+            state->polling_mach = 0;
+            return;
+        }
+    }
     do {
         state->poll_mach_again = 0;
         if (state->mach_poll_dirty) {
@@ -1983,8 +2141,12 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             darwin_rebuild_active_channel_ports(state, self_pid);
         }
         pseq = kernel_channels_pid_activity_seq(state->channels, self_pid) + 1;
-        nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
+        nseq = state->notify_watch_count
+                   ? ((state->channel_writable_armed ? kernel_channels_notify_seq(state->channels)
+                                                     : kernel_channels_dead_seq(state->channels)) + 1)
+                   : 0;
         state->mach_refill = 0;
+        state->mach_bitmap_dirty = 0;
         state->last_mach_poll_seq = pseq;
         state->last_mach_notify_seq = nseq;
         uint32_t watches = 0;
@@ -2047,7 +2209,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             }
             uint32_t saved_name = port->name;
             uint32_t saved_channel = port->channel;
-            int32_t self_pid = task->process->pid;
+            size_t saved_cidx = (saved_channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+            kernel_channels_pid_ready_clear(state->channels, self_pid, saved_cidx);
             // The nonblocking receive below does the definitive check under the
             // lock. After draining the last packet, skip a final empty receive.
             do {
@@ -3862,8 +4025,13 @@ static int darwin_port_set_attributes(KernelTask *task, const DarwinHost *darwin
         // Lowering the limit constrains future sends. It never discards already queued messages.
         port->queue_limit = request.limit;
         if (port->channel_owner) {
-            darwin_track_channel_port(kernel_darwin_state(task->process), port);
-            kernel_darwin_state(task->process)->mach_refill = 1;
+            DarwinAbiState *st = kernel_darwin_state(task->process);
+            darwin_track_channel_port(st, port);
+            if (port->channel && st->channels) {
+                size_t cidx = (port->channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1u;
+                kernel_channels_pid_ready_set(st->channels, port->channel_owner, cidx);
+                st->mach_bitmap_dirty = 1;
+            }
             kernel_darwin_poll_mach(task, darwin);
         }
     }

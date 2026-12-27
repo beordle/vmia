@@ -96,7 +96,11 @@ typedef struct {
     int64_t host;
 } KernelChannelHolder;
 
-enum { KERNEL_CHANNEL_BACKUP_MAX = 96, KERNEL_CHANNEL_PID_BUCKETS = 256 };
+enum {
+    KERNEL_CHANNEL_BACKUP_MAX = 96,
+    KERNEL_CHANNEL_PID_BUCKETS = 256,
+    KERNEL_CHANNEL_WORDS = (KERNEL_CHANNELS + 63) / 64,
+};
 
 enum {
     KERNEL_CHANNEL_FREE = 0,
@@ -111,6 +115,7 @@ typedef struct {
     _Atomic uint32_t queued_count; // number of KERNEL_SLOT_QUEUED slots for this channel
     _Atomic uint32_t send_count; // active remote Mach send-right holders + in-flight send rights
     _Atomic uint32_t make_send_count; // cumulative remote send rights created on this channel
+    _Atomic uint32_t has_dead_watcher; // non-zero if any process armed dead_name/send_possible on this channel
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
@@ -131,7 +136,9 @@ typedef struct {
     _Atomic uint32_t used_slots; // number of slots with state != KERNEL_SLOT_FREE
     _Atomic uint64_t activity_seq; // bumped on any queue/abort/space/no-senders change
     _Atomic uint64_t notify_seq;   // bumped on channel abort (dead_name) or slot free (send_possible)
+    _Atomic uint64_t dead_seq;     // bumped ONLY on channel abort (dead_name)
     _Atomic uint64_t pid_activity_seq[KERNEL_CHANNEL_PID_BUCKETS]; // per-pid bucket queue/no-senders seq
+    _Atomic uint64_t pid_ready_bits[KERNEL_CHANNEL_PID_BUCKETS][KERNEL_CHANNEL_WORDS]; // per-pid bucket ready channels
     uint64_t sequence;
     uint32_t free_hint;
     uint32_t in_transit_count; // number of channels with receive_in != 0
@@ -307,8 +314,17 @@ int kernel_channel_can_send(const KernelChannels *channels, uint32_t channel);
 uint64_t kernel_channels_activity_seq(const KernelChannels *channels);
 // O(1) lock-free per-PID bucket counter bumped when a channel held by `pid` queues a message or hits no-senders.
 uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_t pid);
+uint64_t kernel_channels_pid_ready_word(const KernelChannels *channels, int32_t pid, size_t word);
+void kernel_channels_pid_ready_clear(KernelChannels *channels, int32_t pid, size_t cidx);
+void kernel_channels_pid_ready_set(KernelChannels *channels, int32_t pid, size_t cidx);
 // O(1) lock-free counter bumped when any channel aborts (dead-name) or frees queue space (send-possible).
 uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
+uint64_t kernel_channels_dead_seq(const KernelChannels *channels);
+void kernel_channel_mark_dead_watch(KernelChannels *channels, uint32_t handle);
+static inline const _Atomic uint64_t *kernel_channels_pid_ready_words(const KernelChannels *channels, int32_t pid) {
+    if (!channels || !channels->area || pid <= 0) return NULL;
+    return channels->area->pid_ready_bits[(unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1)];
+}
 // O(1) lock-free lookup of the root-namespace PID (process->pid) currently holding the receive
 // right (holders[0]) on `channel`, or 0 if unowned/invalid.
 int32_t kernel_channel_receiver_pid(const KernelChannels *channels, uint32_t channel);
