@@ -114,6 +114,23 @@ int darwin_abi_errno(int error) {
     }
 }
 
+static void darwin_cache_backings_evict(KernelProcess *process, uint64_t start, uint64_t size) {
+    DarwinAbiState *st = kernel_darwin_state(process);
+    if (!st || !__atomic_load_n(&st->cache_backing_count, __ATOMIC_RELAXED) || !size) return;
+    uint64_t end = start + size;
+    kernel_darwin_abi_lock(process);
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < st->cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
+        DarwinCacheBacking *b = &st->cache_backings[i];
+        uint64_t b_end = b->guest_start + b->size;
+        if (b->guest_start < end && b_end > start) continue;
+        if (out != i) st->cache_backings[out] = *b;
+        ++out;
+    }
+    st->cache_backing_count = out;
+    kernel_darwin_abi_unlock(process);
+}
+
 static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t flags = call->args[3];
@@ -134,12 +151,41 @@ static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     if (!length || length > SIZE_MAX - mask) return -LINUX_EINVAL;
     if ((flags & DARWIN_MAP_FIXED) && (!call->args[0] || (call->args[0] & mask)))
         return -LINUX_EINVAL;
+    const uint64_t prot = call->args[2];
+    const int fd = (int)call->args[4];
+    const uint64_t file_off = call->args[5];
     if (flags & DARWIN_MAP_TPRO) call->args[2] |= 2; // Shadow virtualizes APRR_EL0; keep TPRO segments writable
     call->args[3] = (flags & (DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED)) |
                     ((flags & DARWIN_MAP_ANON) ? LINUX_MAP_ANONYMOUS : 0);
     call->number = 222;
     int64_t result = kernel_darwin_linux_syscall(task, call).value;
     call->number = 0;
+    if (result >= 0) {
+        const uint64_t aligned_len = (length + mask) & ~mask;
+        darwin_cache_backings_evict(task->process, (uint64_t)result, aligned_len);
+        // Record large read-only private file mappings (e.g., dyld_shared_cache / .car assets
+        // mapped directly by dyld_sim) so Darwin snapshot emits zero-copy REGION_RO_FILE.
+        if (!(flags & (DARWIN_MAP_ANON | DARWIN_MAP_SHARED)) && (prot & 1) && !(prot & 2) &&
+            fd >= 0 && aligned_len >= (1u << 20)) {
+            char fpath[256] = "";
+            if (darwin_fd_guest_path(task, fd, fpath, sizeof(fpath)) == 0 && fpath[0] == '/') {
+                DarwinAbiState *st = kernel_darwin_state(task->process);
+                if (st) {
+                    kernel_darwin_abi_lock(task->process);
+                    if (st->cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
+                        DarwinCacheBacking *b = &st->cache_backings[st->cache_backing_count++];
+                        memset(b, 0, sizeof(*b));
+                        b->guest_start = (uint64_t)result;
+                        b->size = aligned_len;
+                        b->file_offset = file_off;
+                        b->writable = 0;
+                        snprintf(b->path, sizeof(b->path), "%s", fpath);
+                    }
+                    kernel_darwin_abi_unlock(task->process);
+                }
+            }
+        }
+    }
     return result;
 }
 
@@ -1929,9 +1975,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.number = 78;
         break;
     case 59: call.number = 221; break;         // execve
-    case 73: call.number = 215; break;         // munmap
+    case 73:                                   // munmap
+        darwin_cache_backings_evict(task->process, call.args[0], call.args[1]);
+        call.number = 215;
+        break;
     case 74:                                   // mprotect (strip Darwin VM_PROT_COPY 0x10 on MAP_PRIVATE)
         call.args[2] &= ~(uint64_t)0x10;
+        if (call.args[2] & 2) darwin_cache_backings_evict(task->process, call.args[0], call.args[1]);
         call.number = 226;
         break;
     case 36: result.value = 0; break;            // sync

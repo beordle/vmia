@@ -1390,13 +1390,24 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
 static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8],
                                DarwinThreadStart *continuation) {
     DarwinAbiThread *thread = kernel_darwin_thread(task);
+    if (thread->event_manager == 2) {
+        thread->event_manager = 0;
+        int rc = return_worker(task, darwin, continuation);
+        if (rc == -LINUX_ERESTARTNOINTR) thread->event_manager = 2;
+        return rc;
+    }
     uint64_t workloop = thread->workloop;
     if (!thread->pthread || ((args[0] == WORKQ_WORKLOOP_RETURN) != (workloop != 0)) ||
         args[2] > WORKQ_MAX_EVENTS) return -LINUX_EINVAL;
     uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(DarwinKevent)) & ~UINT64_C(15);
     int count = workqueue_changes(task, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS, NULL);
     kernel_darwin_poll_mach(task, darwin);
-    if (count <= 0) return count ? count : return_worker(task, darwin, continuation);
+    if (count <= 0) {
+        if (count) return count;
+        int rc = return_worker(task, darwin, continuation);
+        if (rc == -LINUX_ERESTARTNOINTR) thread->event_manager = 2;
+        return rc;
+    }
     if (workloop) workloop_unsuppress(task->process, workloop);
     (void)dispatch_pending_event(task, darwin);
     const DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;

@@ -703,22 +703,28 @@ int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
     return guest_copy_out(process->memory, args[1], &request, sizeof(request));
 }
 
-int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
+int darwin_fd_guest_path(KernelTask *task, int fd, char *path, size_t cap) {
+    if (!task || !task->process || !task->process->files || !path || !cap) return -LINUX_EINVAL;
     KernelFiles *files = task->process->files;
-    GuestFileDescription *desc = guest_fd_acquire(files->table, (int)args[0]);
+    GuestFileDescription *desc = guest_fd_acquire(files->table, fd);
     if (!desc) return -LINUX_EBADF;
     const GuestFdResource *file = guest_file_resource(desc);
-    char path[DARWIN_PATH_MAX];
-    int error = kernel_files_describe_file(files, file, path, sizeof(path));
+    int error = kernel_files_describe_file(files, file, path, cap);
     if (error) {
         uint64_t number = 0;
         struct DarwinOpenedPaths *paths = __atomic_load_n(&kernel_darwin_state(task->process)->opened_paths, __ATOMIC_ACQUIRE);
         if (paths && !file_number(desc, &number) && number) {
-            int64_t got = kernel_ino_path_table_get(&paths->table, number, path, sizeof(path));
+            int64_t got = kernel_ino_path_table_get(&paths->table, number, path, cap);
             if (got > 0) error = 0;
         }
     }
     guest_file_release(desc);
+    return error;
+}
+
+int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
+    char path[DARWIN_PATH_MAX];
+    int error = darwin_fd_guest_path(task, (int)args[0], path, sizeof(path));
     return error ? error : guest_copy_out(memory, args[2], path, strlen(path) + 1);
 }
 

@@ -132,6 +132,7 @@ int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin, const GuestMe
 int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
 int64_t darwin_getdirentries64(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
 int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int darwin_fd_guest_path(KernelTask *task, int fd, char *path, size_t cap);
 int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]);
 int darwin_has_entitlement(KernelTask *task, const char *name);
 int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);

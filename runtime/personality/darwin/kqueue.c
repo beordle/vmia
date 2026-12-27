@@ -828,7 +828,8 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
         }
         const GuestFdEventOps *wait_events = task->process->host ? task->process->host->events : NULL;
         GuestFdTable *fd_table = task->process->files ? task->process->files->table : NULL;
-        if (!wait_events || !wait_events->wait || !fd_table || task->exiting) {
+        if (!wait_events || !wait_events->wait || !fd_table || task->exiting ||
+            atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
             __atomic_sub_fetch(&state->kevent_epoll_waiters, 1, __ATOMIC_RELEASE);
             return -LINUX_EINTR;
         }
@@ -837,6 +838,8 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
                   : wait_events->wait(fd_table, kq, ready, cap, slice_deadline);
         __atomic_sub_fetch(&state->kevent_epoll_waiters, 1, __ATOMIC_RELEASE);
         if (n < 0) return n;
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) || task->exiting)
+            return -LINUX_EINTR;
         if (n > 0) {
             size_t delivered = 0;
             kernel_darwin_abi_lock(task->process);

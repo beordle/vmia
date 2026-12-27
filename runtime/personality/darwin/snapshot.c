@@ -590,7 +590,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (uint32_t i = 1; i < limit; ++i) {
         const KernelObjectRecord *r = &table->records[i];
         if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
-            (!r->holds && !r->inflight) || !r->key[1])
+            !r->generation || !r->key[1])
             continue;
         if (count < SNAPSHOT_OBJECT_MOVES_MAX) ++count;
     }
@@ -604,7 +604,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (uint32_t i = 1; i < limit && emitted < count; ++i) {
         const KernelObjectRecord *r = &table->records[i];
         if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
-            (!r->holds && !r->inflight) || !r->key[1])
+            !r->generation || !r->key[1])
             continue;
         uint64_t size = r->key[1];
         snapshot_put_u32(out, i);
@@ -916,14 +916,23 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
 static int darwin_loose_process(const KernelProcess *process) { return process && kernel_darwin_in_use(process); }
 
 static int darwin_loose_instance(const KernelProcess *process) {
+    if (process && kernel_darwin_in_use(process)) return 1;
     const KernelProcessTable *table = process ? kernel_process_table(process) : NULL;
-    return table && table->records && (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0;
+    if (table && table->records && (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0) return 1;
+    const KernelChannels *ch = process && process->instance ? process->instance->channels : NULL;
+    if (ch && ch->area && (ch->area->sequence || ch->area->channel_used_bitmap[0])) return 1;
+    return 0;
 }
 
 static int darwin_save_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     const DarwinAbiState *state = kernel_darwin_state(save->process);
+    if (save->session_member != SNAPSHOT_SESSION_PEER) {
+        const KernelChannels *channels = state && state->channels ? state->channels
+                                       : save->process && save->process->instance ? save->process->instance->channels : NULL;
+        if (channels && channels->area && (channels->area->sequence || channels->area->channel_used_bitmap[0]))
+            kernel_channels_snapshot_save(out, channels);
+    }
     if (!state) return 0;
-    if (save->session_member != SNAPSHOT_SESSION_PEER && state->channels) kernel_channels_snapshot_save(out, state->channels);
     if (state->shared_cache_base || state->port_slots || state->workqueue.opened)
         kernel_darwin_snapshot_save(out, save->process);
     return 0;

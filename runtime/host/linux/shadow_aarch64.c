@@ -723,6 +723,9 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
 void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
     ShadowThread *st = shadow_of(thread);
     if (!st || !regs) return;
+    if (thread->task && thread->task->process &&
+        kernel_process_personality(thread->task->process) == KERNEL_PERSONALITY_DARWIN)
+        follow_program(st->space, 1);
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
     st->arch.tls = tls;

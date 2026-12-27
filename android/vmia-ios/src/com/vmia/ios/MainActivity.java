@@ -125,6 +125,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         hudBar.addView(toggleBtn);
 
+        Button snapBtn = makeHudButton("Snap", v -> takeSnapshot());
+        snapBtn.setOnLongClickListener(v -> {
+            File snap = new File(baseDir, "ios_home.snap");
+            if (snap.exists() && snap.delete()) {
+                setStatus("Deleted ios_home.snap (next Start = cold boot)");
+            } else {
+                setStatus("No ios_home.snap to delete");
+            }
+            return true;
+        });
+        hudBar.addView(snapBtn);
+
         hudBar.addView(makeHudButton("Path", v -> showPathDialog()));
         hudBar.addView(makeHudButton("Log", v -> showLogDialog()));
 
@@ -243,9 +255,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         shmMapH = 0;
         lastShmSeq = 0;
 
+        File snapFile = new File(baseDir, "ios_home.snap");
+        boolean useRestore = snapFile.exists() && snapFile.length() > 0;
+
         List<String> cmd = new ArrayList<>();
         cmd.add(vmiaBin);
-        cmd.add("run");
+        cmd.add(useRestore ? "restore" : "run");
         cmd.add("--name");
         cmd.add("ios");
         cmd.add("--unsafe");
@@ -259,26 +274,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             cmd.add("-v");
             cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:ro");
         }
-        String[] envs = new String[] {
-            "DYLD_ROOT_PATH=/",
-            "DYLD_SHARED_CACHE_DIR=/ios-cache/",
-            "DYLD_SHARED_REGION=use",
-            "SIMULATOR_ROOT=/",
-            "IPHONE_SIMULATOR_ROOT=/",
-            "SIMULATOR_SHARED_RESOURCES_DIRECTORY=/var/mobile",
-            "IPHONE_SHARED_RESOURCES_DIRECTORY=/var/mobile",
-            "SIMULATOR_LOG_ROOT=/var/mobile/Library/Logs",
-            "SIMULATOR_MODEL_IDENTIFIER=iPhone17,1",
-            "SIMULATOR_UDID=00000000-0000-4000-8000-000000000001",
-            "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-4000-8000-000000000001",
-            "HOME=/var/mobile",
-            "CFFIXED_USER_HOME=/var/mobile",
-            "OS_ACTIVITY_MODE=disable",
-            "OS_ACTIVITY_DT_MODE=0",
-        };
-        for (String e : envs) {
-            cmd.add("-e");
-            cmd.add(e);
+        if (!useRestore) {
+            String[] envs = new String[] {
+                "DYLD_ROOT_PATH=/",
+                "DYLD_SHARED_CACHE_DIR=/ios-cache/",
+                "DYLD_SHARED_REGION=use",
+                "SIMULATOR_ROOT=/",
+                "IPHONE_SIMULATOR_ROOT=/",
+                "SIMULATOR_SHARED_RESOURCES_DIRECTORY=/var/mobile",
+                "IPHONE_SHARED_RESOURCES_DIRECTORY=/var/mobile",
+                "SIMULATOR_LOG_ROOT=/var/mobile/Library/Logs",
+                "SIMULATOR_MODEL_IDENTIFIER=iPhone17,1",
+                "SIMULATOR_UDID=00000000-0000-4000-8000-000000000001",
+                "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-4000-8000-000000000001",
+                "HOME=/var/mobile",
+                "CFFIXED_USER_HOME=/var/mobile",
+                "OS_ACTIVITY_MODE=disable",
+                "OS_ACTIVITY_DT_MODE=0",
+            };
+            for (String e : envs) {
+                cmd.add("-e");
+                cmd.add(e);
+            }
         }
         cmd.add("--gui=headless,screen=1179x2556,wayland=off");
         cmd.add("--debug");
@@ -287,8 +304,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("darwin-air=c");
         cmd.add("--debug");
         cmd.add("darwin-gpu-trace=0");
-        cmd.add("/bin/launch_ios_darwin");
-        cmd.add("/bootstrap-ui.plist");
+        if (useRestore) {
+            cmd.add(snapFile.getAbsolutePath());
+        } else {
+            cmd.add("/bin/launch_ios_darwin");
+            cmd.add("/bootstrap-ui.plist");
+        }
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
@@ -308,7 +329,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             lastFrameSize = 0;
             bootStartMs = System.currentTimeMillis();
             uiHandler.post(() -> toggleBtn.setText("Stop"));
-            setStatus("Booting iOS 26.1...");
+            setStatus(useRestore ? "Restoring iOS 26.1 snapshot..." : "Booting iOS 26.1...");
 
             File logFile = new File(baseDir, "vmia.log");
             logThread = new Thread(() -> pumpLogs(vmiaProcess, logFile), "vmia-log");
@@ -320,6 +341,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             appendLog("Start failed: " + ex);
             setStatus("Start failed: " + ex.getMessage());
         }
+    }
+
+    private void takeSnapshot() {
+        if (!running) {
+            setStatus("Start iOS first before taking a snapshot");
+            return;
+        }
+        setStatus("Saving iOS snapshot...");
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            File vmiaHome = new File(baseDir, "vmia-home");
+            File snapFile = new File(baseDir, "ios_home.snap");
+            String vmiaBin = getApplicationInfo().nativeLibraryDir + "/libvmia.so";
+            try {
+                ProcessBuilder pb = new ProcessBuilder(
+                        vmiaBin, "snapshot", "--same-cpu", "ios", snapFile.getAbsolutePath());
+                pb.redirectErrorStream(true);
+                pb.environment().put("VMIA_HOME", vmiaHome.getAbsolutePath());
+                Process p = pb.start();
+                StringBuilder out = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) out.append(line).append(' ');
+                }
+                int rc = p.waitFor();
+                long dt = (System.currentTimeMillis() - t0) / 1000L;
+                if (rc == 0 && snapFile.exists()) {
+                    long mb = snapFile.length() / (1024L * 1024L);
+                    setStatus("Snapshot saved: " + mb + " MB in " + dt + "s");
+                } else {
+                    setStatus("Snapshot failed (" + rc + "): " + out.toString().trim());
+                }
+            } catch (Exception ex) {
+                setStatus("Snapshot error: " + ex.getMessage());
+            }
+        }, "vmia-snap").start();
     }
 
     private void pumpLogs(Process proc, File logFile) {

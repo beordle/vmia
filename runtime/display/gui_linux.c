@@ -154,7 +154,9 @@ static int linux_gui_dev_restore(void *ctx, uint16_t format_version, const struc
 }
 
 KernelSnapshotDevice linux_gui_snapshot_device(LinuxGui *gui) {
-    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(display_gui_wayland(gui ? gui->gui : NULL), RUN_DISPLAY_WAYLAND);
+    WaylandKernel *wk = display_gui_wayland(gui ? gui->gui : NULL);
+    if (!wk) return (KernelSnapshotDevice){0};
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(wk, RUN_DISPLAY_WAYLAND);
     dev.ctx = gui;
     dev.save = linux_gui_dev_save;
     dev.restore = linux_gui_dev_restore;

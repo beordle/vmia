@@ -785,8 +785,11 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
     unsigned char *untouched = NULL;
     unsigned char *staging = save->read_file_page && !(region.permissions & GUEST_ANONYMOUS) ? malloc(page) : NULL;
     if (save->read_file_page && !(region.permissions & GUEST_ANONYMOUS) && !staging) return -LINUX_ENOMEM;
+    int use_unwritten = piece && piece->kind == REGION_RW_FILE_REBASED &&
+                        !(region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED) &&
+                        space->host && space->host->unwritten;
     int has_untouched = (save->untouched != NULL) || (space->host && space->host->untouched != NULL);
-    if (has_untouched && (region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED)) {
+    if (use_unwritten || (has_untouched && (region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED))) {
         untouched = malloc(UNTOUCHED_CHUNK);
         if (!untouched) { free(staging); return -LINUX_ENOMEM; }
     }
@@ -822,8 +825,9 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
             space->host->clean_pack(space, image->source.bytes, chunk_start, count * page, origins);
         }
         int known = untouched &&
-                    !(save->untouched ? save->untouched(save->host, chunk_start, count * page, untouched)
-                                      : space->host->untouched(space, chunk_start, count * page, untouched));
+                    !(use_unwritten ? space->host->unwritten(space, chunk_start, count * page, untouched)
+                                    : save->untouched ? save->untouched(save->host, chunk_start, count * page, untouched)
+                                                      : space->host->untouched(space, chunk_start, count * page, untouched));
         for (uint64_t i = 0; i < count && !error; ++i) {
             uint64_t address = chunk_start + i * page;
             // Zero-drain incremental snapshot: if this page belongs to an untouched MISSING chunk
@@ -3085,7 +3089,7 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     state->tmpfs[state->tmpfs_count++] = fs;
     error = kernel_tmpfs_snapshot_restore(fs, in);
     if (error == -LINUX_EEXIST) return FAIL(restore, error, "the tmpfs %s holds files already here", name);
-    return error ? FAIL(restore, error, "cannot restore the files of the tmpfs %s", name) : 0;
+    return error ? FAIL(restore, error, "cannot restore the files of the tmpfs %s (%d)", name, error) : 0;
 }
 
 // KERNEL_SNAPSHOT_FILE_TMPFS: the mount's name, the inode, the offset and the open flags.

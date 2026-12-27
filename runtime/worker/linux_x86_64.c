@@ -125,6 +125,7 @@
 #include "personality/darwin/workqueue.h"
 #include "personality/darwin/shared.h"
 #include "personality/darwin/program.h"
+#include "personality/darwin/syscall.h"
 #include "host/vulkan/gpu_vk.h"
 #include "abi/aarch64/registers.h"
 #include "abi/darwin/macho.h"
@@ -1523,6 +1524,13 @@ static void run_thread(WorkerThread *thread, const LinuxProgram *program, Thread
 static int64_t start_thread(WorkerThread *child);
 
 static void *thread_main(void *argument) {
+    // Guest threads spawned from the wake relay (e.g. Darwin workqueue workers) inherit
+    // the relay's all-blocked signal mask; unblock LINUX_KICK_SIGNAL so kicks, signals,
+    // and snapshot freezes can always interrupt this thread.
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, LINUX_KICK_SIGNAL);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
     ThreadStart *start = argument;
     WorkerThread *thread = start->thread;
     thread->guest.tid = (uint32_t)gettid();
@@ -3456,9 +3464,10 @@ typedef struct {
 static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
     (void)host;
     if (!worker.gui) return 0;
+    KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
+    if (!gui_dev.save) return 0;
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
-    KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
     int err = kernel_snapshot_devices_add(&devs, &gui_dev);
     if (!err) err = kernel_snapshot_devices_save(&devs, out);
     kernel_snapshot_devices_destroy(&devs);
@@ -3486,7 +3495,7 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     int err = 0;
     if (worker.gui) {
         KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
-        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+        if (gui_dev.restore) err = kernel_snapshot_devices_add(&devs, &gui_dev);
     }
     if (!err) {
         err = kernel_snapshot_device_inbox_restore_all(&worker.dev_inbox, &devs, &self->kernel_files,
@@ -3544,6 +3553,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .thread_state = thread_state, .mapped_file = linux_mapped_file, .session_member = role,
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
+        .personality = &kernel_darwin_snapshot,
         .compress_blocks = 1};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
@@ -3603,6 +3613,7 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     save->thread_state = thread_state;
     save->mapped_file = linux_mapped_file;
     save->description_key = linux_description_key;
+    save->personality = &kernel_darwin_snapshot;
     save->compress_blocks = 1;
     return NULL;
 }
@@ -3622,7 +3633,12 @@ static void *linux_peer_checkpoint_main(void *arg) {
 static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
     if (worker.multi || !self || !self->process.instance || !self->process.instance->snapshot_coord) return;
     pthread_t th;
-    if (!pthread_create(&th, NULL, linux_peer_checkpoint_main, self)) pthread_detach(th);
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return;
+    pthread_attr_setstacksize(&attr, 4u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, linux_peer_checkpoint_main, self);
+    pthread_attr_destroy(&attr);
 }
 
 // ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
@@ -3639,30 +3655,36 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         return -LINUX_EBUSY;
     }
     if (worker.multi) {
-        LinuxSessionSaveCtx ctx = {.leader = self, .control_task = control_task, .same_cpu = same_cpu};
+        LinuxSessionSaveCtx *ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) return -LINUX_ENOMEM;
+        ctx->leader = self;
+        ctx->control_task = control_task;
+        ctx->same_cpu = same_cpu;
         uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
-        ctx.inproc[0] = self;
-        ctx.inproc_ctrl[0] = *control_task;
+        ctx->inproc[0] = self;
+        ctx->inproc_ctrl[0] = *control_task;
         pids[0] = (uint32_t)self->process.pid;
-        ctx.inproc_count = 1;
+        ctx->inproc_count = 1;
         for (KernelProcess *kp = worker.inprocess_storage.set.first; kp; kp = kp->set_next) {
             if (kp == &self->process || !kp->tasks) continue;
-            if (ctx.inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+            if (ctx->inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                free(ctx);
                 snprintf(message, capacity, "the instance has more than %u live processes",
                          (unsigned)SNAPSHOT_SESSION_LIMIT);
                 return -LINUX_ENOSPC;
             }
-            ctx.inproc[ctx.inproc_count] = worker_process(kp);
-            ctx.inproc_ctrl[ctx.inproc_count] = (KernelTask){.process = kp};
-            pids[ctx.inproc_count++] = (uint32_t)kp->pid;
+            ctx->inproc[ctx->inproc_count] = worker_process(kp);
+            ctx->inproc_ctrl[ctx->inproc_count] = (KernelTask){.process = kp};
+            pids[ctx->inproc_count++] = (uint32_t)kp->pid;
         }
-        for (unsigned i = 0; i < ctx.inproc_count; ++i) {
-            kernel_snapshot_freeze(&ctx.inproc_ctrl[i]);
-            kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
+        for (unsigned i = 0; i < ctx->inproc_count; ++i) {
+            kernel_snapshot_freeze(&ctx->inproc_ctrl[i]);
+            kernel_signal_receive_children(processes(), &ctx->inproc[i]->process, NULL);
         }
-        *control_task = ctx.inproc_ctrl[0];
-        int err = linux_emit_snapshot(&ctx, pids, ctx.inproc_count, emit, context, message, capacity);
-        for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
+        *control_task = ctx->inproc_ctrl[0];
+        int err = linux_emit_snapshot(ctx, pids, ctx->inproc_count, emit, context, message, capacity);
+        for (unsigned i = 1; i < ctx->inproc_count; ++i) kernel_snapshot_resume(&ctx->inproc_ctrl[i]);
+        free(ctx);
         return err;
     }
 
@@ -3695,10 +3717,17 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
     }
 
     if (!error) {
-        LinuxSessionSaveCtx ctx = {
-            .leader = self, .control_task = control_task, .inst = inst, .same_cpu = same_cpu,
-        };
-        error = linux_emit_snapshot(&ctx, pids, count, emit, context, message, capacity);
+        LinuxSessionSaveCtx *ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) {
+            error = -LINUX_ENOMEM;
+        } else {
+            ctx->leader = self;
+            ctx->control_task = control_task;
+            ctx->inst = inst;
+            ctx->same_cpu = same_cpu;
+            error = linux_emit_snapshot(ctx, pids, count, emit, context, message, capacity);
+            free(ctx);
+        }
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
@@ -3883,6 +3912,7 @@ static void *control_listen_main(void *argument) {
         int error = !client || pthread_attr_init(&attributes);
         if (!error) {
             *client = (ControlClient){self, fd};
+            pthread_attr_setstacksize(&attributes, 4u << 20);
             pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
             error = pthread_create(&thread, &attributes, control_client_main, client);
             pthread_attr_destroy(&attributes);
@@ -3906,10 +3936,16 @@ static void start_control(WorkerProcess *self) {
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, serve, self);
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (!error) {
+        pthread_attr_setstacksize(&attr, 4u << 20);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        error = pthread_create(&thread, &attr, serve, self);
+        pthread_attr_destroy(&attr);
+    }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
-    pthread_detach(thread);
 }
 
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
@@ -4042,6 +4078,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .remap = remap, .thread = restore_thread, .host = self,
         .mapped_file_handle = linux_mapped_file_handle,
         .extra_section = linux_extra_section_cb,
+        .personality = &kernel_darwin_snapshot,
         .open_base_source = snapshot_http_open_base_source};
     worker.restoring_process = self;
     int error = 0;
@@ -4113,7 +4150,11 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
         }
-        if (error && my_index > 0) _exit(EXIT_WORKER_FAILURE);
+        if (error && my_index > 0) {
+            fprintf(stderr, "vmia: peer %u (pid %d) restore failed (%d): %s\n",
+                    my_index, (int)span.pid, error, restore.message);
+            _exit(EXIT_WORKER_FAILURE);
+        }
         snapshot_session_source_release(sess_src);
         free(sess_src);
         if (!error) {
@@ -4903,6 +4944,19 @@ int instance_run(const RunSpec *spec) {
 #else
         guest_isa = config.insn_policy.isa;
 #endif
+        DarwinAbiState *dstate = kernel_darwin_state(&self->process);
+        if (dstate) {
+            if (self->process.abi && self->process.abi != &dstate->abi) {
+                dstate->linux_abi = self->process.abi;
+                dstate->abi = *self->process.abi;
+                dstate->abi.signal_frame_push = kernel_darwin_signal_frame;
+                self->process.abi = &dstate->abi;
+            }
+            dstate->active = 1;
+            worker.mounts.vfs.dev.write_console = write_console;
+            linux_cross_engine_name_darwin();
+            kernel_wake_ring_self(&worker.instance.wake);
+        }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
         start_restored_threads(self);
         if (restored_pty_notify) {
