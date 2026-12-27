@@ -921,6 +921,34 @@ static inline void x64_rounds(X64Buf *b, int is64, unsigned d, unsigned s, uint8
     x64_u8(b, imm8);
 }
 
+// ROUNDPS/ROUNDPD (SSE4.1): packed lanes of d = lanes of s rounded to integral values.
+static inline void x64_roundp(X64Buf *b, int is64, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, is64 ? 0x09u : 0x08u);
+    x64_modrm_reg(b, d, s);
+    x64_u8(b, imm8);
+}
+
+// VCVTPH2PS (F16C): convert 4 half-precision floats in low 64 bits of s to 4 single-precision floats in d.
+static inline void x64_vcvtph2ps(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xc4u);
+    x64_u8(b, (uint8_t)(((d < 8u) << 7) | 0x40u | ((s < 8u) << 5) | 0x02u));
+    x64_u8(b, 0x79u);
+    x64_u8(b, 0x13u);
+    x64_modrm_reg(b, d, s);
+}
+
+// VCVTPS2PH (F16C): convert 4 single-precision floats in s to 4 half-precision floats in low 64 bits of d (high 64 zeroed).
+static inline void x64_vcvtps2ph(X64Buf *b, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0xc4u);
+    x64_u8(b, (uint8_t)(((s < 8u) << 7) | 0x40u | ((d < 8u) << 5) | 0x03u));
+    x64_u8(b, 0x79u);
+    x64_u8(b, 0x1du);
+    x64_modrm_reg(b, s, d);
+    x64_u8(b, imm8);
+}
+
 static inline void x64_crc32(X64Buf *b, unsigned size_log2, unsigned dst_gpr, unsigned src_gpr) {
     if (size_log2 == 1u) x64_u8(b, 0x66u);
     x64_u8(b, 0xf2u);

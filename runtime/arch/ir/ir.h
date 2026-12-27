@@ -227,7 +227,18 @@ typedef enum {
     IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
     IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32, IR_SIMD_SHA256,
     IR_SIMD_ROUND, // src rounded to an integral value in the same format (round_mode), inexact never raised
+    IR_SIMD_FP16,  // FP16 conversions (F16C) and scalar FP16 compare (f16_kind: IR_F16_*)
 } IrSimdOp;
+
+enum {
+    IR_F16_SCALAR_TO_F32 = 0, // FCVT Sd, Hn
+    IR_F16_SCALAR_TO_F64 = 1, // FCVT Dd, Hn
+    IR_F16_VEC_TO_F32_LO = 2, // FCVTL Vd.4S, Vn.4H
+    IR_F16_VEC_TO_F32_HI = 3, // FCVTL2 Vd.4S, Vn.8H
+    IR_F16_VEC_FROM_F32_LO = 4, // FCVTN Vd.4H, Vn.4S
+    IR_F16_VEC_FROM_F32_HI = 5, // FCVTN2 Vd.8H, Vn.4S
+    IR_F16_SCALAR_CMP = 6,    // FCMP/FCMPE Hn, Hm|#0 -> NZCV at dst
+};
 
 // IR_SIMD_ROUND and a scalar IR_SIMD_TO_INT with zero_rest: where a value that is not integral goes.
 enum { IR_ROUND_NEAREST_EVEN, IR_ROUND_DOWN, IR_ROUND_UP, IR_ROUND_ZERO, IR_ROUND_NEAREST_AWAY };
@@ -260,8 +271,8 @@ typedef struct IrSimdCall {
     uint32_t mask_reg;
     uint8_t blend_shift; // log2 of mask lane width in bytes (or CRC32 data size log2: 0..3)
     uint8_t fma_order, fma_kind; // FMA: 0=132, 1=213, 2=231; kind: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd
-    uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc; CLMUL: imm8
-    uint8_t sha_kind; // SHA256: IR_SHA256_*
+    uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc,5=aese,6=aesd,7=aesmc; CLMUL: imm8
+    uint8_t sha_kind; // SHA256: IR_SHA256_*; FP16: IR_F16_*
     // Three-operand forms (AArch64's Vd = Vn op Vm): the first operand's slot. A two-operand front end
     // (x86: dst op= src) sets it to dst.
     uint32_t lhs;
@@ -303,7 +314,8 @@ typedef struct IrSimdCall {
 // calls the helper.
 static inline int ir_simd_call_extended(const IrSimdCall *c) {
     return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->src_lane || c->fbits || c->int_unsigned ||
-           c->signed_zero || c->zero_rest || c->negate || c->exact_ok || c->op == IR_SIMD_SHA256 || c->op == IR_SIMD_ROUND;
+           c->signed_zero || c->zero_rest || c->negate || c->exact_ok || c->op == IR_SIMD_SHA256 ||
+           c->op == IR_SIMD_ROUND || c->op == IR_SIMD_FP16 || (c->op == IR_SIMD_AES && c->aes_kind >= 5u);
 }
 
 // The guest state's layout, as its front end defines it.

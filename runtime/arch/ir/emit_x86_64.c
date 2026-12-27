@@ -44,6 +44,7 @@ enum {
     X64_FEAT_AVX2   = 1u << 6,
     X64_FEAT_SHA    = 1u << 7,
     X64_FEAT_FMA    = 1u << 8,
+    X64_FEAT_F16C   = 1u << 9,
 };
 
 static uint32_t g_x64_host_feats;
@@ -74,6 +75,7 @@ static uint32_t x64_host_features(void) {
             __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
             if ((xcr0_lo & 6u) == 6u) {
                 if (ecx & (1u << 12)) f |= X64_FEAT_FMA;
+                if (ecx & (1u << 29)) f |= X64_FEAT_F16C;
                 eax = 7u;
                 ecx = 0u;
                 __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
@@ -2302,7 +2304,7 @@ static int emit_x64_simd_scalar(X64EmitState *st, const IrBlock *block, uint32_t
               sc->op == IR_SIMD_MIN || sc->op == IR_SIMD_MAX;
     switch (sc->op) {
     case IR_SIMD_ADD: case IR_SIMD_SUB: case IR_SIMD_MUL: case IR_SIMD_DIV: case IR_SIMD_SQRT: break;
-    case IR_SIMD_FROM_INT: if (!sc->int_unsigned || !sc->int64) return 0; break; // UCVTF from 64 bits alone
+    case IR_SIMD_FROM_INT: break; // signed/unsigned 32/64-bit integer or fixed-point
     case IR_SIMD_MIN: case IR_SIMD_MAX: if (!sc->signed_zero) return 0; break;
     case IR_SIMD_FMA: if (!(feats & X64_FEAT_FMA) || sc->fma_order != 2u || sc->fma_kind > 3u) return 0; break;
     case IR_SIMD_ROUND: if (!(feats & X64_FEAT_SSE41) || sc->round_mode > IR_ROUND_NEAREST_AWAY) return 0; break;
@@ -2312,11 +2314,12 @@ static int emit_x64_simd_scalar(X64EmitState *st, const IrBlock *block, uint32_t
         break;
     default: return 0;
     }
-    if (sc->half || sc->src_lane || sc->rhs_zero || sc->fbits || (sc->negate && sc->op != IR_SIMD_MUL) ||
-        (sc->int_unsigned && !to_int && !from_int))
+    if (sc->half || sc->src_lane || sc->rhs_zero || (sc->fbits && !from_int) || sc->fbits > 64u ||
+        (sc->negate && sc->op != IR_SIMD_MUL) || (sc->int_unsigned && !to_int && !from_int))
         return 0;
-    // The integer of a conversion is a general register's slot; every other operand a vector's.
-    if ((to_int && has_any_vpin_overlap(st, sc->dst, 8u)) || (from_int && has_any_vpin_overlap(st, sc->src, 8u)) ||
+    // The integer of a conversion is a general register's slot (possibly exact-pinned); every other operand a vector's.
+    if ((to_int && find_exact_pin(st, sc->dst) < 0 && has_any_vpin_overlap(st, sc->dst, 8u)) ||
+        (from_int && find_exact_pin(st, sc->src) < 0 && has_any_vpin_overlap(st, sc->src, 8u)) ||
         (!to_int && has_partial_vpin_overlap(st, sc->dst, 16u)) ||
         (!from_int && has_partial_vpin_overlap(st, sc->src, 16u)) ||
         ((two || fma) && has_partial_vpin_overlap(st, sc->lhs, 16u)) ||
@@ -2361,19 +2364,38 @@ static int emit_x64_simd_scalar(X64EmitState *st, const IrBlock *block, uint32_t
             slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
         }
         x64_exact_end(b, sc, slow, &nslow);
-        x64_store_disp(b, 3, RX_STATE, (int32_t)sc->dst, X64_RAX);
+        int dst_pin = find_exact_pin(st, sc->dst);
+        if (dst_pin >= 0) x64_mov_rr(b, 1, st->pin_reg[dst_pin], X64_RAX);
+        else x64_store_disp(b, 3, RX_STATE, (int32_t)sc->dst, X64_RAX);
         emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
         return 1;
     }
 
     if (from_int) {
-        // An unsigned 64-bit integer below 2^63 is an int64: CVTSI2Sx rounds it once, as the guest
-        // does. One with its top bit set is left to the helper.
-        x64_load_disp(b, 3, X64_RAX, RX_STATE, (int32_t)sc->src);
-        x64_test_rr(b, 1, X64_RAX, X64_RAX);
-        slow[nslow++] = x64_jcc_placeholder(b, X64_S);
+        // Signed 32/64-bit, unsigned 32-bit (zero-extended to 64-bit), and unsigned 64-bit below
+        // 2^63 convert directly via CVTSI2Sx. Optional fixed-point scaling by 2^-fbits (fbits <= 64)
+        // is exact for all non-zero integers (well above the minimum normal).
+        int src_pin = find_exact_pin(st, sc->src);
+        if (src_pin >= 0) x64_mov_rr(b, sc->int64, X64_RAX, st->pin_reg[src_pin]);
+        else x64_load_disp(b, sc->int64 ? 3 : 2, X64_RAX, RX_STATE, (int32_t)sc->src);
+        if (sc->int64 && sc->int_unsigned) {
+            x64_test_rr(b, 1, X64_RAX, X64_RAX);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_S);
+        }
         x64_sse_pbin(b, 0xefu, 2, 2); // pxor: the other lanes are zero
-        x64_cvtsi2fp(b, 1, d, 2, X64_RAX);
+        x64_cvtsi2fp(b, sc->int64 || sc->int_unsigned, d, 2, X64_RAX);
+        if (sc->fbits) {
+            if (d) {
+                uint64_t scale = UINT64_C(0x3ff0000000000000) - ((uint64_t)sc->fbits << 52);
+                x64_mov_ri64(b, X64_RCX, scale);
+                x64_mov_to_xmm(b, 1, 3, X64_RCX);
+            } else {
+                uint32_t scale = 0x3f800000u - ((uint32_t)sc->fbits << 23);
+                x64_mov_ri32(b, X64_RCX, scale);
+                x64_mov_to_xmm(b, 0, 3, X64_RCX);
+            }
+            x64_fmul(b, d, 2, 3);
+        }
     } else if (sc->op == IR_SIMD_ROUND) {
         // Raises nothing for a number (FRINTX's inexact is the front end's second guard word); the
         // zero it makes of a small number has the number's sign, also when ties go away from zero.
@@ -2472,6 +2494,9 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
         break;
     case IR_SIMD_FROM_INT: if (pd) return 0; break;
     case IR_SIMD_TO_INT: if (pd || !sc->truncate) return 0; break;
+    case IR_SIMD_ROUND:
+        if (!(x64_host_features() & X64_FEAT_SSE41) || sc->round_mode > IR_ROUND_NEAREST_AWAY) return 0;
+        break;
     default: return 0;
     }
     if (sc->half && pd) return 0;
@@ -2542,6 +2567,26 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
                 x64_and_rr(b, 0, X64_RAX, X64_RDX);
             }
             x64_cvttps2dq(b, 2, 1);
+        }
+    } else if (sc->op == IR_SIMD_ROUND) {
+        // Normal and zero lanes round without raising invalid/overflow/underflow (NaN/Inf/subnormal
+        // go to the helper); bit 3 suppresses MXCSR.PE (FRINTX already guarded FPSR.IXC).
+        static const uint8_t imm[4] = {0u, 1u, 2u, 3u};
+        emit_x64_simd_load_q(st, b, 0, sc->src);
+        x64_lane_class(b, pd, 0, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RAX);
+        if (sc->round_mode != IR_ROUND_NEAREST_AWAY) {
+            x64_roundp(b, pd, 2, 0, (uint8_t)(imm[sc->round_mode] | 8u));
+        } else {
+            x64_roundp(b, pd, 2, 0, 3u | 8u);
+            x64_movdqa_rr(b, 3, 0);
+            x64_subp(b, pd, 3, 2);
+            x64_addp(b, pd, 3, 3);
+            x64_roundp(b, pd, 3, 3, 3u | 8u);
+            x64_addp(b, pd, 2, 3);
+            x64_sse_pbin(b, 0x76u, 4, 4); // pcmpeqd: all ones
+            x64_pshift_imm(b, pd, 6, 4, pd ? 63u : 31u);
+            x64_sse_pbin(b, 0xdbu, 4, 0); // pand: x's sign
+            x64_sse_pbin(b, 0xebu, 2, 4); // por: preserve -0.0
         }
     } else if (sc->op == IR_SIMD_MIN || sc->op == IR_SIMD_MAX) {
         // Of numbers (NaNs go to the helper) MAXPS(a, b) and MAXPS(b, a) differ only for two zeros,
@@ -2686,11 +2731,22 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
     }
 
     if (sc.op == IR_SIMD_AES) {
-        if (!(feats & X64_FEAT_AES) || sc.aes_kind > 4u) return 0;
+        if (!(feats & X64_FEAT_AES) || sc.aes_kind > 7u) return 0;
         static const uint8_t aes_ops[5] = {0xdcu, 0xddu, 0xdeu, 0xdfu, 0xdbu};
         if (sc.aes_kind == 4u) {
             emit_x64_simd_load_q(st, b, 1, sc.src);
             x64_sse_0f38(b, 0xdbu, 0, 1);
+        } else if (sc.aes_kind == 5u || sc.aes_kind == 6u) { // ARM64 AESE / AESD
+            emit_x64_simd_load_q(st, b, 0, sc.dst);
+            emit_x64_simd_load_q(st, b, 1, sc.src);
+            x64_sse_pbin(b, 0xefu, 0, 1); // pxor xmm0, xmm1
+            x64_sse_pbin(b, 0xefu, 1, 1); // zero round key
+            x64_sse_0f38(b, sc.aes_kind == 5u ? 0xddu : 0xdfu, 0, 1); // aesenclast / aesdeclast
+        } else if (sc.aes_kind == 7u) { // ARM64 AESMC: AESENC(AESDECLAST(src, 0), 0) = MixColumns(src)
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            x64_sse_pbin(b, 0xefu, 1, 1);
+            x64_sse_0f38(b, 0xdfu, 0, 1);
+            x64_sse_0f38(b, 0xdcu, 0, 1);
         } else {
             emit_x64_simd_load_q(st, b, 0, sc.dst);
             emit_x64_simd_load_q(st, b, 1, sc.src);
@@ -2701,6 +2757,103 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
             x64_mov_ri32(b, X64_RAX, 0);
             emit_store_val_st(st, X64_RAX, op_idx);
         }
+        return 1;
+    }
+
+    if (sc.op == IR_SIMD_FP16) {
+        if (!(feats & X64_FEAT_F16C) || sc.sha_kind > IR_F16_SCALAR_CMP ||
+            has_partial_vpin_overlap(st, sc.lhs, 16u) ||
+            (sc.sha_kind == IR_F16_SCALAR_CMP && has_any_vpin_overlap(st, sc.dst, 16u)) ||
+            (sc.mask && has_any_vpin_overlap(st, sc.control, 4u)) ||
+            (sc.mask2 && has_any_vpin_overlap(st, sc.control2, 4u)))
+            return 0;
+        X64Fixup slow[4];
+        unsigned nslow = 0;
+        if (sc.mask) x64_control_check(st, b, sc.control, sc.mask, sc.expected, slow, &nslow);
+        if (sc.mask2) x64_control_check(st, b, sc.control2, sc.mask2, sc.expected2, slow, &nslow);
+        if (sc.sha_kind == IR_F16_SCALAR_CMP) {
+            emit_x64_simd_load_q(st, b, 0, sc.lhs);
+            x64_vcvtph2ps(b, 0, 0);
+            if (sc.rhs_zero) {
+                x64_sse_pbin(b, 0xefu, 1, 1);
+            } else {
+                emit_x64_simd_load_q(st, b, 1, sc.src);
+                x64_vcvtph2ps(b, 1, 1);
+            }
+            x64_mov_ri32(b, X64_RAX, 0);
+            x64_mov_ri32(b, X64_RCX, 0);
+            x64_mov_ri32(b, X64_RDX, 0);
+            x64_ucomi(b, 0, 0, 1);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_P); // NaN -> helper
+            x64_setcc(b, X64_B, X64_RAX);  // N = lt
+            x64_setcc(b, X64_E, X64_RCX);  // Z = eq
+            x64_setcc(b, X64_AE, X64_RDX); // C = !lt
+            x64_store_disp(b, 2, RX_STATE, (int32_t)sc.dst, X64_RAX);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 4u), X64_RCX);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 8u), X64_RDX);
+            x64_mov_ri32(b, X64_RAX, 0);
+            x64_store_disp(b, 2, RX_STATE, (int32_t)(sc.dst + 12u), X64_RAX);
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        if (sc.sha_kind == IR_F16_SCALAR_TO_F32 || sc.sha_kind == IR_F16_SCALAR_TO_F64) {
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            x64_vcvtph2ps(b, 2, 0);
+            x64_ucomi(b, 0, 2, 2);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_P); // NaN -> helper
+            if (sc.sha_kind == IR_F16_SCALAR_TO_F64) {
+                x64_cvtss2sd(b, 2, 2);
+                x64_movq_rr(b, 2, 2);
+                emit_x64_simd_store_q(st, b, sc.dst, 2);
+            } else {
+                x64_sse_pbin(b, 0xefu, 3, 3);
+                x64_sse_bin(b, 0, 0x10u, 3, 2); // movss xmm3, xmm2: lane 0 alone
+                emit_x64_simd_store_q(st, b, sc.dst, 3);
+            }
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        if (sc.sha_kind == IR_F16_VEC_TO_F32_LO || sc.sha_kind == IR_F16_VEC_TO_F32_HI) {
+            emit_x64_simd_load_q(st, b, 0, sc.src);
+            if (sc.sha_kind == IR_F16_VEC_TO_F32_HI) x64_psrldq(b, 0, 8u);
+            x64_vcvtph2ps(b, 2, 0);
+            x64_movdqa_rr(b, 3, 2);
+            x64_cmpp(b, 0, 3, 2, 7u); // CMPORDPS: all 1s iff non-NaN
+            x64_movmskp(b, 0, X64_RAX, 3);
+            x64_cmp_ri(b, 0, X64_RAX, 15);
+            slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+            emit_x64_simd_store_q(st, b, sc.dst, 2);
+            emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
+            return 1;
+        }
+        // IR_F16_VEC_FROM_F32_LO / HI (FCVTN / FCVTN2): allow +-0.0 or normal strictly in FP16 normal range
+        // [2^-14, 65504.0), i.e. abs_bits == 0 or 0x38800000 <= abs_bits < 0x477fe000.
+        emit_x64_simd_load_q(st, b, 0, sc.src);
+        x64_movdqa_rr(b, 1, 0);
+        x64_pshift_imm(b, 0, 6, 1, 1); // pslld 1
+        x64_pshift_imm(b, 0, 2, 1, 1); // psrld 1 -> abs_bits (non-negative int32)
+        x64_movdqa_rr(b, 3, 1);
+        x64_sse_pbin(b, 0xefu, 4, 4); // zero
+        x64_sse_pbin(b, 0x76u, 3, 4); // pcmpeqd: abs_bits == 0
+        x64_movdqa_rr(b, 2, 1);
+        x64_bcast(b, 0, 4, UINT64_C(0x387fffff387fffff));
+        x64_sse_pbin(b, 0x66u, 2, 4); // pcmpgtd: abs_bits >= 0x38800000
+        x64_bcast(b, 0, 4, UINT64_C(0x477fe000477fe000));
+        x64_sse_pbin(b, 0x66u, 4, 1); // pcmpgtd: 0x477fe000 > abs_bits
+        x64_sse_pbin(b, 0xdbu, 2, 4); // in_range
+        x64_sse_pbin(b, 0xebu, 3, 2); // zero || in_range
+        x64_movmskp(b, 0, X64_RAX, 3);
+        x64_cmp_ri(b, 0, X64_RAX, 15);
+        slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+        x64_vcvtps2ph(b, 2, 0, 0u); // round to nearest even, high 64 bits zeroed
+        if (sc.sha_kind == IR_F16_VEC_FROM_F32_HI) {
+            emit_x64_simd_load_q(st, b, 3, sc.dst);
+            x64_sse_pbin(b, 0x6cu, 3, 2); // punpcklqdq: keep low 64 of dst, place 4H in high 64
+            emit_x64_simd_store_q(st, b, sc.dst, 3);
+        } else {
+            emit_x64_simd_store_q(st, b, sc.dst, 2);
+        }
+        emit_x64_simd_guarded_end(st, block, op_idx, op, slow, nslow);
         return 1;
     }
 
