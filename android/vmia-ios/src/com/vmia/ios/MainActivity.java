@@ -31,6 +31,11 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,13 +60,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private String baseDir;
     private final List<String> recentLogs = new ArrayList<>();
 
-    // Framebuffer state (1280x720 landscape PPM with centered portrait iOS phone)
+    // Framebuffer state (native 1179x2556 3x portrait PPM, or fallback 1280x720 landscape)
     private Bitmap frameBitmap;
     private int[] pixelBuf;
+    private byte[] rgbBuf;
     private int frameW = 0;
     private int frameH = 0;
     private long lastFrameMtime = 0;
     private long lastFrameSize = 0;
+    private int lastShmSeq = 0;
+    private MappedByteBuffer shmMap = null;
+    private ByteBuffer shmPixels = null;
+    private int shmMapW = 0;
+    private int shmMapH = 0;
     private int frameCount = 0;
     private long bootStartMs = 0;
 
@@ -220,15 +231,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
 
-        // Clean stale framebuffer & tap file
+        // Clean stale framebuffer, shm & tap file
         new File(rootfs, "private/var/mobile/Library/Logs/frame.ppm").delete();
         new File(rootfs, "private/var/mobile/Library/Logs/sfb.log").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_tap.txt").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_stop.txt").delete();
+        new File(vmiaHome, "display.rgba").delete();
+        shmMap = null;
+        shmPixels = null;
+        shmMapW = 0;
+        shmMapH = 0;
+        lastShmSeq = 0;
 
         List<String> cmd = new ArrayList<>();
         cmd.add(vmiaBin);
         cmd.add("run");
+        cmd.add("--name");
+        cmd.add("ios");
         cmd.add("--unsafe");
         cmd.add("--root");
         cmd.add(rootfs.getAbsolutePath());
@@ -259,6 +278,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             cmd.add("-e");
             cmd.add(e);
         }
+        cmd.add("--gui=headless,screen=1179x2556,wayland=off");
         cmd.add("--debug");
         cmd.add("darwin-gpu=vulkan");
         cmd.add("--debug");
@@ -322,10 +342,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private synchronized void stopVmia() {
         running = false;
+        // Ask vmia to stop gracefully so it persists JIT translations into VMIA_HOME/cache.
+        try {
+            String vmiaBin = getApplicationInfo().nativeLibraryDir + "/libvmia.so";
+            File vmiaHome = new File(baseDir, "vmia-home");
+            ProcessBuilder stopPb = new ProcessBuilder(vmiaBin, "stop", "ios");
+            stopPb.environment().put("VMIA_HOME", vmiaHome.getAbsolutePath());
+            Process sp = stopPb.start();
+            sp.waitFor();
+        } catch (Exception ignored) {}
         if (vmiaProcess != null) {
             try { vmiaProcess.destroy(); } catch (Exception ignored) {}
             vmiaProcess = null;
         }
+        shmMap = null;
+        shmPixels = null;
         uiHandler.post(() -> {
             toggleBtn.setText("Start");
             statusText.setText("Stopped");
@@ -333,28 +364,79 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void renderLoop() {
+        File shmFile = new File(baseDir, "vmia-home/display.rgba");
         File fbFile = new File(baseDir, "ios-full/private/var/mobile/Library/Logs/frame.ppm");
         while (running) {
             try {
-                if (surfaceReady && fbFile.exists()) {
-                    long mt = fbFile.lastModified();
-                    long sz = fbFile.length();
-                    if (sz > 64 && (mt != lastFrameMtime || sz != lastFrameSize)) {
-                        if (loadPpm(fbFile)) {
-                            lastFrameMtime = mt;
-                            lastFrameSize = sz;
-                            frameCount++;
-                            drawCurrentFrame();
-                            long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
-                            setStatus("iOS 26.1 | " + sec + "s | frames=" + frameCount);
+                if (surfaceReady) {
+                    if (shmFile.exists() && loadShm(shmFile)) {
+                        frameCount++;
+                        drawCurrentFrame();
+                        long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
+                        setStatus("iOS 26.1 | " + sec + "s | frames=" + frameCount);
+                    } else if (shmMap == null && fbFile.exists()) {
+                        long mt = fbFile.lastModified();
+                        long sz = fbFile.length();
+                        if (sz > 64 && (mt != lastFrameMtime || sz != lastFrameSize)) {
+                            if (loadPpm(fbFile)) {
+                                lastFrameMtime = mt;
+                                lastFrameSize = sz;
+                                frameCount++;
+                                drawCurrentFrame();
+                                long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
+                                setStatus("iOS 26.1 | " + sec + "s | frames=" + frameCount);
+                            }
                         }
                     }
                 }
-                Thread.sleep(33);
+                Thread.sleep(16);
             } catch (InterruptedException e) {
                 break;
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    private boolean loadShm(File f) {
+        try {
+            long len = f.length();
+            if (len < 16) return false;
+            if (shmMap == null || shmMap.capacity() < len) {
+                try (RandomAccessFile raf = new RandomAccessFile(f, "r");
+                     FileChannel ch = raf.getChannel()) {
+                    MappedByteBuffer m = ch.map(FileChannel.MapMode.READ_ONLY, 0, len);
+                    m.order(ByteOrder.LITTLE_ENDIAN);
+                    int magic = m.getInt(0);
+                    int w = m.getInt(8);
+                    int h = m.getInt(12);
+                    if (magic != 0x564D4941 || w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
+                    if (len < 16L + (long) w * h * 4L) return false;
+                    shmMap = m;
+                    shmMapW = w;
+                    shmMapH = h;
+                    ByteBuffer base = (ByteBuffer) m;
+                    ByteBuffer dup = base.duplicate();
+                    dup.position(16);
+                    dup.limit(16 + w * h * 4);
+                    shmPixels = dup.slice();
+                }
+            }
+            int seq = shmMap.getInt(4);
+            if (seq == 0 || seq == lastShmSeq) return false;
+            int w = shmMapW;
+            int h = shmMapH;
+            if (frameW != w || frameH != h || frameBitmap == null) {
+                frameW = w;
+                frameH = h;
+                frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                srcCrop.set(0, 0, w, h);
+            }
+            shmPixels.rewind();
+            frameBitmap.copyPixelsFromBuffer(shmPixels);
+            lastShmSeq = seq;
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -368,7 +450,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || maxv != 255) return false;
 
             int need = w * h * 3;
-            byte[] rgb = new byte[need];
+            if (rgbBuf == null || rgbBuf.length < need) rgbBuf = new byte[need];
+            byte[] rgb = rgbBuf;
             int off = 0;
             while (off < need) {
                 int r = in.read(rgb, off, need - off);

@@ -2836,6 +2836,14 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->xpc_out_buf = NULL;
     state->scratch_count = 0;
     for (size_t p = 0; p < DARWIN_PORT_PAGES; ++p) {
+        if (state->port_pages[p]) {
+            for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+                if (state->port_pages[p][i].semaphore_view) {
+                    host_memory_unmap(state->port_pages[p][i].semaphore_view,
+                                      state->port_pages[p][i].semaphore_size);
+                }
+            }
+        }
         free(state->port_pages[p]);
         state->port_pages[p] = NULL;
     }

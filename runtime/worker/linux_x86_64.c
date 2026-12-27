@@ -900,6 +900,54 @@ static void linux_darwin_trace_stderr(const char *s, size_t n) {
     if (s && n) (void)write(STDERR_FILENO, s, n);
 }
 
+typedef struct {
+    uint32_t magic;
+    _Atomic uint32_t seq;
+    uint32_t width;
+    uint32_t height;
+} DarwinDisplayShmHeader;
+
+static void linux_darwin_scanout_present(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t bpr) {
+    static uint8_t *shm_map = NULL;
+    static size_t shm_size = 0;
+    static uint32_t shm_w = 0, shm_h = 0, shm_seq = 0;
+    if (!bgra || !width || !height || !worker.spec || !worker.spec->state_dir || !worker.spec->gui) return;
+    size_t need = sizeof(DarwinDisplayShmHeader) + (size_t)width * (size_t)height * 4u;
+    if (!shm_map || shm_w != width || shm_h != height || shm_size < need) {
+        if (shm_map) { munmap(shm_map, shm_size); shm_map = NULL; shm_size = 0; }
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/display.rgba", worker.spec->state_dir) >= (int)sizeof(path)) return;
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        if (ftruncate(fd, (off_t)need) != 0) { close(fd); return; }
+        void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) return;
+        shm_map = (uint8_t *)p;
+        shm_size = need;
+        shm_w = width;
+        shm_h = height;
+        DarwinDisplayShmHeader *hdr = (DarwinDisplayShmHeader *)shm_map;
+        hdr->magic = 0x564D4941u;
+        hdr->width = width;
+        hdr->height = height;
+        atomic_store_explicit(&hdr->seq, shm_seq, memory_order_release);
+    }
+    uint8_t *dst = shm_map + sizeof(DarwinDisplayShmHeader);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *srow = bgra + (size_t)y * bpr;
+        uint8_t *drow = dst + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0; x < width; ++x) {
+            drow[x * 4u + 0u] = srow[x * 4u + 2u];
+            drow[x * 4u + 1u] = srow[x * 4u + 1u];
+            drow[x * 4u + 2u] = srow[x * 4u + 0u];
+            drow[x * 4u + 3u] = 0xffu;
+        }
+    }
+    DarwinDisplayShmHeader *hdr = (DarwinDisplayShmHeader *)shm_map;
+    atomic_store_explicit(&hdr->seq, ++shm_seq, memory_order_release);
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
@@ -912,6 +960,7 @@ static const DarwinHost *linux_darwin_host(void) {
             .thread_rendezvous = linux_darwin_thread_rendezvous,
             .service_trace_enabled = linux_darwin_service_trace_enabled,
             .trace_stderr = linux_darwin_trace_stderr,
+            .scanout_present = linux_darwin_scanout_present,
         };
         const char *air_opt = debug_option("darwin-air");
         if (air_opt) {
@@ -4707,6 +4756,11 @@ int instance_run(const RunSpec *spec) {
     if (spec->gui) {
         char why[160] = "cannot initialize display";
         if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
+        if (gui.screen_width && gui.screen_height && kernel_darwin_shared(&worker.instance.instance)) {
+            uint64_t scale = (gui.screen_width >= 1000 && gui.screen_height > gui.screen_width) ? 3u : 2u;
+            atomic_store(&kernel_darwin_shared(&worker.instance.instance)->display_mode,
+                         (uint64_t)gui.screen_width | ((uint64_t)gui.screen_height << 16) | (scale << 32));
+        }
         linux_gui_prepare(&gui); // what the display loads from the host's files, before the sandbox
     }
     if (darwin_gpu_wanted(spec)) start_darwin_gpu(spec);

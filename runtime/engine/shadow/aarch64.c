@@ -10,7 +10,9 @@
 #include "translation.h"
 #include "watch.h"
 #include "../../arch/aarch64/access_decode.h"
+#include "../../arch/aarch64/advsimd.h"
 #include "../../arch/aarch64/amx.h"
+#include "../../arch/aarch64/cpu_state.h"
 #include "../../arch/aarch64/store_decode.h"
 #include "../../arch/aarch64/threaded.h"
 #include "core/util/debug_options.h"
@@ -1653,19 +1655,42 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
         pc = guest_pc;
         resumes = 1;
     } else if (kind == FN_TRAP_ILLEGAL || kind == FN_TRAP_SP_ALIGNMENT) {
-        // Enter the signal handler with the registers as they were at the instruction.
-        enum { ILL_ILLOPN_ = 2, BUS_ADRALN_ = 1 };
-        unlock_engine(engine);
-        GuestContext regs;
-        aarch64_shadow_save_context(&regs, state, guest_pc);
-        KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
-        if (kind == FN_TRAP_SP_ALIGNMENT)
-            fault = (KernelGuestFault){.signal = LINUX_SIGBUS_, .code = BUS_ADRALN_, .address = regs.sp,
-                                       .esr = FN_ESR_SP_ALIGNMENT, .precise = 1};
-        engine->host->safe_point(state, &regs, &fault);
-        pc = aarch64_shadow_load_context(state, &regs);
-        lock_engine(engine);
-        resumes = 1;
+        // Fast path: on ARMv8.0-A hosts running Darwin guests (isa->enforced == 0), host-missing
+        // ARMv8.1+ AdvSIMD instructions (FP16/DotProd/SHA3) trap here at translation time.
+        // Emulate directly in-engine without unlocking or entering safe_point / signal delivery.
+        if (kind == FN_TRAP_ILLEGAL && engine->host->isa && !engine->host->isa->enforced && (guest_pc & 3u) == 0 &&
+            guest_memory_piece_prefix(engine->host->memory, (GuestAddress){guest_pc}, sizeof(uint32_t), GUEST_READ) ==
+                sizeof(uint32_t)) {
+            uint32_t insn = 0;
+            guest_memory_read(engine->host->memory, guest_pc, &insn, sizeof(insn));
+            GuestContext regs;
+            aarch64_shadow_save_context(&regs, state, guest_pc);
+            AArch64CpuState emu;
+            memset(&emu, 0, sizeof(emu));
+            aarch64_cpu_state_load(&emu, &regs);
+            if (aarch64_advsimd_exec(&emu, insn,
+                                     AARCH64_FEATURE_FP16 | AARCH64_FEATURE_DOTPROD | AARCH64_FEATURE_SHA3) == 0) {
+                emu.pc += 4;
+                aarch64_cpu_state_save(&emu, &regs);
+                pc = aarch64_shadow_load_context(state, &regs);
+                resumes = 1;
+            }
+        }
+        if (!resumes) {
+            // Enter the signal handler with the registers as they were at the instruction.
+            enum { ILL_ILLOPN_ = 2, BUS_ADRALN_ = 1 };
+            unlock_engine(engine);
+            GuestContext regs;
+            aarch64_shadow_save_context(&regs, state, guest_pc);
+            KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
+            if (kind == FN_TRAP_SP_ALIGNMENT)
+                fault = (KernelGuestFault){.signal = LINUX_SIGBUS_, .code = BUS_ADRALN_, .address = regs.sp,
+                                           .esr = FN_ESR_SP_ALIGNMENT, .precise = 1};
+            engine->host->safe_point(state, &regs, &fault);
+            pc = aarch64_shadow_load_context(state, &regs);
+            lock_engine(engine);
+            resumes = 1;
+        }
     } else if (kind == FN_TRAP_AMX) {
         const GuestMemory *memory = engine->host->memory;
         uint32_t insn = 0;

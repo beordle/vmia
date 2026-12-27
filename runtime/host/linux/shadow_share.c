@@ -342,11 +342,12 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
     if (debug_option("shadow-no-share")) return;
     size_t count = L->banks, size = count * (size_t)SHADOW_SHARED_BANK_BYTES;
     unsigned char *base = reserve_at(MM_ARENA_END, size);
-    // An address space that ends below the arena's end (39 bits, as some AArch64 kernels have):
+    // An address space that ends below the arena's end (39 bits, as some AArch64 kernels have),
+    // or a kernel older than Linux 4.17 without MAP_FIXED_NOREPLACE (e.g. Android Linux 4.4):
     // every guest there lives in a window (refactor/22-single-process.md), so a low place is the
     // worker's own; the same one each run, for the kept translations' sake (cache_load names their
     // file by it), or any at all. Elsewhere such an address could be in the guest's arena.
-    if (!base && errno == ENOMEM) {
+    if (!base) {
         base = reserve_at(UINT64_C(0x5000000000), size);
         void *got = base ? base : mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         base = got == MAP_FAILED ? NULL : got;

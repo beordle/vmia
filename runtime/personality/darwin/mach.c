@@ -219,6 +219,11 @@ static void darwin_untrack_channel_port(DarwinAbiState *state, DarwinPort *port)
 
 void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
     if (!port || !port->name) return;
+    if (port->semaphore_view) {
+        host_memory_unmap(port->semaphore_view, port->semaphore_size);
+        port->semaphore_view = NULL;
+        port->semaphore_size = 0;
+    }
     uint32_t slot = port->slot;
     darwin_untrack_channel_port(state, port);
     darwin_port_clear_ready(state, slot);
@@ -3424,44 +3429,42 @@ int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin, const 
     return DARWIN_KERN_INVALID_VALUE;
 }
 
-static int darwin_semaphore_shared_try_take(Instance *instance, KernelObjectId id, int32_t *out_taken) {
-    *out_taken = 0;
-    if (!instance || !instance->objects || !instance->fetch_handle || !kernel_object_valid(id)) return 0;
+static _Atomic int32_t *darwin_semaphore_shared_view(Instance *instance, DarwinPort *port) {
+    if (port->semaphore_view) return (_Atomic int32_t *)port->semaphore_view;
+    if (!instance || !instance->objects || !instance->fetch_handle || !kernel_object_valid(port->object)) return NULL;
     KernelObjectKey key;
-    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE) return 0;
+    if (kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE) return NULL;
     int64_t fd = -1;
-    if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &fd)) return 0;
+    if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &fd)) return NULL;
     size_t sz = (size_t)key.key[1];
-    _Atomic int32_t *view = host_memory_map(fd, sz);
-    if (view) {
-        int32_t cur = atomic_load_explicit(view, memory_order_acquire);
-        while (cur > 0) {
-            if (atomic_compare_exchange_weak_explicit(view, &cur, cur - 1, memory_order_acq_rel, memory_order_acquire)) {
-                *out_taken = 1;
-                break;
-            }
-        }
-        host_memory_unmap(view, sz);
-    }
+    void *view = host_memory_map(fd, sz);
     host_memory_close(fd);
+    if (!view) return NULL;
+    port->semaphore_view = view;
+    port->semaphore_size = sz;
+    return (_Atomic int32_t *)view;
+}
+
+static int darwin_semaphore_shared_try_take(Instance *instance, DarwinPort *port, int32_t *out_taken) {
+    *out_taken = 0;
+    _Atomic int32_t *view = darwin_semaphore_shared_view(instance, port);
+    if (!view) return 0;
+    int32_t cur = atomic_load_explicit(view, memory_order_acquire);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(view, &cur, cur - 1, memory_order_acq_rel, memory_order_acquire)) {
+            *out_taken = 1;
+            break;
+        }
+    }
     return 1;
 }
 
-static int darwin_semaphore_shared_signal(Instance *instance, KernelObjectId id) {
-    if (!instance || !instance->objects || !instance->fetch_handle || !kernel_object_valid(id)) return 0;
-    KernelObjectKey key;
-    if (kernel_object_key(instance->objects, id, &key) || key.kind != KERNEL_OBJECT_BACKED_SEMAPHORE) return 0;
-    int64_t fd = -1;
-    if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &fd)) return 0;
-    size_t sz = (size_t)key.key[1];
-    _Atomic int32_t *view = host_memory_map(fd, sz);
-    if (view) {
-        int32_t cur = atomic_load_explicit(view, memory_order_acquire);
-        while (cur < INT32_MAX &&
-               !atomic_compare_exchange_weak_explicit(view, &cur, cur + 1, memory_order_acq_rel, memory_order_acquire)) {}
-        host_memory_unmap(view, sz);
-    }
-    host_memory_close(fd);
+static int darwin_semaphore_shared_signal(Instance *instance, DarwinPort *port) {
+    _Atomic int32_t *view = darwin_semaphore_shared_view(instance, port);
+    if (!view) return 0;
+    int32_t cur = atomic_load_explicit(view, memory_order_acquire);
+    while (cur < INT32_MAX &&
+           !atomic_compare_exchange_weak_explicit(view, &cur, cur + 1, memory_order_acq_rel, memory_order_acquire)) {}
     return 1;
 }
 
@@ -3469,12 +3472,12 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state
     if (kernel_object_valid(port->object) && state && state->memory_instance) {
         for (;;) {
             int32_t taken = 0;
-            if (!darwin_semaphore_shared_try_take(state->memory_instance, port->object, &taken)) break;
+            if (!darwin_semaphore_shared_try_take(state->memory_instance, port, &taken)) break;
             if (taken) return DARWIN_KERN_SUCCESS;
             if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return DARWIN_KERN_NOT_SUPPORTED;
             int64_t now = kernel_clock_monotonic_ns();
             if (deadline >= 0 && now >= deadline) return DARWIN_KERN_OPERATION_TIMED_OUT;
-            int64_t slice = now + 5000000; // 5ms cross-process wake poll
+            int64_t slice = now + 15000000; // 15ms cross-process wake poll (same-process wakes immediately)
             if (deadline >= 0 && deadline < slice) slice = deadline;
             DarwinSemaphoreWait wait = {.result = -1};
             kernel_blocker_init(&wait.blocker);
@@ -3535,7 +3538,7 @@ int darwin_semaphore_trap(const DarwinHost *darwin, DarwinAbiState *state,
         if (port->waiters) {
             darwin_semaphore_finish(port, DARWIN_KERN_SUCCESS);
         } else if (kernel_object_valid(port->object) && state->memory_instance) {
-            darwin_semaphore_shared_signal(state->memory_instance, port->object);
+            darwin_semaphore_shared_signal(state->memory_instance, port);
         } else {
             if (port->count == INT32_MAX) return DARWIN_KERN_NO_SPACE;
             ++port->count;

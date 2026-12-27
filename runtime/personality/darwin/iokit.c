@@ -1375,7 +1375,7 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
         uint32_t surface = 0;
         status = darwin_iokit_framebuffer_swap(request.input, request.input_size, port->framebuffer_pending_swap, &surface);
         if (!status && surface) {
-            status = kernel_darwin_scanout_present(task, surface);
+            status = kernel_darwin_scanout_present(task, darwin, surface);
             if (status && darwin && darwin->diag_log) {
                 DarwinSurfaceLayout layout = {0};
                 if (!kernel_darwin_surface_layout(task, surface, &layout))

@@ -282,6 +282,7 @@ typedef struct {
     void (*service_connection_cancel)(uint32_t endpoint);
     int (*service_surface)(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint);
     int (*service_memory_entry)(void *view, uint64_t size, int writable, uint32_t *endpoint);
+    void (*scanout_present)(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t bpr);
 } DarwinHost;
 
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
@@ -312,6 +313,8 @@ typedef struct {
     };
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
     int32_t count;
+    void *semaphore_view;  // cached MAP_SHARED view of KERNEL_OBJECT_BACKED_SEMAPHORE page
+    size_t semaphore_size;
     struct DarwinSemaphoreWait *waiters;
     struct DarwinMachPacket *messages, *last_message;
     struct DarwinMachWait *receivers, *senders;

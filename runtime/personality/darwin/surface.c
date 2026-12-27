@@ -316,8 +316,8 @@ static DarwinSurfaceLayout scanout_layout_for(const Instance *instance, uint64_t
     };
 }
 
-static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, const DarwinSurfaceLayout *source_layout,
-                                   KernelObjectId *copy) {
+static uint32_t copy_frame_backing(KernelTask *task, const DarwinHost *darwin, KernelObjectId source,
+                                   const DarwinSurfaceLayout *source_layout, KernelObjectId *copy) {
     Instance *instance = task->process->instance;
     uint64_t page = task->process->memory->page_size;
     DarwinSurfaceLayout layout = scanout_layout_for(instance, page);
@@ -333,6 +333,8 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
         status = create_surface_backing(instance, page, &layout, 0, view + 2 * page, source_layout->bytes_per_row,
                                         &backing);
         if (!status) {
+            if (darwin && darwin->scanout_present)
+                darwin->scanout_present(view + 2 * page, layout.width, layout.height, source_layout->bytes_per_row);
             *copy = backing.object;
             host_memory_close(backing.handle);
         }
@@ -353,7 +355,7 @@ int kernel_darwin_surface_layout(KernelTask *task, uint32_t id, DarwinSurfaceLay
     return -LINUX_ENOENT;
 }
 
-uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
+uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwin, uint32_t id) {
     Instance *instance = task->process->instance;
     if (!instance || !kernel_darwin_shared(instance) || !instance->objects || !instance->processes ||
         !instance->fetch_handle || !instance->hold_handle || !instance->release_handle) return DARWIN_IO_RETURN_UNSUPPORTED;
@@ -383,6 +385,8 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
             if (!view || surface->copy_host_pixels(surface->host_ref, view + 2 * page,
                                                    display.width, display.height, display.bytes_per_row))
                 status = DARWIN_IO_RETURN_VM_ERROR;
+            if (!status && view && darwin && darwin->scanout_present)
+                darwin->scanout_present(view + 2 * page, display.width, display.height, display.bytes_per_row);
             if (view) host_memory_unmap(view, total);
             host_memory_close(backing.handle);
             if (!status) next = backing.object;
@@ -392,7 +396,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
             }
         }
     } else {
-        status = copy_frame_backing(task, surface->object, layout, &next);
+        status = copy_frame_backing(task, darwin, surface->object, layout, &next);
     }
     if (status) return status;
     int error = kernel_object_inflight_take(instance->objects, next);
@@ -452,7 +456,7 @@ uint32_t kernel_darwin_scanout_copy(KernelTask *task, KernelObjectId *copy) {
     if (status) return status;
 
     DarwinSurfaceLayout layout = scanout_layout_for(instance, task->process->memory->page_size);
-    status = copy_frame_backing(task, source, &layout, copy);
+    status = copy_frame_backing(task, NULL, source, &layout, copy);
     kernel_object_receipt_drop(instance->objects, source);
     kernel_instance_reap_backings(instance);
     return status;
