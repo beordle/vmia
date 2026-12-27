@@ -355,6 +355,17 @@ static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkque
         if (want_fd) { queue->fd_watch_bits[w] |= m; ++queue->fd_watch_count; }
         else { queue->fd_watch_bits[w] &= ~m; if (queue->fd_watch_count) --queue->fd_watch_count; }
     }
+    int want_sup = (slot->event.filter && slot->suppressed) ? 1 : 0;
+    int had_sup = (queue->suppressed_bits[w] & m) ? 1 : 0;
+    if (want_sup != had_sup) {
+        if (want_sup) { queue->suppressed_bits[w] |= m; ++queue->suppressed_count; }
+        else { queue->suppressed_bits[w] &= ~m; if (queue->suppressed_count) --queue->suppressed_count; }
+    }
+}
+
+static inline void wq_set_suppressed(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
+    slot->suppressed = val ? 1u : 0u;
+    wq_sync_slot_bits(queue, slot);
 }
 
 static inline void wq_set_pending(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
@@ -696,17 +707,24 @@ static int workloop_is_busy(KernelProcess *process, uint64_t id) {
 static void workloop_unsuppress(KernelProcess *process, uint64_t workloop) {
     if (!workloop) return;
     DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
-    size_t hw = queue->event_high_water;
-    if (hw > DARWIN_WORKQ_EVENTS_MAX) hw = DARWIN_WORKQ_EVENTS_MAX;
-    for (size_t i = 0; i < hw; ++i) {
-        DarwinWorkqueueEvent *slot = &queue->events[i];
-        if (slot->workloop != workloop || !slot->suppressed) continue;
-        if ((slot->event.flags & EV_ONESHOT) || slot->vanished) {
-            if (slot->process_watch)
-                kernel_ptable_unwatch(kernel_cred_table(process), process->pid, slot->process_watch);
-            event_clear_slot(queue, slot);
-        } else {
-            slot->suppressed = 0;
+    if (queue->suppressed_count) {
+        size_t max_w = (queue->event_high_water + 63) >> 6;
+        if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->suppressed_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                DarwinWorkqueueEvent *slot = &queue->events[(w << 6) | bit];
+                if (slot->workloop != workloop) continue;
+                if ((slot->event.flags & EV_ONESHOT) || slot->vanished) {
+                    if (slot->process_watch)
+                        kernel_ptable_unwatch(kernel_cred_table(process), process->pid, slot->process_watch);
+                    event_clear_slot(queue, slot);
+                } else {
+                    wq_set_suppressed(queue, slot, 0);
+                }
+            }
         }
     }
     workloop_gc_one(process, workloop);
@@ -894,7 +912,7 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
             event_clear_slot(&kernel_darwin_state(process)->workqueue, event);
         }
     } else {
-        if (event->workloop) event->suppressed = 1;
+        if (event->workloop) wq_set_suppressed(&kernel_darwin_state(process)->workqueue, event, 1);
         // FD readiness is a sample. Recheck it after delivery, including when
         // EV_DISPATCH is re-enabled after the handler drained the descriptor.
         if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
@@ -1883,10 +1901,12 @@ void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
     memset(queue->timer_bits, 0, sizeof(queue->timer_bits));
     memset(queue->fd_watch_bits, 0, sizeof(queue->fd_watch_bits));
     memset(queue->proc_watch_bits, 0, sizeof(queue->proc_watch_bits));
+    memset(queue->suppressed_bits, 0, sizeof(queue->suppressed_bits));
     queue->pending_count = 0;
     queue->timer_count = 0;
     queue->proc_watch_count = 0;
     queue->fd_watch_count = 0;
+    queue->suppressed_count = 0;
     queue->earliest_timer_ns = 0;
     queue->event_high_water = 0;
     queue->free_count = 0;

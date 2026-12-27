@@ -378,7 +378,7 @@ void aarch64_shadow_share_reattach(AArch64ShadowSpace *engine);
 // window, saved_sp is its host address: aarch64_guest_sp).
 static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64ThreadState *state, uint64_t pc) {
     state->context_pc = pc;
-    for (int index = 0; index < 31; ++index) regs->x[index] = state->saved_x[index];
+    memcpy(regs->x, state->saved_x, 31 * sizeof(uint64_t));
     regs->x[18] = state->virt_x[0];
     regs->x[26] = state->virt_x[1];
     regs->x[27] = state->virt_x[2];
@@ -397,14 +397,15 @@ static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64Thread
 // restarted call, a new thread or program) switches the guest's stack or its calls, which the
 // thread's return stack no longer follows: it starts over.
 static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, const GuestContext *regs) {
-    if (regs->pc != state->context_pc || regs->sp != aarch64_guest_sp(state)) aarch64_return_stack_clear(state);
+    uint64_t old_sp = aarch64_guest_sp(state);
+    if (regs->pc != state->context_pc || regs->sp != old_sp) aarch64_return_stack_clear(state);
     state->context_pc = regs->pc;
-    for (int index = 0; index < 31; ++index) state->saved_x[index] = regs->x[index];
+    memcpy(state->saved_x, regs->x, 31 * sizeof(uint64_t));
     state->virt_x[0] = regs->x[18];
     state->virt_x[1] = regs->x[26];
     state->virt_x[2] = regs->x[27];
     state->virt_x[3] = regs->x[28];
-    aarch64_set_guest_sp(state, regs->sp);
+    if (regs->sp != old_sp) aarch64_set_guest_sp(state, regs->sp);
     state->saved_nzcv = regs->pstate & UINT64_C(0xf0000000);
     state->saved_fpsr = regs->fpsr;
     state->saved_fpcr = regs->fpcr;
