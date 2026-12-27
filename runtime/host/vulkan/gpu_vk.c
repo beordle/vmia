@@ -96,6 +96,7 @@ enum {
     VK_QUEUE_COMPUTE_BIT = 0x2,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2,
     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4,
+    VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 0x8,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x1,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x2,
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x10,
@@ -3335,6 +3336,10 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 c->get_buf_mem_req(c->device, t->readback_buf, &req);
                 uint32_t mt = 0;
                 if (vk_find_mem_type(c, req.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                     &mt) ||
+                    vk_find_mem_type(c, req.memoryTypeBits,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
                     VkMemoryAllocateInfo mai = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -4160,7 +4165,7 @@ static void vk_ctx_unlock(VkGpuCtx *c) {
 static void vk_readback_rts(VkGpuCtx *c, void *const *rts, uint32_t n) {
     for (uint32_t ri = 0; ri < n && c->map_mem && c->unmap_mem; ++ri) {
         VkGpuTexture *rbt = (VkGpuTexture *)rts[ri];
-        if (!rbt || !rbt->readback_mem || !rbt->host_pixels) continue;
+        if (!rbt || !rbt->readback_mem || !rbt->host_pixels || rbt->skip_readback) continue;
         void *mapped = NULL;
         uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
         uint64_t rb_size = (uint64_t)rbt->width * (uint64_t)rbt->height * (uint64_t)bpp;
@@ -5780,7 +5785,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             };
                             c->cmd_copy_img(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-                            if (cur_resolve_rt->readback_buf) {
+                            if (cur_resolve_rt->readback_buf && !cur_resolve_rt->skip_readback) {
                                 vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy rbic = {
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -5939,7 +5944,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                 dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
                             }
                             vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                            if (dt->host_pixels && dt->readback_buf && dt->readback_mem && c->cmd_copy_img_to_buf) {
+                            if (dt->host_pixels && !dt->skip_readback && dt->readback_buf && dt->readback_mem && c->cmd_copy_img_to_buf) {
                                 vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy bic = {
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -6261,7 +6266,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 fprintf(stderr, "[vk-submit] calling queue_submit draws=%u idx=%u fbs=%u\n", stat_draws, stat_indexed, tmp_fb_count);
                 fflush(stderr);
             }
-            if (cur_rt && cur_rt->readback_mem && cur_rt->host_pixels) {
+            if (cur_rt && cur_rt->readback_mem && cur_rt->host_pixels && !cur_rt->skip_readback) {
                 int dup = 0;
                 for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                     if (readback_rts[ri] == cur_rt) dup = 1;
@@ -6341,7 +6346,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 for (uint32_t ri = 0; ri < readback_rt_n && c->map_mem && c->unmap_mem; ++ri) {
                     VkGpuTexture *rbt = readback_rts[ri];
-                    if (!rbt || !rbt->readback_mem || !rbt->host_pixels) continue;
+                    if (!rbt || !rbt->readback_mem || !rbt->host_pixels || rbt->skip_readback) continue;
                     void *mapped = NULL;
                     uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
                     uint64_t rb_size = (uint64_t)rbt->width * (uint64_t)rbt->height * (uint64_t)bpp;
