@@ -1172,10 +1172,85 @@ static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *hos
     return result;
 }
 
+static void darwin_syscall_stats_note(KernelTask *task, int64_t number, int64_t dur_ns) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period || dur_ns < 0) return;
+    enum { DSTATS_SLOTS = 32 };
+    typedef struct {
+        int32_t pid, tid;
+        int64_t since;
+        uint64_t total_calls, total_ns;
+        int64_t nr[DSTATS_SLOTS];
+        uint32_t count[DSTATS_SLOTS];
+        uint64_t ns[DSTATS_SLOTS];
+        uint64_t max_ns[DSTATS_SLOTS];
+        unsigned used;
+    } DarwinStats;
+    static _Thread_local DarwinStats s;
+    int32_t pid = task->process ? task->process->pid : 0;
+    int32_t tid = task->tid;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (s.pid != pid || s.tid != tid || !s.since) {
+        memset(&s, 0, sizeof(s));
+        s.pid = pid;
+        s.tid = tid;
+        s.since = now;
+    }
+    unsigned slot = s.used;
+    for (unsigned i = 0; i < s.used; ++i) {
+        if (s.nr[i] == number) { slot = i; break; }
+    }
+    if (slot == s.used) {
+        if (s.used < DSTATS_SLOTS) {
+            s.nr[slot] = number;
+            ++s.used;
+        } else {
+            slot = DSTATS_SLOTS - 1;
+            s.nr[slot] = 999999;
+        }
+    }
+    ++s.count[slot];
+    s.ns[slot] += (uint64_t)dur_ns;
+    if ((uint64_t)dur_ns > s.max_ns[slot]) s.max_ns[slot] = (uint64_t)dur_ns;
+    ++s.total_calls;
+    s.total_ns += (uint64_t)dur_ns;
+    if (now - s.since < period) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "darwin-syscalls: pid %d tid %d in %.2fs (%llu calls, %.1fms in syscalls):",
+                     pid, tid, (double)(now - s.since) / 1e9, (unsigned long long)s.total_calls,
+                     (double)s.total_ns / 1e6);
+    unsigned shown[8];
+    for (unsigned k = 0; k < 8 && k < s.used; ++k) {
+        unsigned best = s.used;
+        for (unsigned i = 0; i < s.used; ++i) {
+            int taken = 0;
+            for (unsigned j = 0; j < k; ++j) taken |= shown[j] == i;
+            if (!taken && (best == s.used || s.ns[i] > s.ns[best])) best = i;
+        }
+        if (best == s.used) break;
+        shown[k] = best;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " nr=%lld(%u,%.1fms,max=%.1fms)",
+                          (long long)s.nr[best], s.count[best], (double)s.ns[best] / 1e6,
+                          (double)s.max_ns[best] / 1e6);
+    }
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr);
+    }
+    memset(&s, 0, sizeof(s));
+    s.pid = pid;
+    s.tid = tid;
+    s.since = now;
+}
+
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
+    int64_t stats_began = linux_syscall_stats_period() ? kernel_clock_monotonic_ns() : -1;
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = kernel_darwin_state(task->process);
     GuestSyscall call = {0};
@@ -2546,6 +2621,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         kernel_darwin_thread(task)->abi_lock_held = 0;
         darwin_abi_unlock_raw(task->process, state);
     }
+    if (stats_began >= 0 && result.value != KERNEL_PARK)
+        darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
     return result;
 }
 
