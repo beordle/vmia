@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -176,7 +177,7 @@ static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock);
 
 // A memfd of `size` bytes, sparse. -1 when there is none.
 static int sparse_memfd(const char *name, size_t size) {
-    int fd = memfd_create(name, MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, name, 1u /* MFD_CLOEXEC */);
     if (fd >= 0 && ftruncate(fd, (off_t)size)) {
         close(fd);
         fd = -1;

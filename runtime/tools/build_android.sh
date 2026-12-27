@@ -14,7 +14,7 @@
 set -eu
 
 arch=aarch64
-api=31
+api=29
 out_dir=
 while [ "$#" -gt 0 ]; do
     case "$1" in

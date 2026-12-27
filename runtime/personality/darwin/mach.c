@@ -2765,11 +2765,20 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
         if (result != -LINUX_EAGAIN) break;
         if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) break;
         kernel_darwin_wait_unlock(kernel_current, darwin);
-        int woke = kernel_blocker_wait_interruptible(&blocker, deadline);
+        int woke = (options & MACH_SEND_INTERRUPT)
+                       ? kernel_blocker_wait_interruptible(&blocker, deadline)
+                       : kernel_blocker_wait_control(&blocker, deadline);
+        if (woke == -LINUX_EINTR && !(options & MACH_SEND_INTERRUPT))
+            kernel_signal_recalc(task);
         kernel_darwin_wait_lock(kernel_current, darwin);
         if (woke) {
-            result = woke == -LINUX_ETIMEDOUT ? MACH_SEND_TIMED_OUT : MACH_SEND_INTERRUPTED;
-            break;
+            if (woke == -LINUX_ETIMEDOUT) { result = MACH_SEND_TIMED_OUT; break; }
+            if (options & MACH_SEND_INTERRUPT) { result = MACH_SEND_INTERRUPTED; break; }
+            if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
+                __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
+                result = -LINUX_ERESTARTNOINTR;
+                break;
+            }
         }
     }
     kernel_wq_remove(&watch.queue, &waiter);
@@ -2882,7 +2891,11 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
             wait.next = port->senders;
             port->senders = &wait;
             kernel_darwin_wait_unlock(kernel_current, darwin);
-            int woke = kernel_blocker_wait_interruptible(send_blocker, deadline);
+            int woke = (options & MACH_SEND_INTERRUPT)
+                           ? kernel_blocker_wait_interruptible(send_blocker, deadline)
+                           : kernel_blocker_wait_control(send_blocker, deadline);
+            if (woke == -LINUX_EINTR && !(options & MACH_SEND_INTERRUPT))
+                kernel_signal_recalc(task);
             kernel_darwin_wait_lock(kernel_current, darwin);
             DarwinPort *still = kernel_darwin_receive_port(state, header.remote_port);
             if (still) {
@@ -2892,8 +2905,13 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
             }
             if (wait.result) { wait_err = wait.result; break; }
             if (woke) {
-                wait_err = woke == -LINUX_ETIMEDOUT ? MACH_SEND_TIMED_OUT : MACH_SEND_INTERRUPTED;
-                break;
+                if (woke == -LINUX_ETIMEDOUT) { wait_err = MACH_SEND_TIMED_OUT; break; }
+                if (options & MACH_SEND_INTERRUPT) { wait_err = MACH_SEND_INTERRUPTED; break; }
+                if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
+                    __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
+                    wait_err = -LINUX_ERESTARTNOINTR;
+                    break;
+                }
             }
         }
         if (wait_err) return wait_err;

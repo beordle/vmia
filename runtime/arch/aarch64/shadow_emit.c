@@ -1830,6 +1830,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     }
     AArch64Decoded d;
     aarch64_decode(insn, pc, c->isa, c->cpu, &d);
+    insn = d.insn;
     unsigned rd = d.rd, rn = d.rn;
     switch (d.kind) {
     case AARCH64_DECODED_ILLEGAL: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;

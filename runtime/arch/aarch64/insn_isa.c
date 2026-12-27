@@ -133,7 +133,8 @@ static GuestIsaRequirement load_store(uint32_t insn) {
     if ((insn & 0x3f200c00u) == 0x38200000u) { // atomic memory operations
         unsigned o3 = bits(insn, 15, 1), opc = bits(insn, 12, 3);
         if (!o3 || opc == 0) return lse(); // LDADD ... LDUMIN, SWP
-        if (opc == 4 && (insn & 0x00ff0000u) == 0x00bf0000u) return need(GUEST_A64_LRCPC); // LDAPR
+        if (opc == 4 && (insn & 0x00ff0000u) == 0x00bf0000u)
+            return (GuestIsaRequirement){.feature = GUEST_A64_LRCPC, .encoding = NONE, .op = AARCH64_ISA_OP_LDAPR}; // LDAPR
         return need(UNRECORDED); // ST64B and the like (LS64)
     }
     if ((insn & 0xff200c00u) == 0x19200000u) return need(GUEST_A64_LSE128);    // LDCLRP, LDSETP, SWPP
@@ -269,7 +270,7 @@ GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
 #define HWCAP(feature) [GUEST_CPU_AARCH64_HWCAP] = WORD_BIT(feature)
 const GuestIsaTranslator aarch64_isa_translator = {
     .machine = GUEST_AARCH64,
-    .emulated = {HWCAP(GUEST_A64_ATOMICS)},
+    .emulated = {[GUEST_CPU_AARCH64_HWCAP] = WORD_BIT(GUEST_A64_ATOMICS) | WORD_BIT(GUEST_A64_LRCPC)},
     .carried =
         {
             [GUEST_CPU_AARCH64_HWCAP] =

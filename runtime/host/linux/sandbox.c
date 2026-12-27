@@ -51,6 +51,7 @@ static int landlock_active;
 
 int linux_sandbox_landlock_active(void) { return landlock_active; }
 
+#ifndef __ANDROID__
 static void add_path_rule(int ruleset_fd, const char *path, uint64_t access) {
     if (!path || !*path) return;
     int fd = open(path, O_PATH | O_CLOEXEC);
@@ -64,8 +65,14 @@ static void add_path_rule(int ruleset_fd, const char *path, uint64_t access) {
     (void)syscall(LANDLOCK_SYS_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
     close(fd);
 }
+#endif
 
 int host_sandbox_enter(const HostSandboxPolicy *policy) {
+#ifdef __ANDROID__
+    // Android's untrusted_app seccomp filter kills processes with SIGSYS on Landlock syscalls (444+).
+    (void)policy;
+    return 0;
+#else
     if (!policy) return 0;
     // If any allowed path is "/", the guest explicitly mounted the entire host root.
     for (size_t i = 0; i < policy->read_count; ++i)
@@ -114,4 +121,5 @@ int host_sandbox_enter(const HostSandboxPolicy *policy) {
     }
     landlock_active = 1;
     return 0;
+#endif
 }

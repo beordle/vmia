@@ -714,7 +714,7 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
 // Unclaimed moved channels have a tighter limit so starting daemons cannot
 // exhaust the global pool while their receive rights are still in transit.
 static int channel_has_send_space(const KernelChannels *channels, const KernelChannel *ch) {
-    const unsigned max_per_channel = (ch && ch->receive_in) ? 16 : KERNEL_CHANNEL_QUEUE_LIMIT;
+    const unsigned max_per_channel = (ch && ch->receive_in) ? (KERNEL_CHANNEL_QUEUE_LIMIT < 64 ? KERNEL_CHANNEL_QUEUE_LIMIT : 64) : KERNEL_CHANNEL_QUEUE_LIMIT;
     const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 512 ? 128 :
                                          KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
     unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;

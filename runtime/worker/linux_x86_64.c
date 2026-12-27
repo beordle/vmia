@@ -87,6 +87,10 @@
 #include "../host/posix/detach.h"
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
+#if defined(__aarch64__)
+#include "arch/aarch64/advsimd.h"
+#include "arch/aarch64/cpu_state.h"
+#endif
 #include "core/instance/launch.h"
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
@@ -670,7 +674,7 @@ static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target,
     }
 
     // 2. Otherwise promote anonymous source+target onto a fresh shared memfd so both aliases stay coherent.
-    int fd = memfd_create("vmia-remap", MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, "vmia-remap", 1u /* MFD_CLOEXEC */);
     if (fd >= 0 && ftruncate(fd, (off_t)size) == 0) {
         void *tmp = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (tmp != MAP_FAILED) {
@@ -1391,7 +1395,7 @@ static void open_instance(WorkerProcess *self) {
         close(output);
         if (!recording) fail("cannot map instance recording");
     }
-    int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, "vmia-instance", 1u /* MFD_CLOEXEC */);
     if (fd < 0 || ftruncate(fd, (off_t)KERNEL_DARWIN_INSTANCE_BYTES)) fail("cannot make the process table");
     KernelInstanceShared *shared = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -1598,7 +1602,8 @@ static void keep_translations(void) {
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
-    if (self->process.pid == 1) keep_translations();
+    if (self->process.pid == 1 || (processes() && getpid() == (pid_t)processes()->lock_host))
+        keep_translations();
     linux_cross_engine_dump_counts();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
@@ -2381,11 +2386,36 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Kerne
     if (kernel_darwin_active(task->process) && regs) {
         const GuestAarch64Registers r = guest_aarch64_registers(regs);
         *r.pc = kernel_darwin_recover_pc(task, *r.pc);
+#if defined(__aarch64__)
+        // Darwin binaries (Apple Silicon / iOS) emit ARMv8.2+ FP16, DotProd and SHA3 instructions
+        // without probing HWCAP. On ARMv8.0-A hosts (e.g. Snapdragon 660 / Cortex-A72), emulate
+        // them cleanly via VMIA's SoftFloat-backed advsimd executor instead of delivering SIGILL.
+        if (fault && fault->signal == SIGILL && (fault->code == ILL_ILLOPC || fault->code == ILL_ILLOPN) &&
+            *r.pc >= 0x1000u && (*r.pc & 3u) == 0) {
+            uint32_t insn = 0;
+            if (guest_copy_in(task->process->memory, *r.pc, &insn, sizeof(insn)) == 0) {
+                AArch64CpuState emu;
+                memset(&emu, 0, sizeof(emu));
+                aarch64_cpu_state_load(&emu, regs);
+                if (aarch64_advsimd_exec(&emu, insn,
+                                         AARCH64_FEATURE_FP16 | AARCH64_FEATURE_DOTPROD | AARCH64_FEATURE_SHA3) == 0) {
+                    emu.pc += 4;
+                    aarch64_cpu_state_save(&emu, regs);
+                    kernel_thread_safe_point(&thread_host, task, regs, NULL);
+                    return;
+                }
+            }
+        }
+#endif
         // An undefined instruction's word is in the syndrome: how one the translator lacks is found.
-        if (fault && linux_darwin_service_trace_enabled())
-            fprintf(stderr, "vmia: Darwin thread %d: signal %d (code %d) at pc %#llx, address %#llx, syndrome %#x, x30 %#llx\n",
-                    task->tid, fault->signal, (int)fault->code, (unsigned long long)*r.pc,
+        if (fault && (fault->signal == SIGILL || linux_darwin_service_trace_enabled())) {
+            uint32_t insn = 0;
+            if (fault->signal == SIGILL && *r.pc >= 0x1000u && (*r.pc & 3u) == 0)
+                (void)guest_copy_in(task->process->memory, *r.pc, &insn, sizeof(insn));
+            fprintf(stderr, "vmia: Darwin thread %d: signal %d (code %d) at pc %#llx (insn %#010x), address %#llx, syndrome %#x, x30 %#llx\n",
+                    task->tid, fault->signal, (int)fault->code, (unsigned long long)*r.pc, insn,
                     (unsigned long long)fault->address, (unsigned)fault->esr, (unsigned long long)r.x[30]);
+        }
     }
     kernel_thread_safe_point(&thread_host, task, regs, fault);
 }

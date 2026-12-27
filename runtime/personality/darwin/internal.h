@@ -5,13 +5,15 @@
 // (darwin_syscall.c, darwin_iokit.c, darwin_socket.c, ...). Not part of the public kernel API.
 
 #include "personality/darwin/state.h"
+#include "core/event/kernel_lock.h"
 #include "core/instance/channel.h"
 #include "core/task/task.h"
 
 struct Instance;
 
 enum {
-    MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_SEND_TIMEOUT = 0x10, MACH_RECEIVE_TIMEOUT = 0x100,
+    MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_SEND_TIMEOUT = 0x10,
+    MACH_SEND_INTERRUPT = 0x40, MACH_RECEIVE_TIMEOUT = 0x100,
     MACH_RECEIVE_INTERRUPT = 0x400,
     MACH_SEND_INVALID_DATA = 0x10000002, MACH_SEND_INVALID_DEST = 0x10000003, MACH_SEND_TIMED_OUT = 0x10000004,
     MACH_SEND_INTERRUPTED = 0x10000007,
@@ -272,5 +274,63 @@ int darwin_sigaction(KernelTask *task, const uint64_t args[8]);
 int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]);
 int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
 int darwin_sysv_ipc(KernelTask *task, enum KernelDarwinSandboxSysVOp kind);
+
+// Direct Darwin calls enter without the BSD syscall locks (locks->mm). Protect the
+// guest VMA tree (memory->region_root) against concurrent mmap/munmap/mprotect edits
+// by sibling threads during validation and copy.
+static inline int darwin_guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int err = guest_copy_in(memory, address, out, size);
+    if (took) kernel_lock_release(task);
+    return err;
+}
+static inline int darwin_guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int err = guest_copy_out(memory, address, data, size);
+    if (took) kernel_lock_release(task);
+    return err;
+}
+static inline int darwin_guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int err = guest_copy_string(memory, address, out, capacity);
+    if (took) kernel_lock_release(task);
+    return err;
+}
+static inline size_t darwin_guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    size_t n = guest_memory_prefix(memory, start, size, required);
+    if (took) kernel_lock_release(task);
+    return n;
+}
+static inline int darwin_guest_memory_access_at(const GuestMemory *memory, uint64_t address) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int acc = guest_memory_access_at(memory, address);
+    if (took) kernel_lock_release(task);
+    return acc;
+}
+static inline int darwin_guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
+    KernelTask *task = kernel_current;
+    int took = task && task->process && task->process->memory == memory && !task->locks_held && !task->block_depth;
+    if (took) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int found = guest_memory_region_near(memory, address, index);
+    if (took) kernel_lock_release(task);
+    return found;
+}
+#define guest_copy_in darwin_guest_copy_in
+#define guest_copy_out darwin_guest_copy_out
+#define guest_copy_string darwin_guest_copy_string
+#define guest_memory_prefix darwin_guest_memory_prefix
+#define guest_memory_access_at darwin_guest_memory_access_at
+#define guest_memory_region_near darwin_guest_memory_region_near
 
 #endif

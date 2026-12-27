@@ -176,8 +176,15 @@ static KernelTask *task_of_state(AArch64ThreadState *state) {
 
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
-    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s\n",
-            (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal");
+    LinuxGuestThread *cur = linux_thread_current();
+    ShadowThread *st = cur && cur->engine_state ? shadow_of(cur) : NULL;
+    int pid = cur && cur->task && cur->task->process ? cur->task->process->pid : -1;
+    uint64_t x0 = st ? st->arch.saved_x[0] : 0;
+    uint64_t x8 = st ? st->arch.saved_x[8] : 0;
+    uint64_t lr = st ? st->arch.saved_x[30] : 0;
+    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s (pid=%d x0=%#llx x8=%#llx lr=%#llx)\n",
+            (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal",
+            pid, (unsigned long long)x0, (unsigned long long)x8, (unsigned long long)lr);
     _exit(128 + (signal & 0x7f));
 }
 
@@ -364,6 +371,15 @@ static void follow_program(LinuxEngineSpace *space, int darwin) {
     if (!darwin) return;
     space->isa.enforced = 0;
     space->cpu.baseline = GUEST_CPU_HOST;
+    // Darwin binaries (Apple Silicon / iOS) emit ARMv8.1+ LSE atomics and ARMv8.3 LDAPR inline
+    // without probing HWCAP; emulate whichever of those this host CPU lacks (e.g. ARMv8.0-A).
+    GuestCpuModel host;
+    if (!guest_cpu_host(GUEST_AARCH64, &host)) {
+        for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
+            space->isa.native[i] = host.words[i];
+            space->isa.emulated[i] = ~host.words[i] & aarch64_isa_translator.emulated[i];
+        }
+    }
 }
 
 static const char *shadow_init(const LinuxEngineConfig *config) {

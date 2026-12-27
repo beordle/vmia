@@ -358,14 +358,41 @@ void aarch64_decode(uint32_t insn, uint64_t pc, const GuestIsaPolicy *isa, const
     d->rn = (insn >> 5) & 31u;
     d->ra = (insn >> 10) & 31u;
     d->rm = (insn >> 16) & 31u;
-    // The guest's instruction set (insn_isa.h): only for a named baseline.
-    if (isa && isa->enforced) {
-        GuestIsaRequirement requirement = aarch64_isa_requirement(insn);
-        switch (guest_isa_action(isa, &requirement)) {
-        case GUEST_ISA_FORBID: return set(d, AARCH64_DECODED_ILLEGAL);
-        case GUEST_ISA_LEGACY: return set(d, AARCH64_DECODED_LEGACY);
-        case GUEST_ISA_EMULATE: return set(d, AARCH64_DECODED_LSE_EMULATE);
-        case GUEST_ISA_RUN: break;
+    // The guest's instruction set (insn_isa.h): enforce for a named baseline, and also emulate
+    // host-missing instructions (LSE atomics, LDAPR) when `isa->emulated` is populated (e.g. Darwin
+    // binaries running on an ARMv8.0-A host).
+    if (isa) {
+        if (isa->enforced) {
+            GuestIsaRequirement requirement = aarch64_isa_requirement(insn);
+            switch (guest_isa_action(isa, &requirement)) {
+            case GUEST_ISA_FORBID: return set(d, AARCH64_DECODED_ILLEGAL);
+            case GUEST_ISA_LEGACY: return set(d, AARCH64_DECODED_LEGACY);
+            case GUEST_ISA_EMULATE:
+                if (requirement.op == AARCH64_ISA_OP_LDAPR) {
+                    insn = (insn & 0xc00003ffu) | 0x08dffc00u; // LDAPR{B,H,} -> LDAR{B,H,}
+                    d->insn = insn;
+                    break;
+                }
+                return set(d, AARCH64_DECODED_LSE_EMULATE);
+            case GUEST_ISA_RUN: break;
+            }
+        } else if (isa->emulated[GUEST_CPU_AARCH64_HWCAP]) {
+            GuestIsaRequirement requirement = aarch64_isa_requirement(insn);
+            if (requirement.op && guest_cpu_words_have(isa->emulated, requirement.feature)) {
+                if (requirement.op == AARCH64_ISA_OP_LDAPR) {
+                    insn = (insn & 0xc00003ffu) | 0x08dffc00u; // LDAPR{B,H,} -> LDAR{B,H,}
+                    d->insn = insn;
+                } else {
+                    return set(d, AARCH64_DECODED_LSE_EMULATE);
+                }
+            } else if (requirement.feature != GUEST_CPU_FEATURE_NONE &&
+                       !guest_cpu_words_have(isa->native, requirement.feature)) {
+                if (requirement.legacy) return set(d, AARCH64_DECODED_LEGACY);
+                // Host lacks this ARMv8.1+ extension: trap directly to safe_point (FN_TRAP_ILLEGAL ->
+                // ILL_ILLOPN) so aarch64_advsimd_exec can emulate it without relying on host SIGILL
+                // delivery (which vendor Vulkan drivers such as Adreno can reset to SIG_DFL).
+                return set(d, AARCH64_DECODED_ILLEGAL);
+            }
         }
     }
     unsigned op0 = (insn >> 25) & 0xfu;
