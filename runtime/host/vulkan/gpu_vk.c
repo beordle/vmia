@@ -16,10 +16,13 @@ static void *vk_dlsym(VmiaDlHandle h, const char *sym) { return (void *)(uintptr
 static void vk_dlclose(VmiaDlHandle h) { if (h) FreeLibrary(h); }
 #else
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 typedef void *VmiaDlHandle;
 static VmiaDlHandle vk_dlopen(const char *name) { return dlopen(name, RTLD_LAZY | RTLD_GLOBAL); }
@@ -1009,6 +1012,20 @@ typedef struct {
     struct { uint32_t kind; void *obj; } *retired;
     uint32_t retired_count;
     uint32_t retired_cap;
+    pthread_mutex_t tex_mu;
+    void *tex_head;
+#ifdef __ANDROID__
+    int has_ahb_ext;
+    void *get_ahb_props; // PFN_vkGetAndroidHardwareBufferPropertiesANDROID
+    void *ahb_dl;
+    void *ahb_buf[2];
+    VkImage ahb_img[2];
+    VkDeviceMemory ahb_mem[2];
+    uint32_t ahb_layout[2];
+    uint32_t ahb_w, ahb_h, ahb_slot;
+    int ahb_sock;
+    int ahb_failed;
+#endif
 #endif
 } VkGpuCtx;
 
@@ -1085,13 +1102,17 @@ typedef struct {
     uint32_t cur_layout;
     uint32_t bpp;
     int rt_initialized;
+    int skip_readback;
     int has_storage_usage;
     int is_depth;
     int has_stencil;
     uint8_t *host_pixels; // borrowed shared IOSurface VA if present
     uint64_t host_pixels_size;
     void *soft_tex;
+    struct VkGpuTextureNode *next_tex;
 } VkGpuTexture;
+
+static VkGpuCtx *g_last_vk_ctx = NULL;
 
 typedef struct {
     VkSampler sampler;
@@ -1603,8 +1624,23 @@ static void *vk_context_create(void) {
         .pQueueCreateInfos = &qci,
         .pEnabledFeatures = enabled_features,
     };
+#ifdef __ANDROID__
+    static const char *const kAndroidAhbExts[] = {"VK_ANDROID_external_memory_android_hardware_buffer"};
+    int has_ahb_ext = 0;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = kAndroidAhbExts;
+#endif
     VkDevice dev = NULL;
     VkResult dev_rc = create_dev(chosen, &dci, NULL, &dev);
+#ifdef __ANDROID__
+    if (dev_rc == VK_SUCCESS && dev) {
+        has_ahb_ext = 1;
+    } else {
+        dci.enabledExtensionCount = 0;
+        dci.ppEnabledExtensionNames = NULL;
+        dev_rc = create_dev(chosen, &dci, NULL, &dev);
+    }
+#endif
     if (dev_rc != VK_SUCCESS || !dev) {
         has_depth_clamp = 0;
         has_occ_precise = 0;
@@ -1721,6 +1757,16 @@ static void *vk_context_create(void) {
     c->cmd_barrier = (PFN_vkCmdPipelineBarrier)gipa(inst, "vkCmdPipelineBarrier");
     c->queue_submit = (PFN_vkQueueSubmit)gipa(inst, "vkQueueSubmit");
     c->queue_wait_idle = (PFN_vkQueueWaitIdle)gipa(inst, "vkQueueWaitIdle");
+#ifndef _WIN32
+    pthread_mutex_init(&c->tex_mu, NULL);
+#ifdef __ANDROID__
+    c->has_ahb_ext = has_ahb_ext;
+    c->ahb_sock = -1;
+    if (has_ahb_ext)
+        c->get_ahb_props = (void *)gipa(inst, "vkGetAndroidHardwareBufferPropertiesANDROID");
+#endif
+#endif
+    g_last_vk_ctx = c;
 
     PFN_vkGetPhysicalDeviceMemoryProperties get_mp =
         (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
@@ -2126,6 +2172,23 @@ static void vk_async_shutdown(VkGpuCtx *c);
 static void vk_context_destroy(void *ctx) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!c) return;
+    if (g_last_vk_ctx == c) g_last_vk_ctx = NULL;
+#ifdef __ANDROID__
+    if (c->ahb_sock >= 0) { close(c->ahb_sock); c->ahb_sock = -1; }
+    for (int i = 0; i < 2; ++i) {
+        if (c->ahb_img[i] && c->device && c->destroy_img) c->destroy_img(c->device, c->ahb_img[i], NULL);
+        if (c->ahb_mem[i] && c->device && c->free_mem) c->free_mem(c->device, c->ahb_mem[i], NULL);
+    }
+    if (c->ahb_dl) {
+        void (*ahb_rel)(void *) = (void (*)(void *))vk_dlsym(c->ahb_dl, "AHardwareBuffer_release");
+        if (ahb_rel) {
+            if (c->ahb_buf[0]) ahb_rel(c->ahb_buf[0]);
+            if (c->ahb_buf[1]) ahb_rel(c->ahb_buf[1]);
+        }
+        vk_dlclose(c->ahb_dl);
+        c->ahb_dl = NULL;
+    }
+#endif
     vk_async_shutdown(c);
     vk_pipeline_cache_save(c);
     if (c->pipeline_cache && c->device && c->destroy_pipeline_cache)
@@ -2635,6 +2698,17 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
     }
     if (kind == VMIA_GPU_OBJ_TEXTURE) {
         VkGpuTexture *t = (VkGpuTexture *)backend_obj;
+#ifndef _WIN32
+        if (c) {
+            pthread_mutex_lock(&c->tex_mu);
+            VkGpuTexture **pp = (VkGpuTexture **)&c->tex_head;
+            while (*pp) {
+                if (*pp == t) { *pp = (VkGpuTexture *)t->next_tex; break; }
+                pp = (VkGpuTexture **)&(*pp)->next_tex;
+            }
+            pthread_mutex_unlock(&c->tex_mu);
+        }
+#endif
         for (uint32_t lv = 0; lv < 16u; ++lv) {
             if (t->mip_fbs[lv] && t->mip_fbs[lv] != t->fb && c && c->device && c->destroy_fb)
                 c->destroy_fb(c->device, t->mip_fbs[lv], NULL);
@@ -3244,6 +3318,14 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             }
         }
     }
+#ifndef _WIN32
+    if (c) {
+        pthread_mutex_lock(&c->tex_mu);
+        t->next_tex = (struct VkGpuTextureNode *)c->tex_head;
+        c->tex_head = t;
+        pthread_mutex_unlock(&c->tex_mu);
+    }
+#endif
     return t;
 }
 
@@ -5532,7 +5614,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (cur_rt && cur_rt->img && cur_rt->sample_count > 1u) {
                     vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt) {
-                        if (cur_resolve_rt->readback_buf && c->cmd_copy_img_to_buf) {
+                        if (!cur_resolve_rt->skip_readback && cur_resolve_rt->readback_buf && c->cmd_copy_img_to_buf) {
                             vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             VkBufferImageCopy rbic = {
                                 .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -5550,7 +5632,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         cur_resolve_rt->rt_initialized = 1;
                     }
-                } else if (cur_rt && cur_rt->img && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
+                } else if (cur_rt && cur_rt->img && !cur_rt->skip_readback && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
                     if (g_vk_trace >= 2 && cur_natt > 1u && cur_rts[1] && cur_rts[1]->img && cur_rts[1]->readback_buf) {
                         vk_transition_image(c, cb, cur_rts[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                         VkBufferImageCopy bic1 = {
@@ -6592,3 +6674,245 @@ const KernelGpuBackend *kernel_gpu_vulkan_backend_probe(void) {
     vk_context_destroy(ctx);
     return &kernel_gpu_vulkan_backend;
 }
+
+#ifdef __ANDROID__
+typedef struct {
+    uint32_t width, height, layers, format;
+    uint64_t usage;
+    uint32_t stride, rfu0;
+    uint64_t rfu1;
+} VmiaAhbDesc;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t handleTypes;
+} VkExternalMemoryImageCreateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkImage image;
+    VkBuffer buffer;
+} VkMemoryDedicatedAllocateInfo;
+
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    uint64_t allocationSize;
+    uint32_t memoryTypeBits;
+} VkAndroidHardwareBufferPropertiesANDROID;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    void *buffer;
+} VkImportAndroidHardwareBufferInfoANDROID;
+
+typedef VkResult (*PFN_vkGetAhbProps)(VkDevice, const void *, VkAndroidHardwareBufferPropertiesANDROID *);
+
+static void vk_ahb_transition(const VkGpuCtx *c, VkCommandBuffer cb, VkImage img, uint32_t *cur_layout, uint32_t new_layout) {
+    if (*cur_layout == new_layout) return;
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = (*cur_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ? VK_ACCESS_TRANSFER_WRITE_BIT : 0x00008000u,
+        .dstAccessMask = (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ? VK_ACCESS_TRANSFER_WRITE_BIT : 0x00008000u,
+        .oldLayout = *cur_layout,
+        .newLayout = new_layout,
+        .srcQueueFamilyIndex = ~0u,
+        .dstQueueFamilyIndex = ~0u,
+        .image = img,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    c->cmd_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    *cur_layout = new_layout;
+}
+
+static int vk_ahb_init(VkGpuCtx *c, uint32_t width, uint32_t height, const char *state_dir) {
+    if (c->ahb_sock >= 0 && c->ahb_w == width && c->ahb_h == height) return 1;
+    if (c->ahb_failed) return 0;
+    if (!c->has_ahb_ext || !c->get_ahb_props || !c->cmd_blit_img || !state_dir || !*state_dir) {
+        c->ahb_failed = 1;
+        return 0;
+    }
+    int (*ahb_alloc)(const VmiaAhbDesc *, void **) =
+        (int (*)(const VmiaAhbDesc *, void **))dlsym(RTLD_DEFAULT, "AHardwareBuffer_allocate");
+    int (*ahb_send)(const void *, int) =
+        (int (*)(const void *, int))dlsym(RTLD_DEFAULT, "AHardwareBuffer_sendHandleToUnixSocket");
+    void (*ahb_rel)(void *) =
+        (void (*)(void *))dlsym(RTLD_DEFAULT, "AHardwareBuffer_release");
+    if (!ahb_alloc || !ahb_send || !ahb_rel) {
+        if (!c->ahb_dl) c->ahb_dl = dlopen("libnativewindow.so", RTLD_LAZY);
+        if (!c->ahb_dl) c->ahb_dl = dlopen("libandroid.so", RTLD_LAZY);
+        if (c->ahb_dl) {
+            ahb_alloc = (int (*)(const VmiaAhbDesc *, void **))dlsym(c->ahb_dl, "AHardwareBuffer_allocate");
+            ahb_send = (int (*)(const void *, int))dlsym(c->ahb_dl, "AHardwareBuffer_sendHandleToUnixSocket");
+            ahb_rel = (void (*)(void *))dlsym(c->ahb_dl, "AHardwareBuffer_release");
+        }
+    }
+    if (!ahb_alloc || !ahb_send || !ahb_rel) { c->ahb_failed = 1; return 0; }
+
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    if (snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/run/ahb.sock", state_dir) >= (int)sizeof(sun.sun_path))
+        return 0;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
+        close(fd);
+        return 0; // APK listener not ready yet; fall back cleanly and retry next frame.
+    }
+
+    VmiaAhbDesc desc = {
+        .width = width,
+        .height = height,
+        .layers = 1,
+        .format = 1u, // AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
+        .usage = (1ULL << 8) | (1ULL << 9), // GPU_SAMPLED_IMAGE | GPU_COLOR_OUTPUT
+    };
+    PFN_vkGetAhbProps get_props = (PFN_vkGetAhbProps)c->get_ahb_props;
+    for (int i = 0; i < 2; ++i) {
+        if (ahb_alloc(&desc, &c->ahb_buf[i]) != 0 || !c->ahb_buf[i]) goto fail;
+        VkExternalMemoryImageCreateInfo ext_ci = {
+            .sType = 1000072001u, // VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO
+            .handleTypes = 0x00000400u, // VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+        };
+        VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &ext_ci,
+            .imageType = 1u, // VK_IMAGE_TYPE_2D
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = 1,
+            .tiling = 0u, // VK_IMAGE_TILING_OPTIMAL
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .sharingMode = 0,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        if (c->create_img(c->device, &ici, NULL, &c->ahb_img[i]) != VK_SUCCESS || !c->ahb_img[i]) goto fail;
+        VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
+            .sType = 1000129001u, // VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID
+        };
+        if (get_props(c->device, c->ahb_buf[i], &ahb_props) != VK_SUCCESS) goto fail;
+        uint32_t mt = 0;
+        if (!vk_find_mem_type(c, ahb_props.memoryTypeBits, 0, &mt)) goto fail;
+        VkMemoryDedicatedAllocateInfo ded = {
+            .sType = 1000127000u, // VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+            .image = c->ahb_img[i],
+        };
+        VkImportAndroidHardwareBufferInfoANDROID imp = {
+            .sType = 1000129003u, // VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID
+            .pNext = &ded,
+            .buffer = c->ahb_buf[i],
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &imp,
+            .allocationSize = ahb_props.allocationSize,
+            .memoryTypeIndex = mt,
+        };
+        if (c->alloc_mem(c->device, &mai, NULL, &c->ahb_mem[i]) != VK_SUCCESS || !c->ahb_mem[i]) goto fail;
+        if (c->bind_img_mem(c->device, c->ahb_img[i], c->ahb_mem[i], 0) != VK_SUCCESS) goto fail;
+        c->ahb_layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (ahb_send(c->ahb_buf[i], fd) != 0) goto fail;
+    }
+    c->ahb_sock = fd;
+    c->ahb_w = width;
+    c->ahb_h = height;
+    c->ahb_slot = 0;
+    if (g_vk_trace) fprintf(stderr, "[vk-ahb] zero-copy AHardwareBuffer ready (%ux%u)\n", width, height);
+    return 1;
+fail:
+    close(fd);
+    for (int i = 0; i < 2; ++i) {
+        if (c->ahb_img[i]) { c->destroy_img(c->device, c->ahb_img[i], NULL); c->ahb_img[i] = 0; }
+        if (c->ahb_mem[i]) { c->free_mem(c->device, c->ahb_mem[i], NULL); c->ahb_mem[i] = 0; }
+        if (c->ahb_buf[i]) { ahb_rel(c->ahb_buf[i]); c->ahb_buf[i] = NULL; }
+    }
+    c->ahb_failed = 1;
+    return 0;
+}
+
+int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_t height, const char *state_dir) {
+    VkGpuCtx *c = g_last_vk_ctx;
+    if (!c || !pixels_va || !width || !height || !c->device || !c->queue || !c->cmd_pool) return 0;
+    VkGpuTexture *tex = NULL;
+    pthread_mutex_lock(&c->tex_mu);
+    for (VkGpuTexture *t = (VkGpuTexture *)c->tex_head; t; t = (VkGpuTexture *)t->next_tex) {
+        if (t->host_pixels == (const uint8_t *)pixels_va && t->img && t->width == width && t->height == height) {
+            tex = t;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->tex_mu);
+    if (!tex) return 0;
+
+    vk_ctx_lock(c);
+    vk_async_drain(c);
+    if (!vk_ahb_init(c, width, height, state_dir)) {
+        vk_ctx_unlock(c);
+        return 0;
+    }
+    tex->skip_readback = 1;
+    uint32_t slot = c->ahb_slot;
+    c->ahb_slot ^= 1u;
+
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->cmd_pool,
+        .level = 0,
+        .commandBufferCount = 1,
+    };
+    int ok = 0;
+    if (c->alloc_cmd_bufs && c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = 1u, // ONE_TIME_SUBMIT
+        };
+        if (c->begin_cmd(cb, &bi) == VK_SUCCESS) {
+            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vk_ahb_transition(c, cb, c->ahb_img[slot], &c->ahb_layout[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageBlit region = {
+                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .srcOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}},
+                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .dstOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}},
+            };
+            c->cmd_blit_img(cb, tex->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            c->ahb_img[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &region, 0u /* VK_FILTER_NEAREST */);
+            vk_ahb_transition(c, cb, c->ahb_img[slot], &c->ahb_layout[slot], VK_IMAGE_LAYOUT_GENERAL);
+            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (c->end_cmd(cb) == VK_SUCCESS) {
+                VkSubmitInfo si = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cb,
+                };
+                if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                    (void)c->queue_wait_idle(c->queue);
+                    ok = 1;
+                }
+            }
+        }
+        if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+    }
+    vk_ctx_unlock(c);
+    if (!ok) return 0;
+    if (send(c->ahb_sock, &slot, sizeof(slot), MSG_NOSIGNAL) != (ssize_t)sizeof(slot)) {
+        close(c->ahb_sock);
+        c->ahb_sock = -1;
+        return 0;
+    }
+    return 1;
+}
+#else
+int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_t height, const char *state_dir) {
+    (void)pixels_va; (void)width; (void)height; (void)state_dir;
+    return 0;
+}
+#endif

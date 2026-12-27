@@ -285,6 +285,7 @@ typedef struct {
     int (*service_surface)(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint);
     int (*service_memory_entry)(void *view, uint64_t size, int writable, uint32_t *endpoint);
     void (*scanout_present)(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t bpr);
+    int (*scanout_present_gpu)(const void *pixels_va, uint32_t width, uint32_t height);
 } DarwinHost;
 
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.

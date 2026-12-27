@@ -1375,7 +1375,24 @@ static int darwin_framebuffer_client_rpc(KernelTask *task, const DarwinHost *dar
         uint32_t surface = 0;
         status = darwin_iokit_framebuffer_swap(request.input, request.input_size, port->framebuffer_pending_swap, &surface);
         if (!status && surface) {
-            status = kernel_darwin_scanout_present(task, darwin, surface);
+            int gpu_done = 0;
+            if (darwin && darwin->scanout_present_gpu && request.input_size >= 0xb0u) {
+                uint64_t guest_va = 0;
+                uint32_t gw = 0, gh = 0;
+                memcpy(&guest_va, request.input + 0xa0, sizeof(guest_va));
+                memcpy(&gw, request.input + 0xa8, sizeof(gw));
+                memcpy(&gh, request.input + 0xac, sizeof(gh));
+                if (guest_va && gw >= 320 && gw <= DARWIN_SURFACE_MAX_DIMENSION &&
+                    gh >= 240 && gh <= DARWIN_SURFACE_MAX_DIMENSION) {
+                    const void *pixels_va = guest_memory_data(memory, guest_va);
+                    if (pixels_va && darwin->scanout_present_gpu(pixels_va, gw, gh)) {
+                        gpu_done = 1;
+                    }
+                }
+            }
+            if (!gpu_done) {
+                status = kernel_darwin_scanout_present(task, darwin, surface);
+            }
             if (status && darwin && darwin->diag_log) {
                 DarwinSurfaceLayout layout = {0};
                 if (!kernel_darwin_surface_layout(task, surface, &layout))

@@ -38,11 +38,27 @@ echo "[3/5] Linking manifest & resources with aapt2..."
     --manifest "$SCRIPT_DIR/AndroidManifest.xml" \
     -o "$WORK/unsigned.apk"
 
-echo "[4/5] Packaging classes.dex and lib/arm64-v8a/libvmia.so..."
+echo "[4/5] Packaging classes.dex, libvmia.so and libvmia_ahb.so..."
 cp "$WORK/dex/classes.dex" "$WORK/apk/classes.dex"
 cp "$VMIA_BIN" "$WORK/apk/lib/arm64-v8a/libvmia.so"
 chmod 755 "$WORK/apk/lib/arm64-v8a/libvmia.so"
-(cd "$WORK/apk" && zip -q -r "$WORK/unsigned.apk" classes.dex lib/arm64-v8a/libvmia.so)
+
+NDK_CC=""
+for d in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "$SDK"/ndk/*; do
+    [ -d "$d" ] || continue
+    for c in "$d"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android29-clang; do
+        if [ -x "$c" ]; then NDK_CC="$c"; break 2; fi
+    done
+done
+if [ -n "$NDK_CC" ] && [ -f "$SCRIPT_DIR/jni/vmia_ahb_jni.c" ]; then
+    "$NDK_CC" -O2 -shared -fPIC \
+        "$SCRIPT_DIR/jni/vmia_ahb_jni.c" \
+        -landroid -o "$WORK/apk/lib/arm64-v8a/libvmia_ahb.so"
+    chmod 755 "$WORK/apk/lib/arm64-v8a/libvmia_ahb.so"
+    (cd "$WORK/apk" && zip -q -r "$WORK/unsigned.apk" classes.dex lib/arm64-v8a/libvmia.so lib/arm64-v8a/libvmia_ahb.so)
+else
+    (cd "$WORK/apk" && zip -q -r "$WORK/unsigned.apk" classes.dex lib/arm64-v8a/libvmia.so)
+fi
 
 echo "[5/5] Aligning & signing APK..."
 "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"

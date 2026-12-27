@@ -376,6 +376,18 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwi
         return DARWIN_IO_RETURN_UNSUPPORTED;
     if (surface->write_locks) return DARWIN_IO_RETURN_BUSY;
 
+    // Pure-GPU zero-copy scanout fast path (e.g. Android Vulkan AHardwareBuffer):
+    // bypasses copy_frame_backing and all CPU pixel copies when active.
+    if (darwin && darwin->scanout_present_gpu && !surface->host_ref && surface->mapping) {
+        uint64_t page = task->process->memory->page_size;
+        if (surface->length >= 2 * page + display.size) {
+            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + 2 * page);
+            if (pixels_va && darwin->scanout_present_gpu(pixels_va, display.width, display.height)) {
+                return 0;
+            }
+        }
+    }
+
     KernelObjectId next;
     uint32_t status;
     if (surface->host_ref && surface->copy_host_pixels) {

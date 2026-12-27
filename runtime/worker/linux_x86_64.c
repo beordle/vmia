@@ -949,6 +949,11 @@ static void linux_darwin_scanout_present(const uint8_t *bgra, uint32_t width, ui
     atomic_store_explicit(&hdr->seq, ++shm_seq, memory_order_release);
 }
 
+static int linux_darwin_scanout_present_gpu(const void *pixels_va, uint32_t width, uint32_t height) {
+    if (!pixels_va || !width || !height || !worker.spec || !worker.spec->state_dir || !worker.spec->gui) return 0;
+    return kernel_gpu_vulkan_present_ahb(pixels_va, width, height, worker.spec->state_dir);
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
@@ -962,6 +967,7 @@ static const DarwinHost *linux_darwin_host(void) {
             .service_trace_enabled = linux_darwin_service_trace_enabled,
             .trace_stderr = linux_darwin_trace_stderr,
             .scanout_present = linux_darwin_scanout_present,
+            .scanout_present_gpu = linux_darwin_scanout_present_gpu,
         };
         const char *air_opt = debug_option("darwin-air");
         if (air_opt) {

@@ -9,6 +9,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
@@ -48,6 +49,20 @@ import java.util.concurrent.LinkedBlockingQueue;
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String PREFS = "vmia_ios_prefs";
     private static final String KEY_BASE_DIR = "base_dir";
+    private static boolean ahbJniLoaded = false;
+
+    static {
+        try {
+            System.loadLibrary("vmia_ahb");
+            ahbJniLoaded = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static native int nativeAhbOpenServer(String path);
+    private static native int nativeAhbAccept(int serverFd, HardwareBuffer[] outBufs);
+    private static native int nativeAhbWaitSlot(int clientFd);
+    private static native void nativeAhbClose(int fd);
 
     private SurfaceView surfaceView;
     private TextView statusText;
@@ -59,8 +74,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile boolean surfaceReady = false;
     private Process vmiaProcess;
     private Thread renderThread;
+    private Thread ahbThread;
     private Thread logThread;
     private Thread pointerThread;
+    private volatile boolean ahbActive = false;
+    private volatile int ahbServerFd = -1;
+    private volatile int ahbClientFd = -1;
+    private final HardwareBuffer[] ahbBuffers = new HardwareBuffer[2];
+    private final Bitmap[] ahbBitmaps = new Bitmap[2];
+    private volatile int ahbLastSlot = -1;
     private final LinkedBlockingQueue<String> pointerQueue = new LinkedBlockingQueue<>(256);
     private boolean touchDown = false;
     private int lastTouchRx = -1;
@@ -274,7 +296,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         File mtlDir = new File(baseDir, "MTLSimDriver.framework");
         File libsDir = new File(baseDir, "vmia-libs");
         File vmiaHome = new File(baseDir, "vmia-home");
-        vmiaHome.mkdirs();
+        File runDir = new File(vmiaHome, "run");
+        runDir.mkdirs();
 
         if (!new File(rootfs, "sbin/launchd_sim").exists()) {
             setStatus("Missing " + rootfs.getAbsolutePath() + "/sbin/launchd_sim");
@@ -300,6 +323,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             copyFileQuiet(savedRgba, displayRgba);
         } else {
             displayRgba.delete();
+        }
+        ahbActive = false;
+        ahbLastSlot = -1;
+        if (ahbJniLoaded) {
+            if (ahbClientFd >= 0) { nativeAhbClose(ahbClientFd); ahbClientFd = -1; }
+            if (ahbServerFd >= 0) { nativeAhbClose(ahbServerFd); ahbServerFd = -1; }
         }
         shmMap = null;
         shmPixels = null;
@@ -373,6 +402,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             vmiaProcess = pb.start();
             running = true;
+            startAhbServer(new File(runDir, "ahb.sock"));
             frameCount = 0;
             lastFrameMtime = 0;
             lastFrameSize = 0;
@@ -490,6 +520,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             try { vmiaProcess.destroy(); } catch (Exception ignored) {}
             vmiaProcess = null;
         }
+        ahbActive = false;
+        ahbLastSlot = -1;
+        if (ahbJniLoaded) {
+            if (ahbClientFd >= 0) { nativeAhbClose(ahbClientFd); ahbClientFd = -1; }
+            if (ahbServerFd >= 0) { nativeAhbClose(ahbServerFd); ahbServerFd = -1; }
+        }
         shmMap = null;
         shmPixels = null;
         uiHandler.post(() -> {
@@ -498,11 +534,90 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
+    private void startAhbServer(File sockFile) {
+        if (!ahbJniLoaded) return;
+        ahbActive = false;
+        ahbLastSlot = -1;
+        if (ahbClientFd >= 0) { nativeAhbClose(ahbClientFd); ahbClientFd = -1; }
+        if (ahbServerFd >= 0) { nativeAhbClose(ahbServerFd); ahbServerFd = -1; }
+        final int sfd = nativeAhbOpenServer(sockFile.getAbsolutePath());
+        if (sfd < 0) return;
+        ahbServerFd = sfd;
+        ahbThread = new Thread(() -> {
+            while (running && ahbServerFd == sfd) {
+                HardwareBuffer[] bufs = new HardwareBuffer[2];
+                int cfd = nativeAhbAccept(sfd, bufs);
+                if (cfd < 0) break;
+                ahbClientFd = cfd;
+                for (int i = 0; i < 2; ++i) {
+                    if (ahbBitmaps[i] != null) { ahbBitmaps[i].recycle(); ahbBitmaps[i] = null; }
+                    if (ahbBuffers[i] != null) { ahbBuffers[i].close(); ahbBuffers[i] = null; }
+                    ahbBuffers[i] = bufs[i];
+                    if (bufs[i] != null) {
+                        ahbBitmaps[i] = Bitmap.wrapHardwareBuffer(bufs[i], null);
+                    }
+                }
+                if (ahbBuffers[0] != null) {
+                    int w = ahbBuffers[0].getWidth();
+                    int h = ahbBuffers[0].getHeight();
+                    if (w > 0 && h > 0) srcCrop.set(0, 0, w, h);
+                }
+                ahbActive = true;
+                while (running && ahbClientFd == cfd) {
+                    int slot = nativeAhbWaitSlot(cfd);
+                    if (slot < 0) break;
+                    ahbLastSlot = slot;
+                    frameCount++;
+                    drawHardwareFrame(slot);
+                    long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
+                    setStatus("iOS GPU · " + sec + "s · " + frameCount + "f");
+                }
+                nativeAhbClose(cfd);
+                if (ahbClientFd == cfd) ahbClientFd = -1;
+                ahbActive = false;
+            }
+        }, "vmia-ahb");
+        ahbThread.setDaemon(true);
+        ahbThread.start();
+    }
+
+    private void drawHardwareFrame(int slot) {
+        if (!surfaceReady || slot < 0 || slot > 1) return;
+        Bitmap bmp = ahbBitmaps[slot];
+        if (bmp == null) return;
+        SurfaceHolder holder = surfaceView.getHolder();
+        Canvas canvas = null;
+        try {
+            canvas = holder.lockHardwareCanvas();
+            if (canvas == null) return;
+            canvas.drawColor(Color.BLACK);
+            int cw = canvas.getWidth();
+            int ch = canvas.getHeight();
+            int sw = bmp.getWidth();
+            int sh = bmp.getHeight();
+            float scale = Math.min((float) cw / sw, (float) ch / sh);
+            int dw = Math.round(sw * scale);
+            int dh = Math.round(sh * scale);
+            int dx = (cw - dw) / 2;
+            int dy = (ch - dh) / 2;
+            dstRect.set(dx, dy, dx + dw, dy + dh);
+            canvas.drawBitmap(bmp, null, dstRect, drawPaint);
+        } finally {
+            if (canvas != null) {
+                try { holder.unlockCanvasAndPost(canvas); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private void renderLoop() {
         File shmFile = new File(baseDir, "vmia-home/display.rgba");
         File fbFile = new File(baseDir, "ios-full/private/var/mobile/Library/Logs/frame.ppm");
         while (running) {
             try {
+                if (ahbActive) {
+                    Thread.sleep(100);
+                    continue;
+                }
                 if (surfaceReady) {
                     if (shmFile.exists() && loadShm(shmFile)) {
                         frameCount++;
@@ -638,6 +753,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void drawCurrentFrame() {
+        if (ahbActive && ahbLastSlot >= 0) {
+            drawHardwareFrame(ahbLastSlot);
+            return;
+        }
         if (!surfaceReady || frameBitmap == null) return;
         SurfaceHolder holder = surfaceView.getHolder();
         Canvas canvas = null;
