@@ -893,6 +893,10 @@ typedef struct {
     VkImageView dummy_img_view;
     VkSampler dummy_sampler;
     _Atomic int submit_lock;
+#ifndef _WIN32
+    pthread_mutex_t submit_mu;
+    int submit_mu_ready;
+#endif
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t queue_family;
     char device_name[128];
@@ -2067,6 +2071,9 @@ static void *vk_context_create(void) {
         }
     }
 #ifndef _WIN32
+    if (pthread_mutex_init(&c->submit_mu, NULL) == 0) {
+        c->submit_mu_ready = 1;
+    }
     if (pthread_mutex_init(&c->async_mu, NULL) == 0) {
         if (pthread_cond_init(&c->async_cv, NULL) == 0) {
             c->async_ready = 1;
@@ -2108,6 +2115,12 @@ static void vk_context_destroy(void *ctx) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!c) return;
     vk_async_shutdown(c);
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_destroy(&c->submit_mu);
+        c->submit_mu_ready = 0;
+    }
+#endif
     vk_pipeline_cache_save(c);
     if (c->pipeline_cache && c->device && c->destroy_pipeline_cache)
         c->destroy_pipeline_cache(c->device, c->pipeline_cache, NULL);
@@ -3552,7 +3565,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             pso->vspec_info = vfn->spec_info;
             pso->fspec_info = ffn->spec_info;
             if (g_vk_trace) {
-                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u",
+                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u (lazy)",
                         pso->vname, pso->fname, natt, na, nb);
                 for (uint32_t ci = 0; ci < dcnt; ++ci) {
                     const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
@@ -3565,15 +3578,12 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 }
                 fprintf(stderr, "\n");
             }
-            VkResult pr = c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &pso->pipeline);
-            if (pr == VK_SUCCESS && ++c->pso_created_since_save >= 8u) {
-                c->pso_created_since_save = 0;
-                vk_pipeline_cache_save(c);
-            }
-            if (pr != VK_SUCCESS && g_vk_trace) {
-                fprintf(stderr, "[vk-pso-ERR] vs=%s fs=%s res=%d\n", pso->vname, pso->fname, (int)pr);
-            }
-            pso->topo_pipes[3] = pso->pipeline;
+            // Defer VkPipeline compilation until first draw with the actual primitive topology,
+            // render pass, and depth/stencil state (avoids compiling unused PSOs and duplicate
+            // TRIANGLE_LIST + TRIANGLE_STRIP builds for 2D/CoreImage/CoreAnimation pipelines).
+            (void)gpci;
+            pso->pipeline = 0;
+            pso->topo_pipes[3] = 0;
         }
     }
     return pso;
@@ -3616,6 +3626,8 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     };
     VkPipelineDepthStencilStateCreateInfo dss = {
         .sType = 25u,
+        .depthTestEnable = pso->has_depth ? 1u : 0u,
+        .depthWriteEnable = pso->has_depth ? 1u : 0u,
         .depthCompareOp = 3u, // VK_COMPARE_OP_LESS_OR_EQUAL
     };
     VkPipelineColorBlendStateCreateInfo cb = {
@@ -3655,7 +3667,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
     uint32_t dclamp = (cur_depth_clamp && c && c->has_depth_clamp) ? 1u : 0u;
     uint32_t res_bit = has_resolve ? 1u : 0u;
     if ((!cur_ds || !pso->has_depth) && cull == 0u && fill == 0u && !dclamp && !res_bit) {
-        return (topo == 3u) ? pso->pipeline : vk_pso_for_prim(c, pso, topo);
+        return vk_pso_for_prim(c, pso, topo);
     }
     VmiaGpuDepthStencilDesc def_dsd;
     memset(&def_dsd, 0, sizeof(def_dsd));
@@ -3795,19 +3807,8 @@ static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx,
             pso->vmod = cfn->shader_module;
             snprintf(pso->vname, sizeof(pso->vname), "%s", cfn->spv.entry_name[0] ? cfn->spv.entry_name : "main");
             pso->vspec_info = cfn->spec_info;
-            VkComputePipelineCreateInfo cpci = {
-                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                .stage = {
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                    .module = cfn->shader_module,
-                    .pName = pso->vname,
-                    .pSpecializationInfo = cfn->spec_info.mapEntryCount ? &cfn->spec_info : NULL,
-                },
-                .layout = c->empty_layout,
-                .basePipelineIndex = -1,
-            };
-            (void)c->create_comp_pipelines(c->device, c->pipeline_cache, 1, &cpci, NULL, &pso->pipeline);
+            // Defer compute VkPipeline creation until first dispatch with the actual workgroup size.
+            pso->pipeline = 0;
         }
     }
     return pso;
@@ -3818,7 +3819,24 @@ static VkPipeline vk_compute_pso_for_wg(const VkGpuCtx *c, VkGpuPipeline *pso, u
     if (!tx) tx = 8u;
     if (!ty) ty = 8u;
     if (!tz) tz = 1u;
-    if (tx == 8u && ty == 8u && tz == 1u) return pso->pipeline;
+    if (tx == 8u && ty == 8u && tz == 1u) {
+        if (!pso->pipeline && c && c->device && c->create_comp_pipelines && c->empty_layout && pso->vmod) {
+            VkComputePipelineCreateInfo cpci = {
+                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                .stage = {
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = pso->vmod,
+                    .pName = pso->vname[0] ? pso->vname : "main",
+                    .pSpecializationInfo = pso->vspec_info.mapEntryCount ? &pso->vspec_info : NULL,
+                },
+                .layout = c->empty_layout,
+                .basePipelineIndex = -1,
+            };
+            (void)c->create_comp_pipelines(c->device, c->pipeline_cache, 1, &cpci, NULL, &pso->pipeline);
+        }
+        return pso->pipeline;
+    }
     uint64_t key = ((uint64_t)(tx & 0xFFFFu)) | ((uint64_t)(ty & 0xFFFFu) << 16) | ((uint64_t)(tz & 0xFFFFu) << 32);
     for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
         if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
@@ -3952,11 +3970,23 @@ static void *vk_icb_create(void *ctx, const VmiaGpuIcbDesc *d) {
 
 static void vk_ctx_lock(VkGpuCtx *c) {
     if (!c) return;
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_lock(&c->submit_mu);
+        return;
+    }
+#endif
     while (atomic_exchange_explicit(&c->submit_lock, 1, memory_order_acquire) != 0) {}
 }
 
 static void vk_ctx_unlock(VkGpuCtx *c) {
     if (!c) return;
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_unlock(&c->submit_mu);
+        return;
+    }
+#endif
     atomic_store_explicit(&c->submit_lock, 0, memory_order_release);
 }
 
@@ -5174,7 +5204,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkRect2D sc = {(int32_t)s.x, (int32_t)s.y, s.width, s.height};
                 c->cmd_set_scissor(cb, 0, 1, &sc);
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
-                       cb && in_rp && cur_gfx && c->cmd_draw) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && cur_pso->fmod && cur_pso->rp)) && c->cmd_draw) {
                 if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                     vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                        &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
@@ -5215,6 +5245,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     }
                 }
+                if (!cur_gfx) {
+                    p += hdr.size;
+                    continue;
+                }
                 if (g_vk_trace) {
                     fprintf(stderr, "[vk-draw] prim=%u vc=%u vs=%s fs=%s a0(bl=%u,%u/%u,wm=0x%x) a1(bl=%u,%u/%u,wm=0x%x)\n",
                             dr.primitive_type, dr.vertex_count,
@@ -5233,7 +5267,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stat_draws++;
                 rp_draw_count++;
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED && hdr.size >= sizeof(VmiaGpuCmdDrawIndexed) &&
-                       cb && in_rp && cur_gfx && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && cur_pso->fmod && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
                 VmiaGpuCmdDrawIndexed di;
                 memcpy(&di, p, sizeof(di));
                 VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.index_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -5277,6 +5311,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
                             }
                         }
+                    }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
                     }
                     if (g_vk_trace) {
                         fprintf(stderr, "[vk-drawi] prim=%u ic=%u inst=%u bv=%d bi=%u it=%u vs=%s fs=%s a0(bl=%u,%u/%u,wm=0x%x) a1(bl=%u,%u/%u,wm=0x%x)\n",
@@ -5330,7 +5368,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (unsigned long long)(ib ? ib->length : 0));
                 }
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndirect) &&
-                       cb && in_rp && cur_gfx && gctx && c->cmd_draw_indirect) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && cur_pso->fmod && cur_pso->rp)) && gctx && c->cmd_draw_indirect) {
                 VmiaGpuCmdDrawIndirect di;
                 memcpy(&di, p, sizeof(di));
                 VkGpuBuffer *ind = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -5364,12 +5402,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                         }
                     }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
+                    }
                     c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
                     stat_draws++;
                     rp_draw_count++;
                 }
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndexedIndirect) &&
-                       cb && in_rp && cur_gfx && gctx && c->cmd_bind_ib && c->cmd_draw_indexed_indirect) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && cur_pso->fmod && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed_indirect) {
                 VmiaGpuCmdDrawIndexedIndirect dii;
                 memcpy(&dii, p, sizeof(dii));
                 VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, dii.index_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -5405,6 +5447,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
                             }
                         }
+                    }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
                     }
                     c->cmd_bind_ib(cb, ib->buf, dii.index_offset, dii.index_type ? 1u : 0u);
                     c->cmd_draw_indexed_indirect(cb, ind->buf, dii.indirect_offset, 1u, 20u);
@@ -5923,7 +5969,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_comp = pso ? pso->pipeline : 0;
             } else if ((hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS || hdr.op == VMIA_GPU_CMD_DISPATCH_THREADS ||
                         hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT) &&
-                       cur_comp && c->cmd_dispatch) {
+                       (cur_comp || (cur_comp_pso && cur_comp_pso->vmod)) && c->cmd_dispatch) {
                 int is_ind = (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT);
                 uint32_t dgx = 1u, dgy = 1u, dgz = 1u;
                 uint32_t dtx = 8u, dty = 8u, dtz = 1u;
@@ -5968,6 +6014,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (cur_comp_pso) {
                     VkPipeline cp = vk_compute_pso_for_wg(c, cur_comp_pso, dtx, dty, dtz);
                     if (cp) cur_comp = cp;
+                }
+                if (!cur_comp) {
+                    p += hdr.size;
+                    continue;
                 }
                 if (!cb) {
                     VkCommandBufferAllocateInfo cbai = {
