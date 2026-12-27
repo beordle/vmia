@@ -185,7 +185,9 @@ static uint32_t opt_state_bytes(IrType ty) {
 // repeated base+index address expressions (e.g. rbp + r8*4) collapse into one SSA root; what is
 // left unused is for remove_dead_values.
 static void simplify(IrBlock *b) {
-    IrValue *same = malloc((b->nops ? b->nops : 1) * sizeof *same);
+    IrValue same_inline[512];
+    uint32_t alloc_n = b->nops ? b->nops : 1u;
+    IrValue *same = alloc_n <= 512u ? same_inline : malloc(alloc_n * sizeof *same);
     if (!same) return;
     enum { CSE_SLOTS = 256, REG_SLOTS = 48 };
     IrValue cse_tab[CSE_SLOTS];
@@ -343,7 +345,7 @@ static void simplify(IrBlock *b) {
         b->term.pc = b->ops[b->term.target].imm;
         b->term.target = IR_NONE;
     }
-    free(same);
+    if (same != same_inline) free(same);
 }
 
 static int helper_reads_state(const IrOp *op) {
@@ -355,11 +357,12 @@ static int helper_reads_state(const IrOp *op) {
 // last said something of it (IR_NONE: nothing), which holds only below `floor`: an operation that
 // reads all of the state forgets everything by setting the floor to its own index, rather than
 // writing every byte (an exit point every few operations, a state of kilobytes).
-static uint32_t *state_marks(const IrBlock *b) {
-    uint32_t size = b->guest->state_size ? b->guest->state_size : 1;
-    uint32_t *marks = malloc(size * sizeof *marks);
-    if (marks)
-        for (uint32_t k = 0; k < size; ++k) marks[k] = IR_NONE;
+enum { OPT_INLINE_STATE = 2048u };
+
+static uint32_t *state_marks(const IrBlock *b, uint32_t inline_buf[OPT_INLINE_STATE]) {
+    uint32_t size = b->guest->state_size ? b->guest->state_size : 1u;
+    uint32_t *marks = size <= OPT_INLINE_STATE ? inline_buf : malloc(size * sizeof *marks);
+    if (marks) memset(marks, 0xff, size * sizeof *marks); // IR_NONE == UINT32_MAX
     return marks;
 }
 
@@ -369,7 +372,8 @@ static uint32_t mark_at(const uint32_t *marks, uint32_t k, uint32_t floor) { ret
 // a PUT whose every byte is such is dead.
 static uint32_t remove_dead_puts(IrBlock *b) {
     uint32_t size = b->guest->state_size, removed = 0, floor = b->nops;
-    uint32_t *overwritten = state_marks(b); // the PUT that writes the byte later
+    uint32_t marks_inline[OPT_INLINE_STATE];
+    uint32_t *overwritten = state_marks(b, marks_inline); // the PUT that writes the byte later
     if (!overwritten) return 0;
     for (uint32_t i = b->nops; i-- > 0;) {
         IrOp *op = &b->ops[i];
@@ -394,7 +398,7 @@ static uint32_t remove_dead_puts(IrBlock *b) {
             for (k = 0; k < bytes; ++k) at[k] = i;
         }
     }
-    free(overwritten);
+    if (overwritten != marks_inline) free(overwritten);
     return removed;
 }
 
@@ -412,7 +416,9 @@ static int has_effect(const IrOp *op) {
 
 static uint32_t remove_dead_values(IrBlock *b) {
     uint32_t removed = 0;
-    unsigned char *needed = calloc(b->nops ? b->nops : 1, 1);
+    unsigned char needed_inline[512];
+    uint32_t alloc_n = b->nops ? b->nops : 1u;
+    unsigned char *needed = alloc_n <= 512u ? (memset(needed_inline, 0, alloc_n), needed_inline) : calloc(alloc_n, 1);
     if (!needed) return 0;
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) needed[b->term.cond] = 1;
     if (b->term.target != IR_NONE && b->term.target < b->nops) needed[b->term.target] = 1;
@@ -428,12 +434,14 @@ static uint32_t remove_dead_values(IrBlock *b) {
         for (int k = 0; k < 3; ++k)
             if (operands[k] != IR_NONE && operands[k] < i) needed[operands[k]] = 1;
     }
-    free(needed);
+    if (needed != needed_inline) free(needed);
     return removed;
 }
 
 static void compact(IrBlock *b) {
-    uint32_t *index = malloc((b->nops ? b->nops : 1) * sizeof *index);
+    uint32_t index_inline[512];
+    uint32_t alloc_n = b->nops ? b->nops : 1u;
+    uint32_t *index = alloc_n <= 512u ? index_inline : malloc(alloc_n * sizeof *index);
     if (!index) return; // the NOPs stay: correct, only slower
     uint32_t n = 0;
     for (uint32_t i = 0; i < b->nops; ++i) {
@@ -451,7 +459,7 @@ static void compact(IrBlock *b) {
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = index[b->term.cond];
     if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = index[b->term.target];
     b->nops = n;
-    free(index);
+    if (index != index_inline) free(index);
 }
 
 // Whether an operation may be a cold value: pure, and computed from its operands alone.
@@ -485,12 +493,16 @@ static int touches(const IrOp *op, uint32_t *offset, uint32_t *bytes) {
 // (ir_optimize removed the dead ones), and leaving by a fault or a trap rare enough to pay for it.
 static void mark_cold(IrBlock *b) {
     uint32_t size = b->guest->state_size, floor = b->nops; // the block's end reads everything
-    uint32_t *writer = state_marks(b);
-    unsigned char *hot = calloc(b->nops ? b->nops : 1, 1);
+    uint32_t marks_inline[OPT_INLINE_STATE];
+    unsigned char hot_inline[512];
+    uint32_t alloc_n = b->nops ? b->nops : 1u;
+    uint32_t *writer = state_marks(b, marks_inline);
+    unsigned char *hot = alloc_n <= 512u ? (memset(hot_inline, 0, alloc_n), hot_inline) : calloc(alloc_n, 1);
     if (!writer || !hot) {
         // A repeated pass may have changed the uses of previously cold values.
         for (uint32_t i = 0; i < b->nops; ++i) b->ops[i].flags &= (uint8_t)~IR_OP_COLD;
-        free(writer), free(hot);
+        if (writer != marks_inline) free(writer);
+        if (hot != hot_inline) free(hot);
         return;
     }
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) hot[b->term.cond] = 1;
@@ -535,8 +547,8 @@ static void mark_cold(IrBlock *b) {
         for (int k = 0; k < 3; ++k)
             if (operands[k] != IR_NONE && operands[k] < i) hot[operands[k]] = 1;
     }
-    free(writer);
-    free(hot);
+    if (writer != marks_inline) free(writer);
+    if (hot != hot_inline) free(hot);
 }
 
 int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at) {
@@ -678,16 +690,28 @@ int ir_canonical_order(IrBlock *b) {
     if (b->oom || !b->nops) return b->oom ? -1 : 0;
     uint32_t n = b->nops, size = 2;
     while (size < 2 * n) size *= 2;
-    uint32_t *epoch = malloc(n * sizeof *epoch);
-    uint64_t *shape = malloc(n * sizeof *shape);
-    unsigned char *used = calloc(n, 1);
-    IrValue *map = malloc(n * sizeof *map), *stack = malloc(n * sizeof *stack);
-    CanonRest *list = malloc(n * sizeof *list);
-    IrValue *table = malloc(size * sizeof *table);
-    IrOp *out = malloc(n * sizeof *out);
-    uint32_t *out_epoch = malloc(n * sizeof *out_epoch);
+    // Pack all 9 arrays into a single slab (stack for n <= 256, 1 malloc otherwise).
+    size_t sz_out = (size_t)n * sizeof(IrOp);
+    size_t sz_shape = (size_t)n * sizeof(uint64_t);
+    size_t sz_list = (size_t)n * sizeof(CanonRest);
+    size_t sz_u32 = (size_t)n * sizeof(uint32_t);
+    size_t sz_tab = (size_t)size * sizeof(IrValue);
+    size_t total = sz_out + sz_shape + sz_list + 4u * sz_u32 + sz_tab + (size_t)n;
+    _Alignas(8) unsigned char slab_inline[256u * (sizeof(IrOp) + sizeof(uint64_t) + sizeof(CanonRest) + 4u * sizeof(uint32_t) + 1u) + 512u * sizeof(IrValue)];
+    unsigned char *slab = total <= sizeof(slab_inline) ? slab_inline : malloc(total);
+    if (!slab) return -1;
+    unsigned char *p = slab;
+    IrOp *out = (IrOp *)p; p += sz_out;
+    uint64_t *shape = (uint64_t *)p; p += sz_shape;
+    CanonRest *list = (CanonRest *)p; p += sz_list;
+    uint32_t *epoch = (uint32_t *)p; p += sz_u32;
+    IrValue *map = (IrValue *)p; p += sz_u32;
+    IrValue *stack = (IrValue *)p; p += sz_u32;
+    uint32_t *out_epoch = (uint32_t *)p; p += sz_u32;
+    IrValue *table = (IrValue *)p; p += sz_tab;
+    unsigned char *used = p;
+    memset(used, 0, n);
     int result = -1;
-    if (!epoch || !shape || !used || !map || !stack || !list || !table || !out || !out_epoch) goto done;
     uint32_t writers = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const IrOp *op = &b->ops[i];
@@ -745,6 +769,6 @@ int ir_canonical_order(IrBlock *b) {
     b->nops = k.count;
     result = 0;
 done:
-    free(epoch), free(shape), free(used), free(map), free(stack), free(list), free(table), free(out), free(out_epoch);
+    if (slab != slab_inline) free(slab);
     return result;
 }
