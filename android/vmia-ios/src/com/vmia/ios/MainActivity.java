@@ -315,6 +315,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         new File(rootfs, "private/var/mobile/Library/Logs/sfb.log").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_tap.txt").delete();
         new File(rootfs, "private/var/mobile/tmp/vmia_stop.txt").delete();
+        // Seed Offline Dictation Status so SpotlightUIInternal + AFDictationConnection don't spin
+        // at 100% CPU when assistantd is absent and real cfprefsd reads preferences from disk.
+        File assistantPlist = new File(rootfs, "var/mobile/Library/Preferences/com.apple.assistant.support.plist");
+        if (!assistantPlist.exists() || assistantPlist.length() == 0) {
+            try {
+                File pdir = assistantPlist.getParentFile();
+                if (pdir != null) pdir.mkdirs();
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(assistantPlist)) {
+                    fos.write(("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                        + "<plist version=\"1.0\"><dict>"
+                        + "<key>Offline Dictation Status</key><dict/>"
+                        + "<key>Session Language</key><string>en-US</string>"
+                        + "</dict></plist>\n").getBytes("UTF-8"));
+                }
+            } catch (Exception ignored) {}
+        }
         File snapFile = new File(baseDir, "ios_home.snap");
         boolean useRestore = snapFile.exists() && snapFile.length() > 0;
         File displayRgba = new File(vmiaHome, "display.rgba");
@@ -382,6 +399,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("darwin-air=c");
         cmd.add("--debug");
         cmd.add("darwin-gpu-trace=0");
+        File debugArgsFile = new File(baseDir, "debug_args.txt");
+        if (debugArgsFile.exists()) {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(debugArgsFile))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    line = line.trim();
+                    if (!line.isEmpty() && !line.startsWith("#")) {
+                        cmd.add("--debug");
+                        cmd.add(line);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
         if (useRestore) {
             cmd.add(snapFile.getAbsolutePath());
         } else {

@@ -5432,7 +5432,100 @@ int darwin_port_deallocate_name(KernelTask *task, const DarwinHost *darwin,
     return darwin_iokit_port_mod_refs(task, darwin, drop);
 }
 
+static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period) return;
+    enum { MSTATS_SLOTS = 24 };
+    typedef struct {
+        uint32_t id, dest, ch;
+        uint8_t opt, kind;
+        int16_t ret;
+        uint32_t count;
+    } MachStatEntry;
+    typedef struct {
+        int32_t pid, tid;
+        int64_t since;
+        uint64_t total;
+        MachStatEntry e[MSTATS_SLOTS];
+        unsigned used;
+    } MachStats;
+    static _Thread_local MachStats s;
+    int32_t pid = task && task->process ? task->process->pid : 0;
+    int32_t tid = task ? task->tid : 0;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (s.pid != pid || s.tid != tid || !s.since) {
+        memset(&s, 0, sizeof(s));
+        s.pid = pid;
+        s.tid = tid;
+        s.since = now;
+    }
+    uint32_t options = (uint32_t)args[1];
+    uint32_t dest = (options & MACH_SEND) ? (uint32_t)args[3] : (uint32_t)(args[5] >> 32);
+    uint32_t id = (uint32_t)(args[4] >> 32);
+    uint8_t opt = (uint8_t)(options & 3u);
+    DarwinAbiState *st = task && task->process ? kernel_darwin_state(task->process) : NULL;
+    const DarwinPort *p = st ? darwin_port(st, dest) : NULL;
+    uint8_t kind = p ? (uint8_t)p->kind : 0xffu;
+    uint32_t ch = p ? p->channel : 0u;
+    int16_t r16 = (ret > 32767) ? 32767 : (ret < -32768 ? -32768 : (int16_t)ret);
+    unsigned slot = s.used;
+    for (unsigned i = 0; i < s.used; ++i) {
+        if (s.e[i].id == id && s.e[i].opt == opt && s.e[i].kind == kind &&
+            s.e[i].ch == ch && s.e[i].dest == dest && s.e[i].ret == r16) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == s.used) {
+        if (s.used < MSTATS_SLOTS) {
+            s.e[slot] = (MachStatEntry){.id = id, .dest = dest, .ch = ch, .opt = opt, .kind = kind, .ret = r16, .count = 0};
+            ++s.used;
+        } else {
+            slot = MSTATS_SLOTS - 1;
+        }
+    }
+    ++s.e[slot].count;
+    ++s.total;
+    if (now - s.since < period) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "darwin-mach: pid %d tid %d in %.2fs (%llu calls):",
+                     pid, tid, (double)(now - s.since) / 1e9, (unsigned long long)s.total);
+    unsigned shown[6];
+    for (unsigned k = 0; k < 6 && k < s.used; ++k) {
+        unsigned best = s.used;
+        for (unsigned i = 0; i < s.used; ++i) {
+            int taken = 0;
+            for (unsigned j = 0; j < k; ++j) taken |= shown[j] == i;
+            if (!taken && (best == s.used || s.e[i].count > s.e[best].count)) best = i;
+        }
+        if (best == s.used) break;
+        shown[k] = best;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " id=0x%x/o=%u/d=0x%x/k=%u/ch=%u/r=%d(%u)",
+                          s.e[best].id, s.e[best].opt, s.e[best].dest, s.e[best].kind,
+                          s.e[best].ch, (int)s.e[best].ret, s.e[best].count);
+    }
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr);
+    }
+    memset(&s, 0, sizeof(s));
+    s.pid = pid;
+    s.tid = tid;
+    s.since = now;
+}
+
+static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
+    int ret = darwin_mach_rpc_impl(task, darwin, args);
+    if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret);
+    return ret;
+}
+
+static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = kernel_darwin_state(task->process);
     const uint32_t local = (uint32_t)(args[3] >> 32), receive = (uint32_t)(args[5] >> 32);
@@ -5530,10 +5623,12 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
                 if (darwin_bootstrap_request(req_buf, sent, destination, &svc_name, &svc_user) &&
                     svc_name && svc_name[0] && strlen(svc_name) < sizeof(neg_svc)) {
                     memcpy(neg_svc, svc_name, strlen(svc_name) + 1);
-                    // Serve com.apple.diagnosticd via an in-kernel null-sink port when no real
-                    // diagnosticd daemon is registered, so libsystem_trace caches the xpc_pipe
-                    // once instead of retrying bootstrap_look_up thousands of times per second.
-                    if (!strcmp(neg_svc, "com.apple.diagnosticd") &&
+                    // Serve com.apple.diagnosticd / com.apple.sleepd.sleepserver via an in-kernel
+                    // null-sink port when no real daemon is registered, so libsystem_trace and
+                    // Sleep.framework (HKSPSleepStore) keep one quiet connection instead of
+                    // retrying bootstrap_look_up and logging errors thousands of times per second.
+                    if ((!strcmp(neg_svc, "com.apple.diagnosticd") ||
+                         !strcmp(neg_svc, "com.apple.sleepd.sleepserver")) &&
                         (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
                         DarwinPort *sink = NULL;
                         for (uint16_t cur = state->service_port_head; cur;) {

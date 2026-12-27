@@ -891,7 +891,80 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
     return 0;
 }
 
+static void darwin_wq_stats_note(KernelProcess *process, const DarwinWorkqueueEvent *event) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period || !process || !event) return;
+    enum { WQSTATS_SLOTS = 24 };
+    typedef struct {
+        int16_t filter;
+        uint16_t flags;
+        uint64_t ident;
+        uint32_t count;
+    } WqStatEntry;
+    typedef struct {
+        int32_t pid;
+        int64_t since;
+        uint64_t total;
+        WqStatEntry e[WQSTATS_SLOTS];
+        unsigned used;
+    } WqStats;
+    static _Thread_local WqStats s;
+    int32_t pid = process->pid;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (s.pid != pid || !s.since) {
+        memset(&s, 0, sizeof(s));
+        s.pid = pid;
+        s.since = now;
+    }
+    int16_t filter = event->event.filter;
+    uint16_t flags = event->event.flags;
+    uint64_t ident = event->event.ident;
+    unsigned slot = s.used;
+    for (unsigned i = 0; i < s.used; ++i) {
+        if (s.e[i].filter == filter && s.e[i].ident == ident) { slot = i; break; }
+    }
+    if (slot == s.used) {
+        if (s.used < WQSTATS_SLOTS) {
+            s.e[slot] = (WqStatEntry){.filter = filter, .flags = flags, .ident = ident, .count = 0};
+            ++s.used;
+        } else {
+            slot = WQSTATS_SLOTS - 1;
+        }
+    }
+    ++s.e[slot].count;
+    ++s.total;
+    if (now - s.since < period) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "darwin-wq: pid %d in %.2fs (%llu events):",
+                     pid, (double)(now - s.since) / 1e9, (unsigned long long)s.total);
+    unsigned shown[6];
+    for (unsigned k = 0; k < 6 && k < s.used; ++k) {
+        unsigned best = s.used;
+        for (unsigned i = 0; i < s.used; ++i) {
+            int taken = 0;
+            for (unsigned j = 0; j < k; ++j) taken |= shown[j] == i;
+            if (!taken && (best == s.used || s.e[i].count > s.e[best].count)) best = i;
+        }
+        if (best == s.used) break;
+        shown[k] = best;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " f=%d/id=0x%llx/fl=0x%x(%u)",
+                          (int)s.e[best].filter, (unsigned long long)s.e[best].ident,
+                          (unsigned)s.e[best].flags, s.e[best].count);
+    }
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr);
+    }
+    memset(&s, 0, sizeof(s));
+    s.pid = pid;
+    s.since = now;
+}
+
 static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
+    if (linux_syscall_stats_period()) darwin_wq_stats_note(process, event);
     if (event->process_watch) {
         KernelProcessTable *table = kernel_cred_table(process);
         if (event->lifecycle.ended || (event->event.flags & EV_ONESHOT)) {
