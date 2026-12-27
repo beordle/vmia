@@ -224,6 +224,20 @@ static int scalar_fp_call(uint32_t insn, IrSimdCall *out) {
         } else {
             return 0;
         }
+    } else if ((insn & 0x7f200000u) == 0x1e000000u) { // conversion between floating point and fixed point
+        unsigned sf = insn >> 31, rmode = (insn >> 19) & 3u, opcode = (insn >> 16) & 7u;
+        unsigned scale = (insn >> 10) & 0x3fu;
+        if (rn == 31u || (!sf && scale < 32u)) return 0;
+        if (rmode == 0u && (opcode == 2u || opcode == 3u)) { // SCVTF, UCVTF (fixed point)
+            v.op = IR_SIMD_FROM_INT;
+            v.int64 = (uint8_t)sf;
+            v.int_unsigned = (uint8_t)(opcode == 3u);
+            v.fbits = (uint8_t)(64u - scale);
+            v.src = AARCH64_SLOT_X(rn);
+            v.lhs = v.dst;
+        } else {
+            return 0;
+        }
     } else if ((insn & 0x7f20fc00u) == 0x1e200000u) { // conversion between floating point and integer
         unsigned sf = insn >> 31, rmode = (insn >> 19) & 3u, opcode = (insn >> 16) & 7u;
         if (rd == 31u || rn == 31u) return 0; // the zero register has no slot
@@ -331,6 +345,24 @@ int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCal
             v.truncate = 1;
             v.int_unsigned = (uint8_t)u;
             v.lhs = v.dst;
+        } else if (opcode == 0x18u || opcode == 0x19u) {
+            // FRINTN (0x18), FRINTM (0x19), FRINTP (0x38), FRINTZ (0x39),
+            // FRINTA (0x58), FRINTX (0x59), FRINTI (0x79)
+            unsigned key = (u << 6) | (hi << 5) | opcode;
+            v.op = IR_SIMD_ROUND;
+            v.lhs = v.dst;
+            v.mask = FPCR_FZ;
+            rounds = 0;
+            switch (key) {
+            case 0x18u: v.round_mode = IR_ROUND_NEAREST_EVEN; break;
+            case 0x19u: v.round_mode = IR_ROUND_DOWN; break;
+            case 0x38u: v.round_mode = IR_ROUND_UP; break;
+            case 0x39u: v.round_mode = IR_ROUND_ZERO; break;
+            case 0x58u: v.round_mode = IR_ROUND_NEAREST_AWAY; break;
+            case 0x59u: v.round_mode = IR_ROUND_NEAREST_EVEN; v.mask = FPCR_FZ | 0x00c00000u; rounds = 1; break;
+            case 0x79u: v.round_mode = IR_ROUND_NEAREST_EVEN; v.mask = FPCR_FZ | 0x00c00000u; break;
+            default: return 0;
+            }
         } else {
             return 0;
         }
