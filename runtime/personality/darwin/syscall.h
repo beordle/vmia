@@ -154,6 +154,8 @@ typedef struct {
     uint64_t timer_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t fd_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint32_t pending_count, timer_count, proc_watch_count, fd_watch_count;
+    int64_t earliest_timer_ns; // 0 = unknown/dirty, >0 = min active timer deadline, -1 = none
     uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];

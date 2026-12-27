@@ -1343,6 +1343,7 @@ uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadS
 
 void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
     AArch64ShadowSpace *engine = state->engine;
+    if (state->shadow_link) aarch64_shadow_leave_locked(state);
     for (int kind = 0; kind < 2; ++kind) shadow_code_space_give_back(&engine->spaces, &state->spaces[kind], SPACE_MIN_CODE, 0);
     // What the instance handed out stays used: the rest of the thread's shared space is lost.
     state->shared_space = (ShadowCodeSpace){0};
@@ -1382,6 +1383,26 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
 }
 
 uintptr_t aarch64_shadow_lookup_pinned(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+    AArch64ShadowPage *page;
+    return lookup_unlocked(engine, state, guest_pc, 1, &page);
+}
+
+int aarch64_shadow_syscall_can_stay_pinned(const AArch64ShadowSpace *engine, const AArch64ThreadState *state) {
+#if AARCH64_SHADOW_COUNTERS
+    (void)engine;
+    (void)state;
+    return 0;
+#else
+    if (!engine || !state || engine->threaded || !state->shadow_link) return 0;
+    if (state->sync_hi || engine->host->on_leave || gdb_rsp_active()) return 0;
+    if (__atomic_load_n(&engine->retired_count, __ATOMIC_RELAXED)) return 0;
+    if (atomic_load_explicit(&state->shadow_reentry, memory_order_relaxed)) return 0;
+    return 1;
+#endif
+}
+
+uintptr_t aarch64_shadow_syscall_reenter_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+    if (!engine || !state || engine->threaded || !state->shadow_link || gdb_rsp_active()) return 0;
     AArch64ShadowPage *page;
     return lookup_unlocked(engine, state, guest_pc, 1, &page);
 }
@@ -1812,6 +1833,12 @@ int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t 
 static void share_reset_locked(AArch64ShadowSpace *engine);
 
 void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
+    while (engine->active) {
+        AArch64ThreadState *t = engine->active;
+        engine->active = t->shadow_next;
+        t->shadow_link = NULL;
+        t->shadow_next = NULL;
+    }
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
@@ -1868,7 +1895,12 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     engine->retired_count = 0;
     engine->sparse_pending = 0;
     engine->next_kick_ns = 0;
-    engine->active = NULL;
+    while (engine->active) {
+        AArch64ThreadState *t = engine->active;
+        engine->active = t->shadow_next;
+        t->shadow_link = NULL;
+        t->shadow_next = NULL;
+    }
     // The other threads, their translations and their code spaces are gone with the banks.
     shadow_translations_forked(&engine->translations);
     shadow_code_spaces_reset(&engine->spaces);

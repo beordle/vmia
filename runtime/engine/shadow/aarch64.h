@@ -268,6 +268,8 @@ uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadS
 // and returns the translated host PC, or 0 if the page is not published (caller must unpin and
 // fall back to aarch64_shadow_enter_locked).
 uintptr_t aarch64_shadow_lookup_pinned(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
+int aarch64_shadow_syscall_can_stay_pinned(const AArch64ShadowSpace *engine, const AArch64ThreadState *state);
+uintptr_t aarch64_shadow_syscall_reenter_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
 // The thread exits, with the host's lock held: the engine takes back what it kept for it (its code
 // spaces). It must not enter translated code again.
 void aarch64_shadow_thread_exit(AArch64ThreadState *state);

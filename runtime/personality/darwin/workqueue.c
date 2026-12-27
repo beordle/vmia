@@ -329,17 +329,32 @@ static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkque
     if (idx >= DARWIN_WORKQ_EVENTS_MAX) return;
     size_t w = idx >> 6;
     uint64_t m = UINT64_C(1) << (idx & 63);
-    if (slot->event.filter && slot->pending) queue->pending_bits[w] |= m;
-    else queue->pending_bits[w] &= ~m;
-    if (slot->event.filter == EVFILT_TIMER && slot->enabled) queue->timer_bits[w] |= m;
-    else queue->timer_bits[w] &= ~m;
-    if (slot->event.filter && slot->process_watch) queue->proc_watch_bits[w] |= m;
-    else queue->proc_watch_bits[w] &= ~m;
-    if ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE ||
-         slot->event.filter == EVFILT_SOCK) && slot->enabled)
-        queue->fd_watch_bits[w] |= m;
-    else
-        queue->fd_watch_bits[w] &= ~m;
+    int want_p = (slot->event.filter && slot->pending) ? 1 : 0;
+    int had_p = (queue->pending_bits[w] & m) ? 1 : 0;
+    if (want_p != had_p) {
+        if (want_p) { queue->pending_bits[w] |= m; ++queue->pending_count; }
+        else { queue->pending_bits[w] &= ~m; if (queue->pending_count) --queue->pending_count; }
+    }
+    int want_t = (slot->event.filter == EVFILT_TIMER && slot->enabled) ? 1 : 0;
+    int had_t = (queue->timer_bits[w] & m) ? 1 : 0;
+    if (want_t != had_t) {
+        if (want_t) { queue->timer_bits[w] |= m; ++queue->timer_count; }
+        else { queue->timer_bits[w] &= ~m; if (queue->timer_count) --queue->timer_count; }
+    }
+    if (want_t || had_t) queue->earliest_timer_ns = 0;
+    int want_pw = (slot->event.filter && slot->process_watch) ? 1 : 0;
+    int had_pw = (queue->proc_watch_bits[w] & m) ? 1 : 0;
+    if (want_pw != had_pw) {
+        if (want_pw) { queue->proc_watch_bits[w] |= m; ++queue->proc_watch_count; }
+        else { queue->proc_watch_bits[w] &= ~m; if (queue->proc_watch_count) --queue->proc_watch_count; }
+    }
+    int want_fd = ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE ||
+                    slot->event.filter == EVFILT_SOCK) && slot->enabled) ? 1 : 0;
+    int had_fd = (queue->fd_watch_bits[w] & m) ? 1 : 0;
+    if (want_fd != had_fd) {
+        if (want_fd) { queue->fd_watch_bits[w] |= m; ++queue->fd_watch_count; }
+        else { queue->fd_watch_bits[w] &= ~m; if (queue->fd_watch_count) --queue->fd_watch_count; }
+    }
 }
 
 static inline void wq_set_pending(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
@@ -700,35 +715,50 @@ static void workloop_unsuppress(KernelProcess *process, uint64_t workloop) {
 static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     KernelProcess *process = task->process;
     DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
-    kernel_darwin_workqueue_flush_signals(process);
-    int64_t now_mono = 0;
+    if (atomic_load_explicit(&queue->signal_pending_bits, memory_order_acquire))
+        kernel_darwin_workqueue_flush_signals(process);
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->proc_watch_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+    if (queue->proc_watch_count) {
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->proc_watch_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+            }
         }
     }
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->timer_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            if (!now_mono) now_mono = kernel_clock_monotonic_ns();
-            refresh_timer(queue, &queue->events[(w << 6) | bit], now_mono);
+    if (queue->timer_count) {
+        int64_t now_mono = kernel_clock_monotonic_ns();
+        if (queue->earliest_timer_ns <= 0 || now_mono >= queue->earliest_timer_ns) {
+            int64_t earliest = -1;
+            for (size_t w = 0; w < max_w; ++w) {
+                uint64_t bits = queue->timer_bits[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    DarwinWorkqueueEvent *tev = &queue->events[(w << 6) | bit];
+                    refresh_timer(queue, tev, now_mono);
+                    if (tev->enabled && !tev->pending && tev->timer_deadline_ns > 0 &&
+                        (earliest < 0 || tev->timer_deadline_ns < earliest))
+                        earliest = tev->timer_deadline_ns;
+                }
+            }
+            queue->earliest_timer_ns = earliest;
         }
     }
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->fd_watch_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            refresh_fd_watch(process, &queue->events[(w << 6) | bit]);
+    if (queue->fd_watch_count) {
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->fd_watch_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                refresh_fd_watch(process, &queue->events[(w << 6) | bit]);
+            }
         }
     }
+    if (!queue->pending_count) return NULL;
     int mgr_busy = queue->event_manager_dispatching > 0;
     for (KernelTask *thread = process->tasks; !mgr_busy && thread; thread = thread->next_task)
         if (kernel_darwin_thread(thread)->event_manager) { mgr_busy = 1; break; }
@@ -1853,6 +1883,11 @@ void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
     memset(queue->timer_bits, 0, sizeof(queue->timer_bits));
     memset(queue->fd_watch_bits, 0, sizeof(queue->fd_watch_bits));
     memset(queue->proc_watch_bits, 0, sizeof(queue->proc_watch_bits));
+    queue->pending_count = 0;
+    queue->timer_count = 0;
+    queue->proc_watch_count = 0;
+    queue->fd_watch_count = 0;
+    queue->earliest_timer_ns = 0;
     queue->event_high_water = 0;
     queue->free_count = 0;
     queue->event_manager_dispatching = 0;

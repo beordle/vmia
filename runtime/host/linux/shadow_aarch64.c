@@ -302,9 +302,12 @@ static void print_stats(ShadowThread *st, uint64_t number) {
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
-    lock_engine();
-    aarch64_shadow_leave_locked(arch_state);
-    unlock_engine();
+    int stayed_pinned = aarch64_shadow_syscall_can_stay_pinned(st->space->shadow, arch_state);
+    if (!stayed_pinned) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+    }
 
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
@@ -323,9 +326,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (atomic_exchange(&st->owner->interrupted, 0)) engine.safe_point(st->owner, &regs, NULL);
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
 
-    lock_engine();
-    uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
-    unlock_engine();
+    uintptr_t shadow = stayed_pinned
+        ? aarch64_shadow_syscall_reenter_unlocked(st->space->shadow, arch_state, pc)
+        : 0;
+    if (!shadow) {
+        lock_engine();
+        if (stayed_pinned && arch_state->shadow_link) aarch64_shadow_leave_locked(arch_state);
+        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
+        unlock_engine();
+    }
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
