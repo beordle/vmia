@@ -154,15 +154,31 @@ FN_SYM(aarch64_shadow_bank_direct):
     ldr x15, [x16, #FN_PAGE_SHADOW]
     add x17, x15, x17, lsl #2
     ldr x15, [x28, #FN_SCRATCH3]
-    sub x17, x17, x15
-    sbfx x15, x17, #0, #28
-    eor x17, x17, x15
+    sub x15, x17, x15
+    asr x15, x15, #27
+    add x15, x15, #1
+    lsr x15, x15, #1
+    cbnz x15, L_bank_direct_far
     ldr x15, [x28, #FN_SCRATCH2]
-    cbnz x17, L_bank_hit
 L_bank_direct_slow:
     ldr x16, [x28, #FN_SCRATCH3]
     ldr x17, L_bank_direct_target
     br x17
+L_bank_direct_far:
+    mov x26, x17
+    ldr x17, [x16, #FN_PAGE_GEN]
+    ldr x15, [x28, #FN_SEEN_GEN]
+    sub x15, x15, x17
+    tbnz x15, #63, L_bank_direct_isb
+L_bank_direct_jump:
+    ldr x15, [x28, #FN_SCRATCH2]
+    ldr x16, [x28, #FN_SCRATCH0]
+    ldr x17, [x28, #FN_SCRATCH1]
+    br x26
+L_bank_direct_isb:
+    str x17, [x28, #FN_SEEN_GEN]
+    isb
+    b L_bank_direct_jump
 .p2align 3
 L_bank_miss_target:
     .quad 0

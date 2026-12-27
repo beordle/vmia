@@ -143,9 +143,17 @@ static void unlock_engine_state(void) { pthread_mutex_unlock(&engine.lock); }
 
 // ---- Host primitives for AArch64ShadowHost ------------------------------------------------------
 
+static _Atomic(uintptr_t) last_code_bank;
+
 static void *allocate_code(size_t size) {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    // Pass an adjacent address hint so successive 64 MiB banks land within AArch64 B's ±128 MiB
+    // direct-branch range instead of ASLR-scattering them across the 39/48-bit VA space.
+    uintptr_t prev = atomic_load_explicit(&last_code_bank, memory_order_relaxed);
+    void *hint = prev ? (void *)(prev + size) : NULL;
+    void *p = mmap(hint, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    atomic_store_explicit(&last_code_bank, (uintptr_t)p, memory_order_relaxed);
+    return p;
 }
 
 static void release_code(void *address, size_t size) {
