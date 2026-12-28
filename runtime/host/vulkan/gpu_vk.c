@@ -3280,6 +3280,10 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
         return 103u; // VK_FORMAT_R32G32_SFLOAT
     }
+    if (mtl_fmt == 94u) { // MTLPixelFormatBGR10A2Unorm
+        if (out_bpp) *out_bpp = 4u;
+        return 58u; // VK_FORMAT_A2R10G10B10_UNORM_PACK32
+    }
     if (mtl_fmt == 110u) { // MTLPixelFormatRGBA16Unorm
         if (out_bpp) *out_bpp = 8u;
         return 91u; // VK_FORMAT_R16G16B16A16_UNORM
@@ -4445,6 +4449,8 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .addressModeW = vk_mtl_address_mode(d->r_address),
             .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
             .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
+            .compareEnable = (d->compare_function != 0u) ? 1u : 0u,
+            .compareOp = (d->compare_function <= 7u) ? d->compare_function : 0u,
             .borderColor = vk_bc,
         };
         s->normalized_coords = (int)d->normalized_coords;
