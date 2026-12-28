@@ -5,6 +5,7 @@
 // model's value for an MRS of an ID register. Only the emitted code is inspected, so this runs on
 // any host; tests/arch/aarch64/e2e (run.sh, under qemu-aarch64) runs it.
 
+#include "arch/aarch64/decode.h"
 #include "arch/aarch64/insn_isa.h"
 #include "arch/aarch64/shadow_emit.h"
 #include "check.h"
@@ -131,8 +132,10 @@ static void test_table(void) {
                     table[i].feature);
         CHECK_EQ(r.feature, table[i].feature);
         CHECK_EQ(r.encoding, NONE);
-        // Only the LSE atomics are emulated; only hint-space instructions have a legacy meaning.
-        CHECK_EQ(r.op, table[i].feature == GUEST_A64_ATOMICS ? AARCH64_ISA_OP_LSE : AARCH64_ISA_OP_NONE);
+        // Only the LSE atomics and LDAPR are emulated; only hint-space instructions have a legacy meaning.
+        CHECK_EQ(r.op, table[i].feature == GUEST_A64_ATOMICS ? AARCH64_ISA_OP_LSE
+                       : table[i].feature == GUEST_A64_LRCPC ? AARCH64_ISA_OP_LDAPR
+                                                             : AARCH64_ISA_OP_NONE);
         CHECK_EQ(r.legacy, (table[i].insn & 0xfffff01fu) == 0xd503201fu && table[i].feature != NONE);
     }
 }
@@ -199,6 +202,22 @@ static void test_policy(void) {
     CHECK(!policy.enforced);
     CHECK_EQ(action(&policy, 0xa5e0a000), GUEST_ISA_RUN); // SVE
     CHECK_EQ(action(NULL, CRC32X), GUEST_ISA_RUN);
+}
+
+// An LDAPR the host lacks is the LDAR of its size and registers, enforced policy or not.
+static void test_ldapr_lowered(void) {
+    static const uint32_t sizes[4] = {0x38bfc041u, 0x78bfc041u, 0xb8bfc041u, 0xf8bfc041u}; // ldapr{b,h,,} x1, [x2]
+    for (int enforced = 0; enforced < 2; ++enforced) {
+        GuestIsaPolicy policy = {.enforced = enforced};
+        memcpy(policy.emulated, aarch64_isa_translator.emulated, sizeof(policy.emulated));
+        for (uint32_t size = 0; size < 4; ++size) {
+            AArch64Decoded got, ldar;
+            aarch64_decode(sizes[size], 0x1000, &policy, NULL, &got);
+            aarch64_decode(0x08dffc41u | size << 30, 0x1000, NULL, NULL, &ldar); // ldar{b,h,,} x1, [x2]
+            CHECK_EQ(got.insn, ldar.insn);
+            CHECK_EQ(got.kind, ldar.kind);
+        }
+    }
 }
 
 // What a worker shows: the host baseline carries only what the translator rewrites correctly.
@@ -425,6 +444,7 @@ static void test_shadow_isolation(void) {
 int main(void) {
     test_table();
     test_policy();
+    test_ldapr_lowered();
     test_carried();
     test_restore();
     test_translation();
