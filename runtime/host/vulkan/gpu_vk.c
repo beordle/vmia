@@ -6819,13 +6819,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                            0, 0, NULL, 0, NULL, 1, &to_src);
                             int32_t sw = (int32_t)((mt->width >> (li - 1u)) ? (mt->width >> (li - 1u)) : 1u);
                             int32_t sh = (int32_t)((mt->height >> (li - 1u)) ? (mt->height >> (li - 1u)) : 1u);
+                            int32_t sd = (int32_t)((mt->depth >> (li - 1u)) ? (mt->depth >> (li - 1u)) : 1u);
                             int32_t dw = (int32_t)((mt->width >> li) ? (mt->width >> li) : 1u);
                             int32_t dh = (int32_t)((mt->height >> li) ? (mt->height >> li) : 1u);
+                            int32_t dd = (int32_t)((mt->depth >> li) ? (mt->depth >> li) : 1u);
                             VkImageBlit bl = {
                                 .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, li - 1u, 0u, lays},
-                                .srcOffsets = {{0, 0, 0}, {sw, sh, 1}},
+                                .srcOffsets = {{0, 0, 0}, {sw, sh, sd}},
                                 .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, li, 0u, lays},
-                                .dstOffsets = {{0, 0, 0}, {dw, dh, 1}},
+                                .dstOffsets = {{0, 0, 0}, {dw, dh, dd}},
                             };
                             c->cmd_blit_img(cb, mt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             mt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bl, 1u /* LINEAR */);
