@@ -864,12 +864,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!running) return;
         new Thread(() -> {
             try {
-                // Global iOS hardware-keyboard Cmd+H (Left GUI 0xE3 + H 0x0B in report[2..3])
-                // returns to Home Screen from any app via SpringBoard.
-                pointerQueue.offer("keyboard 0000000000e30000");
-                Thread.sleep(40);
-                pointerQueue.offer("keyboard 000000000be30000");
-                Thread.sleep(70);
+                // Hardware iOS Home/Menu button: Consumer page (0x0C in report[1]) + Menu/Home (0x40 in report[2]).
+                // Hold 120ms so VMIASimHID's poll timer reliably sees the press before release.
+                pointerQueue.offer("keyboard 0000000000400c00");
+                Thread.sleep(120);
                 pointerQueue.offer("keyboard 0000000000000000");
             } catch (InterruptedException ignored) {
             }
