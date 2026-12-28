@@ -179,6 +179,7 @@ typedef struct {
     uint32_t addr_space;     // 1 = device (SSBO), 2 = constant (UBO)
     uint8_t is_flat;         // 1 if decorated with "air.flat" interpolation
     uint8_t is_noperspective;// 1 if decorated with "air.no_perspective" interpolation
+    uint8_t is_signed_int;   // 1 if air.arg_type_name is signed integer (int/short/char[2..4])
     uint8_t dual_src_index;  // 1 if [[color(0), index(1)]] dual-source blend output
     uint8_t clip_count;      // array length for [[clip_distance]]
     char name[64];
@@ -213,6 +214,7 @@ typedef struct {
     uint32_t tg_global_count;
     uint32_t const_arr_ssas[16];      // SSA IDs of addrspace(2) constant global arrays (blur weights/offsets/LUTs)
     uint32_t const_arr_lens[16];      // element count (1..256)
+    uint32_t const_arr_inner[16];     // inner dimension for 2D constant arrays (0 for 1D)
     uint8_t const_arr_comps[16];      // 1 = scalar, 2..4 = vector lanes per element
     uint8_t const_arr_is_int[16];     // 1 = u32 scalar elements, 0 = f32 scalar/vector elements
     uint32_t *const_arr_data[16];     // owned IEEE754 f32 or u32 bits (len * comps words)
