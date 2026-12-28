@@ -523,6 +523,7 @@ personality/darwin/mach_right.c
 personality/darwin/mach_semaphore.c
 personality/darwin/mach_task.c
 personality/darwin/mach_timer.c
+personality/darwin/mach_vm.c
 personality/darwin/mdns.c
 personality/darwin/necp.c
 personality/darwin/policy.c
@@ -1485,6 +1486,7 @@ personality/darwin/mach_right.c
 personality/darwin/mach_semaphore.c
 personality/darwin/mach_task.c
 personality/darwin/mach_timer.c
+personality/darwin/mach_vm.c
 personality/darwin/psynch.c
 personality/darwin/ptable_snapshot.c
 personality/darwin/snapshot.c
