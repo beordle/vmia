@@ -8687,9 +8687,17 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             ssa_vals[p_ssa].spv_id = vid;
                             ssa_vals[p_ssa].fn_var_kind = (uint8_t)rk;
                         }
+                        uint32_t cos_store = cos_r;
+                        SpvValKind fk_var = (SpvValKind)ssa_vals[p_ssa].fn_var_kind;
+                        if (fk_var != SPV_VAL_NONE && fk_var != rk) {
+                            SpvVal cv_tmp = {0};
+                            cv_tmp.kind = rk;
+                            cv_tmp.spv_id = cos_r;
+                            cos_store = spv_as_kind(&ctx, &cv_tmp, fk_var, id_c_zero);
+                        }
                         spv_op(&body, SPV_OP_STORE, 3);
                         spv_push(&body, ssa_vals[p_ssa].spv_id);
-                        spv_push(&body, cos_r);
+                        spv_push(&body, cos_store);
                     }
                     if (rk == SPV_VAL_F32) cur_scalar = sin_r;
                     else if (rk == SPV_VAL_VEC4) cur_vec4 = sin_r;
@@ -8772,6 +8780,18 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                      ((v0 && v0->kind >= SPV_VAL_VEC2 && v0->kind <= SPV_VAL_VEC4) ? v0->kind : SPV_VAL_F32));
                     uint32_t a0 = (rk == SPV_VAL_I32) ? spv_as_i32(&ctx, v0, id_c_i32_zero)
                                                       : spv_as_kind(&ctx, v0, rk, cur_scalar);
+                    uint32_t sabs_nb = 32u;
+                    if (glsl_op == GLSL_SABS && rk == SPV_VAL_I32 && ins->type_idx < mod->type_count &&
+                        mod->types[ins->type_idx].kind == AIR_TY_INT &&
+                        (mod->types[ins->type_idx].bits == 8u || mod->types[ins->type_idx].bits == 16u)) {
+                        sabs_nb = mod->types[ins->type_idx].bits;
+                        uint32_t c_nb = spv_emit_u32_const(&ctx, sabs_nb);
+                        uint32_t sx0 = next_id++;
+                        spv_op(&body, SPV_OP_BIT_FIELD_S_EXTRACT, 6);
+                        spv_push(&body, id_i32); spv_push(&body, sx0); spv_push(&body, a0);
+                        spv_push(&body, id_c_u32_zero); spv_push(&body, c_nb);
+                        a0 = sx0;
+                    }
                     int is_pi_in = (cname && (strstr(cname, "sinpi") || strstr(cname, "cospi") || strstr(cname, "tanpi")) &&
                                     !strstr(cname, "asinpi") && !strstr(cname, "acospi") && !strstr(cname, "atanpi"));
                     int is_pi_out = (cname && (strstr(cname, "asinpi") || strstr(cname, "acospi") || strstr(cname, "atanpi")));
@@ -8816,6 +8836,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_push(&body, id_glsl);
                         spv_push(&body, glsl_op);
                         spv_push(&body, a0);
+                        if (sabs_nb < 32u) {
+                            uint32_t c_nb = spv_emit_u32_const(&ctx, sabs_nb);
+                            uint32_t sxr = next_id++;
+                            spv_op(&body, SPV_OP_BIT_FIELD_S_EXTRACT, 6);
+                            spv_push(&body, id_i32); spv_push(&body, sxr); spv_push(&body, res);
+                            spv_push(&body, id_c_u32_zero); spv_push(&body, c_nb);
+                            res = sxr;
+                        }
                     }
                     if (is_pi_out && rk != SPV_VAL_I32) {
                         uint32_t inv_pi_s = next_id++;
