@@ -74,6 +74,7 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
+import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
 
@@ -382,6 +383,7 @@ export class Vmia {
       vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: maxPages, shared: true});
     }
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
+    vmia.#swap = await openSwapBackend(output.swap);
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
     // Made synchronously: WebKit sometimes never settles the promise of an asynchronous
@@ -412,6 +414,7 @@ export class Vmia {
       ...vmia.#displayImports(),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
       ...hostfsImports(output.hostfs, () => getMemory()),
+      ...swapImports(vmia.#swap, () => getMemory()),
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
@@ -444,6 +447,7 @@ export class Vmia {
   #vmiaModule = null; // compiled vmia-mt.wasm WebAssembly.Module for spawning guest pthread workers
   #nodeWorkerCtor = null; // node:worker_threads Worker constructor (when running in Node)
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
+  #swap = null; // The backend of /dev/vmia-swap (swap.mjs), or null.
   #guestPool = []; // Pre-spawned native_wasm_mt_worker.mjs pool (avoids WebKit nested-Worker Atomics.wait deadlock)
   #guestPoolBuf = null;
   #guestPoolI32 = null;
@@ -1814,6 +1818,7 @@ export class Vmia {
       stwSab: entry.stwSab,
       workerStateSab: wsSab,
       restoring: !!opts.restoring,
+      swap: this.#output.swap ?? null,
     };
     let w = null;
     const rec = {
@@ -2103,6 +2108,8 @@ export class Vmia {
       }
       return BigInt(entry.dylink.closeLibrary(Number(b0) >>> 0));
     }
+    const swapped = nativeWasmSwapSyscall(this.#exports, this.#swap, proc, entry.memory, bNr, b0, b1, b2, b3);
+    if (swapped !== null) return swapped;
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, true)) {
       this.#nativeWasmSyncAll(proc, entry.memory, true);
     }
@@ -2917,7 +2924,7 @@ export class Vmia {
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
       const payload = {
         module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase,
-        hostfsConfig, wakeBuffer, timeOrigin: performance.timeOrigin,
+        hostfsConfig, swap: this.#output.swap ?? null, wakeBuffer, timeOrigin: performance.timeOrigin,
       };
       if (isNode) {
         const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
@@ -4858,6 +4865,8 @@ export class Vmia {
       this.#jitRecording = undefined;
       this.#jitCache = undefined;
       if (this.#workers.length > 0 || this.#guestPool.length > 0) await this.#stopMtWorkers();
+      // The kernel's state is dropped with the instance, open files and all; what they kept outside is not.
+      this.#swap?.end();
     }
   }
 

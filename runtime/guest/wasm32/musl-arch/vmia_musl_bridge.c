@@ -293,11 +293,24 @@ static uintptr_t vmia_pool_grow(size_t bytes, size_t *got) {
     return (uintptr_t)prev << 16;
 }
 
+/* A mapping here is a copy of the file. /dev/vmia-swap has none (core/fs/swap_dev.h): a copy of what
+ * the program moved out would be the memory it wanted back. */
+static int vmia_fd_has_no_mapping(int fd) {
+    unsigned char st_buf[128];
+    uint32_t mode = 0;
+    uint64_t rdev = 0;
+    if (vmia_syscall(VNR_FSTAT, fd, (int64_t)(uintptr_t)st_buf, 0, 0, 0, 0) != 0) return 0;
+    memcpy(&mode, st_buf + 16 /* offsetof(aarch64 struct stat, st_mode) */, sizeof(mode));
+    memcpy(&rdev, st_buf + 32 /* st_rdev */, sizeof(rdev));
+    return (mode & 0170000u) == 0020000u && rdev == ((10u << 8) | 242u);
+}
+
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
     if (!(flags & MAP_ANONYMOUS) && fd < 0) return -EBADF;
     if (flags & MAP_FIXED) return -ENOMEM;
     if (length > 0x7fff0000u) return -ENOMEM;
+    if (!(flags & MAP_ANONYMOUS) && vmia_fd_has_no_mapping(fd)) return -ENODEV;
     size_t need = (length + 4095u) & ~(size_t)4095u;
     int need_zero = 0;
     vmia_mm_lock();

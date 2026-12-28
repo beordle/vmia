@@ -95,6 +95,8 @@
 #include "host/gles/host_gles.h"
 #include "host/virgl/host_gpu_virgl.h"
 #include "host/wasm/audio.h"
+#include "host/wasm/swap.h"
+#include "core/fs/swap_dev.h"
 #include "host/wasm/gl.h"
 #include "host/wasm/vk.h"
 #include "engine/aot/ir_wasm.h"
@@ -4733,6 +4735,19 @@ int64_t vmia_native_wasm_syscall_on(uint32_t proc, uint32_t thread_ptr, uint64_t
     return result.value;
 }
 
+// The area of /dev/vmia-swap that descriptor `fd` is open on (kernel_swap_area), for JavaScript to move
+// the bytes between the guest's memory and it (embed/js/swap.mjs).
+WASM_EXPORT("vmia_native_wasm_swap_area")
+int64_t vmia_native_wasm_swap_area(uint32_t proc, int32_t fd, int32_t writing) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm) return 0;
+    KernelTask holder = {.process = &self->process};
+    kernel_lock_acquire(&holder, KSYS_LOCK_FILE);
+    int64_t area = kernel_swap_area(&self->kernel_files, fd, writing);
+    kernel_lock_release(&holder);
+    return area;
+}
+
 WASM_EXPORT("vmia_native_wasm_thread_exit")
 void vmia_native_wasm_thread_exit(uint32_t proc, uint32_t thread_ptr) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
@@ -6588,6 +6603,7 @@ int instance_start(const RunSpec *spec) {
             }
         }
     }
+    worker.instance.instance.swap = wasm_swap_host();
     if (spec->audio) {
         worker.instance.instance.audio = kernel_audio_new(wasm_audio_host());
         if (!worker.instance.instance.audio) {

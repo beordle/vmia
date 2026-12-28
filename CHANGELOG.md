@@ -175,6 +175,11 @@ The first public development line. Everything below is new to users of this repo
   terminal) and `vmia restore` resumes it, on the same machine or another; a running process moves
   between Linux x86-64, Windows x64 and WebAssembly. `vmia restore URL` asks before restoring a
   snapshot from another machine.
+- `/dev/vmia-swap`, in WebAssembly: a program moves data it does not need now out of its memory with
+  `pwrite` and reads it back with `pread`, by offset. Where the bytes go is the embedder's to say
+  (`swap: {module, config}` of `Vmia.load`; without it there is no such device), and they are kept in
+  neither the program's memory nor VMIA's. Each open is an area of its own, which goes with its last
+  descriptor (`runtime/refactor/62-swap-device.md`).
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
   for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;

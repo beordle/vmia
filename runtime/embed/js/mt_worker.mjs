@@ -5,6 +5,8 @@
 // machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
+import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
+
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 let mainTimeOrigin = performance.timeOrigin;
 const monotonicNs = () => BigInt(Math.max(0, Math.round((performance.timeOrigin - mainTimeOrigin + performance.now()) * 1e6)));
@@ -203,7 +205,7 @@ function makeSyncHostFS(config, memory) {
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks) {
+function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, swap, nativeWasmHooks) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -246,6 +248,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
       return reader(offset, length >>> 0, dst) | 0;
     },
     ...makeSyncHostFS(hostfsConfig, memory),
+    ...swapImports(swap, () => memory),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();
       if (!reader) return -5;
@@ -266,7 +269,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, swap: swapSpec, wakeBuffer, timeOrigin}, postMsg, onMsg) {
   if (typeof timeOrigin === 'number') mainTimeOrigin = timeOrigin;
   const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
   const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
@@ -390,6 +393,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       const ctid = tAsyncBase + 24 <= gdv.byteLength ? gdv.getUint32(tAsyncBase + 20, true) : 0;
       return BigInt(exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase));
     }
+    const swapped = nativeWasmSwapSyscall(exports, swap, proc, entry.memory, nrN, b0, b1, b2, b3);
+    if (swapped !== null) return swapped;
     if (nrN === 64) syncGuestRange(proc, entry.memory, Number(b1), Number(b2), true); // write
     else if (nrN === 98) syncGuestRange(proc, entry.memory, Number(b0), 4, true);     // futex
     else if (nrN === 115) syncGuestRange(proc, entry.memory, Number(b0), 16, true);   // clock_nanosleep
@@ -457,9 +462,10 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     }
   };
 
+  const swap = await openSwapBackend(swapSpec);
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, nativeWasmHooks),
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, swap, nativeWasmHooks),
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;

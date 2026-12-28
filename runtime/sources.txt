@@ -219,6 +219,7 @@ core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
 core/fs/isa_dev.c
+core/fs/swap_dev.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c
@@ -395,6 +396,7 @@ host/wasm/host_net.c
 host/wasm/hostfs.c
 host/common/offline_net.c
 host/wasm/audio.c
+host/wasm/swap.c
 
 [host-esp32]
 include host/esp32

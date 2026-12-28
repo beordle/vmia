@@ -2,11 +2,13 @@
 // Runs in Node worker_threads or browser Web Worker, sharing both vmia-mt.wasm's
 // SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
+import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
+
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
-function makeVmiaStubs(compiled, memory) {
+function makeVmiaStubs(compiled, memory, swap) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -40,7 +42,7 @@ function makeVmiaStubs(compiled, memory) {
     environ_get: () => ESUCCESS,
     proc_exit: () => {},
   };
-  const vmia = {};
+  const vmia = {...swapImports(swap, () => memory)};
   const gl = {};
   const vk = {};
   for (const {module: from, name} of WebAssembly.Module.imports(compiled)) {
@@ -148,10 +150,11 @@ async function runGuestThread(msg, postMsg) {
     fnIdx, stackTop, arg, tlsTp, ctid, guestTlsBase, asyncBase,
     stwSab, workerStateSab, restoring,
   } = msg;
+  const swap = await openSwapBackend(msg.swap);
   const stw = stwSab ? new Int32Array(stwSab) : null;
   const ws = workerStateSab ? new Int32Array(workerStateSab) : null;
 
-  const vmiaInst = new WebAssembly.Instance(vmiaModule, makeVmiaStubs(vmiaModule, vmiaMemory));
+  const vmiaInst = new WebAssembly.Instance(vmiaModule, makeVmiaStubs(vmiaModule, vmiaMemory, swap));
   const vx = vmiaInst.exports;
   if (vx.__stack_pointer) vx.__stack_pointer.value = vmiaStackTop;
   if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
@@ -291,6 +294,11 @@ async function runGuestThread(msg, postMsg) {
     }
     if (bNr === 93n) throw new ThreadExit();
     if (bNr === 0x564d0006n) return -38n; // nested thread spawn not yet supported from helper thread
+    const swapped = nativeWasmSwapSyscall(vx, swap, proc, guestMemory, bNr, b0, b1, b2, b3);
+    if (swapped !== null) {
+      if (stw && asyncBase && Atomics.load(stw, 0) === 1) triggerStwUnwind(swapped);
+      return swapped;
+    }
     syncSyscall(bNr, b0, b1, b2, b3, b4, b5, true, 0n);
     const ret = vx.vmia_native_wasm_syscall_on(proc, threadPtr, bNr, b0, b1, b2, b3, b4, b5, actionPtr);
     const act = vmiaView().getInt32(actionPtr, true);
