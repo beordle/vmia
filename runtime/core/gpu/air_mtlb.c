@@ -723,6 +723,12 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.point_coord") == 0) {
             b.kind = AIR_BIND_POINT_COORD;
             matched = 1;
+        } else if (strcmp(s, "air.sample_id") == 0 && !is_output) {
+            b.kind = AIR_BIND_SAMPLE_ID;
+            matched = 1;
+        } else if (strcmp(s, "air.sample_mask") == 0 && is_output) {
+            b.kind = AIR_BIND_SAMPLE_MASK_OUT;
+            matched = 1;
         } else if (strcmp(s, "air.depth") == 0 && is_output) {
             b.kind = AIR_BIND_FRAG_DEPTH_OUT;
             matched = 1;
@@ -924,7 +930,13 @@ static void bc_handle_const_record(BcParser *p, uint32_t code, const uint64_t *v
         uint32_t v0 = (uint32_t)v[0];
         if (v0 >= p->global_val_count) {
             uint32_t cidx = v0 - p->global_val_count;
-            if (cidx < p->mod->const_count) c->bits = p->mod->consts[cidx].bits;
+            if (cidx < p->mod->const_count) {
+                const AirConst *src = &p->mod->consts[cidx];
+                c->bits = src->bits;
+                c->is_float = src->is_float;
+                c->vec_len = src->vec_len;
+                memcpy(c->vec_bits, src->vec_bits, sizeof(c->vec_bits));
+            }
         }
     } else if (code == 22 && n >= 1) { // CST_CODE_DATA [el0, el1, ...]
         c->bits = v[0];
