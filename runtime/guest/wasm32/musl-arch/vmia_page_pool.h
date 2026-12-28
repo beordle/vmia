@@ -110,8 +110,9 @@ static void vmia_pool_free(vmia_pool_t *pool, uintptr_t addr, size_t size) {
     pool->root = vmia_region_join(vmia_region_join(below, r), above);
 }
 
-/* Takes the lowest region of at least `need` bytes out of the tree. */
+/* Takes the lowest region of at least `need` bytes out of the tree. Leaves *fit alone if there is none. */
 static vmia_region_t *vmia_region_take_fit(vmia_region_t *t, size_t need, vmia_region_t **fit) {
+    if (!t || t->largest < need) return t;
     if (vmia_region_largest(t->left) >= need) {
         t->left = vmia_region_take_fit(t->left, need, fit);
     } else if (t->size >= need) {
@@ -126,9 +127,9 @@ static vmia_region_t *vmia_region_take_fit(vmia_region_t *t, size_t need, vmia_r
 
 /* `need` is a multiple of VMIA_POOL_PAGE. Returns 0 when memory cannot grow. *dirty: the pages were used before. */
 static uintptr_t vmia_pool_alloc(vmia_pool_t *pool, size_t need, int *dirty) {
-    if (vmia_region_largest(pool->root) >= need) {
-        vmia_region_t *fit = NULL;
-        pool->root = vmia_region_take_fit(pool->root, need, &fit);
+    vmia_region_t *fit = NULL;
+    pool->root = vmia_region_take_fit(pool->root, need, &fit);
+    if (fit) {
         size_t rest = fit->size - need;
         vmia_pool_free(pool, (uintptr_t)fit + need, rest);
         *dirty = 1;
