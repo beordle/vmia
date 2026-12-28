@@ -303,7 +303,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
                                   void *handler_ctx) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = kernel_darwin_state(task->process);
-    if (sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
+    if (sent < sizeof(DarwinMachHeader) || sent > MACH_INLINE_MAX) return MACH_SEND_INVALID_DATA;
     unsigned char stack_buf[4096];
     unsigned char *heap_buf = sent <= sizeof(stack_buf) ? NULL : malloc(sent);
     if (sent > sizeof(stack_buf) && !heap_buf) return DARWIN_KERN_NO_SPACE;
@@ -379,7 +379,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
         xpc_out = state->xpc_out_buf;
         state->xpc_out_buf = NULL;
     } else {
-        xpc_out = malloc(MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
+        xpc_out = malloc(MACH_INLINE_MAX - sizeof(DarwinMachHeader));
     }
     if (!xpc_out) {
         free(ool_buf);
@@ -391,7 +391,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     unsigned held = task->locks_held;
     kernel_lock_acquire(task, KSYS_LOCK_FD);
     size_t xpc_len = handler(task, handler_ctx, variant, home, xpc_in_ptr, xpc_in_len,
-                             xpc_out, MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
+                             xpc_out, MACH_INLINE_MAX - sizeof(DarwinMachHeader));
     kernel_lock_narrow(task, held);
     if (relock) kernel_darwin_abi_lock(task->process);
     free(ool_buf);
@@ -2422,7 +2422,7 @@ int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
     DarwinMachHeader header;
     memcpy(&header, native, sizeof(header));
     unsigned rdisp = header.bits & 255u;
-    if (header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX)
+    if (header.size < sizeof(header) || header.size > MACH_INLINE_MAX)
         return DARWIN_KERN_NOT_SUPPORTED;
     if (header.remote_port && rdisp != MACH_MOVE_SEND && rdisp != MACH_MOVE_SEND_ONCE)
         return DARWIN_KERN_NOT_SUPPORTED;
@@ -2837,7 +2837,7 @@ int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
     unsigned remote_disp = bits & 255u;
     int send_once = remote_disp == MACH_MOVE_SEND_ONCE;
     if (!darwin->service_exchange || !darwin->service_discard || !darwin->service_release ||
-        sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX ||
+        sent < sizeof(DarwinMachHeader) || sent > MACH_INLINE_MAX ||
         (remote_disp != MACH_COPY_SEND && !send_once) ||
         (send_once && !server->send_once_refs) ||
         (!send_once && !server->send_refs) ||
@@ -2862,11 +2862,11 @@ int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
         recv_cap = (uint32_t)sizeof(stack_native);
         memset(native + sent, 0, 128);
     } else {
-        heap_native = malloc(MACH_MESSAGE_MAX + 128);
+        heap_native = malloc(MACH_INLINE_MAX + 128);
         if (!heap_native) return DARWIN_KERN_NO_SPACE;
         native = heap_native;
-        recv_cap = MACH_MESSAGE_MAX + 128;
-        size_t zlen = sent + 128 <= MACH_MESSAGE_MAX + 128 ? 128 : (MACH_MESSAGE_MAX + 128 - sent);
+        recv_cap = MACH_INLINE_MAX + 128;
+        size_t zlen = sent + 128 <= MACH_INLINE_MAX + 128 ? 128 : (MACH_INLINE_MAX + 128 - sent);
         memset(native + sent, 0, zlen);
     }
     DarwinDisplayCopy copies[DARWIN_SERVICE_COPIES_MAX] = {0};

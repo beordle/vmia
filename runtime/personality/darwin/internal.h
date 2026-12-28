@@ -23,7 +23,11 @@ enum {
     MACH_RECEIVE_PORT_DIED = 0x10004009, MACH_RECEIVE_IN_SET = 0x1000400a,
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
-    MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    // Inline fast-path limit inside a KernelChannelSlot; larger Mach messages (up to
+    // MACH_MESSAGE_MAX, XNU-style dynamic kmsg) spill into a shared-memory object, and
+    // OOL descriptors coalesce into a single page-aligned shared-memory arena.
+    MACH_INLINE_MAX = 64 * 1024, MACH_MESSAGE_MAX = 16 * 1024 * 1024,
+    MACH_DESCRIPTORS_MAX = 4096, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
     MACH_CHANNEL_SERVICE_PROXY = 248, // private descriptor type for a cross-process host service/fence port right
     MACH_CHANNEL_BOOTSTRAP = 249, // private descriptor type for a sent bootstrap port right
     MACH_CHANNEL_TASK_SELF = 250, // distinguish direct self transfers from name-only rights
@@ -57,6 +61,8 @@ typedef struct DarwinMachPacket {
     uint32_t backup_name;
     uint64_t backup_guard;
     KernelChannelObjects objects;
+    KernelObjectId *ext_objects;
+    uint32_t ext_obj_count;
     unsigned char body[];
 } DarwinMachPacket;
 
