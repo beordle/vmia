@@ -1117,6 +1117,7 @@ typedef struct {
     VkSpecializationInfo vspec_info, fspec_info;
     uint8_t fs_simg_mask;
     uint8_t fs_inline_smp_mask;
+    uint16_t fs_cube_read_mask;
     VkSampler fs_inline_smps[4];
 } VkGpuPipeline;
 
@@ -2539,6 +2540,7 @@ typedef struct {
     uint32_t fallback_intrinsics;
     uint32_t inline_sampler_states[4];
     uint32_t inline_sampler_mask;
+    uint32_t cube_read_mask;
     char entry_name[128];
 } VkSpvCacheHdr;
 
@@ -2551,7 +2553,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 5u &&
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 6u &&
         hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u) {
         AirSpirvBinding bindings[32];
         memset(bindings, 0, sizeof(bindings));
@@ -2571,6 +2573,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 out->fallback_intrinsics = hdr.fallback_intrinsics;
                 memcpy(out->inline_sampler_states, hdr.inline_sampler_states, sizeof(out->inline_sampler_states));
                 out->inline_sampler_mask = (uint8_t)hdr.inline_sampler_mask;
+                out->cube_read_mask = (uint16_t)hdr.cube_read_mask;
                 rc = 0;
             } else {
                 free(words);
@@ -2656,7 +2659,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 5u;
+    hdr.version = 6u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
@@ -2665,6 +2668,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     hdr.fallback_intrinsics = spv->fallback_intrinsics;
     memcpy(hdr.inline_sampler_states, spv->inline_sampler_states, sizeof(hdr.inline_sampler_states));
     hdr.inline_sampler_mask = spv->inline_sampler_mask;
+    hdr.cube_read_mask = spv->cube_read_mask;
     memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
@@ -3777,6 +3781,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                     }
                 }
                 pso->fs_inline_smp_mask = ffn->spv.inline_sampler_mask;
+                pso->fs_cube_read_mask = ffn->spv.cube_read_mask;
                 for (uint32_t k = 0; k < 4u; ++k) {
                     if (pso->fs_inline_smp_mask & (1u << k)) {
                         pso->fs_inline_smps[k] = vk_create_inline_sampler(c, ffn->spv.inline_sampler_states[k]);
@@ -3856,6 +3861,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                                     }
                                 }
                             }
+                            pso->fs_cube_read_mask |= lspv.cube_read_mask;
                         }
                     }
                     air_spirv_destroy(&lspv);
@@ -4324,6 +4330,7 @@ static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx,
             pso->vmod = cfn->shader_module;
             snprintf(pso->vname, sizeof(pso->vname), "%s", cfn->spv.entry_name[0] ? cfn->spv.entry_name : "main");
             pso->vspec_info = cfn->spec_info;
+            pso->fs_cube_read_mask = cfn->spv.cube_read_mask;
             // Defer compute VkPipeline creation until first dispatch with the actual workgroup size.
             pso->pipeline = 0;
         }
@@ -4875,7 +4882,8 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
                                uint32_t *ds_cursor, const VkDescriptorBufferInfo *bufs,
                                const VkDescriptorImageInfo *imgs, const VkDescriptorImageInfo *smps,
                                const VkDescriptorImageInfo *in_atts,
-                               const VkDescriptorImageInfo *simgs, uint8_t simg_mask) {
+                               const VkDescriptorImageInfo *simgs, uint8_t simg_mask,
+                               uint16_t cube_read_mask) {
     if (!c || !cb || set >= VMIA_VK_SET_COUNT || !ds_cursor ||
         !c->empty_layout || !c->cmd_bind_desc_sets || !c->update_desc_sets) {
         return;
@@ -4899,12 +4907,17 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
             };
         }
     }
+    VkDescriptorImageInfo imgs_eff[VMIA_VK_MAX_TEXTURES];
     for (uint32_t i = 0; i < VMIA_VK_MAX_TEXTURES; ++i) {
-        if (imgs[i].imageView) {
+        imgs_eff[i] = imgs[i];
+        if ((cube_read_mask & (1u << i)) && i < VMIA_VK_MAX_STORAGE_IMAGES && simgs && simgs[i].imageView) {
+            imgs_eff[i].imageView = simgs[i].imageView;
+        }
+        if (imgs_eff[i].imageView) {
             ws[nw++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = ds, .dstBinding = VMIA_VK_BIND_TEX_BASE + i, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &imgs[i],
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &imgs_eff[i],
             };
         }
     }
@@ -5742,7 +5755,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_RENDER_PIPELINE);
                 cur_pso = pso;
                 cur_gfx = pso ? pso->pipeline : 0;
-                if (pso && pso->fs_simg_mask) desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
+                if (pso && (pso->fs_simg_mask || pso->fs_cube_read_mask)) desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                 if (pso && pso->fs_inline_smp_mask) {
                     for (uint32_t k = 0; k < 4u; ++k) {
                         if ((pso->fs_inline_smp_mask & (1u << k)) && pso->fs_inline_smps[k]) {
@@ -6060,7 +6073,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                     vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                        &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
-                                       stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                                       stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0, 0);
                     if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_VERTEX,
                                                            stage_bufs[VMIA_VK_SET_VERTEX], stage_imgs[VMIA_VK_SET_VERTEX],
                                                            stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
@@ -6070,7 +6083,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
                                        &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
                                        stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
-                                       stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                                       stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0,
+                                       cur_pso ? cur_pso->fs_cube_read_mask : 0);
                     if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_FRAGMENT,
                                                            stage_bufs[VMIA_VK_SET_FRAGMENT], stage_imgs[VMIA_VK_SET_FRAGMENT],
                                                            stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
@@ -6174,7 +6188,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                            &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
-                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0, 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_VERTEX,
                                                                stage_bufs[VMIA_VK_SET_VERTEX], stage_imgs[VMIA_VK_SET_VERTEX],
                                                                stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
@@ -6184,7 +6198,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
                                            &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
                                            stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
-                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0,
+                                           cur_pso ? cur_pso->fs_cube_read_mask : 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_FRAGMENT,
                                                                stage_bufs[VMIA_VK_SET_FRAGMENT], stage_imgs[VMIA_VK_SET_FRAGMENT],
                                                                stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
@@ -6320,7 +6335,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                            &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
-                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0, 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_VERTEX,
                                                                stage_bufs[VMIA_VK_SET_VERTEX], stage_imgs[VMIA_VK_SET_VERTEX],
                                                                stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
@@ -6330,7 +6345,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
                                            &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
                                            stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
-                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0,
+                                           cur_pso ? cur_pso->fs_cube_read_mask : 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_FRAGMENT,
                                                                stage_bufs[VMIA_VK_SET_FRAGMENT], stage_imgs[VMIA_VK_SET_FRAGMENT],
                                                                stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
@@ -6385,7 +6401,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                            &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
-                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0, 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_VERTEX,
                                                                stage_bufs[VMIA_VK_SET_VERTEX], stage_imgs[VMIA_VK_SET_VERTEX],
                                                                stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
@@ -6395,7 +6411,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
                                            &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
                                            stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
-                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0,
+                                           cur_pso ? cur_pso->fs_cube_read_mask : 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_FRAGMENT,
                                                                stage_bufs[VMIA_VK_SET_FRAGMENT], stage_imgs[VMIA_VK_SET_FRAGMENT],
                                                                stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
@@ -7168,7 +7185,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_COMPUTE, VMIA_VK_SET_COMPUTE,
                                            &ds_cursor[VMIA_VK_SET_COMPUTE], stage_bufs[VMIA_VK_SET_COMPUTE],
                                            stage_imgs[VMIA_VK_SET_COMPUTE], stage_smps[VMIA_VK_SET_COMPUTE], NULL,
-                                           stage_simgs[VMIA_VK_SET_COMPUTE], 0xFFu);
+                                           stage_simgs[VMIA_VK_SET_COMPUTE], 0xFFu,
+                                           cur_comp_pso ? cur_comp_pso->fs_cube_read_mask : 0);
                         if (shadow_cache) vk_shadow_record_set(shadow_cache, VMIA_VK_SET_COMPUTE,
                                                                stage_bufs[VMIA_VK_SET_COMPUTE], stage_imgs[VMIA_VK_SET_COMPUTE],
                                                                stage_smps[VMIA_VK_SET_COMPUTE], NULL,
