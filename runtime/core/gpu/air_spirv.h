@@ -160,6 +160,9 @@ typedef enum {
     AIR_BIND_SUBGROUP_SIZE = 20,
     AIR_BIND_SUBGROUP_LOCAL_ID = 21,
     AIR_BIND_SUBGROUP_ID = 22,
+    AIR_BIND_POINT_COORD = 23,
+    AIR_BIND_CLIP_DISTANCE_OUT = 24,
+    AIR_BIND_FRAG_DEPTH_OUT = 25,
 } AirBindingKind;
 
 typedef struct {
@@ -168,6 +171,9 @@ typedef struct {
     uint32_t location_index; // Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] / [[attribute(N)]] / [[color(N)]]
     uint32_t buffer_size;    // from air.buffer_size (bytes, 0 if unsized)
     uint32_t addr_space;     // 1 = device (SSBO), 2 = constant (UBO)
+    uint8_t is_flat;         // 1 if decorated with "air.flat" interpolation
+    uint8_t dual_src_index;  // 1 if [[color(0), index(1)]] dual-source blend output
+    uint8_t clip_count;      // array length for [[clip_distance]]
     char name[64];
 } AirBindingDesc;
 
@@ -194,7 +200,8 @@ typedef struct {
     uint64_t inline_sampler_bits[32]; // low 64-bit state word of each @__air_sampler_state* global
     uint32_t inline_sampler_count;
     uint32_t tg_global_ssas[8];       // SSA IDs of addrspace(3) threadgroup shared arrays
-    uint32_t tg_global_lens[8];       // element count of each threadgroup array
+    uint32_t tg_global_lens[8];       // total element count of each threadgroup array
+    uint32_t tg_global_inner[8];      // inner dimension for 2D threadgroup arrays (0 for 1D)
     uint32_t tg_global_elem_tys[8];   // AirType index of each threadgroup array element
     uint32_t tg_global_count;
     uint32_t const_arr_ssas[16];      // SSA IDs of addrspace(2) constant global arrays (blur weights/offsets/LUTs)
