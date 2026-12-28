@@ -552,6 +552,8 @@ static uint32_t lower_find_fn(const LlvmLowerCtx *lc, LLVMValueRef fn) {
     return UINT32_MAX;
 }
 
+static void llvm_type_size_align(LLVMTypeRef ty, uint32_t *out_sz, uint32_t *out_align, int depth);
+
 static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
     uint32_t existing = lower_find_val(lc, v);
     if (existing != UINT32_MAX) return existing;
@@ -706,15 +708,62 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
                     LLVMTypeRef bpt = g_llvm.type_of(base_op);
                     if (bpt && g_llvm.type_kind(bpt) == LLVM_TK_PTR) src_ty = g_llvm.elem_type(bpt);
                 }
-                int idx_op = (src_ty && g_llvm.type_kind(src_ty) == LLVM_TK_ARRAY && cnop >= 3) ? 2 : (cnop - 1);
-                LLVMValueRef last = g_llvm.get_operand(cur, idx_op);
-                if (last && g_llvm.is_const_int(last)) {
-                    uint32_t idx_v = (uint32_t)g_llvm.const_int_zext(last);
-                    if (src_ty && g_llvm.type_kind(src_ty) == LLVM_TK_INT && g_llvm.int_width(src_ty) == 8u) {
-                        byte_off += idx_v;
-                        has_byte_off = 1;
-                    } else {
-                        elem_off += idx_v;
+                if (src_ty) {
+                    LLVMTypeRef step_ty = src_ty;
+                    for (int oi = 1; oi < cnop; ++oi) {
+                        LLVMValueRef idx_val = g_llvm.get_operand(cur, oi);
+                        uint32_t idx_v = (idx_val && g_llvm.is_const_int(idx_val))
+                                             ? (uint32_t)g_llvm.const_int_zext(idx_val) : 0u;
+                        if (oi == 1) {
+                            uint32_t sz = 0, al = 4;
+                            llvm_type_size_align(step_ty, &sz, &al, 0);
+                            if (sz == 0) sz = 1;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_ARRAY) {
+                            LLVMTypeRef et = g_llvm.elem_type(step_ty);
+                            uint32_t sz = 0, al = 4;
+                            if (et) llvm_type_size_align(et, &sz, &al, 0);
+                            if (sz == 0) sz = 4;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                            step_ty = et;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_STRUCT &&
+                                   g_llvm.count_struct_elems && g_llvm.struct_elem_at) {
+                            unsigned nf = g_llvm.count_struct_elems(step_ty);
+                            uint32_t off = 0;
+                            for (unsigned fi = 0; fi < nf && fi < idx_v; ++fi) {
+                                LLVMTypeRef ft = g_llvm.struct_elem_at(step_ty, fi);
+                                uint32_t fsz = 0, fal = 1;
+                                if (ft) llvm_type_size_align(ft, &fsz, &fal, 0);
+                                if (fal > 1u) off = (off + fal - 1u) & ~(fal - 1u);
+                                off += fsz;
+                            }
+                            if (idx_v < nf) {
+                                LLVMTypeRef ft = g_llvm.struct_elem_at(step_ty, idx_v);
+                                uint32_t fsz = 0, fal = 1;
+                                if (ft) llvm_type_size_align(ft, &fsz, &fal, 0);
+                                if (fal > 1u) off = (off + fal - 1u) & ~(fal - 1u);
+                                step_ty = ft;
+                            } else {
+                                step_ty = NULL;
+                            }
+                            byte_off += off;
+                            has_byte_off = 1;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_VEC) {
+                            LLVMTypeRef et = g_llvm.elem_type(step_ty);
+                            uint32_t sz = 0, al = 4;
+                            if (et) llvm_type_size_align(et, &sz, &al, 0);
+                            if (sz == 0) sz = 4;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                            step_ty = et;
+                        }
+                    }
+                } else {
+                    LLVMValueRef last = g_llvm.get_operand(cur, cnop - 1);
+                    if (last && g_llvm.is_const_int(last)) {
+                        elem_off += (uint32_t)g_llvm.const_int_zext(last);
                     }
                 }
                 cur = base_op;
