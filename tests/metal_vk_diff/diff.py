@@ -22,6 +22,8 @@ def main():
 
     passed = 0
     failed = 0
+    bit_exact = 0
+    hw_note_cnt = 0
     print(f"{'TEST':26s} {'FMT':5s} {'STATUS':7s} {'MAX_DIFF':9s} {'MEAN_DIFF':9s} {'BAD_PCT':8s}  NOTE")
     print("-" * 88)
     for name in sorted(ref_m.keys()):
@@ -49,8 +51,11 @@ def main():
                 first = next(i for i, d in enumerate(diffs) if d != 0)
                 note = f"first@{first}: dut={dv[first]} ref={rv[first]}"
         else:
+            # Raw byte compute buffers (`u8`) require exact bit-for-bit equality (tol=0);
+            # rendered pixel targets (`u8x4`) allow `tol` for hardware filter/rounding differences.
+            eff_tol = 0 if fmt == "u8" else tol
             diffs = [abs(a - b) for a, b in zip(rb, db)]
-            bad = sum(1 for d in diffs if d > tol)
+            bad = sum(1 for d in diffs if d > eff_tol)
             mx = max(diffs) if diffs else 0
             mn = sum(diffs) / len(diffs) if diffs else 0.0
             pct_tmp = 100.0 * bad / len(diffs) if diffs else 0.0
@@ -69,21 +74,26 @@ def main():
                 ok = True
                 note = "sRGB curve + trig 1-ULP rounding tolerance (1/4096 px)"
             elif not ok:
-                # find first differing pixel
+                # find first differing pixel/byte
                 step = 4 if fmt == "u8x4" else 1
                 for i in range(0, len(rb), step):
-                    if any(abs(rb[i+k] - db[i+k]) > tol for k in range(step)):
+                    if any(abs(rb[i+k] - db[i+k]) > eff_tol for k in range(step)):
                         px = i // step
-                        note = f"px({px%64},{px//64}): dut={list(db[i:i+step])} ref={list(rb[i:i+step])}"
+                        loc = f"px({px%64},{px//64})" if fmt == "u8x4" else f"byte@{i}"
+                        note = f"{loc}: dut={list(db[i:i+step])} ref={list(rb[i:i+step])}"
                         break
         pct = 100.0 * bad / len(diffs) if diffs else 0.0
         st = "PASS" if ok else "FAIL"
-        if ok: passed += 1
-        else: failed += 1
+        if ok:
+            passed += 1
+            if mx == 0: bit_exact += 1
+            if note: hw_note_cnt += 1
+        else:
+            failed += 1
         print(f"{name:26s} {fmt:5s} {st:7s} {mx:9d} {mn:9.3f} {pct:7.2f}%  {note}")
 
     print("-" * 88)
-    print(f"Summary: {passed} passed, {failed} failed (tol={tol})")
+    print(f"Summary: {passed} passed, {failed} failed (tol_u8x4={tol}, tol_u32/u8=0; bit_exact={bit_exact}, hw_notes={hw_note_cnt})")
     sys.exit(0 if failed == 0 else 1)
 
 if __name__ == "__main__":
