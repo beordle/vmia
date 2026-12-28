@@ -259,6 +259,20 @@ static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unloc
     return banks;
 }
 
+// Bank `bank`'s first `size` bytes of code are the shared memory's again, not the cache file's. The
+// file's are no translation of this instance's, so a worker that could not take them out would run them.
+static void unmap_bank_file(size_t bank, size_t size) {
+    size_t at = bank * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES;
+    if (mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
+            MAP_FAILED ||
+        mmap(shared.code + at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
+            MAP_FAILED) {
+        perror("vmia: shared translations");
+        abort();
+    }
+    shared.cache_map[bank].size = 0;
+}
+
 #if defined(__aarch64__)
 static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset, size_t size) {
     int fd = *(const int *)context;
@@ -271,11 +285,13 @@ static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset
         MAP_FAILED)
         return 1;
     if (mmap(shared.code + at, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_offset) == MAP_FAILED) {
-        // Restore memfd RX mapping before falling back to read.
-        (void)mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at);
+        unmap_bank_file(bank_index, size); // before falling back to read
         return 1;
     }
-    if (lseek(fd, (off_t)(file_offset + size), SEEK_SET) < 0) return -1;
+    if (lseek(fd, (off_t)(file_offset + size), SEEK_SET) < 0) {
+        unmap_bank_file(bank_index, size);
+        return -1;
+    }
     shared.cache_map[bank_index].file_offset = file_offset;
     shared.cache_map[bank_index].size = size;
     return 0;
@@ -328,14 +344,8 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 #endif
         } else {
             // Undo any partial file mappings on failed load.
-            for (size_t i = 0; i < shared.count; ++i) {
-                if (!shared.cache_map[i].size) continue;
-                size_t at = i * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES;
-                size_t sz = shared.cache_map[i].size;
-                (void)mmap(shared.base + at, sz, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at);
-                (void)mmap(shared.code + at, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at);
-                shared.cache_map[i].size = 0;
-            }
+            for (size_t i = 0; i < shared.count; ++i)
+                if (shared.cache_map[i].size) unmap_bank_file(i, shared.cache_map[i].size);
         }
         linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED,
                            LINUX_BROKER_CACHE_SHADOW, NULL);

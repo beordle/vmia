@@ -3,6 +3,7 @@
 
 #include "core/gpu/air_spirv.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4740,6 +4741,7 @@ static inline uint8_t vk_clamp_u8(int32_t v) {
 }
 
 static void vk_convert_planar_ycbcr_to_bgra8(const VkGpuTexture *tex, uint8_t *dst_bgra) {
+    assert(tex->host_pixels); // vk_upload_single_iosurface_tex uploads no texture without them
     uint32_t w = tex->width;
     uint32_t h = tex->height;
     const VmiaGpuSurfacePlane *p0 = &tex->planes[0];

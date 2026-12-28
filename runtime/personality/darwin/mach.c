@@ -5528,6 +5528,7 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
 static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = kernel_darwin_state(task->process);
+    assert(state); // only a Darwin process's calls come here
     const uint32_t local = (uint32_t)(args[3] >> 32), receive = (uint32_t)(args[5] >> 32);
     const uint32_t destination = (uint32_t)args[3], id = (uint32_t)(args[4] >> 32);
     uint32_t sent = (uint32_t)(args[2] >> 32), capacity = (uint32_t)args[6];
