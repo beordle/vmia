@@ -1134,6 +1134,7 @@ typedef struct {
     VkImage img;
     VkDeviceMemory img_mem;
     VkImageView view;
+    VkImageView storage_view;
     VkFramebuffer fb;
     VkImageView mip_views[16];
     VkFramebuffer mip_fbs[16];
@@ -2905,6 +2906,8 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
                 c->destroy_img_view(c->device, t->mip_views[lv], NULL);
         }
         if (t->fb && c && c->device && c->destroy_fb) c->destroy_fb(c->device, t->fb, NULL);
+        if (t->storage_view && t->storage_view != t->view && c && c->device && c->destroy_img_view)
+            c->destroy_img_view(c->device, t->storage_view, NULL);
         if (t->view && c && c->device && c->destroy_img_view) c->destroy_img_view(c->device, t->view, NULL);
         if (!t->is_view) {
             if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
@@ -3533,7 +3536,14 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                         .subresourceRange = {has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), 0, t->mip_levels, 0, t->array_layers},
                     };
                     VkRenderPass rp = (is_depth || t->sample_count > 1u) ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
-                    if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view &&
+                    if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view) {
+                        if (view_type == 3u && t->has_storage_usage) {
+                            VkImageViewCreateInfo svci = vci;
+                            svci.viewType = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY for cube storage writes
+                            (void)c->create_img_view(c->device, &svci, NULL, &t->storage_view);
+                        }
+                    }
+                    if (t->view &&
                         !is_depth && t->sample_count == 1u && c->create_fb && rp && t->array_layers == 1u) {
                         if (t->mip_levels == 1u) {
                             VkFramebufferCreateInfo fci = {
@@ -5979,7 +5989,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         stage_imgs[set][bs.index] = (VkDescriptorImageInfo){0, tex->view, img_lay};
                         if (bs.index < VMIA_VK_MAX_STORAGE_IMAGES && tex->has_storage_usage) {
                             stage_simgs[set][bs.index] =
-                                (VkDescriptorImageInfo){0, tex->view, VK_IMAGE_LAYOUT_GENERAL};
+                                (VkDescriptorImageInfo){0, tex->storage_view ? tex->storage_view : tex->view, VK_IMAGE_LAYOUT_GENERAL};
                             if (set == VMIA_VK_SET_COMPUTE) cur_comp_texs[bs.index] = tex;
                         } else if (set == VMIA_VK_SET_COMPUTE && bs.index < VMIA_VK_MAX_STORAGE_IMAGES) {
                             cur_comp_texs[bs.index] = NULL;
