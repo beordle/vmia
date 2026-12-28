@@ -1661,6 +1661,7 @@ static void *vk_context_create(void) {
     if (get_feats) get_feats(chosen, avail_features);
     uint32_t enabled_features[64] = {0};
     enabled_features[3] = 1u;  /* VkPhysicalDeviceFeatures.independentBlend */
+    enabled_features[6] = avail_features[6] ? 1u : 0u;   /* sampleRateShading */
     enabled_features[7] = avail_features[7] ? 1u : 0u;   /* dualSrcBlend */
     enabled_features[11] = avail_features[11] ? 1u : 0u; /* depthClamp */
     enabled_features[13] = avail_features[13] ? 1u : 0u; /* fillModeNonSolid */
