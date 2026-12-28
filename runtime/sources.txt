@@ -515,6 +515,7 @@ personality/darwin/trustd.c
 personality/darwin/xpc_launch.c
 personality/darwin/mach.c
 personality/darwin/mach_channel.c
+personality/darwin/mach_host.c
 personality/darwin/mach_message.c
 personality/darwin/mach_notify.c
 personality/darwin/mach_port.c
@@ -1475,6 +1476,7 @@ personality/darwin/iokit.c
 personality/darwin/kqueue.c
 personality/darwin/mach.c
 personality/darwin/mach_channel.c
+personality/darwin/mach_host.c
 personality/darwin/mach_message.c
 personality/darwin/mach_notify.c
 personality/darwin/mach_port.c
