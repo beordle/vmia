@@ -5286,6 +5286,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkDeviceSize cur_vb_offs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_fbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_cbs[VMIA_VK_MAX_BUFFERS] = {0};
+        VkGpuBuffer *readback_bufs[64] = {0};
+        uint32_t readback_buf_n = 0;
         VkGpuTexture *cur_comp_texs[VMIA_VK_MAX_STORAGE_IMAGES] = {0};
         VkGpuTexture *cur_rt = NULL;
     VkGpuTexture *cur_dt = NULL;
@@ -5986,6 +5988,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     vk_sync_buffer_host_to_dev(c, buf);
                     if (set == VMIA_VK_SET_COMPUTE) cur_cbs[bb.index] = buf;
                     else cur_fbs[bb.index] = buf;
+                    int rb_dup = 0;
+                    for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
+                        if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
+                    if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
                     uint64_t aligned_off = bb.offset & ~255ull;
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     stage_bufs[set][bb.index] =
@@ -7299,7 +7305,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             // (e.g. iconservicesagent -> SpringBoard/backboardd) never sample half-copied pixels.
             // AHB display frames have skip_readback=1 (readback_rt_n == 0) and stay fully async.
             int has_sync_post = (readback_rt_n > 0u || blit_out_n > 0u || occ_bool_fixup_n > 0u ||
-                                 tmp_view_count > 0u || tmp_img_count > 0u);
+                                 tmp_view_count > 0u || tmp_img_count > 0u || readback_buf_n > 0u);
             for (uint32_t bi = 0; !has_sync_post && bi < VMIA_VK_MAX_BUFFERS; ++bi)
                 if (cur_cbs[bi] || cur_fbs[bi]) has_sync_post = 1;
             if (c->async_ready && g_vk_trace < 2 && !has_sync_post) {
@@ -7404,9 +7410,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->unmap_mem(c->device, rbt->readback_mem);
                     }
                 }
-                for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
-                    if (cur_cbs[bi]) vk_sync_buffer_dev_to_host(c, cur_cbs[bi]);
-                    if (cur_fbs[bi]) vk_sync_buffer_dev_to_host(c, cur_fbs[bi]);
+                for (uint32_t bi = 0; bi < readback_buf_n; ++bi) {
+                    if (readback_bufs[bi]) vk_sync_buffer_dev_to_host(c, readback_bufs[bi]);
                 }
                 for (uint32_t bi = 0; bi < blit_out_n; ++bi) {
                     if (blit_out_bufs[bi]) vk_sync_buffer_dev_to_host(c, blit_out_bufs[bi]);
