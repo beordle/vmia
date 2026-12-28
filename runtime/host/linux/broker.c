@@ -310,6 +310,7 @@ enum {
     BIO_HELD = 24,
     BIO_OPEN_WHOLE = 25,
     BIO_STAT_WHOLE = 26,
+    BIO_INTERNAL_XATTR = 27,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SHARDS = 4,
     BIO_SHM_SLOTS_PER_SHARD = 4,
@@ -1219,6 +1220,36 @@ ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrO
     return result;
 }
 
+ssize_t linux_broker_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size) {
+    if (!attribute || !*attribute || (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_REMOVE)) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t attr_len = strlen(attribute);
+    if (attr_len > KXATTR_NAME_MAX || size > 256) {
+        errno = EINVAL;
+        return -1;
+    }
+    unsigned char key[KXATTR_NAME_MAX + 1 + 256];
+    memcpy(key, attribute, attr_len);
+    size_t key_len = attr_len;
+    if (op == KXATTR_SET) {
+        key[key_len++] = 0;
+        if (size) memcpy(key + key_len, value, size);
+        key_len += size;
+    }
+    BrokerIoReply rep;
+    int fds[1] = {fd};
+    if (bio_call(BIO_INTERNAL_XATTR, (int32_t)op, 0, (int32_t)size, ".", 1, key, key_len, fds, 1, &rep, sizeof(rep),
+                 NULL))
+        return -1;
+    if (op == KXATTR_GET && size && value && rep.data_len) {
+        size_t copy = rep.data_len < size ? rep.data_len : size;
+        memcpy(value, rep.data, copy);
+    }
+    return op == KXATTR_GET ? (ssize_t)rep.data_len : 0;
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 enum { MEMBER_CACHE_SIZE = 128 };
@@ -1869,6 +1900,33 @@ static int serve_xattr(const BrokerIoRequest *req, const char *name, const unsig
     return err;
 }
 
+static int serve_internal_xattr(const BrokerIoRequest *req, const char *name, const unsigned char *d2, const int *fds,
+                                BrokerIoReply *rep) {
+    if (strcmp(name, ".")) return -LINUX_EINVAL;
+    KernelXattrOperation op = (KernelXattrOperation)req->arg1;
+    if ((op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_REMOVE) || req->arg3 < 0 || req->arg3 > 256)
+        return -LINUX_EINVAL;
+    size_t size = (size_t)req->arg3;
+    size_t len = strnlen((const char *)d2, req->len2);
+    if (!len || len > KXATTR_NAME_MAX) return -LINUX_EINVAL;
+    if (op == KXATTR_SET ? len + 1 + size != req->len2 : len != req->len2) return -LINUX_EINVAL;
+    char attribute[KXATTR_NAME_MAX + 1];
+    memcpy(attribute, d2, len);
+    attribute[len] = 0;
+    if (strcmp(attribute, "user.vmia.dirflags") && strcmp(attribute, "user.vmia.rootless")) return -LINUX_EPERM;
+    if ((op == KXATTR_SET || op == KXATTR_REMOVE) && bio_fd_is_readonly(fds[1])) return -LINUX_EROFS;
+    unsigned char buf[256];
+    if (op == KXATTR_SET && size) memcpy(buf, d2 + len + 1, size);
+    ssize_t done = host_xattr_at(fds[1], ".", 0, op, attribute, size ? buf : NULL, size, 0);
+    if (done < 0) return -errno;
+    if (op == KXATTR_GET) {
+        if ((size_t)done > sizeof(rep->data)) return -LINUX_ERANGE;
+        if (size && done) memcpy(rep->data, buf, (size_t)done);
+        rep->data_len = (uint32_t)done;
+    }
+    return 0;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
     int out_fd = -1;
@@ -1882,7 +1940,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
-             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR ||
+             req.subop == BIO_INTERNAL_XATTR)
         rep_size = sizeof(rep);
     else if (req.subop == BIO_CACHE && req.arg1 == LINUX_BROKER_CACHE_ROOM)
         rep_size = offsetof(BrokerIoReply, data) + sizeof(uint64_t);
@@ -1952,6 +2011,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     }
     case BIO_XATTR:
         err = serve_xattr(&req, n1, d2, fds, count, &rep, &out_fd);
+        break;
+    case BIO_INTERNAL_XATTR:
+        err = serve_internal_xattr(&req, n1, d2, fds, &rep);
         break;
     case BIO_FSTATAT: {
         struct stat st;

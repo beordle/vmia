@@ -264,6 +264,7 @@ GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
     }
 }
 
+#undef WORD_BIT
 #define WORD_BIT(feature) (UINT64_C(1) << ((feature) % 64))
 #define HWCAP(feature) [GUEST_CPU_AARCH64_HWCAP] = WORD_BIT(feature)
 const GuestIsaTranslator aarch64_isa_translator = {

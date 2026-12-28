@@ -52,8 +52,12 @@ static int portable_timebase(uint32_t result[2]) {
         return 0;
     }
 #endif
-    result[0] = 1;
-    result[1] = 1;
+    // Apple Silicon macOS arm64 binaries (including libswift_Concurrency's
+    // swift_dispatchEnqueueWithDeadline) hardcode the 24 MHz Apple timebase
+    // (125/3 ns per tick). Match it on non-AArch64 hosts so Swift Task.sleep
+    // and dispatch_after deadlines agree with mach_continuous_time / CNTVCT_EL0.
+    result[0] = 125;
+    result[1] = 3;
     return 0;
 }
 
@@ -63,7 +67,7 @@ static uint64_t portable_ticks(void) {
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(vct));
     return vct;
 #else
-    return (uint64_t)kernel_clock_monotonic_ns();
+    return (uint64_t)((__uint128_t)(uint64_t)kernel_clock_monotonic_ns() * 3u / 125u);
 #endif
 }
 
@@ -226,6 +230,7 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("26.0", data, size);
     if (!strcmp(name, "kern.osreleasetype")) return copy_sysctl_str("RELEASE", data, size);
     if (!strcmp(name, "kern.iossupportversion")) return copy_sysctl_str("19.0", data, size);
+    if (!strcmp(name, "kern.bootargs")) return copy_sysctl_str("", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
     if (!strcmp(name, "hw.model") || !strcmp(name, "hw.product")) return copy_sysctl_str("VirtualMac2,1", data, size);
     if (!strcmp(name, "hw.targettype")) return copy_sysctl_str("J314c", data, size);
@@ -284,14 +289,10 @@ static int portable_immutable_code(const GuestFdResource *file) {
 
 static int portable_file_volume(const GuestFdResource *file, DarwinFileVolume *volume) {
     (void)file;
-    if (!volume) return -LINUX_EINVAL;
-    *volume = (DarwinFileVolume){
-        .mount_flags = PORTABLE_MNT_LOCAL,
-        .volume_format = 0,
-        .volume_format_valid = 0,
-        .extended_flags = 0,
-    };
-    return 0;
+    (void)volume;
+    // Defer to darwin_fs.c's portable fallback so /System/* reports
+    // DARWIN_MNT_RDONLY | DARWIN_MNT_ROOTFS and DARWIN_VOL_CAP_FMT_SEALED.
+    return -LINUX_EOPNOTSUPP;
 }
 
 static int portable_root_device_status(uint64_t *status) {

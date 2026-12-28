@@ -165,6 +165,16 @@ int darwin_trust_store_add_pem(DarwinTrustStore *store, const unsigned char *pem
     return -1;
 }
 
+int darwin_trust_store_add_der(DarwinTrustStore *store, const unsigned char *der, size_t der_len) {
+    if (!store || !der || !der_len) return -1;
+    store_ensure_psa(store);
+    if (parse_trust_anchor_der(&store->roots, store, der, der_len) == 0 && store->roots.raw.p != NULL) {
+        store->has_roots = 1;
+        return 0;
+    }
+    return -1;
+}
+
 int darwin_trust_store_has_roots(const DarwinTrustStore *store) {
     return store && store->has_roots;
 }

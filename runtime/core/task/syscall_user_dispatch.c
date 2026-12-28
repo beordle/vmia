@@ -18,6 +18,7 @@ enum {
     SYSCALL_DISPATCH_FILTER_BLOCK = 1,
     GUEST_SIGSYS = 31,
     GUEST_SIGSEGV = 11,
+#undef SYS_USER_DISPATCH
     SYS_USER_DISPATCH = 2, // siginfo si_code for a SIGSYS raised by syscall user dispatch
     AUDIT_ARCH_X86_64 = 0xc000003e,
     AUDIT_ARCH_AARCH64 = 0xc00000b7,

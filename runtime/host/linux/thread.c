@@ -129,9 +129,9 @@ long linux_thread_host_call(LinuxGuestThread *thread, long number, const uint64_
 
 void linux_thread_steer_host_call(void *context) {
 #if defined(__aarch64__)
-    unsigned long *pc = &((ucontext_t *)context)->uc_mcontext.pc;
-    if ((uintptr_t)*pc >= (uintptr_t)linux_host_call_check && (uintptr_t)*pc < (uintptr_t)linux_host_call_done)
-        *pc = (unsigned long)(uintptr_t)linux_host_call_cancel;
+    uintptr_t pc = (uintptr_t)((ucontext_t *)context)->uc_mcontext.pc;
+    if (pc >= (uintptr_t)linux_host_call_check && pc < (uintptr_t)linux_host_call_done)
+        ((ucontext_t *)context)->uc_mcontext.pc = (uintptr_t)linux_host_call_cancel;
 #else
     greg_t *pc = &((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
     if ((uintptr_t)*pc >= (uintptr_t)linux_host_call_check && (uintptr_t)*pc < (uintptr_t)linux_host_call_done)

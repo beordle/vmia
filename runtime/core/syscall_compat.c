@@ -543,11 +543,11 @@ GuestSyscallResult compat_sys_llseek(CompatCall *c) { // _llseek(fd, high, low, 
 
 typedef struct { uint32_t base, len; } Iovec32;
 typedef struct { uint64_t base, len; } Iovec64;
-enum { IOV_MAX = 1024 };
+enum { COMPAT_IOV_MAX = 1024 };
 
 int compat_iovec_in(CompatCall *c, uint64_t from, uint64_t count, uint64_t *to) {
     *to = 0;
-    if (count > IOV_MAX) return -LINUX_EINVAL;
+    if (count > COMPAT_IOV_MAX) return -LINUX_EINVAL;
     if (!count) return 0;
     uint64_t at = scratch(c, count * sizeof(Iovec64));
     if (!at) return -LINUX_EFAULT;
@@ -858,7 +858,7 @@ typedef struct { uint32_t handler, flags, restorer, mask[2]; } SigAction32;
 typedef struct { uint32_t handler, mask, flags, restorer; } OldSigAction32;
 typedef struct { uint32_t sp; int32_t flags; uint32_t size; } Stack32;
 
-static GuestSyscallResult sigaction(CompatCall *c, int old) {
+static GuestSyscallResult compat_sigaction(CompatCall *c, int old) {
     uint64_t act = 0, oact = 0;
     if (c->a[1]) {
         LinuxSigAction wide;
@@ -891,8 +891,8 @@ static GuestSyscallResult sigaction(CompatCall *c, int old) {
     return error ? value(error) : r;
 }
 
-GuestSyscallResult compat_sys_sigaction(CompatCall *c) { return sigaction(c, 1); }
-GuestSyscallResult compat_sys_rt_sigaction(CompatCall *c) { return sigaction(c, 0); }
+GuestSyscallResult compat_sys_sigaction(CompatCall *c) { return compat_sigaction(c, 1); }
+GuestSyscallResult compat_sys_rt_sigaction(CompatCall *c) { return compat_sigaction(c, 0); }
 
 // sigprocmask on the old 32-bit masks: the low word changes, the high one stays.
 GuestSyscallResult compat_sys_sigprocmask(CompatCall *c) {
@@ -994,7 +994,7 @@ static int siginfo_out(CompatCall *c, uint64_t wide_at, uint64_t to, int child_e
     return out(c, to, &narrow, sizeof(narrow));
 }
 
-static GuestSyscallResult sigtimedwait(CompatCall *c, int time64) {
+static GuestSyscallResult compat_sigtimedwait(CompatCall *c, int time64) {
     uint64_t info = c->a[1] ? scratch(c, sizeof(LinuxSigInfo)) : 0, timeout = c->a[2];
     if (c->a[1] && !info) return value(-LINUX_EFAULT);
     if (timeout && !time64 && timespec_in(c, c->a[2], &timeout)) return value(-LINUX_EFAULT);
@@ -1003,8 +1003,8 @@ static GuestSyscallResult sigtimedwait(CompatCall *c, int time64) {
     return siginfo_out(c, info, c->a[1], 0) ? value(-LINUX_EFAULT) : r;
 }
 
-GuestSyscallResult compat_sys_rt_sigtimedwait(CompatCall *c) { return sigtimedwait(c, 0); }
-GuestSyscallResult compat_sys_rt_sigtimedwait_time64(CompatCall *c) { return sigtimedwait(c, 1); }
+GuestSyscallResult compat_sys_rt_sigtimedwait(CompatCall *c) { return compat_sigtimedwait(c, 0); }
+GuestSyscallResult compat_sys_rt_sigtimedwait_time64(CompatCall *c) { return compat_sigtimedwait(c, 1); }
 
 // sigreturn and rt_sigreturn: the ABI's frames (GuestAbi.signal_frame_pop_legacy and signal_frame_pop
 // of the program's ABI, abi/*/).

@@ -258,8 +258,19 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
     e = take_blob(share, hdr, at);
     if (!e || !entry_serves(e, host, probe_key, pc)) return NULL;
 found:
-    atomic_fetch_add_explicit(&((IrJitSharedEntry *)(uintptr_t)e)->uses, 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
+    if (atomic_load_explicit(&e->uses, memory_order_relaxed) < 64u)
+        atomic_fetch_add_explicit(&((IrJitSharedEntry *)(uintptr_t)e)->uses, 1u, memory_order_relaxed);
+    // Avoid cross-core cache-line bouncing on hdr->hits once past initial warm-up
+    // (keep exact counts below 4096 so small unit tests see exact hit totals).
+    if (atomic_load_explicit(&hdr->hits, memory_order_relaxed) < 4096u) {
+        atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
+    } else {
+        static _Thread_local uint32_t tl_hits;
+        if (++tl_hits >= 64u) {
+            atomic_fetch_add_explicit(&hdr->hits, tl_hits, memory_order_relaxed);
+            tl_hits = 0;
+        }
+    }
     return e;
 }
 

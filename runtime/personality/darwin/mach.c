@@ -20,6 +20,7 @@
 #include "core/task/clock.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 
@@ -3167,6 +3168,8 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
             woke = (options & MACH_RECEIVE_INTERRUPT)
                        ? kernel_blocker_wait_interruptible(recv_blocker, sleep_at)
                        : kernel_blocker_wait_control(recv_blocker, sleep_at);
+            if (woke == -LINUX_EINTR && !(options & MACH_RECEIVE_INTERRUPT))
+                kernel_signal_recalc(task);
             darwin_mach_relock(kernel_current, darwin, channel, 0);
         }
         try_direct = 0;

@@ -2799,15 +2799,33 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
     size_t words = (set_bytes + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
     if (words > GUEST_FD_BITMAP_WORDS) return -LINUX_EINVAL;
 
-    uint64_t in_sets[3][GUEST_FD_BITMAP_WORDS];
-    uint64_t out_sets[3][GUEST_FD_BITMAP_WORDS];
+    enum { STACK_WORDS = 16 };
+    uint64_t stack_sets[6][STACK_WORDS];
+    uint64_t *heap_sets = NULL;
+    uint64_t *in_sets[3], *out_sets[3];
+    if (words <= STACK_WORDS) {
+        for (int s = 0; s < 3; ++s) {
+            in_sets[s] = stack_sets[s];
+            out_sets[s] = stack_sets[3 + s];
+        }
+    } else {
+        heap_sets = kernel_call_alloc(6u * words * sizeof(uint64_t));
+        if (!heap_sets) return -LINUX_ENOMEM;
+        for (int s = 0; s < 3; ++s) {
+            in_sets[s] = heap_sets + (size_t)s * words;
+            out_sets[s] = heap_sets + (size_t)(3 + s) * words;
+        }
+    }
     const uint64_t addrs[3] = {raddr, waddr, eaddr};
     if (words) {
         for (int s = 0; s < 3; ++s) {
             if (addrs[s] && set_bytes) {
                 in_sets[s][words - 1] = 0;
                 int error = guest_copy_in(memory, addrs[s], in_sets[s], set_bytes);
-                if (error) return error;
+                if (error) {
+                    if (heap_sets) kernel_call_free(heap_sets);
+                    return error;
+                }
             } else {
                 memset(in_sets[s], 0, words * sizeof(uint64_t));
             }
@@ -2816,7 +2834,9 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
         if (tail_bits) {
             uint64_t tail_mask = (UINT64_C(1) << tail_bits) - 1u;
             size_t last_word = (size_t)nfds >> 6;
-            for (int s = 0; s < 3; ++s) in_sets[s][last_word] &= tail_mask;
+            if (last_word < words) {
+                for (int s = 0; s < 3; ++s) in_sets[s][last_word] &= tail_mask;
+            }
         }
     }
 
@@ -2828,7 +2848,10 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
 
     GuestPollFd stack_fds[64];
     GuestPollFd *fds = active <= 64 ? stack_fds : kernel_call_alloc((size_t)active * sizeof(*fds));
-    if (!fds) return -LINUX_ENOMEM;
+    if (!fds) {
+        if (heap_sets) kernel_call_free(heap_sets);
+        return -LINUX_ENOMEM;
+    }
     uint32_t count = 0;
     for (size_t w = 0; w < words; ++w) {
         uint64_t r = in_sets[0][w], wr = in_sets[1][w], e = in_sets[2][w];
@@ -2850,6 +2873,7 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
                          : events->poll(files, fds, count, remaining_ns);
     if (result < 0) {
         if (fds != stack_fds) kernel_call_free(fds);
+        if (heap_sets) kernel_call_free(heap_sets);
         return result;
     }
 
@@ -2862,6 +2886,7 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
         uint16_t rev = fds[i].revents;
         if (rev & LINUX_POLLNVAL) {
             if (fds != stack_fds) kernel_call_free(fds);
+            if (heap_sets) kernel_call_free(heap_sets);
             return -LINUX_EBADF;
         }
         int32_t fd = fds[i].fd;
@@ -2886,7 +2911,11 @@ int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *ev
     for (int s = 0; s < 3; ++s) {
         if (!addrs[s] || !set_bytes) continue;
         int error = guest_copy_out(memory, addrs[s], out_sets[s], set_bytes);
-        if (error) return error;
+        if (error) {
+            if (heap_sets) kernel_call_free(heap_sets);
+            return error;
+        }
     }
+    if (heap_sets) kernel_call_free(heap_sets);
     return ready_bits;
 }

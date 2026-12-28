@@ -35,12 +35,9 @@ static void *thread_main(void *argument) {
 }
 
 // The relay takes signals and serves other processes' reads of its memory; for a Darwin program
-// (AArch64) it carries out Mach messages too, whose calls keep their buffers on the stack.
-#if defined(__aarch64__)
+// (AArch64, on both aarch64 and x86-64 hosts via cross-engine JIT) it carries out Mach messages
+// too, whose calls keep ~110 KiB of buffers on the stack.
 enum { RELAY_STACK_BYTES = 512 << 10 };
-#else
-enum { RELAY_STACK_BYTES = 64 << 10 };
-#endif
 
 static int start_thread(void *context, const KernelWakeThread *start) {
     (void)context;

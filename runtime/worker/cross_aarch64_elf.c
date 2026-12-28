@@ -14,6 +14,7 @@
 typedef struct {
     AArch64CpuState st;
     AArch64CpuEnv env;
+    uint64_t (*ns_counter)(void *);
     _Alignas(16) unsigned char vbuf[32][16];
 } Cpu;
 
@@ -22,13 +23,36 @@ _Static_assert(sizeof(struct GuestContext) <= CROSS_CONTEXT_WORDS * sizeof(uint6
 
 static void init(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void *)) {
     Cpu *c = cpu;
+    c->ns_counter = counter;
     c->env = (AArch64CpuEnv){.cpu = model, .cntvct = counter, .cntfrq = UINT64_C(1000000000)};
     aarch64_cpu_state_init(&c->st, &c->env);
 }
 
+static uint64_t darwin_counter(void *ctx) {
+    const Cpu *c = ctx;
+    if (!c || !c->ns_counter) return 0;
+    return (uint64_t)((__uint128_t)c->ns_counter(NULL) * 3u / 125u);
+}
+
+static void darwin_init(void *cpu, const GuestCpuModel *model, uint64_t (*counter)(void *)) {
+    Cpu *c = cpu;
+    c->ns_counter = counter;
+    // Match Apple Silicon's 24 MHz architectural counter (CNTFRQ_EL0 = 24 MHz,
+    // timebase 125/3 ns per tick), which macOS arm64 system libraries hardcode.
+    c->env = (AArch64CpuEnv){
+        .cpu = model,
+        .cntvct = counter ? darwin_counter : NULL,
+        .ctx = c,
+        .cntfrq = UINT64_C(24000000),
+    };
+    aarch64_cpu_state_init(&c->st, &c->env);
+}
+
 static void copied(void *cpu) {
-    ((Cpu *)cpu)->st.env = &((Cpu *)cpu)->env;
-    ((Cpu *)cpu)->st.amx = NULL; // the other's: a new thread starts without
+    Cpu *c = cpu;
+    if (c->env.cntvct == darwin_counter) c->env.ctx = c;
+    c->st.env = &c->env;
+    c->st.amx = NULL; // the other's: a new thread starts without
 }
 
 static void destroy(void *cpu) { aarch64_cpu_state_destroy(&((Cpu *)cpu)->st); }
@@ -124,7 +148,7 @@ const CrossGuest cross_guest_aarch64_darwin = {
     .ir = &aarch64_ir_guest,
     .cpu_bytes = sizeof(Cpu),
     .variant = 1,
-    .init = init, .copied = copied, .destroy = destroy, .start = start, .clone_returns = clone_returns,
+    .init = darwin_init, .copied = copied, .destroy = destroy, .start = start, .clone_returns = clone_returns,
     .get_tls = get_tls, .set_tls = set_tls, .clear_exclusive = clear_exclusive,
     .save = save, .load = load, .call = darwin_call, .exit = leave, .lift = darwin_lift,
     .data_tags = UINT64_C(0xff) << 56,

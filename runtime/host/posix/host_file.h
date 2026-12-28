@@ -117,6 +117,7 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
 // and the fchmodat broker; an open file's times (futimens) go to the futimens
 // broker, which, as fchmod's, refuses a file on a read-only mount.
 void host_file_set_caged(int caged);
+int host_file_is_caged(void);
 // The worker opens no host path itself: its broker does (Linux without Landlock), and opens a
 // descriptor's file again for a magic link's reopen (KernelFileOps.reopen): `fn` takes the
 // descriptor and the host's open flags and returns a new descriptor, or -1 with errno.
@@ -152,6 +153,13 @@ void host_file_set_xattr_broker(HostXattrBroker broker);
 // (EOPNOTSUPP for a caged worker without the broker).
 int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
                            void *value, size_t size, unsigned flags);
+// Internal VMIA directory/storage attributes (user.vmia.dirflags, user.vmia.rootless) on a held fd
+// (regular or O_PATH): routed through a dedicated broker when caged so BIO_XATTR still blocks all
+// user.vmia.* names from guest xattr syscalls. Return size read (0 for set/remove) or -1 with errno.
+typedef ssize_t (*HostInternalXattrBroker)(int fd, KernelXattrOperation op, const char *attribute, void *value,
+                                           size_t size);
+void host_file_set_internal_xattr_broker(HostInternalXattrBroker broker);
+ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size);
 // The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
 // reads the worker's /proc fdinfo: the cage opens no /proc path.
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));

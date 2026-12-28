@@ -572,10 +572,12 @@ static int (*fchmod_broker)(int fd, unsigned mode);
 static int (*fchmodat_broker)(int dir, const char *name, unsigned mode);
 static HostOwnerBroker owner_broker;
 static HostXattrBroker xattr_broker;
+static HostInternalXattrBroker internal_xattr_broker;
 static int (*futimens_broker)(int fd, const struct timespec times[2]);
 static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
+int host_file_is_caged(void) { return host_file_caged; }
 // A cage whose worker opens no host path itself (Linux without Landlock): its broker opens a
 // descriptor's file again for it (reopen_file).
 static int (*reopen_broker)(int fd, int host_flags);
@@ -584,6 +586,7 @@ void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_brok
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode)) { fchmodat_broker = fn; }
 void host_file_set_owner_broker(HostOwnerBroker broker) { owner_broker = broker; }
 void host_file_set_xattr_broker(HostXattrBroker broker) { xattr_broker = broker; }
+void host_file_set_internal_xattr_broker(HostInternalXattrBroker broker) { internal_xattr_broker = broker; }
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2])) { futimens_broker = fn; }
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap)) { fd_locks_broker = fn; }
 
@@ -615,8 +618,8 @@ typedef struct {
 static int owner_name(int dir, const char *name, int nofollow, OwnerName *out) {
     out->nofollow = nofollow;
 #ifdef __linux__
-    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d/%s", dir, name)
-                                   : snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d", dir);
+    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/thread-self/fd/%d/%s", dir, name)
+                                   : snprintf(out->path, sizeof(out->path), "/proc/thread-self/fd/%d", dir);
     if (!strcmp(name, ".")) out->nofollow = 0; // the magic link is the file
 #else
     char directory[PATH_MAX];
@@ -871,6 +874,17 @@ int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrO
     return result < 0 ? -linux_errno_from_posix(errno) : (int64_t)result;
 }
 
+ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size) {
+    if (host_file_caged) {
+        if (!internal_xattr_broker) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return internal_xattr_broker(fd, op, attribute, value, size);
+    }
+    return host_xattr_at(fd, ".", 0, op, attribute, value, size, 0);
+}
+
 // The owner calls, made where this process may: by itself, or by the broker for a caged worker,
 // which has no attribute calls and, without Landlock, no path calls. An open file's own stat is
 // always its own.
@@ -912,8 +926,8 @@ int host_file_fchmod(int fd, unsigned mode) {
     int result = fchmod(fd, (mode_t)mode);
 #ifdef __linux__
     if (result && errno == EBADF) {
-        char link[32];
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        char link[48];
+        snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", fd);
         result = chmod(link, (mode_t)mode);
         if (result && errno == ENOENT) errno = EBADF; // no such descriptor
     }
@@ -923,7 +937,17 @@ int host_file_fchmod(int fd, unsigned mode) {
 
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow) {
     if (fchmodat_broker) return fchmodat_broker(dir, name, mode);
-    return fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    int r = fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+    if (r && nofollow && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        struct stat st;
+        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+        if (S_ISLNK(st.st_mode)) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return fchmodat(dir, name, (mode_t)mode, 0);
+    }
+    return r;
 }
 
 // The host's permission bits of the file (never a set-ID or sticky bit: host_file.h).
@@ -1120,7 +1144,7 @@ static int file_is_anon_pipe(const HostFile *file) {
 static int reopen_fd(int source, uint64_t flags) {
     if (reopen_broker) return reopen_broker(source, host_open_flags(flags));
     char path[48];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
+    snprintf(path, sizeof(path), "/proc/thread-self/fd/%d", source);
     return open(path, host_open_flags(flags));
 }
 
@@ -1351,7 +1375,7 @@ static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) 
         if (fd_locks_broker(file->fd, text, sizeof(text)) < 0) return (int)result_of(-1);
     } else {
         char path[64];
-        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+        snprintf(path, sizeof(path), "/proc/thread-self/fdinfo/%d", file->fd);
         int info = open(path, O_RDONLY | O_CLOEXEC);
         if (info < 0) return (int)result_of(-1);
         size_t size = 0;
@@ -1816,9 +1840,10 @@ int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, vo
     if (!strcmp(name, ROOTLESS_XATTR)) {
         if (op == KXATTR_SET || op == KXATTR_REMOVE) return -LINUX_EPERM;
         if (op == KXATTR_GET) {
-            // A caged worker's broker answers no internal attribute: ENODATA, and the name itself below.
-            int64_t got = host_file_xattr_at(fd, NULL, 0, KXATTR_GET, INTERNAL_ROOTLESS_XATTR, value, size, 0);
-            if (got != -LINUX_ENODATA) return got;
+            ssize_t got = host_file_internal_xattr(fd, KXATTR_GET, INTERNAL_ROOTLESS_XATTR, value, size);
+            if (got >= 0) return (int64_t)got;
+            int err = linux_errno_from_posix(errno);
+            if (err != LINUX_ENODATA && err != LINUX_EOPNOTSUPP) return -err;
         }
     }
     if (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_REMOVE) return -LINUX_EINVAL;

@@ -409,6 +409,23 @@ static int share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key)
 static size_t thread_read_code(void *ctx, uint64_t at, unsigned char *out, size_t max) {
     return read_code(((CrossThread *)ctx)->memory, at, out, max);
 }
+static int thread_same_code(void *ctx, uint64_t at, const unsigned char *code, size_t len) {
+    const GuestMemory *mem = ((CrossThread *)ctx)->memory;
+    if (guest_memory_prefix(mem, (GuestAddress){at}, len, GUEST_EXEC) < len) return 0;
+    if (guest_memory_piece(mem, at, len) >= len) {
+        const void *host_ptr = guest_memory_data(mem, at);
+        if (host_ptr) return memcmp(host_ptr, code, len) == 0;
+    }
+    unsigned char buf[256];
+    for (size_t off = 0; off < len; ) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        guest_memory_read(mem, at + off, buf, chunk);
+        if (memcmp(buf, code + off, chunk) != 0) return 0;
+        off += chunk;
+    }
+    return 1;
+}
 static int thread_writable(void *ctx, uint64_t at, size_t len) {
     return guest_code_writable(((CrossThread *)ctx)->space, at, len);
 }
@@ -474,7 +491,7 @@ CrossThread *cross_thread_new(const CrossGuest *guest, CrossSpace *space, const 
     t->memory = space->memory;
     t->space = space;
     t->model = model;
-    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 15) != 0) {
+    if (ir_jit_init(&t->jit, emit_fn, (uint8_t *)jit_arena, jit_arena_cap, exec_ops, 16) != 0) {
         aligned_free(t);
         return NULL;
     }
@@ -550,6 +567,7 @@ int cross_thread_run_slice(CrossThread *t, uint64_t max_blocks, IrExit *out_ex, 
         .ctx = t,
         .guest = guest->ir,
         .read_code = thread_read_code,
+        .same_code = thread_same_code,
         .lift = thread_lift,
         .generation = &t->space->jit.code.count,
         .writable = thread_writable,
@@ -589,7 +607,7 @@ _Noreturn void cross_thread_run(CrossThread *t, KernelTask *task, const CrossRun
         GuestSyscall call = {.regs = regs, .abi = t->guest->abi->machine == GUEST_AARCH32 ? GUEST_AARCH32 : 0};
         kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         const KernelTask *first = task->process->tasks;
-        uint64_t budget = first && first->next_task ? 256u : 1024u; // others wait for the lock
+        uint64_t budget = first && first->next_task ? 2048u : 4095u; // others wait for the lock
         int error = cross_thread_run_slice(t, budget, &ex, &call.number, call.args, &fault);
         kernel_lock_release(task);
         if (host->ran) host->ran(context);

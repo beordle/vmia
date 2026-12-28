@@ -774,6 +774,33 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             }
             return 1;
         }
+        // Pairwise integer SMAXP/UMAXP(20), SMINP/UMINP(21), ADDP(23, U=0)
+        if (((opcode == 20 || opcode == 21) && size <= 2) || (opcode == 23 && !u && (size <= 2 || q))) {
+            unsigned bytes = q ? 16u : 8u;
+            unsigned esize = 1u << size;
+            unsigned lanes = bytes / esize;
+            unsigned half_lanes = lanes / 2u;
+            int8_t fe[16], fo[16];
+            uint8_t ae[16], ao[16];
+            for (unsigned i = 0; i < 16u; ++i) { fe[i] = -1; fo[i] = -1; ae[i] = 0; ao[i] = 0; }
+            for (unsigned k = 0; k < lanes; ++k) {
+                int8_t src = k >= half_lanes ? 1 : 0;
+                unsigned idx = (k % half_lanes) * 2u;
+                for (unsigned j = 0; j < esize; ++j) {
+                    fe[k * esize + j] = src;
+                    ae[k * esize + j] = (uint8_t)(idx * esize + j);
+                    fo[k * esize + j] = src;
+                    ao[k * esize + j] = (uint8_t)((idx + 1u) * esize + j);
+                }
+            }
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue even = permute_bytes(b, vn, vm, fe, ae);
+            IrValue odd = permute_bytes(b, vn, vm, fo, ao);
+            IrOpcode vop = opcode == 23 ? IR_VADD : (opcode == 20 ? (u ? IR_VMAXU : IR_VMAXS) : (u ? IR_VMINU : IR_VMINS));
+            put_vreg_q(b, rd, q, ir_vec(b, vop, size, even, odd));
+            return 1;
+        }
     }
 
     // 3. Three-different widening: S/U MULL(12), MLAL(8), MLSL(10) (+ *2) via native Wasm SIMD128 extmul;
@@ -820,6 +847,51 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             IrValue res = widen_half(b, ir_vec(b, IR_VSUB, size, hi, lo), size, 0, q);
             if (opcode == 5) res = ir_vec(b, IR_VADD, size + 1u, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd)), res);
             ir_put(b, AARCH64_SLOT_VREG(rd), res);
+            return 1;
+        }
+    }
+
+    // 3b. Vector x indexed element integer MUL(8,U=0), MLA(0,U=1), MLS(4,U=1) and widening
+    //     S/U MULL(10), MLAL(2), MLSL(6) (+ *2): broadcast Vm[idx] via VSWIZZLE (stays in XMM), then
+    //     VMUL or VEXTMUL (+ VADD/VSUB).
+    if ((insn & 0x9f000400u) == 0x0f000000u && (size == 1 || size == 2)) {
+        unsigned u = (insn >> 29) & 1u;
+        unsigned opcode = (insn >> 12) & 0xfu;
+        int widening = opcode == 2 || opcode == 6 || opcode == 10;
+        int plain = (opcode == 8 && !u) || ((opcode == 0 || opcode == 4) && u);
+        if (widening || plain) {
+            unsigned l = (insn >> 21) & 1u, mbit = (insn >> 20) & 1u, h = (insn >> 11) & 1u;
+            unsigned rm4 = (insn >> 16) & 0xfu;
+            unsigned mreg = size == 1 ? rm4 : ((mbit << 4) | rm4);
+            unsigned idx = size == 1 ? ((h << 2) | (l << 1) | mbit) : ((h << 1) | l);
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(mreg));
+            uint64_t pat;
+            if (size == 1) {
+                unsigned off = idx * 2u;
+                pat = (uint64_t)(off | ((off + 1u) << 8)) * UINT64_C(0x0001000100010001);
+            } else {
+                unsigned off = idx * 4u;
+                uint32_t w = off | ((off + 1u) << 8) | ((off + 2u) << 16) | ((off + 3u) << 24);
+                pat = (uint64_t)w | ((uint64_t)w << 32);
+            }
+            IrValue splat = ir_vec(b, IR_VSWIZZLE, 0, vm, v128_const(b, pat, pat));
+            if (widening) {
+                unsigned aux = size | (u << 2) | (q << 3);
+                IrValue prod = ir_vec(b, IR_VEXTMUL, aux, vn, splat);
+                if (opcode == 2 || opcode == 6) {
+                    IrValue vd = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd));
+                    prod = ir_vec(b, opcode == 2 ? IR_VADD : IR_VSUB, size + 1u, vd, prod);
+                }
+                ir_put(b, AARCH64_SLOT_VREG(rd), prod);
+            } else {
+                IrValue prod = ir_vec(b, IR_VMUL, size, vn, splat);
+                if (opcode == 0 || opcode == 4) {
+                    IrValue vd = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd));
+                    prod = ir_vec(b, opcode == 0 ? IR_VADD : IR_VSUB, size, vd, prod);
+                }
+                put_vreg_q(b, rd, q, prod);
+            }
             return 1;
         }
     }
@@ -940,6 +1012,37 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         IrValue lo = ir_conv(b, IR_ZEXT, IR_I64, acc);
         ir_put(b, AARCH64_SLOT_VREG(rd), lo);
         ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+        return 1;
+    }
+
+    // 9.1. SADDLV / UADDLV (across-lanes widening sum): 8B/16B/4H/8H/4S
+    if ((insn & 0x9f3ffc00u) == 0x0e303800u && size <= 2 && (size < 2 || q)) {
+        unsigned u = (insn >> 29) & 1u;
+        unsigned esize = 1u << size;
+        unsigned lanes = (q ? 16u : 8u) / esize;
+        IrType ty = size == 0 ? IR_I8 : size == 1 ? IR_I16 : IR_I32;
+        IrType wty = size == 0 ? IR_I16 : size == 1 ? IR_I32 : IR_I64;
+        IrOpcode ext = u ? IR_ZEXT : IR_SEXT;
+        IrValue acc = ir_conv(b, ext, wty, ir_get(b, ty, AARCH64_SLOT_VREG(rn)));
+        for (unsigned i = 1; i < lanes; ++i) {
+            IrValue v = ir_conv(b, ext, wty, ir_get(b, ty, AARCH64_SLOT_VREG(rn) + i * esize));
+            acc = ir_bin(b, IR_ADD, acc, v);
+        }
+        IrValue lo = wty == IR_I64 ? acc : ir_conv(b, IR_ZEXT, IR_I64, acc);
+        ir_put(b, AARCH64_SLOT_VREG(rd), lo);
+        ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+        return 1;
+    }
+
+    // 9.2. CNT Vd.{8B,16B}, Vn.{8B,16B} (per-byte popcount via 4-bit nibble VSWIZZLE LUT)
+    if ((insn & 0xbffffc00u) == 0x0e205800u) {
+        IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+        IrValue lut = v128_const(b, UINT64_C(0x0302020102010100), UINT64_C(0x0403030203020201));
+        IrValue mask = lane_const(b, 0, 0x0fu);
+        IrValue lo = ir_vec(b, IR_VSWIZZLE, 0, lut, ir_bin(b, IR_AND, vn, mask));
+        IrValue hi = ir_vec(b, IR_VSWIZZLE, 0, lut,
+                            ir_bin(b, IR_AND, ir_vec(b, IR_VSHRI, 0, vn, ir_const(b, IR_I64, 4)), mask));
+        put_vreg_q(b, rd, q, ir_vec(b, IR_VADD, 0, lo, hi));
         return 1;
     }
 
@@ -1210,8 +1313,18 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             int is_pac = !is_xpac && op2 <= 3u;
             int is_data = is_xpac ? (op2 == 1u) : (op2 >= 6u);
             if (!is_pac && rd != 31u) {
-                uint64_t mask = is_data ? UINT64_C(0xff00ffffffffffff) : UINT64_C(0x0000ffffffffffff);
-                put_reg(b, rd, 1, 0, ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, mask)));
+                // ARMv8.3-A Strip(): replicate bit 55 across the PAC field ([54:48] for data
+                // pointers with TBI, [63:48] for instruction pointers) so negative sentinels
+                // such as libdispatch's (void *)-2 (DISPATCH_UNOTE_TYPE_MACH_SYNC_REPLY) survive
+                // AUTDA/XPACD intact.
+                uint64_t keep_mask = is_data ? UINT64_C(0xff00ffffffffffff) : UINT64_C(0x0000ffffffffffff);
+                uint64_t pac_mask = ~keep_mask;
+                IrValue v = get_reg(b, rd, 1, 0);
+                IrValue sign55 = ir_bin(b, IR_SAR, ir_bin(b, IR_SHL, v, ir_const(b, IR_I64, 8)),
+                                        ir_const(b, IR_I64, 63));
+                IrValue stripped = ir_bin(b, IR_OR, ir_bin(b, IR_AND, v, ir_const(b, IR_I64, keep_mask)),
+                                          ir_bin(b, IR_AND, sign55, ir_const(b, IR_I64, pac_mask)));
+                put_reg(b, rd, 1, 0, stripped);
             }
             return 0;
         }
@@ -1498,6 +1611,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 return 0;
             }
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
+            // PSTATE immediate writes: MSR DIT/SSBS/TCO, #imm (ARMv8.4-DIT / SSBS / MTE TCO hints).
+            if ((insn & 0xfffff0ffu) == 0xd503405fu || (insn & 0xfffff0ffu) == 0xd503403fu ||
+                (insn & 0xfffff0ffu) == 0xd503409fu)
+                return 0;
             // IC IVAU: the guest says its line may have changed (CTR_EL0 shows DIC clear, so it
             // must before the code runs). The line widens what is named: NOT of the lowest, the end.
             if ((insn & 0xffffffe0u) == 0xd50b7520u) {
@@ -1551,6 +1668,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                         put_reg(b, rd, 1, 0, v);
                         return 0;
                     }
+                }
+                if (sysreg == 0xda15u || sysreg == 0xda16u || sysreg == 0xda17u) { // DIT, SSBS, TCO
+                    if (is_read) put_reg(b, rd, 1, 0, ir_const(b, IR_I64, 0));
+                    return 0;
                 }
                 if (sysreg == 0xde82u || sysreg == 0x5e82u) { // TPIDR_EL0
                     if (is_read) put_reg(b, rd, 1, 0, ir_get(b, IR_I64, AARCH64_SLOT_TPIDR));
@@ -1687,8 +1808,15 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 IrType pty = (size == 3) ? IR_I64 : IR_I32;
                 IrValue addr2 = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, eb));
                 if (L) {
-                    IrValue v1 = ir_load(b, pty, addr, fl);
-                    IrValue v2 = ir_load(b, pty, addr2, fl);
+                    IrValue v1, v2;
+                    if (size == 3) {
+                        IrValue pair = ir_load(b, IR_V128, addr, fl);
+                        v1 = ir_conv(b, IR_TRUNC, IR_I64, pair);
+                        v2 = ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, pair, pair));
+                    } else {
+                        v1 = ir_load(b, pty, addr, fl);
+                        v2 = ir_load(b, pty, addr2, fl);
+                    }
                     ir_put(b, AARCH64_SLOT_EXCL_ADDR, addr);
                     ir_put(b, AARCH64_SLOT_EXCL_VAL0, size == 3 ? v1 : ir_conv(b, IR_ZEXT, IR_I64, v1));
                     ir_put(b, AARCH64_SLOT_EXCL_VAL1, size == 3 ? v2 : ir_conv(b, IR_ZEXT, IR_I64, v2));
@@ -1716,21 +1844,19 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                     ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                     put_reg(b, rs, 0, 0, fail);
                 } else {
-                    ir_load_state(b, addr, AARCH64_SLOT_SCRATCH, 16u, fl);
-                    IrValue cur0 = ir_get(b, IR_I64, AARCH64_SLOT_SCRATCH);
-                    IrValue cur1 = ir_get(b, IR_I64, AARCH64_SLOT_SCRATCH + 8u);
                     IrValue same_addr = ir_cmp(b, IR_EQ, addr, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_ADDR));
                     IrValue same_size = ir_cmp(b, IR_EQ, ir_get(b, IR_I32, AARCH64_SLOT_EXCL_SIZE),
                                                ir_const(b, IR_I32, 16u));
-                    IrValue match0 = ir_cmp(b, IR_EQ, cur0, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL0));
-                    IrValue match1 = ir_cmp(b, IR_EQ, cur1, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL1));
-                    IrValue ok = ir_bin(b, IR_AND, ir_bin(b, IR_AND, same_addr, same_size),
-                                        ir_bin(b, IR_AND, match0, match1));
-                    IrValue v1 = get_reg(b, rd, 1, 0);
-                    IrValue v2 = get_reg(b, rt2, 1, 0);
-                    ir_put(b, AARCH64_SLOT_SCRATCH, v1);
-                    ir_put(b, AARCH64_SLOT_SCRATCH + 8u, v2);
-                    ir_store_state(b, addr, AARCH64_SLOT_SCRATCH, 16u, ok, fl);
+                    IrValue armed = ir_bin(b, IR_AND, same_addr, same_size);
+                    IrValue exp = ir_vec(b, IR_VUNPCKL, 3,
+                                         ir_conv(b, IR_ZEXT, IR_V128, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL0)),
+                                         ir_conv(b, IR_ZEXT, IR_V128, ir_get(b, IR_I64, AARCH64_SLOT_EXCL_VAL1)));
+                    IrValue rep = ir_vec(b, IR_VUNPCKL, 3,
+                                         ir_conv(b, IR_ZEXT, IR_V128, get_reg(b, rd, 1, 0)),
+                                         ir_conv(b, IR_ZEXT, IR_V128, get_reg(b, rt2, 1, 0)));
+                    IrValue eff_rep = ir_select(b, armed, rep, exp);
+                    IrValue old = ir_cmpxchg(b, addr, exp, eff_rep, fl);
+                    IrValue ok = ir_bin(b, IR_AND, armed, ir_cmp(b, IR_EQ, old, exp));
                     IrValue fail = ir_bin(b, IR_XOR, ok, ir_const(b, IR_I32, 1));
                     ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                     put_reg(b, rs, 0, 0, fail);
@@ -1776,8 +1902,19 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             if (!V) {
                 IrType mty = (opc == 2) ? IR_I64 : IR_I32;
                 if (L) {
-                    IrValue v1 = ir_load(b, mty, addr1, fl);
-                    IrValue v2 = ir_load(b, mty, addr2, fl);
+                    IrValue v1, v2;
+                    if (opc == 2) {
+                        // 64-bit LDP (e.g. objc_msgSend's `ldp x17, x9, [x13], #-16`): ARMv8.4
+                        // FEAT_LSE2 guarantees 16-byte aligned LDP is single-copy atomic. Split
+                        // 64-bit loads allow torn reads of lock-free pairs (e.g. ObjC bucket_t
+                        // {imp, sel}, jumping to imp=0). Load as one IR_V128 (movdqu on x86-64).
+                        IrValue pair = ir_load(b, IR_V128, addr1, fl);
+                        v1 = ir_conv(b, IR_TRUNC, IR_I64, pair);
+                        v2 = ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, pair, pair));
+                    } else {
+                        v1 = ir_load(b, mty, addr1, fl);
+                        v2 = ir_load(b, mty, addr2, fl);
+                    }
                     if (mode == 1 || mode == 3) put_reg(b, rn, 1, 1, wb_addr);
                     if (opc == 1) { // LDPSW
                         put_reg(b, rd, 1, 0, ir_conv(b, IR_SEXT, IR_I64, v1));
@@ -1870,22 +2007,18 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_reg(b, rs, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, old64));
                 put_reg(b, (rs + 1u) & 31u, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, ir_bin(b, IR_SHR, old64, ir_const(b, IR_I64, 32))));
             } else {
-                IrValue addr2 = ir_bin(b, IR_ADD, addr, ir_const(b, IR_I64, 8));
                 IrValue elo = get_reg(b, rs, 1, 0);
                 IrValue ehi = get_reg(b, (rs + 1u) & 31u, 1, 0);
                 IrValue rlo = get_reg(b, rt, 1, 0);
                 IrValue rhi = get_reg(b, (rt + 1u) & 31u, 1, 0);
-                IrValue clo = ir_load(b, IR_I64, addr, fl);
-                IrValue chi = ir_load(b, IR_I64, addr2, fl);
-                IrValue eq_lo = ir_cmp(b, IR_EQ, clo, elo);
-                IrValue eq_hi = ir_cmp(b, IR_EQ, chi, ehi);
-                IrValue eq = ir_bin(b, IR_AND, eq_lo, eq_hi);
-                IrValue nlo = ir_select(b, eq, rlo, elo);
-                IrValue nhi = ir_select(b, eq, rhi, ehi);
-                (void)ir_cmpxchg(b, addr, elo, nlo, fl);
-                (void)ir_cmpxchg(b, addr2, ehi, nhi, fl);
-                put_reg(b, rs, 1, 0, clo);
-                put_reg(b, (rs + 1u) & 31u, 1, 0, chi);
+                IrValue exp = ir_vec(b, IR_VUNPCKL, 3, ir_conv(b, IR_ZEXT, IR_V128, elo),
+                                     ir_conv(b, IR_ZEXT, IR_V128, ehi));
+                IrValue rep = ir_vec(b, IR_VUNPCKL, 3, ir_conv(b, IR_ZEXT, IR_V128, rlo),
+                                     ir_conv(b, IR_ZEXT, IR_V128, rhi));
+                IrValue old = ir_cmpxchg(b, addr, exp, rep, fl);
+                put_reg(b, rs, 1, 0, ir_conv(b, IR_TRUNC, IR_I64, old));
+                put_reg(b, (rs + 1u) & 31u, 1, 0,
+                        ir_conv(b, IR_TRUNC, IR_I64, ir_vec(b, IR_VUNPCKH, 3, old, old)));
             }
             return 0;
         }
@@ -2407,6 +2540,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
                 return 0;
             }
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
@@ -2415,6 +2549,8 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
         // 5g2. Scalar FP16 (ftype == 3): FMOV/FADD/FSUB/FMUL/FDIV/FCVT/FCMP/FCSEL/FMADD/int<->H
         if ((insn & 0x5e000000u) == 0x1e000000u && ftype == 3) {
+            // FP16 FCMP/FCMPE/FCCMP/FCCMPE update NZCV inside the helper; drop any superblock flag hint.
+            if (fh) fh->kind = FH_NONE;
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn, features);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP

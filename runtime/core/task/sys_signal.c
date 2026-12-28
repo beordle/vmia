@@ -967,6 +967,7 @@ void kernel_signal_recalc(KernelTask *task) {
     const Host *host = process->host;
     // The interrupt first: one sent for what comes after this is not taken back.
     if (host && host->thread && host->thread->interrupt_seen) host->thread->interrupt_seen(task);
+    if (task->block_depth) return; // cannot acquire KSYS_LOCK_SIGNAL while blocked; caller forwards on unblock
     int passing = atomic_load_explicit(&process->forward_signals, memory_order_acquire) != 0;
     for (KernelProcess *parent = kernel_vfork_parent(process); parent && !passing; parent = kernel_vfork_parent(parent))
         passing = atomic_load_explicit(&parent->forward_signals, memory_order_acquire) != 0;

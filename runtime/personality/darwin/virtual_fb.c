@@ -268,22 +268,18 @@ void kernel_darwin_windowserver_clipboard_set(const char *utf8, size_t len) {
     if (ops.set_text) ops.set_text(ops.ctx, utf8 ? utf8 : "", len);
 }
 
-void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32_t window_id,
-                                               uint32_t surface_id, uint32_t width, uint32_t height,
-                                               uint32_t bytes_per_row, uint32_t pixel_format,
-                                               uint64_t guest_pixels_va, size_t size) {
+int kernel_darwin_windowserver_has_frame_target(void) {
+    return ws_frame_sink != NULL || ws_frame_dump_path[0] != '\0';
+}
+
+void kernel_darwin_windowserver_present_host_pixels(uint32_t window_id, uint32_t surface_id,
+                                                    uint32_t width, uint32_t height,
+                                                    uint32_t bytes_per_row, uint32_t pixel_format,
+                                                    const void *pixels, size_t size) {
     if (!ws_frame_sink && !ws_frame_dump_path[0]) return;
     uint32_t row_bytes = bytes_per_row ? bytes_per_row : width * 4u;
-    if (!memory || !width || !height || !size || size > (64u << 20)) return;
-    unsigned char *buf = malloc(size);
-    if (!buf) return;
-    if (guest_copy_in(memory, guest_pixels_va, buf, size)) {
-        if (ws_frame_dump_path[0])
-            fprintf(stderr, "vmia: darwin-virtual-frame: guest_copy_in failed va=%#llx size=%zu\n",
-                    (unsigned long long)guest_pixels_va, size);
-        free(buf);
-        return;
-    }
+    if (!pixels || !width || !height || !size || size > (64u << 20)) return;
+    const unsigned char *buf = (const unsigned char *)pixels;
     uint32_t eff_wid = window_id ? window_id : kernel_darwin_windowserver_active_wid();
     int32_t eff_scale = ws_infer_frame_scale(eff_wid, width, height);
     if (ws_frame_sink)
@@ -344,6 +340,25 @@ void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32
             }
         }
     }
+}
+
+void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32_t window_id,
+                                               uint32_t surface_id, uint32_t width, uint32_t height,
+                                               uint32_t bytes_per_row, uint32_t pixel_format,
+                                               uint64_t guest_pixels_va, size_t size) {
+    if (!ws_frame_sink && !ws_frame_dump_path[0]) return;
+    if (!memory || !width || !height || !size || size > (64u << 20)) return;
+    unsigned char *buf = malloc(size);
+    if (!buf) return;
+    if (guest_copy_in(memory, guest_pixels_va, buf, size)) {
+        if (ws_frame_dump_path[0])
+            fprintf(stderr, "vmia: darwin-virtual-frame: guest_copy_in failed va=%#llx size=%zu\n",
+                    (unsigned long long)guest_pixels_va, size);
+        free(buf);
+        return;
+    }
+    kernel_darwin_windowserver_present_host_pixels(window_id, surface_id, width, height,
+                                                   bytes_per_row, pixel_format, buf, size);
     free(buf);
 }
 

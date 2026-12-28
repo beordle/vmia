@@ -16,10 +16,20 @@ static void *vk_dlsym(VmiaDlHandle h, const char *sym) { return (void *)(uintptr
 static void vk_dlclose(VmiaDlHandle h) { if (h) FreeLibrary(h); }
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 typedef void *VmiaDlHandle;
 static VmiaDlHandle vk_dlopen(const char *name) { return dlopen(name, RTLD_LAZY | RTLD_GLOBAL); }
 static void *vk_dlsym(VmiaDlHandle h, const char *sym) { return dlsym(h, sym); }
-static void vk_dlclose(VmiaDlHandle h) { if (h) dlclose(h); }
+#if !defined(__APPLE__)
+static VmiaDlHandle g_vk_sws_handle = NULL;
+#endif
+static void vk_dlclose(VmiaDlHandle h) {
+    if (!h) return;
+#if !defined(__APPLE__)
+    if (h == g_vk_sws_handle) return; // keep SwiftShader loaded across probe() -> worker sandbox/chroot
+#endif
+    dlclose(h);
+}
 #endif
 
 // Minimal ABI-stable Vulkan 1.1 definitions (zero Vulkan SDK build dependency).
@@ -94,6 +104,7 @@ enum {
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20,
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x40,
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x80,
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 0x100,
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 0x1,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT = 0x2,
     VK_IMAGE_USAGE_SAMPLED_BIT = 0x4,
@@ -698,6 +709,7 @@ typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const voi
 typedef void (*PFN_vkDestroyInstance)(VkInstance, const void *);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures)(VkPhysicalDevice, uint32_t *);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 typedef VkResult (*PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
 typedef void (*PFN_vkDestroyDevice)(VkDevice, const void *);
@@ -756,6 +768,34 @@ typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const V
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdBindIndexBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t);
 typedef void (*PFN_vkCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndexedIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
+typedef void (*PFN_vkCmdSetStencilReference)(VkCommandBuffer, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdSetBlendConstants)(VkCommandBuffer, const float[4]);
+typedef void (*PFN_vkCmdSetDepthBias)(VkCommandBuffer, float, float, float);
+typedef void (*PFN_vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
+typedef struct {
+    VkDeviceSize srcOffset;
+    VkDeviceSize dstOffset;
+    VkDeviceSize size;
+} VkBufferCopy;
+typedef void (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+typedef uint64_t VkQueryPool;
+typedef struct {
+    uint32_t sType; // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11
+    const void *pNext;
+    VkFlags flags;
+    uint32_t queryType; // 0 = VK_QUERY_TYPE_OCCLUSION
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+} VkQueryPoolCreateInfo;
+typedef VkResult (*PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo *, const void *, VkQueryPool *);
+typedef void (*PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const void *);
+typedef void (*PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdBeginQuery)(VkCommandBuffer, VkQueryPool, uint32_t, VkFlags);
+typedef void (*PFN_vkCmdEndQuery)(VkCommandBuffer, VkQueryPool, uint32_t);
+typedef void (*PFN_vkCmdCopyQueryPoolResults)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkFlags);
 typedef struct {
     VkImageSubresourceLayers srcSubresource;
     VkOffset3D srcOffset;
@@ -816,11 +856,15 @@ typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
 
 typedef struct {
     uint32_t count;
-    uint32_t has_depth;
+    uint32_t depth_fmt;
     uint32_t depth_load_op;
+    uint32_t stencil_load_op;
+    uint32_t samples;
+    uint32_t resolve_mask;
     uint32_t vk_formats[4];
     uint32_t load_ops[4];
     VkRenderPass rp;
+    size_t fwords;
 } VkRpCacheEntry;
 
 #define VMIA_VK_DS_PAGE_SIZE 256u
@@ -864,6 +908,10 @@ typedef struct {
     VkImageView dummy_img_view;
     VkSampler dummy_sampler;
     _Atomic int submit_lock;
+#ifndef _WIN32
+    pthread_mutex_t submit_mu;
+    int submit_mu_ready;
+#endif
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t queue_family;
     char device_name[128];
@@ -923,6 +971,24 @@ typedef struct {
     PFN_vkCmdSetScissor cmd_set_scissor;
     PFN_vkCmdDraw cmd_draw;
     PFN_vkCmdDispatch cmd_dispatch;
+    PFN_vkCmdDrawIndirect cmd_draw_indirect;
+    PFN_vkCmdDrawIndexedIndirect cmd_draw_indexed_indirect;
+    PFN_vkCmdDispatchIndirect cmd_dispatch_indirect;
+    PFN_vkCmdSetStencilReference cmd_set_stencil_ref;
+    PFN_vkCmdSetBlendConstants cmd_set_blend_constants;
+    PFN_vkCmdSetDepthBias cmd_set_depth_bias;
+    PFN_vkCmdFillBuffer cmd_fill_buf;
+    PFN_vkCmdCopyBuffer cmd_copy_buf;
+    PFN_vkCreateQueryPool create_query_pool;
+    PFN_vkDestroyQueryPool destroy_query_pool;
+    PFN_vkCmdResetQueryPool cmd_reset_query_pool;
+    PFN_vkCmdBeginQuery cmd_begin_query;
+    PFN_vkCmdEndQuery cmd_end_query;
+    PFN_vkCmdCopyQueryPoolResults cmd_copy_query_results;
+    VkQueryPool occ_query_pool;
+    int has_depth_clamp;
+    int has_occ_precise;
+    int has_vtx_divisor;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img;
     PFN_vkCmdCopyImage cmd_copy_img;
@@ -933,6 +999,38 @@ typedef struct {
 
     // Fallback soft GPU context for host-visible buffers/textures/submits.
     void *soft_ctx;
+    int is_software;
+    VkImage mega_img;
+    VkDeviceMemory mega_mem;
+    uint32_t mega_w, mega_h, mega_fmt;
+    uint32_t mega_layout;
+#ifndef _WIN32
+    pthread_t async_thread;
+    pthread_mutex_t async_mu;
+    pthread_cond_t async_cv;
+    int async_ready;
+    int async_stop;
+    int async_busy;
+    uint64_t async_pending_fence;
+    uint64_t async_done_fence;
+    VkCommandBuffer async_cb;
+    VkFramebuffer *async_tmp_fbs;
+    uint32_t async_tmp_fb_count;
+    VkImageView *async_tmp_views;
+    uint32_t async_tmp_view_count;
+    void *async_rb_rts[8];
+    uint32_t async_rb_n;
+    struct { uint32_t kind; void *obj; } *retired;
+    uint32_t retired_count;
+    uint32_t retired_cap;
+#endif
+    struct {
+        void *tex;
+        VkBufferImageCopy bic;
+    } *pending_uploads;
+    uint32_t pending_upload_count;
+    uint32_t pending_upload_cap;
+    uint64_t submit_seq;
 } VkGpuCtx;
 
 typedef struct {
@@ -951,27 +1049,49 @@ typedef struct {
 typedef struct VkGpuFunction VkGpuFunction;
 
 typedef struct {
+    VmiaGpuDepthStencilDesc desc;
+    void *soft_ds;
+} VkGpuDepthStencil;
+
+typedef struct {
+    uint64_t key;
+    VkPipeline pipe;
+} VkGpuPsoDsVariant;
+
+typedef struct {
     VkPipeline pipeline;
     VkPipeline topo_pipes[5]; // 0=POINT, 1=LINE, 2=LINE_STRIP, 3=TRIANGLE, 4=TRIANGLE_STRIP
-    char vname[64];
-    char fname[64];
+    VkGpuPsoDsVariant ds_variants[16];
+    uint32_t ds_variant_count;
+    uint32_t has_depth;
+    uint32_t sample_count;
+    char vname[128];
+    char fname[128];
     uint32_t na, nb;
     VkShaderModule vmod, fmod;
+    VkShaderModule owned_fmod;
     VkGpuFunction *vfn_ref, *ffn_ref; // keeps shader_module & spec_info alive for lazy topo_pipes[]
     VkVertexInputBindingDescription vbinds[16];
     VkVertexInputAttributeDescription vattrs[16];
+    struct { uint32_t binding; uint32_t divisor; } vdivs[16];
+    uint32_t ndiv;
     uint32_t natt;
     VkPipelineColorBlendAttachmentState cbas[4];
     VkRenderPass rp;
+    size_t fwords;
     VkSpecializationInfo vspec_info, fspec_info;
     uint8_t fs_simg_mask;
+    uint8_t fs_inline_smp_mask;
+    VkSampler fs_inline_smps[4];
 } VkGpuPipeline;
 
 typedef struct {
     VkBuffer buf;
     VkDeviceMemory mem;
+    void *mapped;
     void *host_va;
     uint64_t length;
+    uint64_t last_sync_seq;
     void *soft_buf;
 } VkGpuBuffer;
 
@@ -980,17 +1100,28 @@ typedef struct {
     VkDeviceMemory img_mem;
     VkImageView view;
     VkFramebuffer fb;
+    VkImageView mip_views[16];
+    VkFramebuffer mip_fbs[16];
     VkBuffer readback_buf;
     VkDeviceMemory readback_mem;
-    uint32_t width, height, bytes_per_row, pixel_format;
-    uint32_t mip_levels, array_layers, texture_type;
+    uint32_t width, height, depth, bytes_per_row, pixel_format;
+    uint32_t mip_levels, array_layers, texture_type, sample_count;
     uint32_t vk_format;
     uint32_t cur_layout;
     uint32_t bpp;
     int rt_initialized;
+    uint8_t upload_pending;
     int has_storage_usage;
     int is_depth;
+    int has_stencil;
+    int is_view;
+    void *parent_tex;
     uint8_t *host_pixels; // borrowed shared IOSurface VA if present
+    uint64_t host_pixels_size;
+    uint32_t surface_pixel_format;
+    uint32_t surface_plane;
+    uint32_t plane_count;
+    VmiaGpuSurfacePlane planes[4];
     void *soft_tex;
 } VkGpuTexture;
 
@@ -1000,13 +1131,41 @@ typedef struct {
 } VkGpuSampler;
 
 typedef struct {
+    char name[128];
+    AirSpirvModule spv;
+} VkStitchedFn;
+
+typedef struct {
+    _Atomic uint32_t refs;
     AirMtlb mtlb;
     int has_mtlb;
     uint64_t mtlb_hash;
+    VkStitchedFn *stitched_fns;
+    uint32_t stitched_count;
 } VkGpuLibrary;
+
+static inline void vk_library_retain(VkGpuLibrary *lib) {
+    if (lib) atomic_fetch_add(&lib->refs, 1u);
+}
+
+static void vk_library_release(VkGpuLibrary *lib) {
+    if (!lib) return;
+    if (atomic_fetch_sub(&lib->refs, 1u) != 1u) return;
+    if (lib->has_mtlb) air_mtlb_destroy(&lib->mtlb);
+    for (uint32_t i = 0; i < lib->stitched_count; ++i)
+        air_spirv_destroy(&lib->stitched_fns[i].spv);
+    free(lib->stitched_fns);
+    free(lib);
+}
 
 struct VkGpuFunction {
     _Atomic uint32_t refs;
+    VkGpuLibrary *lib_ref;
+    char fn_name[128];
+    uint32_t *fc_ids;
+    char **fc_names;
+    AirLlvmFcVal *fc_raw;
+    uint32_t fc_cnt;
     AirSpirvModule spv;
     int has_spv;
     VkShaderModule shader_module;
@@ -1026,20 +1185,29 @@ static void vk_function_release(VkGpuCtx *c, VkGpuFunction *fn) {
         c->destroy_shader_module(c->device, fn->shader_module, NULL);
     }
     if (fn->has_spv) air_spirv_destroy(&fn->spv);
+    if (fn->fc_names) {
+        for (uint32_t i = 0; i < fn->fc_cnt; ++i) free(fn->fc_names[i]);
+        free(fn->fc_names);
+    }
+    free(fn->fc_ids);
+    free(fn->fc_raw);
+    vk_library_release(fn->lib_ref);
     free(fn->spec_entries);
     free(fn->spec_data);
     free(fn);
 }
 
+static int g_vk_trace = 0;
 static char g_vk_cache_dir[512];
 
 static VmiaDlHandle vk_open_swiftshader(void) {
 #if !defined(_WIN32) && !defined(__APPLE__)
+    if (g_vk_sws_handle) return g_vk_sws_handle;
     if (g_vk_cache_dir[0]) { // $VMIA_HOME/lib; never the cache itself, which a sandboxed worker can write
         char path[640];
         if (snprintf(path, sizeof(path), "%s/../../lib/libvk_swiftshader.so", g_vk_cache_dir) < (int)sizeof(path)) {
             VmiaDlHandle h = vk_dlopen(path);
-            if (h) return h;
+            if (h) { g_vk_sws_handle = h; return h; }
         }
     }
     static const char *const kSwsLibs[] = {
@@ -1050,7 +1218,7 @@ static VmiaDlHandle vk_open_swiftshader(void) {
     };
     for (size_t i = 0; i < sizeof(kSwsLibs) / sizeof(kSwsLibs[0]); ++i) {
         VmiaDlHandle h = vk_dlopen(kSwsLibs[i]);
-        if (h) return h;
+        if (h) { g_vk_sws_handle = h; return h; }
     }
 #endif
     return NULL;
@@ -1256,12 +1424,12 @@ static int vk_init_instance_from_lib(VmiaDlHandle lib, PFN_vkGetInstanceProcAddr
                                      PFN_vkCreateShaderModule *out_create_sm, PFN_vkDestroyShaderModule *out_destroy_sm,
                                      VkPhysicalDevice *out_chosen, uint32_t *out_qf_idx,
                                      uint32_t *out_dev_type, int *out_is_swiftshader) {
-    if (!lib) return 0;
+    if (!lib) { if (g_vk_trace) fprintf(stderr, "[vk-init] step=dlopen NULL\n"); return 0; }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)vk_dlsym(lib, "vkGetInstanceProcAddr");
     if (!gipa) gipa = (PFN_vkGetInstanceProcAddr)vk_dlsym(lib, "vk_icdGetInstanceProcAddr");
-    if (!gipa) return 0;
+    if (!gipa) { if (g_vk_trace) fprintf(stderr, "[vk-init] step=gipa NULL\n"); return 0; }
     PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    if (!create_inst) return 0;
+    if (!create_inst) { if (g_vk_trace) fprintf(stderr, "[vk-init] step=create_inst NULL\n"); return 0; }
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1276,7 +1444,8 @@ static int vk_init_instance_from_lib(VmiaDlHandle lib, PFN_vkGetInstanceProcAddr
         .pApplicationInfo = &app,
     };
     VkInstance inst = NULL;
-    if (create_inst(&ici, NULL, &inst) != VK_SUCCESS || !inst) return 0;
+    VkResult ci_rc = create_inst(&ici, NULL, &inst);
+    if (ci_rc != VK_SUCCESS || !inst) { if (g_vk_trace) fprintf(stderr, "[vk-init] step=vkCreateInstance rc=%d\n", (int)ci_rc); return 0; }
 
     PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
     PFN_vkEnumeratePhysicalDevices enum_phys = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
@@ -1424,7 +1593,14 @@ static void *vk_context_create(void) {
             }
         }
     }
-    if (!ok) return NULL;
+    if (!ok) {
+#ifdef _WIN32
+        if (g_vk_trace) fprintf(stderr, "[vk-init] failed: lib=%p ok=%d\n", (void *)lib, ok);
+#else
+        if (g_vk_trace) fprintf(stderr, "[vk-init] failed: lib=%p ok=%d dlerr=%s\n", (void *)lib, ok, dlerror() ? dlerror() : "(none)");
+#endif
+        return NULL;
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -1433,24 +1609,62 @@ static void *vk_context_create(void) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    uint32_t avail_features[64] = {0};
+    PFN_vkGetPhysicalDeviceFeatures get_feats = (PFN_vkGetPhysicalDeviceFeatures)gipa(inst, "vkGetPhysicalDeviceFeatures");
+    if (get_feats) get_feats(chosen, avail_features);
     uint32_t enabled_features[64] = {0};
     enabled_features[3] = 1u;  /* VkPhysicalDeviceFeatures.independentBlend */
+    enabled_features[7] = avail_features[7] ? 1u : 0u;   /* dualSrcBlend */
+    enabled_features[11] = avail_features[11] ? 1u : 0u; /* depthClamp */
+    enabled_features[13] = avail_features[13] ? 1u : 0u; /* fillModeNonSolid */
+    enabled_features[16] = avail_features[16] ? 1u : 0u; /* largePoints */
+    enabled_features[23] = avail_features[23] ? 1u : 0u; /* occlusionQueryPrecise */
     enabled_features[26] = 1u; /* VkPhysicalDeviceFeatures.fragmentStoresAndAtomics */
     enabled_features[32] = 1u; /* VkPhysicalDeviceFeatures.shaderStorageImageWriteWithoutFormat */
+    enabled_features[37] = avail_features[37] ? 1u : 0u; /* shaderClipDistance */
+    int has_depth_clamp = enabled_features[11] ? 1 : 0;
+    int has_occ_precise = enabled_features[23] ? 1 : 0;
+    int has_vtx_divisor = 0;
+    static const char *const kExtVtxDiv[1] = {"VK_EXT_vertex_attribute_divisor"};
+    struct { uint32_t sType; void *pNext; uint32_t div; uint32_t zero_div; } div_feats = {
+        1000190002u, NULL, 1u, 0u,
+    };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &div_feats,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = kExtVtxDiv,
         .pEnabledFeatures = enabled_features,
     };
     VkDevice dev = NULL;
-    if (create_dev(chosen, &dci, NULL, &dev) != VK_SUCCESS || !dev) {
+    VkResult dev_rc = create_dev(chosen, &dci, NULL, &dev);
+    if (dev_rc == VK_SUCCESS && dev) {
+        has_vtx_divisor = 1;
+    } else {
+        dci.pNext = NULL;
+        dci.enabledExtensionCount = 0;
+        dci.ppEnabledExtensionNames = NULL;
+        dev_rc = create_dev(chosen, &dci, NULL, &dev);
+    }
+    if (dev_rc != VK_SUCCESS || !dev) {
+        has_depth_clamp = 0;
+        has_occ_precise = 0;
         dci.pEnabledFeatures = NULL;
-        if (create_dev(chosen, &dci, NULL, &dev) != VK_SUCCESS || !dev) {
+        dev_rc = create_dev(chosen, &dci, NULL, &dev);
+        if (dev_rc != VK_SUCCESS || !dev) {
+            if (g_vk_trace) fprintf(stderr, "[vk-init] vkCreateDevice failed: rc=%d\n", (int)dev_rc);
             if (destroy_inst) destroy_inst(inst, NULL);
             vk_dlclose(lib);
             return NULL;
         }
+    }
+    if (g_vk_trace) {
+        VkPhysicalDeviceProperties dp;
+        memset(&dp, 0, sizeof(dp));
+        if (get_props) get_props(chosen, &dp);
+        fprintf(stderr, "[vk-init] ready: dev=%s type=%u qf=%u sws=%d\n", dp.deviceName, dev_type, qf_idx, is_sws);
     }
 
     VkGpuCtx *c = calloc(1, sizeof(*c));
@@ -1518,6 +1732,31 @@ static void *vk_context_create(void) {
     c->cmd_set_scissor = (PFN_vkCmdSetScissor)gipa(inst, "vkCmdSetScissor");
     c->cmd_draw = (PFN_vkCmdDraw)gipa(inst, "vkCmdDraw");
     c->cmd_dispatch = (PFN_vkCmdDispatch)gipa(inst, "vkCmdDispatch");
+    c->cmd_draw_indirect = (PFN_vkCmdDrawIndirect)gipa(inst, "vkCmdDrawIndirect");
+    c->cmd_draw_indexed_indirect = (PFN_vkCmdDrawIndexedIndirect)gipa(inst, "vkCmdDrawIndexedIndirect");
+    c->cmd_dispatch_indirect = (PFN_vkCmdDispatchIndirect)gipa(inst, "vkCmdDispatchIndirect");
+    c->cmd_set_stencil_ref = (PFN_vkCmdSetStencilReference)gipa(inst, "vkCmdSetStencilReference");
+    c->cmd_set_blend_constants = (PFN_vkCmdSetBlendConstants)gipa(inst, "vkCmdSetBlendConstants");
+    c->cmd_set_depth_bias = (PFN_vkCmdSetDepthBias)gipa(inst, "vkCmdSetDepthBias");
+    c->cmd_fill_buf = (PFN_vkCmdFillBuffer)gipa(inst, "vkCmdFillBuffer");
+    c->cmd_copy_buf = (PFN_vkCmdCopyBuffer)gipa(inst, "vkCmdCopyBuffer");
+    c->create_query_pool = (PFN_vkCreateQueryPool)gipa(inst, "vkCreateQueryPool");
+    c->destroy_query_pool = (PFN_vkDestroyQueryPool)gipa(inst, "vkDestroyQueryPool");
+    c->cmd_reset_query_pool = (PFN_vkCmdResetQueryPool)gipa(inst, "vkCmdResetQueryPool");
+    c->cmd_begin_query = (PFN_vkCmdBeginQuery)gipa(inst, "vkCmdBeginQuery");
+    c->cmd_end_query = (PFN_vkCmdEndQuery)gipa(inst, "vkCmdEndQuery");
+    c->cmd_copy_query_results = (PFN_vkCmdCopyQueryPoolResults)gipa(inst, "vkCmdCopyQueryPoolResults");
+    c->has_depth_clamp = has_depth_clamp;
+    c->has_occ_precise = has_occ_precise;
+    c->has_vtx_divisor = has_vtx_divisor;
+    if (c->create_query_pool) {
+        VkQueryPoolCreateInfo qpci = {
+            .sType = 11u, // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+            .queryType = 0u, // VK_QUERY_TYPE_OCCLUSION
+            .queryCount = 256u,
+        };
+        (void)c->create_query_pool(dev, &qpci, NULL, &c->occ_query_pool);
+    }
     c->cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)gipa(inst, "vkCmdCopyImageToBuffer");
     c->cmd_copy_buf_to_img = (PFN_vkCmdCopyBufferToImage)gipa(inst, "vkCmdCopyBufferToImage");
     c->cmd_copy_img = (PFN_vkCmdCopyImage)gipa(inst, "vkCmdCopyImage");
@@ -1863,8 +2102,9 @@ static void *vk_context_create(void) {
         VkSamplerCreateInfo sci = {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = 1, .minFilter = 1,
+            .mipmapMode = 1, /* VK_SAMPLER_MIPMAP_MODE_LINEAR */
             .addressModeU = 2, .addressModeV = 2, .addressModeW = 2, /* CLAMP_TO_EDGE */
-            .maxLod = 1.0f,
+            .maxLod = 16.0f,
         };
         (void)c->create_sampler(dev, &sci, NULL, &c->dummy_sampler);
     }
@@ -1881,7 +2121,22 @@ static void *vk_context_create(void) {
         if (props.deviceName[0]) {
             snprintf(c->device_name, sizeof(c->device_name), "VMIA Vulkan (%s)", props.deviceName);
         }
+        if (props.deviceType == 4u || strstr(props.deviceName, "SwiftShader") || strstr(props.deviceName, "llvmpipe")) {
+            c->is_software = 1;
+        }
     }
+#ifndef _WIN32
+    if (pthread_mutex_init(&c->submit_mu, NULL) == 0) {
+        c->submit_mu_ready = 1;
+    }
+    if (pthread_mutex_init(&c->async_mu, NULL) == 0) {
+        if (pthread_cond_init(&c->async_cv, NULL) == 0) {
+            c->async_ready = 1;
+        } else {
+            (void)pthread_mutex_destroy(&c->async_mu);
+        }
+    }
+#endif
     return c;
 }
 
@@ -1908,9 +2163,23 @@ static void vk_pipeline_cache_save(VkGpuCtx *c) {
     free(buf);
 }
 
+static void vk_async_drain(VkGpuCtx *c);
+static void vk_async_shutdown(VkGpuCtx *c);
+
 static void vk_context_destroy(void *ctx) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!c) return;
+    vk_async_shutdown(c);
+    free(c->pending_uploads);
+    c->pending_uploads = NULL;
+    c->pending_upload_count = 0;
+    c->pending_upload_cap = 0;
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_destroy(&c->submit_mu);
+        c->submit_mu_ready = 0;
+    }
+#endif
     vk_pipeline_cache_save(c);
     if (c->pipeline_cache && c->device && c->destroy_pipeline_cache)
         c->destroy_pipeline_cache(c->device, c->pipeline_cache, NULL);
@@ -1919,6 +2188,8 @@ static void vk_context_destroy(void *ctx) {
     if (c->dummy_img_view && c->device && c->destroy_img_view) c->destroy_img_view(c->device, c->dummy_img_view, NULL);
     if (c->dummy_img && c->device && c->destroy_img) c->destroy_img(c->device, c->dummy_img, NULL);
     if (c->dummy_img_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_img_mem, NULL);
+    if (c->mega_img && c->device && c->destroy_img) c->destroy_img(c->device, c->mega_img, NULL);
+    if (c->mega_mem && c->device && c->free_mem) c->free_mem(c->device, c->mega_mem, NULL);
     if (c->dummy_buf && c->device && c->destroy_buf) c->destroy_buf(c->device, c->dummy_buf, NULL);
     if (c->dummy_buf_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_buf_mem, NULL);
     if (c->load_rp && c->device && c->destroy_render_pass) c->destroy_render_pass(c->device, c->load_rp, NULL);
@@ -1947,6 +2218,7 @@ static void vk_context_destroy(void *ctx) {
         if (c->desc_layouts[set] && c->device && c->destroy_desc_layout)
             c->destroy_desc_layout(c->device, c->desc_layouts[set], NULL);
     }
+    if (c->occ_query_pool && c->device && c->destroy_query_pool) c->destroy_query_pool(c->device, c->occ_query_pool, NULL);
     if (c->cmd_pool && c->device && c->destroy_cmd_pool) c->destroy_cmd_pool(c->device, c->cmd_pool, NULL);
     if (c->device && c->destroy_device) c->destroy_device(c->device, NULL);
     if (c->instance && c->destroy_instance) c->destroy_instance(c->instance, NULL);
@@ -1976,11 +2248,22 @@ static void *vk_library_create(void *ctx, const void *data, size_t size, int is_
     (void)ctx;
     VkGpuLibrary *lib = calloc(1, sizeof(*lib));
     if (!lib) return NULL;
+    atomic_init(&lib->refs, 1u);
     if (!is_source && data && size >= 0x58) {
         if (air_mtlb_parse(&lib->mtlb, data, size, 1) == 0) {
             lib->has_mtlb = 1;
             uint64_t h = vk_fnv1a(UINT64_C(14695981039346656037), &size, sizeof(size));
-            lib->mtlb_hash = vk_fnv1a(h, data, size);
+            h = vk_fnv1a(h, &lib->mtlb.func_count, sizeof(lib->mtlb.func_count));
+            if (size <= 262144u) {
+                lib->mtlb_hash = vk_fnv1a(h, data, size);
+            } else {
+                // Sample head, middle, and tail 64 KiB windows so 128 MiB system metallibs
+                // (e.g. QuartzCore default.metallib) hash in <0.2ms instead of ~400ms.
+                const uint8_t *bytes = (const uint8_t *)data;
+                h = vk_fnv1a(h, bytes, 65536u);
+                h = vk_fnv1a(h, bytes + (size / 2u) - 32768u, 65536u);
+                lib->mtlb_hash = vk_fnv1a(h, bytes + size - 65536u, 65536u);
+            }
         }
     }
     return lib;
@@ -1996,14 +2279,24 @@ static void *vk_library_create_opts(void *ctx, const void *data, size_t size, in
 static int vk_library_get_functions(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
     (void)ctx;
     VkGpuLibrary *lib = (VkGpuLibrary *)lib_obj;
-    if (!lib || !lib->has_mtlb || !out_buf || out_cap == 0) {
+    if (!lib || (!lib->has_mtlb && lib->stitched_count == 0) || !out_buf || out_cap == 0) {
         if (out_len) *out_len = 0;
         return 0;
     }
     size_t pos = 0;
-    for (size_t i = 0; i < lib->mtlb.func_count; ++i) {
-        const char *name = lib->mtlb.funcs[i].name;
-        if (!name) continue;
+    if (lib->has_mtlb) {
+        for (size_t i = 0; i < lib->mtlb.func_count; ++i) {
+            const char *name = lib->mtlb.funcs[i].name;
+            if (!name) continue;
+            size_t nlen = strlen(name);
+            if (pos + nlen + 1 > out_cap) break;
+            memcpy(out_buf + pos, name, nlen + 1);
+            pos += nlen + 1;
+        }
+    }
+    for (uint32_t i = 0; i < lib->stitched_count; ++i) {
+        const char *name = lib->stitched_fns[i].name;
+        if (!name[0]) continue;
         size_t nlen = strlen(name);
         if (pos + nlen + 1 > out_cap) break;
         memcpy(out_buf + pos, name, nlen + 1);
@@ -2016,19 +2309,24 @@ static int vk_library_get_functions(void *ctx, void *lib_obj, char *out_buf, siz
 static uint32_t vk_get_function_type(void *ctx, void *lib_obj, const char *name) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuLibrary *lib = (VkGpuLibrary *)lib_obj;
-    if (lib && lib->has_mtlb && name) {
-        const AirMtlbFunction *fn = air_mtlb_find(&lib->mtlb, name);
-        if (fn) {
-            if (fn->type == AIR_FUNC_VERTEX) return 1u;
-            if (fn->type == AIR_FUNC_FRAGMENT) return 2u;
-            if (fn->type == AIR_FUNC_KERNEL) return 3u;
-            if (fn->type == AIR_FUNC_VISIBLE) return 5u;
+    if (lib && name) {
+        if (lib->stitched_count > 0) {
+            for (uint32_t i = 0; i < lib->stitched_count; ++i) {
+                if (strcmp(lib->stitched_fns[i].name, name) == 0) return 3u; // AIR_FUNC_KERNEL
+            }
+        }
+        if (lib->has_mtlb) {
+            const AirMtlbFunction *fn = air_mtlb_find(&lib->mtlb, name);
+            if (fn) {
+                if (fn->type == AIR_FUNC_VERTEX) return 1u;
+                if (fn->type == AIR_FUNC_FRAGMENT) return 2u;
+                if (fn->type == AIR_FUNC_KERNEL) return 3u;
+                if (fn->type == AIR_FUNC_VISIBLE) return 5u;
+            }
         }
     }
     return kernel_gpu_soft_backend.get_function_type(c ? c->soft_ctx : NULL, NULL, name);
 }
-
-static int g_vk_trace = 0;
 
 void kernel_gpu_vulkan_set_air_mode(int mode) {
     (void)mode; // Vulkan backend always uses host libLLVM (air_llvm.c); no pure-C skeleton fallback.
@@ -2055,6 +2353,8 @@ typedef struct {
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;
+    uint32_t inline_sampler_states[4];
+    uint32_t inline_sampler_mask;
     char entry_name[128];
 } VkSpvCacheHdr;
 
@@ -2067,7 +2367,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 1u &&
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 5u &&
         hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u) {
         AirSpirvBinding bindings[32];
         memset(bindings, 0, sizeof(bindings));
@@ -2085,6 +2385,8 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 out->translated_insts = hdr.translated_insts;
                 out->lowered_intrinsics = hdr.lowered_intrinsics;
                 out->fallback_intrinsics = hdr.fallback_intrinsics;
+                memcpy(out->inline_sampler_states, hdr.inline_sampler_states, sizeof(out->inline_sampler_states));
+                out->inline_sampler_mask = (uint8_t)hdr.inline_sampler_mask;
                 rc = 0;
             } else {
                 free(words);
@@ -2105,13 +2407,15 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 1u;
+    hdr.version = 5u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
     hdr.translated_insts = spv->translated_insts;
     hdr.lowered_intrinsics = spv->lowered_intrinsics;
     hdr.fallback_intrinsics = spv->fallback_intrinsics;
+    memcpy(hdr.inline_sampler_states, spv->inline_sampler_states, sizeof(hdr.inline_sampler_states));
+    hdr.inline_sampler_mask = spv->inline_sampler_mask;
     memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
@@ -2128,14 +2432,34 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     VkGpuLibrary *lib = (gctx && desc)
                             ? (VkGpuLibrary *)kernel_gpu_lookup(gctx, desc->library, VMIA_GPU_OBJ_LIBRARY)
                             : NULL;
+    // Match real Metal semantics: return NULL (nil) when the requested function name is not in
+    // this library so callers like CoreImage probe their fallback metallibs (e.g. ci_filters_stitchable).
+    if (lib && desc && desc->name[0]) {
+        if (lib->stitched_count > 0) {
+            int found = 0;
+            for (uint32_t si = 0; si < lib->stitched_count; ++si) {
+                if (strcmp(lib->stitched_fns[si].name, desc->name) == 0) { found = 1; break; }
+            }
+            if (!found) return NULL;
+        } else if (lib->has_mtlb && !air_mtlb_find(&lib->mtlb, desc->name)) {
+            return NULL;
+        }
+    }
     VkGpuFunction *fn = calloc(1, sizeof(*fn));
     if (!fn) return NULL;
     atomic_init(&fn->refs, 1u);
+    if (lib) {
+        fn->lib_ref = lib;
+        vk_library_retain(lib);
+    }
+    if (desc && desc->name[0]) {
+        snprintf(fn->fn_name, sizeof(fn->fn_name), "%s", desc->name);
+    }
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
     // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo + Route B compile-time folding.
     uint32_t fc_ids[256];
     const char *fc_names[256];
-    uint32_t fc_vals[256];
+    AirLlvmFcVal fc_raw[256];
     uint32_t fc_cnt = 0;
     if (desc && desc->const_count > 0 &&
         desc_bytes >= sizeof(VmiaGpuFunctionDesc) + (size_t)desc->const_count * sizeof(VmiaGpuFuncConst)) {
@@ -2151,7 +2475,10 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
                 if (clen) memcpy(&v, fcs[i].data, clen);
                 fc_ids[fc_cnt] = fcs[i].index;
                 fc_names[fc_cnt] = (fcs[i].is_named && fcs[i].name[0]) ? fcs[i].name : NULL;
-                fc_vals[fc_cnt] = v;
+                memset(&fc_raw[fc_cnt], 0, sizeof(fc_raw[fc_cnt]));
+                uint32_t rlen = fcs[i].data_len < 16u ? fcs[i].data_len : 16u;
+                if (rlen) memcpy(fc_raw[fc_cnt].bytes, fcs[i].data, rlen);
+                fc_raw[fc_cnt].len = rlen;
                 fc_cnt++;
                 if (!fcs[i].is_named) {
                     fn->spec_data[ne] = v;
@@ -2176,30 +2503,78 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
             }
         }
     }
-    if (lib && lib->has_mtlb && desc && desc->name[0]) {
-        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v1", 11);
+    if (fc_cnt > 0) {
+        fn->fc_ids = malloc((size_t)fc_cnt * sizeof(uint32_t));
+        fn->fc_names = calloc((size_t)fc_cnt, sizeof(char *));
+        fn->fc_raw = malloc((size_t)fc_cnt * sizeof(AirLlvmFcVal));
+        if (fn->fc_ids && fn->fc_names && fn->fc_raw) {
+            fn->fc_cnt = fc_cnt;
+            for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
+                fn->fc_ids[fi] = fc_ids[fi];
+                fn->fc_raw[fi] = fc_raw[fi];
+                if (fc_names[fi]) fn->fc_names[fi] = strdup(fc_names[fi]);
+            }
+        } else {
+            free(fn->fc_ids); free(fn->fc_names); free(fn->fc_raw);
+            fn->fc_ids = NULL; fn->fc_names = NULL; fn->fc_raw = NULL;
+        }
+    }
+    if (lib && lib->stitched_count > 0 && desc && desc->name[0]) {
+        for (uint32_t si = 0; si < lib->stitched_count; ++si) {
+            if (strcmp(lib->stitched_fns[si].name, desc->name) != 0) continue;
+            const AirSpirvModule *src = &lib->stitched_fns[si].spv;
+            if (src->words && src->word_count >= 5u) {
+                fn->spv = *src;
+                fn->spv.words = malloc(src->word_count * sizeof(uint32_t));
+                if (fn->spv.words) {
+                    memcpy(fn->spv.words, src->words, src->word_count * sizeof(uint32_t));
+                    fn->has_spv = 1;
+                    if (c && c->device && c->create_shader_module) {
+                        VkShaderModuleCreateInfo smci = {
+                            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            .codeSize = fn->spv.word_count * sizeof(uint32_t),
+                            .pCode = fn->spv.words,
+                        };
+                        (void)c->create_shader_module(c->device, &smci, NULL, &fn->shader_module);
+                    }
+                } else {
+                    memset(&fn->spv, 0, sizeof(fn->spv));
+                }
+            }
+            break;
+        }
+    } else if (lib && lib->has_mtlb && desc && desc->name[0]) {
+        uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v4", 11);
         spv_key = vk_fnv1a(spv_key, &lib->mtlb_hash, sizeof(lib->mtlb_hash));
         spv_key = vk_fnv1a(spv_key, desc->name, strlen(desc->name) + 1u);
         for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
             spv_key = vk_fnv1a(spv_key, &fc_ids[fi], sizeof(fc_ids[fi]));
             if (fc_names[fi]) spv_key = vk_fnv1a(spv_key, fc_names[fi], strlen(fc_names[fi]) + 1u);
-            spv_key = vk_fnv1a(spv_key, &fc_vals[fi], sizeof(fc_vals[fi]));
+            spv_key = vk_fnv1a(spv_key, &fc_raw[fi].len, sizeof(fc_raw[fi].len));
+            if (fc_raw[fi].len) spv_key = vk_fnv1a(spv_key, fc_raw[fi].bytes, fc_raw[fi].len);
         }
         int tr_rc = vk_spv_cache_load(spv_key, &fn->spv);
         int from_cache = (tr_rc == 0);
         if (!from_cache) {
             if (air_llvm_available()) {
-                if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
+                if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-fn] %s fc_cnt=%u:", desc->name, fc_cnt);
                     for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
-                        if (fc_names[fi]) fprintf(stderr, " %s=%u", fc_names[fi], fc_vals[fi]);
-                        else fprintf(stderr, " #%u=%u", fc_ids[fi], fc_vals[fi]);
+                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                        memcpy(&w0, fc_raw[fi].bytes + 0, 4);
+                        memcpy(&w1, fc_raw[fi].bytes + 4, 4);
+                        memcpy(&w2, fc_raw[fi].bytes + 8, 4);
+                        memcpy(&w3, fc_raw[fi].bytes + 12, 4);
+                        if (fc_names[fi]) fprintf(stderr, " %s=%u", fc_names[fi], w0);
+                        else if (fc_raw[fi].len > 4u) fprintf(stderr, " #%u=(%u,%u,%u,%u)[%uB]", fc_ids[fi], w0, w1, w2, w3, fc_raw[fi].len);
+                        else fprintf(stderr, " #%u=%u", fc_ids[fi], w0);
                     }
                     fprintf(stderr, "\n");
                 }
-                tr_rc = air_llvm_mtlb_translate_to_spirv_specialized(&lib->mtlb, desc->name,
-                                                                     fc_ids, fc_names, fc_vals, fc_cnt, &fn->spv);
-                if (g_vk_trace >= 2 && (strstr(desc->name, "fixed_frag") || strstr(desc->name, "glass"))) {
+                tr_rc = air_llvm_mtlb_translate_to_spirv_linked(&lib->mtlb, desc->name,
+                                                                fc_ids, fc_names, fc_raw, fc_cnt,
+                                                                NULL, 0, &fn->spv);
+                if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-fn-spv] %s rc=%d words=%zu lowered=%u fb=%u\n",
                             desc->name, tr_rc, fn->spv.word_count, fn->spv.lowered_intrinsics, fn->spv.fallback_intrinsics);
                 }
@@ -2238,11 +2613,15 @@ static int vk_find_mem_type(const VkGpuCtx *c, uint32_t type_bits, uint32_t req_
     return 0;
 }
 
-static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
+static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!backend_obj) return;
     if (kind == VMIA_GPU_OBJ_BUFFER) {
         VkGpuBuffer *b = (VkGpuBuffer *)backend_obj;
+        if (b->mapped && b->mem && c && c->device && c->unmap_mem) {
+            c->unmap_mem(c->device, b->mem);
+            b->mapped = NULL;
+        }
         if (b->buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, b->buf, NULL);
         if (b->mem && c && c->device && c->free_mem) c->free_mem(c->device, b->mem, NULL);
         if (b->soft_buf) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, b->soft_buf);
@@ -2251,10 +2630,18 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     }
     if (kind == VMIA_GPU_OBJ_TEXTURE) {
         VkGpuTexture *t = (VkGpuTexture *)backend_obj;
+        for (uint32_t lv = 0; lv < 16u; ++lv) {
+            if (t->mip_fbs[lv] && t->mip_fbs[lv] != t->fb && c && c->device && c->destroy_fb)
+                c->destroy_fb(c->device, t->mip_fbs[lv], NULL);
+            if (t->mip_views[lv] && t->mip_views[lv] != t->view && c && c->device && c->destroy_img_view)
+                c->destroy_img_view(c->device, t->mip_views[lv], NULL);
+        }
         if (t->fb && c && c->device && c->destroy_fb) c->destroy_fb(c->device, t->fb, NULL);
         if (t->view && c && c->device && c->destroy_img_view) c->destroy_img_view(c->device, t->view, NULL);
-        if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
-        if (t->img_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->img_mem, NULL);
+        if (!t->is_view) {
+            if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
+            if (t->img_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->img_mem, NULL);
+        }
         if (t->readback_buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, t->readback_buf, NULL);
         if (t->readback_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->readback_mem, NULL);
         if (t->soft_tex) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, t->soft_tex);
@@ -2267,10 +2654,14 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
         free(s);
         return;
     }
+    if (kind == VMIA_GPU_OBJ_DEPTH_STENCIL) {
+        VkGpuDepthStencil *ds = (VkGpuDepthStencil *)backend_obj;
+        if (ds->soft_ds) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, ds->soft_ds);
+        free(ds);
+        return;
+    }
     if (kind == VMIA_GPU_OBJ_LIBRARY) {
-        VkGpuLibrary *lib = (VkGpuLibrary *)backend_obj;
-        if (lib->has_mtlb) air_mtlb_destroy(&lib->mtlb);
-        free(lib);
+        vk_library_release((VkGpuLibrary *)backend_obj);
         return;
     }
     if (kind == VMIA_GPU_OBJ_FUNCTION) {
@@ -2285,7 +2676,21 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
                     c->destroy_pipeline(c->device, pso->topo_pipes[ti], NULL);
                 }
             }
+            for (uint32_t di = 0; di < pso->ds_variant_count; ++di) {
+                if (pso->ds_variants[di].pipe && pso->ds_variants[di].pipe != pso->pipeline) {
+                    c->destroy_pipeline(c->device, pso->ds_variants[di].pipe, NULL);
+                }
+            }
             if (pso->pipeline) c->destroy_pipeline(c->device, pso->pipeline, NULL);
+        }
+        if (pso->owned_fmod && c && c->device && c->destroy_shader_module) {
+            c->destroy_shader_module(c->device, pso->owned_fmod, NULL);
+        }
+        if (c && c->device && c->destroy_sampler) {
+            for (uint32_t k = 0; k < 4u; ++k) {
+                if (pso->fs_inline_smps[k] && pso->fs_inline_smps[k] != c->dummy_sampler)
+                    c->destroy_sampler(c->device, pso->fs_inline_smps[k], NULL);
+            }
         }
         vk_function_release(c, pso->vfn_ref);
         vk_function_release(c, pso->ffn_ref);
@@ -2308,7 +2713,8 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
             .size = len,
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
         };
         if (c->create_buf(c->device, &bci, NULL, &b->buf) == VK_SUCCESS && b->buf) {
             VkMemoryRequirements req;
@@ -2324,6 +2730,12 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
                 };
                 if (c->alloc_mem(c->device, &mai, NULL, &b->mem) == VK_SUCCESS && b->mem) {
                     (void)c->bind_buf_mem(c->device, b->buf, b->mem, 0);
+                    if (c->map_mem) {
+                        void *p = NULL;
+                        if (c->map_mem(c->device, b->mem, 0, len, 0, &p) == VK_SUCCESS && p) {
+                            b->mapped = p;
+                        }
+                    }
                 }
             }
         }
@@ -2334,16 +2746,23 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
 // Pitfall 6: Dynamic MRT (+ optional D32_SFLOAT depth) RenderPass cache.
 static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
                                            const uint32_t *load_ops, uint32_t count,
-                                           uint32_t has_depth, uint32_t depth_load_op) {
-    if (!c || !c->device || count == 0u) return 0;
+                                           uint32_t depth_fmt, uint32_t depth_load_op,
+                                           uint32_t stencil_load_op, uint32_t samples,
+                                           uint32_t resolve_mask) {
+    if (!c || !c->device || (count == 0u && depth_fmt == 0u)) return 0;
     if (count > 4u) count = 4u;
-    if (!has_depth && count == 1u && vk_fmts[0] == VK_FORMAT_B8G8R8A8_UNORM) {
+    if (!samples) samples = 1u;
+    if (samples == 1u) resolve_mask = 0u;
+    uint32_t has_depth = depth_fmt ? 1u : 0u;
+    if (!has_depth && samples == 1u && count == 1u && vk_fmts[0] == VK_FORMAT_B8G8R8A8_UNORM) {
         if (load_ops[0] == 0u && c->load_rp) return c->load_rp;
         if (load_ops[0] != 0u && c->default_rp) return c->default_rp;
     }
     for (uint32_t i = 0; i < c->rp_cache_count; ++i) {
-        if (c->rp_cache[i].count != count || c->rp_cache[i].has_depth != has_depth ||
-            (has_depth && c->rp_cache[i].depth_load_op != depth_load_op)) continue;
+        if (c->rp_cache[i].count != count || c->rp_cache[i].depth_fmt != depth_fmt ||
+            c->rp_cache[i].samples != samples || c->rp_cache[i].resolve_mask != resolve_mask ||
+            (has_depth && (c->rp_cache[i].depth_load_op != depth_load_op ||
+                           c->rp_cache[i].stencil_load_op != stencil_load_op))) continue;
         int eq = 1;
         for (uint32_t k = 0; k < count; ++k) {
             if (c->rp_cache[i].vk_formats[k] != vk_fmts[k] || c->rp_cache[i].load_ops[k] != load_ops[k]) {
@@ -2356,12 +2775,14 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
     if (!c->create_render_pass || c->rp_cache_count >= 64u) {
         return (load_ops[0] == 0u && c->load_rp) ? c->load_rp : c->default_rp;
     }
-    VkAttachmentDescription atts[5];
+    VkAttachmentDescription atts[9];
     VkAttachmentReference refs[4];
+    VkAttachmentReference res_refs[4];
+    uint32_t att_idx = 0;
     for (uint32_t k = 0; k < count; ++k) {
-        atts[k] = (VkAttachmentDescription){
+        atts[att_idx] = (VkAttachmentDescription){
             .format = vk_fmts[k],
-            .samples = 1,
+            .samples = samples,
             .loadOp = load_ops[k],
             .storeOp = 0, // STORE
             .stencilLoadOp = 2,
@@ -2369,27 +2790,53 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
             .initialLayout = (load_ops[k] == 0u) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
         };
-        refs[k] = (VkAttachmentReference){.attachment = k, .layout = VK_IMAGE_LAYOUT_GENERAL};
+        refs[k] = (VkAttachmentReference){.attachment = att_idx, .layout = VK_IMAGE_LAYOUT_GENERAL};
+        res_refs[k] = (VkAttachmentReference){.attachment = ~0u /* VK_ATTACHMENT_UNUSED */, .layout = VK_IMAGE_LAYOUT_GENERAL};
+        att_idx++;
     }
-    VkAttachmentReference dref = {.attachment = count, .layout = 3u}; // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    VkAttachmentReference dref = {.attachment = att_idx, .layout = 3u}; // DEPTH_STENCIL_ATTACHMENT_OPTIMAL
     if (has_depth) {
-        atts[count] = (VkAttachmentDescription){
-            .format = 126u, // VK_FORMAT_D32_SFLOAT
-            .samples = 1,
+        uint32_t has_st = (depth_fmt == 130u) ? 1u : 0u;
+        uint32_t need_init = (depth_load_op == 0u || (has_st && stencil_load_op == 0u)) ? 1u : 0u;
+        atts[att_idx] = (VkAttachmentDescription){
+            .format = depth_fmt,
+            .samples = samples,
             .loadOp = depth_load_op,
             .storeOp = 0, // STORE
-            .stencilLoadOp = 2,
-            .stencilStoreOp = 1,
-            .initialLayout = (depth_load_op == 0u) ? 3u : VK_IMAGE_LAYOUT_UNDEFINED,
+            .stencilLoadOp = has_st ? stencil_load_op : 2u,
+            .stencilStoreOp = has_st ? 0u : 1u,
+            .initialLayout = need_init ? 3u : VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = 3u,
         };
+        att_idx++;
+    }
+    int has_resolve = 0;
+    if (resolve_mask) {
+        for (uint32_t k = 0; k < count; ++k) {
+            if (resolve_mask & (1u << k)) {
+                atts[att_idx] = (VkAttachmentDescription){
+                    .format = vk_fmts[k],
+                    .samples = 1u,
+                    .loadOp = 2u, // DONT_CARE
+                    .storeOp = 0u, // STORE
+                    .stencilLoadOp = 2u,
+                    .stencilStoreOp = 1u,
+                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                    .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+                };
+                res_refs[k] = (VkAttachmentReference){.attachment = att_idx, .layout = VK_IMAGE_LAYOUT_GENERAL};
+                att_idx++;
+                has_resolve = 1;
+            }
+        }
     }
     VkSubpassDescription sp = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .inputAttachmentCount = count,
-        .pInputAttachments = refs,
+        .inputAttachmentCount = (samples == 1u && count > 0u) ? count : 0u,
+        .pInputAttachments = (samples == 1u && count > 0u) ? refs : NULL,
         .colorAttachmentCount = count,
-        .pColorAttachments = refs,
+        .pColorAttachments = count ? refs : NULL,
+        .pResolveAttachments = has_resolve ? res_refs : NULL,
         .pDepthStencilAttachment = has_depth ? &dref : NULL,
     };
     VkSubpassDependency dep = {
@@ -2403,7 +2850,7 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
     };
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = count + (has_depth ? 1u : 0u),
+        .attachmentCount = att_idx,
         .pAttachments = atts,
         .subpassCount = 1,
         .pSubpasses = &sp,
@@ -2415,8 +2862,11 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         VkRpCacheEntry e;
         memset(&e, 0, sizeof(e));
         e.count = count;
-        e.has_depth = has_depth;
+        e.depth_fmt = depth_fmt;
         e.depth_load_op = depth_load_op;
+        e.stencil_load_op = stencil_load_op;
+        e.samples = samples;
+        e.resolve_mask = resolve_mask;
         for (uint32_t k = 0; k < count; ++k) {
             e.vk_formats[k] = vk_fmts[k];
             e.load_ops[k] = load_ops[k];
@@ -2429,7 +2879,7 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
 }
 
 static VkRenderPass vk_get_render_pass(VkGpuCtx *c, uint32_t vk_fmt, uint32_t load_op) {
-    return vk_get_render_pass_mrt(c, &vk_fmt, &load_op, 1u, 0u, 1u);
+    return vk_get_render_pass_mrt(c, &vk_fmt, &load_op, 1u, 0u, 1u, 2u, 1u, 0u);
 }
 
 // Pitfall 6: Automatic VkImage layout tracker & barrier emitter.
@@ -2448,6 +2898,9 @@ static void vk_transition_image(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuText
     } else if (t->cur_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         src_acc = VK_ACCESS_TRANSFER_READ_BIT;
+    } else if (t->cur_layout == 3u) { // VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        src_stage = 0x100u | 0x200u; // EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS
+        src_acc = 0x200u | 0x400u;   // DEPTH_STENCIL_ATTACHMENT_READ | WRITE
     } else if (t->cur_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         src_acc = VK_ACCESS_SHADER_READ_BIT;
@@ -2461,6 +2914,9 @@ static void vk_transition_image(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuText
     } else if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         dst_acc = VK_ACCESS_TRANSFER_READ_BIT;
+    } else if (new_layout == 3u) { // VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        dst_stage = 0x100u | 0x200u; // EARLY_FRAGMENT_TESTS | LATE_FRAGMENT_TESTS
+        dst_acc = 0x200u | 0x400u;   // DEPTH_STENCIL_ATTACHMENT_READ | WRITE
     } else if (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dst_acc = VK_ACCESS_SHADER_READ_BIT;
@@ -2474,11 +2930,16 @@ static void vk_transition_image(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuText
         .srcQueueFamilyIndex = ~0u,
         .dstQueueFamilyIndex = ~0u,
         .image = t->img,
-        .subresourceRange = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, 0, t->mip_levels ? t->mip_levels : 1u, 0,
+        .subresourceRange = {t->has_stencil ? (0x2u | 0x4u) : (t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), 0,
+                             t->mip_levels ? t->mip_levels : 1u, 0,
                              t->array_layers ? t->array_layers : 1u},
     };
     c->cmd_barrier(cb, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &bar);
     t->cur_layout = new_layout;
+}
+
+static int vk_is_planar_mtl_format(uint32_t mtl_fmt) {
+    return (mtl_fmt >= 500u && mtl_fmt < 550u) || mtl_fmt == 560u;
 }
 
 static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_t out_swiz[4]) {
@@ -2549,7 +3010,8 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_bpp) *out_bpp = 8u;
         return 96u; // VK_FORMAT_R16G16B16A16_SINT
     }
-    if (mtl_fmt == 115u) { // MTLPixelFormatRGBA16Float
+    if (mtl_fmt == 115u || mtl_fmt == 550u || mtl_fmt == 552u || mtl_fmt == 554u || mtl_fmt == 555u) {
+        // MTLPixelFormatRGBA16Float and extended-range BGRA10_XR / BGR10_XR (preserve values outside [0,1])
         if (out_bpp) *out_bpp = 8u;
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
@@ -2559,6 +3021,12 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
     if (mtl_fmt == 24u) { if (out_bpp) *out_bpp = 2u; return 75u; } // R16Sint -> VK_FORMAT_R16_SINT
     if (mtl_fmt == 33u) { if (out_bpp) *out_bpp = 2u; return 20u; } // RG8Uint -> VK_FORMAT_R8G8_UINT
     if (mtl_fmt == 34u) { if (out_bpp) *out_bpp = 2u; return 21u; } // RG8Sint -> VK_FORMAT_R8G8_SINT
+    if (mtl_fmt == 12u) { if (out_bpp) *out_bpp = 1u; return 10u; } // R8Snorm -> VK_FORMAT_R8_SNORM
+    if (mtl_fmt == 22u) { if (out_bpp) *out_bpp = 2u; return 71u; } // R16Snorm -> VK_FORMAT_R16_SNORM
+    if (mtl_fmt == 32u) { if (out_bpp) *out_bpp = 2u; return 17u; } // RG8Snorm -> VK_FORMAT_R8G8_SNORM
+    if (mtl_fmt == 62u) { if (out_bpp) *out_bpp = 4u; return 78u; } // RG16Snorm -> VK_FORMAT_R16G16_SNORM
+    if (mtl_fmt == 72u) { if (out_bpp) *out_bpp = 4u; return 38u; } // RGBA8Snorm -> VK_FORMAT_R8G8B8A8_SNORM
+    if (mtl_fmt == 112u) { if (out_bpp) *out_bpp = 8u; return 92u; } // RGBA16Snorm -> VK_FORMAT_R16G16B16A16_SNORM
     if (mtl_fmt == 53u) { if (out_bpp) *out_bpp = 4u; return 98u; } // R32Uint -> VK_FORMAT_R32_UINT
     if (mtl_fmt == 54u) { if (out_bpp) *out_bpp = 4u; return 99u; } // R32Sint -> VK_FORMAT_R32_SINT
     if (mtl_fmt == 63u) { if (out_bpp) *out_bpp = 4u; return 81u; } // RG16Uint -> VK_FORMAT_R16G16_UINT
@@ -2575,7 +3043,11 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
     }
     if (out_bpp) *out_bpp = 4u;
     if (mtl_fmt == 90u) return 64u; // MTLPixelFormatRGB10A2Unorm -> VK_FORMAT_A2B10G10R10_UNORM_PACK32
-    if (mtl_fmt == 70u || mtl_fmt == 71u) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (mtl_fmt == 92u) return 122u; // MTLPixelFormatRG11B10Float -> VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    if (mtl_fmt == 93u) return 123u; // MTLPixelFormatRGB9E5Float -> VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+    if (mtl_fmt == 70u) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (mtl_fmt == 71u) return 43u; // MTLPixelFormatRGBA8Unorm_sRGB -> VK_FORMAT_R8G8B8A8_SRGB
+    if (mtl_fmt == 81u) return 50u; // MTLPixelFormatBGRA8Unorm_sRGB -> VK_FORMAT_B8G8R8A8_SRGB
     return VK_FORMAT_B8G8R8A8_UNORM;
 }
 
@@ -2585,23 +3057,31 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
     if (!t) return NULL;
     t->soft_tex = kernel_gpu_soft_backend.texture_create(c ? c->soft_ctx : NULL, gctx, d, va);
     t->host_pixels = (uint8_t *)va;
+    t->host_pixels_size = (va && d) ? d->pixels_size : 0u;
     t->cur_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     t->bpp = 4u;
     if (d) {
         t->width = d->width ? d->width : 1;
         t->height = d->height ? d->height : 1;
+        t->depth = d->depth ? d->depth : 1;
         t->bytes_per_row = d->bytes_per_row ? d->bytes_per_row : t->width * 4u;
         t->pixel_format = d->pixel_format;
+        t->surface_pixel_format = d->surface_pixel_format;
+        t->surface_plane = d->surface_plane;
+        t->plane_count = d->plane_count <= 4u ? d->plane_count : 4u;
+        for (uint32_t pi = 0; pi < t->plane_count; ++pi) t->planes[pi] = d->planes[pi];
         if (!t->host_pixels && d->backing_buffer && gctx) {
             VkGpuBuffer *bb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, d->backing_buffer, VMIA_GPU_OBJ_BUFFER);
             if (bb && bb->host_va && d->buffer_offset < bb->length) {
                 t->host_pixels = (uint8_t *)bb->host_va + d->buffer_offset;
+                t->host_pixels_size = bb->length - d->buffer_offset;
             }
         }
         if (!t->host_pixels && d->parent_texture && gctx) {
             VkGpuTexture *pt = (VkGpuTexture *)kernel_gpu_lookup(gctx, d->parent_texture, VMIA_GPU_OBJ_TEXTURE);
             if (pt && pt->host_pixels) {
                 t->host_pixels = pt->host_pixels;
+                t->host_pixels_size = pt->host_pixels_size;
                 if (!d->bytes_per_row && pt->bytes_per_row) t->bytes_per_row = pt->bytes_per_row;
             }
         }
@@ -2610,12 +3090,13 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         c->create_img_view && d && t->width <= 8192 && t->height <= 8192) {
         uint32_t swiz[4] = {0, 0, 0, 0};
         uint32_t vk_fmt = vk_mtl_pixel_format(d->pixel_format, &t->bpp, swiz);
-        int is_depth = (d->pixel_format == 250u || d->pixel_format == 252u ||
-                        d->pixel_format == 255u || d->pixel_format == 260u);
+        int has_stencil = (d->pixel_format == 253u || d->pixel_format == 255u || d->pixel_format == 260u);
+        int is_depth = (d->pixel_format == 250u || d->pixel_format == 252u || has_stencil);
         if (is_depth) {
             t->is_depth = 1;
+            t->has_stencil = has_stencil;
             t->bpp = 4u;
-            vk_fmt = 126u; // VK_FORMAT_D32_SFLOAT
+            vk_fmt = has_stencil ? 130u : 126u; // VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT
         }
         if (!d->bytes_per_row) t->bytes_per_row = t->width * (t->bpp ? t->bpp : 4u);
         if (d->has_swizzle) {
@@ -2634,12 +3115,17 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         }
         t->vk_format = vk_fmt;
         t->texture_type = d->texture_type;
-        t->mip_levels = (d->mipmap_level_count > 1u && d->mipmap_level_count <= 16u) ? d->mipmap_level_count : 1u;
+        uint32_t sc = d->sample_count;
+        if (sc != 2u && sc != 4u && sc != 8u) sc = 1u;
+        t->sample_count = sc;
+        t->mip_levels = (sc == 1u && d->mipmap_level_count > 1u && d->mipmap_level_count <= 16u) ? d->mipmap_level_count : 1u;
         uint32_t max_dim = t->width > t->height ? t->width : t->height;
         uint32_t max_mips = 1u;
         while ((max_dim >> max_mips) > 0u) max_mips++;
         if (t->mip_levels > max_mips) t->mip_levels = max_mips;
         uint32_t view_type = 1u; // VK_IMAGE_VIEW_TYPE_2D
+        uint32_t img_type = 1u;  // VK_IMAGE_TYPE_2D
+        uint32_t img_depth = 1u;
         VkFlags img_flags = 0u;
         if (d->texture_type == 5u && t->width == t->height) { // MTLTextureTypeCube
             t->array_layers = 6u;
@@ -2650,32 +3136,68 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             t->array_layers = arr * 6u;
             img_flags = 0x10u;
             view_type = 6u; // VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+        } else if (d->texture_type == 1u) { // MTLTextureType1DArray (backed by 2D array with height=1)
+            t->array_layers = (d->array_length > 1u && d->array_length <= 256u) ? d->array_length : 1u;
+            view_type = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
         } else if (d->texture_type == 3u) { // MTLTextureType2DArray
             t->array_layers = (d->array_length > 1u && d->array_length <= 256u) ? d->array_length : 1u;
             view_type = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        } else if (d->texture_type == 7u) { // MTLTextureType3D
+            t->array_layers = 1u;
+            img_type = 2u;  // VK_IMAGE_TYPE_3D
+            view_type = 2u; // VK_IMAGE_VIEW_TYPE_3D
+            img_flags = 0x20u; // VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+            img_depth = t->depth ? t->depth : 1u;
         } else {
             t->array_layers = 1u;
         }
+        int is_planar = vk_is_planar_mtl_format(d->pixel_format);
+        VkGpuTexture *pt_view = (d->parent_texture && gctx)
+                                    ? (VkGpuTexture *)kernel_gpu_lookup(gctx, d->parent_texture, VMIA_GPU_OBJ_TEXTURE)
+                                    : NULL;
+        if (pt_view && pt_view->img) {
+            t->img = pt_view->img;
+            t->is_view = 1;
+            t->parent_tex = pt_view;
+            t->cur_layout = pt_view->cur_layout;
+            uint32_t bl = d->base_level < pt_view->mip_levels ? d->base_level : 0u;
+            uint32_t lc = d->level_count ? d->level_count : (pt_view->mip_levels - bl);
+            if (bl + lc > pt_view->mip_levels) lc = pt_view->mip_levels - bl;
+            uint32_t bs = d->base_slice < pt_view->array_layers ? d->base_slice : 0u;
+            uint32_t sc_l = d->slice_count ? d->slice_count : (pt_view->array_layers - bs);
+            if (bs + sc_l > pt_view->array_layers) sc_l = pt_view->array_layers - bs;
+            VkImageViewCreateInfo vci = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = t->img,
+                .viewType = view_type,
+                .format = vk_fmt,
+                .components = {swiz[0], swiz[1], swiz[2], swiz[3]},
+                .subresourceRange = {has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), bl, lc ? lc : 1u, bs, sc_l ? sc_l : 1u},
+            };
+            (void)c->create_img_view(c->device, &vci, NULL, &t->view);
+        } else {
+        if (!is_depth && !is_planar) img_flags |= 0x8u; // VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
         VkImageCreateInfo ici = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .flags = img_flags,
-            .imageType = 1, // 2D
+            .imageType = img_type,
             .format = vk_fmt,
-            .extent = {t->width, t->height, 1},
+            .extent = {t->width, t->height, img_depth},
             .mipLevels = t->mip_levels,
             .arrayLayers = t->array_layers,
-            .samples = 1,
+            .samples = t->sample_count,
             .tiling = 0, // OPTIMAL
             .usage = is_depth
                          ? (0x20u /* DEPTH_STENCIL_ATTACHMENT */ | VK_IMAGE_USAGE_SAMPLED_BIT |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                         : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         : ((img_type == 2u ? 0u : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT),
+                            ((img_type == 2u || t->sample_count > 1u || is_planar) ? 0u : (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT))),
         };
         VkResult ir = c->create_img(c->device, &ici, NULL, &t->img);
         if (ir == VK_SUCCESS && t->img) {
-            t->has_storage_usage = is_depth ? 0 : 1;
+            t->has_storage_usage = (is_depth || is_planar || img_type == 2u || t->sample_count > 1u) ? 0 : 1;
         } else {
             t->img = 0;
             ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
@@ -2700,27 +3222,59 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                         .viewType = view_type,
                         .format = vk_fmt,
                         .components = {swiz[0], swiz[1], swiz[2], swiz[3]},
-                        .subresourceRange = {is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, 0, t->mip_levels, 0, t->array_layers},
+                        .subresourceRange = {has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), 0, t->mip_levels, 0, t->array_layers},
                     };
-                    VkRenderPass rp = is_depth ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
+                    VkRenderPass rp = (is_depth || t->sample_count > 1u) ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
                     if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view &&
-                        !is_depth && c->create_fb && rp && t->mip_levels == 1u && t->array_layers == 1u) {
-                        VkFramebufferCreateInfo fci = {
-                            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                            .renderPass = rp,
-                            .attachmentCount = 1,
-                            .pAttachments = &t->view,
-                            .width = t->width,
-                            .height = t->height,
-                            .layers = 1,
-                        };
-                        (void)c->create_fb(c->device, &fci, NULL, &t->fb);
+                        !is_depth && t->sample_count == 1u && c->create_fb && rp && t->array_layers == 1u) {
+                        if (t->mip_levels == 1u) {
+                            VkFramebufferCreateInfo fci = {
+                                .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                .renderPass = rp,
+                                .attachmentCount = 1,
+                                .pAttachments = &t->view,
+                                .width = t->width,
+                                .height = t->height,
+                                .layers = 1,
+                            };
+                            (void)c->create_fb(c->device, &fci, NULL, &t->fb);
+                            t->mip_views[0] = t->view;
+                            t->mip_fbs[0] = t->fb;
+                        } else {
+                            // Create single-mip ImageViews and Framebuffers so render passes can target any mip level
+                            // (e.g. QuartzCore variable_blur_downsample_frag_lpf building mip pyramids for Liquid Glass).
+                            uint32_t max_lv = t->mip_levels < 16u ? t->mip_levels : 16u;
+                            for (uint32_t lv = 0; lv < max_lv; ++lv) {
+                                VkImageViewCreateInfo mvci = vci;
+                                mvci.subresourceRange.baseMipLevel = lv;
+                                mvci.subresourceRange.levelCount = 1u;
+                                mvci.subresourceRange.baseArrayLayer = 0u;
+                                mvci.subresourceRange.layerCount = 1u;
+                                if (c->create_img_view(c->device, &mvci, NULL, &t->mip_views[lv]) == VK_SUCCESS && t->mip_views[lv]) {
+                                    uint32_t lw = t->width >> lv;
+                                    uint32_t lh = t->height >> lv;
+                                    if (!lw) lw = 1u;
+                                    if (!lh) lh = 1u;
+                                    VkFramebufferCreateInfo fci = {
+                                        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                        .renderPass = rp,
+                                        .attachmentCount = 1,
+                                        .pAttachments = &t->mip_views[lv],
+                                        .width = lw,
+                                        .height = lh,
+                                        .layers = 1,
+                                    };
+                                    (void)c->create_fb(c->device, &fci, NULL, &t->mip_fbs[lv]);
+                                }
+                            }
+                            t->fb = t->mip_fbs[0];
+                        }
                     }
                 }
             }
         }
         // Host-visible staging buffer (supports both native-bpp texture upload and framebuffer readback).
-        uint64_t rb_size = (uint64_t)t->width * (uint64_t)t->height * (uint64_t)(t->bpp ? t->bpp : 4u);
+        uint64_t rb_size = (uint64_t)t->width * (uint64_t)t->height * (uint64_t)img_depth * (uint64_t)(t->bpp ? t->bpp : 4u);
         if (t->img && c->create_buf && c->get_buf_mem_req && c->bind_buf_mem && rb_size > 0 && rb_size <= 64ull * 1024ull * 1024ull) {
             VkBufferCreateInfo bci = {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -2745,16 +3299,26 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 }
             }
         }
+        }
     }
     return t;
 }
 
 static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     switch (mtl_fmt) {
+    case 1:  return 20u;                             // MTLVertexFormatUChar2 -> R8G8_UINT
+    case 2:  return 27u;                             // MTLVertexFormatUChar3 -> R8G8B8_UINT
+    case 3:  return 41u;                             // MTLVertexFormatUChar4 -> R8G8B8A8_UINT
+    case 4:  return 21u;                             // MTLVertexFormatChar2 -> R8G8_SINT
+    case 5:  return 28u;                             // MTLVertexFormatChar3 -> R8G8B8_SINT
+    case 6:  return 42u;                             // MTLVertexFormatChar4 -> R8G8B8A8_SINT
     case 7:  return 16u;                             // MTLVertexFormatUChar2Normalized -> R8G8_UNORM
     case 9:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
     case 10: return 17u;                             // MTLVertexFormatChar2Normalized -> R8G8_SNORM
     case 12: return 38u;                             // MTLVertexFormatChar4Normalized -> R8G8B8A8_SNORM
+    case 13: return 81u;                             // MTLVertexFormatUShort2 -> R16G16_UINT
+    case 14: return 88u;                             // MTLVertexFormatUShort3 -> R16G16B16_UINT
+    case 15: return 95u;                             // MTLVertexFormatUShort4 -> R16G16B16A16_UINT
     case 16: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
     case 18: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
     case 19: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
@@ -2767,6 +3331,16 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     case 29: return VK_FORMAT_R32G32_SFLOAT;         // MTLVertexFormatFloat2
     case 30: return VK_FORMAT_R32G32B32_SFLOAT;      // MTLVertexFormatFloat3
     case 31: return VK_FORMAT_R32G32B32A32_SFLOAT;   // MTLVertexFormatFloat4
+    case 32: return 99u;                             // MTLVertexFormatInt -> R32_SINT
+    case 33: return 102u;                            // MTLVertexFormatInt2 -> R32G32_SINT
+    case 34: return 105u;                            // MTLVertexFormatInt3 -> R32G32B32_SINT
+    case 35: return 108u;                            // MTLVertexFormatInt4 -> R32G32B32A32_SINT
+    case 36: return 98u;                             // MTLVertexFormatUInt -> R32_UINT
+    case 37: return 101u;                            // MTLVertexFormatUInt2 -> R32G32_UINT
+    case 38: return 104u;                            // MTLVertexFormatUInt3 -> R32G32B32_UINT
+    case 39: return 107u;                            // MTLVertexFormatUInt4 -> R32G32B32A32_UINT
+    case 40: return 65u;                             // MTLVertexFormatInt1010102Normalized -> A2B10G10R10_SNORM_PACK32
+    case 41: return 64u;                             // MTLVertexFormatUInt1010102Normalized -> A2B10G10R10_UNORM_PACK32
     case 42: return VK_FORMAT_B8G8R8A8_UNORM;        // MTLVertexFormatUChar4Normalized_BGRA
     case 45: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
     case 49: return 70u;                             // MTLVertexFormatUShortNormalized -> R16_UNORM
@@ -2791,6 +3365,10 @@ static uint32_t vk_mtl_blend_factor(uint32_t mf) {
     case 12: return 11; // OneMinusBlendColor
     case 13: return 12; // BlendAlpha -> ConstantAlpha
     case 14: return 13; // OneMinusBlendAlpha
+    case 15: return 15; // Source1Color -> VK_BLEND_FACTOR_SRC1_COLOR
+    case 16: return 16; // OneMinusSource1Color -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
+    case 17: return 17; // Source1Alpha -> VK_BLEND_FACTOR_SRC1_ALPHA
+    case 18: return 18; // OneMinusSource1Alpha -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
     default: return 1;
     }
 }
@@ -2810,6 +3388,36 @@ static uint32_t vk_mtl_color_write_mask(uint32_t m) {
     return out;
 }
 
+static uint32_t vk_air_inline_addr(uint32_t a) {
+    switch (a & 7u) {
+    case 0u: return 3u; // clamp_to_zero -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER (transparent black)
+    case 1u: return 2u; // clamp_to_edge -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    case 2u: return 0u; // repeat -> VK_SAMPLER_ADDRESS_MODE_REPEAT
+    case 3u: return 1u; // mirrored_repeat -> VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+    default: return 2u;
+    }
+}
+
+static VkSampler vk_create_inline_sampler(VkGpuCtx *c, uint32_t bits16) {
+    if (!c || !c->device || !c->create_sampler) return c ? c->dummy_sampler : 0;
+    uint32_t mip = (bits16 >> 13) & 3u;
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = ((bits16 >> 9) & 3u) ? 1u : 0u,
+        .minFilter = ((bits16 >> 11) & 3u) ? 1u : 0u,
+        .mipmapMode = (mip == 2u) ? 1u : 0u,
+        .addressModeU = vk_air_inline_addr(bits16 & 7u),
+        .addressModeV = vk_air_inline_addr((bits16 >> 3) & 7u),
+        .addressModeW = vk_air_inline_addr((bits16 >> 6) & 7u),
+        .minLod = 0.0f,
+        .maxLod = (mip == 0u) ? 0.0f : 16.0f,
+        .borderColor = 0u, // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+    };
+    VkSampler s = 0;
+    if (c->create_sampler(c->device, &sci, NULL, &s) == VK_SUCCESS && s) return s;
+    return c->dummy_sampler;
+}
+
 static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *d) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuPipeline *pso = calloc(1, sizeof(*pso));
@@ -2821,19 +3429,101 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
         VkGpuFunction *ffn = d->fragment_function_handle
                                  ? (VkGpuFunction *)kernel_gpu_lookup(gctx, d->fragment_function_handle, VMIA_GPU_OBJ_FUNCTION)
                                  : NULL;
-        if (vfn && vfn->shader_module && ffn && ffn->shader_module) {
+        if (vfn && vfn->shader_module && ((ffn && ffn->shader_module) || d->depth_format != 0u)) {
             snprintf(pso->vname, sizeof(pso->vname), "%s", vfn->spv.entry_name);
-            snprintf(pso->fname, sizeof(pso->fname), "%s", ffn->spv.entry_name);
-            if (ffn->has_spv) {
+            snprintf(pso->fname, sizeof(pso->fname), "%s", (ffn && ffn->spv.entry_name[0]) ? ffn->spv.entry_name : "");
+            if (ffn && ffn->has_spv) {
                 for (uint32_t bi = 0; bi < ffn->spv.binding_count; ++bi) {
                     if (ffn->spv.bindings[bi].kind == AIR_RES_STORAGE_IMAGE_2D &&
                         ffn->spv.bindings[bi].metal_index < 8u) {
                         pso->fs_simg_mask |= (uint8_t)(1u << ffn->spv.bindings[bi].metal_index);
                     }
                 }
+                pso->fs_inline_smp_mask = ffn->spv.inline_sampler_mask;
+                for (uint32_t k = 0; k < 4u; ++k) {
+                    if (pso->fs_inline_smp_mask & (1u << k)) {
+                        pso->fs_inline_smps[k] = vk_create_inline_sampler(c, ffn->spv.inline_sampler_states[k]);
+                    }
+                }
             }
             pso->na = d->vertex_attr_count;
             pso->nb = d->vertex_layout_count;
+            VkShaderModule eff_fmod = ffn ? ffn->shader_module : 0;
+            if (ffn && d->linked_function_count > 0 && ffn->lib_ref && ffn->lib_ref->has_mtlb && ffn->fn_name[0] &&
+                air_llvm_available() && c->create_shader_module) {
+                AirLlvmLinkedFn lfns[16];
+                uint32_t lcnt = 0;
+                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v4-linked", 18);
+                lkey = vk_fnv1a(lkey, &ffn->lib_ref->mtlb_hash, sizeof(ffn->lib_ref->mtlb_hash));
+                lkey = vk_fnv1a(lkey, ffn->fn_name, strlen(ffn->fn_name) + 1u);
+                for (uint32_t fi = 0; fi < ffn->fc_cnt; ++fi) {
+                    lkey = vk_fnv1a(lkey, &ffn->fc_ids[fi], sizeof(ffn->fc_ids[fi]));
+                    if (ffn->fc_names && ffn->fc_names[fi])
+                        lkey = vk_fnv1a(lkey, ffn->fc_names[fi], strlen(ffn->fc_names[fi]) + 1u);
+                    lkey = vk_fnv1a(lkey, &ffn->fc_raw[fi].len, sizeof(ffn->fc_raw[fi].len));
+                    if (ffn->fc_raw[fi].len) lkey = vk_fnv1a(lkey, ffn->fc_raw[fi].bytes, ffn->fc_raw[fi].len);
+                }
+                uint32_t nl = d->linked_function_count < 16u ? d->linked_function_count : 16u;
+                for (uint32_t li = 0; li < nl; ++li) {
+                    VkGpuFunction *lf = d->linked_functions[li]
+                                            ? (VkGpuFunction *)kernel_gpu_lookup(gctx, d->linked_functions[li], VMIA_GPU_OBJ_FUNCTION)
+                                            : NULL;
+                    if (!lf || !lf->lib_ref || !lf->lib_ref->has_mtlb || !lf->fn_name[0]) continue;
+                    const AirMtlbFunction *mf = air_mtlb_find(&lf->lib_ref->mtlb, lf->fn_name);
+                    if (!mf || mf->bitcode_offset > lf->lib_ref->mtlb.slice_size ||
+                        mf->bitcode_size > lf->lib_ref->mtlb.slice_size - mf->bitcode_offset) continue;
+                    lfns[lcnt++] = (AirLlvmLinkedFn){
+                        .bc_data = lf->lib_ref->mtlb.slice + mf->bitcode_offset,
+                        .bc_size = (size_t)mf->bitcode_size,
+                        .name = mf->name,
+                    };
+                    lkey = vk_fnv1a(lkey, &lf->lib_ref->mtlb_hash, sizeof(lf->lib_ref->mtlb_hash));
+                    lkey = vk_fnv1a(lkey, mf->name, strlen(mf->name) + 1u);
+                }
+                if (lcnt > 0) {
+                    AirSpirvModule lspv;
+                    memset(&lspv, 0, sizeof(lspv));
+                    int tr_rc = vk_spv_cache_load(lkey, &lspv);
+                    int from_cache = (tr_rc == 0);
+                    if (!from_cache) {
+                        tr_rc = air_llvm_mtlb_translate_to_spirv_linked(
+                            &ffn->lib_ref->mtlb, ffn->fn_name,
+                            ffn->fc_ids, (const char *const *)ffn->fc_names, ffn->fc_raw, ffn->fc_cnt,
+                            lfns, lcnt, &lspv);
+                    }
+                    if (g_vk_trace >= 2) {
+                        fprintf(stderr, "[vk-link] fs=%s linked=%u(%s) rc=%d cache=%d words=%zu low=%u fb=%u\n",
+                                ffn->fn_name, lcnt, lfns[0].name, tr_rc, from_cache,
+                                lspv.word_count, lspv.lowered_intrinsics, lspv.fallback_intrinsics);
+                    }
+                    if (tr_rc == 0 && air_spirv_validate_basic(lspv.words, lspv.word_count) == 0) {
+                        if (!from_cache) vk_spv_cache_save(lkey, &lspv);
+                        VkShaderModuleCreateInfo smci = {
+                            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            .codeSize = lspv.word_count * sizeof(uint32_t),
+                            .pCode = lspv.words,
+                        };
+                        if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_fmod) == VK_SUCCESS && pso->owned_fmod) {
+                            eff_fmod = pso->owned_fmod;
+                            for (uint32_t bi = 0; bi < lspv.binding_count; ++bi) {
+                                if (lspv.bindings[bi].kind == AIR_RES_STORAGE_IMAGE_2D &&
+                                    lspv.bindings[bi].metal_index < 8u) {
+                                    pso->fs_simg_mask |= (uint8_t)(1u << lspv.bindings[bi].metal_index);
+                                }
+                            }
+                            if (lspv.inline_sampler_mask) {
+                                pso->fs_inline_smp_mask |= lspv.inline_sampler_mask;
+                                for (uint32_t k = 0; k < 4u; ++k) {
+                                    if ((lspv.inline_sampler_mask & (1u << k)) && !pso->fs_inline_smps[k]) {
+                                        pso->fs_inline_smps[k] = vk_create_inline_sampler(c, lspv.inline_sampler_states[k]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    air_spirv_destroy(&lspv);
+                }
+            }
             VkPipelineShaderStageCreateInfo stages[2] = {
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                  .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -2842,12 +3532,14 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                  .pSpecializationInfo = vfn->spec_info.mapEntryCount ? &vfn->spec_info : NULL},
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                 .module = ffn->shader_module,
-                 .pName = ffn->spv.entry_name[0] ? ffn->spv.entry_name : "main",
-                 .pSpecializationInfo = ffn->spec_info.mapEntryCount ? &ffn->spec_info : NULL},
+                 .module = eff_fmod,
+                 .pName = (ffn && ffn->spv.entry_name[0]) ? ffn->spv.entry_name : "main",
+                 .pSpecializationInfo = (ffn && ffn->spec_info.mapEntryCount) ? &ffn->spec_info : NULL},
             };
             VkVertexInputBindingDescription vbinds[16];
             VkVertexInputAttributeDescription vattrs[16];
+            struct { uint32_t binding; uint32_t divisor; } vdivs[16];
+            uint32_t ndiv = 0;
             uint32_t nb = d->vertex_layout_count < 16 ? d->vertex_layout_count : 16;
             uint32_t na = d->vertex_attr_count < 16 ? d->vertex_attr_count : 16;
             uint32_t used_mask = 0;
@@ -2856,11 +3548,20 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 uint32_t bi = d->vertex_layouts[i].index & 15u;
                 if (used_mask & (1u << bi)) continue;
                 used_mask |= (1u << bi);
+                uint32_t sf = d->vertex_layouts[i].step_function;
+                uint32_t sr = d->vertex_layouts[i].step_rate;
+                uint32_t eff_stride = (sf == 0u) ? 0u : d->vertex_layouts[i].stride;
+                uint32_t eff_rate = (sf == 2u) ? 1u : 0u;
                 vbinds[out_nb++] = (VkVertexInputBindingDescription){
                     .binding = bi,
-                    .stride = d->vertex_layouts[i].stride,
-                    .inputRate = (d->vertex_layouts[i].step_function == 2u) ? 1u : 0u,
+                    .stride = eff_stride,
+                    .inputRate = eff_rate,
                 };
+                if (sf == 2u && sr > 1u && ndiv < 16u) {
+                    vdivs[ndiv].binding = bi;
+                    vdivs[ndiv].divisor = sr;
+                    ndiv++;
+                }
             }
             nb = out_nb;
             for (uint32_t i = 0; i < na; ++i) {
@@ -2894,8 +3595,12 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                     vattrs[na++] = (VkVertexInputAttributeDescription){.location = 3, .binding = 0, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .offset = 64};
                 }
             }
+            struct { uint32_t sType; const void *pNext; uint32_t count; const void *pDivs; } vi_div = {
+                1000190001u, NULL, ndiv, vdivs,
+            };
             VkPipelineVertexInputStateCreateInfo vi = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .pNext = (ndiv && c->has_vtx_divisor) ? &vi_div : NULL,
                 .vertexBindingDescriptionCount = nb,
                 .pVertexBindingDescriptions = nb ? vbinds : NULL,
                 .vertexAttributeDescriptionCount = na,
@@ -2916,11 +3621,14 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             };
             VkPipelineRasterizationStateCreateInfo rs = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .depthBiasEnable = 1u,
                 .lineWidth = 1.0f,
             };
+            uint32_t pso_samples = (d->sample_count == 2u || d->sample_count == 4u || d->sample_count == 8u) ? d->sample_count : 1u;
+            pso->sample_count = pso_samples;
             VkPipelineMultisampleStateCreateInfo ms = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                .rasterizationSamples = 1,
+                .rasterizationSamples = pso_samples,
             };
             // Pitfall 8: Per-PSO BlendState from VmiaGpuRenderPipelineDesc.colors[0..3] + matching MRT RenderPass.
             VkPipelineColorBlendAttachmentState cbas[4];
@@ -2931,7 +3639,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             uint32_t dcnt = d->color_count < 4u ? d->color_count : 4u;
             for (uint32_t ci = 0; ci < dcnt; ++ci) {
                 const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
-                if (ci > 0 && ca->pixel_format == 0u) continue;
+                if (ca->pixel_format == 0u && (ci > 0 || d->depth_format != 0u)) continue;
                 pso_vk_fmts[natt] = vk_mtl_pixel_format(ca->pixel_format, NULL, NULL);
                 cbas[natt] = (VkPipelineColorBlendAttachmentState){
                     .blendEnable = ca->blending_enabled ? 1u : 0u,
@@ -2945,7 +3653,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 };
                 natt++;
             }
-            if (natt == 0u) {
+            if (natt == 0u && d->depth_format == 0u) {
                 natt = 1u;
                 cbas[0] = (VkPipelineColorBlendAttachmentState){
                     .blendEnable = 0, .srcColorBlendFactor = 1, .dstColorBlendFactor = 0,
@@ -2953,8 +3661,10 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                     .alphaBlendOp = 0, .colorWriteMask = 0xFu,
                 };
             }
-            uint32_t pso_has_depth = (d->depth_format != 0u) ? 1u : 0u;
-            VkRenderPass pso_rp = vk_get_render_pass_mrt(c, pso_vk_fmts, pso_lops, natt, pso_has_depth, 1u);
+            uint32_t pso_has_stencil = (d->stencil_format != 0u || d->depth_format == 255u || d->depth_format == 260u) ? 1u : 0u;
+            uint32_t pso_depth_fmt = pso_has_stencil ? 130u : (d->depth_format != 0u ? 126u : 0u);
+            uint32_t pso_has_depth = pso_depth_fmt ? 1u : 0u;
+            VkRenderPass pso_rp = vk_get_render_pass_mrt(c, pso_vk_fmts, pso_lops, natt, pso_depth_fmt, 1u, pso_has_stencil ? 1u : 2u, pso_samples, 0u);
             VkPipelineDepthStencilStateCreateInfo dss = {
                 .sType = 25u, // VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
                 .depthTestEnable = pso_has_depth ? 1u : 0u,
@@ -2964,24 +3674,27 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             VkPipelineColorBlendStateCreateInfo cb = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                 .attachmentCount = natt,
-                .pAttachments = cbas,
+                .pAttachments = natt ? cbas : NULL,
             };
-            static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            static const uint32_t kDynStates[4] = {
+                VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                3u /* DEPTH_BIAS */, 4u /* BLEND_CONSTANTS */,
+            };
             VkPipelineDynamicStateCreateInfo ds = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                .dynamicStateCount = 2,
+                .dynamicStateCount = 4,
                 .pDynamicStates = kDynStates,
             };
             VkGraphicsPipelineCreateInfo gpci = {
                 .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-                .stageCount = 2,
+                .stageCount = eff_fmod ? 2u : 1u,
                 .pStages = stages,
                 .pVertexInputState = &vi,
                 .pInputAssemblyState = &ia,
                 .pViewportState = &vps,
                 .pRasterizationState = &rs,
                 .pMultisampleState = &ms,
-                .pDepthStencilState = pso_has_depth ? &dss : NULL,
+                .pDepthStencilState = &dss,
                 .pColorBlendState = &cb,
                 .pDynamicState = &ds,
                 .layout = c->empty_layout,
@@ -2989,22 +3702,26 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .basePipelineIndex = -1,
             };
             pso->vmod = vfn->shader_module;
-            pso->fmod = ffn->shader_module;
+            pso->fmod = eff_fmod;
             pso->vfn_ref = vfn;
             pso->ffn_ref = ffn;
             vk_function_retain(vfn);
-            vk_function_retain(ffn);
+            if (ffn) vk_function_retain(ffn);
             pso->na = na;
             pso->nb = nb;
+            pso->ndiv = ndiv;
             memcpy(pso->vbinds, vbinds, sizeof(vbinds));
             memcpy(pso->vattrs, vattrs, sizeof(vattrs));
+            memcpy(pso->vdivs, vdivs, sizeof(vdivs));
             pso->natt = natt;
             memcpy(pso->cbas, cbas, sizeof(cbas));
             pso->rp = pso_rp ? pso_rp : c->default_rp;
+            pso->fwords = ffn ? ffn->spv.word_count : 0u;
+            pso->has_depth = pso_has_depth;
             pso->vspec_info = vfn->spec_info;
-            pso->fspec_info = ffn->spec_info;
+            if (ffn) pso->fspec_info = ffn->spec_info;
             if (g_vk_trace) {
-                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u",
+                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u (lazy)",
                         pso->vname, pso->fname, natt, na, nb);
                 for (uint32_t ci = 0; ci < dcnt; ++ci) {
                     const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
@@ -3017,15 +3734,12 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 }
                 fprintf(stderr, "\n");
             }
-            VkResult pr = c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &pso->pipeline);
-            if (pr == VK_SUCCESS && ++c->pso_created_since_save >= 8u) {
-                c->pso_created_since_save = 0;
-                vk_pipeline_cache_save(c);
-            }
-            if (pr != VK_SUCCESS && g_vk_trace) {
-                fprintf(stderr, "[vk-pso-ERR] vs=%s fs=%s res=%d\n", pso->vname, pso->fname, (int)pr);
-            }
-            pso->topo_pipes[3] = pso->pipeline;
+            // Defer VkPipeline compilation until first draw with the actual primitive topology,
+            // render pass, and depth/stencil state (avoids compiling unused PSOs and duplicate
+            // TRIANGLE_LIST + TRIANGLE_STRIP builds for 2D/CoreImage/CoreAnimation pipelines).
+            (void)gpci;
+            pso->pipeline = 0;
+            pso->topo_pipes[3] = 0;
         }
     }
     return pso;
@@ -3035,7 +3749,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     if (!pso) return 0;
     uint32_t topo = (prim_type < 5u) ? prim_type : 3u;
     if (pso->topo_pipes[topo]) return pso->topo_pipes[topo];
-    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || !pso->fmod || !pso->rp) return pso->pipeline;
+    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth) || !pso->rp) return pso->pipeline;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = pso->vmod, .pName = pso->vname[0] ? pso->vname : "main",
@@ -3044,8 +3758,12 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
          .module = pso->fmod, .pName = pso->fname[0] ? pso->fname : "main",
          .pSpecializationInfo = pso->fspec_info.mapEntryCount ? &pso->fspec_info : NULL},
     };
+    struct { uint32_t sType; const void *pNext; uint32_t count; const void *pDivs; } vi_div = {
+        1000190001u, NULL, pso->ndiv, pso->vdivs,
+    };
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .pNext = (pso->ndiv && c->has_vtx_divisor) ? &vi_div : NULL,
         .vertexBindingDescriptionCount = pso->nb, .pVertexBindingDescriptions = pso->nb ? pso->vbinds : NULL,
         .vertexAttributeDescriptionCount = pso->na, .pVertexAttributeDescriptions = pso->na ? pso->vattrs : NULL,
     };
@@ -3061,29 +3779,174 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
         .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
     };
     VkPipelineRasterizationStateCreateInfo rs = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1.0f,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthBiasEnable = 1u, .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo ms = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = 1,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+    };
+    VkPipelineDepthStencilStateCreateInfo dss = {
+        .sType = 25u,
+        .depthTestEnable = pso->has_depth ? 1u : 0u,
+        .depthWriteEnable = pso->has_depth ? 1u : 0u,
+        .depthCompareOp = 3u, // VK_COMPARE_OP_LESS_OR_EQUAL
     };
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = pso->natt ? pso->natt : 1u, .pAttachments = pso->cbas,
+        .attachmentCount = pso->natt, .pAttachments = pso->natt ? pso->cbas : NULL,
     };
-    static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    static const uint32_t kDynStates[4] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        3u /* DEPTH_BIAS */, 4u /* BLEND_CONSTANTS */,
+    };
     VkPipelineDynamicStateCreateInfo ds = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = 2, .pDynamicStates = kDynStates,
+        .dynamicStateCount = 4, .pDynamicStates = kDynStates,
     };
     VkGraphicsPipelineCreateInfo gpci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .stageCount = pso->fmod ? 2u : 1u, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
         .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
-        .pColorBlendState = &cb, .pDynamicState = &ds, .layout = c->empty_layout,
+        .pDepthStencilState = &dss,
+        .pColorBlendState = pso->natt ? &cb : NULL, .pDynamicState = &ds, .layout = c->empty_layout,
         .renderPass = pso->rp, .basePipelineIndex = -1,
     };
     (void)c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &pso->topo_pipes[topo]);
     return pso->topo_pipes[topo] ? pso->topo_pipes[topo] : pso->pipeline;
+}
+
+static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_t prim_type,
+                                   const VkGpuDepthStencil *cur_ds,
+                                   uint32_t cur_cull, uint32_t cur_front, uint32_t cur_fill,
+                                   uint32_t cur_depth_clamp,
+                                   VkRenderPass active_rp, uint32_t has_resolve) {
+    if (!pso) return 0;
+    uint32_t topo = (prim_type < 5u) ? prim_type : 3u;
+    uint32_t cull = (cur_cull < 3u) ? cur_cull : 0u;
+    uint32_t front = cur_front ? 1u : 0u;
+    uint32_t fill = cur_fill ? 1u : 0u;
+    uint32_t dclamp = (cur_depth_clamp && c && c->has_depth_clamp) ? 1u : 0u;
+    uint32_t res_bit = has_resolve ? 1u : 0u;
+    if ((!cur_ds || !pso->has_depth) && cull == 0u && front == 1u && fill == 0u && !dclamp && !res_bit) {
+        return vk_pso_for_prim(c, pso, topo);
+    }
+    VmiaGpuDepthStencilDesc def_dsd;
+    memset(&def_dsd, 0, sizeof(def_dsd));
+    def_dsd.depth_compare = 7u; // ALWAYS
+    const VmiaGpuDepthStencilDesc *dsd = (cur_ds && pso->has_depth) ? &cur_ds->desc : &def_dsd;
+    uint32_t dcmp = (dsd->depth_compare < 8u) ? dsd->depth_compare : 7u;
+    uint32_t dwrite = dsd->depth_write_enabled ? 1u : 0u;
+    uint32_t dtest = (pso->has_depth && (dcmp != 7u || dwrite)) ? 1u : 0u;
+    uint32_t stest = (pso->has_depth && (dsd->front_stencil.enabled || dsd->back_stencil.enabled)) ? 1u : 0u;
+    uint64_t key = ((uint64_t)topo) | ((uint64_t)dcmp << 4) | ((uint64_t)dwrite << 8) |
+                   ((uint64_t)dtest << 9) | ((uint64_t)stest << 10) |
+                   ((uint64_t)(dsd->front_stencil.stencil_compare & 7u) << 12) |
+                   ((uint64_t)(dsd->front_stencil.stencil_failure_op & 7u) << 15) |
+                   ((uint64_t)(dsd->front_stencil.depth_failure_op & 7u) << 18) |
+                   ((uint64_t)(dsd->front_stencil.depth_stencil_pass_op & 7u) << 21) |
+                   ((uint64_t)(dsd->front_stencil.read_mask & 0xFFu) << 24) |
+                   ((uint64_t)(dsd->front_stencil.write_mask & 0xFFu) << 32) |
+                   ((uint64_t)cull << 40) | ((uint64_t)front << 42) | ((uint64_t)fill << 43) |
+                   ((uint64_t)res_bit << 44) | ((uint64_t)dclamp << 45);
+    for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
+        if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
+    }
+    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth) || !pso->rp ||
+        pso->ds_variant_count >= 16u) {
+        return pso->pipeline;
+    }
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = pso->vmod, .pName = pso->vname[0] ? pso->vname : "main",
+         .pSpecializationInfo = pso->vspec_info.mapEntryCount ? &pso->vspec_info : NULL},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = pso->fmod, .pName = pso->fname[0] ? pso->fname : "main",
+         .pSpecializationInfo = pso->fspec_info.mapEntryCount ? &pso->fspec_info : NULL},
+    };
+    struct { uint32_t sType; const void *pNext; uint32_t count; const void *pDivs; } vi_div = {
+        1000190001u, NULL, pso->ndiv, pso->vdivs,
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .pNext = (pso->ndiv && c->has_vtx_divisor) ? &vi_div : NULL,
+        .vertexBindingDescriptionCount = pso->nb, .pVertexBindingDescriptions = pso->nb ? pso->vbinds : NULL,
+        .vertexAttributeDescriptionCount = pso->na, .pVertexAttributeDescriptions = pso->na ? pso->vattrs : NULL,
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = topo,
+        .primitiveRestartEnable = (topo == 2u || topo == 4u) ? 1u : 0u,
+    };
+    VkViewport vp = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    VkRect2D sc = {0, 0, 1, 1};
+    VkPipelineViewportStateCreateInfo vps = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+    };
+    VkPipelineRasterizationStateCreateInfo rs = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .depthClampEnable = dclamp,
+        .polygonMode = fill ? 1u : 0u, // 0=FILL, 1=LINE
+        .cullMode = cull,              // 0=NONE, 1=FRONT, 2=BACK
+        .frontFace = (front == 0u) ? 1u : 0u, // Metal CW(0)->VK_CW(1), Metal CCW(1)->VK_CCW(0)
+        .depthBiasEnable = 1u,
+        .lineWidth = 1.0f,
+    };
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+    };
+    VkPipelineDepthStencilStateCreateInfo dss = {
+        .sType = 25u,
+        .depthTestEnable = dtest,
+        .depthWriteEnable = dwrite,
+        .depthCompareOp = dcmp,
+        .stencilTestEnable = stest,
+        .front = {
+            .failOp = dsd->front_stencil.stencil_failure_op & 7u,
+            .passOp = dsd->front_stencil.depth_stencil_pass_op & 7u,
+            .depthFailOp = dsd->front_stencil.depth_failure_op & 7u,
+            .compareOp = dsd->front_stencil.stencil_compare & 7u,
+            .compareMask = dsd->front_stencil.read_mask ? dsd->front_stencil.read_mask : 0xFFu,
+            .writeMask = dsd->front_stencil.write_mask,
+            .reference = 0u,
+        },
+        .back = {
+            .failOp = dsd->back_stencil.enabled ? (dsd->back_stencil.stencil_failure_op & 7u) : (dsd->front_stencil.stencil_failure_op & 7u),
+            .passOp = dsd->back_stencil.enabled ? (dsd->back_stencil.depth_stencil_pass_op & 7u) : (dsd->front_stencil.depth_stencil_pass_op & 7u),
+            .depthFailOp = dsd->back_stencil.enabled ? (dsd->back_stencil.depth_failure_op & 7u) : (dsd->front_stencil.depth_failure_op & 7u),
+            .compareOp = dsd->back_stencil.enabled ? (dsd->back_stencil.stencil_compare & 7u) : (dsd->front_stencil.stencil_compare & 7u),
+            .compareMask = dsd->back_stencil.enabled ? dsd->back_stencil.read_mask : (dsd->front_stencil.read_mask ? dsd->front_stencil.read_mask : 0xFFu),
+            .writeMask = dsd->back_stencil.enabled ? dsd->back_stencil.write_mask : dsd->front_stencil.write_mask,
+            .reference = 0u,
+        },
+        .maxDepthBounds = 1.0f,
+    };
+    VkPipelineColorBlendStateCreateInfo cb = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = pso->natt, .pAttachments = pso->natt ? pso->cbas : NULL,
+    };
+    static const uint32_t kDynStatesDs[5] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        3u /* DEPTH_BIAS */, 4u /* BLEND_CONSTANTS */, 8u /* STENCIL_REFERENCE */,
+    };
+    VkPipelineDynamicStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = stest ? 5u : 4u, .pDynamicStates = kDynStatesDs,
+    };
+    VkGraphicsPipelineCreateInfo gpci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = pso->fmod ? 2u : 1u, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
+        .pDepthStencilState = &dss, .pColorBlendState = pso->natt ? &cb : NULL, .pDynamicState = &ds,
+        .layout = c->empty_layout, .renderPass = (res_bit && active_rp) ? active_rp : pso->rp, .basePipelineIndex = -1,
+    };
+    VkPipeline np = 0;
+    VkResult prc = c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &np);
+    if (prc == VK_SUCCESS && np) {
+        pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, np};
+        return np;
+    }
+    if (g_vk_trace) fprintf(stderr, "[vk-pso-var] create_gfx_pipelines failed rc=%d natt=%u fmod=%p rp=%p\n", (int)prc, pso->natt, (void *)(uintptr_t)pso->fmod, (void *)(uintptr_t)gpci.renderPass);
+    return pso->pipeline;
 }
 
 static void *vk_tile_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTilePipelineDesc *d,
@@ -3105,21 +3968,88 @@ static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx,
     if (c && c->device && c->create_comp_pipelines && c->empty_layout && gctx && d && d->function_handle) {
         VkGpuFunction *cfn = (VkGpuFunction *)kernel_gpu_lookup(gctx, d->function_handle, VMIA_GPU_OBJ_FUNCTION);
         if (cfn && cfn->shader_module) {
+            pso->vfn_ref = cfn;
+            vk_function_retain(cfn);
+            pso->vmod = cfn->shader_module;
+            snprintf(pso->vname, sizeof(pso->vname), "%s", cfn->spv.entry_name[0] ? cfn->spv.entry_name : "main");
+            pso->vspec_info = cfn->spec_info;
+            // Defer compute VkPipeline creation until first dispatch with the actual workgroup size.
+            pso->pipeline = 0;
+        }
+    }
+    return pso;
+}
+
+static VkPipeline vk_compute_pso_for_wg(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_t tx, uint32_t ty, uint32_t tz) {
+    if (!pso) return 0;
+    if (!tx) tx = 8u;
+    if (!ty) ty = 8u;
+    if (!tz) tz = 1u;
+    if (tx == 8u && ty == 8u && tz == 1u) {
+        if (!pso->pipeline && c && c->device && c->create_comp_pipelines && c->empty_layout && pso->vmod) {
             VkComputePipelineCreateInfo cpci = {
                 .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 .stage = {
                     .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                     .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                    .module = cfn->shader_module,
-                    .pName = cfn->spv.entry_name[0] ? cfn->spv.entry_name : "main",
+                    .module = pso->vmod,
+                    .pName = pso->vname[0] ? pso->vname : "main",
+                    .pSpecializationInfo = pso->vspec_info.mapEntryCount ? &pso->vspec_info : NULL,
                 },
                 .layout = c->empty_layout,
                 .basePipelineIndex = -1,
             };
             (void)c->create_comp_pipelines(c->device, c->pipeline_cache, 1, &cpci, NULL, &pso->pipeline);
         }
+        return pso->pipeline;
     }
-    return pso;
+    uint64_t key = ((uint64_t)(tx & 0xFFFFu)) | ((uint64_t)(ty & 0xFFFFu) << 16) | ((uint64_t)(tz & 0xFFFFu) << 32);
+    for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
+        if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
+    }
+    if (!c || !c->device || !c->create_comp_pipelines || !pso->vmod || pso->ds_variant_count >= 16u) {
+        return pso->pipeline;
+    }
+    uint32_t base_cnt = pso->vspec_info.mapEntryCount;
+    size_t base_sz = pso->vspec_info.dataSize;
+    VkSpecializationMapEntry entries[132];
+    uint8_t sdata[1024];
+    if (base_cnt > 128u || base_sz + 12u > sizeof(sdata)) return pso->pipeline;
+    if (base_cnt && pso->vspec_info.pMapEntries) {
+        memcpy(entries, pso->vspec_info.pMapEntries, base_cnt * sizeof(VkSpecializationMapEntry));
+    }
+    if (base_sz && pso->vspec_info.pData) {
+        memcpy(sdata, pso->vspec_info.pData, base_sz);
+    }
+    uint32_t wg[3] = {tx, ty, tz};
+    memcpy(sdata + base_sz, wg, 12u);
+    entries[base_cnt + 0] = (VkSpecializationMapEntry){0x20000u, (uint32_t)(base_sz + 0u), 4u};
+    entries[base_cnt + 1] = (VkSpecializationMapEntry){0x20001u, (uint32_t)(base_sz + 4u), 4u};
+    entries[base_cnt + 2] = (VkSpecializationMapEntry){0x20002u, (uint32_t)(base_sz + 8u), 4u};
+    VkSpecializationInfo si = {
+        .mapEntryCount = base_cnt + 3u,
+        .pMapEntries = entries,
+        .dataSize = base_sz + 12u,
+        .pData = sdata,
+    };
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = pso->vmod,
+            .pName = pso->vname[0] ? pso->vname : "main",
+            .pSpecializationInfo = &si,
+        },
+        .layout = c->empty_layout,
+        .basePipelineIndex = -1,
+    };
+    VkPipeline np = 0;
+    if (c->create_comp_pipelines(c->device, c->pipeline_cache, 1, &cpci, NULL, &np) == VK_SUCCESS && np) {
+        pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, np};
+        return np;
+    }
+    return pso->pipeline;
 }
 
 static void vk_pipeline_get_info(void *ctx, uint32_t kind, void *pso, VmiaGpuPipelineInfo *info) {
@@ -3146,10 +4076,12 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = d->mag_filter ? 1u : 0u,
             .minFilter = d->min_filter ? 1u : 0u,
+            .mipmapMode = (d->mip_filter == 2u) ? 1u : 0u,
             .addressModeU = vk_mtl_address_mode(d->s_address),
             .addressModeV = vk_mtl_address_mode(d->t_address),
             .addressModeW = vk_mtl_address_mode(d->r_address),
-            .maxLod = 16.0f,
+            .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
+            .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
         };
         s->normalized_coords = (int)d->normalized_coords;
         (void)c->create_sampler(c->device, &sci, NULL, &s->sampler);
@@ -3159,7 +4091,12 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
 
 static void *vk_depth_stencil_create(void *ctx, const VmiaGpuDepthStencilDesc *d) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.depth_stencil_create(c ? c->soft_ctx : NULL, d);
+    VkGpuDepthStencil *ds = calloc(1, sizeof(*ds));
+    if (!ds) return NULL;
+    if (d) ds->desc = *d;
+    else ds->desc.depth_compare = 7u; // Always
+    ds->soft_ds = kernel_gpu_soft_backend.depth_stencil_create(c ? c->soft_ctx : NULL, d);
+    return ds;
 }
 
 static void *vk_fence_create(void *ctx) {
@@ -3199,19 +4136,284 @@ static void *vk_icb_create(void *ctx, const VmiaGpuIcbDesc *d) {
 
 static void vk_ctx_lock(VkGpuCtx *c) {
     if (!c) return;
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_lock(&c->submit_mu);
+        return;
+    }
+#endif
     while (atomic_exchange_explicit(&c->submit_lock, 1, memory_order_acquire) != 0) {}
 }
 
 static void vk_ctx_unlock(VkGpuCtx *c) {
     if (!c) return;
+#ifndef _WIN32
+    if (c->submit_mu_ready) {
+        (void)pthread_mutex_unlock(&c->submit_mu);
+        return;
+    }
+#endif
     atomic_store_explicit(&c->submit_lock, 0, memory_order_release);
 }
 
-static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, const VkGpuBuffer *b) {
-    if (!c || !b || !b->mem || !b->host_va || b->length == 0 || !c->map_mem || !c->unmap_mem) return;
+#ifndef _WIN32
+static void vk_readback_rts(VkGpuCtx *c, void *const *rts, uint32_t n) {
+    for (uint32_t ri = 0; ri < n && c->map_mem && c->unmap_mem; ++ri) {
+        VkGpuTexture *rbt = (VkGpuTexture *)rts[ri];
+        if (!rbt || !rbt->readback_mem || !rbt->host_pixels) continue;
+        void *mapped = NULL;
+        uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
+        uint64_t rb_size = (uint64_t)rbt->width * (uint64_t)rbt->height * (uint64_t)bpp;
+        if (c->map_mem(c->device, rbt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
+            const uint8_t *src = (const uint8_t *)mapped;
+            uint32_t row_bytes = rbt->width * bpp;
+            uint32_t copy_bytes = (rbt->bytes_per_row && rbt->bytes_per_row < row_bytes)
+                                      ? rbt->bytes_per_row : row_bytes;
+            for (uint32_t y = 0; y < rbt->height; ++y) {
+                uint64_t dst_off = (uint64_t)y * rbt->bytes_per_row;
+                if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
+                memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
+            }
+            c->unmap_mem(c->device, rbt->readback_mem);
+        }
+    }
+}
+
+static void *vk_async_worker(void *arg) {
+    VkGpuCtx *c = (VkGpuCtx *)arg;
+    for (;;) {
+        (void)pthread_mutex_lock(&c->async_mu);
+        while (!c->async_busy && !c->async_stop) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+        if (c->async_stop && !c->async_busy) {
+            (void)pthread_mutex_unlock(&c->async_mu);
+            break;
+        }
+        VkCommandBuffer cb = c->async_cb;
+        void *rts[8];
+        uint32_t rn = c->async_rb_n;
+        if (rn > 8u) rn = 8u;
+        if (rn) memcpy(rts, c->async_rb_rts, (size_t)rn * sizeof(void *));
+        uint64_t fval = c->async_pending_fence;
+        (void)pthread_mutex_unlock(&c->async_mu);
+
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+        };
+        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            (void)c->queue_wait_idle(c->queue);
+            vk_readback_rts(c, rts, rn);
+        }
+
+        (void)pthread_mutex_lock(&c->async_mu);
+        if (fval > c->async_done_fence) c->async_done_fence = fval;
+        c->async_busy = 0;
+        (void)pthread_cond_broadcast(&c->async_cv);
+        (void)pthread_mutex_unlock(&c->async_mu);
+    }
+    return NULL;
+}
+
+static void vk_async_drain(VkGpuCtx *c) {
+    if (!c || !c->async_ready) return;
+    (void)pthread_mutex_lock(&c->async_mu);
+    while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+    VkCommandBuffer cb = c->async_cb;
+    VkFramebuffer *fbs = c->async_tmp_fbs;
+    uint32_t fbc = c->async_tmp_fb_count;
+    VkImageView *views = c->async_tmp_views;
+    uint32_t viewc = c->async_tmp_view_count;
+    c->async_cb = NULL;
+    c->async_tmp_fbs = NULL;
+    c->async_tmp_fb_count = 0;
+    c->async_tmp_views = NULL;
+    c->async_tmp_view_count = 0;
+    c->async_rb_n = 0;
+    uint32_t rc = c->retired_count;
+    void *ret_copy = NULL;
+    if (rc) {
+        ret_copy = c->retired;
+        c->retired = NULL;
+        c->retired_count = 0;
+        c->retired_cap = 0;
+    }
+    (void)pthread_mutex_unlock(&c->async_mu);
+
+    if (cb && c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+    if (fbs) {
+        if (c->destroy_fb) {
+            for (uint32_t fi = 0; fi < fbc; ++fi) c->destroy_fb(c->device, fbs[fi], NULL);
+        }
+        free(fbs);
+    }
+    if (views) {
+        if (c->destroy_img_view) {
+            for (uint32_t vi = 0; vi < viewc; ++vi) c->destroy_img_view(c->device, views[vi], NULL);
+        }
+        free(views);
+    }
+    if (ret_copy) {
+        struct { uint32_t kind; void *obj; } *arr = ret_copy;
+        for (uint32_t i = 0; i < rc; ++i) vk_object_destroy_now(c, arr[i].kind, arr[i].obj);
+        free(ret_copy);
+    }
+}
+
+static void vk_async_shutdown(VkGpuCtx *c) {
+    if (!c || !c->async_ready) return;
+    vk_async_drain(c);
+    if (c->async_ready == 2) {
+        (void)pthread_mutex_lock(&c->async_mu);
+        c->async_stop = 1;
+        (void)pthread_cond_broadcast(&c->async_cv);
+        (void)pthread_mutex_unlock(&c->async_mu);
+        (void)pthread_join(c->async_thread, NULL);
+    }
+    (void)pthread_cond_destroy(&c->async_cv);
+    (void)pthread_mutex_destroy(&c->async_mu);
+    c->async_ready = 0;
+}
+
+static void vk_record_pending_uploads(VkGpuCtx *c, VkCommandBuffer cb) {
+    if (!c || !cb || !c->pending_upload_count || !c->cmd_barrier || !c->cmd_copy_buf_to_img) return;
+    for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+        VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+        if (!t || !t->img || !t->readback_buf) continue;
+        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &c->pending_uploads[i].bic);
+        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        t->rt_initialized = 1;
+        t->upload_pending = 0;
+    }
+    c->pending_upload_count = 0;
+}
+
+static void vk_flush_pending_uploads(VkGpuCtx *c) {
+    if (!c || !c->pending_upload_count) return;
+    vk_async_drain(c);
+    if (!c->device || !c->queue || !c->cmd_pool || !c->alloc_cmd_bufs || !c->begin_cmd || !c->end_cmd ||
+        !c->cmd_barrier || !c->cmd_copy_buf_to_img || !c->queue_submit || !c->queue_wait_idle) {
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+            if (t) t->upload_pending = 0;
+        }
+        c->pending_upload_count = 0;
+        return;
+    }
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->cmd_pool,
+        .commandBufferCount = 1,
+    };
+    if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = 0x1,
+        };
+        (void)c->begin_cmd(cb, &bi);
+        vk_record_pending_uploads(c, cb);
+        (void)c->end_cmd(cb);
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+        };
+        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            (void)c->queue_wait_idle(c->queue);
+        }
+        if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+    } else {
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
+            if (t) t->upload_pending = 0;
+        }
+        c->pending_upload_count = 0;
+    }
+}
+
+static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
+    VkGpuCtx *c = (VkGpuCtx *)ctx;
+    if (!backend_obj) return;
+    if (c && kind == VMIA_GPU_OBJ_TEXTURE && ((VkGpuTexture *)backend_obj)->upload_pending) {
+        vk_ctx_lock(c);
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            if (c->pending_uploads[i].tex != backend_obj) {
+                c->pending_uploads[w++] = c->pending_uploads[i];
+            }
+        }
+        c->pending_upload_count = w;
+        ((VkGpuTexture *)backend_obj)->upload_pending = 0;
+        vk_ctx_unlock(c);
+    }
+    if (c && c->async_ready) {
+        (void)pthread_mutex_lock(&c->async_mu);
+        if (c->async_busy) {
+            // Textures and buffers borrow guest VAs (host_pixels / host_va) that the guest may
+            // munmap immediately after destroy returns. Wait for any in-flight async readback to
+            // finish before returning so vk_readback_rts never writes to unmapped guest memory.
+            if (kind == VMIA_GPU_OBJ_TEXTURE || kind == VMIA_GPU_OBJ_BUFFER) {
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+            } else {
+                if (c->retired_count == c->retired_cap) {
+                    uint32_t ncap = c->retired_cap ? c->retired_cap * 2u : 32u;
+                    void *nr = realloc(c->retired, (size_t)ncap * sizeof(*c->retired));
+                    if (nr) {
+                        c->retired = nr;
+                        c->retired_cap = ncap;
+                    }
+                }
+                if (c->retired_count < c->retired_cap) {
+                    c->retired[c->retired_count].kind = kind;
+                    c->retired[c->retired_count].obj = backend_obj;
+                    c->retired_count++;
+                    (void)pthread_mutex_unlock(&c->async_mu);
+                    return;
+                }
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+            }
+        }
+        (void)pthread_mutex_unlock(&c->async_mu);
+    }
+    vk_object_destroy_now(ctx, kind, backend_obj);
+}
+#else
+static void vk_async_drain(VkGpuCtx *c) { (void)c; }
+static void vk_async_shutdown(VkGpuCtx *c) { (void)c; }
+static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
+    vk_object_destroy_now(ctx, kind, backend_obj);
+}
+#endif
+
+static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, VkGpuBuffer *b) {
+    if (!c || !b || !b->mem || !b->host_va || b->length == 0) return;
+    if (c->submit_seq && b->last_sync_seq == c->submit_seq) return;
+    b->last_sync_seq = c->submit_seq;
+    if (b->mapped) {
+        memcpy(b->mapped, b->host_va, (size_t)b->length);
+        return;
+    }
+    if (!c->map_mem || !c->unmap_mem) return;
     void *mapped = NULL;
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(mapped, b->host_va, (size_t)b->length);
+        c->unmap_mem(c->device, b->mem);
+    }
+}
+
+static void vk_sync_buffer_dev_to_host(const VkGpuCtx *c, const VkGpuBuffer *b) {
+    if (!c || !b || !b->mem || !b->host_va || b->length == 0) return;
+    if (b->mapped) {
+        memcpy(b->host_va, b->mapped, (size_t)b->length);
+        return;
+    }
+    if (!c->map_mem || !c->unmap_mem) return;
+    void *mapped = NULL;
+    if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
+        memcpy(b->host_va, mapped, (size_t)b->length);
         c->unmap_mem(c->device, b->mem);
     }
 }
@@ -3311,6 +4513,138 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
     c->cmd_bind_desc_sets(cb, bind_point, c->empty_layout, set, 1, &ds, 0, NULL);
 }
 
+static inline uint8_t vk_clamp_u8(int32_t v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (uint8_t)v;
+}
+
+static void vk_convert_planar_ycbcr_to_bgra8(const VkGpuTexture *tex, uint8_t *dst_bgra) {
+    uint32_t w = tex->width;
+    uint32_t h = tex->height;
+    const VmiaGpuSurfacePlane *p0 = &tex->planes[0];
+    const VmiaGpuSurfacePlane *p1 = &tex->planes[1];
+    // Detect 10/16-bit bi-planar YCbCr ('x420', 'xf20', 'x422', 'xf22', 'x444', 'xf44', 'p420', or bpe >= 2)
+    uint32_t pf = tex->surface_pixel_format;
+    int is_16bit = (p0->bytes_per_element >= 2u ||
+                    pf == 0x78343230u || pf == 0x78663230u ||
+                    pf == 0x78343232u || pf == 0x78663232u ||
+                    pf == 0x78343434u || pf == 0x78663434u ||
+                    pf == 0x70343230u);
+    uint32_t bpr0 = p0->bytes_per_row ? p0->bytes_per_row : (w * (is_16bit ? 2u : 1u));
+    uint32_t bpr1 = p1->bytes_per_row ? p1->bytes_per_row : (w * (is_16bit ? 4u : 2u));
+    uint64_t off0 = p0->offset;
+    uint64_t off1 = p1->offset;
+    uint32_t cw = p1->width ? p1->width : w;
+    uint32_t ch = p1->height ? p1->height : h;
+    uint32_t x_shift = (cw > 0u && cw * 2u <= w + 1u) ? 1u : 0u;
+    uint32_t y_shift = (ch > 0u && ch * 2u <= h + 1u) ? 1u : 0u;
+    // Detect video-range ('420v', '444v', '2vuy', 'x420', 'x422', 'x444') vs full-range ('444f', '420f', 'xf20', etc.)
+    int video_range = (pf == 0x34323076u || pf == 0x34343476u || pf == 0x32767579u ||
+                       pf == 0x78343230u || pf == 0x78343232u || pf == 0x78343434u);
+    uint64_t max_sz = tex->host_pixels_size;
+    uint64_t y_row_bytes = (uint64_t)w * (is_16bit ? 2u : 1u);
+    uint64_t c_row_bytes = (uint64_t)cw * (is_16bit ? 4u : 2u);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint64_t y_row = off0 + (uint64_t)y * bpr0;
+        uint32_t cy = y >> y_shift;
+        if (cy >= ch) cy = ch - 1u;
+        uint64_t c_row = off1 + (uint64_t)cy * bpr1;
+        uint8_t *out = dst_bgra + (uint64_t)y * (uint64_t)w * 4u;
+        int y_ok = (!max_sz || y_row + y_row_bytes <= max_sz);
+        int c_ok = (!max_sz || c_row + c_row_bytes <= max_sz);
+        if (!y_ok) {
+            memset(out, 0, (size_t)w * 4u);
+            continue;
+        }
+        const uint8_t *yp = tex->host_pixels + y_row;
+        const uint8_t *cp = c_ok ? (tex->host_pixels + c_row) : NULL;
+        for (uint32_t x = 0; x < w; ++x) {
+            int32_t Y;
+            int32_t Cb = 128, Cr = 128;
+            if (is_16bit) {
+                uint16_t y16;
+                memcpy(&y16, yp + (size_t)x * 2u, 2);
+                Y = (int32_t)(y16 >> 8);
+                if (cp) {
+                    uint32_t cx = x >> x_shift;
+                    if (cx >= cw) cx = cw - 1u;
+                    uint16_t cb16, cr16;
+                    memcpy(&cb16, cp + (size_t)cx * 4u, 2);
+                    memcpy(&cr16, cp + (size_t)cx * 4u + 2u, 2);
+                    Cb = (int32_t)(cb16 >> 8);
+                    Cr = (int32_t)(cr16 >> 8);
+                }
+            } else {
+                Y = (int32_t)yp[x];
+                if (cp) {
+                    uint32_t cx = x >> x_shift;
+                    if (cx >= cw) cx = cw - 1u;
+                    Cb = (int32_t)cp[cx * 2u];
+                    Cr = (int32_t)cp[cx * 2u + 1u];
+                }
+            }
+            int32_t cb = Cb - 128;
+            int32_t cr = Cr - 128;
+            int32_t r, g, b;
+            if (video_range) {
+                // BT.709 video range: Y in [16..235], Cb/Cr in [16..240]
+                int32_t yv = 76309 * (Y - 16);
+                r = (yv + 117489 * cr + 32768) >> 16;
+                g = (yv - 13975 * cb - 34925 * cr + 32768) >> 16;
+                b = (yv + 138438 * cb + 32768) >> 16;
+            } else {
+                // BT.709 full range: Y, Cb, Cr in [0..255]
+                int32_t yv = Y << 16;
+                r = (yv + 103206 * cr + 32768) >> 16;
+                g = (yv - 12277 * cb - 30679 * cr + 32768) >> 16;
+                b = (yv + 121608 * cb + 32768) >> 16;
+            }
+            out[x * 4u + 0u] = vk_clamp_u8(b);
+            out[x * 4u + 1u] = vk_clamp_u8(g);
+            out[x * 4u + 2u] = vk_clamp_u8(r);
+            out[x * 4u + 3u] = 255u;
+        }
+    }
+}
+
+static int vk_upload_single_iosurface_tex(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuTexture *tex,
+                                          uint32_t target_layout) {
+    if (!c || !cb || !tex || !tex->img || !tex->host_pixels || !tex->readback_buf || !tex->readback_mem ||
+        !tex->width || !tex->height || !c->map_mem || !c->unmap_mem || !c->cmd_barrier || !c->cmd_copy_buf_to_img) {
+        return 0;
+    }
+    uint32_t bpp = tex->bpp ? tex->bpp : 4u;
+    uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
+    void *mapped = NULL;
+    if (c->map_mem(c->device, tex->readback_mem, 0, up_bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
+        return 0;
+    }
+    if (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u) {
+        vk_convert_planar_ycbcr_to_bgra8(tex, (uint8_t *)mapped);
+    } else {
+        uint32_t dst_stride = tex->width * bpp;
+        uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
+        uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
+        for (uint32_t y = 0; y < tex->height; ++y) {
+            uint64_t src_off = (uint64_t)y * src_stride;
+            if (tex->host_pixels_size && src_off + copy_w > tex->host_pixels_size) break;
+            memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
+                   tex->host_pixels + src_off, copy_w);
+        }
+    }
+    c->unmap_mem(c->device, tex->readback_mem);
+    vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy bic = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {tex->width, tex->height, 1},
+    };
+    c->cmd_copy_buf_to_img(cb, tex->readback_buf, tex->img,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    vk_transition_image(c, cb, tex, target_layout);
+    return 1;
+}
+
 static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuContext *gctx, VkCommandBuffer cb,
                                              const void *cmd, size_t len, const VkGpuTexture *skip_rt) {
     if (!c || !gctx || !cb || !cmd || !c->map_mem || !c->unmap_mem || !c->cmd_barrier || !c->cmd_copy_buf_to_img)
@@ -3373,36 +4707,20 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
                         if (general_handles[gi] == bs.handle) { want_general = 1; break; }
                     }
                     uint32_t target_layout = want_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    if (want_general) tex->rt_initialized = 1;
                     if (!tex->rt_initialized && tex->host_pixels && tex->readback_buf && tex->readback_mem &&
                         tex->width > 0 && tex->height > 0) {
-                        uint32_t bpp = tex->bpp ? tex->bpp : 4u;
-                        uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
-                        void *mapped = NULL;
-                        if (c->map_mem(c->device, tex->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
-                            uint32_t dst_stride = tex->width * bpp;
-                            uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
-                            uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
-                            for (uint32_t y = 0; y < tex->height; ++y) {
-                                memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
-                                       tex->host_pixels + (uint64_t)y * src_stride, copy_w);
-                            }
-                            c->unmap_mem(c->device, tex->readback_mem);
-                            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                            VkBufferImageCopy bic = {
-                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .imageExtent = {tex->width, tex->height, 1},
-                            };
-                            c->cmd_copy_buf_to_img(cb, tex->readback_buf, tex->img,
-                                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                            vk_transition_image(c, cb, tex, target_layout);
+                        if (vk_upload_single_iosurface_tex(c, cb, tex, target_layout)) {
+                            if (want_general) tex->rt_initialized = 1;
                             if (g_vk_trace >= 3) {
-                                fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u\n",
-                                        bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp);
+                                uint32_t bpp = tex->bpp ? tex->bpp : 4u;
+                                fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u planes=%u\n",
+                                        bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp,
+                                        tex->plane_count);
                                 fflush(stderr);
                             }
                             if (g_vk_trace >= 2 && tex->width == 256 && tex->height == 1) {
                                 const uint16_t *h = (const uint16_t *)tex->host_pixels;
+                                uint32_t bpp = tex->bpp ? tex->bpp : 4u;
                                 fprintf(stderr, "[vk-ios-256x1] handle=%u fmt=%u bpp=%u h[0..7]=%04x %04x %04x %04x | %04x %04x %04x %04x h[512..515]=%04x %04x %04x %04x\n",
                                         bs.handle, tex->pixel_format, bpp,
                                         h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
@@ -3410,10 +4728,13 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
                             }
                             synced_handles[synced_n++] = bs.handle;
                         }
-                    } else if (tex->cur_layout != target_layout) {
-                        // Pitfall 6: Offscreen RT or storage image -> transition to required layout.
-                        vk_transition_image(c, cb, tex, target_layout);
-                        synced_handles[synced_n++] = bs.handle;
+                    } else {
+                        if (want_general) tex->rt_initialized = 1;
+                        if (tex->cur_layout != target_layout) {
+                            // Pitfall 6: Offscreen RT or storage image -> transition to required layout.
+                            vk_transition_image(c, cb, tex, target_layout);
+                            synced_handles[synced_n++] = bs.handle;
+                        }
                     }
                 }
             }
@@ -3427,19 +4748,35 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     int vk_rendered = 0;
     vk_ctx_lock(c);
+    vk_async_drain(c);
+    if (c) ++c->submit_seq;
     // Execute bound real Vulkan Graphics RenderPasses & Compute dispatches on the host VkQueue.
     if (c && c->device && c->queue && c->cmd_pool && c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd &&
         c->cmd_bind_pipeline && c->queue_submit && c->queue_wait_idle && cmd && len >= sizeof(VmiaGpuCmdHeader)) {
         const uint8_t *p = (const uint8_t *)cmd;
         const uint8_t *end = p + len;
         VkPipeline cur_comp = 0;
+        VkGpuPipeline *cur_comp_pso = NULL;
         VkPipeline cur_gfx = 0;
         VkGpuPipeline *cur_pso = NULL;
+        VkGpuDepthStencil *cur_ds = NULL;
+        uint32_t cur_cull = 0u, cur_front = 0u, cur_fill = 0u, cur_depth_clamp = 0u;
+        uint32_t cur_stencil_front = 0u, cur_stencil_back = 0u;
+        VkGpuBuffer *cur_vis_buf = NULL;
+        struct { uint32_t qidx; uint32_t mode; uint64_t offset; } occ_recs[256];
+        uint32_t occ_count = 0;
+        int occ_active = 0;
+        uint32_t occ_cur_qidx = 0;
+        struct { VkGpuBuffer *buf; uint64_t offset; } occ_bool_fixups[256];
+        uint32_t occ_bool_fixup_n = 0;
+        VkGpuBuffer *blit_out_bufs[16] = {0};
+        uint32_t blit_out_n = 0;
         VkGpuBuffer *cur_vbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_fbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_cbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuTexture *cur_comp_texs[VMIA_VK_MAX_STORAGE_IMAGES] = {0};
         VkGpuTexture *cur_rt = NULL;
+    VkGpuTexture *cur_dt = NULL;
         VkGpuTexture *cur_resolve_rt = NULL;
         VkGpuTexture *readback_rts[8] = {0};
         uint32_t readback_rt_n = 0;
@@ -3450,8 +4787,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkFramebuffer *tmp_fbs = NULL;
         uint32_t tmp_fb_count = 0;
         uint32_t tmp_fb_cap = 0;
+        VkImageView *tmp_views = NULL;
+        uint32_t tmp_view_count = 0;
+        uint32_t tmp_view_cap = 0;
+        VkRenderPass cur_rp = 0;
+        uint32_t cur_rp_has_resolve = 0;
         int in_rp = 0;
         uint32_t rp_draw_count = 0;
+        int rp_mega_scaled = 0;
+        uint32_t rp_mega_w = 0, rp_mega_h = 0;
         int desc_dirty[VMIA_VK_SET_COUNT] = {1, 1, 1};
         uint32_t ds_cursor[VMIA_VK_SET_COUNT] = {0, 0, 0};
         uint32_t inline_page_idx = 0;
@@ -3479,6 +4823,21 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stage_smps[s][i] = (VkDescriptorImageInfo){c->dummy_sampler, 0, 0};
         }
         VkCommandBuffer cb = NULL;
+        if (c->pending_upload_count > 0 && c->cmd_barrier && c->cmd_copy_buf_to_img) {
+            VkCommandBufferAllocateInfo cbai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = c->cmd_pool,
+                .commandBufferCount = 1,
+            };
+            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = 0x1,
+                };
+                (void)c->begin_cmd(cb, &bi);
+                vk_record_pending_uploads(c, cb);
+            }
+        }
 
         while (p + sizeof(VmiaGpuCmdHeader) <= end) {
             VmiaGpuCmdHeader hdr;
@@ -3489,41 +4848,132 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 c->cmd_begin_rp && c->default_rp) {
                 VmiaGpuCmdBeginRenderPass rp;
                 memcpy(&rp, p, sizeof(rp));
-                if (rp.color_count > 0 && rp.colors[0].texture) {
+                if ((rp.color_count > 0 && rp.colors[0].texture) || rp.depth_texture || rp.stencil_texture) {
                     VkGpuTexture *rts[4] = {0};
+                    VkGpuTexture *res_rts[4] = {0};
                     uint32_t rp_fmts[4] = {0}, rp_lops[4] = {0};
-                    VkClearValue cvs[5];
-                    VkImageView views[5];
+                    VkClearValue cvs[9];
+                    VkImageView views[9];
                     uint32_t natt = 0;
                     uint32_t rcnt = rp.color_count < 4u ? rp.color_count : 4u;
+                    uint32_t rp_lvs[4] = {0};
+                    uint32_t resolve_mask = 0u;
+                    int has_slice_view = 0;
                     for (uint32_t ci = 0; ci < rcnt; ++ci) {
                         if (!rp.colors[ci].texture) continue;
                         VkGpuTexture *t = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].texture, VMIA_GPU_OBJ_TEXTURE);
                         if (!t || !t->view) continue;
-                        if (natt > 0 && (t->width != rts[0]->width || t->height != rts[0]->height)) continue;
+                        uint32_t lv = rp.colors[ci].level;
+                        uint32_t sl = (t->texture_type == 7u) ? rp.colors[ci].depth_plane : rp.colors[ci].slice;
+                        uint32_t tw = t->width >> lv; if (!tw) tw = 1u;
+                        uint32_t th = t->height >> lv; if (!th) th = 1u;
+                        uint32_t r0w = natt ? (rts[0]->width >> rp_lvs[0]) : tw; if (!r0w) r0w = 1u;
+                        uint32_t r0h = natt ? (rts[0]->height >> rp_lvs[0]) : th; if (!r0h) r0h = 1u;
+                        if (natt > 0 && (tw != r0w || th != r0h)) continue;
+                        VkImageView av = (t->mip_levels > 1u && lv < 16u && t->mip_views[lv]) ? t->mip_views[lv] : t->view;
+                        if ((t->array_layers > 1u || t->texture_type == 7u || sl > 0u) && c->create_img_view) {
+                            VkImageViewCreateInfo svci = {
+                                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = t->img,
+                                .viewType = 1u, // VK_IMAGE_VIEW_TYPE_2D
+                                .format = t->vk_format ? t->vk_format : VK_FORMAT_B8G8R8A8_UNORM,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1u, sl, 1u},
+                            };
+                            VkImageView sv = 0;
+                            if (c->create_img_view(c->device, &svci, NULL, &sv) == VK_SUCCESS && sv) {
+                                av = sv;
+                                has_slice_view = 1;
+                                if (tmp_view_count == tmp_view_cap) {
+                                    uint32_t ncap = tmp_view_cap ? tmp_view_cap * 2u : 32u;
+                                    VkImageView *nv = realloc(tmp_views, (size_t)ncap * sizeof(*nv));
+                                    if (nv) { tmp_views = nv; tmp_view_cap = ncap; }
+                                }
+                                if (tmp_view_count < tmp_view_cap) tmp_views[tmp_view_count++] = sv;
+                            }
+                        }
+                        if (t->sample_count > 1u && rp.colors[ci].resolve_texture) {
+                            VkGpuTexture *rtgt = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].resolve_texture, VMIA_GPU_OBJ_TEXTURE);
+                            if (rtgt && rtgt->view && rtgt->sample_count == 1u && rtgt->width == tw && rtgt->height == th) {
+                                res_rts[natt] = rtgt;
+                                resolve_mask |= (1u << natt);
+                            }
+                        }
                         rts[natt] = t;
-                        views[natt] = t->view;
+                        rp_lvs[natt] = lv;
+                        views[natt] = av;
                         rp_fmts[natt] = t->vk_format ? t->vk_format : VK_FORMAT_B8G8R8A8_UNORM;
+                        int is_clear = (rp.colors[ci].load_action == 2u);
                         int use_load = (rp.colors[ci].load_action == 1u && t->rt_initialized);
                         rp_lops[natt] = use_load ? 0u : 1u;
-                        cvs[natt] = (VkClearValue){.float32 = {
-                            (float)rp.colors[ci].clear_r, (float)rp.colors[ci].clear_g,
-                            (float)rp.colors[ci].clear_b, (float)rp.colors[ci].clear_a,
-                        }};
+                        // When load_action is DontCare(0) or Load(1) on a fresh texture, clearColor is unused
+                        // (defaults to Metal's (0,0,0,1) opaque black); clear to transparent (0,0,0,0) instead!
+                        cvs[natt] = is_clear
+                            ? (VkClearValue){.float32 = {
+                                  (float)rp.colors[ci].clear_r, (float)rp.colors[ci].clear_g,
+                                  (float)rp.colors[ci].clear_b, (float)rp.colors[ci].clear_a,
+                              }}
+                            : (VkClearValue){.float32 = {0.0f, 0.0f, 0.0f, 0.0f}};
                         natt++;
                     }
                     VkGpuTexture *rt = natt ? rts[0] : NULL;
-                    VkGpuTexture *dt = (rt && rp.depth_texture)
-                                           ? (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.depth_texture, VMIA_GPU_OBJ_TEXTURE)
+                    uint32_t rp_samples = (rt && rt->sample_count > 1u) ? rt->sample_count : 1u;
+                    uint32_t rt_lv = natt ? rp_lvs[0] : 0u;
+                    uint32_t rt_w = rt ? (rt->width >> rt_lv) : 0u; if (rt && !rt_w) rt_w = 1u;
+                    uint32_t rt_h = rt ? (rt->height >> rt_lv) : 0u; if (rt && !rt_h) rt_h = 1u;
+                    VkFramebuffer rt_fb = rt ? ((rt->mip_levels > 1u && rt_lv < 16u && rt->mip_fbs[rt_lv]) ? rt->mip_fbs[rt_lv] : rt->fb) : 0;
+                    uint32_t ds_handle = rp.depth_texture ? rp.depth_texture : rp.stencil_texture;
+                    VkGpuTexture *dt = ds_handle
+                                           ? (VkGpuTexture *)kernel_gpu_lookup(gctx, ds_handle, VMIA_GPU_OBJ_TEXTURE)
                                            : NULL;
-                    uint32_t has_depth = (dt && dt->view && dt->is_depth && dt->width == rt->width && dt->height == rt->height) ? 1u : 0u;
-                    uint32_t depth_lop = 1u;
-                    if (has_depth) {
-                        views[natt] = dt->view;
-                        depth_lop = (rp.depth_load_action == 1u && dt->rt_initialized) ? 0u : 1u;
-                        cvs[natt] = (VkClearValue){.float32 = {(float)rp.clear_depth, 0.0f, 0.0f, 0.0f}};
+                    if (!rt && dt && dt->view && dt->is_depth) {
+                        rp_samples = (dt->sample_count > 1u) ? dt->sample_count : 1u;
+                        rt_w = dt->width >> rp.depth_level; if (!rt_w) rt_w = 1u;
+                        rt_h = dt->height >> rp.depth_level; if (!rt_h) rt_h = 1u;
                     }
-                    if (rt && rt->fb) {
+                    uint32_t has_depth = (dt && dt->view && dt->is_depth && (dt->width >> rp.depth_level ? (dt->width >> rp.depth_level) : 1u) == rt_w &&
+                                          (dt->height >> rp.depth_level ? (dt->height >> rp.depth_level) : 1u) == rt_h &&
+                                          (dt->sample_count ? dt->sample_count : 1u) == rp_samples) ? 1u : 0u;
+                    uint32_t depth_fmt = has_depth ? (dt->vk_format ? dt->vk_format : 126u) : 0u;
+                    uint32_t depth_lop = 1u;
+                    uint32_t stencil_lop = 2u;
+                    uint32_t view_idx = natt;
+                    if (has_depth) {
+                        VkImageView dv = dt->view;
+                        if ((dt->array_layers > 1u || rp.depth_slice > 0u || rp.depth_level > 0u) && c->create_img_view) {
+                            VkImageViewCreateInfo dvci = {
+                                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = dt->img,
+                                .viewType = 1u,
+                                .format = depth_fmt,
+                                .subresourceRange = {dt->has_stencil ? (0x2u | 0x4u) : 0x2u, rp.depth_level, 1u, rp.depth_slice, 1u},
+                            };
+                            VkImageView dsv = 0;
+                            if (c->create_img_view(c->device, &dvci, NULL, &dsv) == VK_SUCCESS && dsv) {
+                                dv = dsv;
+                                has_slice_view = 1;
+                                if (tmp_view_count == tmp_view_cap) {
+                                    uint32_t ncap = tmp_view_cap ? tmp_view_cap * 2u : 32u;
+                                    VkImageView *nv = realloc(tmp_views, (size_t)ncap * sizeof(*nv));
+                                    if (nv) { tmp_views = nv; tmp_view_cap = ncap; }
+                                }
+                                if (tmp_view_count < tmp_view_cap) tmp_views[tmp_view_count++] = dsv;
+                            }
+                        }
+                        views[view_idx] = dv;
+                        depth_lop = (rp.depth_load_action == 1u && dt->rt_initialized) ? 0u : 1u;
+                        stencil_lop = dt->has_stencil ? ((rp.stencil_load_action == 1u && dt->rt_initialized) ? 0u : 1u) : 2u;
+                        cvs[view_idx] = (VkClearValue){.float32 = {(float)rp.clear_depth, 0.0f, 0.0f, 0.0f}};
+                        cvs[view_idx].uint32[1] = rp.clear_stencil;
+                        view_idx++;
+                    }
+                    for (uint32_t ci = 0; ci < natt; ++ci) {
+                        if ((resolve_mask & (1u << ci)) && res_rts[ci]) {
+                            views[view_idx] = res_rts[ci]->view;
+                            cvs[view_idx] = (VkClearValue){.float32 = {0, 0, 0, 0}};
+                            view_idx++;
+                        }
+                    }
+                    if ((rt || has_depth) && (rt_fb || (c->create_fb && (rt ? rt->img : dt->img)))) {
                         if (!cb) {
                             VkCommandBufferAllocateInfo cbai = {
                                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -3541,24 +4991,59 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                         if (cb) {
                             for (uint32_t ci = 0; ci < natt; ++ci) {
-                                if (rp_lops[ci] == 0u) {
-                                    vk_transition_image(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL);
+                                if (rp.colors[ci].load_action == 1u && !rts[ci]->rt_initialized &&
+                                    rts[ci]->host_pixels && rts[ci]->readback_buf && rts[ci]->readback_mem &&
+                                    !vk_is_planar_mtl_format(rts[ci]->pixel_format)) {
+                                    if (vk_upload_single_iosurface_tex(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL)) {
+                                        rts[ci]->rt_initialized = 1;
+                                        rp_lops[ci] = 0u;
+                                    }
                                 }
                             }
-                            if (has_depth && depth_lop == 0u) {
+                            for (uint32_t ci = 0; ci < natt; ++ci) {
+                                if (rp_lops[ci] == 0u || (rts[ci]->array_layers > 1u && rts[ci]->rt_initialized)) {
+                                    vk_transition_image(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL);
+                                } else if (rts[ci]->mip_levels > 1u && rts[ci]->cur_layout == VK_IMAGE_LAYOUT_GENERAL && c->cmd_barrier) {
+                                    // Ensure previous mip level writes are visible when downsampling into the next mip level.
+                                    VkImageMemoryBarrier mbar = {
+                                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = ~0u,
+                                        .dstQueueFamilyIndex = ~0u,
+                                        .image = rts[ci]->img,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, rts[ci]->mip_levels, 0,
+                                                             rts[ci]->array_layers ? rts[ci]->array_layers : 1u},
+                                    };
+                                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                   0, 0, NULL, 0, NULL, 1, &mbar);
+                                }
+                            }
+                            if (has_depth && (depth_lop == 0u || stencil_lop == 0u)) {
                                 vk_transition_image(c, cb, dt, 3u);
                             }
-                            VkRenderPass pass = vk_get_render_pass_mrt(c, rp_fmts, rp_lops, natt, has_depth, depth_lop);
-                            VkFramebuffer fb = rt->fb;
-                            uint32_t total_att = natt + has_depth;
-                            if (total_att >= 2u && pass && c->create_fb) {
+                            cur_vis_buf = (rp.visibility_result_buffer && c->occ_query_pool && c->cmd_reset_query_pool)
+                                              ? (VkGpuBuffer *)kernel_gpu_lookup(gctx, rp.visibility_result_buffer, VMIA_GPU_OBJ_BUFFER)
+                                              : NULL;
+                            occ_count = 0;
+                            occ_active = 0;
+                            if (cur_vis_buf && cur_vis_buf->buf) {
+                                c->cmd_reset_query_pool(cb, c->occ_query_pool, 0u, 256u);
+                            }
+                            VkRenderPass pass = vk_get_render_pass_mrt(c, rp_fmts, rp_lops, natt, depth_fmt, depth_lop, stencil_lop, rp_samples, resolve_mask);
+                            VkFramebuffer fb = rt_fb;
+                            uint32_t total_att = view_idx;
+                            if ((total_att >= 2u || !fb || has_slice_view || rp_samples > 1u) && pass && c->create_fb) {
                                 VkFramebufferCreateInfo fci = {
                                     .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                                     .renderPass = pass,
                                     .attachmentCount = total_att,
                                     .pAttachments = views,
-                                    .width = rt->width,
-                                    .height = rt->height,
+                                    .width = rt_w,
+                                    .height = rt_h,
                                     .layers = 1,
                                 };
                                 VkFramebuffer mfb = 0;
@@ -3573,35 +5058,49 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                         }
                                     }
                                     if (tmp_fb_count < tmp_fb_cap) tmp_fbs[tmp_fb_count++] = mfb;
-                                } else {
+                                } else if (rt_fb) {
                                     has_depth = 0u;
                                     natt = 1u;
                                     total_att = 1u;
+                                    resolve_mask = 0u;
                                     pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
                                 }
                             } else if (total_att >= 2u) {
                                 has_depth = 0u;
                                 natt = 1u;
                                 total_att = 1u;
+                                resolve_mask = 0u;
                                 pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
                             }
                             if (has_depth) {
                                 dt->rt_initialized = 1;
                                 dt->cur_layout = 3u;
+                                cur_dt = dt;
+                            } else {
+                                cur_dt = NULL;
                             }
+                            for (uint32_t ci = 0; ci < natt; ++ci) {
+                                if ((resolve_mask & (1u << ci)) && res_rts[ci]) {
+                                    res_rts[ci]->rt_initialized = 1;
+                                    res_rts[ci]->cur_layout = VK_IMAGE_LAYOUT_GENERAL;
+                                }
+                            }
+                            cur_rp = pass ? pass : c->default_rp;
+                            cur_rp_has_resolve = resolve_mask ? 1u : 0u;
                             VkRenderPassBeginInfo rpbi = {
                                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                                .renderPass = pass ? pass : c->default_rp,
+                                .renderPass = cur_rp,
                                 .framebuffer = fb,
-                                .renderArea = {0, 0, rt->width, rt->height},
+                                .renderArea = {0, 0, rt_w, rt_h},
                                 .clearValueCount = total_att,
                                 .pClearValues = cvs,
                             };
                             c->cmd_begin_rp(cb, &rpbi, 0);
                             if (g_vk_trace) {
-                                fprintf(stderr, "[vk-rp] BEGIN natt=%u rt0=%u(%ux%u mtl=%u vk=%u load=%u clr=%.2f,%.2f,%.2f,%.2f)",
-                                        natt, rp.colors[0].texture, rt->width, rt->height,
-                                        rt->pixel_format, rp_fmts[0], rp.colors[0].load_action,
+                                fprintf(stderr, "[vk-rp] BEGIN natt=%u rt0=%u(%ux%u lv=%u mtl=%u vk=%u load=%u clr=%.2f,%.2f,%.2f,%.2f)",
+                                        natt, natt ? rp.colors[0].texture : ds_handle, rt_w, rt_h, rt_lv,
+                                        rt ? rt->pixel_format : (dt ? dt->pixel_format : 0u), natt ? rp_fmts[0] : depth_fmt,
+                                        natt ? rp.colors[0].load_action : rp.depth_load_action,
                                         rp.colors[0].clear_r, rp.colors[0].clear_g,
                                         rp.colors[0].clear_b, rp.colors[0].clear_a);
                                 for (uint32_t ci = 1u; ci < natt; ++ci) {
@@ -3614,7 +5113,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 rts[ci]->rt_initialized = 1;
                                 rts[ci]->cur_layout = VK_IMAGE_LAYOUT_GENERAL;
                                 cur_rts[ci] = rts[ci];
-                                stage_in_atts[ci] = (VkDescriptorImageInfo){0, rts[ci]->view, VK_IMAGE_LAYOUT_GENERAL};
+                                stage_in_atts[ci] = (VkDescriptorImageInfo){0, views[ci], VK_IMAGE_LAYOUT_GENERAL};
                             }
                             for (uint32_t ci = natt; ci < 4u; ++ci) {
                                 stage_in_atts[ci] = (VkDescriptorImageInfo){0, c->dummy_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -3622,14 +5121,29 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             cur_natt = natt;
                             rp_draw_count = 0;
+                            rp_mega_scaled = 0;
+                            cur_ds = NULL;
+                            cur_cull = 0u;
+                            cur_front = 0u;
+                            cur_fill = 0u;
+                            cur_depth_clamp = 0u;
+                            cur_stencil_front = 0u;
+                            cur_stencil_back = 0u;
                             if (c->cmd_set_vp) {
                                 // Vulkan 1.1 negative viewport height matches Metal's +Y-up NDC.
-                                VkViewport vp = {0.0f, (float)rt->height, (float)rt->width, -(float)rt->height, 0.0f, 1.0f};
+                                VkViewport vp = {0.0f, (float)rt_h, (float)rt_w, -(float)rt_h, 0.0f, 1.0f};
                                 c->cmd_set_vp(cb, 0, 1, &vp);
                             }
                             if (c->cmd_set_scissor) {
-                                VkRect2D sc = {0, 0, rt->width, rt->height};
+                                VkRect2D sc = {0, 0, rt_w, rt_h};
                                 c->cmd_set_scissor(cb, 0, 1, &sc);
+                            }
+                            if (c->cmd_set_depth_bias) {
+                                c->cmd_set_depth_bias(cb, 0.0f, 0.0f, 0.0f);
+                            }
+                            if (c->cmd_set_blend_constants) {
+                                static const float kZeroBlend[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                c->cmd_set_blend_constants(cb, kZeroBlend);
                             }
                             if (c->cmd_bind_vbs && c->dummy_buf) {
                                 VkBuffer vbs[VMIA_VK_MAX_BUFFERS];
@@ -3661,9 +5175,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                                                      VMIA_GPU_OBJ_TEXTURE)
                                                  : NULL;
                             if (g_vk_trace >= 2 && trace_rt_n < 8u) {
-                                int dup = 0;
-                                for (uint32_t ti = 0; ti < trace_rt_n; ++ti) if (trace_rts[ti] == rt) dup = 1;
-                                if (!dup) trace_rts[trace_rt_n++] = rt;
+                                for (uint32_t ci = 0; ci < natt && trace_rt_n < 8u; ++ci) {
+                                    int dup = 0;
+                                    for (uint32_t ti = 0; ti < trace_rt_n; ++ti) if (trace_rts[ti] == rts[ci]) dup = 1;
+                                    if (!dup) trace_rts[trace_rt_n++] = rts[ci];
+                                }
                             }
                             in_rp = 1;
                         }
@@ -3676,7 +5192,124 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_pso = pso;
                 cur_gfx = pso ? pso->pipeline : 0;
                 if (pso && pso->fs_simg_mask) desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
+                if (pso && pso->fs_inline_smp_mask) {
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        if ((pso->fs_inline_smp_mask & (1u << k)) && pso->fs_inline_smps[k]) {
+                            stage_smps[VMIA_VK_SET_FRAGMENT][4u + k] = (VkDescriptorImageInfo){pso->fs_inline_smps[k], 0, 0};
+                        }
+                    }
+                    desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
+                }
                 if (cb && in_rp && cur_gfx) c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+            } else if (hdr.op == VMIA_GPU_CMD_SET_DEPTH_STENCIL && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
+                VmiaGpuCmdHandle h;
+                memcpy(&h, p, sizeof(h));
+                cur_ds = h.handle ? (VkGpuDepthStencil *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_DEPTH_STENCIL) : NULL;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_STENCIL_REF && hdr.size >= sizeof(VmiaGpuCmdU32)) {
+                VmiaGpuCmdU32 sr;
+                memcpy(&sr, p, sizeof(sr));
+                if (sr.reserved & 0x80000000u) {
+                    cur_stencil_front = sr.value;
+                    cur_stencil_back = sr.reserved & 0x7fffffffu;
+                } else {
+                    cur_stencil_front = sr.value;
+                    cur_stencil_back = sr.value;
+                }
+                if (cb && in_rp && c->cmd_set_stencil_ref) {
+                    c->cmd_set_stencil_ref(cb, 1u /* FRONT */, cur_stencil_front);
+                    c->cmd_set_stencil_ref(cb, 2u /* BACK */, cur_stencil_back);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_CULL_MODE && hdr.size >= sizeof(VmiaGpuCmdU32)) {
+                VmiaGpuCmdU32 cm;
+                memcpy(&cm, p, sizeof(cm));
+                cur_cull = (cm.value < 3u) ? cm.value : 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_FRONT_FACING && hdr.size >= sizeof(VmiaGpuCmdU32)) {
+                VmiaGpuCmdU32 ff;
+                memcpy(&ff, p, sizeof(ff));
+                cur_front = ff.value ? 1u : 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_TRIANGLE_FILL_MODE && hdr.size >= sizeof(VmiaGpuCmdU32)) {
+                VmiaGpuCmdU32 fm;
+                memcpy(&fm, p, sizeof(fm));
+                cur_fill = fm.value ? 1u : 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_DEPTH_CLIP_MODE && hdr.size >= sizeof(VmiaGpuCmdU32)) {
+                VmiaGpuCmdU32 dc;
+                memcpy(&dc, p, sizeof(dc));
+                cur_depth_clamp = (dc.value == 1u) ? 1u : 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_VIEWPORTS && hdr.size >= sizeof(VmiaGpuCmdViewports)) {
+                VmiaGpuCmdViewports vps;
+                memcpy(&vps, p, sizeof(vps));
+                if (cb && in_rp && c->cmd_set_vp && vps.count > 0u &&
+                    hdr.size >= sizeof(VmiaGpuCmdViewports) + sizeof(VmiaGpuViewportItem)) {
+                    VmiaGpuViewportItem item;
+                    memcpy(&item, p + sizeof(VmiaGpuCmdViewports), sizeof(item));
+                    VkViewport vp = {
+                        (float)item.origin_x, (float)(item.origin_y + item.height),
+                        (float)item.width, -(float)item.height,
+                        (float)item.znear, (float)item.zfar,
+                    };
+                    c->cmd_set_vp(cb, 0, 1, &vp);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_SCISSOR_RECTS && hdr.size >= sizeof(VmiaGpuCmdScissorRects)) {
+                VmiaGpuCmdScissorRects scs;
+                memcpy(&scs, p, sizeof(scs));
+                if (cb && in_rp && c->cmd_set_scissor && scs.count > 0u &&
+                    hdr.size >= sizeof(VmiaGpuCmdScissorRects) + sizeof(VmiaGpuScissorItem)) {
+                    VmiaGpuScissorItem item;
+                    memcpy(&item, p + sizeof(VmiaGpuCmdScissorRects), sizeof(item));
+                    VkRect2D sc = {(int32_t)item.x, (int32_t)item.y, item.width, item.height};
+                    c->cmd_set_scissor(cb, 0, 1, &sc);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_VISIBILITY_RESULT_MODE && hdr.size >= sizeof(VmiaGpuCmdVisibilityMode)) {
+                VmiaGpuCmdVisibilityMode vm;
+                memcpy(&vm, p, sizeof(vm));
+                if (cb && in_rp && c->occ_query_pool && cur_vis_buf && cur_vis_buf->buf) {
+                    if (occ_active && c->cmd_end_query) {
+                        c->cmd_end_query(cb, c->occ_query_pool, occ_cur_qidx);
+                        occ_active = 0;
+                    }
+                    if ((vm.mode == 1u || vm.mode == 2u) && occ_count < 256u &&
+                        vm.offset + 8ull <= cur_vis_buf->length && c->cmd_begin_query) {
+                        uint32_t qidx = occ_count++;
+                        occ_recs[qidx].qidx = qidx;
+                        occ_recs[qidx].mode = vm.mode;
+                        occ_recs[qidx].offset = vm.offset;
+                        VkFlags qflags = (vm.mode == 2u && c->has_occ_precise) ? 1u /* PRECISE */ : 0u;
+                        c->cmd_begin_query(cb, c->occ_query_pool, qidx, qflags);
+                        occ_active = 1;
+                        occ_cur_qidx = qidx;
+                    }
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_BLEND_COLOR && hdr.size >= sizeof(VmiaGpuCmdBlendColor)) {
+                VmiaGpuCmdBlendColor bc;
+                memcpy(&bc, p, sizeof(bc));
+                if (cb && in_rp && c->cmd_set_blend_constants) {
+                    float rgba[4] = {bc.r, bc.g, bc.b, bc.a};
+                    c->cmd_set_blend_constants(cb, rgba);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_DEPTH_BIAS && hdr.size >= sizeof(VmiaGpuCmdDepthBias)) {
+                VmiaGpuCmdDepthBias db;
+                memcpy(&db, p, sizeof(db));
+                if (cb && in_rp && c->cmd_set_depth_bias) {
+                    c->cmd_set_depth_bias(cb, db.bias, db.clamp, db.slope_scale);
+                }
+            } else if ((hdr.op == VMIA_GPU_CMD_MEMORY_BARRIER || hdr.op == VMIA_GPU_CMD_COMPUTE_BARRIER) &&
+                       cb && c->cmd_barrier) {
+                VkMemoryBarrier mb = {
+                    .sType = 46u, // VK_STRUCTURE_TYPE_MEMORY_BARRIER
+                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     0x1u /* INDIRECT_COMMAND_READ_BIT */,
+                };
+                if (in_rp) {
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+                } else {
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 1, &mb, 0, NULL, 0, NULL);
+                }
             } else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_BUFFER && hdr.size >= sizeof(VmiaGpuCmdBindBuffer) && gctx) {
                 VmiaGpuCmdBindBuffer bb;
                 memcpy(&bb, p, sizeof(bb));
@@ -3857,7 +5490,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkRect2D sc = {(int32_t)s.x, (int32_t)s.y, s.width, s.height};
                 c->cmd_set_scissor(cb, 0, 1, &sc);
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
-                       cb && in_rp && cur_gfx && c->cmd_draw) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && c->cmd_draw) {
                 if (desc_dirty[VMIA_VK_SET_VERTEX]) {
                     vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
                                        &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
@@ -3888,11 +5521,19 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdDrawPrimitives dr;
                 memcpy(&dr, p, sizeof(dr));
                 if (cur_pso) {
-                    VkPipeline tp = (dr.primitive_type == 3u) ? cur_pso->pipeline : vk_pso_for_prim(c, cur_pso, dr.primitive_type);
+                    VkPipeline tp = vk_pso_for_state(c, cur_pso, dr.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
                     if (tp && tp != cur_gfx) {
                         cur_gfx = tp;
                         c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                        if (cur_ds && (cur_ds->desc.front_stencil.enabled || cur_ds->desc.back_stencil.enabled) && c->cmd_set_stencil_ref) {
+                            c->cmd_set_stencil_ref(cb, 1u, cur_stencil_front);
+                            c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
+                        }
                     }
+                }
+                if (!cur_gfx) {
+                    p += hdr.size;
+                    continue;
                 }
                 if (g_vk_trace) {
                     fprintf(stderr, "[vk-draw] prim=%u vc=%u vs=%s fs=%s a0(bl=%u,%u/%u,wm=0x%x) a1(bl=%u,%u/%u,wm=0x%x)\n",
@@ -3912,7 +5553,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stat_draws++;
                 rp_draw_count++;
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED && hdr.size >= sizeof(VmiaGpuCmdDrawIndexed) &&
-                       cb && in_rp && cur_gfx && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
                 VmiaGpuCmdDrawIndexed di;
                 memcpy(&di, p, sizeof(di));
                 VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.index_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -3947,15 +5588,23 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                        1, &mb, 0, NULL, 0, NULL);
                     }
                     if (cur_pso) {
-                        VkPipeline tp = (di.primitive_type == 3u) ? cur_pso->pipeline : vk_pso_for_prim(c, cur_pso, di.primitive_type);
+                        VkPipeline tp = vk_pso_for_state(c, cur_pso, di.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
                         if (tp && tp != cur_gfx) {
                             cur_gfx = tp;
                             c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                            if (cur_ds && (cur_ds->desc.front_stencil.enabled || cur_ds->desc.back_stencil.enabled) && c->cmd_set_stencil_ref) {
+                                c->cmd_set_stencil_ref(cb, 1u, cur_stencil_front);
+                                c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
+                            }
                         }
                     }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
+                    }
                     if (g_vk_trace) {
-                        fprintf(stderr, "[vk-drawi] prim=%u ic=%u vs=%s fs=%s a0(bl=%u,%u/%u,wm=0x%x) a1(bl=%u,%u/%u,wm=0x%x)\n",
-                                di.primitive_type, di.index_count,
+                        fprintf(stderr, "[vk-drawi] prim=%u ic=%u inst=%u bv=%d bi=%u it=%u vs=%s fs=%s a0(bl=%u,%u/%u,wm=0x%x) a1(bl=%u,%u/%u,wm=0x%x)\n",
+                                di.primitive_type, di.index_count, di.instance_count, di.base_vertex, di.base_instance, di.index_type,
                                 cur_pso ? cur_pso->vname : "?", cur_pso ? cur_pso->fname : "?",
                                 cur_pso ? cur_pso->cbas[0].blendEnable : 0,
                                 cur_pso ? cur_pso->cbas[0].srcColorBlendFactor : 0,
@@ -3973,8 +5622,29 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         fflush(stderr);
                     }
                     c->cmd_bind_ib(cb, ib->buf, di.index_buffer_offset, di.index_type ? 1u : 0u);
+                    int scaled_this_draw = 0;
+                    if (c->is_software && cur_pso && cur_pso->fwords >= 65536u && cur_rt &&
+                        cur_rt->width >= 640u && cur_rt->height >= 360u &&
+                        c->cmd_set_vp && c->cmd_set_scissor && c->cmd_copy_img && c->cmd_blit_img) {
+                        uint32_t sw = cur_rt->width / 4u;
+                        uint32_t sh = cur_rt->height / 4u;
+                        VkViewport mvp = {0.0f, (float)sh, (float)sw, -(float)sh, 0.0f, 1.0f};
+                        VkRect2D msc = {0, 0, sw, sh};
+                        c->cmd_set_vp(cb, 0, 1, &mvp);
+                        c->cmd_set_scissor(cb, 0, 1, &msc);
+                        rp_mega_scaled = 1;
+                        rp_mega_w = sw;
+                        rp_mega_h = sh;
+                        scaled_this_draw = 1;
+                    }
                     c->cmd_draw_indexed(cb, di.index_count, di.instance_count ? di.instance_count : 1,
                                         0, di.base_vertex, di.base_instance);
+                    if (scaled_this_draw) {
+                        VkViewport fvp = {0.0f, (float)cur_rt->height, (float)cur_rt->width, -(float)cur_rt->height, 0.0f, 1.0f};
+                        VkRect2D fsc = {0, 0, cur_rt->width, cur_rt->height};
+                        c->cmd_set_vp(cb, 0, 1, &fvp);
+                        c->cmd_set_scissor(cb, 0, 1, &fsc);
+                    }
                     stat_indexed++;
                     rp_draw_count++;
                 } else if (g_vk_trace >= 2) {
@@ -3983,24 +5653,251 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (unsigned long long)di.index_buffer_offset, (unsigned long long)idx_bytes,
                             (unsigned long long)(ib ? ib->length : 0));
                 }
+            } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndirect) &&
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_draw_indirect) {
+                VmiaGpuCmdDrawIndirect di;
+                memcpy(&di, p, sizeof(di));
+                VkGpuBuffer *ind = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                if (ind && ind->buf && di.indirect_offset + 16ull <= ind->length) {
+                    vk_sync_buffer_host_to_dev(c, ind);
+                    if (desc_dirty[VMIA_VK_SET_VERTEX]) {
+                        vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
+                                           &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
+                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                        desc_dirty[VMIA_VK_SET_VERTEX] = 0;
+                    }
+                    if (desc_dirty[VMIA_VK_SET_FRAGMENT]) {
+                        vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
+                                           &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
+                                           stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
+                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                        desc_dirty[VMIA_VK_SET_FRAGMENT] = 0;
+                    }
+                    if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
+                        c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                        pc_dirty = 0;
+                    }
+                    if (cur_pso) {
+                        VkPipeline tp = vk_pso_for_state(c, cur_pso, di.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
+                        if (tp && tp != cur_gfx) {
+                            cur_gfx = tp;
+                            c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                            if (cur_ds && (cur_ds->desc.front_stencil.enabled || cur_ds->desc.back_stencil.enabled) && c->cmd_set_stencil_ref) {
+                                c->cmd_set_stencil_ref(cb, 1u, cur_stencil_front);
+                                c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
+                            }
+                        }
+                    }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
+                    }
+                    c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                    stat_draws++;
+                    rp_draw_count++;
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndexedIndirect) &&
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed_indirect) {
+                VmiaGpuCmdDrawIndexedIndirect dii;
+                memcpy(&dii, p, sizeof(dii));
+                VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, dii.index_buffer, VMIA_GPU_OBJ_BUFFER);
+                VkGpuBuffer *ind = (VkGpuBuffer *)kernel_gpu_lookup(gctx, dii.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                if (ib && ib->buf && ind && ind->buf && dii.index_offset < ib->length &&
+                    dii.indirect_offset + 20ull <= ind->length) {
+                    vk_sync_buffer_host_to_dev(c, ib);
+                    vk_sync_buffer_host_to_dev(c, ind);
+                    if (desc_dirty[VMIA_VK_SET_VERTEX]) {
+                        vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_VERTEX,
+                                           &ds_cursor[VMIA_VK_SET_VERTEX], stage_bufs[VMIA_VK_SET_VERTEX],
+                                           stage_imgs[VMIA_VK_SET_VERTEX], stage_smps[VMIA_VK_SET_VERTEX], NULL, NULL, 0);
+                        desc_dirty[VMIA_VK_SET_VERTEX] = 0;
+                    }
+                    if (desc_dirty[VMIA_VK_SET_FRAGMENT]) {
+                        vk_flush_stage_set(c, cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VMIA_VK_SET_FRAGMENT,
+                                           &ds_cursor[VMIA_VK_SET_FRAGMENT], stage_bufs[VMIA_VK_SET_FRAGMENT],
+                                           stage_imgs[VMIA_VK_SET_FRAGMENT], stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
+                                           stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
+                        desc_dirty[VMIA_VK_SET_FRAGMENT] = 0;
+                    }
+                    if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
+                        c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                        pc_dirty = 0;
+                    }
+                    if (cur_pso) {
+                        VkPipeline tp = vk_pso_for_state(c, cur_pso, dii.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
+                        if (tp && tp != cur_gfx) {
+                            cur_gfx = tp;
+                            c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                            if (cur_ds && (cur_ds->desc.front_stencil.enabled || cur_ds->desc.back_stencil.enabled) && c->cmd_set_stencil_ref) {
+                                c->cmd_set_stencil_ref(cb, 1u, cur_stencil_front);
+                                c->cmd_set_stencil_ref(cb, 2u, cur_stencil_back);
+                            }
+                        }
+                    }
+                    if (!cur_gfx) {
+                        p += hdr.size;
+                        continue;
+                    }
+                    c->cmd_bind_ib(cb, ib->buf, dii.index_offset, dii.index_type ? 1u : 0u);
+                    c->cmd_draw_indexed_indirect(cb, ind->buf, dii.indirect_offset, 1u, 20u);
+                    stat_indexed++;
+                    rp_draw_count++;
+                }
             } else if (hdr.op == VMIA_GPU_CMD_END_RENDER_PASS && cb && in_rp && c->cmd_end_rp) {
+                if (occ_active && c->occ_query_pool && c->cmd_end_query) {
+                    c->cmd_end_query(cb, c->occ_query_pool, occ_cur_qidx);
+                    occ_active = 0;
+                }
                 c->cmd_end_rp(cb);
                 in_rp = 0;
-                if (cur_rt && cur_rt->img && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
-                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    VkBufferImageCopy bic = {
-                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                        .imageExtent = {cur_rt->width, cur_rt->height, 1},
-                    };
-                    c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                           cur_rt->readback_buf, 1, &bic);
-                    if (cur_rt->host_pixels && cur_rt->readback_mem) {
-                        int dup = 0;
-                        for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                            if (readback_rts[ri] == cur_rt) dup = 1;
-                        if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                if (cur_dt && cur_dt->img) {
+                    vk_transition_image(c, cb, cur_dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    cur_dt = NULL;
+                }
+                if (rp_mega_scaled && cur_rt && cur_rt->img && c->cmd_barrier && c->cmd_copy_img && c->cmd_blit_img &&
+                    c->create_img && c->get_img_mem_req && c->alloc_mem && c->bind_img_mem) {
+                    if (!c->mega_img || c->mega_w != rp_mega_w || c->mega_h != rp_mega_h || c->mega_fmt != cur_rt->vk_format) {
+                        if (c->mega_img && c->destroy_img) c->destroy_img(c->device, c->mega_img, NULL);
+                        if (c->mega_mem && c->free_mem) c->free_mem(c->device, c->mega_mem, NULL);
+                        c->mega_img = 0; c->mega_mem = 0; c->mega_layout = 0;
+                        VkImageCreateInfo ici = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = 1,
+                            .format = cur_rt->vk_format,
+                            .extent = {rp_mega_w, rp_mega_h, 1},
+                            .mipLevels = 1, .arrayLayers = 1, .samples = 1,
+                            .tiling = 0,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        };
+                        if (c->create_img(c->device, &ici, NULL, &c->mega_img) == VK_SUCCESS && c->mega_img) {
+                            VkMemoryRequirements mreq;
+                            memset(&mreq, 0, sizeof(mreq));
+                            c->get_img_mem_req(c->device, c->mega_img, &mreq);
+                            uint32_t mt = 0;
+                            if (vk_find_mem_type(c, mreq.memoryTypeBits, 0, &mt)) {
+                                VkMemoryAllocateInfo mai = {
+                                    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                    .allocationSize = mreq.size,
+                                    .memoryTypeIndex = mt,
+                                };
+                                if (c->alloc_mem(c->device, &mai, NULL, &c->mega_mem) == VK_SUCCESS && c->mega_mem) {
+                                    (void)c->bind_img_mem(c->device, c->mega_img, c->mega_mem, 0);
+                                    c->mega_w = rp_mega_w;
+                                    c->mega_h = rp_mega_h;
+                                    c->mega_fmt = cur_rt->vk_format;
+                                }
+                            }
+                        }
                     }
-                    if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt && c->cmd_copy_img) {
+                    if (c->mega_img && c->mega_mem) {
+                        vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        VkImageMemoryBarrier b1 = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                            .srcAccessMask = 0, .dstAccessMask = 0x1000u,
+                            .oldLayout = c->mega_layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
+                            .image = c->mega_img,
+                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                        };
+                        c->cmd_barrier(cb, 0x1000u, 0x1000u, 0, 0, NULL, 0, NULL, 1, &b1);
+                        VkImageCopy ic = {
+                            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .extent = {rp_mega_w, rp_mega_h, 1},
+                        };
+                        c->cmd_copy_img(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        c->mega_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                        VkImageMemoryBarrier b2 = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                            .srcAccessMask = 0x1000u, .dstAccessMask = 0x800u,
+                            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
+                            .image = c->mega_img,
+                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                        };
+                        c->cmd_barrier(cb, 0x1000u, 0x1000u, 0, 0, NULL, 0, NULL, 1, &b2);
+                        c->mega_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        VkImageBlit blit = {
+                            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .srcOffsets = {{0, 0, 0}, {(int32_t)rp_mega_w, (int32_t)rp_mega_h, 1}},
+                            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .dstOffsets = {{0, 0, 0}, {(int32_t)cur_rt->width, (int32_t)cur_rt->height, 1}},
+                        };
+                        c->cmd_blit_img(cb, c->mega_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, 1u);
+                    }
+                    rp_mega_scaled = 0;
+                }
+                if (occ_count > 0 && cur_vis_buf && cur_vis_buf->buf && c->occ_query_pool && c->cmd_copy_query_results) {
+                    for (uint32_t qi = 0; qi < occ_count; ++qi) {
+                        c->cmd_copy_query_results(cb, c->occ_query_pool, occ_recs[qi].qidx, 1u,
+                                                  cur_vis_buf->buf, occ_recs[qi].offset, 8u,
+                                                  1u /* 64_BIT */ | 2u /* WAIT_BIT */);
+                        if (occ_recs[qi].mode == 1u && occ_bool_fixup_n < 256u) {
+                            occ_bool_fixups[occ_bool_fixup_n].buf = cur_vis_buf;
+                            occ_bool_fixups[occ_bool_fixup_n].offset = occ_recs[qi].offset;
+                            occ_bool_fixup_n++;
+                        }
+                    }
+                    int dup = 0;
+                    for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == cur_vis_buf) dup = 1;
+                    if (!dup && blit_out_n < 16u) blit_out_bufs[blit_out_n++] = cur_vis_buf;
+                }
+                cur_vis_buf = NULL;
+                occ_count = 0;
+                if (cur_rt && cur_rt->img && cur_rt->sample_count > 1u) {
+                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt) {
+                        if (cur_resolve_rt->readback_buf && c->cmd_copy_img_to_buf) {
+                            vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            VkBufferImageCopy rbic = {
+                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageExtent = {cur_resolve_rt->width, cur_resolve_rt->height, 1},
+                            };
+                            c->cmd_copy_img_to_buf(cb, cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                   cur_resolve_rt->readback_buf, 1, &rbic);
+                            if (cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
+                                int dup = 0;
+                                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                    if (readback_rts[ri] == cur_resolve_rt) dup = 1;
+                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
+                            }
+                        }
+                        vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        cur_resolve_rt->rt_initialized = 1;
+                    }
+                } else if (cur_rt && cur_rt->img && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
+                    if (g_vk_trace >= 2 && cur_natt > 1u && cur_rts[1] && cur_rts[1]->img && cur_rts[1]->readback_buf) {
+                        vk_transition_image(c, cb, cur_rts[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        VkBufferImageCopy bic1 = {
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .imageExtent = {cur_rts[1]->width, cur_rts[1]->height, 1},
+                        };
+                        c->cmd_copy_img_to_buf(cb, cur_rts[1]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                               cur_rts[1]->readback_buf, 1, &bic1);
+                        vk_transition_image(c, cb, cur_rts[1], VK_IMAGE_LAYOUT_GENERAL);
+                    }
+                    int need_rt_rb = (cur_rt->host_pixels && cur_rt->readback_mem) || g_vk_trace >= 2;
+                    int need_resolve = (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt && c->cmd_copy_img);
+                    if (need_rt_rb || need_resolve) {
+                        vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    }
+                    if (need_rt_rb) {
+                        VkBufferImageCopy bic = {
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .imageExtent = {cur_rt->width, cur_rt->height, 1},
+                        };
+                        c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                               cur_rt->readback_buf, 1, &bic);
+                        if (cur_rt->host_pixels && cur_rt->readback_mem) {
+                            int dup = 0;
+                            for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                if (readback_rts[ri] == cur_rt) dup = 1;
+                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                        }
+                    }
+                    if (need_resolve) {
                         uint32_t cw = cur_rt->width < cur_resolve_rt->width ? cur_rt->width : cur_resolve_rt->width;
                         uint32_t ch = cur_rt->height < cur_resolve_rt->height ? cur_rt->height : cur_resolve_rt->height;
                         if (cw > 0 && ch > 0) {
@@ -4012,7 +5909,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             };
                             c->cmd_copy_img(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-                            if (cur_resolve_rt->readback_buf) {
+                            if (cur_resolve_rt->readback_buf && cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
                                 vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy rbic = {
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -4020,23 +5917,36 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 };
                                 c->cmd_copy_img_to_buf(cb, cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                        cur_resolve_rt->readback_buf, 1, &rbic);
-                                if (cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
-                                    int dup = 0;
-                                    for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                                        if (readback_rts[ri] == cur_resolve_rt) dup = 1;
-                                    if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
-                                }
+                                int dup = 0;
+                                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                    if (readback_rts[ri] == cur_resolve_rt) dup = 1;
+                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
                             }
                             vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             cur_resolve_rt->rt_initialized = 1;
                         }
                     }
                     vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                } else if (cur_rt && cur_rt->img) {
+                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
                 cur_resolve_rt = NULL;
                 for (uint32_t ci = 1u; ci < cur_natt; ++ci) {
                     if (cur_rts[ci] && cur_rts[ci]->img) {
-                        if (g_vk_trace >= 2 && cur_rts[ci]->readback_buf && c->cmd_copy_img_to_buf &&
+                        if (cur_rts[ci]->host_pixels && cur_rts[ci]->readback_buf && cur_rts[ci]->readback_mem &&
+                            c->cmd_copy_img_to_buf && !vk_is_planar_mtl_format(cur_rts[ci]->pixel_format)) {
+                            vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            VkBufferImageCopy bic = {
+                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageExtent = {cur_rts[ci]->width, cur_rts[ci]->height, 1},
+                            };
+                            c->cmd_copy_img_to_buf(cb, cur_rts[ci]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                   cur_rts[ci]->readback_buf, 1, &bic);
+                            int dup = 0;
+                            for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                if (readback_rts[ri] == cur_rts[ci]) dup = 1;
+                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rts[ci];
+                        } else if (g_vk_trace >= 2 && cur_rts[ci]->readback_buf && c->cmd_copy_img_to_buf &&
                             cur_rts[ci]->width == 440 && cur_rts[ci]->height == 548) {
                             vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             VkBufferImageCopy bic = {
@@ -4070,7 +5980,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuTexture *dt = (VkGpuTexture *)kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 uint32_t uw = bt.width ? bt.width : (dt ? dt->width : 0);
                 uint32_t uh = bt.height ? bt.height : (dt ? dt->height : 0);
-                if (sb && sb->host_va && dt && dt->img && dt->readback_buf && dt->readback_mem &&
+                if (sb && sb->buf && dt && dt->img &&
                     bt.level < (dt->mip_levels ? dt->mip_levels : 1u) &&
                     bt.slice < (dt->array_layers ? dt->array_layers : 1u) &&
                     uw > 0 && uh > 0 && bt.x + uw <= dt->width && bt.y + uh <= dt->height &&
@@ -4086,30 +5996,44 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     }
                     if (cb) {
-                        uint32_t bpp = dt->bpp ? dt->bpp : 4u;
-                        uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)bpp;
-                        void *mapped = NULL;
-                        if (c->map_mem(c->device, dt->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
-                            uint32_t dst_stride = uw * bpp;
-                            uint32_t src_stride = bt.bytes_per_row ? bt.bytes_per_row : dst_stride;
-                            const uint8_t *src_base = (const uint8_t *)sb->host_va + bt.buffer_offset;
-                            uint64_t avail = sb->length - bt.buffer_offset;
-                            for (uint32_t y = 0; y < uh; ++y) {
-                                uint64_t row_off = (uint64_t)y * src_stride;
-                                if (row_off >= avail) break;
-                                uint32_t row_avail = (uint32_t)((avail - row_off) < src_stride ? (avail - row_off) : src_stride);
-                                uint32_t copy_w = dst_stride < row_avail ? dst_stride : row_avail;
-                                memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride, src_base + row_off, copy_w);
-                            }
-                            c->unmap_mem(c->device, dt->readback_mem);
-                            vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                            VkBufferImageCopy bic = {
-                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1},
-                                .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, 0},
-                                .imageExtent = {uw, uh, 1},
+                        int sb_gpu_dirty = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == sb) sb_gpu_dirty = 1;
+                        for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) if (cur_cbs[bi] == sb) sb_gpu_dirty = 1;
+                        if (!sb_gpu_dirty) {
+                            vk_sync_buffer_host_to_dev(c, sb);
+                        } else if (c->cmd_barrier) {
+                            VkMemoryBarrier mb = {
+                                .sType = 46u,
+                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                             };
-                            c->cmd_copy_buf_to_img(cb, dt->readback_buf, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                            c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | 0x800u /* COMPUTE_SHADER_BIT */,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+                        }
+                        uint32_t bpp = dt->bpp ? dt->bpp : 4u;
+                        uint32_t row_len = (bt.bytes_per_row && bpp) ? (bt.bytes_per_row / bpp) : 0u;
+                        vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        VkBufferImageCopy bic = {
+                            .bufferOffset = bt.buffer_offset,
+                            .bufferRowLength = row_len,
+                            .bufferImageHeight = 0,
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1},
+                            .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, 0},
+                            .imageExtent = {uw, uh, 1},
+                        };
+                        c->cmd_copy_buf_to_img(cb, sb->buf, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                        vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        if (dt->readback_buf && dt->host_pixels && c->cmd_copy_img_to_buf) {
+                            vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            VkBufferImageCopy rbic = {
+                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageExtent = {dt->width, dt->height, 1},
+                            };
+                            c->cmd_copy_img_to_buf(cb, dt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->readback_buf, 1, &rbic);
                             vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            int dup = 0;
+                            for (uint32_t ri = 0; ri < readback_rt_n; ++ri) if (readback_rts[ri] == dt) dup = 1;
+                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = dt;
                         }
                     }
                 }
@@ -4259,24 +6183,203 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         mt->cur_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     }
                 }
+            } else if (hdr.op == VMIA_GPU_CMD_BLIT_FILL_BUF && hdr.size >= sizeof(VmiaGpuCmdBlitFillBuf) && gctx && !in_rp) {
+                VmiaGpuCmdBlitFillBuf fb;
+                memcpy(&fb, p, sizeof(fb));
+                VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, fb.buffer, VMIA_GPU_OBJ_BUFFER);
+                if (db && db->buf && fb.length > 0 && fb.offset + fb.length <= db->length) {
+                    uint8_t byte_v = (uint8_t)(fb.value & 0xFFu);
+                    if ((fb.offset & 3u) == 0 && (fb.length & 3u) == 0 && c->cmd_fill_buf) {
+                        if (!cb) {
+                            VkCommandBufferAllocateInfo cbai = {
+                                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                .commandPool = c->cmd_pool, .commandBufferCount = 1,
+                            };
+                            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                                VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0x1};
+                                (void)c->begin_cmd(cb, &bi);
+                            }
+                        }
+                        if (cb) {
+                            uint32_t v32 = (uint32_t)byte_v | ((uint32_t)byte_v << 8) | ((uint32_t)byte_v << 16) | ((uint32_t)byte_v << 24);
+                            c->cmd_fill_buf(cb, db->buf, fb.offset, fb.length, v32);
+                            if (c->cmd_barrier) {
+                                VkMemoryBarrier mb = {
+                                    .sType = 46u,
+                                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                };
+                                c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               0, 1, &mb, 0, NULL, 0, NULL);
+                            }
+                            int dup = 0;
+                            for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dup = 1;
+                            if (!dup && blit_out_n < 16u) blit_out_bufs[blit_out_n++] = db;
+                        }
+                    } else if (db->host_va) {
+                        if (cb) {
+                            (void)c->end_cmd(cb);
+                            VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+                            if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                                (void)c->queue_wait_idle(c->queue);
+                            }
+                            c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                            cb = 0;
+                            vk_sync_buffer_dev_to_host(c, db);
+                            for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                                if (cur_cbs[bi] && cur_cbs[bi] != db) vk_sync_buffer_dev_to_host(c, cur_cbs[bi]);
+                            }
+                            for (uint32_t bi = 0; bi < blit_out_n; ++bi) {
+                                if (blit_out_bufs[bi] && blit_out_bufs[bi] != db) vk_sync_buffer_dev_to_host(c, blit_out_bufs[bi]);
+                            }
+                        }
+                        memset((uint8_t *)db->host_va + fb.offset, byte_v, (size_t)fb.length);
+                        vk_sync_buffer_host_to_dev(c, db);
+                    }
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF && hdr.size >= sizeof(VmiaGpuCmdBlitBufTex) && gctx && !in_rp && c->cmd_copy_img_to_buf) {
+                VmiaGpuCmdBlitBufTex bt;
+                memcpy(&bt, p, sizeof(bt));
+                VkGpuTexture *st = (VkGpuTexture *)kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
+                VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
+                if (st && st->img && db && db->buf && bt.width > 0 && bt.height > 0) {
+                    if (!cb) {
+                        VkCommandBufferAllocateInfo cbai = {
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                            .commandPool = c->cmd_pool, .commandBufferCount = 1,
+                        };
+                        if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                            VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0x1};
+                            (void)c->begin_cmd(cb, &bi);
+                        }
+                    }
+                    if (cb) {
+                        uint32_t bpp = st->bpp ? st->bpp : 4u;
+                        uint32_t row_len = (bt.bytes_per_row >= bt.width * bpp) ? (bt.bytes_per_row / bpp) : 0u;
+                        uint32_t img_h = (bt.bytes_per_image && bt.bytes_per_row) ? (bt.bytes_per_image / bt.bytes_per_row) : 0u;
+                        uint32_t prev_layout = st->cur_layout;
+                        vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        VkBufferImageCopy bic = {
+                            .bufferOffset = bt.buffer_offset,
+                            .bufferRowLength = row_len,
+                            .bufferImageHeight = img_h,
+                            .imageSubresource = {st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1u},
+                            .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, (int32_t)bt.z},
+                            .imageExtent = {bt.width, bt.height, bt.depth ? bt.depth : 1u},
+                        };
+                        c->cmd_copy_img_to_buf(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, db->buf, 1, &bic);
+                        vk_transition_image(c, cb, st, prev_layout ? prev_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        int dup = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dup = 1;
+                        if (!dup && blit_out_n < 16u) blit_out_bufs[blit_out_n++] = db;
+                    }
+                }
             } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_BUF_TO_BUF && hdr.size >= sizeof(VmiaGpuCmdBlitCopyBuf) && gctx) {
                 VmiaGpuCmdBlitCopyBuf bb;
                 memcpy(&bb, p, sizeof(bb));
                 VkGpuBuffer *sb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.src_buffer, VMIA_GPU_OBJ_BUFFER);
                 VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.dst_buffer, VMIA_GPU_OBJ_BUFFER);
-                if (sb && sb->host_va && db && db->host_va && bb.size > 0 &&
+                if (sb && db && bb.size > 0 &&
                     bb.src_offset + bb.size <= sb->length && bb.dst_offset + bb.size <= db->length) {
-                    memcpy((uint8_t *)db->host_va + bb.dst_offset, (const uint8_t *)sb->host_va + bb.src_offset, (size_t)bb.size);
+                    if (!in_rp && sb->buf && db->buf && c->cmd_copy_buf) {
+                        int src_gpu_dirty = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == sb) src_gpu_dirty = 1;
+                        for (uint32_t bi = 0; bi < 32u; ++bi) if (cur_cbs[bi] == sb) src_gpu_dirty = 1;
+                        if (!src_gpu_dirty) vk_sync_buffer_host_to_dev(c, sb);
+                        if (!cb) {
+                            VkCommandBufferAllocateInfo cbai = {
+                                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                .commandPool = c->cmd_pool, .commandBufferCount = 1,
+                            };
+                            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                                VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0x1};
+                                (void)c->begin_cmd(cb, &bi);
+                            }
+                        }
+                        if (cb) {
+                            VkBufferCopy bc = {
+                                .srcOffset = bb.src_offset,
+                                .dstOffset = bb.dst_offset,
+                                .size = bb.size,
+                            };
+                            c->cmd_copy_buf(cb, sb->buf, db->buf, 1, &bc);
+                            if (c->cmd_barrier) {
+                                VkMemoryBarrier mb = {
+                                    .sType = 46u,
+                                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                };
+                                c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               0, 1, &mb, 0, NULL, 0, NULL);
+                            }
+                            int dup = 0;
+                            for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dup = 1;
+                            if (!dup && blit_out_n < 16u) blit_out_bufs[blit_out_n++] = db;
+                        }
+                    } else if (sb->host_va && db->host_va) {
+                        memcpy((uint8_t *)db->host_va + bb.dst_offset, (const uint8_t *)sb->host_va + bb.src_offset, (size_t)bb.size);
+                    }
                 }
+            } else if (hdr.op == VMIA_GPU_CMD_BEGIN_COMPUTE || hdr.op == VMIA_GPU_CMD_END_COMPUTE) {
+                // Compute encoder lifecycle markers (command buffer allocated lazily on dispatch)
             } else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
                 VmiaGpuCmdHandle h;
                 memcpy(&h, p, sizeof(h));
                 VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_COMPUTE_PIPELINE);
+                cur_comp_pso = pso;
                 cur_comp = pso ? pso->pipeline : 0;
-            } else if (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS && cur_comp && c->cmd_dispatch &&
-                       hdr.size >= sizeof(VmiaGpuCmdDispatch)) {
-                VmiaGpuCmdDispatch d;
-                memcpy(&d, p, sizeof(d));
+            } else if ((hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS || hdr.op == VMIA_GPU_CMD_DISPATCH_THREADS ||
+                        hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT) &&
+                       (cur_comp || (cur_comp_pso && cur_comp_pso->vmod)) && c->cmd_dispatch) {
+                int is_ind = (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT);
+                uint32_t dgx = 1u, dgy = 1u, dgz = 1u;
+                uint32_t dtx = 8u, dty = 8u, dtz = 1u;
+                VkGpuBuffer *ind_buf = NULL;
+                uint64_t ind_off = 0u;
+                if (is_ind) {
+                    if (hdr.size < sizeof(VmiaGpuCmdDispatchIndirect) || !gctx || !c->cmd_dispatch_indirect) {
+                        p += hdr.size;
+                        continue;
+                    }
+                    VmiaGpuCmdDispatchIndirect di;
+                    memcpy(&di, p, sizeof(di));
+                    dtx = di.tx ? di.tx : 8u;
+                    dty = di.ty ? di.ty : 8u;
+                    dtz = di.tz ? di.tz : 1u;
+                    ind_buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                    ind_off = di.indirect_offset;
+                    if (!ind_buf || !ind_buf->buf || ind_off + 12ull > ind_buf->length) {
+                        p += hdr.size;
+                        continue;
+                    }
+                    vk_sync_buffer_host_to_dev(c, ind_buf);
+                } else {
+                    if (hdr.size < sizeof(VmiaGpuCmdDispatch)) {
+                        p += hdr.size;
+                        continue;
+                    }
+                    VmiaGpuCmdDispatch d;
+                    memcpy(&d, p, sizeof(d));
+                    dtx = d.tx ? d.tx : 8u;
+                    dty = d.ty ? d.ty : 8u;
+                    dtz = d.tz ? d.tz : 1u;
+                    dgx = d.gx ? d.gx : 1u;
+                    dgy = d.gy ? d.gy : 1u;
+                    dgz = d.gz ? d.gz : 1u;
+                    if (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADS) {
+                        dgx = (dgx + dtx - 1u) / dtx;
+                        dgy = (dgy + dty - 1u) / dty;
+                        dgz = (dgz + dtz - 1u) / dtz;
+                    }
+                }
+                if (cur_comp_pso) {
+                    VkPipeline cp = vk_compute_pso_for_wg(c, cur_comp_pso, dtx, dty, dtz);
+                    if (cp) cur_comp = cp;
+                }
+                if (!cur_comp) {
+                    p += hdr.size;
+                    continue;
+                }
                 if (!cb) {
                     VkCommandBufferAllocateInfo cbai = {
                         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -4289,14 +6392,20 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .flags = 0x1,
                         };
                         (void)c->begin_cmd(cb, &bi);
+                        stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL);
                     }
                 }
                 if (cb) {
                     if (c->cmd_barrier) {
                         for (uint32_t si = 0; si < VMIA_VK_MAX_STORAGE_IMAGES; ++si) {
                             VkGpuTexture *ct = cur_comp_texs[si];
-                            if (ct && ct->img && ct->has_storage_usage && ct->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
-                                vk_transition_image(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);
+                            if (ct && ct->img && ct->has_storage_usage) {
+                                if (!ct->rt_initialized && ct->host_pixels && ct->readback_buf && ct->readback_mem) {
+                                    (void)vk_upload_single_iosurface_tex(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);
+                                    ct->rt_initialized = 1;
+                                } else if (ct->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
+                                    vk_transition_image(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);
+                                }
                             }
                         }
                     }
@@ -4312,7 +6421,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         pc_dirty = 0;
                     }
-                    c->cmd_dispatch(cb, d.gx ? d.gx : 1, d.gy ? d.gy : 1, d.gz ? d.gz : 1);
+                    if (is_ind && ind_buf) {
+                        c->cmd_dispatch_indirect(cb, ind_buf->buf, ind_off);
+                    } else {
+                        c->cmd_dispatch(cb, dgx, dgy, dgz);
+                    }
                     if (c->cmd_barrier) {
                         VkMemoryBarrier mb = {
                             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -4365,7 +6478,49 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 fprintf(stderr, "[vk-submit] calling queue_submit draws=%u idx=%u fbs=%u\n", stat_draws, stat_indexed, tmp_fb_count);
                 fflush(stderr);
             }
-            if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            if (cur_rt && cur_rt->readback_mem && cur_rt->host_pixels) {
+                int dup = 0;
+                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                    if (readback_rts[ri] == cur_rt) dup = 1;
+                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+            }
+#ifndef _WIN32
+            int has_buf_rb = (blit_out_n > 0u || occ_bool_fixup_n > 0u);
+            for (uint32_t bi = 0; !has_buf_rb && bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                if (cur_cbs[bi]) has_buf_rb = 1;
+            }
+            if (c->async_ready && g_vk_trace < 2 && !has_buf_rb) {
+                if (c->async_ready == 1) {
+                    if (pthread_create(&c->async_thread, NULL, vk_async_worker, c) == 0) {
+                        c->async_ready = 2;
+                    }
+                }
+                if (c->async_ready == 2) {
+                    uint64_t fval = (fence && *fence) ? *fence : (c->async_done_fence + 1u);
+                    (void)pthread_mutex_lock(&c->async_mu);
+                    c->async_cb = cb;
+                    c->async_tmp_fbs = tmp_fbs;
+                    c->async_tmp_fb_count = tmp_fb_count;
+                    c->async_tmp_views = tmp_views;
+                    c->async_tmp_view_count = tmp_view_count;
+                    c->async_rb_n = readback_rt_n;
+                    for (uint32_t ri = 0; ri < readback_rt_n && ri < 8u; ++ri)
+                        c->async_rb_rts[ri] = readback_rts[ri];
+                    c->async_pending_fence = fval;
+                    c->async_busy = 1;
+                    (void)pthread_cond_signal(&c->async_cv);
+                    (void)pthread_mutex_unlock(&c->async_mu);
+                    vk_rendered = 1;
+                    if (fence) *fence = fval;
+                    cb = NULL;
+                    tmp_fbs = NULL;
+                    tmp_fb_count = 0;
+                    tmp_views = NULL;
+                    tmp_view_count = 0;
+                }
+            }
+#endif
+            if (cb && c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                 (void)c->queue_wait_idle(c->queue);
                 if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
@@ -4406,12 +6561,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     }
                 }
-                if (cur_rt && cur_rt->readback_mem && cur_rt->host_pixels) {
-                    int dup = 0;
-                    for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                        if (readback_rts[ri] == cur_rt) dup = 1;
-                    if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
-                }
                 for (uint32_t ri = 0; ri < readback_rt_n && c->map_mem && c->unmap_mem; ++ri) {
                     VkGpuTexture *rbt = readback_rts[ri];
                     if (!rbt || !rbt->readback_mem || !rbt->host_pixels) continue;
@@ -4421,9 +6570,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (c->map_mem(c->device, rbt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
                         const uint8_t *src = (const uint8_t *)mapped;
                         uint32_t row_bytes = rbt->width * bpp;
+                        uint32_t copy_bytes = (rbt->bytes_per_row && rbt->bytes_per_row < row_bytes)
+                                                  ? rbt->bytes_per_row : row_bytes;
                         for (uint32_t y = 0; y < rbt->height; ++y) {
-                            memcpy(rbt->host_pixels + (uint64_t)y * rbt->bytes_per_row,
-                                   src + (uint64_t)y * row_bytes, row_bytes);
+                            uint64_t dst_off = (uint64_t)y * rbt->bytes_per_row;
+                            if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
+                            memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
                         }
                         if (g_vk_trace >= 2 && bpp == 4u) {
                             uint32_t nz = 0, sample_px = 0, mid_px = 0;
@@ -4439,18 +6591,44 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->unmap_mem(c->device, rbt->readback_mem);
                     }
                 }
+                for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                    if (cur_cbs[bi]) vk_sync_buffer_dev_to_host(c, cur_cbs[bi]);
+                }
+                for (uint32_t bi = 0; bi < blit_out_n; ++bi) {
+                    if (blit_out_bufs[bi]) vk_sync_buffer_dev_to_host(c, blit_out_bufs[bi]);
+                }
+                for (uint32_t fi = 0; fi < occ_bool_fixup_n; ++fi) {
+                    VkGpuBuffer *b = occ_bool_fixups[fi].buf;
+                    uint64_t off = occ_bool_fixups[fi].offset;
+                    if (b && b->host_va && off + 8ull <= b->length) {
+                        uint64_t v = 0;
+                        memcpy(&v, (const uint8_t *)b->host_va + off, 8);
+                        if (v > 1ull) {
+                            v = 1ull;
+                            memcpy((uint8_t *)b->host_va + off, &v, 8);
+                        }
+                    }
+                }
             }
-            if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
-            if (c->destroy_fb) {
-                for (uint32_t fi = 0; fi < tmp_fb_count; ++fi) c->destroy_fb(c->device, tmp_fbs[fi], NULL);
+            if (cb && c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+            if (tmp_fbs) {
+                if (c->destroy_fb) {
+                    for (uint32_t fi = 0; fi < tmp_fb_count; ++fi) c->destroy_fb(c->device, tmp_fbs[fi], NULL);
+                }
+                free(tmp_fbs);
             }
-            free(tmp_fbs);
+            if (tmp_views) {
+                if (c->destroy_img_view) {
+                    for (uint32_t vi = 0; vi < tmp_view_count; ++vi) c->destroy_img_view(c->device, tmp_views[vi], NULL);
+                }
+                free(tmp_views);
+            }
             (void)stat_draws; (void)stat_indexed; (void)stat_vbytes; (void)stat_fbytes; (void)stat_ftex;
         }
     }
     vk_ctx_unlock(c);
     if (vk_rendered) {
-        if (fence) *fence = 1;
+        if (fence && !*fence) *fence = 1;
         return 0;
     }
     return kernel_gpu_soft_backend.submit(c ? c->soft_ctx : NULL, gctx, cmd, len, fence);
@@ -4458,6 +6636,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
 
 static int vk_wait_fence(void *ctx, uint64_t fence) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
+#ifndef _WIN32
+    if (c && c->async_ready == 2) {
+        (void)pthread_mutex_lock(&c->async_mu);
+        while (c->async_busy && c->async_done_fence < fence) {
+            (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+        }
+        (void)pthread_mutex_unlock(&c->async_mu);
+        return 0;
+    }
+#endif
     return kernel_gpu_soft_backend.wait_fence(c ? c->soft_ctx : NULL, fence);
 }
 
@@ -4465,6 +6653,12 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
     vk_ctx_lock(c);
+    if (t && t->upload_pending) {
+        vk_flush_pending_uploads(c);
+    }
+    if (t && (t->rt_initialized || t->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
+        vk_async_drain(c);
+    }
     // Upload pixels into the real VkImage via staging buffer + vkCmdCopyBufferToImage.
     if (c && t && d && px && t->img && t->readback_buf && t->readback_mem &&
         c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
@@ -4472,65 +6666,93 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
         c->cmd_copy_buf_to_img && c->queue_submit && c->queue_wait_idle) {
         uint32_t mips = t->mip_levels ? t->mip_levels : 1u;
         uint32_t lays = t->array_layers ? t->array_layers : 1u;
+        uint32_t tdepth = (t->texture_type == 7u && t->depth) ? t->depth : 1u;
         uint32_t mw = (d->level < mips && (t->width >> d->level) > 0u) ? (t->width >> d->level) : 1u;
         uint32_t mh = (d->level < mips && (t->height >> d->level) > 0u) ? (t->height >> d->level) : 1u;
+        uint32_t md = (t->texture_type == 7u && d->level < mips && (tdepth >> d->level) > 0u) ? (tdepth >> d->level) : 1u;
         uint32_t uw = d->width ? d->width : mw;
         uint32_t uh = d->height ? d->height : mh;
+        uint32_t ud = (t->texture_type == 7u && d->depth) ? d->depth : 1u;
         uint32_t bpp = t->bpp ? t->bpp : 4u;
-        if (d->level < mips && d->slice < lays &&
-            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0) {
-            uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)bpp;
+        if (d->level < mips && d->slice < lays && d->z + ud <= md &&
+            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0) {
+            uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)ud * (uint64_t)bpp;
             void *mapped = NULL;
             if (c->map_mem(c->device, t->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
                 uint32_t dst_stride = uw * bpp;
                 uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : dst_stride;
                 uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
-                for (uint32_t y = 0; y < uh; ++y) {
-                    memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
-                           (const uint8_t *)px + (uint64_t)y * src_stride, copy_w);
+                uint64_t dst_slice = (uint64_t)dst_stride * uh;
+                uint64_t src_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)src_stride * uh);
+                for (uint32_t z = 0; z < ud; ++z) {
+                    for (uint32_t y = 0; y < uh; ++y) {
+                        memcpy((uint8_t *)mapped + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
+                               (const uint8_t *)px + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                    }
                 }
                 c->unmap_mem(c->device, t->readback_mem);
 
-                VkCommandBuffer cb = NULL;
-                VkCommandBufferAllocateInfo cbai = {
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                    .commandPool = c->cmd_pool,
-                    .commandBufferCount = 1,
+                VkBufferImageCopy bic = {
+                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
+                    .imageExtent = {uw, uh, ud},
                 };
-                if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
-                    VkCommandBufferBeginInfo bi = {
-                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                        .flags = 0x1,
-                    };
-                    (void)c->begin_cmd(cb, &bi);
-                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                    VkBufferImageCopy bic = {
-                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
-                        .imageOffset = {(int32_t)d->x, (int32_t)d->y, 0},
-                        .imageExtent = {uw, uh, 1},
-                    };
-                    c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    t->rt_initialized = 1;
-                    (void)c->end_cmd(cb);
-                    VkSubmitInfo si = {
-                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                int queued = 0;
+                if (g_vk_trace < 2) {
+                    if (c->pending_upload_count == c->pending_upload_cap) {
+                        uint32_t ncap = c->pending_upload_cap ? c->pending_upload_cap * 2u : 32u;
+                        void *np = realloc(c->pending_uploads, (size_t)ncap * sizeof(*c->pending_uploads));
+                        if (np) {
+                            c->pending_uploads = np;
+                            c->pending_upload_cap = ncap;
+                        }
+                    }
+                    if (c->pending_upload_count < c->pending_upload_cap) {
+                        c->pending_uploads[c->pending_upload_count].tex = t;
+                        c->pending_uploads[c->pending_upload_count].bic = bic;
+                        c->pending_upload_count++;
+                        t->upload_pending = 1;
+                        queued = 1;
+                    }
+                }
+                if (!queued) {
+                    vk_async_drain(c);
+                    VkCommandBuffer cb = NULL;
+                    VkCommandBufferAllocateInfo cbai = {
+                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                        .commandPool = c->cmd_pool,
                         .commandBufferCount = 1,
-                        .pCommandBuffers = &cb,
                     };
-                    if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
-                        (void)c->queue_wait_idle(c->queue);
+                    if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                        VkCommandBufferBeginInfo bi = {
+                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                            .flags = 0x1,
+                        };
+                        (void)c->begin_cmd(cb, &bi);
+                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        t->rt_initialized = 1;
+                        (void)c->end_cmd(cb);
+                        VkSubmitInfo si = {
+                            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .commandBufferCount = 1,
+                            .pCommandBuffers = &cb,
+                        };
+                        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                            (void)c->queue_wait_idle(c->queue);
+                        }
+                        if (g_vk_trace >= 2) {
+                            const uint8_t *b = (const uint8_t *)px;
+                            fprintf(stderr, "[vk-upload] %ux%u fmt=%u bpp=%u first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                    uw, uh, t->pixel_format, bpp,
+                                    up_bytes > 0 ? b[0] : 0, up_bytes > 1 ? b[1] : 0, up_bytes > 2 ? b[2] : 0, up_bytes > 3 ? b[3] : 0,
+                                    up_bytes > 4 ? b[4] : 0, up_bytes > 5 ? b[5] : 0, up_bytes > 6 ? b[6] : 0, up_bytes > 7 ? b[7] : 0,
+                                    up_bytes > 8 ? b[8] : 0, up_bytes > 9 ? b[9] : 0, up_bytes > 10 ? b[10] : 0, up_bytes > 11 ? b[11] : 0,
+                                    up_bytes > 12 ? b[12] : 0, up_bytes > 13 ? b[13] : 0, up_bytes > 14 ? b[14] : 0, up_bytes > 15 ? b[15] : 0);
+                        }
+                        if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
                     }
-                    if (g_vk_trace >= 2) {
-                        const uint8_t *b = (const uint8_t *)px;
-                        fprintf(stderr, "[vk-upload] %ux%u fmt=%u bpp=%u first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-                                uw, uh, t->pixel_format, bpp,
-                                up_bytes > 0 ? b[0] : 0, up_bytes > 1 ? b[1] : 0, up_bytes > 2 ? b[2] : 0, up_bytes > 3 ? b[3] : 0,
-                                up_bytes > 4 ? b[4] : 0, up_bytes > 5 ? b[5] : 0, up_bytes > 6 ? b[6] : 0, up_bytes > 7 ? b[7] : 0,
-                                up_bytes > 8 ? b[8] : 0, up_bytes > 9 ? b[9] : 0, up_bytes > 10 ? b[10] : 0, up_bytes > 11 ? b[11] : 0,
-                                up_bytes > 12 ? b[12] : 0, up_bytes > 13 ? b[13] : 0, up_bytes > 14 ? b[14] : 0, up_bytes > 15 ? b[15] : 0);
-                    }
-                    if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
                 }
             }
         }
@@ -4542,7 +6764,230 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
 static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, void *out) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
+    vk_ctx_lock(c);
+    if (t && t->upload_pending) {
+        vk_flush_pending_uploads(c);
+    }
+    vk_async_drain(c);
+    // Read back rendered/uploaded pixels from the real VkImage via staging buffer + vkCmdCopyImageToBuffer.
+    if (c && t && d && out && t->img && t->readback_buf && t->readback_mem &&
+        (t->rt_initialized || t->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED) &&
+        c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
+        c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd && c->cmd_barrier &&
+        c->cmd_copy_img_to_buf && c->queue_submit && c->queue_wait_idle) {
+        uint32_t mips = t->mip_levels ? t->mip_levels : 1u;
+        uint32_t lays = t->array_layers ? t->array_layers : 1u;
+        uint32_t tdepth = (t->texture_type == 7u && t->depth) ? t->depth : 1u;
+        uint32_t mw = (d->level < mips && (t->width >> d->level) > 0u) ? (t->width >> d->level) : 1u;
+        uint32_t mh = (d->level < mips && (t->height >> d->level) > 0u) ? (t->height >> d->level) : 1u;
+        uint32_t md = (t->texture_type == 7u && d->level < mips && (tdepth >> d->level) > 0u) ? (tdepth >> d->level) : 1u;
+        uint32_t uw = d->width ? d->width : mw;
+        uint32_t uh = d->height ? d->height : mh;
+        uint32_t ud = (t->texture_type == 7u && d->depth) ? d->depth : 1u;
+        uint32_t bpp = t->bpp ? t->bpp : 4u;
+        uint64_t rb_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)ud * (uint64_t)bpp;
+        uint64_t cap_bytes = (uint64_t)t->width * (uint64_t)t->height * (uint64_t)tdepth * (uint64_t)bpp;
+        if (d->level < mips && d->slice < lays && d->z + ud <= md &&
+            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0 &&
+            rb_bytes > 0 && rb_bytes <= cap_bytes) {
+            VkCommandBuffer cb = NULL;
+            VkCommandBufferAllocateInfo cbai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = c->cmd_pool,
+                .commandBufferCount = 1,
+            };
+            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = 0x1,
+                };
+                (void)c->begin_cmd(cb, &bi);
+                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkBufferImageCopy bic = {
+                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
+                    .imageExtent = {uw, uh, ud},
+                };
+                c->cmd_copy_img_to_buf(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->readback_buf, 1, &bic);
+                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                (void)c->end_cmd(cb);
+                VkSubmitInfo si = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cb,
+                };
+                int ok = 0;
+                if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                    (void)c->queue_wait_idle(c->queue);
+                    void *mapped = NULL;
+                    if (c->map_mem(c->device, t->readback_mem, 0, rb_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                        uint32_t src_stride = uw * bpp;
+                        uint32_t dst_stride = d->bytes_per_row ? d->bytes_per_row : src_stride;
+                        uint32_t copy_w = src_stride < dst_stride ? src_stride : dst_stride;
+                        uint64_t src_slice = (uint64_t)src_stride * uh;
+                        uint64_t dst_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)dst_stride * uh);
+                        for (uint32_t z = 0; z < ud; ++z) {
+                            for (uint32_t y = 0; y < uh; ++y) {
+                                memcpy((uint8_t *)out + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
+                                       (const uint8_t *)mapped + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                            }
+                        }
+                        c->unmap_mem(c->device, t->readback_mem);
+                        ok = 1;
+                    }
+                }
+                if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                if (ok) {
+                    vk_ctx_unlock(c);
+                    return 0;
+                }
+            }
+        }
+    }
+    vk_ctx_unlock(c);
     return kernel_gpu_soft_backend.texture_read(c ? c->soft_ctx : NULL, t ? t->soft_tex : NULL, d, out);
+}
+
+static void *vk_stitched_library_create(void *ctx, const KernelGpuContext *gctx, const void *data, size_t size) {
+    (void)ctx;
+    if (!gctx || !data || size < sizeof(VmiaGpuStitchedHeader)) return NULL;
+    const uint8_t *buf = (const uint8_t *)data;
+    size_t pos = 0;
+    VmiaGpuStitchedHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    pos += sizeof(hdr);
+    if (hdr.magic != VMIA_GPU_STITCH_MAGIC || hdr.function_count == 0 || hdr.function_count > 4096u ||
+        hdr.graph_count == 0 || hdr.graph_count > 256u)
+        return NULL;
+
+    AirLlvmLinkedFn *linked = calloc(hdr.function_count, sizeof(*linked));
+    if (!linked) return NULL;
+    uint32_t linked_cnt = 0;
+    uint64_t libs_hash = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0; i < hdr.function_count; ++i) {
+        if (pos + 4u > size) { free(linked); return NULL; }
+        uint32_t fh = 0;
+        memcpy(&fh, buf + pos, 4u);
+        pos += 4u;
+        VkGpuFunction *f = (VkGpuFunction *)kernel_gpu_lookup(gctx, fh, VMIA_GPU_OBJ_FUNCTION);
+        if (!f || !f->lib_ref || !f->lib_ref->has_mtlb || !f->fn_name[0]) { free(linked); return NULL; }
+        const AirMtlbFunction *mf = air_mtlb_find(&f->lib_ref->mtlb, f->fn_name);
+        if (!mf || mf->bitcode_offset > f->lib_ref->mtlb.slice_size ||
+            mf->bitcode_size > f->lib_ref->mtlb.slice_size - mf->bitcode_offset) {
+            free(linked);
+            return NULL;
+        }
+        linked[linked_cnt++] = (AirLlvmLinkedFn){
+            .bc_data = f->lib_ref->mtlb.slice + mf->bitcode_offset,
+            .bc_size = (size_t)mf->bitcode_size,
+            .name = f->fn_name,
+        };
+        libs_hash = vk_fnv1a(libs_hash, &f->lib_ref->mtlb_hash, sizeof(f->lib_ref->mtlb_hash));
+        libs_hash = vk_fnv1a(libs_hash, f->fn_name, strlen(f->fn_name) + 1u);
+    }
+
+    VkGpuLibrary *lib = calloc(1, sizeof(*lib));
+    if (!lib) { free(linked); return NULL; }
+    atomic_init(&lib->refs, 1u);
+    lib->stitched_fns = calloc(hdr.graph_count, sizeof(VkStitchedFn));
+    if (!lib->stitched_fns) { free(lib); free(linked); return NULL; }
+
+    for (uint32_t gi = 0; gi < hdr.graph_count; ++gi) {
+        if (pos + sizeof(VmiaGpuStitchedGraphHeader) > size) { vk_library_release(lib); free(linked); return NULL; }
+        size_t g_start = pos;
+        VmiaGpuStitchedGraphHeader gh;
+        memcpy(&gh, buf + pos, sizeof(gh));
+        pos += sizeof(gh);
+        if (gh.name_len > 4096u || gh.total_node_count == 0 || gh.total_node_count > 4096u ||
+            gh.graph_node_count > 4096u || pos + gh.name_len > size) {
+            vk_library_release(lib);
+            free(linked);
+            return NULL;
+        }
+        char gname[128] = {0};
+        uint32_t gn = gh.name_len < sizeof(gname) - 1u ? gh.name_len : (uint32_t)(sizeof(gname) - 1u);
+        if (gn) memcpy(gname, buf + pos, gn);
+        pos += gh.name_len;
+
+        AirLlvmStitchNode *nodes = calloc(gh.total_node_count, sizeof(*nodes));
+        uint32_t *arg_pool = calloc((size_t)gh.total_node_count * 16u + 64u, sizeof(uint32_t));
+        char **name_pool = calloc(gh.total_node_count, sizeof(char *));
+        if (!nodes || !arg_pool || !name_pool) {
+            free(nodes); free(arg_pool); free(name_pool);
+            vk_library_release(lib); free(linked); return NULL;
+        }
+        size_t arg_used = 0;
+        size_t arg_cap = (size_t)gh.total_node_count * 16u + 64u;
+        int parse_ok = 1;
+        for (uint32_t ni = 0; ni < gh.total_node_count; ++ni) {
+            if (pos + sizeof(VmiaGpuStitchedNodeHeader) > size) { parse_ok = 0; break; }
+            VmiaGpuStitchedNodeHeader nh;
+            memcpy(&nh, buf + pos, sizeof(nh));
+            pos += sizeof(nh);
+            if (nh.name_len > 4096u || nh.arg_count > 64u || nh.ctrl_dep_count > 64u ||
+                pos + nh.name_len > size) { parse_ok = 0; break; }
+            if (nh.name_len > 0) {
+                name_pool[ni] = malloc(nh.name_len + 1u);
+                if (!name_pool[ni]) { parse_ok = 0; break; }
+                memcpy(name_pool[ni], buf + pos, nh.name_len);
+                name_pool[ni][nh.name_len] = '\0';
+            }
+            pos += nh.name_len;
+            if (pos + (size_t)(nh.arg_count + nh.ctrl_dep_count) * 4u > size) { parse_ok = 0; break; }
+            if (arg_used + nh.arg_count > arg_cap) { parse_ok = 0; break; }
+            uint32_t *nargs = arg_pool + arg_used;
+            for (uint32_t ai = 0; ai < nh.arg_count; ++ai) {
+                memcpy(&nargs[ai], buf + pos, 4u);
+                pos += 4u;
+            }
+            arg_used += nh.arg_count;
+            pos += (size_t)nh.ctrl_dep_count * 4u;
+            nodes[ni] = (AirLlvmStitchNode){
+                .kind = nh.kind,
+                .flags = nh.flags,
+                .value0 = nh.value0,
+                .value1 = nh.value1,
+                .name = name_pool[ni],
+                .args = nargs,
+                .arg_count = nh.arg_count,
+            };
+        }
+        if (parse_ok && pos + (size_t)gh.graph_node_count * 4u <= size) {
+            pos += (size_t)gh.graph_node_count * 4u;
+        } else {
+            parse_ok = 0;
+        }
+
+        if (parse_ok) {
+            uint64_t spv_key = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-stitch-v6", 14);
+            spv_key = vk_fnv1a(spv_key, &libs_hash, sizeof(libs_hash));
+            spv_key = vk_fnv1a(spv_key, buf + g_start, pos - g_start);
+            AirSpirvModule spv;
+            memset(&spv, 0, sizeof(spv));
+            int rc = vk_spv_cache_load(spv_key, &spv);
+            int from_cache = (rc == 0);
+            if (!from_cache) {
+                rc = air_llvm_stitch_graph_to_spirv(linked, linked_cnt, gname, nodes, gh.total_node_count, &spv);
+            }
+            if (rc == 0 && air_spirv_validate_basic(spv.words, spv.word_count) == 0) {
+                if (!from_cache) vk_spv_cache_save(spv_key, &spv);
+                snprintf(lib->stitched_fns[lib->stitched_count].name,
+                         sizeof(lib->stitched_fns[lib->stitched_count].name), "%s", gname);
+                lib->stitched_fns[lib->stitched_count].spv = spv;
+                lib->stitched_count++;
+            } else {
+                air_spirv_destroy(&spv);
+                parse_ok = 0;
+            }
+        }
+        for (uint32_t ni = 0; ni < gh.total_node_count; ++ni) free(name_pool[ni]);
+        free(name_pool);
+        free(arg_pool);
+        free(nodes);
+        if (!parse_ok) { vk_library_release(lib); free(linked); return NULL; }
+    }
+    free(linked);
+    return lib;
 }
 
 const KernelGpuBackend kernel_gpu_vulkan_backend = {
@@ -4554,6 +6999,7 @@ const KernelGpuBackend kernel_gpu_vulkan_backend = {
     .texture_create = vk_texture_create,
     .library_create = vk_library_create,
     .library_create_opts = vk_library_create_opts,
+    .stitched_library_create = vk_stitched_library_create,
     .library_get_functions = vk_library_get_functions,
     .get_function_type = vk_get_function_type,
     .function_create = vk_function_create,

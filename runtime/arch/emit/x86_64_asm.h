@@ -359,6 +359,62 @@ static inline void x64_store_disp(X64Buf *b, unsigned size_log2, unsigned base, 
     }
 }
 
+// LOCK CMPXCHG [base + disp], src (compares/updates AL/AX/EAX/RAX)
+static inline void x64_lock_cmpxchg_disp(X64Buf *b, unsigned size_log2, unsigned base, int32_t disp, unsigned src) {
+    x64_u8(b, 0xf0u);
+    if (size_log2 == 0) {
+        x64_rex(b, 0, src, 0, base, src >= 4);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xb0u);
+        x64_modrm_disp(b, src, base, disp);
+    } else if (size_log2 == 1) {
+        x64_u8(b, 0x66u);
+        x64_rex(b, 0, src, 0, base, 0);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xb1u);
+        x64_modrm_disp(b, src, base, disp);
+    } else {
+        x64_rex(b, size_log2 == 3, src, 0, base, 0);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xb1u);
+        x64_modrm_disp(b, src, base, disp);
+    }
+}
+
+// LOCK XADD [base + disp], src (atomically adds src to mem and returns old mem in src)
+static inline void x64_lock_xadd_disp(X64Buf *b, unsigned size_log2, unsigned base, int32_t disp, unsigned src) {
+    x64_u8(b, 0xf0u);
+    if (size_log2 == 0) {
+        x64_rex(b, 0, src, 0, base, src >= 4);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xc0u);
+        x64_modrm_disp(b, src, base, disp);
+    } else if (size_log2 == 1) {
+        x64_u8(b, 0x66u);
+        x64_rex(b, 0, src, 0, base, 0);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xc1u);
+        x64_modrm_disp(b, src, base, disp);
+    } else {
+        x64_rex(b, size_log2 == 3, src, 0, base, 0);
+        x64_u8(b, 0x0fu); x64_u8(b, 0xc1u);
+        x64_modrm_disp(b, src, base, disp);
+    }
+}
+
+// XCHG [base + disp], src (implicitly locked on x86-64)
+static inline void x64_xchg_disp(X64Buf *b, unsigned size_log2, unsigned base, int32_t disp, unsigned src) {
+    if (size_log2 == 0) {
+        x64_rex(b, 0, src, 0, base, src >= 4);
+        x64_u8(b, 0x86u);
+        x64_modrm_disp(b, src, base, disp);
+    } else if (size_log2 == 1) {
+        x64_u8(b, 0x66u);
+        x64_rex(b, 0, src, 0, base, 0);
+        x64_u8(b, 0x87u);
+        x64_modrm_disp(b, src, base, disp);
+    } else {
+        x64_rex(b, size_log2 == 3, src, 0, base, 0);
+        x64_u8(b, 0x87u);
+        x64_modrm_disp(b, src, base, disp);
+    }
+}
+
 static inline void x64_load_sib(X64Buf *b, unsigned size_log2, unsigned dst, unsigned base, unsigned idx) {
     if (size_log2 == 0) {
         x64_rex(b, 0, dst, idx, base, 0);
@@ -862,6 +918,34 @@ static inline void x64_rounds(X64Buf *b, int is64, unsigned d, unsigned s, uint8
     x64_rex(b, 0, d, 0, s, 0);
     x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, is64 ? 0x0bu : 0x0au);
     x64_modrm_reg(b, d, s);
+    x64_u8(b, imm8);
+}
+
+// ROUNDPS/ROUNDPD (SSE4.1): packed lanes of d = lanes of s rounded to integral values.
+static inline void x64_roundp(X64Buf *b, int is64, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, is64 ? 0x09u : 0x08u);
+    x64_modrm_reg(b, d, s);
+    x64_u8(b, imm8);
+}
+
+// VCVTPH2PS (F16C): convert 4 half-precision floats in low 64 bits of s to 4 single-precision floats in d.
+static inline void x64_vcvtph2ps(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xc4u);
+    x64_u8(b, (uint8_t)(((d < 8u) << 7) | 0x40u | ((s < 8u) << 5) | 0x02u));
+    x64_u8(b, 0x79u);
+    x64_u8(b, 0x13u);
+    x64_modrm_reg(b, d, s);
+}
+
+// VCVTPS2PH (F16C): convert 4 single-precision floats in s to 4 half-precision floats in low 64 bits of d (high 64 zeroed).
+static inline void x64_vcvtps2ph(X64Buf *b, unsigned d, unsigned s, uint8_t imm8) {
+    x64_u8(b, 0xc4u);
+    x64_u8(b, (uint8_t)(((s < 8u) << 7) | 0x40u | ((d < 8u) << 5) | 0x03u));
+    x64_u8(b, 0x79u);
+    x64_u8(b, 0x1du);
+    x64_modrm_reg(b, s, d);
     x64_u8(b, imm8);
 }
 

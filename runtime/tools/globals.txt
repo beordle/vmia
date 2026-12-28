@@ -129,6 +129,7 @@ host/posix/host_file.c futimens_broker instance  brokered futimens() hook of a c
 host/posix/host_file.c fd_locks_broker instance  brokered read of a descriptor's host locks for a caged worker
 host/posix/host_file.c owner_broker instance  brokered owner records (user attributes) of a caged worker
 host/posix/host_file.c xattr_broker instance  brokered guest extended attributes (BIO_XATTR) of a caged worker
+host/posix/host_file.c internal_xattr_broker instance  brokered internal directory/storage attributes (BIO_INTERNAL_XATTR) of a caged worker
 host/posix/host_net.c offline_net instance  the sockets of an instance with no network (--egress deny; host/common/offline_net.h), set once before any guest socket; each host process has its copy, as of its descriptors
 host/posix/host_socket.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
 host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker
@@ -141,6 +142,7 @@ host/vulkan/air_llvm.c g_llvm host  the host's libLLVM and its entry points, loa
 host/vulkan/air_llvm.c g_llvm_lock host  guards its loading
 host/vulkan/gpu_vk.c g_vk_cache_dir host  where this host process keeps compiled shaders, set once before any (kernel_gpu_vulkan_set_cache_dir)
 host/vulkan/gpu_vk.c g_vk_trace host  --debug darwin-gpu-trace, set once
+host/vulkan/gpu_vk.c g_vk_sws_handle host  dlopen handle of bundled libvk_swiftshader.so, kept open across probe and worker init
 host/vulkan/gpu_vk.c warned_no_llvm host  that the host's lack of libLLVM was said, once
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made

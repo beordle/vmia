@@ -17,12 +17,14 @@
 # Environment overrides:
 #   SWIFTSHADER_REPO        Git remote (default: https://github.com/google/swiftshader.git)
 #   SWIFTSHADER_COMMIT      Pinned upstream commit SHA
+#   SWIFTSHADER_BACKEND     Reactor backend: Subzero (default, ~4 MB) | LLVM (~22 MB, handles huge shaders)
 #   SWIFTSHADER_STATIC_CXX  auto (default) | 1 (require -static-libstdc++ -static-libgcc) | 0
 #   JOBS                    Parallel build jobs (default: host CPU count)
 set -eu
 
 SWIFTSHADER_REPO="${SWIFTSHADER_REPO:-https://github.com/google/swiftshader.git}"
 SWIFTSHADER_COMMIT="${SWIFTSHADER_COMMIT:-8c473a111d30c193683b93600b6f571940800d08}"
+SWIFTSHADER_BACKEND="${SWIFTSHADER_BACKEND:-Subzero}"
 SWIFTSHADER_STATIC_CXX="${SWIFTSHADER_STATIC_CXX:-auto}"
 
 OUT_DIR="${1:-${VMIA_HOME:-$HOME/.vmia}/lib}"
@@ -35,11 +37,23 @@ if [ "$host_os" != "Linux" ]; then
     printf 'build_swiftshader.sh: Linux host required for libvk_swiftshader.so (got %s)\n' "$host_os" >&2
     exit 1
 fi
-case "$host_arch" in
-    x86_64|amd64|i386|i686|armv7*|mipsel) ;;
+case "$SWIFTSHADER_BACKEND" in
+    Subzero|subzero)
+        SWIFTSHADER_BACKEND=Subzero
+        case "$host_arch" in
+            x86_64|amd64|i386|i686|armv7*|mipsel) ;;
+            *)
+                printf 'build_swiftshader.sh: Subzero backend does not support arch %s (use SWIFTSHADER_BACKEND=LLVM)\n' "$host_arch" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    LLVM|llvm)
+        SWIFTSHADER_BACKEND=LLVM
+        ;;
     *)
-        printf 'build_swiftshader.sh: Subzero backend does not support arch %s (only x86_64/x86/arm/mipsel)\n' "$host_arch" >&2
-        exit 1
+        printf 'build_swiftshader.sh: invalid SWIFTSHADER_BACKEND=%s (expected Subzero|LLVM)\n' "$SWIFTSHADER_BACKEND" >&2
+        exit 2
         ;;
 esac
 
@@ -77,7 +91,7 @@ OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 WORK_DIR=$(CDPATH= cd -- "$WORK_DIR" && pwd)
 
 SRC_DIR="$WORK_DIR/src"
-BUILD_DIR="$WORK_DIR/build-subzero"
+BUILD_DIR="$WORK_DIR/build-$SWIFTSHADER_BACKEND"
 
 # 1. Shallow-fetch the pinned upstream commit without pulling test/LLVM submodules.
 if [ ! -d "$SRC_DIR/.git" ]; then
@@ -97,6 +111,27 @@ fi
 # Prevent SwiftShader's CMakeLists.txt from trying to download gerrit's commit-msg hook.
 mkdir -p "$SRC_DIR/.git/hooks"
 [ -f "$SRC_DIR/.git/hooks/commit-msg" ] || : > "$SRC_DIR/.git/hooks/commit-msg"
+
+# Replace spirv-opt's full RegisterPerformancePasses() with the minimal specialization +
+# function-inlining passes SwiftShader actually needs, avoiding multi-minute stalls in
+# CCPPass::VisitPhi on complex translated Metal/VFX shaders.
+if [ -f "$SRC_DIR/src/Vulkan/VkPipeline.cpp" ] && grep -q 'opt\.RegisterPerformancePasses();' "$SRC_DIR/src/Vulkan/VkPipeline.cpp"; then
+    python3 - "$SRC_DIR/src/Vulkan/VkPipeline.cpp" << 'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p, "r", encoding="utf-8").read()
+old = "\t\topt.RegisterPerformancePasses();"
+new = (
+    "\t\topt.RegisterPass(spvtools::CreateFreezeSpecConstantValuePass());\n"
+    "\t\topt.RegisterPass(spvtools::CreateFoldSpecConstantOpAndCompositePass());\n"
+    "\t\topt.RegisterPass(spvtools::CreateInlineExhaustivePass());\n"
+    "\t\topt.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());\n"
+    "\t\topt.RegisterPass(spvtools::CreateEliminateDeadConstantPass());"
+)
+if old in s:
+    open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYEOF
+fi
 
 # 2. Probe static libstdc++/libgcc support for a maximally self-contained .so.
 shared_ldflags="-Wl,-z,noexecstack"
@@ -135,7 +170,7 @@ case "$SWIFTSHADER_STATIC_CXX" in
         ;;
 esac
 
-# 3. Configure and build vk_swiftshader (Subzero Reactor, headless, no LLVM).
+# 3. Configure and build vk_swiftshader (headless).
 gen_flag=
 if command -v ninja >/dev/null 2>&1; then
     gen_flag="-G Ninja"
@@ -144,7 +179,7 @@ fi
 # shellcheck disable=SC2086 # gen_flag is either empty or "-G Ninja"
 cmake $gen_flag -S "$SRC_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DREACTOR_BACKEND=Subzero \
+    -DREACTOR_BACKEND="$SWIFTSHADER_BACKEND" \
     -DSWIFTSHADER_BUILD_TESTS=OFF \
     -DSWIFTSHADER_BUILD_BENCHMARKS=OFF \
     -DSWIFTSHADER_BUILD_PVR=OFF \

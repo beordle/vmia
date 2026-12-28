@@ -985,7 +985,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         uint32_t ool_size = 0;
         if (req_gen != WS_VIRTUAL_DISPLAY_GEN) {
             unsigned char blob[512];
-            ool_size = (uint32_t)ws_build_virtual_display_blob(blob, sizeof(blob), 1920, 1080);
+            ool_size = (uint32_t)ws_build_virtual_display_blob(blob, sizeof(blob), 1280, 720);
             uint64_t alloc_len = (ool_size + memory->page_size - 1) & ~(memory->page_size - 1);
             GuestSyscall map = {
                 .number = 222,
@@ -1160,7 +1160,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         DarwinMachHeader hdr = {
             .bits = 18u << 8, .size = 60, .local_port = local, .id = (int32_t)(id + 100),
         };
-        float f0 = 24.0f, f1 = 1080.0f, f2 = 1920.0f;
+        float f0 = 24.0f, f1 = 720.0f, f2 = 1280.0f;
         uint32_t u0 = 0, u1 = 1, u2 = 2;
         memcpy(reply, &hdr, sizeof(hdr));
         put_ndr(reply + 24);

@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#undef PAGE_SIZE
+#undef FPSIMD_MAGIC
+#undef ESR_MAGIC
 enum {
     SVC_BYTES = 4,
     LINUX_MINSIGSTKSZ = 5120,
