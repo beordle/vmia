@@ -910,7 +910,7 @@ typedef struct {
     VkPipelineLayout empty_layout;
     VkRenderPass default_rp;
     VkRenderPass load_rp;
-    VkRpCacheEntry rp_cache[64];
+    VkRpCacheEntry rp_cache[512];
     uint32_t rp_cache_count;
     VkBuffer dummy_buf;
     VkDeviceMemory dummy_buf_mem;
@@ -3047,7 +3047,7 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         }
         if (eq) return c->rp_cache[i].rp;
     }
-    if (!c->create_render_pass || c->rp_cache_count >= 64u) {
+    if (!c->create_render_pass || c->rp_cache_count >= 512u) {
         return (load_ops[0] == 0u && c->load_rp) ? c->load_rp : c->default_rp;
     }
     VkAttachmentDescription atts[9];
