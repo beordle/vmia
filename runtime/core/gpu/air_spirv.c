@@ -776,6 +776,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         strcmp(s, "simd_any") == 0 || strncmp(s, "simd_any.", 9) == 0 ||
         strncmp(s, "simd_shuffle", 12) == 0 || strncmp(s, "quad_shuffle", 12) == 0 ||
         strncmp(s, "quad_broadcast.", 15) == 0 || strncmp(s, "quad_sum.", 9) == 0 ||
+        strncmp(s, "quad_product.", 13) == 0 ||
         strncmp(s, "simd_prefix_inclusive_sum.", 26) == 0 ||
         strncmp(s, "simd_prefix_exclusive_sum.", 26) == 0 ||
         strncmp(s, "simd_prefix_inclusive_product.", 30) == 0 ||
@@ -991,6 +992,7 @@ typedef struct {
     uint32_t fn_var_id;   // Function-scope OpVariable ID for cross-block SSA transport (0 if local)
     SpvValKind fn_var_kind;
     uint32_t ptr_word_id; // for SPV_VAL_PTR: u32 SSA ID of SSBO word offset in def_bb (0 if none)
+    uint32_t ptr_slot_id; // for SPV_VAL_PTR: dynamic u32 SSA ID of SSBO slot 0..15 (0 if static res_slot)
     uint32_t ptr_byte_rem_id; // for SPV_VAL_PTR: dynamic u32 SSA ID of (byte_off & 3) in def_bb (0 if constant)
     uint8_t ptr_byte_rem; // for SPV_VAL_PTR: byte offset modulo 4 (for i8/i16 sub-word loads)
     uint8_t is_num_int_vec; // for SPV_VAL_VEC2/3/4: numeric int lanes (e.g. GlobalInvocationId), use ConvertFToU on extract
@@ -2434,6 +2436,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             const char *cn = mod->funcs[mod->insts[ii].callee_func_idx].name;
             if (cn && strncmp(cn, "air.get_simdgroup_size", 22) == 0) { has_sg_sz = 1; cap_gn_base = 1; }
             if (cn && strstr(cn, "simd_shuffle_rotate_") != NULL) { has_sg_sz = 1; has_sg_lid = 1; cap_gn_base = 1; }
+            if (cn && (strstr(cn, "quad_shuffle_up.") != NULL || strstr(cn, "quad_shuffle_down.") != NULL)) {
+                has_sg_lid = 1; cap_gn_base = 1;
+            }
         }
     }
     if (stage == AIR_FUNC_VERTEX && vin_int_mask) {
@@ -3463,12 +3468,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     }
     typedef struct {
         uint32_t phi_var_id;
+        uint32_t phi_slot_var_id;
         uint32_t val_ssa;
         uint32_t pred_bb;
         SpvValKind kind;
         size_t next;
     } SpvPhiCopy;
     uint32_t *phi_var_by_inst = NULL;
+    uint32_t *phi_slot_var_by_inst = NULL;
     SpvValKind *phi_kind_by_inst = NULL;
     size_t *phi_copy_head = NULL;
     SpvPhiCopy *phi_copies = NULL;
@@ -3573,6 +3580,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&fn_init, id_c_vec4_one);
 
         phi_var_by_inst = calloc(max_insts ? max_insts : 1u, sizeof(uint32_t));
+        phi_slot_var_by_inst = calloc(max_insts ? max_insts : 1u, sizeof(uint32_t));
         phi_kind_by_inst = calloc(max_insts ? max_insts : 1u, sizeof(SpvValKind));
         phi_copy_head = malloc(num_bbs_used * sizeof(size_t));
         if (phi_copy_head) {
@@ -3614,6 +3622,33 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_push(&fn_init, spv_kind_zero_id(&ctx, pk));
                         phi_var_by_inst[i] = pvid;
                         phi_kind_by_inst[i] = pk;
+                        uint32_t psvid = 0u;
+                        if (pk == SPV_VAL_PTR && ins->phi_count >= 2u && has_buf && phi_slot_var_by_inst) {
+                            uint32_t slot_mask = 0u;
+                            for (uint32_t k = 0; k < ins->phi_count; ++k) {
+                                uint32_t pv_s = ins->phi_vals[k];
+                                for (uint32_t bi = 0; bi < mod->binding_count; ++bi) {
+                                    const AirBindingDesc *b = &mod->bindings[bi];
+                                    if (b->kind == AIR_BIND_BUFFER && b->addr_space != 3u &&
+                                        b->location_index < 16u && b->arg_index != UINT32_MAX &&
+                                        (uint32_t)(pre_ssa_base_arg + b->arg_index) == pv_s) {
+                                        slot_mask |= (1u << b->location_index);
+                                        break;
+                                    }
+                                }
+                            }
+                            if ((slot_mask & (slot_mask - 1u)) != 0u) {
+                                psvid = next_id++;
+                                spv_op(&fn_vars, SPV_OP_VARIABLE, 4);
+                                spv_push(&fn_vars, id_ptr_fn_u32);
+                                spv_push(&fn_vars, psvid);
+                                spv_push(&fn_vars, SPV_SC_FUNCTION);
+                                spv_op(&fn_init, SPV_OP_STORE, 3);
+                                spv_push(&fn_init, psvid);
+                                spv_push(&fn_init, id_c_u32_zero);
+                                phi_slot_var_by_inst[i] = psvid;
+                            }
+                        }
                         for (uint32_t k = 0; k < ins->phi_count; ++k) {
                             uint32_t pval = ins->phi_vals[k];
                             uint32_t pbb  = ins->phi_bbs[k];
@@ -3641,6 +3676,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             }
                             size_t cidx = phi_copy_cnt++;
                             phi_copies[cidx].phi_var_id = pvid;
+                            phi_copies[cidx].phi_slot_var_id = psvid;
                             phi_copies[cidx].val_ssa = pval;
                             phi_copies[cidx].pred_bb = pbb;
                             phi_copies[cidx].kind = pk;
@@ -4100,10 +4136,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 uint32_t attr_id = (loc < 16u && ld_vin_slots[loc]) ? ld_vin_slots[loc] : ld_in;
                 SpvValKind pk = (b->arg_index < 32u) ? spv_air_type_to_kind(mod, mod->param_types[b->arg_index]) : SPV_VAL_VEC4;
                 if (loc < 16u && (vin_int_mask & (1u << loc)) && (pk == SPV_VAL_U32 || pk == SPV_VAL_I32) && ld_vin_u_slots[loc]) {
+                    int is_si = (vin_sint_mask & (1u << loc)) != 0u;
                     uint32_t ux = next_id++;
                     spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-                    spv_push(&body, id_u32); spv_push(&body, ux); spv_push(&body, ld_vin_u_slots[loc]); spv_push(&body, 0u);
-                    spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, ux);
+                    spv_push(&body, is_si ? id_i32 : id_u32); spv_push(&body, ux); spv_push(&body, ld_vin_u_slots[loc]); spv_push(&body, 0u);
+                    spv_set_val(ssa_vals, ssa_cap, slot_val, is_si ? SPV_VAL_I32 : SPV_VAL_U32, ux);
                 } else {
                     if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_VEC4;
                     SpvVal tmp = {.kind = SPV_VAL_VEC4, .spv_id = attr_id};
@@ -4957,6 +4994,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             spv_push(&body, spv_kind_type_id(&ctx, lk)); spv_push(&body, bc); spv_push(&body, lv);
                             lv = bc;
                             rk = lk;
+                        } else if (ek == SPV_VAL_F32 && (lk == SPV_VAL_U32 || lk == SPV_VAL_I32)) {
+                            uint32_t bc = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, spv_kind_type_id(&ctx, lk)); spv_push(&body, bc); spv_push(&body, lv);
+                            lv = bc;
+                            rk = lk;
                         }
                         if (rk == SPV_VAL_F32) cur_scalar = lv;
                         else if (rk == SPV_VAL_VEC4) cur_vec4 = lv;
@@ -5248,18 +5291,59 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                     spv_push(&body, word_base);
                                     spv_push(&body, c_idx);
                                 }
-                                uint32_t lp = next_id++;
-                                spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
-                                spv_push(&body, id_ptr_ssbo_f32);
-                                spv_push(&body, lp);
-                                spv_push(&body, ssbo_var);
-                                spv_push(&body, id_c_u32_zero);
-                                spv_push(&body, w_idx);
-                                elems[l] = next_id++;
-                                spv_op(&body, SPV_OP_LOAD, 4);
-                                spv_push(&body, id_f32);
-                                spv_push(&body, elems[l]);
-                                spv_push(&body, lp);
+                                if (pv && pv->ptr_slot_id != 0u) {
+                                    uint32_t acc_f = id_c_zero;
+                                    int first_s = 1;
+                                    for (uint32_t sl = 0; sl < 16u; ++sl) {
+                                        if (!id_var_ssbo_slots[sl]) continue;
+                                        int is_at = ((atomic_ssbo_mask & (1u << sl)) && id_ptr_ussbo_u32);
+                                        uint32_t lp = next_id++, lf = next_id++;
+                                        spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                                        spv_push(&body, is_at ? id_ptr_ussbo_u32 : id_ptr_ssbo_f32);
+                                        spv_push(&body, lp);
+                                        spv_push(&body, id_var_ssbo_slots[sl]);
+                                        spv_push(&body, id_c_u32_zero);
+                                        spv_push(&body, w_idx);
+                                        if (is_at) {
+                                            uint32_t lu = next_id++;
+                                            spv_op(&body, SPV_OP_LOAD, 4);
+                                            spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lp);
+                                            spv_op(&body, SPV_OP_BITCAST, 4);
+                                            spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lu);
+                                        } else {
+                                            spv_op(&body, SPV_OP_LOAD, 4);
+                                            spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lp);
+                                        }
+                                        if (first_s) {
+                                            acc_f = lf;
+                                            first_s = 0;
+                                        } else {
+                                            uint32_t c_sl = spv_emit_u32_const(&ctx, sl);
+                                            uint32_t eq = next_id++, sel_f = next_id++;
+                                            spv_op(&body, SPV_OP_IEQUAL, 5);
+                                            spv_push(&body, id_bool); spv_push(&body, eq);
+                                            spv_push(&body, pv->ptr_slot_id); spv_push(&body, c_sl);
+                                            spv_op(&body, SPV_OP_SELECT, 6);
+                                            spv_push(&body, id_f32); spv_push(&body, sel_f);
+                                            spv_push(&body, eq); spv_push(&body, lf); spv_push(&body, acc_f);
+                                            acc_f = sel_f;
+                                        }
+                                    }
+                                    elems[l] = acc_f;
+                                } else {
+                                    uint32_t lp = next_id++;
+                                    spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                                    spv_push(&body, id_ptr_ssbo_f32);
+                                    spv_push(&body, lp);
+                                    spv_push(&body, ssbo_var);
+                                    spv_push(&body, id_c_u32_zero);
+                                    spv_push(&body, w_idx);
+                                    elems[l] = next_id++;
+                                    spv_op(&body, SPV_OP_LOAD, 4);
+                                    spv_push(&body, id_f32);
+                                    spv_push(&body, elems[l]);
+                                    spv_push(&body, lp);
+                                }
                             }
                         }
                         uint32_t vres = next_id++;
@@ -5450,6 +5534,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             val_id = next_id++;
                             spv_op(&body, SPV_OP_BITCAST, 4);
                             spv_push(&body, id_u32); spv_push(&body, val_id); spv_push(&body, vv->spv_id);
+                        } else if (ek == SPV_VAL_F32 && vv && (vv->kind == SPV_VAL_U32 || vv->kind == SPV_VAL_I32)) {
+                            uint32_t uval = spv_as_u32(&ctx, vv, id_c_u32_zero);
+                            val_id = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_f32); spv_push(&body, val_id); spv_push(&body, uval);
                         } else {
                             val_id = spv_as_kind(&ctx, vv, ek, cur_scalar);
                         }
@@ -6358,8 +6447,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         mod->types[ins->type_idx].kind == AIR_TY_VEC &&
                         mod->types[ins->type_idx].elem_type < mod->type_count &&
                         mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
-                        mod->types[mod->types[ins->type_idx].elem_type].bits < 32u &&
-                        ((vt && vt->is_num_int_vec) || (vf && vf->is_num_int_vec))) {
+                        ((mod->types[mod->types[ins->type_idx].elem_type].bits < 32u &&
+                          ((vt && vt->is_num_int_vec) || (vf && vf->is_num_int_vec))) ||
+                         ((vt && vt->is_num_int_vec) && (vf && vf->is_num_int_vec)))) {
                         ssa_vals[this_val].is_num_int_vec =
                             ((vt && vt->is_num_int_vec == 2) || (vf && vf->is_num_int_vec == 2)) ? 2 : 1;
                     }
@@ -6589,6 +6679,39 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             } else if (ins->op == AIR_OP_SHUFFLEVEC) {
                 const SpvVal *v0 = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
                 const SpvVal *v1 = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
+                int is_bvec = ((v0 && v0->kind >= SPV_VAL_BVEC2 && v0->kind <= SPV_VAL_BVEC4) ||
+                               (v1 && v1->kind >= SPV_VAL_BVEC2 && v1->kind <= SPV_VAL_BVEC4));
+                if (is_bvec) {
+                    SpvValKind in_k = SPV_VAL_BVEC4;
+                    if (v0 && v0->kind >= SPV_VAL_BVEC2 && v0->kind <= SPV_VAL_BVEC4) in_k = v0->kind;
+                    else if (v1 && v1->kind >= SPV_VAL_BVEC2 && v1->kind <= SPV_VAL_BVEC4) in_k = v1->kind;
+                    uint32_t in_n = (in_k == SPV_VAL_BVEC2) ? 2u : ((in_k == SPV_VAL_BVEC3) ? 3u : 4u);
+                    uint32_t out_n = (ins->subop >= 2u && ins->subop <= 4u) ? ins->subop : 4u;
+                    SpvValKind out_k = (out_n == 2u) ? SPV_VAL_BVEC2 : ((out_n == 3u) ? SPV_VAL_BVEC3 : SPV_VAL_BVEC4);
+                    uint32_t a0 = (v0 && v0->kind == in_k && v0->spv_id) ? v0->spv_id : 0u;
+                    uint32_t a1 = (v1 && v1->kind == in_k && v1->spv_id) ? v1->spv_id : 0u;
+                    if (!a0 || !a1) {
+                        uint32_t fb = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, (uint16_t)(3u + in_n));
+                        spv_push(&body, spv_kind_type_id(&ctx, in_k)); spv_push(&body, fb);
+                        for (uint32_t k = 0; k < in_n; ++k) spv_push(&body, id_c_false);
+                        if (!a0) a0 = fb;
+                        if (!a1) a1 = fb;
+                    }
+                    uint32_t res = next_id++;
+                    spv_op(&body, SPV_OP_VECTOR_SHUFFLE, (uint16_t)(5u + out_n));
+                    spv_push(&body, spv_kind_type_id(&ctx, out_k));
+                    spv_push(&body, res);
+                    spv_push(&body, a0);
+                    spv_push(&body, a1);
+                    for (uint32_t k = 0; k < out_n; ++k) {
+                        int32_t m = (ins->subop >= 2u && ins->subop <= 4u) ? ins->shuf_mask[k] : (int32_t)k;
+                        uint32_t idx = (m >= 0 && (uint32_t)m < in_n * 2u) ? (uint32_t)m : 0u;
+                        spv_push(&body, idx);
+                    }
+                    PUB_V(this_val, out_k, res);
+                    out->translated_insts++;
+                } else {
                 SpvValKind in_k = SPV_VAL_VEC4;
                 if (v0 && (v0->kind == SPV_VAL_VEC2 || v0->kind == SPV_VAL_VEC3 || v0->kind == SPV_VAL_VEC4)) in_k = v0->kind;
                 else if (v1 && (v1->kind == SPV_VAL_VEC2 || v1->kind == SPV_VAL_VEC3 || v1->kind == SPV_VAL_VEC4)) in_k = v1->kind;
@@ -6613,6 +6736,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 if (this_val < ssa_cap && ((v0 && v0->is_num_int_vec) || (v1 && v1->is_num_int_vec)))
                     ssa_vals[this_val].is_num_int_vec = 1;
                 out->translated_insts++;
+                }
             } else if (ins->op == AIR_OP_PHI) {
                 if (use_cfg && phi_var_by_inst && phi_var_by_inst[i] != 0u) {
                     SpvValKind pk = phi_kind_by_inst[i];
@@ -6638,6 +6762,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             if (this_val < ssa_cap && ssa_vals) {
                                 ssa_vals[this_val].res_slot = pslot;
                                 ssa_vals[this_val].ptr_word_id = acc;
+                                if (phi_slot_var_by_inst && phi_slot_var_by_inst[i] != 0u) {
+                                    uint32_t dslot = next_id++;
+                                    spv_op(&body, SPV_OP_LOAD, 4);
+                                    spv_push(&body, id_u32);
+                                    spv_push(&body, dslot);
+                                    spv_push(&body, phi_slot_var_by_inst[i]);
+                                    ssa_vals[this_val].ptr_slot_id = dslot;
+                                }
                                 spv_store_ptr_fn_var(&ctx, ssa_vals, ssa_cap, this_val, stage, cur_bb_tag);
                             }
                             out->translated_insts++;
@@ -6854,13 +6986,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         size_t n_cp = 0;
                         for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next) n_cp++;
                         uint32_t stack_vals[64];
+                        uint32_t stack_slots[64];
                         uint32_t *cp_vals = (n_cp <= 64u) ? stack_vals : malloc(n_cp * sizeof(uint32_t));
-                        if (cp_vals) {
+                        uint32_t *cp_slots = (n_cp <= 64u) ? stack_slots : malloc(n_cp * sizeof(uint32_t));
+                        if (cp_vals && cp_slots) {
                             size_t ck = 0;
                             for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
                                 const SpvVal *iv = READ_V(phi_copies[ci].val_ssa, tv0);
+                                cp_slots[ck] = 0u;
                                 if (phi_copies[ci].kind == SPV_VAL_PTR) {
                                     cp_vals[ck] = spv_ptr_word_id(&ctx, stage, iv, cur_bb_tag);
+                                    if (phi_copies[ci].phi_slot_var_id != 0u) {
+                                        cp_slots[ck] = (iv && iv->ptr_slot_id)
+                                            ? iv->ptr_slot_id
+                                            : spv_emit_u32_const(&ctx, (iv && iv->res_slot >= 0) ? (uint32_t)iv->res_slot : (uint32_t)buf_binding);
+                                    }
                                 } else {
                                     cp_vals[ck] = spv_as_kind(&ctx, iv, phi_copies[ci].kind, id_c_zero);
                                 }
@@ -6870,9 +7010,15 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 spv_op(&body, SPV_OP_STORE, 3);
                                 spv_push(&body, phi_copies[ci].phi_var_id);
                                 spv_push(&body, cp_vals[ck]);
+                                if (phi_copies[ci].phi_slot_var_id != 0u) {
+                                    spv_op(&body, SPV_OP_STORE, 3);
+                                    spv_push(&body, phi_copies[ci].phi_slot_var_id);
+                                    spv_push(&body, cp_slots[ck]);
+                                }
                             }
-                            if (cp_vals != stack_vals) free(cp_vals);
                         }
+                        if (cp_vals != stack_vals) free(cp_vals);
+                        if (cp_slots != stack_slots) free(cp_slots);
                     }
                     const SpvVal *sv = READ_V(ins->ops[0], tv0);
                     uint32_t sel = spv_as_u32(&ctx, sv, id_c_u32_zero);
@@ -6924,13 +7070,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         size_t n_cp = 0;
                         for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next) n_cp++;
                         uint32_t stack_vals[64];
+                        uint32_t stack_slots[64];
                         uint32_t *cp_vals = (n_cp <= 64u) ? stack_vals : malloc(n_cp * sizeof(uint32_t));
-                        if (cp_vals) {
+                        uint32_t *cp_slots = (n_cp <= 64u) ? stack_slots : malloc(n_cp * sizeof(uint32_t));
+                        if (cp_vals && cp_slots) {
                             size_t ck = 0;
                             for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
                                 const SpvVal *iv = READ_V(phi_copies[ci].val_ssa, tv0);
+                                cp_slots[ck] = 0u;
                                 if (phi_copies[ci].kind == SPV_VAL_PTR) {
                                     cp_vals[ck] = spv_ptr_word_id(&ctx, stage, iv, cur_bb_tag);
+                                    if (phi_copies[ci].phi_slot_var_id != 0u) {
+                                        cp_slots[ck] = (iv && iv->ptr_slot_id)
+                                            ? iv->ptr_slot_id
+                                            : spv_emit_u32_const(&ctx, (iv && iv->res_slot >= 0) ? (uint32_t)iv->res_slot : (uint32_t)buf_binding);
+                                    }
                                 } else {
                                     cp_vals[ck] = spv_as_kind(&ctx, iv, phi_copies[ci].kind, id_c_zero);
                                 }
@@ -6940,9 +7094,15 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 spv_op(&body, SPV_OP_STORE, 3);
                                 spv_push(&body, phi_copies[ci].phi_var_id);
                                 spv_push(&body, cp_vals[ck]);
+                                if (phi_copies[ci].phi_slot_var_id != 0u) {
+                                    spv_op(&body, SPV_OP_STORE, 3);
+                                    spv_push(&body, phi_copies[ci].phi_slot_var_id);
+                                    spv_push(&body, cp_slots[ck]);
+                                }
                             }
-                            if (cp_vals != stack_vals) free(cp_vals);
                         }
+                        if (cp_vals != stack_vals) free(cp_vals);
+                        if (cp_slots != stack_slots) free(cp_slots);
                     }
                     if (use_struct_dag) {
                         if (ins->op_count == 1) {
@@ -10566,22 +10726,44 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP, 6);
                         spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
                         spv_push(&body, a0); spv_push(&body, dir_c);
-                    } else if (cname && strstr(cname, "quad_sum.")) {
+                    } else if (cname && (strstr(cname, "quad_sum.") || strstr(cname, "quad_product."))) {
                         cap_gn_quad = 1;
+                        int is_prod = (strstr(cname, "quad_product.") != NULL);
                         uint32_t dir_h = id_c_u32_zero;
                         uint32_t dir_v = id_c_u32_one;
                         uint32_t sh = next_id++, s1 = next_id++, sv = next_id++;
-                        uint16_t add_op = (dk == SPV_VAL_U32 || dk == SPV_VAL_I32) ? SPV_OP_IADD : SPV_OP_FADD;
+                        uint16_t comb_op = is_prod
+                            ? ((dk == SPV_VAL_U32 || dk == SPV_VAL_I32) ? SPV_OP_IMUL : SPV_OP_FMUL)
+                            : ((dk == SPV_VAL_U32 || dk == SPV_VAL_I32) ? SPV_OP_IADD : SPV_OP_FADD);
                         spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP, 6);
                         spv_push(&body, dty); spv_push(&body, sh); spv_push(&body, scope_sg);
                         spv_push(&body, a0); spv_push(&body, dir_h);
-                        spv_op(&body, add_op, 5);
+                        spv_op(&body, comb_op, 5);
                         spv_push(&body, dty); spv_push(&body, s1); spv_push(&body, a0); spv_push(&body, sh);
                         spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP, 6);
                         spv_push(&body, dty); spv_push(&body, sv); spv_push(&body, scope_sg);
                         spv_push(&body, s1); spv_push(&body, dir_v);
-                        spv_op(&body, add_op, 5);
+                        spv_op(&body, comb_op, 5);
                         spv_push(&body, dty); spv_push(&body, res); spv_push(&body, s1); spv_push(&body, sv);
+                    } else if (cname && (strstr(cname, "quad_shuffle_up.") || strstr(cname, "quad_shuffle_down.")) &&
+                               id_var_sg_lid) {
+                        cap_gn_shuf = 1;
+                        const SpvVal *v1 = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
+                        uint32_t delta = spv_as_u32(&ctx, v1, id_c_u32_zero);
+                        uint32_t lane_u = next_id++;
+                        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, lane_u); spv_push(&body, id_var_sg_lid);
+                        uint32_t c3 = spv_emit_u32_const(&ctx, 3u);
+                        uint32_t c_m4 = spv_emit_u32_const(&ctx, ~3u);
+                        uint32_t base = next_id++, ql = next_id++, nql = next_id++, nqlm = next_id++, tgt = next_id++;
+                        spv_op(&body, SPV_OP_BITWISE_AND, 5); spv_push(&body, id_u32); spv_push(&body, base); spv_push(&body, lane_u); spv_push(&body, c_m4);
+                        spv_op(&body, SPV_OP_BITWISE_AND, 5); spv_push(&body, id_u32); spv_push(&body, ql); spv_push(&body, lane_u); spv_push(&body, c3);
+                        uint16_t op_q = strstr(cname, "quad_shuffle_up.") ? SPV_OP_ISUB : SPV_OP_IADD;
+                        spv_op(&body, op_q, 5); spv_push(&body, id_u32); spv_push(&body, nql); spv_push(&body, ql); spv_push(&body, delta);
+                        spv_op(&body, SPV_OP_BITWISE_AND, 5); spv_push(&body, id_u32); spv_push(&body, nqlm); spv_push(&body, nql); spv_push(&body, c3);
+                        spv_op(&body, SPV_OP_BITWISE_OR, 5); spv_push(&body, id_u32); spv_push(&body, tgt); spv_push(&body, base); spv_push(&body, nqlm);
+                        spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_SHUFFLE, 6);
+                        spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
+                        spv_push(&body, a0); spv_push(&body, tgt);
                     } else if (cname && (strstr(cname, "shuffle_rotate_up") || strstr(cname, "shuffle_rotate_down")) &&
                                id_var_sg_lid && id_var_sg_sz) {
                         cap_gn_shuf = 1;
@@ -11644,6 +11826,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     free(bb_tail);
     free(inst_next);
     free(phi_var_by_inst);
+    free(phi_slot_var_by_inst);
     free(phi_kind_by_inst);
     free(phi_copy_head);
     free(phi_copies);
