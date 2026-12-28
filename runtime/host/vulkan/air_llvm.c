@@ -1643,10 +1643,20 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         }
                     }
                     if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
-                        g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
-                        g_llvm.count_struct_elems(ety) == 1u) {
-                        // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
-                        ety = g_llvm.struct_elem_at(ety, 0u);
+                        g_llvm.count_struct_elems && g_llvm.struct_elem_at) {
+                        unsigned nse = g_llvm.count_struct_elems(ety);
+                        if (nse == 1u) {
+                            // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
+                            ety = g_llvm.struct_elem_at(ety, 0u);
+                        } else if (nse > 1u) {
+                            // Flatten multi-field threadgroup struct arrays into 32-bit word slots.
+                            uint32_t ssz = 0, sal = 4;
+                            llvm_type_size_align(ety, &ssz, &sal, 0);
+                            uint32_t words = (ssz + 3u) / 4u;
+                            if (words >= 1u && alen <= 4096u / words) {
+                                alen *= words;
+                            }
+                        }
                     }
                     if (alen >= 1u && alen <= 4096u && ety) {
                         uint32_t sid = global_ssa++;
