@@ -166,6 +166,8 @@ typedef enum {
     AIR_BIND_WORKGROUP_SIZE = 26,
     AIR_BIND_NUM_WORKGROUPS = 27,
     AIR_BIND_THREADS_PER_GRID = 28,
+    AIR_BIND_SAMPLE_ID = 29,
+    AIR_BIND_SAMPLE_MASK_OUT = 30,
 } AirBindingKind;
 
 typedef struct {
@@ -175,6 +177,7 @@ typedef struct {
     uint32_t buffer_size;    // from air.buffer_size (bytes, 0 if unsized)
     uint32_t addr_space;     // 1 = device (SSBO), 2 = constant (UBO)
     uint8_t is_flat;         // 1 if decorated with "air.flat" interpolation
+    uint8_t is_noperspective;// 1 if decorated with "air.no_perspective" interpolation
     uint8_t dual_src_index;  // 1 if [[color(0), index(1)]] dual-source blend output
     uint8_t clip_count;      // array length for [[clip_distance]]
     char name[64];

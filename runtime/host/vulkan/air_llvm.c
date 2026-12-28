@@ -95,6 +95,7 @@ enum {
     LLVM_OP_INSERTVAL = 54,
     LLVM_OP_ADDRSPACECAST = 60,
     LLVM_OP_FNEG = 66,
+    LLVM_OP_FREEZE = 68,
 };
 
 typedef struct {
@@ -811,6 +812,12 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_FRAGMENT_INPUT; has_kind = 1;
         } else if (slen == 8 && memcmp(s, "air.flat", 8) == 0) {
             desc.is_flat = 1;
+        } else if (slen == 18 && memcmp(s, "air.no_perspective", 18) == 0) {
+            desc.is_noperspective = 1;
+        } else if (slen == 13 && memcmp(s, "air.sample_id", 13) == 0 && !is_output) {
+            desc.kind = AIR_BIND_SAMPLE_ID; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0 && is_output) {
+            desc.kind = AIR_BIND_SAMPLE_MASK_OUT; has_kind = 1;
         } else if (slen == 12 && memcmp(s, "air.position", 12) == 0) {
             desc.kind = AIR_BIND_POSITION_OUT; has_kind = 1;
         } else if (slen == 14 && memcmp(s, "air.point_size", 14) == 0) {
@@ -1646,6 +1653,15 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                 for (int k = 0; k < nop; ++k) {
                     LLVMValueRef op = g_llvm.get_operand(ins, (unsigned)k);
                     if (op && g_llvm.is_const(op) && lower_find_fn(&lc, op) == UINT32_MAX) {
+                        LLVMTypeRef opty = g_llvm.type_of(op);
+                        if (opty && !g_llvm.is_undef(op) && g_llvm.type_kind(opty) == LLVM_TK_STRUCT &&
+                            g_llvm.count_struct_elems && g_llvm.get_agg_elem) {
+                            unsigned nf = g_llvm.count_struct_elems(opty);
+                            for (unsigned fi = 0; fi < nf && fi < 16u; ++fi) {
+                                LLVMValueRef fv = g_llvm.get_agg_elem(op, fi);
+                                if (fv && g_llvm.is_const(fv)) (void)lower_intern_const(&lc, fv);
+                            }
+                        }
                         (void)lower_intern_const(&lc, op);
                     }
                 }
@@ -1867,13 +1883,53 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         }
                     }
                     break;
-                case LLVM_OP_RET:
-                    ai = lower_add_inst(&lc, AIR_OP_RET, 0, bi);
+                case LLVM_OP_FREEZE:
+                    ai = lower_add_inst(&lc, AIR_OP_CAST, 11, bi);
                     if (ai && g_llvm.num_operands(ins) >= 1) {
                         ai->ops[0] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 0));
                         ai->op_count = 1;
                     }
                     break;
+                case LLVM_OP_RET: {
+                    uint32_t ret_ssa = UINT32_MAX;
+                    if (g_llvm.num_operands(ins) >= 1) {
+                        LLVMValueRef rv = g_llvm.get_operand(ins, 0);
+                        LLVMTypeRef rty = rv ? g_llvm.type_of(rv) : NULL;
+                        if (rv && rty && g_llvm.is_const(rv) && !g_llvm.is_undef(rv) &&
+                            g_llvm.type_kind(rty) == LLVM_TK_STRUCT &&
+                            g_llvm.count_struct_elems && g_llvm.get_agg_elem) {
+                            unsigned nf = g_llvm.count_struct_elems(rty);
+                            if (nf > 0 && nf <= 16) {
+                                uint32_t agg_ssa = UINT32_MAX;
+                                uint32_t st_ty_idx = lower_add_type(&lc, rty);
+                                for (unsigned fi = 0; fi < nf; ++fi) {
+                                    LLVMValueRef fv = g_llvm.get_agg_elem(rv, fi);
+                                    uint32_t f_ssa = lower_resolve_op(&lc, fv);
+                                    AirInst *iv = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
+                                    if (!iv) break;
+                                    uint32_t new_ssa = ssa_next++;
+                                    iv->ssa_id = new_ssa;
+                                    iv->type_idx = st_ty_idx;
+                                    iv->ops[0] = agg_ssa;
+                                    iv->ops[1] = f_ssa;
+                                    iv->ops[2] = fi;
+                                    iv->op_count = 3;
+                                    agg_ssa = new_ssa;
+                                }
+                                ret_ssa = agg_ssa;
+                            }
+                        }
+                        if (ret_ssa == UINT32_MAX) {
+                            ret_ssa = lower_resolve_op(&lc, rv);
+                        }
+                    }
+                    ai = lower_add_inst(&lc, AIR_OP_RET, 0, bi);
+                    if (ai && ret_ssa != UINT32_MAX) {
+                        ai->ops[0] = ret_ssa;
+                        ai->op_count = 1;
+                    }
+                    break;
+                }
                 case LLVM_OP_CALL:
                     ai = lower_add_inst(&lc, AIR_OP_CALL, 0, bi);
                     if (ai) {
