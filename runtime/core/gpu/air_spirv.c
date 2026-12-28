@@ -8432,6 +8432,17 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->lowered_intrinsics++;
                 } else if (cname && strncmp(cname, "air.", 4) == 0) {
                     out->fallback_intrinsics++;
+                    int seen = 0;
+                    for (uint8_t fi = 0; fi < out->fallback_name_count; ++fi) {
+                        if (strncmp(out->fallback_names[fi], cname, sizeof(out->fallback_names[fi]) - 1u) == 0) {
+                            seen = 1;
+                            break;
+                        }
+                    }
+                    if (!seen && out->fallback_name_count < 4u) {
+                        snprintf(out->fallback_names[out->fallback_name_count++],
+                                 sizeof(out->fallback_names[0]), "%s", cname);
+                    }
                 }
             }
         }
