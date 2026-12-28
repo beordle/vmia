@@ -1002,6 +1002,7 @@ typedef struct {
     int has_depth_clamp;
     int has_occ_precise;
     int has_vtx_divisor;
+    int has_alpha_to_one;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img;
     PFN_vkCmdCopyImage cmd_copy_img;
@@ -1096,6 +1097,8 @@ typedef struct {
     uint32_t ds_variant_count;
     uint32_t has_depth;
     uint32_t sample_count;
+    uint32_t alpha_to_coverage;
+    uint32_t alpha_to_one;
     char vname[128];
     char fname[128];
     uint32_t na, nb;
@@ -1666,6 +1669,7 @@ static void *vk_context_create(void) {
     enabled_features[11] = avail_features[11] ? 1u : 0u; /* depthClamp */
     enabled_features[13] = avail_features[13] ? 1u : 0u; /* fillModeNonSolid */
     enabled_features[16] = avail_features[16] ? 1u : 0u; /* largePoints */
+    enabled_features[17] = avail_features[17] ? 1u : 0u; /* alphaToOne */
     enabled_features[23] = avail_features[23] ? 1u : 0u; /* occlusionQueryPrecise */
     enabled_features[26] = 1u; /* VkPhysicalDeviceFeatures.fragmentStoresAndAtomics */
     enabled_features[32] = 1u; /* VkPhysicalDeviceFeatures.shaderStorageImageWriteWithoutFormat */
@@ -1823,6 +1827,7 @@ static void *vk_context_create(void) {
     c->has_depth_clamp = has_depth_clamp;
     c->has_occ_precise = has_occ_precise;
     c->has_vtx_divisor = has_vtx_divisor;
+    c->has_alpha_to_one = enabled_features[17] ? 1 : 0;
     if (c->create_query_pool) {
         VkQueryPoolCreateInfo qpci = {
             .sType = 11u, // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
@@ -3911,9 +3916,13 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             };
             uint32_t pso_samples = (d->sample_count == 2u || d->sample_count == 4u || d->sample_count == 8u) ? d->sample_count : 1u;
             pso->sample_count = pso_samples;
+            pso->alpha_to_coverage = d->alpha_to_coverage ? 1u : 0u;
+            pso->alpha_to_one = (d->alpha_to_one && c->has_alpha_to_one) ? 1u : 0u;
             VkPipelineMultisampleStateCreateInfo ms = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                 .rasterizationSamples = pso_samples,
+                .alphaToCoverageEnable = pso->alpha_to_coverage,
+                .alphaToOneEnable = pso->alpha_to_one,
             };
             // Pitfall 8: Per-PSO BlendState from VmiaGpuRenderPipelineDesc.colors[0..3] + matching MRT RenderPass.
             VkPipelineColorBlendAttachmentState cbas[4];
@@ -4067,7 +4076,10 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthBiasEnable = 1u, .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo ms = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+        .alphaToCoverageEnable = pso->alpha_to_coverage,
+        .alphaToOneEnable = pso->alpha_to_one,
     };
     VkPipelineDepthStencilStateCreateInfo dss = {
         .sType = 25u,
@@ -4177,7 +4189,10 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
         .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo ms = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = pso->sample_count ? pso->sample_count : 1u,
+        .alphaToCoverageEnable = pso->alpha_to_coverage,
+        .alphaToOneEnable = pso->alpha_to_one,
     };
     VkPipelineDepthStencilStateCreateInfo dss = {
         .sType = 25u,

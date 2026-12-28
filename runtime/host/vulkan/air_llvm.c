@@ -814,6 +814,14 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.is_flat = 1;
         } else if (slen == 18 && memcmp(s, "air.no_perspective", 18) == 0) {
             desc.is_noperspective = 1;
+        } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && i + 1 < n) {
+            unsigned tlen = 0;
+            const char *tn = g_llvm.md_string ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;
+            if (tn && ((tlen >= 3 && memcmp(tn, "int", 3) == 0) ||
+                       (tlen >= 5 && memcmp(tn, "short", 5) == 0) ||
+                       (tlen >= 4 && memcmp(tn, "char", 4) == 0))) {
+                desc.is_signed_int = 1;
+            }
         } else if (slen == 13 && memcmp(s, "air.sample_id", 13) == 0 && !is_output) {
             desc.kind = AIR_BIND_SAMPLE_ID; has_kind = 1;
         } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0 && is_output) {
@@ -1565,9 +1573,16 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                 LLVMValueRef init = g_llvm.get_initializer(g);
                 LLVMTypeRef gvty = init ? g_llvm.type_of(init) : NULL;
                 if (init && !g_llvm.is_undef(init) && gvty && g_llvm.type_kind(gvty) == LLVM_TK_ARRAY) {
-                    unsigned alen = g_llvm.array_len(gvty);
+                    unsigned outer_len = g_llvm.array_len(gvty);
                     LLVMTypeRef ety = g_llvm.elem_type(gvty);
                     unsigned etk = ety ? g_llvm.type_kind(ety) : LLVM_TK_VOID;
+                    unsigned inner_len = 0u;
+                    if (etk == LLVM_TK_ARRAY) {
+                        inner_len = g_llvm.array_len(ety);
+                        ety = g_llvm.elem_type(ety);
+                        etk = ety ? g_llvm.type_kind(ety) : LLVM_TK_VOID;
+                    }
+                    unsigned alen = inner_len ? (outer_len * inner_len) : outer_len;
                     uint8_t comps = 0, is_int = 0;
                     if (etk == LLVM_TK_FLOAT || etk == LLVM_TK_HALF || etk == LLVM_TK_DOUBLE || etk == LLVM_TK_BFLOAT) {
                         comps = 1;
@@ -1587,7 +1602,14 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         uint32_t *words = calloc((size_t)alen * comps, sizeof(uint32_t));
                         if (words) {
                             for (unsigned ei = 0; ei < alen; ++ei) {
-                                LLVMValueRef ev = g_llvm.get_agg_elem(init, ei);
+                                LLVMValueRef ev;
+                                if (inner_len) {
+                                    LLVMValueRef row = g_llvm.get_agg_elem(init, ei / inner_len);
+                                    ev = (row && !g_llvm.is_undef(row) && !g_llvm.is_null(row))
+                                             ? g_llvm.get_agg_elem(row, ei % inner_len) : NULL;
+                                } else {
+                                    ev = g_llvm.get_agg_elem(init, ei);
+                                }
                                 if (!ev || g_llvm.is_undef(ev) || g_llvm.is_null(ev)) continue;
                                 if (comps == 1u) {
                                     if (is_int) {
@@ -1624,6 +1646,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             uint32_t idx = out->const_arr_count++;
                             out->const_arr_ssas[idx] = sid;
                             out->const_arr_lens[idx] = alen;
+                            out->const_arr_inner[idx] = inner_len;
                             out->const_arr_comps[idx] = comps;
                             out->const_arr_is_int[idx] = is_int;
                             out->const_arr_data[idx] = words;
