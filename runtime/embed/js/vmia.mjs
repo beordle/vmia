@@ -73,7 +73,8 @@ import {
   instrumentNativeWasm, readVmiaMeta, VMIA_META_PRE_INSTRUMENTED, VMIA_META_HAS_FPCAST_EMU,
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
-import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
+import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread.mjs';
+import {handleSharedFutex} from './shared_futex.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
@@ -444,15 +445,11 @@ export class Vmia {
 
   #exports;
   #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
-  #vmiaModule = null; // compiled vmia-mt.wasm WebAssembly.Module for spawning guest pthread workers
-  #nodeWorkerCtor = null; // node:worker_threads Worker constructor (when running in Node)
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #swap = null; // The backend of /dev/vmia-swap (swap.mjs), or null.
-  #guestPool = []; // Pre-spawned native_wasm_mt_worker.mjs pool (avoids WebKit nested-Worker Atomics.wait deadlock)
-  #guestPoolBuf = null;
-  #guestPoolI32 = null;
-  #guestPoolCount = 0;
-  #guestPoolGen = 0;
+  #spawner = null; // thread_spawner.mjs, which starts the guests' threads: {post, terminate}, or null.
+  #spawnerEnded = null;
+  #programs = 0;   // Numbers the native wasm programs that were loaded.
   #mtWakeWord = null; // Int32Array on a tiny SharedArrayBuffer for sub-ms Atomics.notify wakeups
   #workerAotAcks = new Map(); // module number or batch key -> {remaining, resolve}
   #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
@@ -963,16 +960,12 @@ export class Vmia {
       this.#nativeWasmSyncMapped(proc, entry);
       if (Array.isArray(snap.dylinkMeta?.threads) && snap.dylinkMeta.threads.length > 0 && entry.isSharedMem) {
         for (const t of snap.dylinkMeta.threads) {
-          this.#spawnNativeMtWorker(proc, entry, {
-            fnIdx: t.fnIdx >>> 0,
-            stackTop: t.sp >>> 0,
-            arg: t.arg >>> 0,
-            tlsTp: t.tlsTp >>> 0,
-            ctid: t.ctid >>> 0,
-            guestTlsBase: t.tlsBase >>> 0,
-            asyncBase: t.asyncBase >>> 0,
-            restoring: true,
+          const guest = this.#guestOf(proc, entry);
+          const thread = guest && describeGuestThread(guest, {
+            fnIdx: t.fnIdx >>> 0, stackTop: t.sp >>> 0, arg: t.arg >>> 0, tlsTp: t.tlsTp >>> 0, ctid: t.ctid >>> 0,
+            guestTlsBase: t.tlsBase >>> 0, asyncBase: t.asyncBase >>> 0, restoring: true,
           });
+          if (typeof thread === 'object' && thread) this.#startGuestThread(entry, thread);
         }
       }
       return true;
@@ -1223,16 +1216,6 @@ export class Vmia {
         parked: false, parkedCall: null, postRewindRestartCall: null,
         yielded: false, yieldRet: 0n, exited: null,
       };
-      let guestPoolGen = 0;
-      if (isSharedMem && this.#guestPool.length > 0 && this.#guestPoolI32) {
-        guestPoolGen = ++this.#guestPoolGen;
-        for (let i = 0; i < this.#guestPoolCount; ++i) {
-          Atomics.store(this.#guestPoolI32, i * POOL_STRIDE, 0);
-        }
-        for (const pw of this.#guestPool) {
-          pw.postMessage({type: 'bind_guest', guestGen: guestPoolGen, proc, guestModule: mod, guestMemory: mem});
-        }
-      }
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
@@ -1241,7 +1224,9 @@ export class Vmia {
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
-        dlScratchBase: 0, guestWorkers: new Set(), guestPoolGen, guestThreadSpawned: false, mtWorkers: new Set(), stwSab: null, stw: null,
+        dlScratchBase: 0,
+        // The threads that run in workers of their own, by tid, and what stops them (guest_thread.mjs).
+        program: ++this.#programs, guestThreads: new Map(), stwSab: null, stw: null,
         mainThread, threads: new Map(), curTid: 0,
       });
       return mem.buffer.byteLength >>> 0;
@@ -1767,89 +1752,33 @@ export class Vmia {
     }
   }
 
-  #spawnNativeMtWorker(proc, entry, opts) {
-    if (!entry.isSharedMem || !this.#memory || !this.#vmiaModule ||
-        typeof this.#exports.vmia_native_wasm_thread_new !== 'function' ||
-        typeof entry.instance?.exports?.__vmia_thread_entry !== 'function') {
-      return -38;
-    }
-    const tidPtr = this.#exports.vmia_alloc(4);
-    if (!tidPtr) return -12;
-    let threadPtr = 0, tid = 0;
-    try {
-      threadPtr = this.#exports.vmia_native_wasm_thread_new(proc, tidPtr) >>> 0;
-      tid = this.#view().getUint32(tidPtr, true);
-    } finally {
-      this.#exports.vmia_free(tidPtr);
-    }
-    if (!threadPtr || !tid) return -12;
+  // What a thread of `entry`'s program is made with (guest_thread.mjs), or null: no threads here.
+  #guestOf(proc, entry) {
+    if (!entry.isSharedMem || !this.#spawner || typeof entry.instance?.exports?.__vmia_thread_entry !== 'function') return null;
     if (!entry.stwSab) {
       entry.stwSab = new SharedArrayBuffer(64);
       entry.stw = new Int32Array(entry.stwSab);
     }
-    if (!entry.mtWorkers) entry.mtWorkers = new Set();
-    const wsSab = new SharedArrayBuffer(16);
-    const ws = new Int32Array(wsSab);
-    Atomics.store(ws, 0, opts.stackTop >>> 0);
-    Atomics.add(entry.stw, 2, 1); // activeWorkers++
+    return {
+      exports: this.#exports, kernelMemory: this.#memory, proc, program: entry.program, stwSab: entry.stwSab,
+      guestMemory: entry.memory, tlsSize: entry.instance.exports.__tls_size?.value,
+    };
+  }
 
-    const vmiaStackSize = 256 * 1024;
-    const vmiaTlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
-    const vmiaStackBase = this.#exports.vmia_mt_alloc(vmiaStackSize);
-    const vmiaStackTop = (vmiaStackBase + vmiaStackSize) & ~15;
-    const vmiaTlsBase = this.#exports.vmia_mt_alloc(vmiaTlsSize);
-    const workerUrl = new URL('./native_wasm_mt_worker.mjs', import.meta.url);
-    const payload = {
-      vmiaModule: this.#vmiaModule,
-      vmiaMemory: this.#memory,
-      vmiaStackTop,
-      vmiaTlsBase,
-      proc,
-      threadPtr,
-      guestModule: entry.mod,
-      guestMemory: entry.memory,
-      fnIdx: opts.fnIdx >>> 0,
-      stackTop: opts.stackTop >>> 0,
-      arg: opts.arg >>> 0,
-      tlsTp: opts.tlsTp >>> 0,
-      ctid: opts.ctid >>> 0,
-      guestTlsBase: opts.guestTlsBase >>> 0,
-      asyncBase: opts.asyncBase >>> 0,
-      stwSab: entry.stwSab,
-      workerStateSab: wsSab,
-      restoring: !!opts.restoring,
-      swap: this.#output.swap ?? null,
-    };
-    let w = null;
-    const rec = {
-      worker: null, tid,
-      fnIdx: payload.fnIdx, arg: payload.arg, tlsTp: payload.tlsTp,
-      ctid: payload.ctid, guestTlsBase: payload.guestTlsBase,
-      asyncBase: payload.asyncBase, ws,
-    };
-    const onDone = m => {
-      if (m && m.type === 'done') {
-        entry.guestWorkers?.delete(w);
-        entry.mtWorkers?.delete(rec);
-        w?.terminate?.();
-      }
-    };
-    if (this.#nodeWorkerCtor) {
-      w = new this.#nodeWorkerCtor(workerUrl, {workerData: payload, execArgv: []});
-      w.on('message', onDone);
-    } else if (typeof Worker === 'function') {
-      w = new Worker(workerUrl, {type: 'module'});
-      w.onmessage = ev => onDone(ev.data);
-      w.postMessage(payload);
-    } else {
-      Atomics.sub(entry.stw, 2, 1);
-      this.#exports.vmia_native_wasm_thread_exit(proc, threadPtr);
-      return -38;
+  #startGuestThread(entry, thread) {
+    entry.guestThreads.set(thread.tid, thread);
+    this.#spawner.post({type: 'spawn', thread, guestModule: entry.mod, guestMemory: entry.memory});
+  }
+
+  #onSpawnerMessage(message) {
+    if (message.type === 'started') {
+      for (const entry of this.#nativeWasm.values())
+        if (entry.program === message.thread.program) entry.guestThreads.set(message.thread.tid, message.thread);
+    } else if (message.type === 'gone') {
+      for (const entry of this.#nativeWasm.values()) entry.guestThreads.delete(message.tid);
+    } else if (message.type === 'error') {
+      this.#output?.stderr?.(new TextEncoder().encode(`vmia: thread ${message.tid}: ${message.message}\n`));
     }
-    rec.worker = w;
-    entry.guestWorkers?.add(w);
-    entry.mtWorkers.add(rec);
-    return tid;
   }
 
   #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock = false) {
@@ -1897,46 +1826,18 @@ export class Vmia {
 
     // VMIA native wasm32 pthread spawn on vmia-mt.wasm: 0x564d0006(fnIdx, stack, arg, tls, ptid, ctid) -> tid
     if (nrPriv === 0x564d0006) {
-      if (!entry.isSharedMem || !this.#memory || !this.#vmiaModule ||
-          typeof this.#exports.vmia_native_wasm_thread_new !== 'function' ||
-          typeof entry.instance?.exports?.__vmia_thread_entry !== 'function') {
-        return -38n; // -ENOSYS (single-threaded vmia.wasm or non-shared guest)
-      }
-      this.#nativeWasmSyncMapped(proc, entry);
-      const ptid = Number(b4) >>> 0;
-      const ctid = Number(b5) >>> 0;
-
-      // Carve isolated 4 KiB asyncBase + guest TLS block from top of new thread's stack (matches wasm32_vm.c v4)
-      const guestTlsSize = Math.max(64, (entry.instance.exports.__tls_size?.value ?? 64) >>> 0);
-      const alignedTls = (guestTlsSize + 15) & ~15;
-      let sp = (Number(b1) >>> 0) & ~15;
-      sp = (sp - 4096) >>> 0;
-      const threadAsyncBase = sp;
-      new Uint8Array(entry.memory.buffer, threadAsyncBase, 4096).fill(0);
-      sp = (sp - alignedTls) >>> 0;
-      const guestTlsBase = sp;
-      new Uint8Array(entry.memory.buffer, guestTlsBase, alignedTls).fill(0);
-
-      const tid = this.#spawnNativeMtWorker(proc, entry, {
-        fnIdx: Number(b0) >>> 0,
-        stackTop: sp,
-        arg: Number(b2) >>> 0,
-        tlsTp: Number(b3) >>> 0,
-        ctid,
-        guestTlsBase,
-        asyncBase: threadAsyncBase,
-        restoring: false,
-      });
-      if (tid < 0) return BigInt(tid);
-      const gi32 = new Int32Array(entry.memory.buffer);
-      if (ptid && ptid + 4 <= entry.memory.buffer.byteLength) Atomics.store(gi32, ptid >>> 2, tid);
-      return BigInt(tid);
+      const guest = this.#guestOf(proc, entry);
+      if (!guest) return -38n; // -ENOSYS (single-threaded vmia.wasm or non-shared guest)
+      const thread = newGuestThread(guest, b0, b1, b2, b3, b4, b5);
+      if (typeof thread === 'number') return BigInt(thread);
+      this.#startGuestThread(entry, thread);
+      return BigInt(thread.tid);
     }
 
-    // Fast-path shared-memory futex directly via Atomics.wait / Atomics.notify only when OS guestWorkers are active.
+    // Fast-path shared-memory futex directly via Atomics.wait / Atomics.notify only while threads run in workers of their own.
     // On the main thread, cap FUTEX_WAIT to a short slice (5ms) and yield via Asyncify on timeout so the JS event loop
     // (timers, stdout flush, snapshotNativeWasm, signals) is never deadlocked during pthread_join / pthread_cond_wait!
-    if (entry.isSharedMem && entry.guestWorkers?.size > 0 && bNr === 98n) {
+    if (entry.isSharedMem && entry.guestThreads.size > 0 && bNr === 98n) {
       if (this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
         entry.snapCaptured = true;
         const dv = new DataView(entry.memory.buffer);
@@ -2412,17 +2313,17 @@ export class Vmia {
           }
         }
         try {
+          // A thread that another one asked for just now, or that has not started: it has not parked.
+          if (hasMt && (Atomics.load(entry.stw, 2) > entry.guestThreads.size || Atomics.load(entry.stw, 1) < Atomics.load(entry.stw, 2)))
+            throw new Error('a thread of the program did not stop');
           const snapBytes = this.#encodeNativeWasmSnapshot(entry);
           req?.resolve(snapBytes);
           if (req?.exit) {
             if (hasMt) {
               Atomics.store(entry.stw, 0, 3); // STW_EXIT
               Atomics.notify(entry.stw, 0);
-              for (const rec of entry.mtWorkers || []) {
-                try { rec.worker?.terminate?.(); } catch {}
-              }
-              entry.mtWorkers?.clear();
-              entry.guestWorkers?.clear();
+              this.#spawner.post({type: 'drop', program: entry.program});
+              entry.guestThreads.clear();
             }
             return 0;
           }
@@ -2578,17 +2479,7 @@ export class Vmia {
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
-    if (entry.guestPoolGen && this.#guestPoolI32 && this.#guestPoolCount > 0) {
-      for (let i = 0; i < this.#guestPoolCount; ++i) {
-        const base = i * POOL_STRIDE;
-        Atomics.store(this.#guestPoolI32, base + 12, entry.guestPoolGen | 0);
-        Atomics.notify(this.#guestPoolI32, base, 1);
-      }
-    }
-    if (entry.guestWorkers && entry.guestWorkers.size > 0) {
-      for (const w of entry.guestWorkers) { try { w.terminate?.(); } catch {} }
-      entry.guestWorkers.clear();
-    }
+    if (entry.stwSab) this.#spawner.post({type: 'drop', program: entry.program});
     this.#nativeWasm.delete(proc);
     if (this.#nativeWasm.size === 0 && this.#nativeSnapReq) {
       const req = this.#nativeSnapReq;
@@ -2625,10 +2516,11 @@ export class Vmia {
       ? entry.instance.exports.__tls_base : null;
     const tlsBase = tlsGlobal ? (tlsGlobal.value >>> 0) : 0;
     const threads = [];
-    if (entry.mtWorkers && entry.mtWorkers.size > 0) {
+    if (entry.guestThreads.size > 0) {
       const memDv = new DataView(entry.memory.buffer);
-      for (const rec of entry.mtWorkers) {
-        if (Atomics.load(rec.ws, 1) === 1 && rec.asyncBase &&
+      for (const rec of entry.guestThreads.values()) {
+        const state = new Int32Array(rec.workerStateSab);
+        if (Atomics.load(state, 1) === 1 && rec.asyncBase &&
             rec.asyncBase + 4 <= mem.byteLength &&
             memDv.getUint32(rec.asyncBase, true) === 1) {
           threads.push({
@@ -2638,7 +2530,7 @@ export class Vmia {
             tlsTp: rec.tlsTp >>> 0,
             ctid: rec.ctid >>> 0,
             tlsBase: rec.guestTlsBase >>> 0,
-            sp: Atomics.load(rec.ws, 0) >>> 0,
+            sp: Atomics.load(state, 0) >>> 0,
             asyncBase: rec.asyncBase >>> 0,
           });
         }
@@ -2886,10 +2778,8 @@ export class Vmia {
 
 
   async #startMtWorkers(compiled, requestedWorkers) {
-    this.#vmiaModule = compiled;
     const isNode = typeof process !== 'undefined' && !!process.versions?.node;
     const NodeWorker = isNode ? (await import('node:worker_threads')).Worker : null;
-    this.#nodeWorkerCtor = NodeWorker;
     const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? Math.min(4, navigator.hardwareConcurrency) : 4;
     const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
@@ -2897,8 +2787,8 @@ export class Vmia {
       ? {baseUrl: this.#output.hostfs.baseUrl, token: this.#output.hostfs.token ?? ''}
       : null;
     // In browsers without a local HTTP hostfs server (in-memory JS hostfs), keep the vmia kernel
-    // scheduler on worker 0 so all /workspace syscalls hit the JS hostfs, while still pre-spawning
-    // #guestPool (native_wasm_mt_worker.mjs) for full multi-core guest pthreads.
+    // scheduler on worker 0 so all /workspace syscalls hit the JS hostfs. The threads of native wasm
+    // guests have workers of their own all the same (thread_spawner.mjs).
     const kernelWorkers = (this.#output.hostfs && !hostfsConfig) ? 1 : count;
     this.#exports.vmia_mt_set_workers?.(kernelWorkers);
     const stackSize = 2 * 1024 * 1024;
@@ -2937,6 +2827,21 @@ export class Vmia {
         this.#workers.push(w);
       }
     }
+    const newWorker = await workerFactory();
+    if (!newWorker) return;
+    // Waited for, because its script loads with this thread's event loop, which a guest will hold.
+    await new Promise((resolve, reject) => {
+      const stackBase = this.#exports.vmia_mt_alloc(stackSize);
+      this.#spawner = newWorker(new URL('./thread_spawner.mjs', import.meta.url), message => {
+        if (message.type === 'ready') resolve();
+        else if (message.type === 'ended') this.#spawnerEnded?.();
+        else this.#onSpawnerMessage(message);
+      }, reject);
+      this.#spawner.post({init: {
+        module: compiled, memory: this.#memory, stackTop: (stackBase + stackSize) & ~15,
+        tlsBase: this.#exports.vmia_mt_alloc(tlsSize), idle: count, hostfs: hostfsConfig, swap: this.#output.swap ?? null,
+      }});
+    });
   }
 
   async #stopMtWorkers() {
@@ -2945,12 +2850,16 @@ export class Vmia {
     this.#workerAotAcks.clear();
     const list = this.#workers;
     this.#workers = [];
-    const pool = this.#guestPool;
-    this.#guestPool = [];
-    this.#guestPoolI32 = null;
-    this.#guestPoolBuf = null;
-    this.#guestPoolCount = 0;
-    await Promise.all([...list, ...pool].map(w => w.terminate?.()));
+    const spawner = this.#spawner;
+    this.#spawner = null;
+    if (spawner) {
+      await new Promise(resolve => {
+        this.#spawnerEnded = resolve;
+        spawner.post({type: 'end'});
+      });
+      await spawner.terminate();
+    }
+    await Promise.all(list.map(w => w.terminate?.()));
   }
 
   #alloc(size) { return this.#exports.vmia_alloc(size) >>> 0; }
@@ -4864,7 +4773,7 @@ export class Vmia {
       this.#jitCandidates = undefined;
       this.#jitRecording = undefined;
       this.#jitCache = undefined;
-      if (this.#workers.length > 0 || this.#guestPool.length > 0) await this.#stopMtWorkers();
+      if (this.#workers.length > 0 || this.#spawner) await this.#stopMtWorkers();
       // The kernel's state is dropped with the instance, open files and all; what they kept outside is not.
       this.#swap?.end();
     }

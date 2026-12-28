@@ -1210,6 +1210,7 @@ tasks:
       WASM_MT="$VMIA_MOON_OUT/wasm-mt/vmia-mt.wasm"
       node tests/wasm/native_wasm_dylink_advanced.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-adv"
       node tests/wasm/native_wasm_mt_pthread.mjs "$WASM_MT" "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-mt"
+      node tests/wasm/native_wasm_thread_spawn.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-threads"
       node tests/wasm/native_wasm_swap.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-swap"
       node tests/wasm/native_wasm_sjlj_signal.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-sjlj"
       if [ -x "$VMIA_MOON_OUT/rootfs-x86_64/sbin/apk" ]; then
@@ -1221,6 +1222,10 @@ tasks:
       - 'runtime/embed/js/wasm_dylink.mjs'
       - 'runtime/embed/js/wasm_stream_instrument.mjs'
       - 'runtime/embed/js/native_wasm_mt_worker.mjs'
+      - 'runtime/embed/js/thread_spawner.mjs'
+      - 'runtime/embed/js/guest_thread.mjs'
+      - 'runtime/embed/js/kernel_stubs.mjs'
+      - 'runtime/embed/js/shared_futex.mjs'
       - 'runtime/embed/js/swap.mjs'
       - 'runtime/core/fs/swap_*'
       - 'runtime/host/wasm/swap.*'
@@ -1230,6 +1235,8 @@ tasks:
       - 'tests/wasm/native_wasm_dylink_advanced.mjs'
       - 'tests/wasm/native_wasm_mt_pthread.mjs'
       - 'tests/wasm/native_wasm_swap.mjs'
+      - 'tests/wasm/native_wasm_thread_spawn.mjs'
+      - 'tests/wasm/thread_spawn.c'
       - 'tests/wasm/swap_file_backend.mjs'
       - 'tests/wasm/native_wasm_sjlj_signal.mjs'
       - 'tests/wasm/native_wasm_apk_overlay.mjs'

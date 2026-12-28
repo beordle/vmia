@@ -83,6 +83,12 @@ SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.m
 
 修之前（2026-12-16 查清）：只有 WAIT 和 WAKE 在 JavaScript 里，其余送进 core。musl 的 `pthread_cond_broadcast` 只放第一个等待者，每个醒来的等待者拿到互斥锁后用 `FUTEX_REQUEUE` 把下一个挪到锁上；core 里没有等待者，下一个就一直睡在自己的 barrier 上（值已是 0），`join` 它的主线程也跟着睡。`native_wasm_mt_pthread.mjs` 的 C++ 用例在 8 个并行时 1320 次里挂 10 次（C++ 运行时里两个线程同时等同一个条件变量时才走到 requeue），CI 的 `vmia:ci-linux-3` 曾挂一个多小时。现在用例 `c_cond_broadcast_mt` 每轮广播给 3 个等待者，300 轮；改前 3 次挂 3 次。
 
+**这些 worker 由谁建。** 浏览器启动一个 worker 要用建它的那个线程的事件循环。guest 的线程建了另一个线程，接着在 `Atomics.wait` 里等它，事件循环就停了：在 WebKit 里新 worker 永远起不来，两边一直互等。所以 worker 只由 `thread_spawner.mjs` 建，它自己也是一个 worker，不跑 guest 的代码，也从不等待；要线程的一方（主线程，或另一个线程）发一条消息就可以立刻睡下。线程因此没有数量上限，也不用预先建好；每个 worker 的内核栈和 TLS 归它管，线程结束后留给下一个。`Vmia.load` 在 guest 开始之前等它就绪。
+
+**怎么停。** WebKit 停不掉无限期睡在 `Atomics.wait` 里的 worker，它建的 worker 也跟着留下，所以 futex 的等待分段（没有快照机制时每段 100 毫秒）。
+
+2026-12-28 在 WebKitGTK 2.52.6（Linux x86-64，`tests/wasm/webkit.mjs`）上，guest 不插桩：改之前建一个线程并等它，12 秒没有结果；改之后 24 个线程一个建一个 1.2 秒，40 个同时存在 1.0 秒，中途结束网页的 worker 后线程不再运行。
+
 优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
 
 ### 2.9 `munmap` 的页都能再用

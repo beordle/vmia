@@ -104,6 +104,15 @@ def build_worker_source(runtime: Path) -> str:
     desktop_js = strip_es_module_syntax((runtime / "embed/web/desktop.mjs").read_text("utf-8"))
     net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
     stream_instr_js = strip_es_module_syntax((runtime / "embed/js/wasm_stream_instrument.mjs").read_text("utf-8"))
+    # What vmia.mjs imports by name, each module in a scope of its own.
+    guest_js = "".join(
+        f"const {{ {names} }} = (() => {{\n{strip_es_module_syntax((runtime / 'embed/js' / file).read_text('utf-8'))}\nreturn {{ {names} }};\n}})();\n"
+        for file, names in (
+            ("guest_thread.mjs", "describeGuestThread, newGuestThread, workerFactory"),
+            ("shared_futex.mjs", "handleSharedFutex"),
+            ("swap.mjs", "nativeWasmSwapSyscall, openSwapBackend, swapImports"),
+        )
+    )
     vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
     runner = r"""
 // Inline Blob Worker entry for VMIAHTML1 single-file distribution.

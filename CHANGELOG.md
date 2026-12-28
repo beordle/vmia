@@ -180,6 +180,11 @@ The first public development line. Everything below is new to users of this repo
   (`swap: {module, config}` of `Vmia.load`; without it there is no such device), and they are kept in
   neither the program's memory nor VMIA's. Each open is an area of its own, which goes with its last
   descriptor (`runtime/refactor/62-swap-device.md`).
+- `embed/js/swap_http.mjs`, a backend of `/dev/vmia-swap` for pages: their server keeps the data.
+- In WebAssembly, a thread of a native wasm32 program can start others (`pthread_create` answered `ENOSYS`
+  there), a thread that waits for the one it started no longer hangs in WebKit, and a thread's kernel
+  stack is used again when it ends (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
+- In WebAssembly, the threads of native wasm32 programs reach the files of an embedder's `hostfs` server.
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
   for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;
