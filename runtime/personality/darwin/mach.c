@@ -6071,6 +6071,41 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                 if (darwin_bootstrap_request(req_buf, sent, destination, &svc_name, &svc_user) &&
                     svc_name && svc_name[0] && strlen(svc_name) < sizeof(neg_svc)) {
                     memcpy(neg_svc, svc_name, strlen(svc_name) + 1);
+                    // Route built-in network configuration & DNS-SD services in-kernel when no
+                    // guest daemon is registered (e.g. iOS Simulator on Linux/Android where
+                    // Apple's configd_sim requires a macOS host bridge).
+                    if ((!strcmp(neg_svc, "com.apple.SystemConfiguration.configd") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.configd_sim") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation_sim") ||
+                         !strcmp(neg_svc, "com.apple.dnssd.service")) &&
+                        (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
+                        uint32_t bname = !strcmp(neg_svc, "com.apple.dnssd.service")
+                            ? darwin_dnssd_port(state)
+                            : (!strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation") ||
+                               !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation_sim"))
+                                ? darwin_nwi_port(state)
+                                : darwin_configd_port(state);
+                        DarwinPort *rp = darwin_port(state, local);
+                        if (bname && rp) {
+                            unsigned char rbuf[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                            size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, rp->sequence,
+                                                                        (uint32_t)kernel_getpid(task), 0,
+                                                                        bname, 0);
+                            size_t xpc_off = !(bits & 0x80000000u) ? sizeof(DarwinMachHeader) : 40u;
+                            if (sent >= xpc_off + 4 && rlen >= 44) {
+                                uint32_t req_magic = 0;
+                                memcpy(&req_magic, req_buf + xpc_off, 4);
+                                if (req_magic == 0x7870633fu) memcpy(rbuf + 40, &req_magic, 4);
+                            }
+                            if (capacity >= rlen && !guest_copy_out(memory, receive_address, rbuf, rlen)) {
+                                ++rp->sequence;
+                                return 0;
+                            }
+                            DarwinPort *bp = darwin_port(state, bname);
+                            if (bp) darwin_port_clear(state, bp);
+                        }
+                    }
                     // Serve com.apple.diagnosticd / com.apple.sleepd.sleepserver via an in-kernel
                     // null-sink port when no real daemon is registered, so libsystem_trace and
                     // Sleep.framework (HKSPSleepStore) keep one quiet connection instead of
@@ -6103,7 +6138,7 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                             size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, rp->sequence,
                                                                         (uint32_t)kernel_getpid(task), 0,
                                                                         sink->name, 0);
-                            size_t xpc_off = (id == DARWIN_BOOTSTRAP_XPC_LOOKUP) ? sizeof(DarwinMachHeader) : 40u;
+                            size_t xpc_off = !(bits & 0x80000000u) ? sizeof(DarwinMachHeader) : 40u;
                             if (sent >= xpc_off + 4 && rlen >= 44) {
                                 uint32_t req_magic = 0;
                                 memcpy(&req_magic, req_buf + xpc_off, 4);
@@ -6280,6 +6315,11 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
         return darwin_pasteboard_rpc(task, darwin, server, send_address, receive_address, sent,
                                      capacity, bits, options, id, local, (uint32_t)args[7]);
+    if (server && server->kind == DARWIN_PORT_NWI && server->send_refs &&
+        ((options & 3) == MACH_SEND ||
+         ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
+        return darwin_nwi_rpc(task, darwin, server, send_address, receive_address, sent,
+                              capacity, bits, options, id, local, (uint32_t)args[7]);
     if (server && server->kind == DARWIN_PORT_TRUSTD && server->send_refs &&
         ((options & 3) == MACH_SEND ||
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))

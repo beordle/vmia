@@ -575,6 +575,36 @@ int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const uint64_t
         uint32_t req[3] = {0, 0, 0};
         return guest_copy_out(memory, args[2], req, sizeof(req)) ? -LINUX_EFAULT : 0;
     }
+    case 0xc0206911u:   // SIOCGIFFLAGS (_IOWR('i', 17, struct ifreq))
+    case 0xc0206933u:   // SIOCGIFMTU (_IOWR('i', 51, struct ifreq))
+    case 0xc02069adu:   // SIOCGIFFUNCTIONALTYPE (_IOWR('i', 173, struct ifreq))
+    case 0xc02c6938u: { // SIOCGIFMEDIA (_IOWR('i', 56, struct ifmediareq))
+        char name[17] = {0};
+        if (guest_copy_in(memory, args[2], name, 16)) return -LINUX_EFAULT;
+        int is_lo = !strcmp(name, "lo0");
+        int is_en = !strcmp(name, "en0");
+        if (!is_lo && !is_en) return -LINUX_ENXIO;
+        if (args[1] == 0xc0206911u) { // SIOCGIFFLAGS
+            int16_t flags = is_lo ? (int16_t)0x8049 : (int16_t)0x8843;
+            return guest_copy_out(memory, args[2] + 16, &flags, sizeof(flags)) ? -LINUX_EFAULT : 0;
+        }
+        if (args[1] == 0xc0206933u) { // SIOCGIFMTU
+            int32_t mtu = is_lo ? 16384 : 1500;
+            return guest_copy_out(memory, args[2] + 16, &mtu, sizeof(mtu)) ? -LINUX_EFAULT : 0;
+        }
+        if (args[1] == 0xc02069adu) { // SIOCGIFFUNCTIONALTYPE
+            uint32_t ftype = is_lo ? 1u /* LOOPBACK */ : 3u /* IFRTYPE_FUNCTIONAL_WIFI_INFRA */;
+            return guest_copy_out(memory, args[2] + 16, &ftype, sizeof(ftype)) ? -LINUX_EFAULT : 0;
+        }
+        // SIOCGIFMEDIA: ifm_current(16)=IFM_ETHER, ifm_status(24)=IFM_AVALID|IFM_ACTIVE, ifm_active(28)=IFM_ETHER
+        uint32_t media = 0x20u;
+        uint32_t status = 0x3u;
+        if (guest_copy_out(memory, args[2] + 16, &media, sizeof(media)) ||
+            guest_copy_out(memory, args[2] + 24, &status, sizeof(status)) ||
+            guest_copy_out(memory, args[2] + 28, &media, sizeof(media)))
+            return -LINUX_EFAULT;
+        return 0;
+    }
     case 0xc1206949u: { // SIOCGIFAFLAG_IN6 (_IOWR('i', 73, struct in6_ifreq))
         GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
         if (!file) return -LINUX_EBADF;

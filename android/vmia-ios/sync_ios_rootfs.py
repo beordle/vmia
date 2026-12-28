@@ -53,6 +53,7 @@ REMOTE_TMP_TAR = "/data/local/tmp/vmia_rootfs_sync.tar.gz"
 REQUIRED_SUBTREES: Tuple[str, ...] = (
     "System/Cryptexes/OS/System/Library/PrivateFrameworks",
     "System/Library/ExtensionKit",
+    "System/Library/Security/Certificates.bundle",
 )
 
 # Optional heavy simulator-only directories that can be skipped with --slim
@@ -92,6 +93,10 @@ VERIFY_PROBES: Tuple[Tuple[str, str], ...] = (
     (
         "System/Library/ExtensionKit/ExtensionPoints/com.apple.BrowserEngine.appexpt",
         "ExtensionKit BrowserEngine extension point",
+    ),
+    (
+        "System/Library/Security/Certificates.bundle/Anchors.plist",
+        "Root CA trust store (Certificates.bundle — required by trustd for HTTPS)",
     ),
     (
         "Applications/Maps.app/en.lproj/Localizable.strings",
@@ -302,7 +307,10 @@ def ensure_pkd_and_clear_lsd(
                 f"if [ -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ] && "
                 f"[ -f {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/com.apple.pluginkit.pkd.plist ]; then "
                 f"cp {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/com.apple.pluginkit.pkd.plist "
-                f"{REMOTE_ROOTFS_REL}/vmia-ui-daemons/; fi'"
+                f"{REMOTE_ROOTFS_REL}/vmia-ui-daemons/; fi; "
+                f"if [ ! -s {REMOTE_ROOTFS_REL}/private/etc/resolv.conf ]; then "
+                f"mkdir -p {REMOTE_ROOTFS_REL}/private/etc && "
+                f"printf \"nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n\" > {REMOTE_ROOTFS_REL}/private/etc/resolv.conf; fi'"
             ),
         )
     if clear_lsd:

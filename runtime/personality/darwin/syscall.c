@@ -2322,7 +2322,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = darwin_necp_open(task->process->files, 1);
         break;
     case 502: // necp_client_action
-        result.value = darwin_necp_client_action(task, memory, args);
+        result.value = darwin_necp_client_action(task, darwin, memory, args);
         break;
     case 524: { // setattrlistat
         if (!args[1]) {

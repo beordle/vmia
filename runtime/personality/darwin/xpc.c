@@ -19,7 +19,8 @@ int darwin_xpc_begin_read_root(const void *xpc, size_t xpc_len,
                                uint32_t *count, size_t *pos, size_t *end) {
     if (!xpc || xpc_len < 20) return 0;
     const unsigned char *data = xpc;
-    if (darwin_xpc_rd_u32(data) != DARWIN_XPC_MAGIC ||
+    uint32_t magic = darwin_xpc_rd_u32(data);
+    if ((magic != DARWIN_XPC_MAGIC && magic != 0x7870633fu) ||
         darwin_xpc_rd_u32(data + 4) != DARWIN_XPC_VERSION)
         return 0;
     size_t p = 8;

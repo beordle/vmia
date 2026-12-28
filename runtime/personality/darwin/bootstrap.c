@@ -44,7 +44,7 @@ static void darwin_finish_import(DarwinAbiState *state, DarwinPort *port, const 
 }
 
 
-int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
+int64_t darwin_necp_client_action(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[8]) {
     int fd = (int)args[0];
     uint32_t action = (uint32_t)args[1];
     uint64_t client_id_addr = args[2];
@@ -53,6 +53,14 @@ int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *memory, c
     size_t buffer_size = (size_t)args[5];
 
     int err = darwin_necp_check_fd(task->process->files, fd);
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char tr[160];
+        int tn = snprintf(tr, sizeof(tr),
+                          "vmia necp_action fd=%d act=%u cid_len=%zu buf_sz=%zu chk=%d\n",
+                          fd, action, client_id_len, buffer_size, err);
+        if (tn > 0) darwin->trace_stderr(tr, (size_t)tn);
+    }
     if (err) return err;
 
     switch (action) {
@@ -186,7 +194,7 @@ static int darwin_xpc_parse_descriptors(const unsigned char *buf, uint32_t sent,
     return darwin_xpc_parse_descriptors_ex(buf, sent, bits, pos_out, desc_ports, desc_count, NULL, NULL);
 }
 
-static uint32_t darwin_dnssd_port(DarwinAbiState *state) {
+uint32_t darwin_dnssd_port(DarwinAbiState *state) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
     if (!port) return 0;
@@ -272,6 +280,11 @@ int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinPort *se
     unsigned char xpc_out[4096];
     size_t xpc_len = darwin_dnssd_build_response(&req, recs, rec_count, xpc_out, sizeof(xpc_out));
     if (!xpc_len) return DARWIN_KERN_SUCCESS;
+    if (sent - pos >= 4 && xpc_len >= 4) {
+        uint32_t req_magic = 0;
+        memcpy(&req_magic, buf + pos, 4);
+        if (req_magic == 0x7870633fu) memcpy(xpc_out, &req_magic, 4);
+    }
 
     size_t padded = (xpc_len + 3u) & ~(size_t)3u;
     DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded);
@@ -387,6 +400,8 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
         return DARWIN_KERN_NO_SPACE;
     }
 
+    uint32_t req_magic = 0;
+    if (xpc_in_len >= 4) memcpy(&req_magic, xpc_in_ptr, 4);
     if (relock) kernel_darwin_abi_unlock(task->process);
     unsigned held = task->locks_held;
     kernel_lock_acquire(task, KSYS_LOCK_FD);
@@ -394,6 +409,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
                              xpc_out, MACH_INLINE_MAX - sizeof(DarwinMachHeader));
     kernel_lock_narrow(task, held);
     if (relock) kernel_darwin_abi_lock(task->process);
+    if (req_magic == 0x7870633fu && xpc_len >= 4) memcpy(xpc_out, &req_magic, 4);
     free(ool_buf);
     free(heap_buf);
 
@@ -443,6 +459,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
         server->kind == DARWIN_PORT_RUNNINGBOARD ||
         server->kind == DARWIN_PORT_SECINITD ||
         server->kind == DARWIN_PORT_CONTAINERMANAGERD ||
+        server->kind == DARWIN_PORT_NWI ||
         ((server->kind == DARWIN_PORT_CFPREFSD || server->kind == DARWIN_PORT_TRUSTD) && variant)) {
         // System daemons run as root (uid=0, euid=0, pid=1), checked by privileged XPC pipes.
         uint32_t root_audit[8] = {UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
@@ -460,6 +477,29 @@ static size_t darwin_cfprefsd_xpc_adapter(KernelTask *task, void *handler_ctx, u
                                           const char *home, const void *xpc_in, size_t xpc_len,
                                           void *out_buf, size_t out_cap) {
     return darwin_cfprefsd_handle_xpc(handler_ctx, task, home, variant, xpc_in, xpc_len, out_buf, out_cap);
+}
+
+uint32_t darwin_nwi_port(DarwinAbiState *state) {
+    return darwin_xpc_service_port(state, DARWIN_PORT_NWI, 0u);
+}
+
+static size_t darwin_nwi_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                     const char *home, const void *xpc_in, size_t xpc_len,
+                                     void *out_buf, size_t out_cap) {
+    (void)task;
+    (void)handler_ctx;
+    (void)variant;
+    (void)home;
+    return darwin_nwi_handle_xpc(xpc_in, xpc_len, out_buf, out_cap);
+}
+
+int darwin_nwi_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                   uint64_t send_address, uint64_t receive_address,
+                   uint32_t sent, uint32_t capacity, uint32_t bits,
+                   uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg) {
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_nwi_xpc_adapter, NULL);
 }
 
 static size_t darwin_trustd_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
@@ -659,7 +699,7 @@ int darwin_lsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *serve
                                   darwin_lsd_xpc_adapter, (void *)(uintptr_t)darwin);
 }
 
-static uint32_t darwin_configd_port(DarwinAbiState *state) {
+uint32_t darwin_configd_port(DarwinAbiState *state) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
     if (!port) return 0;
@@ -1320,6 +1360,9 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
     } DarwinBuiltinRoute;
     static const DarwinBuiltinRoute kBuiltinRoutes[] = {
         {"com.apple.SystemConfiguration.configd", ROUTE_MACH, 0, 0, darwin_configd_port},
+        {"com.apple.SystemConfiguration.configd_sim", ROUTE_MACH, 0, 0, darwin_configd_port},
+        {"com.apple.SystemConfiguration.NetworkInformation", ROUTE_BOTH, DARWIN_PORT_NWI, 0u, NULL},
+        {"com.apple.SystemConfiguration.NetworkInformation_sim", ROUTE_BOTH, DARWIN_PORT_NWI, 0u, NULL},
         {"com.apple.FSEvents", ROUTE_MACH, 0, 0, darwin_fsevents_port},
         {"com.apple.dnssd.service", ROUTE_BOTH, 0, 0, darwin_dnssd_port},
         {"com.apple.cfprefsd.daemon", ROUTE_BOTH, DARWIN_PORT_CFPREFSD, 1u, NULL},

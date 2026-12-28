@@ -578,6 +578,13 @@ static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot)
         }
         return;
     }
+    // On Linux hosts, poll() on a brand-new unconnected SOCK_STREAM socket reports
+    // POLLOUT | POLLHUP (which socket_poll_result also promotes to GUEST_EVENT_IN).
+    // Darwin kqueue does not fire EVFILT_READ (EV_EOF) or EVFILT_WRITE until connected or error.
+    if ((mask & GUEST_EVENT_HUP) && !(mask & GUEST_EVENT_ERR) &&
+        guest_socket_resource(*res) && !guest_socket_is_connected(*res)) {
+        return;
+    }
     int ready = slot->event.filter == EVFILT_READ
                     ? (mask & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0
                     : (mask & (GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;

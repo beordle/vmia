@@ -206,7 +206,7 @@ static void test_darwin_mdns_ipc(void) {
     memset(req, 0, sizeof(req));
     write_be32(req + 0, 1);
     write_be32(req + 4, datalen);
-    write_be32(req + 12, 16); // MDNS_OP_ADDRINFO
+    write_be32(req + 12, 15); // MDNS_OP_ADDRINFO
     write_be32(req + 16, 0x12345678u);
     write_be32(req + 28, 0); // flags
     write_be32(req + 32, 0); // interfaceIndex

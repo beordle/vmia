@@ -193,3 +193,184 @@ size_t darwin_necp_build_interface(uint32_t if_index, void *out, size_t cap) {
     memcpy(buf + 0x2c, &mtu, sizeof(mtu));
     return NECP_IF_DETAILS_SIZE;
 }
+
+// --- In-kernel Darwin PF_ROUTE (RTM_GET) socket responder ---
+
+typedef struct {
+    uint32_t owner_pid;
+    uint8_t reply[512];
+    size_t reply_len;
+    size_t reply_off;
+} DarwinPfRouteFd;
+
+enum {
+    DARWIN_RTM_VERSION = 5,
+    DARWIN_RTM_GET = 4,
+    DARWIN_RTM_GET_SILENT = 0x11,
+    DARWIN_RTM_GET2 = 0x14,
+    DARWIN_RT_MSGHDR_SIZE = 92,
+    DARWIN_RTF_UP = 0x1,
+    DARWIN_RTF_GATEWAY = 0x2,
+    DARWIN_RTF_HOST = 0x4,
+    DARWIN_RTF_DONE = 0x40,
+    DARWIN_RTF_STATIC = 0x800,
+    DARWIN_RTA_DST = 0x1,
+    DARWIN_RTA_GATEWAY = 0x2,
+    DARWIN_RTA_NETMASK = 0x4,
+    DARWIN_RTA_IFP = 0x10,
+    DARWIN_RTA_IFA = 0x20,
+};
+
+static int64_t pf_route_read(void *obj, void *buf, size_t count, unsigned flags) {
+    (void)flags;
+    DarwinPfRouteFd *rt = obj;
+    if (!rt || rt->reply_off >= rt->reply_len) return -LINUX_EAGAIN;
+    size_t avail = rt->reply_len - rt->reply_off;
+    size_t n = avail < count ? avail : count;
+    memcpy(buf, rt->reply + rt->reply_off, n);
+    rt->reply_off += n;
+    if (rt->reply_off >= rt->reply_len) {
+        rt->reply_len = 0;
+        rt->reply_off = 0;
+    }
+    return (int64_t)n;
+}
+
+static int64_t pf_route_write(void *obj, const void *buf, size_t count, unsigned flags) {
+    (void)flags;
+    DarwinPfRouteFd *rt = obj;
+    if (!rt || !buf || count < DARWIN_RT_MSGHDR_SIZE) return -LINUX_EINVAL;
+    const uint8_t *in = buf;
+    uint8_t rtm_ver = in[2];
+    uint8_t rtm_type = in[3];
+    if (rtm_ver != DARWIN_RTM_VERSION ||
+        (rtm_type != DARWIN_RTM_GET && rtm_type != DARWIN_RTM_GET_SILENT && rtm_type != DARWIN_RTM_GET2))
+        return (int64_t)count;
+
+    uint32_t req_addrs = 0, req_pid = 0, req_seq = 0;
+    memcpy(&req_addrs, in + 12, 4);
+    memcpy(&req_pid, in + 16, 4);
+    memcpy(&req_seq, in + 20, 4);
+
+    // Inspect RTA_DST (first sockaddr after the 92-byte rt_msghdr) if present.
+    uint8_t dst_fam = 2; // AF_INET
+    int is_loopback = 0;
+    if ((req_addrs & DARWIN_RTA_DST) && count >= DARWIN_RT_MSGHDR_SIZE + 8) {
+        dst_fam = in[DARWIN_RT_MSGHDR_SIZE + 1];
+        if (dst_fam == 2 && count >= DARWIN_RT_MSGHDR_SIZE + 8) {
+            if (in[DARWIN_RT_MSGHDR_SIZE + 4] == 127) is_loopback = 1;
+        } else if (dst_fam == 30 && count >= DARWIN_RT_MSGHDR_SIZE + 24) {
+            // Only ::1 is routed on IPv6; global IPv6 returns ESRCH (no IPv6 default route).
+            static const uint8_t lo6[16] = {[15] = 1};
+            if (memcmp(in + DARWIN_RT_MSGHDR_SIZE + 8, lo6, 16) == 0) {
+                is_loopback = 1;
+            } else {
+                return -LINUX_ESRCH;
+            }
+        } else if (dst_fam != 2) {
+            return -LINUX_ESRCH;
+        }
+    }
+
+    uint8_t *out = rt->reply;
+    memset(out, 0, sizeof(rt->reply));
+    uint16_t if_index = is_loopback ? 1u : (uint16_t)NECP_DEFAULT_IFINDEX;
+    uint32_t rtm_flags = is_loopback
+        ? (DARWIN_RTF_UP | DARWIN_RTF_HOST | DARWIN_RTF_DONE)
+        : (DARWIN_RTF_UP | DARWIN_RTF_GATEWAY | DARWIN_RTF_DONE | DARWIN_RTF_STATIC);
+    uint32_t out_addrs = DARWIN_RTA_DST | DARWIN_RTA_GATEWAY | DARWIN_RTA_NETMASK |
+                         DARWIN_RTA_IFP | DARWIN_RTA_IFA;
+    uint32_t mtu = is_loopback ? 16384u : NECP_DEFAULT_MTU;
+
+    uint32_t reply_pid = req_pid ? req_pid : rt->owner_pid;
+    out[2] = DARWIN_RTM_VERSION;
+    out[3] = (rtm_type == DARWIN_RTM_GET2) ? DARWIN_RTM_GET2 : DARWIN_RTM_GET;
+    memcpy(out + 4, &if_index, 2);
+    memcpy(out + 8, &rtm_flags, 4);
+    memcpy(out + 12, &out_addrs, 4);
+    memcpy(out + 16, &reply_pid, 4);
+    memcpy(out + 20, &req_seq, 4);
+    memcpy(out + 36, &mtu, 4); // rtm_rmx.rmx_mtu
+
+    size_t pos = DARWIN_RT_MSGHDR_SIZE;
+    if (dst_fam == 30) {
+        // IPv6 ::1 loopback route
+        uint8_t sa6[28];
+        memset(sa6, 0, sizeof(sa6));
+        sa6[0] = 28; sa6[1] = 30; sa6[23] = 1;
+        memcpy(out + pos, sa6, 28); pos += 28; // RTA_DST
+        memcpy(out + pos, sa6, 28); pos += 28; // RTA_GATEWAY
+        pos += 4;                              // RTA_NETMASK (0)
+    } else {
+        // IPv4: RTA_DST (0.0.0.0 or 127.0.0.1)
+        uint8_t dst4[16] = {16, 2, 0, 0, 0, 0, 0, 0};
+        if (is_loopback) { dst4[4] = 127; dst4[7] = 1; }
+        memcpy(out + pos, dst4, 16); pos += 16;
+        // RTA_GATEWAY (10.0.2.2 for en0, 127.0.0.1 for lo0)
+        uint8_t gw4[16] = {16, 2, 0, 0, 10, 0, 2, 2};
+        if (is_loopback) { gw4[4] = 127; gw4[5] = 0; gw4[6] = 0; gw4[7] = 1; }
+        memcpy(out + pos, gw4, 16); pos += 16;
+        // RTA_NETMASK (4 zero bytes = /0 default mask)
+        pos += 4;
+    }
+    // RTA_IFP: sockaddr_dl (20 bytes: AF_LINK=18, en0 or lo0)
+    uint8_t sdl[20];
+    memset(sdl, 0, sizeof(sdl));
+    sdl[0] = 20;
+    sdl[1] = 18; // AF_LINK
+    memcpy(sdl + 2, &if_index, 2);
+    sdl[4] = is_loopback ? 24 : 6; // IFT_LOOP : IFT_ETHER
+    sdl[5] = 3;                    // sdl_nlen
+    sdl[6] = is_loopback ? 0 : 6;  // sdl_alen
+    memcpy(sdl + 8, is_loopback ? "lo0" : "en0", 3);
+    if (!is_loopback) {
+        static const uint8_t mac[6] = {0x02, 0x76, 0x6d, 0x69, 0x61, 0x01};
+        memcpy(sdl + 11, mac, 6);
+    }
+    memcpy(out + pos, sdl, 20); pos += 20;
+    // RTA_IFA: interface address (10.0.2.15 for en0, 127.0.0.1 / ::1 for lo0)
+    if (dst_fam == 30) {
+        uint8_t ifa6[28];
+        memset(ifa6, 0, sizeof(ifa6));
+        ifa6[0] = 28; ifa6[1] = 30; ifa6[23] = 1;
+        memcpy(out + pos, ifa6, 28); pos += 28;
+    } else {
+        uint8_t ifa4[16] = {16, 2, 0, 0, 10, 0, 2, 15};
+        if (is_loopback) { ifa4[4] = 127; ifa4[5] = 0; ifa4[6] = 0; ifa4[7] = 1; }
+        memcpy(out + pos, ifa4, 16); pos += 16;
+    }
+
+    uint16_t msglen = (uint16_t)pos;
+    memcpy(out + 0, &msglen, 2);
+    rt->reply_len = pos;
+    rt->reply_off = 0;
+    return (int64_t)count;
+}
+
+static uint32_t pf_route_poll_mask(void *obj) {
+    const DarwinPfRouteFd *rt = obj;
+    uint32_t m = GUEST_EVENT_OUT;
+    if (rt && rt->reply_off < rt->reply_len) m |= GUEST_EVENT_IN;
+    return m;
+}
+
+static void pf_route_close(void *obj) {
+    free(obj);
+}
+
+static const KernelFileOps darwin_pf_route_ops = {
+    .scope = KSCOPE_PROCESS,
+    .read = pf_route_read,
+    .write = pf_route_write,
+    .poll_mask = pf_route_poll_mask,
+    .close = pf_route_close,
+};
+
+int darwin_pf_route_open(KernelFiles *files, int cloexec, uint32_t pid) {
+    if (!files || !files->table) return -LINUX_EBADF;
+    DarwinPfRouteFd *rt = calloc(1, sizeof(*rt));
+    if (!rt) return -LINUX_ENOMEM;
+    rt->owner_pid = pid;
+    GuestFdResource res = {.ops = &darwin_pf_route_ops, .metadata = rt};
+    return guest_fd_add(files->table, res, cloexec ? GUEST_FD_CLOEXEC : 0);
+}
