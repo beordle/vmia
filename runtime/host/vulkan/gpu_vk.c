@@ -6093,8 +6093,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 VmiaGpuCmdDrawPrimitives dr;
                 memcpy(&dr, p, sizeof(dr));
-                if (pc.v_base_instance != dr.base_instance) {
+                if (pc.v_base_instance != dr.base_instance || pc.v_base_vertex != dr.vertex_start) {
                     pc.v_base_instance = dr.base_instance;
+                    pc.v_base_vertex = dr.vertex_start;
                     pc_dirty = 1;
                 }
                 if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
@@ -6206,8 +6207,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                                stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
                         desc_dirty[VMIA_VK_SET_FRAGMENT] = 0;
                     }
-                    if (pc.v_base_instance != di.base_instance) {
+                    if (pc.v_base_instance != di.base_instance || pc.v_base_vertex != (uint32_t)di.base_vertex) {
                         pc.v_base_instance = di.base_instance;
+                        pc.v_base_vertex = (uint32_t)di.base_vertex;
                         pc_dirty = 1;
                     }
                     if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
@@ -7103,6 +7105,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         continue;
                     }
                     vk_sync_buffer_host_to_dev(c, ind_buf);
+                    pc.c_grid_size[0] = 0u;
+                    pc.c_grid_size[1] = 0u;
+                    pc.c_grid_size[2] = 0u;
+                    pc_dirty = 1;
                 } else {
                     if (hdr.size < sizeof(VmiaGpuCmdDispatch)) {
                         p += hdr.size;

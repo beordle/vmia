@@ -923,6 +923,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_INSTANCE_ID; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.base_instance", 17) == 0) {
             desc.kind = AIR_BIND_BASE_INSTANCE; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.base_vertex", 15) == 0) {
+            desc.kind = AIR_BIND_BASE_VERTEX; has_kind = 1;
         } else if (slen == 27 && memcmp(s, "air.thread_position_in_grid", 27) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 34 && memcmp(s, "air.thread_position_in_threadgroup", 34) == 0) {
