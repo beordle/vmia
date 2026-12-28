@@ -1661,6 +1661,7 @@ static void *vk_context_create(void) {
     if (get_feats) get_feats(chosen, avail_features);
     uint32_t enabled_features[64] = {0};
     enabled_features[3] = 1u;  /* VkPhysicalDeviceFeatures.independentBlend */
+    enabled_features[6] = avail_features[6] ? 1u : 0u;   /* sampleRateShading */
     enabled_features[7] = avail_features[7] ? 1u : 0u;   /* dualSrcBlend */
     enabled_features[11] = avail_features[11] ? 1u : 0u; /* depthClamp */
     enabled_features[13] = avail_features[13] ? 1u : 0u; /* fillModeNonSolid */
@@ -1672,7 +1673,8 @@ static void *vk_context_create(void) {
     int has_depth_clamp = enabled_features[11] ? 1 : 0;
     int has_occ_precise = enabled_features[23] ? 1 : 0;
     int has_vtx_divisor = 0;
-    static const char *const kExtVtxDiv[1] = {"VK_EXT_vertex_attribute_divisor"};
+    static const char *const kExtsBoth[2] = {"VK_EXT_vertex_attribute_divisor", "VK_KHR_sampler_mirror_clamp_to_edge"};
+    static const char *const kExtMirror[1] = {"VK_KHR_sampler_mirror_clamp_to_edge"};
     struct { uint32_t sType; void *pNext; uint32_t div; uint32_t zero_div; } div_feats = {
         1000190002u, NULL, 1u, 0u,
     };
@@ -1681,8 +1683,8 @@ static void *vk_context_create(void) {
         .pNext = &div_feats,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 1,
-        .ppEnabledExtensionNames = kExtVtxDiv,
+        .enabledExtensionCount = 2,
+        .ppEnabledExtensionNames = kExtsBoth,
         .pEnabledFeatures = enabled_features,
     };
 #ifdef __ANDROID__
@@ -1708,9 +1710,14 @@ static void *vk_context_create(void) {
         has_vtx_divisor = 1;
     } else {
         dci.pNext = NULL;
-        dci.enabledExtensionCount = 0;
-        dci.ppEnabledExtensionNames = NULL;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = kExtMirror;
         dev_rc = create_dev(chosen, &dci, NULL, &dev);
+        if (dev_rc != VK_SUCCESS || !dev) {
+            dci.enabledExtensionCount = 0;
+            dci.ppEnabledExtensionNames = NULL;
+            dev_rc = create_dev(chosen, &dci, NULL, &dev);
+        }
     }
 #endif
     if (dev_rc != VK_SUCCESS || !dev) {
@@ -3215,6 +3222,7 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
     }
     if (out_bpp) *out_bpp = 4u;
     if (mtl_fmt == 90u) return 64u; // MTLPixelFormatRGB10A2Unorm -> VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    if (mtl_fmt == 91u) return 68u; // MTLPixelFormatRGB10A2Uint -> VK_FORMAT_A2B10G10R10_UINT_PACK32
     if (mtl_fmt == 92u) return 122u; // MTLPixelFormatRG11B10Float -> VK_FORMAT_B10G11R11_UFLOAT_PACK32
     if (mtl_fmt == 93u) return 123u; // MTLPixelFormatRGB9E5Float -> VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
     if (mtl_fmt == 70u) return VK_FORMAT_R8G8B8A8_UNORM;
@@ -3376,11 +3384,12 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                          : ((img_type == 2u ? 0u : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            ((img_type == 2u || t->sample_count > 1u || is_planar) ? 0u : (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT))),
+                            ((img_type == 2u || t->sample_count > 1u || is_planar) ? 0u : VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
+                            ((t->sample_count > 1u || is_planar) ? 0u : VK_IMAGE_USAGE_STORAGE_BIT)),
         };
         VkResult ir = c->create_img(c->device, &ici, NULL, &t->img);
         if (ir == VK_SUCCESS && t->img) {
-            t->has_storage_usage = (is_depth || is_planar || img_type == 2u || t->sample_count > 1u) ? 0 : 1;
+            t->has_storage_usage = (is_depth || is_planar || t->sample_count > 1u) ? 0 : 1;
         } else {
             t->img = 0;
             ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
@@ -3510,11 +3519,15 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     case 13: return 81u;                             // MTLVertexFormatUShort2 -> R16G16_UINT
     case 14: return 88u;                             // MTLVertexFormatUShort3 -> R16G16B16_UINT
     case 15: return 95u;                             // MTLVertexFormatUShort4 -> R16G16B16A16_UINT
-    case 16: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
-    case 18: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
-    case 19: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
-    case 21: return 92u;                             // MTLVertexFormatShort4Normalized -> R16G16B16A16_SNORM
-    case 24: return 76u;                             // MTLVertexFormatHalf -> R16_SFLOAT
+    case 16: return 82u;                             // MTLVertexFormatShort2 -> R16G16_SINT
+    case 17: return 89u;                             // MTLVertexFormatShort3 -> R16G16B16_SINT
+    case 18: return 96u;                             // MTLVertexFormatShort4 -> R16G16B16A16_SINT
+    case 19: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
+    case 20: return 84u;                             // MTLVertexFormatUShort3Normalized -> R16G16B16_UNORM
+    case 21: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
+    case 22: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
+    case 23: return 85u;                             // MTLVertexFormatShort3Normalized -> R16G16B16_SNORM
+    case 24: return 92u;                             // MTLVertexFormatShort4Normalized -> R16G16B16A16_SNORM
     case 25: return VK_FORMAT_R16G16_SFLOAT;         // MTLVertexFormatHalf2
     case 26: return 90u;                             // MTLVertexFormatHalf3 -> R16G16B16_SFLOAT
     case 27: return VK_FORMAT_R16G16B16A16_SFLOAT;   // MTLVertexFormatHalf4
@@ -3533,8 +3546,15 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     case 40: return 65u;                             // MTLVertexFormatInt1010102Normalized -> A2B10G10R10_SNORM_PACK32
     case 41: return 64u;                             // MTLVertexFormatUInt1010102Normalized -> A2B10G10R10_UNORM_PACK32
     case 42: return VK_FORMAT_B8G8R8A8_UNORM;        // MTLVertexFormatUChar4Normalized_BGRA
-    case 45: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
-    case 49: return 70u;                             // MTLVertexFormatUShortNormalized -> R16_UNORM
+    case 45: return 13u;                             // MTLVertexFormatUChar -> R8_UINT
+    case 46: return 14u;                             // MTLVertexFormatChar -> R8_SINT
+    case 47: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
+    case 48: return 10u;                             // MTLVertexFormatCharNormalized -> R8_SNORM
+    case 49: return 74u;                             // MTLVertexFormatUShort -> R16_UINT
+    case 50: return 75u;                             // MTLVertexFormatShort -> R16_SINT
+    case 51: return 70u;                             // MTLVertexFormatUShortNormalized -> R16_UNORM
+    case 52: return 71u;                             // MTLVertexFormatShortNormalized -> R16_SNORM
+    case 53: return 76u;                             // MTLVertexFormatHalf -> R16_SFLOAT
     default: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
 }
@@ -4251,9 +4271,11 @@ static void vk_pipeline_get_info(void *ctx, uint32_t kind, void *pso, VmiaGpuPip
 static uint32_t vk_mtl_address_mode(uint32_t mtl_mode) {
     switch (mtl_mode) {
     case 0u: return 2u; // ClampToEdge -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    case 1u: return 4u; // MirrorClampToEdge -> VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE
     case 2u: return 0u; // Repeat -> VK_SAMPLER_ADDRESS_MODE_REPEAT
     case 3u: return 1u; // MirrorRepeat -> VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
     case 4u: return 3u; // ClampToZero -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+    case 5u: return 3u; // ClampToBorderColor -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
     default: return 2u; // ClampToEdge
     }
 }
@@ -4263,6 +4285,9 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
     VkGpuSampler *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     if (c && c->device && c->create_sampler && d) {
+        uint32_t vk_bc = 0u; // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+        if (d->border_color == 1u) vk_bc = 2u;      // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+        else if (d->border_color == 2u) vk_bc = 4u; // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
         VkSamplerCreateInfo sci = {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = d->mag_filter ? 1u : 0u,
@@ -4273,6 +4298,7 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .addressModeW = vk_mtl_address_mode(d->r_address),
             .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
             .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
+            .borderColor = vk_bc,
         };
         s->normalized_coords = (int)d->normalized_coords;
         (void)c->create_sampler(c->device, &sci, NULL, &s->sampler);
@@ -6406,21 +6432,26 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             for (uint32_t li = 0; li < n_levels; ++li) {
                                 uint32_t smw = (st->width >> (sl + li)) ? (st->width >> (sl + li)) : 1u;
                                 uint32_t smh = (st->height >> (sl + li)) ? (st->height >> (sl + li)) : 1u;
+                                uint32_t smd = ((st->depth ? st->depth : 1u) >> (sl + li)) ? ((st->depth ? st->depth : 1u) >> (sl + li)) : 1u;
                                 uint32_t dmw = (dt->width >> (dl + li)) ? (dt->width >> (dl + li)) : 1u;
                                 uint32_t dmh = (dt->height >> (dl + li)) ? (dt->height >> (dl + li)) : 1u;
+                                uint32_t dmd = ((dt->depth ? dt->depth : 1u) >> (dl + li)) ? ((dt->depth ? dt->depth : 1u) >> (dl + li)) : 1u;
                                 uint32_t cw = (ct.width && li == 0) ? ct.width : smw;
                                 uint32_t ch = (ct.height && li == 0) ? ct.height : smh;
+                                uint32_t cd = (ct.depth && li == 0) ? ct.depth : smd;
                                 if (ct.src_x + cw > smw) cw = smw > ct.src_x ? smw - ct.src_x : 0u;
                                 if (ct.src_y + ch > smh) ch = smh > ct.src_y ? smh - ct.src_y : 0u;
+                                if (ct.src_z + cd > smd) cd = smd > ct.src_z ? smd - ct.src_z : 0u;
                                 if (ct.dst_x + cw > dmw) cw = dmw > ct.dst_x ? dmw - ct.dst_x : 0u;
                                 if (ct.dst_y + ch > dmh) ch = dmh > ct.dst_y ? dmh - ct.dst_y : 0u;
-                                if (cw == 0 || ch == 0) continue;
+                                if (ct.dst_z + cd > dmd) cd = dmd > ct.dst_z ? dmd - ct.dst_z : 0u;
+                                if (cw == 0 || ch == 0 || cd == 0) continue;
                                 VkImageCopy ic = {
                                     .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, sl + li, ss, n_slices},
-                                    .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, 0},
+                                    .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, (int32_t)ct.src_z},
                                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dl + li, ds, n_slices},
-                                    .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, 0},
-                                    .extent = {cw, ch, 1},
+                                    .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, (int32_t)ct.dst_z},
+                                    .extent = {cw, ch, cd},
                                 };
                                 c->cmd_copy_img(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                 dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
@@ -6576,6 +6607,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuTexture *st = (VkGpuTexture *)kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 if (st && st->img && db && db->buf && bt.width > 0 && bt.height > 0) {
+                    int dst_gpu_dirty = 0;
+                    for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dst_gpu_dirty = 1;
+                    for (uint32_t bi = 0; bi < 32u; ++bi) if (cur_cbs[bi] == db) dst_gpu_dirty = 1;
+                    if (!dst_gpu_dirty) vk_sync_buffer_host_to_dev(c, db);
                     if (!cb) {
                         VkCommandBufferAllocateInfo cbai = {
                             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -6700,10 +6735,18 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     dgy = d.gy ? d.gy : 1u;
                     dgz = d.gz ? d.gz : 1u;
                     if (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADS) {
+                        pc.c_grid_size[0] = dgx;
+                        pc.c_grid_size[1] = dgy;
+                        pc.c_grid_size[2] = dgz;
                         dgx = (dgx + dtx - 1u) / dtx;
                         dgy = (dgy + dty - 1u) / dty;
                         dgz = (dgz + dtz - 1u) / dtz;
+                    } else {
+                        pc.c_grid_size[0] = dgx * dtx;
+                        pc.c_grid_size[1] = dgy * dty;
+                        pc.c_grid_size[2] = dgz * dtz;
                     }
+                    pc_dirty = 1;
                 }
                 if (cur_comp_pso) {
                     VkPipeline cp = vk_compute_pso_for_wg(c, cur_comp_pso, dtx, dty, dtz);
@@ -6741,6 +6784,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     ct->rt_initialized = 1;
                                 } else if (ct->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
                                     vk_transition_image(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);
+                                }
+                                if (stage_imgs[VMIA_VK_SET_COMPUTE][si].imageView == ct->view &&
+                                    stage_imgs[VMIA_VK_SET_COMPUTE][si].imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+                                    stage_imgs[VMIA_VK_SET_COMPUTE][si].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                    desc_dirty[VMIA_VK_SET_COMPUTE] = 1;
                                 }
                             }
                         }

@@ -41,7 +41,7 @@ static void end_killed_vfork(const KernelThreadHost *host, KernelTask *task, Gue
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     task->regs = regs;
     int64_t result = host->vfork_end(task, signal);
-    task->process->abi->syscall_return(regs, result);
+    kernel_syscall_return(task, regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
     kernel_signal_park(task, regs); // stopped for, as any of its signals

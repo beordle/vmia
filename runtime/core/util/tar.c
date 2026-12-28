@@ -118,7 +118,9 @@ static int pax_records(TarReader *reader) {
             length = length * 10 + (size_t)(*at++ - '0');
             if (length > TAR_TEXT_MAX) return TAR_CORRUPT;
         }
-        if (at == text || at == end || *at != ' ' || length > (size_t)(end - text) || text[length - 1] != '\n')
+        // A record is at least its length, the space and the newline.
+        if (at == text || at == end || *at != ' ' || length < (size_t)(at - text) + 2 ||
+            length > (size_t)(end - text) || text[length - 1] != '\n')
             return TAR_CORRUPT;
         const char *key = at + 1, *record_end = text + length - 1;
         const char *equals = memchr(key, '=', (size_t)(record_end - key));

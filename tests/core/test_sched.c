@@ -41,6 +41,7 @@
 #include "core/task/timer.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -112,9 +113,10 @@ static void idle(void *context, const KernelSchedNative *natives, size_t count, 
         host_side.host_ready = 1;
         kernel_blocker_signal(natives[i].blocker, 1); // its data came
     }
-    if (count || deadline_ns < 0) {
-        CHECK(count || deadline_ns >= 0); // a wait nothing ends would be a hang
-        return;
+    if (count) return;
+    if (deadline_ns < 0) {
+        CHECK(!"every thread waits and nothing will wake one"); // looking again would never end
+        exit(check_result());
     }
     int64_t left = deadline_ns - kernel_clock_monotonic_ns();
     if (left <= 0) return;
@@ -227,7 +229,8 @@ struct Guest {
     KernelTask *task;
     Step steps[MAX_STEPS];
     size_t count, pc;
-    int spun, in_call, parks, holds, ended;
+    int spun, in_call, holds, ended;
+    _Atomic int parks; // a SPIN of another's may wait for the first
     int64_t results[MAX_STEPS];
     GuestContext regs;
 };
@@ -386,9 +389,11 @@ static void test_waits(void) {
     // B writes it after some guest code, then waits on words[0] until C wakes it.
     Guest *b = guest_new((Step[]){spin(3), call(NR_WRITE, 0, at(guest.out[0]), 2, 0),
                                   futex(&guest.words[0], FUTEX_WAIT_, 0, NULL)}, 3);
-    // C sleeps 30 ms, then wakes B.
+    // C sleeps 30 ms, then wakes B, once B waits: the word does not change, so an earlier wake would be
+    // lost, and on a slow machine the 30 ms can be over before B's wait begins.
     Guest *c = guest_new((Step[]){call(NR_NANOSLEEP, at(guest.sleep), 0, 0, 0),
-                                  futex(&guest.words[0], FUTEX_WAKE_, 1, NULL)}, 2);
+                                  {.kind = SPIN, .slices = -1, .until = &b->parks},
+                                  futex(&guest.words[0], FUTEX_WAKE_, 1, NULL)}, 3);
     // D waits for a host resource, which the idle primitive completes.
     Guest *d = guest_new((Step[]){call(NR_READ, HOST_FD, at(guest.in[1]), 8, 0)}, 1);
     // E's futex wait times out after 20 ms.
@@ -407,7 +412,7 @@ static void test_waits(void) {
     CHECK_EQ(b->results[2], 0); // woken, the word unchanged
     CHECK(b->parks >= 1);
     CHECK_EQ(c->results[0], 0);
-    CHECK_EQ(c->results[1], 1); // it woke B
+    CHECK_EQ(c->results[2], 1); // it woke B
     CHECK_EQ(d->results[0], 3);
     CHECK(!memcmp(guest.in[1], "net", 3));
     CHECK_EQ(host_side.watched, 1);
@@ -505,8 +510,10 @@ static void test_timers(void) {
     start();
     int64_t began = kernel_clock_monotonic_ns();
     test.process.actions[SIGALRM_ - 1].handler = 0x1000;
-    // A: ITIMER_REAL in 20 ms, then pause, which SIGALRM ends.
-    Guest *a = guest_new((Step[]){call(NR_SETITIMER, 0, at(guest.itimer), 0, 0), call(NR_PAUSE, 0, 0, 0, 0)}, 2);
+    // A: ITIMER_REAL in 20 ms, then pause, which SIGALRM ends. It blocks SIGUSR2, which is B's to take: the
+    // process's signal goes to a thread that does not block it.
+    Guest *a = guest_new((Step[]){call(NR_RT_SIGPROCMASK, SIG_BLOCK_, at(&guest.usr2), 0, 8),
+                                  call(NR_SETITIMER, 0, at(guest.itimer), 0, 0), call(NR_PAUSE, 0, 0, 0, 0)}, 3);
     // B: blocks SIGUSR2 (and SIGALRM, which is A's to take), makes a POSIX timer of it every 5 ms, takes three of its signals with
     // sigtimedwait, deletes it, and waits 30 ms for one more, which does not come.
     Step take[3];
@@ -519,7 +526,8 @@ static void test_timers(void) {
     kernel_sched_run(&sched);
 
     CHECK_EQ(a->results[0], 0);
-    CHECK_EQ(a->results[1], -LINUX_EINTR);
+    CHECK_EQ(a->results[1], 0);
+    CHECK_EQ(a->results[2], -LINUX_EINTR);
     CHECK(kernel_clock_monotonic_ns() - began >= 20 * MS);
     for (int i = 0; i < 3; ++i) {
         CHECK_EQ(b->results[3 + i], SIGUSR2_);

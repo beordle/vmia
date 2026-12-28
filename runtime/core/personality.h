@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+struct GuestContext;
 struct KernelProcess;
 struct KernelTask;
 
@@ -25,6 +26,10 @@ typedef struct KernelPersonality {
     // A signal is about to be posted to `process`, whatever becomes of it. Called where the post is,
     // also in a host signal handler: async-signal-safe.
     void (*signal_posting)(struct KernelProcess *process, int signal);
+    // A system call of `task` returns `value`, a result or a negative Linux errno: writes it into the
+    // guest registers `regs` as the program finds it, in place of GuestAbi.syscall_return, before
+    // the signals the call returns to are delivered, whose frames hold these registers.
+    void (*syscall_return)(struct KernelTask *task, struct GuestContext *regs, int64_t value);
     // `child`, which a fork makes in this host process and nothing runs yet, is of `parent`'s
     // personality: 0 or a negative errno. (After a fork of the host process the state is its copy.)
     int (*process_forked)(struct KernelProcess *child, const struct KernelProcess *parent);

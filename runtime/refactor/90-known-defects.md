@@ -668,7 +668,11 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 
 ## Linux 主机上 Mach-O 程序的系统调用返回
 
-- 信号处理函数在一个出错的系统调用返回时投递，帧里存的 x0 是没有换成 Darwin 编码的负 errno，进位标志也没有置位，所以处理
-  函数返回后程序看到的是成功的 `-4` 而不是 `EINTR`。原因：`worker/linux_x86_64.c` 的 `handle_syscall` 先走 Linux 的返回
-  （`kernel_thread_syscall_end`，写 x0 并投递信号），后做 Darwin 的编码。读代码得出，没有写复现。返回值的写法应是
-  personality 的一项（48-personality.md 3.2，第 2 步），不在 worker 里再改一次。
+- ~~信号处理函数在系统调用返回时投递，帧里存的是没有换成 Darwin 编码的返回值~~ 已修：core 先问
+  `KernelPersonality.syscall_return` 写寄存器，再投递信号（48-personality.md 第 4 节"系统调用的返回"）。原来
+  `worker/linux_x86_64.c` 先走 Linux 的返回、后做 Darwin 的编码，信号一来后一步就被跳过。复现出的现象比读代码时
+  想的多：出错的调用（`EPIPE`）看上去成功，返回负的 Linux errno；成功的调用（`kill` 自己）看上去失败，因为调用前的
+  进位标志还在，x1 也没有写；被打断的调用（`sigsuspend`）回不来，因为帧里的 `-4` 被 `sigreturn` 当成自己被打断，
+  又执行了一次 `svc`。测试：`tests/linux/darwin_signal.c`（检查 L），`tests/core/test_darwin_syscall_end.c`（检查 E）。
+- macOS worker 的 `host/darwin/fixed_native.c` 先编码再投递，没有这个问题，但仍有自己的一份编码，也不按 `SA_RESTART`
+  重新开始被打断的调用：处理函数返回后总是 `EINTR`。没有改，要在 Mac 上验证。
