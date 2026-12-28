@@ -1217,3 +1217,556 @@ fragment float4 fs_fc_multi(VOut in [[stage_in]]) {
     float b = is_function_constant_defined(kFCUndef) ? 0.99f : saturate(kFCFloat);
     return float4(r, g, b, 1.0f);
 }
+
+
+// ============================================================================
+// Wave 6 shaders (Tests 109..148, +40 subtests -> 160 total)
+// ============================================================================
+
+// ---- 109: Packed/normalized vertex formats ----
+struct PackedVInW6 {
+    float2 pos   [[attribute(0)]];
+    float4 col_u [[attribute(1)]]; // UChar4Normalized
+    float4 col_s [[attribute(2)]]; // Char4Normalized
+    float2 uv_u  [[attribute(3)]]; // UShort2Normalized
+    half2  h_off [[attribute(4)]]; // Half2
+};
+vertex VOut vs_packed_formats(PackedVInW6 in [[stage_in]]) {
+    VOut o;
+    o.pos = float4(in.pos + float2(in.h_off) * 0.05f, 0.0f, 1.0f);
+    o.uv  = in.uv_u;
+    float3 c = saturate(in.col_u.rgb * 0.5f + (in.col_s.rgb * 0.5f + 0.5f) * 0.5f);
+    o.col = float4(c, 1.0f);
+    return o;
+}
+
+// ---- 110: Multi-buffer vertex stride + per-instance stepRate=2 ----
+struct MultiBufVIn {
+    float2 pos  [[attribute(0)]];
+    float4 icol [[attribute(1)]];
+    float2 uv   [[attribute(2)]];
+};
+vertex VOut vs_multi_buf_stride(MultiBufVIn in [[stage_in]], uint iid [[instance_id]]) {
+    VOut o;
+    float2 ofs = float2((iid & 1u) ? 0.45f : -0.45f, (iid >= 2u) ? 0.45f : -0.45f);
+    o.pos = float4(in.pos * 0.38f + ofs, 0.0f, 1.0f);
+    o.uv  = in.uv;
+    o.col = float4(saturate(in.icol.rgb * (0.6f + 0.4f * in.uv.x)), 1.0f);
+    return o;
+}
+
+// ---- 111: Pure integer/uint vertex attributes ----
+struct IntVIn {
+    short2 pos_s [[attribute(0)]];
+    uchar4 col_u [[attribute(1)]];
+    int2   i_off [[attribute(2)]];
+    uint2  u_mul [[attribute(3)]];
+};
+vertex VOut vs_int_uint_attrs(IntVIn in [[stage_in]]) {
+    VOut o;
+    float2 p = float2(in.pos_s + short2(in.i_off)) / 100.0f;
+    o.pos = float4(p, 0.0f, 1.0f);
+    o.uv  = float2(in.u_mul) / 10.0f;
+    o.col = float4(float3(in.col_u.rgb) / 255.0f, 1.0f);
+    return o;
+}
+
+// ---- 112: GPU-populated drawIndexedPrimitives indirect buffer ----
+struct DrawIndexedIndirectArgs {
+    uint indexCount;
+    uint instanceCount;
+    uint indexStart;
+    int  baseVertex;
+    uint baseInstance;
+};
+kernel void cs_fill_indexed_indirect(device DrawIndexedIndirectArgs *args [[buffer(0)]],
+                                     uint tid [[thread_position_in_grid]]) {
+    if (tid == 0) {
+        args[0].indexCount    = 6;
+        args[0].instanceCount = 2;
+        args[0].indexStart    = 2;
+        args[0].baseVertex    = 1;
+        args[0].baseInstance  = 1;
+    }
+}
+vertex VOut vs_indirect_idx(device const float4 *pos [[buffer(0)]],
+                            uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    VOut o;
+    float4 p = pos[vid];
+    float ox = (iid == 1u) ? -0.38f : 0.38f;
+    o.pos = float4(p.xy * 0.50f + float2(ox, 0.0f), 0.0f, 1.0f);
+    o.uv  = p.zw;
+    o.col = (iid == 1u) ? float4(0.95f, 0.35f, 0.15f, 1.0f) : float4(0.15f, 0.85f, 0.95f, 1.0f);
+    return o;
+}
+
+// ---- 113/114/115: Simple pos+col vertex shader ----
+struct PosColV {
+    float4 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+vertex VOut vs_pos_col_attr(PosColV in [[stage_in]]) {
+    VOut o;
+    o.pos = in.pos;
+    o.uv  = float2(0.0f);
+    o.col = in.col;
+    return o;
+}
+
+// ---- 116: Flat provoking vertex ----
+struct FlatVOut {
+    float4 pos [[position]];
+    float4 fcol [[flat]];
+};
+vertex FlatVOut vs_flat_provoke(PosColV in [[stage_in]]) {
+    FlatVOut o;
+    o.pos  = in.pos;
+    o.fcol = in.col;
+    return o;
+}
+fragment float4 fs_flat_provoke(FlatVOut in [[stage_in]]) {
+    return in.fcol;
+}
+
+// ---- 117: R16F / RG16F / R32F / RG32F HDR write & visualize ----
+fragment float4 fs_hdr_write_w6(VOut in [[stage_in]]) {
+    float r = in.uv.x * 4.0f - 2.0f; // [-2, +2]
+    float g = in.uv.y * 6.0f - 3.0f; // [-3, +3]
+    return float4(r, g, 0.0f, 1.0f);
+}
+fragment float4 fs_hdr_vis4(VOut in [[stage_in]],
+                            texture2d<float> t_r16  [[texture(0)]],
+                            texture2d<float> t_rg16 [[texture(1)]],
+                            texture2d<float> t_r32  [[texture(2)]],
+                            texture2d<float> t_rg32 [[texture(3)]],
+                            sampler s [[sampler(0)]]) {
+    float2 q = fract(in.uv * 2.0f);
+    if (in.uv.x < 0.5f && in.uv.y < 0.5f) {
+        float v = t_r16.sample(s, q).r;
+        return float4(saturate((v + 2.0f) * 0.25f), 0.2f, 0.8f, 1.0f);
+    } else if (in.uv.x >= 0.5f && in.uv.y < 0.5f) {
+        float2 v = t_rg16.sample(s, q).rg;
+        return float4(saturate((v.x + 2.0f) * 0.25f), saturate((v.y + 3.0f) / 6.0f), 0.3f, 1.0f);
+    } else if (in.uv.x < 0.5f && in.uv.y >= 0.5f) {
+        float v = t_r32.sample(s, q).r;
+        return float4(saturate((v + 2.0f) * 0.25f), 0.7f, 0.2f, 1.0f);
+    } else {
+        float2 v = t_rg32.sample(s, q).rg;
+        return float4(saturate((v.x + 2.0f) * 0.25f), saturate((v.y + 3.0f) / 6.0f), 0.9f, 1.0f);
+    }
+}
+
+// ---- 118: Snorm R8 / RG8 / RGBA8 visualize ----
+fragment float4 fs_snorm_vis3(VOut in [[stage_in]],
+                              texture2d<float> t_r8    [[texture(0)]],
+                              texture2d<float> t_rg8   [[texture(1)]],
+                              texture2d<float> t_rgba8 [[texture(2)]],
+                              sampler s [[sampler(0)]]) {
+    if (in.uv.x < 0.333f) {
+        float v = t_r8.sample(s, float2(in.uv.x * 3.0f, in.uv.y)).r;
+        return float4(saturate(v * 0.5f + 0.5f), 0.1f, 0.1f, 1.0f);
+    } else if (in.uv.x < 0.666f) {
+        float2 v = t_rg8.sample(s, float2((in.uv.x - 0.333f) * 3.0f, in.uv.y)).rg;
+        return float4(saturate(v * 0.5f + 0.5f), 0.2f, 1.0f);
+    } else {
+        float4 v = t_rgba8.sample(s, float2((in.uv.x - 0.666f) * 3.0f, in.uv.y));
+        return float4(saturate(v.rgb * 0.5f + 0.5f), 1.0f);
+    }
+}
+
+// ---- 119: RGB10A2Unorm + RGB10A2Uint ----
+fragment float4 fs_rgb10a2_write(VOut in [[stage_in]]) {
+    float a = (in.uv.x < 0.25f) ? 0.0f : ((in.uv.x < 0.5f) ? 0.34f : ((in.uv.x < 0.75f) ? 0.67f : 1.0f));
+    return float4(in.uv.x, in.uv.y, 1.0f - in.uv.x * 0.5f, a);
+}
+fragment float4 fs_rgb10a2_vis(VOut in [[stage_in]],
+                               texture2d<float> t_unorm [[texture(0)]],
+                               texture2d<uint>  t_uint  [[texture(1)]],
+                               sampler s [[sampler(0)]]) {
+    if (in.uv.y < 0.5f) {
+        float4 c = t_unorm.sample(s, float2(in.uv.x, in.uv.y * 2.0f));
+        return float4(c.r, c.g, c.a, 1.0f);
+    } else {
+        uint2 p = uint2(clamp(uint(in.uv.x * 16.0f), 0u, 15u), clamp(uint((in.uv.y - 0.5f) * 32.0f), 0u, 15u));
+        uint4 u = t_uint.read(p);
+        return float4(float(u.r) / 1023.0f, float(u.g) / 1023.0f, float(u.b) / 1023.0f, 1.0f);
+    }
+}
+
+// ---- 120: Unorm16 R16 / RG16 / RGBA16 ----
+fragment float4 fs_unorm16_vis3(VOut in [[stage_in]],
+                                texture2d<float> t_r16    [[texture(0)]],
+                                texture2d<float> t_rg16   [[texture(1)]],
+                                texture2d<float> t_rgba16 [[texture(2)]],
+                                sampler s [[sampler(0)]]) {
+    if (in.uv.x < 0.333f) {
+        float v = t_r16.sample(s, float2(in.uv.x * 3.0f, in.uv.y)).r;
+        return float4(v, v * 0.5f, 0.25f, 1.0f);
+    } else if (in.uv.x < 0.666f) {
+        float2 v = t_rg16.sample(s, float2((in.uv.x - 0.333f) * 3.0f, in.uv.y)).rg;
+        return float4(v.x, v.y, 0.5f, 1.0f);
+    } else {
+        float4 v = t_rgba16.sample(s, float2((in.uv.x - 0.666f) * 3.0f, in.uv.y));
+        return float4(v.rgb, 1.0f);
+    }
+}
+
+// ---- 121: texture2d::gather all 4 components ----
+fragment float4 fs_tex_gather_w6(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 q = fract(in.uv * 2.0f) * 0.75f + 0.125f;
+    float4 g;
+    if (in.uv.x < 0.5f && in.uv.y < 0.5f)      g = tex.gather(s, q, int2(0), component::x);
+    else if (in.uv.x >= 0.5f && in.uv.y < 0.5f) g = tex.gather(s, q, int2(0), component::y);
+    else if (in.uv.x < 0.5f && in.uv.y >= 0.5f) g = tex.gather(s, q, int2(0), component::z);
+    else                                         g = tex.gather(s, q, int2(0), component::w);
+    return float4(g.x, g.y, (g.z + g.w) * 0.5f, 1.0f);
+}
+
+// ---- 122: texture2d::sample with explicit gradient2d ----
+fragment float4 fs_sample_grad(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 q = fract(in.uv * 2.0f);
+    float scale = (in.uv.x < 0.5f && in.uv.y < 0.5f) ? 0.01f :
+                  ((in.uv.x >= 0.5f && in.uv.y < 0.5f) ? 0.06f :
+                  ((in.uv.x < 0.5f && in.uv.y >= 0.5f) ? 0.15f : 0.35f));
+    float4 c = tex.sample(s, q, gradient2d(float2(scale, 0.0f), float2(0.0f, scale)));
+    return float4(c.rgb, 1.0f);
+}
+
+// ---- 123: texture2d::sample with constant texel offsets ----
+fragment float4 fs_sample_offset(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c0 = tex.sample(s, in.uv, int2(-1, 0));
+    float4 c1 = tex.sample(s, in.uv, int2( 1, 0));
+    float4 c2 = tex.sample(s, in.uv, int2( 0,-1));
+    float4 c3 = tex.sample(s, in.uv, int2( 0, 1));
+    return float4((c0.rgb + c1.rgb + c2.rgb + c3.rgb) * 0.25f, 1.0f);
+}
+
+// ---- 124: Texture dimension/mip/array queries in compute ----
+kernel void cs_tex_queries(texture2d<float> t2d [[texture(0)]],
+                           texture2d_array<float> t2da [[texture(1)]],
+                           texture3d<float> t3d [[texture(2)]],
+                           device uint *out [[buffer(0)]],
+                           uint tid [[thread_position_in_grid]]) {
+    if (tid == 0) {
+        out[0] = t2d.get_width(0);
+        out[1] = t2d.get_height(0);
+        out[2] = t2d.get_width(2);
+        out[3] = t2d.get_height(2);
+        out[4] = t2d.get_num_mip_levels();
+        out[5] = t2da.get_width(0);
+        out[6] = t2da.get_array_size();
+        out[7] = t3d.get_width(0);
+        out[8] = t3d.get_height(0);
+        out[9] = t3d.get_depth(0);
+    }
+}
+
+// ---- 125: MirrorClampToEdge / MirrorRepeat / Repeat ----
+fragment float4 fs_addr_modes3(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                               sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]], sampler s2 [[sampler(2)]]) {
+    float2 uv = float2(in.uv.x * 3.0f - 1.0f, in.uv.y * 3.0f - 1.0f);
+    if (in.uv.x < 0.333f) return tex.sample(s0, uv);
+    if (in.uv.x < 0.666f) return tex.sample(s1, uv);
+    return tex.sample(s2, uv);
+}
+
+// ---- 130: Sample depth texture as regular float + depth2d ----
+fragment float4 fs_depth_read_vis(VOut in [[stage_in]],
+                                  texture2d<float> dtex [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float d = dtex.sample(s, in.uv).r;
+    return float4(saturate(d), saturate(1.0f - d), saturate(d * 0.5f), 1.0f);
+}
+
+// ---- 131: 4-target MRT with 4 different pixel formats ----
+struct MRT4OutW6 {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+    float4 c2 [[color(2)]];
+    float4 c3 [[color(3)]];
+};
+fragment MRT4OutW6 fs_mrt4_mixed(VOut in [[stage_in]]) {
+    MRT4OutW6 o;
+    o.c0 = float4(in.uv.x, in.uv.y, 0.5f, 1.0f);
+    o.c1 = float4(in.uv.x * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f, 0.75f, 1.0f);
+    o.c2 = float4(in.uv.y * 3.0f, in.uv.x * 3.0f, 0.0f, 1.0f);
+    o.c3 = float4(in.uv.x + in.uv.y, 0.0f, 0.0f, 1.0f);
+    return o;
+}
+fragment float4 fs_mrt4_combine(VOut in [[stage_in]],
+                                texture2d<float> t0 [[texture(0)]],
+                                texture2d<float> t1 [[texture(1)]],
+                                texture2d<float> t2 [[texture(2)]],
+                                texture2d<float> t3 [[texture(3)]],
+                                sampler s [[sampler(0)]]) {
+    float2 q = fract(in.uv * 2.0f);
+    if (in.uv.x < 0.5f && in.uv.y < 0.5f) return t0.sample(s, q);
+    if (in.uv.x >= 0.5f && in.uv.y < 0.5f) return float4(saturate(t1.sample(s, q).rgb * 0.5f + 0.5f), 1.0f);
+    if (in.uv.x < 0.5f && in.uv.y >= 0.5f) return float4(saturate(t2.sample(s, q).rg / 3.0f), 0.4f, 1.0f);
+    float v = t3.sample(s, q).r;
+    return float4(saturate(v * 0.5f), saturate(1.0f - v * 0.5f), 0.8f, 1.0f);
+}
+
+// ---- 132: discard_fragment must not write depth ----
+fragment float4 fs_discard_checker(VOut in [[stage_in]]) {
+    int cx = int(floor(in.pos.x / 8.0f));
+    int cy = int(floor(in.pos.y / 8.0f));
+    if (((cx + cy) & 1) == 0) discard_fragment();
+    return float4(0.95f, 0.25f, 0.15f, 1.0f);
+}
+
+// ---- 133: dispatchThreads non-uniform grid ----
+kernel void cs_non_uniform_grid(device uint *out [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]],
+                                uint2 gsz [[threads_per_grid]]) {
+    if (gid.x < 37u && gid.y < 19u) {
+        out[gid.y * 37u + gid.x] = (gid.x + 1u) + (gid.y + 1u) * 100u + (gsz.x & 0xFFu) * 10000u;
+    }
+}
+
+// ---- 134: atomic_exchange & CAS float atomic add ----
+kernel void cs_atomic_cas_float(device const float *in [[buffer(0)]],
+                                device atomic_uint *acc [[buffer(1)]],
+                                device atomic_uint *exch [[buffer(2)]],
+                                uint tid [[thread_position_in_grid]]) {
+    float val = in[tid];
+    uint expected = atomic_load_explicit(&acc[0], memory_order_relaxed);
+    for (int iter = 0; iter < 64; ++iter) {
+        float next_f = as_type<float>(expected) + val;
+        uint desired = as_type<uint>(next_f);
+        if (atomic_compare_exchange_weak_explicit(&acc[0], &expected, desired,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+    uint prev = atomic_exchange_explicit(&exch[tid & 3u], tid + 100u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&acc[1], prev & 1u, memory_order_relaxed);
+}
+
+// ---- 135: Threadgroup-scope atomics ----
+kernel void cs_tg_atomics(device const uint *in [[buffer(0)]],
+                          device uint *out [[buffer(1)]],
+                          uint lid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_sum;
+    threadgroup atomic_uint tg_or;
+    threadgroup atomic_uint tg_min;
+    threadgroup atomic_uint tg_max;
+    if (lid == 0u) {
+        atomic_store_explicit(&tg_sum, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_or,  0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_min, 0xFFFFFFFFu, memory_order_relaxed);
+        atomic_store_explicit(&tg_max, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = in[lid];
+    atomic_fetch_add_explicit(&tg_sum, v, memory_order_relaxed);
+    atomic_fetch_or_explicit(&tg_or,   v, memory_order_relaxed);
+    atomic_fetch_min_explicit(&tg_min, v, memory_order_relaxed);
+    atomic_fetch_max_explicit(&tg_max, v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        out[0] = atomic_load_explicit(&tg_sum, memory_order_relaxed);
+        out[1] = atomic_load_explicit(&tg_or,  memory_order_relaxed);
+        out[2] = atomic_load_explicit(&tg_min, memory_order_relaxed);
+        out[3] = atomic_load_explicit(&tg_max, memory_order_relaxed);
+    }
+}
+
+// ---- 136: Bit manipulation builtins ----
+kernel void cs_bit_ops_all(device const uint *in [[buffer(0)]],
+                           device uint *out [[buffer(1)]],
+                           uint tid [[thread_position_in_grid]]) {
+    uint x = in[tid];
+    uint r0 = clz(x);
+    uint r1 = ctz(x);
+    uint r2 = popcount(x);
+    uint r3 = reverse_bits(x);
+    uint r4 = extract_bits(x, 4u, 12u);
+    uint r5 = insert_bits(x, 0xA5u, 8u, 8u);
+    uint r6 = rotate(x, (tid & 31u));
+    out[tid] = r0 ^ (r1 << 5) ^ (r2 << 10) ^ r3 ^ r4 ^ r5 ^ r6;
+}
+
+// ---- 137: mulhi / madhi / absdiff / addsat / subsat ----
+kernel void cs_int_ext_arith(device const int *a [[buffer(0)]],
+                             device const int *b [[buffer(1)]],
+                             device uint *out [[buffer(2)]],
+                             uint tid [[thread_position_in_grid]]) {
+    int sa = a[tid], sb = b[tid];
+    uint ua = as_type<uint>(sa), ub = as_type<uint>(sb);
+    uint r0 = as_type<uint>(mulhi(sa, sb));
+    uint r1 = mulhi(ua, ub);
+    uint r2 = madhi(ua, ub, tid * 13u + 7u);
+    uint r3 = absdiff(sa, sb);
+    uint r4 = as_type<uint>(addsat(sa * 1000000, sb * 1000000));
+    uint r5 = as_type<uint>(subsat(sa * 1000000, sb * 1000000));
+    out[tid] = r0 ^ r1 ^ r2 ^ r3 ^ r4 ^ r5;
+}
+
+// ---- 138: Float classify + ldexp/frexp/modf/rint/round/trunc/fract ----
+kernel void cs_float_specials(device const float *in [[buffer(0)]],
+                              device uint *out [[buffer(1)]],
+                              uint tid [[thread_position_in_grid]]) {
+    float x = in[tid];
+    uint flags = (isnan(x) ? 1u : 0u) | (isinf(x) ? 2u : 0u) | (isfinite(x) ? 4u : 0u) | (signbit(x) ? 8u : 0u);
+    if (!isfinite(x)) {
+        out[tid] = flags;
+        return;
+    }
+    int exp_v = 0;
+    float mant = frexp(x, exp_v);
+    float ld = ldexp(mant, exp_v + 1);
+    float ip = 0.0f;
+    float fp = modf(x, ip);
+    float cs = copysign(abs(x), -x);
+    float sum = ld + ip + fp + cs + rint(x) + round(x) + trunc(x) + fract(abs(x));
+    out[tid] = flags | (uint(int(round(sum * 16.0f)) & 0xFFFF) << 8);
+}
+
+// ---- 139: Matrix ops (float2x2, float3x3, float4x4, transpose, determinant) ----
+kernel void cs_matrix_ops(device const float4 *in [[buffer(0)]],
+                          device float4 *out [[buffer(1)]],
+                          uint tid [[thread_position_in_grid]]) {
+    float t = float(tid) * 0.1f + 0.25f;
+    float c = cos(t), s = sin(t);
+    float2x2 m2 = float2x2(float2(c, s), float2(-s, c));
+    float3x3 m3 = float3x3(float3(c, s, 0.1f), float3(-s, c, 0.2f), float3(0.0f, -0.1f, 1.5f));
+    float4x4 m4 = float4x4(float4(c, s, 0, 0), float4(-s, c, 0, 0), float4(0, 0, 1.2f, 0), float4(0.1f, -0.2f, 0.3f, 1.0f));
+    float4 v = in[tid];
+    float4 mv4 = transpose(m4) * (m4 * v);
+    float3 mv3 = m3 * v.xyz;
+    float2 mv2 = m2 * v.xy;
+    float d = determinant(m2) + determinant(m3) + determinant(m4);
+    out[tid] = float4(mv4.x + mv3.x, mv4.y + mv2.y, mv4.z + mv3.z, d);
+}
+
+// ---- 140: Dense & sparse switch inside loop ----
+kernel void cs_switch_cases(device const int *in [[buffer(0)]],
+                            device uint *out [[buffer(1)]],
+                            uint tid [[thread_position_in_grid]]) {
+    int acc = 0;
+    for (int i = 0; i < 4; ++i) {
+        int k = in[(tid + uint(i)) & 63u];
+        switch (k & 7) {
+            case 0: acc += 3; break;
+            case 1: acc += 7; break;
+            case 2: acc -= 5; break;
+            case 3: acc ^= 0x13; break;
+            case 4: acc += 11; // fallthrough
+            case 5: acc += 17; break;
+            default: acc += k; break;
+        }
+        switch (k) {
+            case -5:   acc += 101; break;
+            case 17:   acc += 202; break;
+            case 1000: acc += 303; break;
+            default:   acc += 1;   break;
+        }
+    }
+    out[tid] = as_type<uint>(acc);
+}
+
+// ---- 141: Packed structs with non-pow2 stride (20 bytes) ----
+struct PackedRec {
+    packed_float3 pos;   // 12 bytes
+    ushort2       tag;   // 4 bytes
+    uchar4        rgba;  // 4 bytes -> total 20 bytes
+};
+kernel void cs_packed_struct20(device PackedRec *recs [[buffer(0)]],
+                               uint tid [[thread_position_in_grid]]) {
+    PackedRec r = recs[tid];
+    float3 p = float3(r.pos) * 1.5f + float3(0.25f, -0.5f, 0.75f);
+    r.pos  = packed_float3(p);
+    r.tag  = ushort2(r.tag.x + 10u, r.tag.y ^ 0x55u);
+    r.rgba = uchar4(r.rgba.b, r.rgba.g, r.rgba.r, 255u);
+    recs[tid] = r;
+}
+
+// ---- 142: 64-bit integer arithmetic ----
+kernel void cs_int64_math(device const ulong *a [[buffer(0)]],
+                          device const ulong *b [[buffer(1)]],
+                          device ulong *out [[buffer(2)]],
+                          uint tid [[thread_position_in_grid]]) {
+    ulong ua = a[tid], ub = b[tid];
+    long  sa = as_type<long>(ua), sb = as_type<long>(ub);
+    ulong r = (ua + ub) ^ (ua - ub) ^ (ua * (ub & 0xFFFFFul));
+    r ^= (ua << 7) ^ (ua >> 5) ^ as_type<ulong>(sa >> 3);
+    r += (sa > sb) ? 0x100000001ul : 0x200000002ul;
+    out[tid] = r;
+}
+
+// ---- 145: Screen-space derivatives dfdx / dfdy / fwidth ----
+fragment float4 fs_derivatives_w6(VOut in [[stage_in]]) {
+    float2 p = in.uv * 8.0f;
+    float s = sin(p.x * 1.7f) * cos(p.y * 1.3f);
+    float dx = abs(dfdx(s)) * 4.0f;
+    float dy = abs(dfdy(s)) * 4.0f;
+    float fw = fwidth(p.x * p.x + p.y * p.y) * 0.5f;
+    return float4(saturate(dx), saturate(dy), saturate(fw), 1.0f);
+}
+
+// ---- 146: Hyperbolic, exp2/log2/exp10/log10/powr/rsqrt ----
+fragment float4 fs_hyperbolic_exp(VOut in [[stage_in]]) {
+    float x = in.uv.x * 1.5f + 0.1f;
+    float y = in.uv.y * 0.8f + 0.1f;
+    float r = saturate((sinh(y) + tanh(x) + asinh(x)) * 0.25f);
+    float g = saturate((cosh(y) - 1.0f + atanh(y * 0.8f) + acosh(x + 1.0f)) * 0.25f);
+    float b = saturate((exp2(y) * 0.2f + log2(x + 1.0f) * 0.2f + log10(x + 1.0f) + powr(x, y) * 0.2f + rsqrt(x) * 0.1f) * 0.4f);
+    return float4(r, g, b, 1.0f);
+}
+
+// ---- 147: Real-world CoreImage sRGB <-> Linear <-> OKLab + vignette ----
+fragment float4 fs_coreimage_oklab(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+    float3 c = tex.sample(s, in.uv).rgb;
+    // sRGB -> Linear
+    float3 lin = select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+    // Linear -> LMS -> OKLab
+    float l = pow(max(0.0f, 0.4122214708f * lin.r + 0.5363325363f * lin.g + 0.0514459929f * lin.b), 1.0f / 3.0f);
+    float m = pow(max(0.0f, 0.2119034982f * lin.r + 0.6806995451f * lin.g + 0.1073969566f * lin.b), 1.0f / 3.0f);
+    float sv = pow(max(0.0f, 0.0883024619f * lin.r + 0.2817188376f * lin.g + 0.6299787005f * lin.b), 1.0f / 3.0f);
+    float L = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * sv;
+    float A = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * sv;
+    float B = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * sv;
+    // Boost chroma slightly & apply vignette
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.4f);
+    L *= vig; A *= 1.15f; B *= 1.15f;
+    // OKLab -> Linear
+    float l2 = L + 0.3963377774f * A + 0.2158037573f * B;
+    float m2 = L - 0.1055613458f * A - 0.0638541728f * B;
+    float s2 = L - 0.0894841775f * A - 1.2914855480f * B;
+    l2 = l2 * l2 * l2; m2 = m2 * m2 * m2; s2 = s2 * s2 * s2;
+    float3 out_lin = saturate(float3(+4.0767416621f * l2 - 3.3077115913f * m2 + 0.2309699292f * s2,
+                                     -1.2684380046f * l2 + 2.6097574011f * m2 - 0.3413193965f * s2,
+                                     -0.0041960863f * l2 - 0.7034186147f * m2 + 1.7076147010f * s2));
+    float3 srgb = select(1.055f * pow(out_lin, 1.0f / 2.4f) - 0.055f, out_lin * 12.92f, out_lin <= 0.0031308f);
+    return float4(saturate(srgb), 1.0f);
+}
+
+// ---- 148: Blelloch parallel prefix-sum (exclusive scan) in threadgroup memory ----
+kernel void cs_blelloch_scan(device const uint *in [[buffer(0)]],
+                             device uint *out [[buffer(1)]],
+                             uint lid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tmp[64];
+    tmp[lid] = in[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Up-sweep (reduce)
+    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 64u) tmp[idx] += tmp[idx - stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) tmp[63] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Down-sweep
+    for (uint stride = 32u; stride >= 1u; stride >>= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 64u) {
+            uint t = tmp[idx - stride];
+            tmp[idx - stride] = tmp[idx];
+            tmp[idx] += t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[lid] = tmp[lid];
+}

@@ -849,6 +849,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_WORKGROUP_SIZE; has_kind = 1;
         } else if (slen == 25 && memcmp(s, "air.threadgroups_per_grid", 25) == 0) {
             desc.kind = AIR_BIND_NUM_WORKGROUPS; has_kind = 1;
+        } else if (slen == 20 && memcmp(s, "air.threads_per_grid", 20) == 0) {
+            desc.kind = AIR_BIND_THREADS_PER_GRID; has_kind = 1;
         } else if (slen == 31 && memcmp(s, "air.thread_index_in_threadgroup", 31) == 0) {
             desc.kind = AIR_BIND_LOCAL_INVOCATION_INDEX; has_kind = 1;
         } else if (slen == 25 && memcmp(s, "air.threads_per_simdgroup", 25) == 0) {
@@ -1527,6 +1529,24 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         out->tg_global_ssas[idx] = sid;
                         out->tg_global_lens[idx] = alen;
                         out->tg_global_inner[idx] = inner_len;
+                        out->tg_global_elem_tys[idx] = lower_add_type(&lc, ety);
+                        lower_put_val(&lc, g, sid);
+                    }
+                } else if (gvty) {
+                    // Scalar threadgroup global (e.g. threadgroup atomic_uint tg_sum -> metal::_atomic { i32 }).
+                    LLVMTypeRef ety = gvty;
+                    if (g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
+                        g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
+                        g_llvm.count_struct_elems(ety) == 1u) {
+                        ety = g_llvm.struct_elem_at(ety, 0u);
+                    }
+                    unsigned etk = ety ? g_llvm.type_kind(ety) : LLVM_TK_VOID;
+                    if (etk == LLVM_TK_INT || etk == LLVM_TK_FLOAT || etk == LLVM_TK_HALF || etk == LLVM_TK_VEC) {
+                        uint32_t sid = global_ssa++;
+                        uint32_t idx = out->tg_global_count++;
+                        out->tg_global_ssas[idx] = sid;
+                        out->tg_global_lens[idx] = 1u;
+                        out->tg_global_inner[idx] = 0u;
                         out->tg_global_elem_tys[idx] = lower_add_type(&lc, ety);
                         lower_put_val(&lc, g, sid);
                     }

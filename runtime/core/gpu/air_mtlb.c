@@ -765,6 +765,9 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.threadgroups_per_grid") == 0) {
             b.kind = AIR_BIND_NUM_WORKGROUPS;
             matched = 1;
+        } else if (strcmp(s, "air.threads_per_grid") == 0) {
+            b.kind = AIR_BIND_THREADS_PER_GRID;
+            matched = 1;
         } else if (strcmp(s, "air.write") == 0 && b.kind == AIR_BIND_TEXTURE_2D) {
             b.kind = AIR_BIND_STORAGE_IMAGE_2D;
         } else if (strcmp(s, "texturecube") == 0 && b.kind == AIR_BIND_TEXTURE_2D) {
