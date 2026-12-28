@@ -407,6 +407,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
+  lost, so a program that allocates much, above all with several threads, grew until its memory was full.
+  Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).
 - macOS programs on Linux hosts: a system call that a signal handler runs at the end of returns to the program
   as it does without one. A failed call looked successful (a write to a closed pipe returned -32), a
   successful one could look failed, and an interrupted one could hang. `SA_RESTART` starts again the calls

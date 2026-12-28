@@ -84,6 +84,14 @@ SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.m
 
 优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
 
+### 2.9 `munmap` 的页都能再用
+
+线性内存只增不减，所以 guest 的 libc 必须自己记住 `munmap` 还回来的页，忘掉的页到进程结束都不能再用。`guest/wasm32/musl-arch/vmia_page_pool.h` 把空闲区的记录放在空闲区自己的第一页里，数量没有上限；记录按地址组成 treap，每个节点知道子树里最大的一块。相邻的空闲区总是合并；分配取地址最低的、够大的一块，没有才增长（至少 4 MB，与上次增长相连时接着用剩下的）。记录不放在区的最后一页：分离的线程 `munmap` 自己的栈时还在用栈顶。
+
+以前是一张 256 项的表，满了以后 `munmap` 的页直接丢掉，而且每次只与一侧的邻居合并。一个约 1.4 万个三角形的网格计算任务，线性内存峰值单线程从 898 MB 降到 278 MB，四线程从 1666 MB 降到 288 MB（Linux x86-64，Node），单线程输出逐字节相同。
+
+检查：`tests/core/test_wasm32_page_pool.c`（E）用随机的分配和释放对照逐页的占用表。没有做的：`mremap` 仍返回 `ENOMEM`，`realloc` 大块时新旧两份同时存在；没有在 WebKit 里测。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。

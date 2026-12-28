@@ -142,6 +142,27 @@ def lazy_toc_of_millions(seeds):
     return after_header(seeds, struct.pack("<IIQI", SNAPSHOT_LAZY_TOC, 0, 4, 0x0D000001))
 
 
+# ---- archives (core/util/tar.c) ---------------------------------------------------------------------
+
+
+@regression("fuzz_archive")
+def pax_record_of_no_length(seeds):
+    """pax_records: a record that said it is 0 bytes long passed for one that ends in a newline when
+    the byte before it was one, the last of the record before; its key then ran from behind its
+    length to before its start, and the search for the '=' read all memory after it."""
+    del seeds
+    records = b"10 uid=12\n" + b"0 path=a\n"
+    header = bytearray(512)
+    header[0:1] = b"x"
+    header[100:108] = b"0000644\0"
+    header[124:136] = b"%011o\0" % len(records)
+    header[148:156] = b" " * 8
+    header[156:157] = b"x"
+    header[257:265] = b"ustar\00000"
+    header[148:156] = b"%06o\0 " % sum(header)
+    return bytes(header) + records.ljust(512, b"\0")
+
+
 def main():
     out = Path(sys.argv[1])
     seeds = Path(sys.argv[2])
