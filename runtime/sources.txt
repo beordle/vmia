@@ -519,6 +519,7 @@ personality/darwin/mach_message.c
 personality/darwin/mach_notify.c
 personality/darwin/mach_port.c
 personality/darwin/mach_right.c
+personality/darwin/mach_semaphore.c
 personality/darwin/mach_timer.c
 personality/darwin/mdns.c
 personality/darwin/necp.c
@@ -1478,6 +1479,7 @@ personality/darwin/mach_message.c
 personality/darwin/mach_notify.c
 personality/darwin/mach_port.c
 personality/darwin/mach_right.c
+personality/darwin/mach_semaphore.c
 personality/darwin/mach_timer.c
 personality/darwin/psynch.c
 personality/darwin/ptable_snapshot.c
