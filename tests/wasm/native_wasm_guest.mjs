@@ -161,16 +161,16 @@ const packBytes = readFileSync(packPath);
 
 async function runGuest(prog) {
   let out = '', err = '';
-  let lastStats = null;
+  let lastStats = null, memory = null;
   const dec = new TextDecoder();
   const vmia = await Vmia.load(vmiaWasm, {
-    stdout: b => { out += dec.decode(b, {stream: true}); },
+    stdout: b => { out += dec.decode(b, {stream: true}); memory = vmia.programMemory; },
     stderr: b => { err += dec.decode(b, {stream: true}); },
     nativeWasmStats: s => { lastStats = s; },
   });
   vmia.image('root', packBytes);
   const status = await vmia.run(['run', '--root', 'root', prog]);
-  return {status, out, err, stats: lastStats};
+  return {status, out, err, stats: lastStats, memory, memoryAfter: vmia.programMemory};
 }
 
 // 1. Basic native WASM32 Linux syscalls
@@ -178,6 +178,8 @@ async function runGuest(prog) {
   const r = await runGuest('/bin/hello.wasm');
   assert.equal(r.status, 0, `hello.wasm failed: ${r.err}`);
   assert.equal(r.out, 'pid=1 os=Linux file=vmia-native-wasm-ok\n');
+  assert.ok(r.memory.bytes > 0 && r.memory.bytes % 65536 === 0 && r.memory.limit === 2 ** 32, 'a running program has memory');
+  assert.deepEqual(r.memoryAfter, {bytes: 0, limit: 0}, 'an ended program has none');
 }
 
 // 2. vmia.meta fast bypass (NEEDS_ASYNC=0)

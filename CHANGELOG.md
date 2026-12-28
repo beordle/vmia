@@ -404,12 +404,16 @@ The first public development line. Everything below is new to users of this repo
   run, where the x86_64 `vmia` used to refuse it ("Darwin cannot map this ELF at its linked
   address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
   and a snapshot no longer times out waiting for a child forked just before it.
+- `vmia.mjs` has `programMemory`: how much memory the wasm32 programs that run now have, and how much they
+  may have. It is apart from the kernel's memory, which was all that an embedder could see.
 
 ### Fixed
 
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
   Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).
+- In WebAssembly, the memory of a wasm32 program is given back when the instance ends, no longer only when the
+  embedder lets go of the `Vmia` object.
 - macOS programs on Linux hosts: a system call that a signal handler runs at the end of returns to the program
   as it does without one. A failed call looked successful (a write to a closed pipe returned -32), a
   successful one could look failed, and an interrupted one could hang. `SA_RESTART` starts again the calls

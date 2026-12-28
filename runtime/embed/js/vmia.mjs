@@ -1233,6 +1233,7 @@ export class Vmia {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
+        memoryLimit: (isSharedMem && sharedSpec ? sharedSpec.maximum : 65536) * 65536,
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
@@ -2522,6 +2523,7 @@ export class Vmia {
           asyncGlobal: childAsyncGlobal, asyncBase: cur.asyncBase,
           dynamicAsyncBase: entry.dynamicAsyncBase,
           mappedBytes: childMem.buffer.byteLength >>> 0,
+          memoryLimit: entry.memoryLimit,
           instrumented: entry.instrumented, fpCastEmu: entry.fpCastEmu, stats: entry.stats,
           pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
@@ -3541,6 +3543,19 @@ export class Vmia {
   // Monotonic count of runnable CPU slices (increments when a guest thread uses a slice without parking).
   get activeSteps() {
     return this.#activeSteps;
+  }
+
+  // The memory of the native wasm programs that run now, each of which has its own beside the kernel's:
+  // {bytes, limit}, summed over them; zeros while none runs. Linear memory never shrinks, so a program's
+  // share of `bytes` is also its peak. `limit` is what a shared memory was linked with, else 4 GiB: a
+  // module's own maximum cannot be read from outside.
+  get programMemory() {
+    let bytes = 0, limit = 0;
+    for (const entry of this.#nativeWasm.values()) {
+      bytes += entry.memory.buffer.byteLength;
+      limit += entry.memoryLimit;
+    }
+    return {bytes, limit};
   }
 
   #takeSnapshotError() {
@@ -4804,6 +4819,8 @@ export class Vmia {
         this.#flushJitBroadcast();
         if (next === STEP_DONE) {
           const result = this.#view().getInt32(status, true);
+          // Nothing reaps the instance's first process, so its program would keep its memory as long as this object lives.
+          for (const proc of [...this.#nativeWasm.keys()]) this.#nativeWasmDrop(proc);
           if (!result) {
             this.#finishPaths();
             this.#finishJitCache();

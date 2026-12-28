@@ -256,9 +256,9 @@ const packBytes = fs.readFileSync(packPath);
 const dec = new TextDecoder();
 
 async function runCase(label, wasmBytes, prog, args, expected) {
-  let out = '', err = '';
+  let out = '', err = '', memory = null;
   const vm = await Vmia.load(wasmBytes, {
-    stdout: b => { out += dec.decode(b, { stream: true }); },
+    stdout: b => { out += dec.decode(b, { stream: true }); memory = vm.programMemory; },
     stderr: b => { err += dec.decode(b, { stream: true }); },
   });
   vm.image('root', packBytes);
@@ -267,9 +267,14 @@ async function runCase(label, wasmBytes, prog, args, expected) {
     console.error(`FAIL ${label} status=${st} stdout=${JSON.stringify(out)} stderr=${JSON.stringify(err)}`);
     process.exit(1);
   }
+  return memory;
 }
 
-await runCase('c_pthread_mt', mtWasm, '/bin/test_pthread', [], 'PTHREAD_MT_OK:200000,40000,104,125250');
+const linked = await runCase('c_pthread_mt', mtWasm, '/bin/test_pthread', [], 'PTHREAD_MT_OK:200000,40000,104,125250');
+if (!(linked.bytes > 0 && linked.bytes <= linked.limit && linked.limit === 268435456)) { // the SDK links with --max-memory=268435456
+  console.error(`FAIL c_pthread_mt programMemory=${JSON.stringify(linked)}`);
+  process.exit(1);
+}
 await runCase('c_cond_broadcast_mt', mtWasm, '/bin/test_pthread', ['bcast'], 'COND_BCAST_OK:900;1,0,0,0,8,0,24');
 await runCase('cpp_std_thread_mt', mtWasm, '/bin/test_cpp_mt', [], 'CPP_MT_OK:40000,50');
 await runCase('st_vmia_fallback', stWasm, '/bin/test_pthread', ['fallback'], 'ST_FALLBACK:1');
