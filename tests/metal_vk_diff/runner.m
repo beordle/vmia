@@ -108,6 +108,7 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave6.m"
 #include "wave7.m"
 #include "wave8.m"
+#include "wave9.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -122,8 +123,9 @@ int main(int argc, char **argv) {
         int only_wave6 = (w_filter && strcmp(w_filter, "--wave6") == 0);
         int only_wave7 = (w_filter && strcmp(w_filter, "--wave7") == 0);
         int only_wave8 = (w_filter && strcmp(w_filter, "--wave8") == 0);
+        int only_wave9 = (w_filter && strcmp(w_filter, "--wave9") == 0);
         int only_filtered = (w_filter != NULL);
-        if (only_wave5 || only_wave6 || only_wave7 || only_wave8) w_filter = NULL;
+        if (only_wave5 || only_wave6 || only_wave7 || only_wave8 || only_wave9) w_filter = NULL;
         [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         char mpath[512];
@@ -2245,10 +2247,11 @@ int main(int argc, char **argv) {
         }
         } // end if (!only_filtered)
 
-        if (!only_wave6 && !only_wave7 && !only_wave8) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave7 && !only_wave8) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave8) run_wave7_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7) run_wave8_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave6 && !only_wave7 && !only_wave8 && !only_wave9) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave7 && !only_wave8 && !only_wave9) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave8 && !only_wave9) run_wave7_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave9) run_wave8_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8) run_wave9_tests(dev, queue, lib, out_dir, w_filter);
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }

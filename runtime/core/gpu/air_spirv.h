@@ -168,6 +168,7 @@ typedef enum {
     AIR_BIND_THREADS_PER_GRID = 28,
     AIR_BIND_SAMPLE_ID = 29,
     AIR_BIND_SAMPLE_MASK_OUT = 30,
+    AIR_BIND_BASE_INSTANCE = 31,
 } AirBindingKind;
 
 typedef struct {
@@ -271,7 +272,8 @@ typedef struct {
     uint32_t unnorm_sampler_mask;  //  4B: 1 = coord::pixel (divide by textureSize), 0 = coord::normalized
     uint32_t flags;                //  4B: reserved bitflags
     uint32_t c_grid_size[3];       // 12B: CS [[threads_per_grid]] (words 26..28)
-    uint32_t reserved[3];          // 12B: pad to 128B
+    uint32_t v_base_instance;      //  4B: VS [[base_instance]] (word 29)
+    uint32_t reserved[2];          //  8B: pad to 128B
 } VmiaVkPushConst;
 
 // SPIR-V binary output + reflection metadata for Vulkan / WebGPU pipeline creation.
