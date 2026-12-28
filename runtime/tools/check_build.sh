@@ -725,6 +725,13 @@ check_A() {
         fail A "the migration matrix against its tests (tests/migrate/test_migration_matrix.py)"
         return
     fi
+    if command -v python3 >/dev/null 2>&1 &&
+            [ -f "$runtime/../tests/metal_vk_diff/shaders.metallib.gz" ] &&
+            ! CC="$cc" python3 "$runtime/../tests/metal_vk_diff/verify_spirv.py" --route a >"$out/A.spirv.log" 2>&1; then
+        sed 's/^/  /' "$out/A.spirv.log" | tail -n 40
+        fail A "AIR->SPIR-V structural & golden-hash gate (tests/metal_vk_diff/verify_spirv.py)"
+        return
+    fi
     pass A
 }
 

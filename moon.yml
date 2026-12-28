@@ -125,6 +125,20 @@ tasks:
       - 'tests/vulkan/mock_vk_lib.c'
       - 'tests/vulkan/test_host_vk_native.c'
 
+  unit-spirv-golden:
+    script: |
+      set -eu
+      python3 tests/metal_vk_diff/verify_spirv.py --route a
+    inputs:
+      - 'runtime/core/gpu/air_spirv.c'
+      - 'runtime/core/gpu/air_mtlb.c'
+      - 'runtime/core/gpu/air_spirv.h'
+      - 'runtime/host/vulkan/air_llvm.c'
+      - 'tests/metal_vk_diff/verify_spirv.c'
+      - 'tests/metal_vk_diff/verify_spirv.py'
+      - 'tests/metal_vk_diff/golden_hashes.json'
+      - 'tests/metal_vk_diff/shaders.metallib.gz'
+
   unit-aarch64-amx:
     script: |
       set -eu
@@ -1703,7 +1717,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-host-vk-native', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-host-vk-native', 'unit-spirv-golden', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
