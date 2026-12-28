@@ -1674,7 +1674,9 @@ static void *vk_context_create(void) {
     int has_occ_precise = enabled_features[23] ? 1 : 0;
     int has_vtx_divisor = 0;
     static const char *const kExtsBoth[2] = {"VK_EXT_vertex_attribute_divisor", "VK_KHR_sampler_mirror_clamp_to_edge"};
+#ifndef __ANDROID__
     static const char *const kExtMirror[1] = {"VK_KHR_sampler_mirror_clamp_to_edge"};
+#endif
     struct { uint32_t sType; void *pNext; uint32_t div; uint32_t zero_div; } div_feats = {
         1000190002u, NULL, 1u, 0u,
     };
