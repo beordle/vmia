@@ -68,8 +68,19 @@ static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2
 // tells an ended process from a running one without /proc, which a caged worker cannot open: it
 // polls readable once the process has ended, reaped or not (Linux 5.3); kill(2) cannot, as it
 // reaches a zombie.
+static int host_pidfd_open(pid_t pid) {
+#ifdef __ANDROID__
+    // Android's untrusted_app seccomp filter kills processes with SIGSYS on SYS_pidfd_open (434).
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+#else
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#endif
+}
+
 static int pidfd_alive(pid_t pid) {
-    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    int fd = host_pidfd_open(pid);
     if (fd < 0) return errno == ESRCH ? 0 : -1;
     struct pollfd ended = {.fd = fd, .events = POLLIN};
     int ready = poll(&ended, 1, 0);
@@ -111,7 +122,10 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
         // keeper the memory it walks, until the keeper is done.
         siginfo_t info;
         memset(&info, 0, sizeof(info));
-        if (waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT | __WALL) || !info.si_pid)
+        int wait_rc = waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT | __WALL);
+        if (wait_rc < 0 && errno == EINVAL)
+            wait_rc = waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT);
+        if (wait_rc || !info.si_pid)
             return 0;
         long long children[2] = {0};
         int have_children_ticks = 0;
@@ -157,7 +171,9 @@ static struct {
 } keeper;
 
 static void close_all_but(int kept) {
+#ifndef __ANDROID__
     if ((!kept || !syscall(SYS_close_range, 0, kept - 1, 0)) && !syscall(SYS_close_range, kept + 1, ~0U, 0)) return;
+#endif
     for (int fd = 0; fd < DESCRIPTORS_WITHOUT_CLOSE_RANGE; ++fd)
         if (fd != kept) close(fd);
 }
@@ -210,7 +226,7 @@ void linux_keeper_start(KernelProcess *process) {
     if (keeper.worker) return;
     keeper.process = process;
     keeper.worker = getpid();
-    keeper.pidfd = (int)syscall(SYS_pidfd_open, keeper.worker, 0);
+    keeper.pidfd = host_pidfd_open(keeper.worker);
     if (keeper.pidfd < 0 || !process->instance || !process->instance->keepers) {
         if (keeper.pidfd >= 0) close(keeper.pidfd);
         return;

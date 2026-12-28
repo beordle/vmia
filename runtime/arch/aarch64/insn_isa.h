@@ -36,7 +36,8 @@
 // The translator's emulations (the `op` of a GuestIsaRequirement).
 typedef enum {
     AARCH64_ISA_OP_NONE = 0,
-    AARCH64_ISA_OP_LSE, // an LSE atomic as an LL/SC loop (shadow_emit.c)
+    AARCH64_ISA_OP_LSE,   // an LSE atomic as an LL/SC loop (shadow_emit.c)
+    AARCH64_ISA_OP_LDAPR, // LDAPR{B,H,} lowered to strictly stronger LDAR{B,H,} on ARMv8.0 hosts
 } AArch64IsaOp;
 
 // What the aarch64 translator can do (abi/isa_policy.h).

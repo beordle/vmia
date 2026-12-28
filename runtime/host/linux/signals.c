@@ -7,6 +7,7 @@
 #include "zygote.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "core/event/waiter.h"
 #include "core/fd/fasync.h"
 #include "core/instance/process_table.h"
 #include "core/net/socket.h"
@@ -273,7 +274,10 @@ static void signal_posted(KernelProcess *process) {
 
 // Kicks a thread of the process (HostThread.interrupt). The engine is chosen before any guest
 // thread is listed or a signal is posted for one.
-static void interrupt_task(KernelTask *task) { (*host->engine)->kick(host->thread(task)); }
+static void interrupt_task(KernelTask *task) {
+    kernel_task_interrupt(task);
+    (*host->engine)->kick(host->thread(task));
+}
 
 // HostThread.host_call: through linux_thread_host_call, which a kick ends before the call sleeps
 // as well as during it. A thread that runs no guest thread (the watch thread, the control thread)

@@ -329,17 +329,43 @@ static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkque
     if (idx >= DARWIN_WORKQ_EVENTS_MAX) return;
     size_t w = idx >> 6;
     uint64_t m = UINT64_C(1) << (idx & 63);
-    if (slot->event.filter && slot->pending) queue->pending_bits[w] |= m;
-    else queue->pending_bits[w] &= ~m;
-    if (slot->event.filter == EVFILT_TIMER && slot->enabled) queue->timer_bits[w] |= m;
-    else queue->timer_bits[w] &= ~m;
-    if (slot->event.filter && slot->process_watch) queue->proc_watch_bits[w] |= m;
-    else queue->proc_watch_bits[w] &= ~m;
-    if ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE ||
-         slot->event.filter == EVFILT_SOCK) && slot->enabled)
-        queue->fd_watch_bits[w] |= m;
-    else
-        queue->fd_watch_bits[w] &= ~m;
+    int want_p = (slot->event.filter && slot->pending) ? 1 : 0;
+    int had_p = (queue->pending_bits[w] & m) ? 1 : 0;
+    if (want_p != had_p) {
+        if (want_p) { queue->pending_bits[w] |= m; ++queue->pending_count; }
+        else { queue->pending_bits[w] &= ~m; if (queue->pending_count) --queue->pending_count; }
+    }
+    int want_t = (slot->event.filter == EVFILT_TIMER && slot->enabled) ? 1 : 0;
+    int had_t = (queue->timer_bits[w] & m) ? 1 : 0;
+    if (want_t != had_t) {
+        if (want_t) { queue->timer_bits[w] |= m; ++queue->timer_count; }
+        else { queue->timer_bits[w] &= ~m; if (queue->timer_count) --queue->timer_count; }
+    }
+    if (want_t || had_t) queue->earliest_timer_ns = 0;
+    int want_pw = (slot->event.filter && slot->process_watch) ? 1 : 0;
+    int had_pw = (queue->proc_watch_bits[w] & m) ? 1 : 0;
+    if (want_pw != had_pw) {
+        if (want_pw) { queue->proc_watch_bits[w] |= m; ++queue->proc_watch_count; }
+        else { queue->proc_watch_bits[w] &= ~m; if (queue->proc_watch_count) --queue->proc_watch_count; }
+    }
+    int want_fd = ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE ||
+                    slot->event.filter == EVFILT_SOCK) && slot->enabled) ? 1 : 0;
+    int had_fd = (queue->fd_watch_bits[w] & m) ? 1 : 0;
+    if (want_fd != had_fd) {
+        if (want_fd) { queue->fd_watch_bits[w] |= m; ++queue->fd_watch_count; }
+        else { queue->fd_watch_bits[w] &= ~m; if (queue->fd_watch_count) --queue->fd_watch_count; }
+    }
+    int want_sup = (slot->event.filter && slot->suppressed) ? 1 : 0;
+    int had_sup = (queue->suppressed_bits[w] & m) ? 1 : 0;
+    if (want_sup != had_sup) {
+        if (want_sup) { queue->suppressed_bits[w] |= m; ++queue->suppressed_count; }
+        else { queue->suppressed_bits[w] &= ~m; if (queue->suppressed_count) --queue->suppressed_count; }
+    }
+}
+
+static inline void wq_set_suppressed(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
+    slot->suppressed = val ? 1u : 0u;
+    wq_sync_slot_bits(queue, slot);
 }
 
 static inline void wq_set_pending(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
@@ -681,17 +707,24 @@ static int workloop_is_busy(KernelProcess *process, uint64_t id) {
 static void workloop_unsuppress(KernelProcess *process, uint64_t workloop) {
     if (!workloop) return;
     DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
-    size_t hw = queue->event_high_water;
-    if (hw > DARWIN_WORKQ_EVENTS_MAX) hw = DARWIN_WORKQ_EVENTS_MAX;
-    for (size_t i = 0; i < hw; ++i) {
-        DarwinWorkqueueEvent *slot = &queue->events[i];
-        if (slot->workloop != workloop || !slot->suppressed) continue;
-        if ((slot->event.flags & EV_ONESHOT) || slot->vanished) {
-            if (slot->process_watch)
-                kernel_ptable_unwatch(kernel_cred_table(process), process->pid, slot->process_watch);
-            event_clear_slot(queue, slot);
-        } else {
-            slot->suppressed = 0;
+    if (queue->suppressed_count) {
+        size_t max_w = (queue->event_high_water + 63) >> 6;
+        if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->suppressed_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                DarwinWorkqueueEvent *slot = &queue->events[(w << 6) | bit];
+                if (slot->workloop != workloop) continue;
+                if ((slot->event.flags & EV_ONESHOT) || slot->vanished) {
+                    if (slot->process_watch)
+                        kernel_ptable_unwatch(kernel_cred_table(process), process->pid, slot->process_watch);
+                    event_clear_slot(queue, slot);
+                } else {
+                    wq_set_suppressed(queue, slot, 0);
+                }
+            }
         }
     }
     workloop_gc_one(process, workloop);
@@ -700,34 +733,50 @@ static void workloop_unsuppress(KernelProcess *process, uint64_t workloop) {
 static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     KernelProcess *process = task->process;
     DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
-    kernel_darwin_workqueue_flush_signals(process);
-    int64_t now_mono = kernel_clock_monotonic_ns();
+    if (atomic_load_explicit(&queue->signal_pending_bits, memory_order_acquire))
+        kernel_darwin_workqueue_flush_signals(process);
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->proc_watch_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+    if (queue->proc_watch_count) {
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->proc_watch_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+            }
         }
     }
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->timer_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            refresh_timer(queue, &queue->events[(w << 6) | bit], now_mono);
+    if (queue->timer_count) {
+        int64_t now_mono = kernel_clock_monotonic_ns();
+        if (queue->earliest_timer_ns <= 0 || now_mono >= queue->earliest_timer_ns) {
+            int64_t earliest = -1;
+            for (size_t w = 0; w < max_w; ++w) {
+                uint64_t bits = queue->timer_bits[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    DarwinWorkqueueEvent *tev = &queue->events[(w << 6) | bit];
+                    refresh_timer(queue, tev, now_mono);
+                    if (tev->enabled && !tev->pending && tev->timer_deadline_ns > 0 &&
+                        (earliest < 0 || tev->timer_deadline_ns < earliest))
+                        earliest = tev->timer_deadline_ns;
+                }
+            }
+            queue->earliest_timer_ns = earliest;
         }
     }
-    for (size_t w = 0; w < max_w; ++w) {
-        uint64_t bits = queue->fd_watch_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            refresh_fd_watch(process, &queue->events[(w << 6) | bit]);
+    if (queue->fd_watch_count) {
+        for (size_t w = 0; w < max_w; ++w) {
+            uint64_t bits = queue->fd_watch_bits[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                refresh_fd_watch(process, &queue->events[(w << 6) | bit]);
+            }
         }
     }
+    if (!queue->pending_count) return NULL;
     int mgr_busy = queue->event_manager_dispatching > 0;
     for (KernelTask *thread = process->tasks; !mgr_busy && thread; thread = thread->next_task)
         if (kernel_darwin_thread(thread)->event_manager) { mgr_busy = 1; break; }
@@ -842,7 +891,80 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
     return 0;
 }
 
+static void darwin_wq_stats_note(KernelProcess *process, const DarwinWorkqueueEvent *event) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period || !process || !event) return;
+    enum { WQSTATS_SLOTS = 24 };
+    typedef struct {
+        int16_t filter;
+        uint16_t flags;
+        uint64_t ident;
+        uint32_t count;
+    } WqStatEntry;
+    typedef struct {
+        int32_t pid;
+        int64_t since;
+        uint64_t total;
+        WqStatEntry e[WQSTATS_SLOTS];
+        unsigned used;
+    } WqStats;
+    static _Thread_local WqStats s;
+    int32_t pid = process->pid;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (s.pid != pid || !s.since) {
+        memset(&s, 0, sizeof(s));
+        s.pid = pid;
+        s.since = now;
+    }
+    int16_t filter = event->event.filter;
+    uint16_t flags = event->event.flags;
+    uint64_t ident = event->event.ident;
+    unsigned slot = s.used;
+    for (unsigned i = 0; i < s.used; ++i) {
+        if (s.e[i].filter == filter && s.e[i].ident == ident) { slot = i; break; }
+    }
+    if (slot == s.used) {
+        if (s.used < WQSTATS_SLOTS) {
+            s.e[slot] = (WqStatEntry){.filter = filter, .flags = flags, .ident = ident, .count = 0};
+            ++s.used;
+        } else {
+            slot = WQSTATS_SLOTS - 1;
+        }
+    }
+    ++s.e[slot].count;
+    ++s.total;
+    if (now - s.since < period) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "darwin-wq: pid %d in %.2fs (%llu events):",
+                     pid, (double)(now - s.since) / 1e9, (unsigned long long)s.total);
+    unsigned shown[6];
+    for (unsigned k = 0; k < 6 && k < s.used; ++k) {
+        unsigned best = s.used;
+        for (unsigned i = 0; i < s.used; ++i) {
+            int taken = 0;
+            for (unsigned j = 0; j < k; ++j) taken |= shown[j] == i;
+            if (!taken && (best == s.used || s.e[i].count > s.e[best].count)) best = i;
+        }
+        if (best == s.used) break;
+        shown[k] = best;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " f=%d/id=0x%llx/fl=0x%x(%u)",
+                          (int)s.e[best].filter, (unsigned long long)s.e[best].ident,
+                          (unsigned)s.e[best].flags, s.e[best].count);
+    }
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr);
+    }
+    memset(&s, 0, sizeof(s));
+    s.pid = pid;
+    s.since = now;
+}
+
 static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
+    if (linux_syscall_stats_period()) darwin_wq_stats_note(process, event);
     if (event->process_watch) {
         KernelProcessTable *table = kernel_cred_table(process);
         if (event->lifecycle.ended || (event->event.flags & EV_ONESHOT)) {
@@ -863,7 +985,7 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
             event_clear_slot(&kernel_darwin_state(process)->workqueue, event);
         }
     } else {
-        if (event->workloop) event->suppressed = 1;
+        if (event->workloop) wq_set_suppressed(&kernel_darwin_state(process)->workqueue, event, 1);
         // FD readiness is a sample. Recheck it after delivery, including when
         // EV_DISPATCH is re-enabled after the handler drained the descriptor.
         if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
@@ -1428,13 +1550,24 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
 static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8],
                                DarwinThreadStart *continuation) {
     DarwinAbiThread *thread = kernel_darwin_thread(task);
+    if (thread->event_manager == 2) {
+        thread->event_manager = 0;
+        int rc = return_worker(task, darwin, continuation);
+        if (rc == -LINUX_ERESTARTNOINTR) thread->event_manager = 2;
+        return rc;
+    }
     uint64_t workloop = thread->workloop;
     if (!thread->pthread || ((args[0] == WORKQ_WORKLOOP_RETURN) != (workloop != 0)) ||
         args[2] > WORKQ_MAX_EVENTS) return -LINUX_EINVAL;
     uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(DarwinKevent)) & ~UINT64_C(15);
     int count = workqueue_changes(task, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS, NULL);
     kernel_darwin_poll_mach(task, darwin);
-    if (count <= 0) return count ? count : return_worker(task, darwin, continuation);
+    if (count <= 0) {
+        if (count) return count;
+        int rc = return_worker(task, darwin, continuation);
+        if (rc == -LINUX_ERESTARTNOINTR) thread->event_manager = 2;
+        return rc;
+    }
     if (workloop) workloop_unsuppress(task->process, workloop);
     (void)dispatch_pending_event(task, darwin);
     const DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;
@@ -1841,6 +1974,13 @@ void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
     memset(queue->timer_bits, 0, sizeof(queue->timer_bits));
     memset(queue->fd_watch_bits, 0, sizeof(queue->fd_watch_bits));
     memset(queue->proc_watch_bits, 0, sizeof(queue->proc_watch_bits));
+    memset(queue->suppressed_bits, 0, sizeof(queue->suppressed_bits));
+    queue->pending_count = 0;
+    queue->timer_count = 0;
+    queue->proc_watch_count = 0;
+    queue->fd_watch_count = 0;
+    queue->suppressed_count = 0;
+    queue->earliest_timer_ns = 0;
     queue->event_high_water = 0;
     queue->free_count = 0;
     queue->event_manager_dispatching = 0;

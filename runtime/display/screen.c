@@ -80,6 +80,9 @@ void display_screen_destroy(DisplayScreen *screen) {
 }
 
 int display_screen_refresh(DisplayScreen *screen) {
+    // Skip scanning the fbdev backing buffer when no guest process has opened /dev/fb0
+    // (e.g. Darwin guests present via IOSurface/scanout_present, never fbdev).
+    if (screen->presented && !kernel_screen_fb_opened(screen->instance)) return 200;
     size_t bytes = (size_t)screen->line_length * screen->height;
     host_memory_fetch(screen->handle, 0, bytes); // what the guest wrote through its mappings (wasm)
     if (screen->presented && !memcmp(screen->last, screen->pixels, bytes)) return REFRESH_MS;

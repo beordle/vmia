@@ -175,6 +175,15 @@ static int file_kind(HostFile *file) {
 // blocks). What it will not copy between these two (other file systems, files it has no copy
 // for) core/ copies itself (-EXDEV).
 static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int64_t *out_offset, size_t length) {
+#ifdef __ANDROID__
+    // Android 10's untrusted_app seccomp filter kills processes with SIGSYS on SYS_copy_file_range (285).
+    (void)object;
+    (void)in_offset;
+    (void)out;
+    (void)out_offset;
+    (void)length;
+    return -LINUX_EXDEV;
+#else
     const HostFile *from = object, *to = out;
     loff_t in_at = in_offset ? *in_offset : 0, out_at = out_offset ? *out_offset : 0;
     long copied = syscall(SYS_copy_file_range, from->fd, in_offset ? &in_at : NULL, to->fd, out_offset ? &out_at : NULL,
@@ -188,6 +197,7 @@ static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int6
     if (in_offset) *in_offset = in_at;
     if (out_offset) *out_offset = out_at;
     return copied;
+#endif
 }
 #endif
 

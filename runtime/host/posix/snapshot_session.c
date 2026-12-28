@@ -464,7 +464,11 @@ static FILE *peer_stream(void) {
 }
 
 static void peer_capture_acquire(KernelSnapshotCoord *coord) {
+#ifdef __ANDROID__
+    const uint32_t max_parallel = 2;
+#else
     const uint32_t max_parallel = 8;
+#endif
     for (;;) {
         uint32_t cur = atomic_load_explicit(&coord->capture_active, memory_order_acquire);
         if (cur < max_parallel) {

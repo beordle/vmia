@@ -87,6 +87,11 @@ bool kernel_screen_present(Instance *instance, uint32_t *width, uint32_t *height
     return true;
 }
 
+bool kernel_screen_fb_opened(Instance *instance) {
+    if (!instance || !instance->screen) return false;
+    return atomic_load_explicit(&instance->screen->fb_opened, memory_order_acquire) != 0;
+}
+
 int kernel_screen_pixels(Instance *instance, int64_t *handle, uint64_t *size, uint32_t *line_length) {
     KernelScreen *screen = lock_screen(instance);
     if (!screen) return -LINUX_ENODEV;
@@ -315,6 +320,7 @@ static const KernelFileOps fb_ops = {
 
 int kernel_fb_open(Instance *instance, unsigned flags, GuestFdResource *out) {
     if (!kernel_screen_present(instance, NULL, NULL)) return -LINUX_ENODEV;
+    atomic_store_explicit(&instance->screen->fb_opened, 1, memory_order_release);
     FbFile *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
     file->instance = instance;

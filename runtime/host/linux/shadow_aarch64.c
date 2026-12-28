@@ -7,6 +7,8 @@
 #include "syscall_filter.h"
 
 #include "abi/aarch64/context.h"
+#include "arch/aarch64/advsimd.h"
+#include "arch/aarch64/cpu_state.h"
 #include "arch/aarch64/insn_isa.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
@@ -141,9 +143,17 @@ static void unlock_engine_state(void) { pthread_mutex_unlock(&engine.lock); }
 
 // ---- Host primitives for AArch64ShadowHost ------------------------------------------------------
 
+static _Atomic(uintptr_t) last_code_bank;
+
 static void *allocate_code(size_t size) {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    // Pass an adjacent address hint so successive 64 MiB banks land within AArch64 B's ±128 MiB
+    // direct-branch range instead of ASLR-scattering them across the 39/48-bit VA space.
+    uintptr_t prev = atomic_load_explicit(&last_code_bank, memory_order_relaxed);
+    void *hint = prev ? (void *)(prev + size) : NULL;
+    void *p = mmap(hint, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    atomic_store_explicit(&last_code_bank, (uintptr_t)p, memory_order_relaxed);
+    return p;
 }
 
 static void release_code(void *address, size_t size) {
@@ -158,6 +168,7 @@ static void write_code(void *destination, const void *source, size_t size) {
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
+    if (linux_shadow_share_readonly(site)) return;
     uint32_t *shared = (uint32_t *)(void *)linux_shadow_share_writable(site);
     __atomic_store_n(shared ? shared : site, instruction, __ATOMIC_RELEASE);
     __builtin___clear_cache((char *)site, (char *)site + sizeof(uint32_t));
@@ -176,9 +187,28 @@ static KernelTask *task_of_state(AArch64ThreadState *state) {
 
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
 static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
-    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s\n",
-            (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal");
+    LinuxGuestThread *cur = linux_thread_current();
+    ShadowThread *st = cur && cur->engine_state ? shadow_of(cur) : NULL;
+    int pid = cur && cur->task && cur->task->process ? cur->task->process->pid : -1;
+    uint64_t x0 = st ? st->arch.saved_x[0] : 0;
+    uint64_t x8 = st ? st->arch.saved_x[8] : 0;
+    uint64_t lr = st ? st->arch.saved_x[30] : 0;
+    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s (pid=%d x0=%#llx x8=%#llx lr=%#llx)\n",
+            (unsigned long long)guest_pc, (unsigned long long)address, reason ? reason : "fatal",
+            pid, (unsigned long long)x0, (unsigned long long)x8, (unsigned long long)lr);
     _exit(128 + (signal & 0x7f));
+}
+
+static int emulate_illegal_cb(GuestContext *regs, uint32_t insn) {
+    AArch64CpuState emu;
+    memset(&emu, 0, sizeof(emu));
+    aarch64_cpu_state_load(&emu, regs);
+    if (aarch64_advsimd_exec(&emu, insn,
+                             AARCH64_FEATURE_FP16 | AARCH64_FEATURE_DOTPROD | AARCH64_FEATURE_SHA3) != 0)
+        return -1;
+    emu.pc += 4;
+    aarch64_cpu_state_save(&emu, regs);
+    return 0;
 }
 
 static void safe_point_cb(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
@@ -272,9 +302,12 @@ static void print_stats(ShadowThread *st, uint64_t number) {
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
-    lock_engine();
-    aarch64_shadow_leave_locked(arch_state);
-    unlock_engine();
+    int stayed_pinned = aarch64_shadow_syscall_can_stay_pinned(st->space->shadow, arch_state);
+    if (!stayed_pinned) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+    }
 
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
@@ -293,9 +326,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (atomic_exchange(&st->owner->interrupted, 0)) engine.safe_point(st->owner, &regs, NULL);
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
 
-    lock_engine();
-    uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
-    unlock_engine();
+    uintptr_t shadow = stayed_pinned
+        ? aarch64_shadow_syscall_reenter_unlocked(st->space->shadow, arch_state, pc)
+        : 0;
+    if (!shadow) {
+        lock_engine();
+        if (stayed_pinned && arch_state->shadow_link) aarch64_shadow_leave_locked(arch_state);
+        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
+        unlock_engine();
+    }
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
@@ -364,6 +403,15 @@ static void follow_program(LinuxEngineSpace *space, int darwin) {
     if (!darwin) return;
     space->isa.enforced = 0;
     space->cpu.baseline = GUEST_CPU_HOST;
+    // Darwin binaries (Apple Silicon / iOS) emit ARMv8.1+ LSE atomics and ARMv8.3 LDAPR inline
+    // without probing HWCAP; emulate whichever of those this host CPU lacks (e.g. ARMv8.0-A).
+    GuestCpuModel host;
+    if (!guest_cpu_host(GUEST_AARCH64, &host)) {
+        for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
+            space->isa.native[i] = host.words[i];
+            space->isa.emulated[i] = ~host.words[i] & aarch64_isa_translator.emulated[i];
+        }
+    }
 }
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
@@ -428,6 +476,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         .trylock = trylock_engine,
         .wait = wait_engine,
         .wake = wake_engine,
+        .emulate_illegal = emulate_illegal_cb,
         .task = task_of_state,
         .fatal = fatal_signal,
         .safe_point = safe_point_cb,
@@ -582,6 +631,9 @@ static void shadow_resume(LinuxGuestThread *thread) {
         st->start_pc = pc;
     }
     lock_engine();
+    if (!st->space->darwin_syscalls && thread->task && thread->task->process &&
+        kernel_darwin_active(thread->task->process))
+        follow_program(st->space, 1);
     if (engine.gdb_first_stop) {
         engine.gdb_first_stop = 0;
         aarch64_shadow_gdb_stop_locked(st->space->shadow, &st->arch, &pc, SIGTRAP, 0, thread->task);
@@ -589,6 +641,7 @@ static void shadow_resume(LinuxGuestThread *thread) {
     uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, &st->arch, pc);
     unlock_engine();
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
+    st->arch.cntvct_offset = kernel_clock_cntvct_offset();
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
@@ -600,7 +653,12 @@ static void shadow_enter(LinuxGuestThread *thread, GuestContext *regs) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *st = shadow_of(thread);
-    follow_program(st->space, kernel_darwin_active(thread->task->process));
+    int darwin = kernel_darwin_active(thread->task->process);
+    if (darwin && !st->space->darwin_syscalls) {
+        lock_engine();
+        if (!st->space->darwin_syscalls) follow_program(st->space, 1);
+        unlock_engine();
+    }
     int err = aarch64_shadow_thread_restore(&st->arch, record, size, thread->guest_fs, &st->start_pc);
     return err ? -LINUX_EINVAL : 0;
 }
@@ -691,6 +749,12 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
 void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
     ShadowThread *st = shadow_of(thread);
     if (!st || !regs) return;
+    if (!st->space->darwin_syscalls && thread->task && thread->task->process &&
+        kernel_process_personality(thread->task->process) == KERNEL_PERSONALITY_DARWIN) {
+        lock_engine();
+        if (!st->space->darwin_syscalls) follow_program(st->space, 1);
+        unlock_engine();
+    }
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
     st->arch.tls = tls;

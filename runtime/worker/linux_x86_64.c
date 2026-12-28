@@ -87,6 +87,10 @@
 #include "../host/posix/detach.h"
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
+#if defined(__aarch64__)
+#include "arch/aarch64/advsimd.h"
+#include "arch/aarch64/cpu_state.h"
+#endif
 #include "core/instance/launch.h"
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
@@ -121,6 +125,7 @@
 #include "personality/darwin/workqueue.h"
 #include "personality/darwin/shared.h"
 #include "personality/darwin/program.h"
+#include "personality/darwin/syscall.h"
 #include "host/vulkan/gpu_vk.h"
 #include "abi/aarch64/registers.h"
 #include "abi/darwin/macho.h"
@@ -670,7 +675,7 @@ static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target,
     }
 
     // 2. Otherwise promote anonymous source+target onto a fresh shared memfd so both aliases stay coherent.
-    int fd = memfd_create("vmia-remap", MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, "vmia-remap", 1u /* MFD_CLOEXEC */);
     if (fd >= 0 && ftruncate(fd, (off_t)size) == 0) {
         void *tmp = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (tmp != MAP_FAILED) {
@@ -900,6 +905,59 @@ static void linux_darwin_trace_stderr(const char *s, size_t n) {
     if (s && n) (void)write(STDERR_FILENO, s, n);
 }
 
+typedef struct {
+    uint32_t magic;
+    _Atomic uint32_t seq;
+    uint32_t width;
+    uint32_t height;
+} DarwinDisplayShmHeader;
+
+static void linux_darwin_scanout_present(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t bpr) {
+    static uint8_t *shm_map = NULL;
+    static size_t shm_size = 0;
+    static uint32_t shm_w = 0, shm_h = 0, shm_seq = 0;
+    if (!bgra || !width || !height || !worker.spec || !worker.spec->state_dir || !worker.spec->gui) return;
+    size_t need = sizeof(DarwinDisplayShmHeader) + (size_t)width * (size_t)height * 4u;
+    if (!shm_map || shm_w != width || shm_h != height || shm_size < need) {
+        if (shm_map) { munmap(shm_map, shm_size); shm_map = NULL; shm_size = 0; }
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/display.rgba", worker.spec->state_dir) >= (int)sizeof(path)) return;
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        if (ftruncate(fd, (off_t)need) != 0) { close(fd); return; }
+        void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) return;
+        shm_map = (uint8_t *)p;
+        shm_size = need;
+        shm_w = width;
+        shm_h = height;
+        DarwinDisplayShmHeader *hdr = (DarwinDisplayShmHeader *)shm_map;
+        hdr->magic = 0x564D4941u;
+        hdr->width = width;
+        hdr->height = height;
+        atomic_store_explicit(&hdr->seq, shm_seq, memory_order_release);
+    }
+    uint8_t *dst = shm_map + sizeof(DarwinDisplayShmHeader);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *srow = bgra + (size_t)y * bpr;
+        uint8_t *drow = dst + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0; x < width; ++x) {
+            drow[x * 4u + 0u] = srow[x * 4u + 2u];
+            drow[x * 4u + 1u] = srow[x * 4u + 1u];
+            drow[x * 4u + 2u] = srow[x * 4u + 0u];
+            drow[x * 4u + 3u] = 0xffu;
+        }
+    }
+    DarwinDisplayShmHeader *hdr = (DarwinDisplayShmHeader *)shm_map;
+    atomic_store_explicit(&hdr->seq, ++shm_seq, memory_order_release);
+}
+
+static int linux_darwin_scanout_present_gpu(const void *pixels_va, uint32_t width, uint32_t height) {
+    if (!pixels_va || !width || !height || !worker.spec || !worker.spec->state_dir || !worker.spec->gui) return 0;
+    return kernel_gpu_vulkan_present_ahb(pixels_va, width, height, worker.spec->state_dir);
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
@@ -912,6 +970,8 @@ static const DarwinHost *linux_darwin_host(void) {
             .thread_rendezvous = linux_darwin_thread_rendezvous,
             .service_trace_enabled = linux_darwin_service_trace_enabled,
             .trace_stderr = linux_darwin_trace_stderr,
+            .scanout_present = linux_darwin_scanout_present,
+            .scanout_present_gpu = linux_darwin_scanout_present_gpu,
         };
         const char *air_opt = debug_option("darwin-air");
         if (air_opt) {
@@ -1090,8 +1150,11 @@ static __attribute__((noinline)) void linux_darwin_relay(KernelProcess *process)
             kernel_darwin_relay_task(&holder, &holder_state, process);
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, linux_darwin_host());
+            KernelProcessTable *pt = kernel_cred_table(process);
+            uint64_t wseq = pt ? kernel_ptable_watch_seq(pt) + 1 : 0;
             kernel_darwin_kevent_proc_ready(process);
             kernel_darwin_workqueue_proc_ready(&holder, linux_darwin_host());
+            if (wseq) __atomic_store_n(&kernel_darwin_state(process)->last_proc_watch_seq, wseq, __ATOMIC_RELAXED);
             kernel_current = NULL;
         }
         kernel_darwin_abi_unlock(process);
@@ -1125,7 +1188,7 @@ static int linux_darwin_service(void *context) {
     if (!kernel_darwin_active(process)) return next_ms;
     // Mach messages wake the target immediately via kernel_wake_channel_notify/ring_pid;
     // the timer is only a fallback for HID/proc/remote-map sweeps.
-    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 10 : 50;
+    int poll_ms = kernel_darwin_needs_mach_poll(process) ? 10 : 100;
     return next_ms >= 0 && next_ms < poll_ms ? next_ms : poll_ms;
 }
 
@@ -1395,7 +1458,7 @@ static void open_instance(WorkerProcess *self) {
         close(output);
         if (!recording) fail("cannot map instance recording");
     }
-    int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, "vmia-instance", 1u /* MFD_CLOEXEC */);
     if (fd < 0 || ftruncate(fd, (off_t)KERNEL_DARWIN_INSTANCE_BYTES)) fail("cannot make the process table");
     KernelInstanceShared *shared = mmap(NULL, KERNEL_DARWIN_INSTANCE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -1471,6 +1534,13 @@ static void run_thread(WorkerThread *thread, const LinuxProgram *program, Thread
 static int64_t start_thread(WorkerThread *child);
 
 static void *thread_main(void *argument) {
+    // Guest threads spawned from the wake relay (e.g. Darwin workqueue workers) inherit
+    // the relay's all-blocked signal mask; unblock LINUX_KICK_SIGNAL so kicks, signals,
+    // and snapshot freezes can always interrupt this thread.
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, LINUX_KICK_SIGNAL);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
     ThreadStart *start = argument;
     WorkerThread *thread = start->thread;
     thread->guest.tid = (uint32_t)gettid();
@@ -1602,7 +1672,8 @@ static void keep_translations(void) {
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
-    if (self->process.pid == 1) keep_translations();
+    if (self->process.pid == 1 || (processes() && getpid() == (pid_t)processes()->lock_host))
+        keep_translations();
     linux_cross_engine_dump_counts();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
@@ -2385,11 +2456,36 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Kerne
     if (kernel_darwin_active(task->process) && regs) {
         const GuestAarch64Registers r = guest_aarch64_registers(regs);
         *r.pc = kernel_darwin_recover_pc(task, *r.pc);
+#if defined(__aarch64__)
+        // Darwin binaries (Apple Silicon / iOS) emit ARMv8.2+ FP16, DotProd and SHA3 instructions
+        // without probing HWCAP. On ARMv8.0-A hosts (e.g. Snapdragon 660 / Cortex-A72), emulate
+        // them cleanly via VMIA's SoftFloat-backed advsimd executor instead of delivering SIGILL.
+        if (fault && fault->signal == SIGILL && (fault->code == ILL_ILLOPC || fault->code == ILL_ILLOPN) &&
+            *r.pc >= 0x1000u && (*r.pc & 3u) == 0) {
+            uint32_t insn = 0;
+            if (guest_copy_in(task->process->memory, *r.pc, &insn, sizeof(insn)) == 0) {
+                AArch64CpuState emu;
+                memset(&emu, 0, sizeof(emu));
+                aarch64_cpu_state_load(&emu, regs);
+                if (aarch64_advsimd_exec(&emu, insn,
+                                         AARCH64_FEATURE_FP16 | AARCH64_FEATURE_DOTPROD | AARCH64_FEATURE_SHA3) == 0) {
+                    emu.pc += 4;
+                    aarch64_cpu_state_save(&emu, regs);
+                    kernel_thread_safe_point(&thread_host, task, regs, NULL);
+                    return;
+                }
+            }
+        }
+#endif
         // An undefined instruction's word is in the syndrome: how one the translator lacks is found.
-        if (fault && linux_darwin_service_trace_enabled())
-            fprintf(stderr, "vmia: Darwin thread %d: signal %d (code %d) at pc %#llx, address %#llx, syndrome %#x, x30 %#llx\n",
-                    task->tid, fault->signal, (int)fault->code, (unsigned long long)*r.pc,
+        if (fault && (fault->signal == SIGILL || linux_darwin_service_trace_enabled())) {
+            uint32_t insn = 0;
+            if (fault->signal == SIGILL && *r.pc >= 0x1000u && (*r.pc & 3u) == 0)
+                (void)guest_copy_in(task->process->memory, *r.pc, &insn, sizeof(insn));
+            fprintf(stderr, "vmia: Darwin thread %d: signal %d (code %d) at pc %#llx (insn %#010x), address %#llx, syndrome %#x, x30 %#llx\n",
+                    task->tid, fault->signal, (int)fault->code, (unsigned long long)*r.pc, insn,
                     (unsigned long long)fault->address, (unsigned)fault->esr, (unsigned long long)r.x[30]);
+        }
     }
     kernel_thread_safe_point(&thread_host, task, regs, fault);
 }
@@ -3378,9 +3474,10 @@ typedef struct {
 static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
     (void)host;
     if (!worker.gui) return 0;
+    KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
+    if (!gui_dev.save) return 0;
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
-    KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
     int err = kernel_snapshot_devices_add(&devs, &gui_dev);
     if (!err) err = kernel_snapshot_devices_save(&devs, out);
     kernel_snapshot_devices_destroy(&devs);
@@ -3408,7 +3505,7 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     int err = 0;
     if (worker.gui) {
         KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
-        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+        if (gui_dev.restore) err = kernel_snapshot_devices_add(&devs, &gui_dev);
     }
     if (!err) {
         err = kernel_snapshot_device_inbox_restore_all(&worker.dev_inbox, &devs, &self->kernel_files,
@@ -3466,6 +3563,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .thread_state = thread_state, .mapped_file = linux_mapped_file, .session_member = role,
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
+        .personality = &kernel_darwin_snapshot,
         .compress_blocks = 1};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
@@ -3525,6 +3623,7 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     save->thread_state = thread_state;
     save->mapped_file = linux_mapped_file;
     save->description_key = linux_description_key;
+    save->personality = &kernel_darwin_snapshot;
     save->compress_blocks = 1;
     return NULL;
 }
@@ -3544,7 +3643,12 @@ static void *linux_peer_checkpoint_main(void *arg) {
 static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
     if (worker.multi || !self || !self->process.instance || !self->process.instance->snapshot_coord) return;
     pthread_t th;
-    if (!pthread_create(&th, NULL, linux_peer_checkpoint_main, self)) pthread_detach(th);
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return;
+    pthread_attr_setstacksize(&attr, 4u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, linux_peer_checkpoint_main, self);
+    pthread_attr_destroy(&attr);
 }
 
 // ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
@@ -3561,30 +3665,36 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         return -LINUX_EBUSY;
     }
     if (worker.multi) {
-        LinuxSessionSaveCtx ctx = {.leader = self, .control_task = control_task, .same_cpu = same_cpu};
+        LinuxSessionSaveCtx *ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) return -LINUX_ENOMEM;
+        ctx->leader = self;
+        ctx->control_task = control_task;
+        ctx->same_cpu = same_cpu;
         uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
-        ctx.inproc[0] = self;
-        ctx.inproc_ctrl[0] = *control_task;
+        ctx->inproc[0] = self;
+        ctx->inproc_ctrl[0] = *control_task;
         pids[0] = (uint32_t)self->process.pid;
-        ctx.inproc_count = 1;
+        ctx->inproc_count = 1;
         for (KernelProcess *kp = worker.inprocess_storage.set.first; kp; kp = kp->set_next) {
             if (kp == &self->process || !kp->tasks) continue;
-            if (ctx.inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+            if (ctx->inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                free(ctx);
                 snprintf(message, capacity, "the instance has more than %u live processes",
                          (unsigned)SNAPSHOT_SESSION_LIMIT);
                 return -LINUX_ENOSPC;
             }
-            ctx.inproc[ctx.inproc_count] = worker_process(kp);
-            ctx.inproc_ctrl[ctx.inproc_count] = (KernelTask){.process = kp};
-            pids[ctx.inproc_count++] = (uint32_t)kp->pid;
+            ctx->inproc[ctx->inproc_count] = worker_process(kp);
+            ctx->inproc_ctrl[ctx->inproc_count] = (KernelTask){.process = kp};
+            pids[ctx->inproc_count++] = (uint32_t)kp->pid;
         }
-        for (unsigned i = 0; i < ctx.inproc_count; ++i) {
-            kernel_snapshot_freeze(&ctx.inproc_ctrl[i]);
-            kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
+        for (unsigned i = 0; i < ctx->inproc_count; ++i) {
+            kernel_snapshot_freeze(&ctx->inproc_ctrl[i]);
+            kernel_signal_receive_children(processes(), &ctx->inproc[i]->process, NULL);
         }
-        *control_task = ctx.inproc_ctrl[0];
-        int err = linux_emit_snapshot(&ctx, pids, ctx.inproc_count, emit, context, message, capacity);
-        for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
+        *control_task = ctx->inproc_ctrl[0];
+        int err = linux_emit_snapshot(ctx, pids, ctx->inproc_count, emit, context, message, capacity);
+        for (unsigned i = 1; i < ctx->inproc_count; ++i) kernel_snapshot_resume(&ctx->inproc_ctrl[i]);
+        free(ctx);
         return err;
     }
 
@@ -3617,10 +3727,17 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
     }
 
     if (!error) {
-        LinuxSessionSaveCtx ctx = {
-            .leader = self, .control_task = control_task, .inst = inst, .same_cpu = same_cpu,
-        };
-        error = linux_emit_snapshot(&ctx, pids, count, emit, context, message, capacity);
+        LinuxSessionSaveCtx *ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) {
+            error = -LINUX_ENOMEM;
+        } else {
+            ctx->leader = self;
+            ctx->control_task = control_task;
+            ctx->inst = inst;
+            ctx->same_cpu = same_cpu;
+            error = linux_emit_snapshot(ctx, pids, count, emit, context, message, capacity);
+            free(ctx);
+        }
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
@@ -3678,6 +3795,30 @@ static void stop_first(void *host) {
 
 static int other_command(void *host, const char *command, char *message, size_t capacity) {
     WorkerProcess *self = host;
+    if (!strncmp(command, "pointer ", 8)) {
+        unsigned x = 0, y = 0, buttons = 0;
+        if (sscanf(command + 8, "%u %u %u", &x, &y, &buttons) != 3 ||
+            x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
+            ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS))
+            return -LINUX_EINVAL;
+        KernelDarwinShared *dshared = kernel_darwin_shared(self->process.instance);
+        if (!dshared) return -LINUX_ENOENT;
+        uint64_t report = (uint64_t)x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32);
+        atomic_store(&dshared->pointer, report);
+        KernelDarwinDevices *devices = &dshared->devices;
+        uint64_t next = atomic_load(&devices->pointer_sequence) + 1;
+        atomic_store(&devices->pointer_reports[next % KERNEL_DARWIN_POINTER_HISTORY], report);
+        atomic_store(&devices->pointer_sequence, next);
+        return 0;
+    }
+    if (!strncmp(command, "keyboard ", 9)) {
+        unsigned long long report = 0;
+        if (sscanf(command + 9, "%llx", &report) != 1) return -LINUX_EINVAL;
+        KernelDarwinShared *dshared = kernel_darwin_shared(self->process.instance);
+        if (!dshared) return -LINUX_ENOENT;
+        atomic_store(&dshared->keyboard, (uint64_t)report);
+        return 0;
+    }
     int attach = !strcmp(command, "camera-attach");
     if (!attach && strcmp(command, "camera-detach")) return -LINUX_EINVAL;
     int error = kernel_camera_set(self->process.instance, attach);
@@ -3805,6 +3946,7 @@ static void *control_listen_main(void *argument) {
         int error = !client || pthread_attr_init(&attributes);
         if (!error) {
             *client = (ControlClient){self, fd};
+            pthread_attr_setstacksize(&attributes, 4u << 20);
             pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
             error = pthread_create(&thread, &attributes, control_client_main, client);
             pthread_attr_destroy(&attributes);
@@ -3828,10 +3970,16 @@ static void start_control(WorkerProcess *self) {
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, serve, self);
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (!error) {
+        pthread_attr_setstacksize(&attr, 4u << 20);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        error = pthread_create(&thread, &attr, serve, self);
+        pthread_attr_destroy(&attr);
+    }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
-    pthread_detach(thread);
 }
 
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
@@ -3964,6 +4112,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .remap = remap, .thread = restore_thread, .host = self,
         .mapped_file_handle = linux_mapped_file_handle,
         .extra_section = linux_extra_section_cb,
+        .personality = &kernel_darwin_snapshot,
         .open_base_source = snapshot_http_open_base_source};
     worker.restoring_process = self;
     int error = 0;
@@ -4035,7 +4184,11 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
         }
-        if (error && my_index > 0) _exit(EXIT_WORKER_FAILURE);
+        if (error && my_index > 0) {
+            fprintf(stderr, "vmia: peer %u (pid %d) restore failed (%d): %s\n",
+                    my_index, (int)span.pid, error, restore.message);
+            _exit(EXIT_WORKER_FAILURE);
+        }
         snapshot_session_source_release(sess_src);
         free(sess_src);
         if (!error) {
@@ -4132,7 +4285,6 @@ static void start_restored_threads(WorkerProcess *self) {
     // The process, then its first thread here, which is not the process's own when that one ended.
     kernel_ptable_set_host(processes(), self->process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), self->main_thread.task.tid, getpid(), gettid());
-    receive_signals(&self->process);
     if (kernel_ptable_needs_child_receiver(processes(), self->process.pid) &&
         linux_signals_watch_children(&self->process))
         fail("cannot watch the restored worker's children");
@@ -4144,6 +4296,7 @@ static void start_restored_threads(WorkerProcess *self) {
     }
     free(self->restoring.threads);
     self->restoring.threads = NULL;
+    receive_signals(&self->process);
 }
 
 #if !defined(__aarch64__)
@@ -4632,12 +4785,14 @@ int instance_run(const RunSpec *spec) {
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     const char *window_error = window_setting_from_debug(&worker.window);
     if (window_error) fail(window_error);
+    int auto_window = 0;
     if (worker.window.kind == WINDOW_SETTING_NONE && lowest_mapping() < MM_ARENA_END) {
 #if defined(__aarch64__)
         // An address space of 39 bits, which ends below the arena (some AArch64 kernels'): the
-        // guest's addresses are then not the host's, but those of a window.
-        worker.window = (WindowSetting){.kind = WINDOW_SETTING_CHUNKED, .shift = WINDOW_SETTING_DEFAULT_SHIFT,
-                                        .bytes = UINT64_C(16) << 30, .fork_host = 1};
+        // guest's addresses are then not the host's, but those of a window. Prefer a 64 GiB linear
+        // window (single-instruction [x27, xN] addressing) and fall back to chunked if unavailable.
+        worker.window = (WindowSetting){.kind = WINDOW_SETTING_LINEAR, .bytes = UINT64_C(64) << 30, .fork_host = 1};
+        auto_window = 1;
 #else
         fail("the worker must be a position-independent executable loaded above the guest arena");
 #endif
@@ -4655,7 +4810,15 @@ int instance_run(const RunSpec *spec) {
     // for comparison, else a fork makes a guest process in this host process.
     worker.multi = worker.window.kind != WINDOW_SETTING_NONE && !restore && !worker.window.fork_host;
     if (worker.window.kind != WINDOW_SETTING_NONE) {
-        if (open_window(self)) fail("cannot reserve the guest window");
+        if (open_window(self)) {
+            if (auto_window && worker.window.kind == WINDOW_SETTING_LINEAR) {
+                worker.window = (WindowSetting){.kind = WINDOW_SETTING_CHUNKED, .shift = WINDOW_SETTING_DEFAULT_SHIFT,
+                                                .bytes = UINT64_C(16) << 30, .fork_host = 1};
+                if (open_window(self)) fail("cannot reserve the guest window");
+            } else {
+                fail("cannot reserve the guest window");
+            }
+        }
     } else {
         linux_memory_init(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, LINUX_GUEST_ABI.task_size,
                           MM_ARENA_END, &self->process.locks.mm);
@@ -4681,6 +4844,11 @@ int instance_run(const RunSpec *spec) {
     if (spec->gui) {
         char why[160] = "cannot initialize display";
         if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
+        if (gui.screen_width && gui.screen_height && kernel_darwin_shared(&worker.instance.instance)) {
+            uint64_t scale = (gui.screen_width >= 1000 && gui.screen_height > gui.screen_width) ? 3u : 2u;
+            atomic_store(&kernel_darwin_shared(&worker.instance.instance)->display_mode,
+                         (uint64_t)gui.screen_width | ((uint64_t)gui.screen_height << 16) | (scale << 32));
+        }
         linux_gui_prepare(&gui); // what the display loads from the host's files, before the sandbox
     }
     if (darwin_gpu_wanted(spec)) start_darwin_gpu(spec);
@@ -4810,6 +4978,19 @@ int instance_run(const RunSpec *spec) {
 #else
         guest_isa = config.insn_policy.isa;
 #endif
+        DarwinAbiState *dstate = kernel_darwin_state(&self->process);
+        if (dstate) {
+            if (self->process.abi && self->process.abi != &dstate->abi) {
+                dstate->linux_abi = self->process.abi;
+                dstate->abi = *self->process.abi;
+                dstate->abi.signal_frame_push = kernel_darwin_signal_frame;
+                self->process.abi = &dstate->abi;
+            }
+            dstate->active = 1;
+            worker.mounts.vfs.dev.write_console = write_console;
+            linux_cross_engine_name_darwin();
+            kernel_wake_ring_self(&worker.instance.wake);
+        }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
         start_restored_threads(self);
         if (restored_pty_notify) {

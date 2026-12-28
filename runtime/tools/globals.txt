@@ -47,6 +47,7 @@ core/task/clock.c prior_suspend instance  host sleep before the instance's monot
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/clock.c own_wall instance  the instance's wall clock offsets (settimeofday, clock_settime, the RTC) when no shared table holds them
 core/task/clock.c wall instance  where the instance's wall clock offsets are: own_wall, or the instance's shared table's
+core/task/clock.c cntvct_offset instance  the guest's CNTVCT_EL0 less the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
 core/task/cred.c group_lists instance  the instance's group lists, which credentials of more than 32 groups name (in its shared memory)
@@ -144,6 +145,7 @@ host/vulkan/gpu_vk.c g_vk_cache_dir host  where this host process keeps compiled
 host/vulkan/gpu_vk.c g_vk_trace host  --debug darwin-gpu-trace, set once
 host/vulkan/gpu_vk.c g_vk_sws_handle host  dlopen handle of bundled libvk_swiftshader.so, kept open across probe and worker init
 host/vulkan/gpu_vk.c warned_no_llvm host  that the host's lack of libLLVM was said, once
+host/vulkan/gpu_vk.c g_last_vk_ctx host  the Vulkan context this host process made last, whose picture an AHardwareBuffer shows
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
 third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once
@@ -166,6 +168,11 @@ worker/linux_x86_64.c ready host  that the host primitives of Darwin programs we
 worker/linux_x86_64.c resolved host  the host primitives of Darwin programs, made once (linux_darwin_host)
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
+worker/linux_x86_64.c shm_h host  height of the picture mapped at shm_map
+worker/linux_x86_64.c shm_map host  this host process's mapping of the file it writes a Darwin display's picture to (display.rgba)
+worker/linux_x86_64.c shm_seq host  the picture's number, for its readers
+worker/linux_x86_64.c shm_size host  bytes mapped at shm_map
+worker/linux_x86_64.c shm_w host  width of the picture mapped at shm_map
 worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has installed the SIGSEGV/SIGBUS handler that turns a wasm32 guest's out-of-bounds access into a trap
 worker/wasm32_guest.c g_wasm32_ctl_snap     host  synchronizes live control-channel VMIAWASM snapshot requests between the worker's control thread and the running wasm32 guest
 
@@ -199,3 +206,4 @@ personality/darwin/virtual_fb.c ws_window_origins host  cached window origins fo
 display/darwin_virtual_display.c vdisp host  host display bridge state for Darwin virtual windows
 host/posix/dir_fs.c ready host  whether cached host uid has been initialized
 host/posix/dir_fs.c uid host  cached getuid() result for dir_fs owner checks
+personality/darwin/fs.c darwin_sim_cache instance  the paths, inodes and times the instance's simulator shared cache names, read from it once

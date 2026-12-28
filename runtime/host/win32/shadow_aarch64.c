@@ -363,6 +363,7 @@ __attribute__((noreturn)) static void enter_guest(WindowsEngineThread *thread, u
     unlock_engine();
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
     arm.started = 1;
+    thread->arch.cntvct_offset = kernel_clock_cntvct_offset();
     aarch64_shadow_enter_asm(&thread->arch, shadow);
 }
 

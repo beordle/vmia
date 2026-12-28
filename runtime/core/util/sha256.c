@@ -5,7 +5,7 @@
 #if defined(__x86_64__)
 #include <cpuid.h>
 #include <immintrin.h>
-#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -94,8 +94,15 @@ static int has_sha_extensions(void) {
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     return (ebx & SHA) != 0;
 }
-#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
-static void compress_sha_arm64(uint32_t state[8], const unsigned char *blocks, size_t count) {
+#elif defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA2) && (defined(__clang__) || defined(__GNUC__))
+#define VMIA_ARM64_SHA2_TARGET __attribute__((target("+sha2")))
+#else
+#define VMIA_ARM64_SHA2_TARGET
+#endif
+
+#if defined(__ARM_FEATURE_SHA2) || defined(__linux__)
+VMIA_ARM64_SHA2_TARGET static void compress_sha_arm64(uint32_t state[8], const unsigned char *blocks, size_t count) {
     uint32x4_t abcd = vld1q_u32(&state[0]);
     uint32x4_t efgh = vld1q_u32(&state[4]);
     for (size_t b = 0; b < count; ++b) {
@@ -120,6 +127,16 @@ static void compress_sha_arm64(uint32_t state[8], const unsigned char *blocks, s
 }
 #endif
 
+#if !defined(__ARM_FEATURE_SHA2) && defined(__linux__)
+extern unsigned long getauxval(unsigned long) __attribute__((weak));
+
+static int has_arm64_sha2(void) {
+    enum { LINUX_AT_HWCAP = 16, LINUX_HWCAP_SHA2 = 1u << 6 };
+    return getauxval ? (getauxval(LINUX_AT_HWCAP) & LINUX_HWCAP_SHA2) != 0 : 0;
+}
+#endif
+#endif
+
 // Compresses `count` whole blocks into the state, with the fastest way the processor has.
 static void compress(uint32_t state[8], const unsigned char *blocks, size_t count) {
 #if defined(__x86_64__)
@@ -133,6 +150,14 @@ static void compress(uint32_t state[8], const unsigned char *blocks, size_t coun
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
     compress_sha_arm64(state, blocks, count);
     return;
+#elif defined(__aarch64__) && defined(__linux__)
+    static int sha = -1;
+    int known = __atomic_load_n(&sha, __ATOMIC_RELAXED);
+    if (known < 0) __atomic_store_n(&sha, known = has_arm64_sha2(), __ATOMIC_RELAXED);
+    if (known) {
+        compress_sha_arm64(state, blocks, count);
+        return;
+    }
 #endif
 #if !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
     compress_portable(state, blocks, count);

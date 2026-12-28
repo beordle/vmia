@@ -202,6 +202,9 @@ static inline uint32_t str_x28(unsigned reg, unsigned byte_off) {
 static inline uint32_t mov_reg64(unsigned dst, unsigned src) {
     return 0xaa0003e0u | (src << 16) | dst;
 }
+static inline uint32_t add_reg64(unsigned dst, unsigned rn, unsigned rm) {
+    return 0x8b000000u | (rm << 16) | (rn << 5) | dst;
+}
 
 // The counting build (shadow_emit.h, AARCH64_SHADOW_COUNTERS): adds one to the thread's count of
 // `kind` through `reg`, which the code around does not need. Flag-free. Nothing otherwise.
@@ -497,20 +500,30 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     rt = rewritten & 31u;
     // Authentication and writeback use the guest address. Only the memory access uses host translation.
     emit_vreg_prologue(c, &wrap);
-    if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
-    else emit(c, mov_reg64(26, rn));
-    if (hw_pauth) emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
-    else emit(c, strip_pac_data(26));
+    if (hw_pauth) {
+        if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
+        else emit(c, mov_reg64(26, rn));
+        emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+    } else if (rn == 31) {
+        emit(c, 0x910003fau); // mov x26, sp
+        emit(c, strip_pac_data(26));
+    } else {
+        emit(c, 0x9248dc00u | ((rn & 31u) << 5) | 26u); // and x26, x<rn>, #0xff00ffffffffffff
+    }
     unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
     int64_t offset = sign_ext(immediate, 10) * 8;
-    if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
-    else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
-    else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
+    int fold_offset = !writeback && !c->fixed_window_bits && c->window == AARCH64_WINDOW_NONE &&
+                      offset > 0 && offset <= 32760 && (offset & 7) == 0;
+    if (!fold_offset) {
+        if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
+        else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
+        else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
+    }
     if (writeback) emit(c, str_x28(26, FN_SCRATCH2));
     if (c->fixed_window_bits || c->window != AARCH64_WINDOW_NONE) {
         emit_effective_address_redirect(c, wrap.used_mask | (1u << rn) | (1u << rt));
     }
-    emit(c, 0xf9400340u | rt); // ldr Xt, [x26]
+    emit(c, 0xf9400340u | (fold_offset ? ((uint32_t)(offset / 8) << 10) : 0u) | rt); // ldr Xt, [x26, #off]
     if (writeback) {
         if (rn == 31) {
             emit(c, ldr_x28(26, FN_SCRATCH2));
@@ -740,6 +753,36 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
     emit(c, 0xf81ff000u | 26u << 5 | 26u);                             // stur x26, [x26, #-1]
 }
 
+// Return stack pop when the guest return address is held in [x28, #slot] (e.g. FN_BRANCH_TARGET
+// after authenticating RETAA/RETAB on arm64e). Preserves guest x16, x30, and NZCV.
+static void emit_ret_pop_slot(EmitCtx *c, unsigned slot) {
+    emit(c, str_x28(16, FN_SCRATCH0));
+    emit(c, ldr_x28(16, slot));
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
+    emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK));                  // ldr x26, [x26, #STACK]
+    emit(c, 0xca000000u | 16u << 16 | 26u << 5 | 26u);                 // eor x26, x26, x16
+    emit(c, 0xaa000000u | 16u << 16 | 63u << 10 | 26u << 5 | 26u);     // orr x26, x26, x16, lsl #63
+    size_t check = c->len;
+    emit(c, FN_NOP);
+    emit_count(c, 26, AARCH64_COUNT_RET_STACK);
+    emit(c, ldr_x28(16, FN_RET_TOP));
+    emit(c, 0xd1000000u | 16u << 10 | 16u << 5 | 26u);                 // sub x26, x16, #16
+    emit(c, ret_ring_and());
+    emit(c, str_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 16u << 16 | 28u << 5 | 26u);                 // add x26, x28, x16
+    emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK + 8));              // ldr x26, [x26, #STACK + 8]
+    emit(c, ldr_x28(16, FN_SCRATCH0));
+    emit(c, FN_RET_X26);
+    patch(c, check, 0xb5000000u | ((uint32_t)(c->len - check) & 0x7ffffu) << 5 | 26u); // cbnz x26, miss
+    emit(c, ldr_x28(16, FN_SCRATCH0));
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
+    emit(c, 0x91000000u | FN_RET_STACK << 10 | 26u << 5 | 26u);        // add x26, x26, #STACK
+    emit(c, 0x91000400u | 26u << 5 | 26u);                             // add x26, x26, #1
+    emit(c, 0xf81ff000u | 26u << 5 | 26u);                             // stur x26, [x26, #-1]
+}
+
 // ---- Inline target sites ------------------------------------------------------------------------
 //
 // (../inline_site.h has the policy, refactor/perf-shadow.md steps 9 and 14 the measurements behind it.) A
@@ -784,8 +827,9 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
 // the guest can write, whose branches the engine does not link.
 
 static int inline_site_wanted(const EmitCtx *c, const SiteStub *site) {
-    return c->immutable && !c->ahead_of_time && (site->kind == SITE_BR || site->kind == SITE_BLR) && site->target.slot < 0 &&
-           site->target.reg != 31;
+    if (!c->immutable || c->ahead_of_time || (site->kind != SITE_BR && site->kind != SITE_BLR)) return 0;
+    if (site->target.slot < 0) return site->target.reg != 31;
+    return c->darwin_syscalls && site->target.slot == FN_BRANCH_TARGET;
 }
 
 // The way out of the site to the bank header at `bank_offset`, with x26 = xN and x16 = the word `at`.
@@ -802,6 +846,8 @@ enum {
     SITE_CBNZ = 0xb5000000u | 26u,
     // From `compare`: the LDR, the EOR, the CBNZ, the counting build's count, then `link`.
     SITE_LINK_WORD = 3 + COUNT_WORDS,
+    // Slot-based compare: str x16, ldr x16, ldr x26, eor, cbnz, [count], ldr x16, then `link`.
+    SITE_SLOT_LINK_WORD = 6 + COUNT_WORDS,
 };
 
 static void emit_inline_site(EmitCtx *c, unsigned reg) {
@@ -828,17 +874,59 @@ static void emit_inline_site(EmitCtx *c, unsigned reg) {
     emit(c, 0); // misses
 }
 
+// Inline target site for an indirect branch whose target lives in [x28, #slot] (arm64e BRAA/BLRAA).
+static void emit_inline_site_slot(EmitCtx *c, unsigned slot) {
+    TargetSrc target = {.reg = 31, .slot = (int)slot};
+    size_t entry = c->len;
+    emit(c, FN_NOP); // b compare
+    emit(c, ldr_x28(26, slot));
+    emit_lookup(c, target, FN_BR_X26, AARCH64_COUNT_JUMP_LOOKUP);
+    size_t compare = c->len;
+    patch(c, entry, aarch64_encode_b((int64_t)(compare - entry)));
+    emit(c, str_x28(16, FN_SCRATCH0));
+    emit(c, ldr_x28(16, slot));
+    emit(c, FN_NOP); // ldr x26, first
+    emit(c, SITE_EOR | 16u << 16);
+    emit(c, FN_NOP); // cbnz x26, learn
+    emit_count(c, 26, AARCH64_COUNT_JUMP_INLINE);
+    emit(c, ldr_x28(16, FN_SCRATCH0));
+    size_t link = c->len;
+    emit(c, aarch64_encode_b(1));
+    emit(c, ldr_x28(26, slot));
+    emit(c, str_x28(16, FN_SCRATCH0));
+    emit(c, adr_x16(c, link));
+    emit_branch_to_bank(c, FN_BANK_DIRECT);
+    patch(c, compare + 4, SITE_CBNZ | ((uint32_t)(c->len - (compare + 4)) & 0x7ffffu) << 5);
+    emit(c, mov_reg64(26, 16)); // x16 holds target; guest x16 already saved in FN_SCRATCH0
+    emit(c, adr_x16(c, entry));
+    emit_branch_to_bank(c, FN_BANK_LEARN);
+    if ((c->shadow_base + c->len * 4) & 7) emit(c, FN_NOP);
+    patch(c, compare + 2, SITE_LDR_FIRST | ((uint32_t)(c->len - (compare + 2)) & 0x7ffffu) << 5);
+    emit(c, (uint32_t)AARCH64_INLINE_UNLEARNED);
+    emit(c, (uint32_t)(AARCH64_INLINE_UNLEARNED >> 32));
+    emit(c, 0); // misses
+}
+
 int aarch64_inline_site(uintptr_t site, AArch64InlineSite *out) {
     uint32_t *entry = (uint32_t *)site;
     uint32_t b = __atomic_load_n(entry, __ATOMIC_RELAXED);
     if ((b & 0xfc000000u) != 0x14000000u) return 0; // skipped: a NOP
     uint32_t *compare = entry + sign_ext(b & 0x03ffffffu, 26);
-    if ((compare[0] & 0xff00001fu) != SITE_LDR_FIRST || (compare[1] & ~(31u << 16)) != SITE_EOR ||
-        (compare[2] & 0xff00001fu) != SITE_CBNZ)
-        return 0;
-    uint32_t *first = compare + sign_ext((compare[0] >> 5) & 0x7ffffu, 19);
-    *out = (AArch64InlineSite){.entry = entry, .first = first, .misses = first + 2, .link = compare + SITE_LINK_WORD};
-    return 1;
+    if ((compare[0] & 0xff00001fu) == SITE_LDR_FIRST && (compare[1] & ~(31u << 16)) == SITE_EOR &&
+        (compare[2] & 0xff00001fu) == SITE_CBNZ) {
+        uint32_t *first = compare + sign_ext((compare[0] >> 5) & 0x7ffffu, 19);
+        *out = (AArch64InlineSite){.entry = entry, .first = first, .misses = first + 2, .link = compare + SITE_LINK_WORD};
+        return 1;
+    }
+    if (compare[0] == str_x28(16, FN_SCRATCH0) &&
+        (compare[2] & 0xff00001fu) == SITE_LDR_FIRST && compare[3] == (SITE_EOR | 16u << 16) &&
+        (compare[4] & 0xff00001fu) == SITE_CBNZ) {
+        uint32_t *first = (compare + 2) + sign_ext((compare[2] >> 5) & 0x7ffffu, 19);
+        *out = (AArch64InlineSite){.entry = entry, .first = first, .misses = first + 2,
+                                   .link = compare + SITE_SLOT_LINK_WORD};
+        return 1;
+    }
+    return 0;
 }
 
 AArch64SiteLearn aarch64_inline_site_learn(const AArch64InlineSite *site, uint64_t target, int linkable,
@@ -881,10 +969,9 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
     uint32_t key = insn & 0x400u;
     if (target == 31) return 0;
     int target_slot = vreg_slot(target);
-    if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
-    else emit(c, mov_reg64(26, target));
-
     if (hardware_pauth(c)) {
+        if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
+        else emit(c, mov_reg64(26, target));
         if (zero) {
             emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
         } else {
@@ -897,8 +984,11 @@ static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
             if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
         }
-    } else {
+    } else if (target_slot >= 0) {
+        emit(c, ldr_x28(26, (unsigned)target_slot * 8));
         emit(c, strip_pac_insn(26));
+    } else {
+        emit(c, ubfx64(26, target, 0, 48));
     }
     emit(c, str_x28(26, FN_BRANCH_TARGET));
     int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
@@ -931,6 +1021,8 @@ static void emit_site_stubs(EmitCtx *c) {
         }
         if (call) emit_ret_push(c, site.pc + 4);
         else if (site.kind == SITE_RET && site.target.slot < 0 && site.target.reg != 31) emit_ret_pop(c, site.target.reg);
+        else if (site.kind == SITE_RET && c->darwin_syscalls && site.target.slot == FN_BRANCH_TARGET)
+            emit_ret_pop_slot(c, (unsigned)site.target.slot);
         if (site.kind == SITE_BL) {
             // As a B: a direct branch within the page (of a page the guest cannot write), or out.
             if (site.target_pc - c->guest_page < FN_CODE_SIZE && c->immutable) {
@@ -946,7 +1038,8 @@ static void emit_site_stubs(EmitCtx *c) {
             continue;
         }
         if (inline_site_wanted(c, &site)) {
-            emit_inline_site(c, site.target.reg);
+            if (site.target.slot >= 0) emit_inline_site_slot(c, (unsigned)site.target.slot);
+            else emit_inline_site(c, site.target.reg);
             continue;
         }
         emit_target(c, site.target, 0);
@@ -1781,14 +1874,26 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             // Apple Silicon EL0 system registers used by Darwin dyld/libSystem:
             // S3_4_C15_C10_6 (monotonic timebase) and S3_6_C15_C1_5 (APRR/TPRO).
             if (sysop == 0xd53cfac0u) {
-                RegPlan plan = {0};
-                plan_add(&plan, 0, raw_rd, RU_WRITE);
+                if (raw_rd != 31) {
 #ifdef __APPLE__
-                emit_wrapped_plain(c, insn, &plan);
+                    uint32_t mrs_base = 0xd53cfac0u;
 #else
-                // Portable ARMv8 fallback: read architectural CNTVCT_EL0 instead of Apple-private sysreg.
-                emit_wrapped_plain(c, 0xd53be040u | raw_rd, &plan);
+                    uint32_t mrs_base = 0xd53be040u; // CNTVCT_EL0
 #endif
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, str_x28(16, FN_SCRATCH0));
+                        emit(c, mrs_base | 26u);
+                        emit(c, ldr_x28(16, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(26, 26, 16));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                        emit(c, ldr_x28(16, FN_SCRATCH0));
+                    } else {
+                        emit(c, mrs_base | raw_rd);
+                        emit(c, ldr_x28(26, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(raw_rd, raw_rd, 26));
+                    }
+                }
                 return;
             }
             if (sysop == 0xd53ef1a0u) {
@@ -1823,6 +1928,29 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 return;
             }
         }
+        if ((insn & 0xffc00000u) == 0xd5000000u) {
+            uint32_t sysop = insn & ~31u;
+            if (sysop == 0xd53be040u /* CNTVCT_EL0 */ || sysop == 0xd53be0c0u /* CNTVCTSS_EL0 */) {
+                if (raw_rd != 31) {
+                    // Use architectural CNTVCT_EL0 (works on ARMv8.0-A+) plus per-thread tick offset.
+                    uint32_t mrs_base = 0xd53be040u;
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, str_x28(16, FN_SCRATCH0));
+                        emit(c, mrs_base | 26u);
+                        emit(c, ldr_x28(16, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(26, 26, 16));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                        emit(c, ldr_x28(16, FN_SCRATCH0));
+                    } else {
+                        emit(c, mrs_base | raw_rd);
+                        emit(c, ldr_x28(26, FN_CNTVCT_OFFSET));
+                        emit(c, add_reg64(raw_rd, raw_rd, 26));
+                    }
+                }
+                return;
+            }
+        }
     }
     if ((insn & 0xfffffc00u) == 0x00201000u) {
         emit_amx(c, insn, pc);
@@ -1830,6 +1958,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     }
     AArch64Decoded d;
     aarch64_decode(insn, pc, c->isa, c->cpu, &d);
+    insn = d.insn;
     unsigned rd = d.rd, rn = d.rn;
     switch (d.kind) {
     case AARCH64_DECODED_ILLEGAL: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;

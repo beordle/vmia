@@ -2,6 +2,8 @@
 // Pure core/: no host system headers.
 
 #include "personality/darwin/portable_host.h"
+#include "personality/darwin/internal.h"
+#include "personality/darwin/state.h"
 #include "abi/darwin/cache.h"
 #include "core/event/futex.h"
 #include "core/fd/files.h"
@@ -63,9 +65,7 @@ static int portable_timebase(uint32_t result[2]) {
 
 static uint64_t portable_ticks(void) {
 #if defined(__aarch64__)
-    uint64_t vct = 0;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(vct));
-    return vct;
+    return kernel_clock_cntvct();
 #else
     return (uint64_t)((__uint128_t)(uint64_t)kernel_clock_monotonic_ns() * 3u / 125u);
 #endif
@@ -782,6 +782,52 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
         (void)mem->unmap(task, (uint64_t)chosen, span);
         free(segs);
         return err;
+    }
+
+    // Record shared-cache segment backings so Darwin snapshot save emits zero-copy
+    // REGION_RO_FILE / REGION_RO_FILE_REBASED / REGION_RW_FILE_REBASED records instead
+    // of dumping the entire ~1.7 GiB dyld_shared_cache as anonymous pages.
+    KernelProcess *proc = task ? task->process : NULL;
+    DarwinAbiState *dstate = proc ? kernel_darwin_state(proc) : NULL;
+    if (dstate) {
+        dstate->cache_backing_count = 0;
+        for (size_t i = 0; i < mapping_count && dstate->cache_backing_count < DARWIN_CACHE_BACKINGS_MAX; ++i) {
+            const CacheMapping *m = &segs[i].mapping;
+            if (!(m->init_prot & PORTABLE_PROT_READ) || segs[i].fd < 0) continue;
+            char fpath[256] = "";
+            if (darwin_fd_guest_path(task, segs[i].fd, fpath, sizeof(fpath)) != 0 || fpath[0] != '/') continue;
+
+            DarwinCacheBacking *b = &dstate->cache_backings[dstate->cache_backing_count];
+            memset(b, 0, sizeof(*b));
+            b->guest_start = (uint64_t)chosen + (m->address - first);
+            b->size = m->size;
+            b->file_offset = m->file_offset;
+            b->writable = (m->init_prot & PORTABLE_PROT_WRITE) ? 1u : 0u;
+            snprintf(b->path, sizeof(b->path), "%s", fpath);
+            int ok = 1;
+            if (m->slide_size) {
+                ok = 0;
+                for (size_t j = 0; j < mapping_count; ++j) {
+                    const CacheMapping *fm = &segs[j].mapping;
+                    if (segs[j].fd >= 0 && (fm->init_prot & PORTABLE_PROT_READ) &&
+                        m->slide_address >= fm->address && m->slide_size <= fm->size &&
+                        m->slide_address - fm->address <= fm->size - m->slide_size) {
+                        char spath[256] = "";
+                        if (darwin_fd_guest_path(task, segs[j].fd, spath, sizeof(spath)) == 0 && spath[0] == '/') {
+                            b->slide_info_offset = fm->file_offset + (m->slide_address - fm->address);
+                            b->slide_info_size = m->slide_size;
+                            b->cache_first = first;
+                            b->cache_guest_base = (uint64_t)chosen;
+                            b->cache_span = span;
+                            snprintf(b->slide_info_path, sizeof(b->slide_info_path), "%s", spath);
+                            ok = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (ok) dstate->cache_backing_count++;
+        }
     }
 
     *base = (uint64_t)chosen;

@@ -20,9 +20,170 @@
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Simulator dyld shared cache (dyld_sim_shared_cache_*) inode harmonizer:
+// On iOS Simulator runtimes copied onto non-APFS filesystems (Linux/Android ext4),
+// the loose system dylibs keep their original mtime but get new ext4 inodes.
+// dyld_sim stats each on-disk path and compares (mtime, inode) against the
+// dyld_cache_image_info table; a mismatch causes dyld_sim to reject the shared
+// cache and load/rebase 500+ loose dylibs from disk per process (5s+ CPU and
+// 75-525 MB Private_Dirty per process). When an unmodified file's mtime matches
+// the cache entry exactly, returning the cache's recorded inode restores 100%
+// shared-cache hits while still allowing modified overrides (different mtime)
+// such as MTLSimDriver to override the cache cleanly.
+typedef struct {
+    uint64_t hash;
+    uint64_t mtime;
+    uint64_t ino;
+    uint32_t path_off;
+} DarwinSimCacheEntry;
+
+static struct {
+    _Atomic int state; // 0 = empty, 1 = loading, 2 = ready
+    uint32_t mask;
+    DarwinSimCacheEntry *slots;
+    char *paths;
+    size_t paths_size;
+} darwin_sim_cache;
+
+static uint64_t darwin_sim_cache_hash(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= (uint64_t)*p;
+        h *= UINT64_C(1099511628211);
+    }
+    return h ? h : 1u;
+}
+
+static int darwin_sim_cache_pread_all(const GuestFdResource *res, void *buf, size_t len, int64_t off) {
+    uint8_t *out = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        int64_t got = res->ops->pread(res->metadata, out + done, len - done, off + (int64_t)done);
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+static void darwin_sim_cache_maybe_load(KernelTask *task, int fd, uint64_t path_addr) {
+    if (atomic_load_explicit(&darwin_sim_cache.state, memory_order_acquire) != 0) return;
+    if (!path_addr) return;
+    char path[DARWIN_PATH_MAX];
+    if (guest_copy_string(task->process->memory, path_addr, path, sizeof(path))) return;
+    const char *base = strstr(path, "dyld_sim_shared_cache_");
+    if (!base) return;
+    // Only parse the primary cache file (skip .01, .02, .symbols, .map subcaches).
+    if (strchr(base, '.') != NULL) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&darwin_sim_cache.state, &expected, 1,
+                                                 memory_order_acq_rel, memory_order_acquire))
+        return;
+
+    GuestFileDescription *file = guest_fd_acquire(task->process->files->table, fd);
+    if (!file) {
+        atomic_store_explicit(&darwin_sim_cache.state, 0, memory_order_release);
+        return;
+    }
+    const GuestFdResource *res = guest_file_resource(file);
+    int loaded = 0;
+    if (res && res->ops && res->ops->pread) {
+        uint8_t hdr[512];
+        if (darwin_sim_cache_pread_all(res, hdr, sizeof(hdr), 0) == 0 &&
+            memcmp(hdr, "dyld_v1   ", 10) == 0) {
+            uint32_t old_off = 0, old_cnt = 0, new_off = 0, new_cnt = 0;
+            memcpy(&old_off, hdr + 24, 4);
+            memcpy(&old_cnt, hdr + 28, 4);
+            memcpy(&new_off, hdr + 0x1c0, 4);
+            memcpy(&new_cnt, hdr + 0x1c4, 4);
+            uint32_t img_off = new_cnt ? new_off : old_off;
+            uint32_t img_cnt = new_cnt ? new_cnt : old_cnt;
+            if (img_cnt > 0 && img_cnt <= 32768u && img_off >= 64u) {
+                size_t raw_bytes = (size_t)img_cnt * 32u;
+                uint8_t *raw = (uint8_t *)malloc(raw_bytes);
+                if (raw && darwin_sim_cache_pread_all(res, raw, raw_bytes, (int64_t)img_off) == 0) {
+                    uint32_t min_p = UINT32_MAX, max_p = 0;
+                    for (uint32_t i = 0; i < img_cnt; ++i) {
+                        uint32_t poff = 0;
+                        memcpy(&poff, raw + (size_t)i * 32u + 24u, 4);
+                        if (poff < min_p) min_p = poff;
+                        if (poff > max_p) max_p = poff;
+                    }
+                    if (min_p < max_p && (uint64_t)(max_p - min_p) + 512u <= (8u << 20)) {
+                        size_t blob_sz = (size_t)(max_p - min_p) + 512u;
+                        char *blob = (char *)malloc(blob_sz + 1u);
+                        if (blob) {
+                            // Read up to blob_sz (tail may stop at file end, so allow short tail read).
+                            size_t got_tot = 0;
+                            while (got_tot < blob_sz) {
+                                int64_t g = res->ops->pread(res->metadata, blob + got_tot,
+                                                           blob_sz - got_tot, (int64_t)min_p + (int64_t)got_tot);
+                                if (g <= 0) break;
+                                got_tot += (size_t)g;
+                            }
+                            blob[got_tot] = '\0';
+                            uint32_t cap = 16u;
+                            while (cap < img_cnt * 2u) cap <<= 1;
+                            DarwinSimCacheEntry *slots = (DarwinSimCacheEntry *)calloc(cap, sizeof(*slots));
+                            if (slots && got_tot > (size_t)(max_p - min_p)) {
+                                uint32_t mask = cap - 1u;
+                                for (uint32_t i = 0; i < img_cnt; ++i) {
+                                    uint64_t mtime = 0, ino = 0;
+                                    uint32_t poff = 0;
+                                    memcpy(&mtime, raw + (size_t)i * 32u + 8u, 8);
+                                    memcpy(&ino, raw + (size_t)i * 32u + 16u, 8);
+                                    memcpy(&poff, raw + (size_t)i * 32u + 24u, 4);
+                                    if (!mtime || !ino || poff < min_p || (size_t)(poff - min_p) >= got_tot)
+                                        continue;
+                                    uint32_t rel = poff - min_p;
+                                    const char *p = blob + rel;
+                                    if (p[0] != '/') continue;
+                                    uint64_t h = darwin_sim_cache_hash(p);
+                                    uint32_t idx = (uint32_t)h & mask;
+                                    while (slots[idx].hash != 0) idx = (idx + 1u) & mask;
+                                    slots[idx] = (DarwinSimCacheEntry){
+                                        .hash = h, .mtime = mtime, .ino = ino, .path_off = rel,
+                                    };
+                                }
+                                darwin_sim_cache.slots = slots;
+                                darwin_sim_cache.mask = mask;
+                                darwin_sim_cache.paths = blob;
+                                darwin_sim_cache.paths_size = got_tot;
+                                loaded = 1;
+                            } else {
+                                free(slots);
+                                free(blob);
+                            }
+                        }
+                    }
+                }
+                free(raw);
+            }
+        }
+    }
+    guest_file_release(file);
+    atomic_store_explicit(&darwin_sim_cache.state, loaded ? 2 : 0, memory_order_release);
+}
+
+static void darwin_sim_cache_harmonize_ino(const char *path, KernelStat *st) {
+    if (atomic_load_explicit(&darwin_sim_cache.state, memory_order_acquire) != 2) return;
+    if (!path || path[0] != '/' || (st->mode & 0170000u) != 0100000u) return;
+    while (path[0] == '/' && path[1] == '/') ++path;
+    uint64_t h = darwin_sim_cache_hash(path);
+    uint32_t idx = (uint32_t)h & darwin_sim_cache.mask;
+    while (darwin_sim_cache.slots[idx].hash != 0) {
+        const DarwinSimCacheEntry *e = &darwin_sim_cache.slots[idx];
+        if (e->hash == h && strcmp(darwin_sim_cache.paths + e->path_off, path) == 0) {
+            if ((uint64_t)st->mtime.sec == e->mtime) st->ino = e->ino;
+            return;
+        }
+        idx = (idx + 1u) & darwin_sim_cache.mask;
+    }
+}
 
 static const struct { uint64_t darwin, common; } darwin_file_flags[] = {
     {DARWIN_O_NONBLOCK, KOPEN_NONBLOCK}, {DARWIN_O_APPEND, KOPEN_APPEND},
@@ -206,7 +367,10 @@ static int64_t open_file(KernelTask *task, GuestSyscall *call, uint64_t guard, u
 int64_t darwin_open(KernelTask *task, const DarwinHost *darwin, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
     uint64_t path = call->args[1];
     int64_t fd = open_file(task, call, guard, guard_flags);
-    if (fd >= 0 && !darwin->fsgetpath) remember_opened(task, (int)fd, path);
+    if (fd >= 0) {
+        if (!darwin->fsgetpath) remember_opened(task, (int)fd, path);
+        darwin_sim_cache_maybe_load(task, (int)fd, path);
+    }
     return fd;
 }
 
@@ -539,22 +703,28 @@ int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
     return guest_copy_out(process->memory, args[1], &request, sizeof(request));
 }
 
-int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
+int darwin_fd_guest_path(KernelTask *task, int fd, char *path, size_t cap) {
+    if (!task || !task->process || !task->process->files || !path || !cap) return -LINUX_EINVAL;
     KernelFiles *files = task->process->files;
-    GuestFileDescription *desc = guest_fd_acquire(files->table, (int)args[0]);
+    GuestFileDescription *desc = guest_fd_acquire(files->table, fd);
     if (!desc) return -LINUX_EBADF;
     const GuestFdResource *file = guest_file_resource(desc);
-    char path[DARWIN_PATH_MAX];
-    int error = kernel_files_describe_file(files, file, path, sizeof(path));
+    int error = kernel_files_describe_file(files, file, path, cap);
     if (error) {
         uint64_t number = 0;
         struct DarwinOpenedPaths *paths = __atomic_load_n(&kernel_darwin_state(task->process)->opened_paths, __ATOMIC_ACQUIRE);
         if (paths && !file_number(desc, &number) && number) {
-            int64_t got = kernel_ino_path_table_get(&paths->table, number, path, sizeof(path));
+            int64_t got = kernel_ino_path_table_get(&paths->table, number, path, cap);
             if (got > 0) error = 0;
         }
     }
     guest_file_release(desc);
+    return error;
+}
+
+int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]) {
+    char path[DARWIN_PATH_MAX];
+    int error = darwin_fd_guest_path(task, (int)args[0], path, sizeof(path));
     return error ? error : guest_copy_out(memory, args[2], path, strlen(path) + 1);
 }
 
@@ -700,6 +870,7 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
         const char *synthetic_on = "/";
         darwin_aux_volume_override(stat_path, &synthetic_on, &st.dev);
     }
+    darwin_sim_cache_harmonize_ino(stat_path, &st);
     DarwinStat64 result = {
         .dev = (int32_t)st.dev, .ino = st.ino, .mode = (uint16_t)st.mode,
         .nlink = (uint16_t)st.nlink, .uid = st.uid, .gid = st.gid, .rdev = (int32_t)st.rdev,

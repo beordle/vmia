@@ -72,6 +72,7 @@ typedef struct {
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
     unsigned restart_pending, event_manager;
+    uint8_t mach_send_done;
     // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
     int64_t trace_syscall;
     int64_t trace_enter_ns;
@@ -153,6 +154,9 @@ typedef struct {
     uint64_t timer_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t fd_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t suppressed_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint32_t pending_count, timer_count, proc_watch_count, fd_watch_count, suppressed_count;
+    int64_t earliest_timer_ns; // 0 = unknown/dirty, >0 = min active timer deadline, -1 = none
     uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
@@ -208,6 +212,7 @@ enum {
     DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,    // accepts a new connection receive right
     DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,         // host notification center, separate shared memory namespace
     DARWIN_SERVICE_FLAG_IMMOVABLE_SEND = 1u << 4, // host send right cannot be transferred in a message descriptor
+    DARWIN_SERVICE_FLAG_SINK = 1u << 5,           // in-kernel null-sink service (e.g. com.apple.diagnosticd)
 };
 
 typedef struct {
@@ -284,6 +289,8 @@ typedef struct {
     void (*service_connection_cancel)(uint32_t endpoint);
     int (*service_surface)(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint);
     int (*service_memory_entry)(void *view, uint64_t size, int writable, uint32_t *endpoint);
+    void (*scanout_present)(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t bpr);
+    int (*scanout_present_gpu)(const void *pixels_va, uint32_t width, uint32_t height);
 } DarwinHost;
 
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
@@ -314,6 +321,8 @@ typedef struct {
     };
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
     int32_t count;
+    void *semaphore_view;  // cached MAP_SHARED view of KERNEL_OBJECT_BACKED_SEMAPHORE page
+    size_t semaphore_size;
     struct DarwinSemaphoreWait *waiters;
     struct DarwinMachPacket *messages, *last_message;
     struct DarwinMachWait *receivers, *senders;
@@ -502,7 +511,7 @@ typedef struct {
     // Cached 4096-byte guest scratch pages for socket sockaddr/msghdr translation (avoids per-call mmap/munmap).
     uint64_t scratch_pages[4];
     uint32_t scratch_count;
-    unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
+    unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill, mach_bitmap_dirty;
     uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
     uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
     uint16_t object_port_head;  // 1-based head of active surface/memory/fileport/semaphore slots (0 = empty)
@@ -511,6 +520,7 @@ typedef struct {
     uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
+    uint64_t last_proc_watch_seq;
     uint32_t notify_watch_count;
     uint8_t channel_notify_armed, channel_writable_armed;
     struct DarwinKeventWait *kevent_waiters;
@@ -589,6 +599,7 @@ typedef struct {
     uint32_t pkt_pool_count;
     uint16_t port_name_head[2048]; // 1-based head slot per port name hash bucket (0 = empty)
     uint16_t channel_head[256];    // 1-based head slot per channel hash bucket (0 = empty)
+    uint16_t channel_owner_slot[KERNEL_CHANNELS]; // 1-based port slot for channel index when channel_owner != 0
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
@@ -616,6 +627,13 @@ typedef struct {
         char name[128];
         uint64_t launched_ns;
     } xpc_launched[16];
+    struct {
+        char name[64];
+        uint64_t until_ns;
+        uint32_t reply_len;
+        unsigned char reply[256];
+    } neg_lookups[32];
+    uint32_t neg_lookup_next;
     // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
     struct KernelProcess *process; // whose state this is
     DarwinAuditInfo audit; // the guest audit session
