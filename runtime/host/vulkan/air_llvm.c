@@ -816,7 +816,7 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.is_noperspective = 1;
         } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && i + 1 < n) {
             unsigned tlen = 0;
-            const char *tn = g_llvm.md_string ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;
+            const char *tn = ops[i + 1] ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;
             if (tn && ((tlen >= 3 && memcmp(tn, "int", 3) == 0) ||
                        (tlen >= 5 && memcmp(tn, "short", 5) == 0) ||
                        (tlen >= 4 && memcmp(tn, "char", 4) == 0))) {
