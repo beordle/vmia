@@ -6003,6 +6003,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                            stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
                     desc_dirty[VMIA_VK_SET_FRAGMENT] = 0;
                 }
+                VmiaGpuCmdDrawPrimitives dr;
+                memcpy(&dr, p, sizeof(dr));
+                if (pc.v_base_instance != dr.base_instance) {
+                    pc.v_base_instance = dr.base_instance;
+                    pc_dirty = 1;
+                }
                 if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
                     c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                     if (shadow_cache) { shadow_cache->pc = pc; shadow_cache->pc_valid = 1; }
@@ -6018,8 +6024,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT,
                                    1, &mb, 0, NULL, 0, NULL);
                 }
-                VmiaGpuCmdDrawPrimitives dr;
-                memcpy(&dr, p, sizeof(dr));
                 if (cur_pso) {
                     VkPipeline tp = vk_pso_for_state(c, cur_pso, dr.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
                     if (tp && tp != cur_gfx) {
@@ -6090,6 +6094,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                                                stage_smps[VMIA_VK_SET_FRAGMENT], stage_in_atts,
                                                                stage_simgs[VMIA_VK_SET_FRAGMENT], cur_pso ? cur_pso->fs_simg_mask : 0);
                         desc_dirty[VMIA_VK_SET_FRAGMENT] = 0;
+                    }
+                    if (pc.v_base_instance != di.base_instance) {
+                        pc.v_base_instance = di.base_instance;
+                        pc_dirty = 1;
                     }
                     if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
                         c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
@@ -6773,6 +6781,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (db && db->buf && fb.length > 0 && fb.offset + fb.length <= db->length) {
                     uint8_t byte_v = (uint8_t)(fb.value & 0xFFu);
                     if ((fb.offset & 3u) == 0 && (fb.length & 3u) == 0 && c->cmd_fill_buf) {
+                        int dst_gpu_dirty = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dst_gpu_dirty = 1;
+                        for (uint32_t bi = 0; bi < 32u; ++bi) if (cur_cbs[bi] == db) dst_gpu_dirty = 1;
+                        if (!dst_gpu_dirty && (fb.offset > 0 || fb.length < db->length)) {
+                            vk_sync_buffer_host_to_dev(c, db);
+                        }
                         if (!cb) {
                             VkCommandBufferAllocateInfo cbai = {
                                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -6869,10 +6883,19 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (sb && db && bb.size > 0 &&
                     bb.src_offset + bb.size <= sb->length && bb.dst_offset + bb.size <= db->length) {
                     if (!in_rp && sb->buf && db->buf && c->cmd_copy_buf) {
-                        int src_gpu_dirty = 0;
-                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == sb) src_gpu_dirty = 1;
-                        for (uint32_t bi = 0; bi < 32u; ++bi) if (cur_cbs[bi] == sb) src_gpu_dirty = 1;
+                        int src_gpu_dirty = 0, dst_gpu_dirty = 0;
+                        for (uint32_t bi = 0; bi < blit_out_n; ++bi) {
+                            if (blit_out_bufs[bi] == sb) src_gpu_dirty = 1;
+                            if (blit_out_bufs[bi] == db) dst_gpu_dirty = 1;
+                        }
+                        for (uint32_t bi = 0; bi < 32u; ++bi) {
+                            if (cur_cbs[bi] == sb) src_gpu_dirty = 1;
+                            if (cur_cbs[bi] == db) dst_gpu_dirty = 1;
+                        }
                         if (!src_gpu_dirty) vk_sync_buffer_host_to_dev(c, sb);
+                        if (!dst_gpu_dirty && db != sb && (bb.dst_offset > 0 || bb.size < db->length)) {
+                            vk_sync_buffer_host_to_dev(c, db);
+                        }
                         if (!cb) {
                             VkCommandBufferAllocateInfo cbai = {
                                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,

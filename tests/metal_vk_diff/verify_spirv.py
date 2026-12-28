@@ -10,6 +10,7 @@ translator (Route A and/or Route B), checks:
      intentional emitter changes)
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -46,10 +47,10 @@ def resolve_sources_from_manifest(repo_root, wanted_basenames):
 
 def build_tool(repo_root, tmpdir):
     exe = os.path.join(tmpdir, "verify_spirv")
-    cc = os.environ.get("CC", "clang")
+    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
     rt_srcs = resolve_sources_from_manifest(repo_root, ("air_spirv.c", "air_mtlb.c", "air_llvm.c"))
     cmd = [
-        cc, "-O1", "-I" + os.path.join(repo_root, "runtime"),
+        cc, "-O0", "-I" + os.path.join(repo_root, "runtime"),
         os.path.join(repo_root, "tests/metal_vk_diff/verify_spirv.c"),
         *rt_srcs,
         "-o", exe, "-lm",
@@ -60,19 +61,36 @@ def build_tool(repo_root, tmpdir):
     return exe
 
 
-def build_metallib(repo_root, tmpdir):
+def build_metallib(repo_root, tmpdir, save_gz=False):
     air = os.path.join(tmpdir, "shaders.air")
     mtlb = os.path.join(tmpdir, "shaders.metallib")
     src = os.path.join(repo_root, "tests/metal_vk_diff/shaders.metal")
     run(["xcrun", "-sdk", "macosx", "metal", "-c", src, "-o", air])
     run(["xcrun", "-sdk", "macosx", "metallib", air, "-o", mtlb])
+    if save_gz:
+        gz_path = os.path.join(repo_root, "tests/metal_vk_diff/shaders.metallib.gz")
+        with open(mtlb, "rb") as fin, open(gz_path, "wb") as raw_out:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=9, mtime=0) as gz:
+                shutil.copyfileobj(fin, gz)
+        print(f"[metallib] updated {gz_path} ({os.path.getsize(gz_path)} bytes)")
+    return mtlb
+
+
+def load_checked_in_metallib(repo_root, tmpdir):
+    gz_path = os.path.join(repo_root, "tests/metal_vk_diff/shaders.metallib.gz")
+    if not os.path.exists(gz_path):
+        return None
+    mtlb = os.path.join(tmpdir, "shaders.metallib")
+    with gzip.open(gz_path, "rb") as fin, open(mtlb, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
     return mtlb
 
 
 def main():
     ap = argparse.ArgumentParser(description="Verify SPIR-V determinism & spirv-val across metal_vk_diff")
     ap.add_argument("--route", choices=["auto", "a", "b"], default="auto")
-    ap.add_argument("--metallib", help="Prebuilt shaders.metallib (default: compile on macOS via xcrun)")
+    ap.add_argument("--metallib", help="Prebuilt shaders.metallib (default: checked-in shaders.metallib.gz, or xcrun on macOS)")
+    ap.add_argument("--rebuild-metallib", action="store_true", help="Recompile shaders.metal via xcrun and update shaders.metallib.gz")
     ap.add_argument("--golden", default=None, help="Path to golden_hashes.json")
     ap.add_argument("--update", action="store_true", help="Update golden_hashes.json for the tested route")
     ap.add_argument("--require-spirv-val", action="store_true", help="Fail if spirv-val is not on PATH")
@@ -83,7 +101,12 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="vmia_verify_spirv_") as tmpdir:
         exe = build_tool(repo_root, tmpdir)
-        mtlb = args.metallib or build_metallib(repo_root, tmpdir)
+        if args.metallib:
+            mtlb = args.metallib
+        elif args.rebuild_metallib:
+            mtlb = build_metallib(repo_root, tmpdir, save_gz=True)
+        else:
+            mtlb = load_checked_in_metallib(repo_root, tmpdir) or build_metallib(repo_root, tmpdir)
         spv_dir = os.path.join(tmpdir, "spv")
         os.makedirs(spv_dir, exist_ok=True)
 
