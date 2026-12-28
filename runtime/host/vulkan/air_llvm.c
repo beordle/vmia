@@ -1878,7 +1878,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         if (aty && g_llvm.type_kind(aty) == LLVM_TK_ARRAY) {
                             unsigned alen = g_llvm.array_len(aty);
                             LLVMTypeRef ety = g_llvm.elem_type(aty);
-                            if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT) {
+                            if (ety && (g_llvm.type_kind(ety) == LLVM_TK_STRUCT || g_llvm.type_kind(ety) == LLVM_TK_ARRAY)) {
                                 uint32_t sz = 0, al = 4;
                                 llvm_type_size_align(aty, &sz, &al, 0);
                                 uint32_t nwords = (sz + 3u) >> 2;
