@@ -30,6 +30,7 @@
   - 纯标量 syscall（`getpid`、`close`、`lseek`、`exit_group`、`clone` 等）**同步 0 字节**；
   - `write`/`read`/`openat`/`pipe2`/`uname`/`clock_gettime`/`wait4`/`fstat`/`getdents64` 等仅拷贝实际触碰的指针区间；
   - 当 guest 通过 `memory.grow`（如 `malloc`）扩容内存时，在进入 `core/` 前自动扩展 `WasmSpace` 映射。
+- 嵌入方从 `vmia.mjs` 的 `programMemory`（`{bytes, limit}`）读到正在运行的 guest 自己的内存：内核的内存（`onMemory`）里没有它。共享内存的 `limit` 是链接时的 `--max-memory`，其余是 4 GiB（模块自己的上限从外面读不到）。guest 一直占着线程时定时器不会触发，所以要在 `stdout`、`stderr` 之类的回调里读。
 
 ### 2.4 `vmia.meta` 特征码与零 AST 流式插桩（`runtime/embed/js/wasm_stream_instrument.mjs`）
 
