@@ -1945,6 +1945,14 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                                 ai->subop = (uint8_t)alen;
                                 ai->type_idx = lower_add_type(&lc, ety);
                             }
+                        } else if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_STRUCT) {
+                            uint32_t sz = 0, al = 4;
+                            llvm_type_size_align(uaty, &sz, &al, 0);
+                            uint32_t nwords = (sz + 3u) >> 2;
+                            if (nwords >= 2u && nwords <= 255u) {
+                                ai->subop = (uint8_t)nwords;
+                                ai->type_idx = UINT32_MAX; // flat f32 word array
+                            }
                         }
                     }
                     break;
@@ -2107,7 +2115,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         LLVMValueRef callee = g_llvm.get_called_val(ins);
                         ai->callee_func_idx = lower_find_fn(&lc, callee);
                         unsigned na = g_llvm.get_num_arg_ops(ins);
-                        if (na > 8) na = 8;
+                        if (na > 12) na = 12;
                         for (unsigned k = 0; k < na; ++k) {
                             ai->ops[k] = lower_resolve_op(&lc, g_llvm.get_operand(ins, k));
                         }

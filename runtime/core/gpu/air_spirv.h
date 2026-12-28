@@ -104,7 +104,7 @@ typedef struct {
     uint32_t bb_idx;
     uint32_t ssa_id;          // exact LLVM SSA value ID (UINT32_MAX for void instructions)
     uint32_t callee_func_idx; // for AIR_OP_CALL (index into mod->funcs, UINT32_MAX if indirect)
-    uint32_t ops[8];
+    uint32_t ops[12];
     uint32_t op_count;
     uint32_t gep_const_bytes; // for AIR_OP_GEP (subop=1): constant byte offset folded from struct/const indices
     uint32_t gep_strides[7];  // for AIR_OP_GEP (subop=1): byte stride for each dynamic index ops[1..7] (0 if folded)
