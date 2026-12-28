@@ -1596,6 +1596,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             (vetk == LLVM_TK_FLOAT || vetk == LLVM_TK_HALF || vetk == LLVM_TK_DOUBLE ||
                              vetk == LLVM_TK_BFLOAT || vetk == LLVM_TK_INT)) {
                             comps = (uint8_t)vn;
+                            if (vetk == LLVM_TK_INT) is_int = 1;
                         }
                     }
                     if (alen >= 1u && alen <= 256u && comps >= 1u) {
