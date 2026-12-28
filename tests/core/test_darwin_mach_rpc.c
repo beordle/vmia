@@ -101,6 +101,34 @@ static uint64_t region_at(uint64_t address) {
     return start;
 }
 
+static void check_port_get_refs(void) {
+    // MACH_PORT_NULL (0) and MACH_PORT_DEAD (UINT32_MAX) return KERN_SUCCESS + refs=0.
+    clear();
+    message.words[8] = 0; // MACH_PORT_NULL
+    message.words[9] = 0; // MACH_PORT_RIGHT_SEND
+    CHECK_EQ(rpc(DARWIN_TASK_SELF, 3207, 16), 0);
+    CHECK_EQ(message.header.id, 3307);
+    CHECK_EQ(message.status.result, 0);
+    CHECK_EQ(message.words[9], 0u);
+
+    clear();
+    message.words[8] = UINT32_MAX; // MACH_PORT_DEAD
+    message.words[9] = 0;          // MACH_PORT_RIGHT_SEND
+    CHECK_EQ(rpc(DARWIN_TASK_SELF, 3207, 16), 0);
+    CHECK_EQ(message.header.id, 3307);
+    CHECK_EQ(message.status.result, 0);
+    CHECK_EQ(message.words[9], 0u);
+
+    // Well-known system port DARWIN_TASK_SELF reports positive send refs.
+    clear();
+    message.words[8] = DARWIN_TASK_SELF;
+    message.words[9] = 0; // MACH_PORT_RIGHT_SEND
+    CHECK_EQ(rpc(DARWIN_TASK_SELF, 3207, 16), 0);
+    CHECK_EQ(message.header.id, 3307);
+    CHECK_EQ(message.status.result, 0);
+    CHECK(message.words[9] >= 1u);
+}
+
 static void check_access_modes(void) {
     // Only the read, write, execute and extended bits are modes.
     const uint64_t args[8] = {(uintptr_t)&message, UINT64_C(1) << 25};
@@ -132,6 +160,7 @@ int main(void) {
     check_exception_ports(DARWIN_THREAD_SELF, 3613);
     check_thread_policy();
     check_thread_suspend(&task);
+    check_port_get_refs();
     CHECK_EQ(region_at(0x10000), 0x20000); // not the kernel's own
     CHECK_EQ(region_at(0x21000), (uintptr_t)&message);
     CHECK_EQ(region_at((uintptr_t)&message), (uintptr_t)&message);

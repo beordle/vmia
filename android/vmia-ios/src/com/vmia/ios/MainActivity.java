@@ -386,6 +386,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "CFFIXED_USER_HOME=/var/mobile",
                 "OS_ACTIVITY_MODE=disable",
                 "OS_ACTIVITY_DT_MODE=0",
+                "GIGACAGE_ENABLED=0",
             };
             for (String e : envs) {
                 cmd.add("-e");
