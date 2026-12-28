@@ -1227,6 +1227,7 @@ tasks:
       - 'runtime/embed/js/kernel_stubs.mjs'
       - 'runtime/embed/js/shared_futex.mjs'
       - 'runtime/embed/js/swap.mjs'
+      - 'runtime/embed/js/swap_file.mjs'
       - 'runtime/core/fs/swap_*'
       - 'runtime/host/wasm/swap.*'
       - 'runtime/guest/wasm32/musl-arch/**/*'
