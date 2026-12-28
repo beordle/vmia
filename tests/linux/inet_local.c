@@ -15,6 +15,8 @@
 //                          options; partial writes; O_ASYNC; TIME_WAIT; MSG_TRUNC and SO_RCVLOWAT;
 //                          UDP: datagram boundaries, MSG_TRUNC, connected and disconnected
 //                          sockets, ECONNREFUSED, SO_RCVBUF drops, wildcards, processes, broadcast
+//   inet_local all native  the same, on the host's own kernel: what that kernel may refuse for
+//                          want of room (test_time_wait) is said, not a failure
 //   inet_local only TEST   one of them (the names in `tests`)
 //   inet_local bulk MB     MB mebibytes through one connection between two processes; prints
 //                          the time (for the throughput measurement, refactor/38-loopback.md)
@@ -48,6 +50,7 @@
 #include <unistd.h>
 
 static int failures;
+static int native; // on the host's own kernel, whose limits other programs use up too
 static const char *who = ""; // "child ": a forked child's CHECK says so
 
 #define CHECK(condition)                                                                           \
@@ -1049,6 +1052,22 @@ static int tcp_state(int fd) {
     return info.tcpi_state;
 }
 
+// Whether the kernel has a connection of local port `port` in TIME_WAIT (/proc/net/tcp).
+static int in_time_wait(int port) {
+    FILE *file = fopen(ipv6 ? "/proc/net/tcp6" : "/proc/net/tcp", "re");
+    CHECK(file != NULL);
+    if (!file) return 1;
+    char line[512];
+    int found = 0;
+    while (!found && fgets(line, sizeof(line), file)) {
+        unsigned local, state;
+        found = sscanf(line, " %*u: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x", &local, &state) == 2 &&
+                local == (unsigned)port && state == TCP_TIME_WAIT;
+    }
+    fclose(file);
+    return found;
+}
+
 static void test_time_wait(void) {
     int one = 1, server_port, client_port;
     int server_holder = hold_port(SOCK_STREAM, elsewhere(), &server_port);
@@ -1066,7 +1085,12 @@ static void test_time_wait(void) {
     wait_for(accepted, POLLRDHUP);
     close(accepted);
     int again = tcp();
-    CHECK(bind(again, (struct sockaddr *)&name.storage, name.length) == -1 && errno == EADDRINUSE);
+    int refused = bind(again, (struct sockaddr *)&name.storage, name.length) == -1 && errno == EADDRINUSE;
+    // Linux keeps at most net.ipv4.tcp_max_tw_buckets connections in TIME_WAIT, every program's
+    // together, and closes the next at once: then there is none here to hold the port.
+    if (!refused && native && !in_time_wait(client_port))
+        printf("%s time-wait: skipped its EADDRINUSE: this host kept no TIME_WAIT\n", ipv6 ? "tcp6" : "tcp");
+    else CHECK(refused);
     close(again);
     again = tcp();
     CHECK(setsockopt(again, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
@@ -1547,6 +1571,7 @@ static int pingpong(unsigned rounds) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    native = argc > 2 && !strcmp(argv[1], "all") && !strcmp(argv[2], "native");
     if (argc > 1 && !strcmp(argv[1], "all")) return all(NULL);
     if (argc > 2 && !strcmp(argv[1], "only")) return all(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "bulk")) return bulk((size_t)strtoul(argv[2], NULL, 10));
