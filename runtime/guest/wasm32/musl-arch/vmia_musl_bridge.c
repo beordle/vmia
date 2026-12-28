@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <setjmp.h>
 #include "ksigaction.h"
+#include "vmia_page_pool.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -282,63 +283,14 @@ static long vmia_sys_brk(uintptr_t req) {
     return r;
 }
 
-/* Recycled munmap regions + 4MB slab bump pool to avoid per-allocation Wasm memory.grow()
- * (each SharedArrayBuffer memory.grow triggers OS mprotect + cross-core TLB shootdown). */
-typedef struct {
-    uintptr_t addr;
-    size_t    size;
-} vmia_mmap_free_t;
+static vmia_pool_t g_pages;
 
-#define VMIA_MMAP_FREE_CAP 256
-static vmia_mmap_free_t g_mmap_free[VMIA_MMAP_FREE_CAP];
-static size_t           g_mmap_free_count = 0;
-static uintptr_t        g_mmap_slab_cur = 0;
-static uintptr_t        g_mmap_slab_end = 0;
-
-static void *vmia_mmap_alloc_locked(size_t need, int *out_need_zero) {
-    /* 1. Reuse a recycled munmap region (first-fit, split remainder if >= 4KB). */
-    for (size_t i = 0; i < g_mmap_free_count; ++i) {
-        if (g_mmap_free[i].size >= need) {
-            uintptr_t base = g_mmap_free[i].addr;
-            if (g_mmap_free[i].size == need) {
-                g_mmap_free[i] = g_mmap_free[--g_mmap_free_count];
-            } else {
-                g_mmap_free[i].addr += need;
-                g_mmap_free[i].size -= need;
-            }
-            *out_need_zero = 1;
-            return (void *)base;
-        }
-    }
-    /* 2. Bump-allocate from the current fresh (already zeroed) 4MB slab. */
-    if (g_mmap_slab_end - g_mmap_slab_cur >= need) {
-        uintptr_t base = g_mmap_slab_cur;
-        g_mmap_slab_cur += need;
-        *out_need_zero = 0;
-        return (void *)base;
-    }
-    /* 3. Grow linear memory in >= 4MB (64-page) slabs to amortize memory.grow(). */
-    size_t pages = (need + 65535u) >> 16;
-    size_t slab_pages = pages < 64u ? 64u : pages;
-    long prev = __builtin_wasm_memory_grow(0, slab_pages);
-    if (prev < 0 && slab_pages > pages) {
-        slab_pages = pages;
-        prev = __builtin_wasm_memory_grow(0, slab_pages);
-    }
-    if (prev < 0) return NULL;
-    uintptr_t base = (uintptr_t)prev << 16;
-    size_t got_bytes = slab_pages << 16;
-    /* Park leftover bytes of old slab into freelist if any, then switch to new slab. */
-    size_t old_rem = g_mmap_slab_end - g_mmap_slab_cur;
-    if (old_rem >= 4096u && g_mmap_free_count < VMIA_MMAP_FREE_CAP) {
-        g_mmap_free[g_mmap_free_count].addr = g_mmap_slab_cur;
-        g_mmap_free[g_mmap_free_count].size = old_rem;
-        g_mmap_free_count++;
-    }
-    g_mmap_slab_cur = base + need;
-    g_mmap_slab_end = base + got_bytes;
-    *out_need_zero = 0;
-    return (void *)base;
+static uintptr_t vmia_pool_grow(size_t bytes, size_t *got) {
+    size_t pages = (bytes + 65535u) >> 16;
+    long prev = __builtin_wasm_memory_grow(0, pages);
+    if (prev < 0) return 0;
+    *got = pages << 16;
+    return (uintptr_t)prev << 16;
 }
 
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
@@ -349,7 +301,7 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
     size_t need = (length + 4095u) & ~(size_t)4095u;
     int need_zero = 0;
     vmia_mm_lock();
-    void *buf = vmia_mmap_alloc_locked(need, &need_zero);
+    void *buf = (void *)vmia_pool_alloc(&g_pages, need, &need_zero);
     vmia_mm_unlock();
     if (!buf) return -ENOMEM;
     if (flags & MAP_ANONYMOUS) {
@@ -363,7 +315,12 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
     while (got < length) {
         int64_t n = vmia_syscall(VNR_PREAD64, fd, (int64_t)(uintptr_t)((unsigned char *)buf + got),
                                  (int64_t)(length - got), offset + (int64_t)got, 0, 0);
-        if (n < 0) return (long)n;
+        if (n < 0) {
+            vmia_mm_lock();
+            vmia_pool_free(&g_pages, (uintptr_t)buf, need);
+            vmia_mm_unlock();
+            return (long)n;
+        }
         if (n == 0) break;
         got += (size_t)n;
     }
@@ -408,25 +365,7 @@ static long vmia_sys_munmap(void *addr, size_t length) {
     size_t sz = (length + 4095u) & ~(size_t)4095u;
     uintptr_t a = (uintptr_t)addr;
     vmia_mm_lock();
-    /* Coalesce with adjacent freed regions when possible. */
-    for (size_t i = 0; i < g_mmap_free_count; ++i) {
-        if (g_mmap_free[i].addr + g_mmap_free[i].size == a) {
-            g_mmap_free[i].size += sz;
-            vmia_mm_unlock();
-            return 0;
-        }
-        if (a + sz == g_mmap_free[i].addr) {
-            g_mmap_free[i].addr = a;
-            g_mmap_free[i].size += sz;
-            vmia_mm_unlock();
-            return 0;
-        }
-    }
-    if (g_mmap_free_count < VMIA_MMAP_FREE_CAP) {
-        g_mmap_free[g_mmap_free_count].addr = a;
-        g_mmap_free[g_mmap_free_count].size = sz;
-        g_mmap_free_count++;
-    }
+    vmia_pool_free(&g_pages, a, sz);
     vmia_mm_unlock();
     return 0;
 }
