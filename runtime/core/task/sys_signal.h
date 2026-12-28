@@ -168,6 +168,9 @@ int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model);
 // thread's KERNEL_EXIT_* were clear, core/task/observe.h): no delivery happened and nothing parks
 // it, so the host skips what follows a delivery (kernel_vfork_killed, kernel_signal_park); 1 otherwise.
 int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
+// Writes what a system call of `task` returned into `regs`, as its program's system has it: a Linux
+// program's by its ABI (GuestAbi.syscall_return), another's by its personality.
+void kernel_syscall_return(KernelTask *task, GuestContext *regs, int64_t result);
 // Whether the kernel delivers the signals of `process` (it has an ABI and a host that carries out
 // default actions): what a call's way out needs to do anything but return its value.
 int kernel_signal_delivers(const KernelProcess *process);

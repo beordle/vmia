@@ -407,6 +407,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- macOS programs on Linux hosts: a system call that a signal handler runs at the end of returns to the program
+  as it does without one. A failed call looked successful (a write to a closed pipe returned -32), a
+  successful one could look failed, and an interrupted one could hang. `SA_RESTART` starts again the calls
+  it does on macOS.
 - macOS programs: one `ulock_wake` wakes one waiter, whether or not it waits with a timeout; on Linux
   hosts `ulock_wait` and `ulock_wake` report an error as macOS does (errno with the carry flag) unless
   the caller asked for the other form.
