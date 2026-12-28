@@ -1875,12 +1875,18 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             LLVMTypeRef pty = g_llvm.type_of(ins);
                             if (pty && g_llvm.type_kind(pty) == LLVM_TK_PTR) aty = g_llvm.elem_type(pty);
                         }
-                        if (aty && g_llvm.type_kind(aty) == LLVM_TK_ARRAY) {
-                            unsigned alen = g_llvm.array_len(aty);
-                            LLVMTypeRef ety = g_llvm.elem_type(aty);
+                        LLVMTypeRef uaty = aty;
+                        if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_STRUCT && g_llvm.count_struct_elems &&
+                            g_llvm.struct_elem_at && g_llvm.count_struct_elems(uaty) == 1u) {
+                            LLVMTypeRef f0 = g_llvm.struct_elem_at(uaty, 0);
+                            if (f0 && g_llvm.type_kind(f0) == LLVM_TK_ARRAY) uaty = f0;
+                        }
+                        if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_ARRAY) {
+                            unsigned alen = g_llvm.array_len(uaty);
+                            LLVMTypeRef ety = g_llvm.elem_type(uaty);
                             if (ety && (g_llvm.type_kind(ety) == LLVM_TK_STRUCT || g_llvm.type_kind(ety) == LLVM_TK_ARRAY)) {
                                 uint32_t sz = 0, al = 4;
-                                llvm_type_size_align(aty, &sz, &al, 0);
+                                llvm_type_size_align(uaty, &sz, &al, 0);
                                 uint32_t nwords = (sz + 3u) >> 2;
                                 if (nwords >= 2u && nwords <= 255u) {
                                     ai->subop = (uint8_t)nwords;
