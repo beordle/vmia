@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 
 static _Atomic int64_t offset;
+static _Atomic int64_t cntvct_offset;
 static _Atomic int64_t prior_suspend;
 
 void kernel_clock_start(int64_t monotonic, int64_t boottime) {
@@ -129,8 +130,29 @@ int64_t kernel_clock_offset_ns(void) { return atomic_load_explicit(&offset, memo
 
 void kernel_clock_set_offset_ns(int64_t value) { atomic_store_explicit(&offset, value, memory_order_relaxed); }
 
+uint64_t kernel_clock_host_cntvct(void) {
+#if defined(__aarch64__)
+    uint64_t v = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
+
+int64_t kernel_clock_cntvct_offset(void) { return atomic_load_explicit(&cntvct_offset, memory_order_relaxed); }
+
+void kernel_clock_set_cntvct_offset(int64_t value) { atomic_store_explicit(&cntvct_offset, value, memory_order_relaxed); }
+
+uint64_t kernel_clock_cntvct(void) {
+    uint64_t host = kernel_clock_host_cntvct();
+    return host ? host + (uint64_t)kernel_clock_cntvct_offset() : 0;
+}
+
 void kernel_clock_join(KernelClockShare *share) {
     if (kernel_clock_published(share)) kernel_clock_set_offset_ns(atomic_load(&share->offset));
+    if (share && atomic_load(&share->cntvct_state) == 2)
+        kernel_clock_set_cntvct_offset(atomic_load(&share->cntvct_offset));
 }
 
 int kernel_clock_published(KernelClockShare *share) { return share && atomic_load(&share->state) == 2; }
@@ -152,6 +174,26 @@ void kernel_clock_restore(KernelClockShare *share, int64_t guest_ns) {
         }
     }
     kernel_clock_set_offset_ns(offset);
+}
+
+void kernel_clock_restore_cntvct(KernelClockShare *share, uint64_t saved_cntvct) {
+    uint64_t host = kernel_clock_host_cntvct();
+    if (!host || !saved_cntvct) return;
+    int64_t off = (int64_t)(saved_cntvct - host);
+    if (share) {
+        uint32_t none = 0;
+        if (atomic_compare_exchange_strong(&share->cntvct_state, &none, 1)) {
+            atomic_store(&share->cntvct_offset, off);
+            atomic_store(&share->cntvct_state, 2);
+        } else {
+            while (atomic_load(&share->cntvct_state) != 2) host_thread_yield();
+            int64_t seen = atomic_load(&share->cntvct_offset);
+            while (seen < off && !atomic_compare_exchange_weak(&share->cntvct_offset, &seen, off)) {
+            }
+            if (seen > off) off = seen;
+        }
+    }
+    kernel_clock_set_cntvct_offset(off);
 }
 
 int kernel_clock_is_monotonic(uint32_t clock) {

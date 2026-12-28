@@ -49,6 +49,7 @@ typedef struct {
     uint32_t width, height, line_length;
     uint32_t mount;     // the tmpfs store mount of its pixels (kernel_tmpfs_segment_create)
     uint64_t ino, identity;
+    _Atomic uint32_t fb_opened; // non-zero once any guest process opens /dev/fb0
 
     // The touchscreen: its axes' current values, the slots' (ABS_MT_*) and the keys'.
     int32_t slot;                         // ABS_MT_SLOT's value
@@ -69,6 +70,7 @@ typedef struct {
 int kernel_screen_create(struct Instance *instance, uint32_t width, uint32_t height);
 // Whether the instance has a screen, and its size.
 bool kernel_screen_present(struct Instance *instance, uint32_t *width, uint32_t *height);
+bool kernel_screen_fb_opened(struct Instance *instance);
 // The host memory object of the framebuffer's pixels in this process (core/host_memory.h), for a
 // display to read them through a view: *handle, the size of a view (*size), the bytes of a row
 // (*line_length). Like a firmware framebuffer's, nothing says when the guest wrote them: a display

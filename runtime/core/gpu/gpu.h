@@ -812,6 +812,15 @@ typedef struct {
     uint32_t flags;
     uint64_t size;
     void *backend_obj;
+    // Snapshot replay metadata (freed on DESTROY_OBJECT / context_destroy).
+    uint64_t param0;
+    uint64_t param1;
+    uint64_t param2;
+    void *desc_data;
+    uint32_t desc_size;
+    void *pixel_data;
+    uint32_t pixel_size;
+    uint32_t pixel_bpr;
 } KernelGpuObject;
 
 typedef struct KernelGpuContext KernelGpuContext;
@@ -866,6 +875,7 @@ struct KernelGpuContext {
     uint64_t last_submitted_fence;
     uint64_t completed_fence;
     KernelGpuTraceRing *trace;
+    uint8_t restored_pending;
 };
 
 // Callbacks provided by the ABI layer for guest VA translation and zero-copy shared fd mapping.
@@ -895,5 +905,12 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
 
 // Portable software KernelGpuBackend (core/gpu/gpu_soft.c): pure standard C, zero host OS deps.
 extern const KernelGpuBackend kernel_gpu_soft_backend;
+
+struct SnapshotWriter;
+struct SnapshotReader;
+void kernel_gpu_snapshot_save(KernelGpuContext *ctx, struct SnapshotWriter *out);
+int kernel_gpu_snapshot_restore(KernelGpuContext *ctx, struct SnapshotReader *in);
+int kernel_gpu_ensure_restored(KernelGpuContext *ctx, const KernelGpuBackend *backend,
+                               const KernelGpuResolveOps *resolve);
 
 #endif

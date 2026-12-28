@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define SHADOW_CACHE_MAGIC UINT64_C(0x3143545861696d76) // "vmiaXTC1"
-enum { SHADOW_CACHE_FORMAT = 2 }; // 2: the index's fingerprints are ShadowShareFingerprint
+enum { SHADOW_CACHE_FORMAT = 3 }; // 3: page-aligned bank code runs for lazy file-backed mmap
 // A file is written again once the index has at least this many entries more than it held, and at
 // least a sixteenth more.
 enum { SHADOW_CACHE_GROWTH = 64 };
@@ -45,6 +45,10 @@ typedef struct {
     // Non-zero when every translation in the banks is position-independent with respect to `base`
     // (AArch64): the file stores header.base = 0 and loads at any bank base address.
     int position_independent;
+    // Optional: lazily maps `size` page-aligned bytes of bank `bank_index`'s code directly from the
+    // cache file at `file_offset` (and advances the reader past them). Returns 0 if mapped, 1 to
+    // fall back to `read`, or -1 on error.
+    int (*map_bank)(void *context, size_t bank_index, uint64_t file_offset, size_t size);
 } ShadowCacheBanks;
 
 // The file's header.

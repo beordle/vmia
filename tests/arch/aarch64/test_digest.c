@@ -99,11 +99,11 @@ static Kind kinds[] = {
     {"immutable", 1, 0, 0, 0, 0x450c2f471bfd6886u, AARCH64_WINDOW_NONE},
     {"mutable", 0, 0, 0, 0, 0x5cc39f7fc734e413u, AARCH64_WINDOW_NONE},
     {"low-window", 1, 1, 0, 0, 0xd8b0899a659779dcu, AARCH64_WINDOW_NONE},
-    {"emulated-lse", 1, 0, 0, 1, 0x610521b9f47ab7f3u, AARCH64_WINDOW_NONE},
+    {"emulated-lse", 1, 0, 0, 1, 0xce5559b1a2442e12u, AARCH64_WINDOW_NONE},
     {"ahead-of-time", 1, 0, 1, 0, 0x3aff1a1236d116aeu, AARCH64_WINDOW_NONE},
     {"window", 1, 0, 0, 0, 0x1331a927167f6ba9u, AARCH64_WINDOW_LINEAR},
-    {"window-4g", 0, 0, 0, 1, 0xa6a06398a057db20u, AARCH64_WINDOW_LINEAR_4G},
-    {"window-chunked", 1, 0, 0, 1, 0x2bfd29565115d2b6u, AARCH64_WINDOW_CHUNKED},
+    {"window-4g", 0, 0, 0, 1, 0x94c71865e326dfa2u, AARCH64_WINDOW_LINEAR_4G},
+    {"window-chunked", 1, 0, 0, 1, 0x8b407b05ce97dad2u, AARCH64_WINDOW_CHUNKED},
 };
 
 static uint32_t source[FN_CODE_WORDS];

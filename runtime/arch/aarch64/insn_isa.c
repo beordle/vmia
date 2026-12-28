@@ -133,7 +133,8 @@ static GuestIsaRequirement load_store(uint32_t insn) {
     if ((insn & 0x3f200c00u) == 0x38200000u) { // atomic memory operations
         unsigned o3 = bits(insn, 15, 1), opc = bits(insn, 12, 3);
         if (!o3 || opc == 0) return lse(); // LDADD ... LDUMIN, SWP
-        if (opc == 4 && (insn & 0x00ff0000u) == 0x00bf0000u) return need(GUEST_A64_LRCPC); // LDAPR
+        if (opc == 4 && (insn & 0x00ff0000u) == 0x00bf0000u)
+            return (GuestIsaRequirement){.feature = GUEST_A64_LRCPC, .encoding = NONE, .op = AARCH64_ISA_OP_LDAPR}; // LDAPR
         return need(UNRECORDED); // ST64B and the like (LS64)
     }
     if ((insn & 0xff200c00u) == 0x19200000u) return need(GUEST_A64_LSE128);    // LDCLRP, LDSETP, SWPP
@@ -249,8 +250,6 @@ static GuestIsaRequirement advanced_simd(uint32_t insn) {
 }
 
 GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
-    GuestIsaRequirement r;
-    if (crypto(insn, &r)) return r;
     unsigned op0 = bits(insn, 25, 4);
     switch (op0) {
     case 0x0: return need(bits(insn, 31, 1) ? GUEST_A64_SME : UNRECORDED); // SME; UDF
@@ -259,7 +258,11 @@ GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
     case 0x8: case 0x9: return data_immediate(insn);
     case 0xa: case 0xb: return branch_system(insn);
     case 0x5: case 0xd: return data_register(insn);
-    case 0x7: case 0xf: return bits(insn, 28, 1) && !bits(insn, 30, 1) ? scalar_fp(insn) : advanced_simd(insn);
+    case 0x7: case 0xf: {
+        GuestIsaRequirement r;
+        if (crypto(insn, &r)) return r;
+        return bits(insn, 28, 1) && !bits(insn, 30, 1) ? scalar_fp(insn) : advanced_simd(insn);
+    }
     default: return load_store(insn); // x1x0
     }
 }
@@ -269,7 +272,7 @@ GuestIsaRequirement aarch64_isa_requirement(uint32_t insn) {
 #define HWCAP(feature) [GUEST_CPU_AARCH64_HWCAP] = WORD_BIT(feature)
 const GuestIsaTranslator aarch64_isa_translator = {
     .machine = GUEST_AARCH64,
-    .emulated = {HWCAP(GUEST_A64_ATOMICS)},
+    .emulated = {[GUEST_CPU_AARCH64_HWCAP] = WORD_BIT(GUEST_A64_ATOMICS) | WORD_BIT(GUEST_A64_LRCPC)},
     .carried =
         {
             [GUEST_CPU_AARCH64_HWCAP] =

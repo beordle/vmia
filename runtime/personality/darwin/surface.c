@@ -6,6 +6,8 @@
 #include "core/mm/mm.h"
 #include "personality/darwin/state.h"
 #include "personality/darwin/shared.h"
+#include "core/snapshot/format.h"
+#include "core/snapshot/session_coord.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -20,6 +22,7 @@ typedef struct DarwinSurface {
     uint32_t users, pending_unmaps;
     uint32_t last_presented_seed;
     uint32_t host_id;
+    uint32_t guest_id; // preserved guest IOSurfaceID across snapshot restore when object index changes
     void *host_ref;
     int (*copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height, uint32_t dst_stride);
     void (*release_host)(void *host_ref);
@@ -31,7 +34,7 @@ typedef struct {
 } DarwinSurfaceMeta;
 
 static uint32_t surface_id(const DarwinSurface *surface) {
-    return surface->host_id ? surface->host_id : surface->object.index;
+    return surface->host_id ? surface->host_id : surface->guest_id ? surface->guest_id : surface->object.index;
 }
 
 enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128, SURFACE_CASTING_OFFSET = 0x2c };
@@ -316,8 +319,8 @@ static DarwinSurfaceLayout scanout_layout_for(const Instance *instance, uint64_t
     };
 }
 
-static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, const DarwinSurfaceLayout *source_layout,
-                                   KernelObjectId *copy) {
+static uint32_t copy_frame_backing(KernelTask *task, const DarwinHost *darwin, KernelObjectId source,
+                                   const DarwinSurfaceLayout *source_layout, KernelObjectId *copy) {
     Instance *instance = task->process->instance;
     uint64_t page = task->process->memory->page_size;
     DarwinSurfaceLayout layout = scanout_layout_for(instance, page);
@@ -333,6 +336,8 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
         status = create_surface_backing(instance, page, &layout, 0, view + 2 * page, source_layout->bytes_per_row,
                                         &backing);
         if (!status) {
+            if (darwin && darwin->scanout_present)
+                darwin->scanout_present(view + 2 * page, layout.width, layout.height, source_layout->bytes_per_row);
             *copy = backing.object;
             host_memory_close(backing.handle);
         }
@@ -353,7 +358,7 @@ int kernel_darwin_surface_layout(KernelTask *task, uint32_t id, DarwinSurfaceLay
     return -LINUX_ENOENT;
 }
 
-uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
+uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwin, uint32_t id) {
     Instance *instance = task->process->instance;
     if (!instance || !kernel_darwin_shared(instance) || !instance->objects || !instance->processes ||
         !instance->fetch_handle || !instance->hold_handle || !instance->release_handle) return DARWIN_IO_RETURN_UNSUPPORTED;
@@ -371,6 +376,18 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
         return DARWIN_IO_RETURN_UNSUPPORTED;
     if (surface->write_locks) return DARWIN_IO_RETURN_BUSY;
 
+    // Pure-GPU zero-copy scanout fast path (e.g. Android Vulkan AHardwareBuffer):
+    // bypasses copy_frame_backing and all CPU pixel copies when active.
+    if (darwin && darwin->scanout_present_gpu && !surface->host_ref && surface->mapping) {
+        uint64_t page = task->process->memory->page_size;
+        if (surface->length >= 2 * page + display.size) {
+            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + 2 * page);
+            if (pixels_va && darwin->scanout_present_gpu(pixels_va, display.width, display.height)) {
+                return 0;
+            }
+        }
+    }
+
     KernelObjectId next;
     uint32_t status;
     if (surface->host_ref && surface->copy_host_pixels) {
@@ -383,6 +400,8 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
             if (!view || surface->copy_host_pixels(surface->host_ref, view + 2 * page,
                                                    display.width, display.height, display.bytes_per_row))
                 status = DARWIN_IO_RETURN_VM_ERROR;
+            if (!status && view && darwin && darwin->scanout_present)
+                darwin->scanout_present(view + 2 * page, display.width, display.height, display.bytes_per_row);
             if (view) host_memory_unmap(view, total);
             host_memory_close(backing.handle);
             if (!status) next = backing.object;
@@ -392,7 +411,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
             }
         }
     } else {
-        status = copy_frame_backing(task, surface->object, layout, &next);
+        status = copy_frame_backing(task, darwin, surface->object, layout, &next);
     }
     if (status) return status;
     int error = kernel_object_inflight_take(instance->objects, next);
@@ -452,7 +471,7 @@ uint32_t kernel_darwin_scanout_copy(KernelTask *task, KernelObjectId *copy) {
     if (status) return status;
 
     DarwinSurfaceLayout layout = scanout_layout_for(instance, task->process->memory->page_size);
-    status = copy_frame_backing(task, source, &layout, copy);
+    status = copy_frame_backing(task, NULL, source, &layout, copy);
     kernel_object_receipt_drop(instance->objects, source);
     kernel_instance_reap_backings(instance);
     return status;
@@ -684,4 +703,80 @@ void kernel_darwin_surface_forget(DarwinAbiState *state, int release) {
         if (release) kernel_object_receipt_drop(state->memory_instance->objects, surface->object);
         free(surface);
     }
+}
+
+void kernel_darwin_surfaces_snapshot_save(SnapshotWriter *out, const DarwinAbiState *state) {
+    if (!out || !state) return;
+    uint32_t count = 0;
+    for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
+        if (!s->host_id && s->users) ++count;
+    }
+    snapshot_put_u32(out, count);
+    for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
+        if (s->host_id || !s->users) continue;
+        snapshot_put_u32(out, s->object.index);
+        snapshot_put_u32(out, s->object.generation);
+        snapshot_put_u32(out, surface_id(s));
+        snapshot_put_u64(out, s->mapping);
+        snapshot_put_u64(out, s->length);
+        snapshot_put_u32(out, s->connection);
+        snapshot_put_u32(out, s->read_locks);
+        snapshot_put_u32(out, s->write_locks);
+        snapshot_put_u32(out, s->users);
+        snapshot_put_u32(out, s->pending_unmaps);
+        snapshot_put_u32(out, s->last_presented_seed);
+        snapshot_put_bytes(out, &s->layout, sizeof(s->layout));
+    }
+}
+
+int kernel_darwin_surfaces_snapshot_restore(SnapshotReader *in, KernelProcess *process) {
+    if (!in || !process) return 0;
+    DarwinAbiState *state = kernel_darwin_state(process);
+    if (!state) return 0;
+    uint32_t count = snapshot_get_u32(in);
+    if (in->error || count > 4096) return -LINUX_EINVAL;
+    Instance *inst = process->instance;
+    if (count && !state->memory_instance) state->memory_instance = inst;
+    DarwinSurface **tail = &state->surfaces;
+    while (*tail) tail = &(*tail)->next;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t old_idx = snapshot_get_u32(in);
+        uint32_t old_gen = snapshot_get_u32(in);
+        uint32_t saved_id = snapshot_get_u32(in);
+        uint64_t mapping = snapshot_get_u64(in);
+        uint64_t length = snapshot_get_u64(in);
+        uint32_t connection = snapshot_get_u32(in);
+        uint32_t read_locks = snapshot_get_u32(in);
+        uint32_t write_locks = snapshot_get_u32(in);
+        uint32_t users = snapshot_get_u32(in);
+        uint32_t pending_unmaps = snapshot_get_u32(in);
+        uint32_t last_presented_seed = snapshot_get_u32(in);
+        DarwinSurfaceLayout layout;
+        snapshot_get_bytes(in, &layout, sizeof(layout));
+        if (in->error) return in->error;
+
+        KernelObjectId new_id = {0};
+        if (old_idx && inst && inst->objects && inst->snapshot_coord) {
+            const KernelSnapshotObjectMove *moved =
+                snapshot_coord_object_moved(inst->snapshot_coord, old_idx, old_gen);
+            if (moved && kernel_object_backing_attach(inst->objects, moved->new_id) == 0)
+                new_id = moved->new_id;
+        }
+        DarwinSurface *s = calloc(1, sizeof(*s));
+        if (!s) return -LINUX_ENOMEM;
+        s->object = new_id;
+        s->guest_id = saved_id;
+        s->mapping = mapping;
+        s->length = length;
+        s->connection = connection;
+        s->read_locks = read_locks;
+        s->write_locks = write_locks;
+        s->users = users;
+        s->pending_unmaps = pending_unmaps;
+        s->last_presented_seed = last_presented_seed;
+        s->layout = layout;
+        *tail = s;
+        tail = &s->next;
+    }
+    return 0;
 }

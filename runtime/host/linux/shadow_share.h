@@ -47,5 +47,6 @@ void linux_shadow_share_release(const ShadowSharedBanks *banks);
 // Returns the writable RW view of shared code at `address`, or NULL if `address` is not inside
 // a shared bank's code range (at base or in any view).
 unsigned char *linux_shadow_share_writable(const void *address);
+int linux_shadow_share_readonly(const void *address);
 
 #endif

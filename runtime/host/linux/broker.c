@@ -1156,7 +1156,7 @@ static int write_whole(int fd, const void *data, size_t size) {
 
 // The bytes in a new memfd: its descriptor, or -1 with errno.
 static int bytes_in_memfd(const void *data, size_t size) {
-    int fd = memfd_create("vmia-xattr", MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, "vmia-xattr", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return -1;
     if (write_whole(fd, data, size)) {
         int saved = errno ? errno : EIO;
@@ -1259,6 +1259,17 @@ static struct {
 } member_cache[MEMBER_CACHE_SIZE];
 static unsigned member_cache_next;
 
+static int broker_pidfd_open(pid_t pid) {
+#ifdef __ANDROID__
+    // Android's untrusted_app seccomp filter kills processes with SIGSYS on SYS_pidfd_open (434).
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+#else
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#endif
+}
+
 static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
 
 static int member_walk(pid_t pid) {
@@ -1286,7 +1297,7 @@ static int member(void *context, int64_t process) {
         }
     }
     if (member_walk(pid)) return -LINUX_ESRCH;
-    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    int pidfd = broker_pidfd_open(pid);
     if (pidfd >= 0) {
         // Re-verify ancestry after pidfd_open to close any PID-reuse TOCTOU window.
         if (!member_walk(pid)) {
@@ -1326,7 +1337,7 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     if (handle > INT32_MAX) return -LINUX_EBADF;
     // The pidfd first, then the check: a pid is not reused while its process exists, so when the
     // pidfd's process still lives after the check, the check was about it.
-    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)source, 0);
+    int pidfd = broker_pidfd_open((pid_t)source);
     if (pidfd < 0 && errno != ENOSYS) return errno == ESRCH ? -LINUX_ESRCH : linux_error(errno);
     int error = member(context, source);
     if (!error && pidfd >= 0 && !alive(pidfd)) error = -LINUX_ESRCH;
@@ -2307,9 +2318,15 @@ static int broker_openat2(int dir, const char *path, int flags) {
         .mode = 0,
         .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */,
     };
+#ifdef __ANDROID__
+    (void)dir; (void)path; (void)flags; (void)how;
+    errno = ENOSYS;
+    return -1;
+#else
     int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
     if (fd < 0 && errno == ENOSYS) atomic_store_explicit(&broker_no_openat2, 1, memory_order_relaxed);
     return fd;
+#endif
 #else
     (void)dir;
     (void)path;
@@ -2747,7 +2764,7 @@ static uint64_t time_ns(struct timeval time) {
 // kernel_broker_end_members: a member the table names ends, checked as a request's target is.
 static void kill_member(void *context, int64_t host) {
     (void)context;
-    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)host, 0);
+    int pidfd = broker_pidfd_open((pid_t)host);
     if (pidfd < 0) return;
     if (!member(NULL, host)) syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
     close(pidfd);

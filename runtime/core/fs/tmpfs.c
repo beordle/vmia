@@ -4082,8 +4082,16 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
             if (seals & ~ALL_SEALS) return -LINUX_EINVAL;
         }
         if (in->error) return in->error;
-        if (!first && node_of_ino(fs, ino)) return -LINUX_EINVAL;
-        uint32_t index = first ? root : node_new(fs, fs->mount + 1, mode, 0, NULL);
+        uint32_t existing = !first ? node_of_ino(fs, ino) : 0;
+        int reuse_existing = 0;
+        if (existing) {
+            const Node *en = node_at(fs, existing);
+            if (existing == root || en->links || !is_type(en, MODE_REGULAR) ||
+                !is_type(&(Node){.mode = mode}, MODE_REGULAR))
+                return -LINUX_EINVAL;
+            reuse_existing = 1;
+        }
+        uint32_t index = first ? root : reuse_existing ? existing : node_new(fs, fs->mount + 1, mode, 0, NULL);
         if (!index) return -LINUX_ENOSPC;
         Node *node = node_at(fs, index);
         if (first && !is_directory(&(Node){.mode = mode})) return -LINUX_EINVAL;
@@ -4100,13 +4108,13 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         if (!error && (is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK)))
             error = restore_contents(fs, index, size, in);
         if (error) {
-            if (!first) node_unref(fs, index);
+            if (!first && !reuse_existing) node_unref(fs, index);
             break;
         }
         node->atime = atime;
         node->mtime = mtime;
         node->ctime = ctime;
-        if (memfd) {
+        if (memfd && !reuse_existing) {
             node->entry = entry_new(fs, root, label);
             if (!node->entry) {
                 node_unref(fs, index);
@@ -4116,7 +4124,7 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
             node->seals = seals;
         }
         // Its reference stays until the restore is over (kernel_tmpfs_snapshot_finish).
-        if (!first) {
+        if (!first && !reuse_existing) {
             uint32_t *grown = realloc(fs->restored, (fs->restored_count + 1) * sizeof(*grown));
             if (!grown) {
                 node_unref(fs, index);

@@ -176,75 +176,7 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
     uint32_t target_w = g_fb_w ? g_fb_w : (uint32_t)w;
     uint32_t target_h = g_fb_h ? g_fb_h : (uint32_t)h;
     uint32_t present_sid = sid;
-    uint32_t ks = vmia_ensure_scanout_surface(target_w, target_h);
-    if (ks != 0 && g_scanout_pixels && w > 0 && h > 0) {
-        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
-            const uint8_t *src = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
-            size_t src_bpr = IOSurfaceGetBytesPerRow(surface);
-            if (src) {
-                if (w == g_scanout_w && h == g_scanout_h) {
-                    size_t copy_row = w * 4u;
-                    if (copy_row > src_bpr) copy_row = src_bpr;
-                    if (copy_row > g_scanout_bpr) copy_row = g_scanout_bpr;
-                    for (size_t y = 0; y < h; ++y)
-                        memcpy(g_scanout_pixels + y * g_scanout_bpr, src + y * src_bpr, copy_row);
-                } else {
-                    // Aspect-fit letterbox/pillarbox scaling from iOS portrait frame into host scanout.
-                    memset(g_scanout_pixels, 0, (size_t)g_scanout_bpr * g_scanout_h);
-                    VMIASimViewport view = vmia_sim_viewport((uint32_t)w, (uint32_t)h, g_scanout_w, g_scanout_h);
-                    uint32_t dst_w = view.width, dst_h = view.height;
-                    uint32_t off_x = view.x, off_y = view.y;
-                    for (uint32_t dy = 0; dy < dst_h; ++dy) {
-                        size_t sy_idx = (size_t)((uint64_t)dy * h / dst_h);
-                        const uint32_t *srow = (const uint32_t *)(src + sy_idx * src_bpr);
-                        uint32_t *drow = (uint32_t *)(g_scanout_pixels + (off_y + dy) * g_scanout_bpr) + off_x;
-                        for (uint32_t dx = 0; dx < dst_w; ++dx) {
-                            size_t sx_idx = (size_t)((uint64_t)dx * w / dst_w);
-                            drow[dx] = srow[sx_idx];
-                        }
-                    }
-                }
-            }
-            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-            present_sid = ks;
-            static size_t s_last_nonblack = (size_t)-1;
-            size_t nonblack = 0;
-            for (uint32_t yy = 0; yy < g_scanout_h; ++yy) {
-                const uint8_t *sr = g_scanout_pixels + (size_t)yy * g_scanout_bpr;
-                for (uint32_t xx = 0; xx < g_scanout_w; ++xx) {
-                    if (sr[xx * 4u + 0u] || sr[xx * 4u + 1u] || sr[xx * 4u + 2u]) ++nonblack;
-                }
-            }
-            if (g_presented_frames < 5 || nonblack != s_last_nonblack || (g_presented_frames % 30) == 0) {
-                s_last_nonblack = nonblack;
-                const char *log_root = getenv("SIMULATOR_LOG_ROOT");
-                char fpath[512], ftmppath[520];
-                snprintf(fpath, sizeof(fpath), "%s/frame.ppm", (log_root && *log_root) ? log_root : "/tmp");
-                snprintf(ftmppath, sizeof(ftmppath), "%s.tmp", fpath);
-                FILE *pf = fopen(ftmppath, "wb");
-                if (pf) {
-                    fprintf(pf, "P6\n%u %u\n255\n", g_scanout_w, g_scanout_h);
-                    uint8_t *row = (uint8_t *)malloc((size_t)g_scanout_w * 3u);
-                    if (row) {
-                        for (uint32_t yy = 0; yy < g_scanout_h; ++yy) {
-                            const uint8_t *sr = g_scanout_pixels + (size_t)yy * g_scanout_bpr;
-                            for (uint32_t xx = 0; xx < g_scanout_w; ++xx) {
-                                row[xx * 3u + 0u] = sr[xx * 4u + 2u];
-                                row[xx * 3u + 1u] = sr[xx * 4u + 1u];
-                                row[xx * 3u + 2u] = sr[xx * 4u + 0u];
-                            }
-                            fwrite(row, 1, (size_t)g_scanout_w * 3u, pf);
-                        }
-                        free(row);
-                    }
-                    fclose(pf);
-                    rename(ftmppath, fpath);
-                    vmia_sfb_log("VMIASimFramebuffer: dumped %s (frame=%llu %ux%u nonblack=%zu)\n",
-                                 fpath, (unsigned long long)(g_presented_frames + 1), g_scanout_w, g_scanout_h, nonblack);
-                }
-            }
-        }
-    }
+    uint64_t gpu_guest_va = (w == target_w && h == target_h) ? (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(surface) : 0;
     kern_return_t kr_begin = -1, kr_end = -1;
     if (conn != MACH_PORT_NULL && present_sid != 0) {
         uint64_t swap_id = 0;
@@ -257,8 +189,54 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
             uint32_t swap32 = (uint32_t)swap_id;
             memcpy(record + 0x98, &swap32, sizeof(swap32));
             memcpy(record + 0x9c, &present_sid, sizeof(present_sid));
-            kr_end = IOConnectCallMethod(conn, 5 /* DARWIN_FRAMEBUFFER_SWAP_END */,
-                                         NULL, 0, record, sizeof(record), NULL, NULL, NULL, NULL);
+            if (gpu_guest_va) {
+                uint32_t gw = (uint32_t)w, gh = (uint32_t)h;
+                memcpy(record + 0xa0, &gpu_guest_va, sizeof(gpu_guest_va));
+                memcpy(record + 0xa8, &gw, sizeof(gw));
+                memcpy(record + 0xac, &gh, sizeof(gh));
+                kr_end = IOConnectCallMethod(conn, 5 /* DARWIN_FRAMEBUFFER_SWAP_END */,
+                                             NULL, 0, record, sizeof(record), NULL, NULL, NULL, NULL);
+            }
+            if (kr_end != KERN_SUCCESS) {
+                // Fallback CPU scanout path (e.g. headless mode or letterboxed resolution):
+                // copy into kernel-owned IOSurfaceRoot scanout surface without PPM disk I/O.
+                uint32_t ks = vmia_ensure_scanout_surface(target_w, target_h);
+                if (ks != 0 && g_scanout_pixels && w > 0 && h > 0) {
+                    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
+                        const uint8_t *src = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+                        size_t src_bpr = IOSurfaceGetBytesPerRow(surface);
+                        if (src) {
+                            if (w == g_scanout_w && h == g_scanout_h) {
+                                size_t copy_row = w * 4u;
+                                if (copy_row > src_bpr) copy_row = src_bpr;
+                                if (copy_row > g_scanout_bpr) copy_row = g_scanout_bpr;
+                                for (size_t y = 0; y < h; ++y)
+                                    memcpy(g_scanout_pixels + y * g_scanout_bpr, src + y * src_bpr, copy_row);
+                            } else {
+                                memset(g_scanout_pixels, 0, (size_t)g_scanout_bpr * g_scanout_h);
+                                VMIASimViewport view = vmia_sim_viewport((uint32_t)w, (uint32_t)h, g_scanout_w, g_scanout_h);
+                                uint32_t dst_w = view.width, dst_h = view.height;
+                                uint32_t off_x = view.x, off_y = view.y;
+                                for (uint32_t dy = 0; dy < dst_h; ++dy) {
+                                    size_t sy_idx = (size_t)((uint64_t)dy * h / dst_h);
+                                    const uint32_t *srow = (const uint32_t *)(src + sy_idx * src_bpr);
+                                    uint32_t *drow = (uint32_t *)(g_scanout_pixels + (off_y + dy) * g_scanout_bpr) + off_x;
+                                    for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                                        size_t sx_idx = (size_t)((uint64_t)dx * w / dst_w);
+                                        drow[dx] = srow[sx_idx];
+                                    }
+                                }
+                            }
+                        }
+                        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+                        present_sid = ks;
+                    }
+                }
+                memset(record + 0xa0, 0, 16);
+                memcpy(record + 0x9c, &present_sid, sizeof(present_sid));
+                kr_end = IOConnectCallMethod(conn, 5 /* DARWIN_FRAMEBUFFER_SWAP_END */,
+                                             NULL, 0, record, sizeof(record), NULL, NULL, NULL, NULL);
+            }
         }
     }
     ++g_presented_frames;

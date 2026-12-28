@@ -852,6 +852,24 @@ static void domain_sync_from_vfs(CfDomain *d, KernelTask *task, const char *home
         len = sizeof(default_global_plist) - 1;
         raw = malloc(len);
         if (raw) memcpy(raw, default_global_plist, len);
+    } else if (!raw && !d->is_byhost && !d->is_managed &&
+               !strcmp(d->domain, "com.apple.assistant.support")) {
+        // Without assistantd, AssistantServices gets nil for "Offline Dictation Status", leaving
+        // AFDictationConnection->_forcedOfflineDictationLanguages nil and re-posting availability
+        // notifications in an infinite loop with SpotlightUIInternal. An empty dict breaks the loop.
+        static const char default_assistant_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\">\n"
+            "<dict>\n"
+            "\t<key>Offline Dictation Status</key>\n"
+            "\t<dict/>\n"
+            "\t<key>Session Language</key>\n"
+            "\t<string>en-US</string>\n"
+            "</dict>\n"
+            "</plist>\n";
+        len = sizeof(default_assistant_plist) - 1;
+        raw = malloc(len);
+        if (raw) memcpy(raw, default_assistant_plist, len);
     }
     if (raw) {
         d->plist_bytes = raw;

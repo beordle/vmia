@@ -2,6 +2,7 @@
 // Split from personality/darwin/syscall.c (shared internal helpers in personality/darwin/internal.h).
 
 #include "personality/darwin/internal.h"
+#include "personality/darwin/surface.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/format.h"
@@ -45,10 +46,12 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         }
     }
     // Version 4 widened the IOKit masks. Only add a third pending
-    // pool (version 5) when a cooperative request needs to survive.
+    // pool (version 5) when a cooperative request needs to survive,
+    // and version 6 when Darwin surfaces or GPU state need to survive.
     unsigned version = 4;
     for (unsigned q = 1; q <= 6; ++q)
         if (st->workqueue.pending[DARWIN_WORKQ_COOPERATIVE][q]) version = 5;
+    if (st->surfaces || st->gpu_ready || st->workqueue.workloop_high) version = 6;
     snapshot_begin(out, SNAPSHOT_PERSONALITY_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(version));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);
@@ -168,6 +171,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         if (!wq->workloops[i].id) continue;
         snapshot_put_u64(out, wq->workloops[i].id);
         snapshot_put_u32(out, wq->workloops[i].event_count);
+        if (version >= 6) snapshot_put_u64(out, wq->workloops[i].dq_addr);
     }
     uint32_t ev_count = 0;
     for (size_t i = 0; i < wq->event_high_water && i < DARWIN_WORKQ_EVENTS_MAX; ++i)
@@ -192,7 +196,35 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u32(out, kernel_darwin_thread(t)->priority);
         snapshot_put_u32(out, kernel_darwin_thread(t)->voucher);
         snapshot_put_u32(out, kernel_darwin_thread(t)->restart_pending);
-        snapshot_put_u32(out, kernel_darwin_thread(t)->event_manager);
+        snapshot_put_u32(out, kernel_darwin_thread(t)->event_manager |
+                                  (kernel_darwin_thread(t)->mach_send_done ? 0x80000000u : 0u));
+    }
+    if (version >= 6) {
+        kernel_darwin_surfaces_snapshot_save(out, st);
+        snapshot_put_u8(out, st->gpu_ready ? 1 : 0);
+        if (st->gpu_ready) kernel_gpu_snapshot_save((KernelGpuContext *)&st->gpu, out);
+        KernelProcessTable *ptable = kernel_process_table(process);
+        KernelDarwinEntitlements *ent = calloc(1, sizeof(*ent));
+        uint32_t audit_ver = 0;
+        int has_ent = ent && ptable &&
+                      kernel_ptable_darwin_get_entitlements(ptable, process->pid, ent, &audit_ver) == 0 &&
+                      (audit_ver || ent->identity_verified || ent->has_cdhash || ent->identity[0] || ent->size || ent->xml_size);
+        snapshot_put_u8(out, has_ent ? 1 : 0);
+        if (has_ent) {
+            snapshot_put_u32(out, audit_ver);
+            snapshot_put_u8(out, ent->identity_verified);
+            snapshot_put_u8(out, ent->has_cdhash);
+            snapshot_put_bytes(out, ent->cdhash, sizeof(ent->cdhash));
+            snapshot_put_string(out, ent->identity);
+            snapshot_put_string(out, ent->team_id);
+            uint32_t bsz = ent->size <= sizeof(ent->bytes) ? ent->size : 0;
+            uint32_t xsz = ent->xml_size <= sizeof(ent->xml_bytes) ? ent->xml_size : 0;
+            snapshot_put_u32(out, bsz);
+            if (bsz) snapshot_put_bytes(out, ent->bytes, bsz);
+            snapshot_put_u32(out, xsz);
+            if (xsz) snapshot_put_bytes(out, ent->xml_bytes, xsz);
+        }
+        free(ent);
     }
     snapshot_end(out);
 }
@@ -347,6 +379,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
     for (uint32_t i = 0; i < wl_count; ++i) {
         wq->workloops[i].id = snapshot_get_u64(in);
         wq->workloops[i].event_count = snapshot_get_u32(in);
+        if (version >= 6) wq->workloops[i].dq_addr = snapshot_get_u64(in);
     }
     uint32_t ev_count = snapshot_get_u32(in);
     if (ev_count > DARWIN_WORKQ_EVENTS_MAX) return -LINUX_EINVAL;
@@ -398,7 +431,36 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
             thread->priority = prio;
             thread->voucher = vch;
             thread->restart_pending = rp;
-            thread->event_manager = em;
+            thread->event_manager = em & ~0x80000000u;
+            thread->mach_send_done = (em & 0x80000000u) != 0;
+        }
+    }
+    if (version >= 6) {
+        if (kernel_darwin_surfaces_snapshot_restore(in, process)) return -LINUX_EINVAL;
+        uint8_t has_gpu = snapshot_get_u8(in);
+        if (has_gpu) {
+            if (kernel_gpu_snapshot_restore(&st->gpu, in)) return -LINUX_EINVAL;
+            st->gpu_ready = 1;
+        }
+        uint8_t has_ent = snapshot_get_u8(in);
+        if (has_ent) {
+            KernelDarwinEntitlements *ent = calloc(1, sizeof(*ent));
+            if (!ent) return -LINUX_ENOMEM;
+            uint32_t audit_ver = snapshot_get_u32(in);
+            ent->identity_verified = snapshot_get_u8(in);
+            ent->has_cdhash = snapshot_get_u8(in);
+            snapshot_get_bytes(in, ent->cdhash, sizeof(ent->cdhash));
+            snapshot_get_string(in, ent->identity, sizeof(ent->identity));
+            snapshot_get_string(in, ent->team_id, sizeof(ent->team_id));
+            ent->size = snapshot_get_u32(in);
+            if (ent->size > sizeof(ent->bytes) || in->error) { free(ent); return -LINUX_EINVAL; }
+            if (ent->size) snapshot_get_bytes(in, ent->bytes, ent->size);
+            ent->xml_size = snapshot_get_u32(in);
+            if (ent->xml_size > sizeof(ent->xml_bytes) || in->error) { free(ent); return -LINUX_EINVAL; }
+            if (ent->xml_size) snapshot_get_bytes(in, ent->xml_bytes, ent->xml_size);
+            if (!in->error && kernel_process_table(process))
+                kernel_ptable_darwin_restore_entitlements(kernel_process_table(process), process->pid, ent, audit_ver);
+            free(ent);
         }
     }
     st->mach_poll_dirty = 1;
@@ -590,7 +652,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (uint32_t i = 1; i < limit; ++i) {
         const KernelObjectRecord *r = &table->records[i];
         if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
-            (!r->holds && !r->inflight) || !r->key[1])
+            !r->generation || !r->key[1])
             continue;
         if (count < SNAPSHOT_OBJECT_MOVES_MAX) ++count;
     }
@@ -604,7 +666,7 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (uint32_t i = 1; i < limit && emitted < count; ++i) {
         const KernelObjectRecord *r = &table->records[i];
         if ((r->kind != KERNEL_OBJECT_BACKED_MEMORY && r->kind != KERNEL_OBJECT_BACKED_SURFACE) ||
-            (!r->holds && !r->inflight) || !r->key[1])
+            !r->generation || !r->key[1])
             continue;
         uint64_t size = r->key[1];
         snapshot_put_u32(out, i);
@@ -916,14 +978,23 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
 static int darwin_loose_process(const KernelProcess *process) { return process && kernel_darwin_in_use(process); }
 
 static int darwin_loose_instance(const KernelProcess *process) {
+    if (process && kernel_darwin_in_use(process)) return 1;
     const KernelProcessTable *table = process ? kernel_process_table(process) : NULL;
-    return table && table->records && (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0;
+    if (table && table->records && (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0) return 1;
+    const KernelChannels *ch = process && process->instance ? process->instance->channels : NULL;
+    if (ch && ch->area && (ch->area->sequence || ch->area->channel_used_bitmap[0])) return 1;
+    return 0;
 }
 
 static int darwin_save_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     const DarwinAbiState *state = kernel_darwin_state(save->process);
+    if (save->session_member != SNAPSHOT_SESSION_PEER) {
+        const KernelChannels *channels = state && state->channels ? state->channels
+                                       : save->process && save->process->instance ? save->process->instance->channels : NULL;
+        if (channels && channels->area && (channels->area->sequence || channels->area->channel_used_bitmap[0]))
+            kernel_channels_snapshot_save(out, channels);
+    }
     if (!state) return 0;
-    if (save->session_member != SNAPSHOT_SESSION_PEER && state->channels) kernel_channels_snapshot_save(out, state->channels);
     if (state->shared_cache_base || state->port_slots || state->workqueue.opened)
         kernel_darwin_snapshot_save(out, save->process);
     return 0;

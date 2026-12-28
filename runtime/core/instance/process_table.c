@@ -395,6 +395,7 @@ static int publish_process_event(KernelPidTable *records, const KernelPidRecord 
         sync_watch_ready(watch);
         published = 1;
     }
+    if (published) atomic_fetch_add_explicit(&records->process_watch_seq, 1, memory_order_release);
     return published;
 }
 
@@ -968,9 +969,11 @@ int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid
                 watch->observer = owner->identity;
                 watch->target = target->identity;
                 watch->interest = events;
-                if (target->state == KERNEL_PID_ZOMBIE)
+                if (target->state == KERNEL_PID_ZOMBIE) {
                     watch->pending = (KernelProcessLifecycle){.revision = 1, .events = events & KERNEL_PROC_EXIT,
                                                                .status = target->status, .ended = 1};
+                    atomic_fetch_add_explicit(&records->process_watch_seq, 1, memory_order_release);
+                }
                 sync_watch_ready(watch);
                 if (records->process_watches_used <= i) records->process_watches_used = i + 1;
                 result = (int)i + 1;

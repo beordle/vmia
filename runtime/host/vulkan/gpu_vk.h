@@ -20,4 +20,8 @@ const KernelGpuBackend *kernel_gpu_vulkan_backend_probe(void);
 
 extern const KernelGpuBackend kernel_gpu_vulkan_backend;
 
+// Pure-GPU zero-copy present on Android via AHardwareBuffer + VK_ANDROID_external_memory_android_hardware_buffer.
+// Returns 1 if presented on GPU, 0 to fall back to CPU scanout.
+int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_t height, const char *state_dir);
+
 #endif

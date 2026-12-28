@@ -114,6 +114,23 @@ int darwin_abi_errno(int error) {
     }
 }
 
+static void darwin_cache_backings_evict(KernelProcess *process, uint64_t start, uint64_t size) {
+    DarwinAbiState *st = kernel_darwin_state(process);
+    if (!st || !__atomic_load_n(&st->cache_backing_count, __ATOMIC_RELAXED) || !size) return;
+    uint64_t end = start + size;
+    kernel_darwin_abi_lock(process);
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < st->cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
+        DarwinCacheBacking *b = &st->cache_backings[i];
+        uint64_t b_end = b->guest_start + b->size;
+        if (b->guest_start < end && b_end > start) continue;
+        if (out != i) st->cache_backings[out] = *b;
+        ++out;
+    }
+    st->cache_backing_count = out;
+    kernel_darwin_abi_unlock(process);
+}
+
 static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t flags = call->args[3];
@@ -134,12 +151,41 @@ static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     if (!length || length > SIZE_MAX - mask) return -LINUX_EINVAL;
     if ((flags & DARWIN_MAP_FIXED) && (!call->args[0] || (call->args[0] & mask)))
         return -LINUX_EINVAL;
+    const uint64_t prot = call->args[2];
+    const int fd = (int)call->args[4];
+    const uint64_t file_off = call->args[5];
     if (flags & DARWIN_MAP_TPRO) call->args[2] |= 2; // Shadow virtualizes APRR_EL0; keep TPRO segments writable
     call->args[3] = (flags & (DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED)) |
                     ((flags & DARWIN_MAP_ANON) ? LINUX_MAP_ANONYMOUS : 0);
     call->number = 222;
     int64_t result = kernel_darwin_linux_syscall(task, call).value;
     call->number = 0;
+    if (result >= 0) {
+        const uint64_t aligned_len = (length + mask) & ~mask;
+        darwin_cache_backings_evict(task->process, (uint64_t)result, aligned_len);
+        // Record large read-only private file mappings (e.g., dyld_shared_cache / .car assets
+        // mapped directly by dyld_sim) so Darwin snapshot emits zero-copy REGION_RO_FILE.
+        if (!(flags & (DARWIN_MAP_ANON | DARWIN_MAP_SHARED)) && (prot & 1) && !(prot & 2) &&
+            fd >= 0 && aligned_len >= (1u << 20)) {
+            char fpath[256] = "";
+            if (darwin_fd_guest_path(task, fd, fpath, sizeof(fpath)) == 0 && fpath[0] == '/') {
+                DarwinAbiState *st = kernel_darwin_state(task->process);
+                if (st) {
+                    kernel_darwin_abi_lock(task->process);
+                    if (st->cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
+                        DarwinCacheBacking *b = &st->cache_backings[st->cache_backing_count++];
+                        memset(b, 0, sizeof(*b));
+                        b->guest_start = (uint64_t)result;
+                        b->size = aligned_len;
+                        b->file_offset = file_off;
+                        b->writable = 0;
+                        snprintf(b->path, sizeof(b->path), "%s", fpath);
+                    }
+                    kernel_darwin_abi_unlock(task->process);
+                }
+            }
+        }
+    }
     return result;
 }
 
@@ -1173,10 +1219,85 @@ static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *hos
     return result;
 }
 
+static void darwin_syscall_stats_note(KernelTask *task, int64_t number, int64_t dur_ns) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period || dur_ns < 0) return;
+    enum { DSTATS_SLOTS = 32 };
+    typedef struct {
+        int32_t pid, tid;
+        int64_t since;
+        uint64_t total_calls, total_ns;
+        int64_t nr[DSTATS_SLOTS];
+        uint32_t count[DSTATS_SLOTS];
+        uint64_t ns[DSTATS_SLOTS];
+        uint64_t max_ns[DSTATS_SLOTS];
+        unsigned used;
+    } DarwinStats;
+    static _Thread_local DarwinStats s;
+    int32_t pid = task->process ? task->process->pid : 0;
+    int32_t tid = task->tid;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (s.pid != pid || s.tid != tid || !s.since) {
+        memset(&s, 0, sizeof(s));
+        s.pid = pid;
+        s.tid = tid;
+        s.since = now;
+    }
+    unsigned slot = s.used;
+    for (unsigned i = 0; i < s.used; ++i) {
+        if (s.nr[i] == number) { slot = i; break; }
+    }
+    if (slot == s.used) {
+        if (s.used < DSTATS_SLOTS) {
+            s.nr[slot] = number;
+            ++s.used;
+        } else {
+            slot = DSTATS_SLOTS - 1;
+            s.nr[slot] = 999999;
+        }
+    }
+    ++s.count[slot];
+    s.ns[slot] += (uint64_t)dur_ns;
+    if ((uint64_t)dur_ns > s.max_ns[slot]) s.max_ns[slot] = (uint64_t)dur_ns;
+    ++s.total_calls;
+    s.total_ns += (uint64_t)dur_ns;
+    if (now - s.since < period) return;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "darwin-syscalls: pid %d tid %d in %.2fs (%llu calls, %.1fms in syscalls):",
+                     pid, tid, (double)(now - s.since) / 1e9, (unsigned long long)s.total_calls,
+                     (double)s.total_ns / 1e6);
+    unsigned shown[8];
+    for (unsigned k = 0; k < 8 && k < s.used; ++k) {
+        unsigned best = s.used;
+        for (unsigned i = 0; i < s.used; ++i) {
+            int taken = 0;
+            for (unsigned j = 0; j < k; ++j) taken |= shown[j] == i;
+            if (!taken && (best == s.used || s.ns[i] > s.ns[best])) best = i;
+        }
+        if (best == s.used) break;
+        shown[k] = best;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " nr=%lld(%u,%.1fms,max=%.1fms)",
+                          (long long)s.nr[best], s.count[best], (double)s.ns[best] / 1e6,
+                          (double)s.max_ns[best] / 1e6);
+    }
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr);
+    }
+    memset(&s, 0, sizeof(s));
+    s.pid = pid;
+    s.tid = tid;
+    s.since = now;
+}
+
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
+    int64_t stats_began = linux_syscall_stats_period() ? kernel_clock_monotonic_ns() : -1;
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = kernel_darwin_state(task->process);
     GuestSyscall call = {0};
@@ -1855,9 +1976,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.number = 78;
         break;
     case 59: call.number = 221; break;         // execve
-    case 73: call.number = 215; break;         // munmap
+    case 73:                                   // munmap
+        darwin_cache_backings_evict(task->process, call.args[0], call.args[1]);
+        call.number = 215;
+        break;
     case 74:                                   // mprotect (strip Darwin VM_PROT_COPY 0x10 on MAP_PRIVATE)
         call.args[2] &= ~(uint64_t)0x10;
+        if (call.args[2] & 2) darwin_cache_backings_evict(task->process, call.args[0], call.args[1]);
         call.number = 226;
         break;
     case 36: result.value = 0; break;            // sync
@@ -2547,6 +2672,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         kernel_darwin_thread(task)->abi_lock_held = 0;
         darwin_abi_unlock_raw(task->process, state);
     }
+    if (stats_began >= 0 && result.value != KERNEL_PARK)
+        darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
     return result;
 }
 
@@ -2793,6 +2920,14 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->xpc_out_buf = NULL;
     state->scratch_count = 0;
     for (size_t p = 0; p < DARWIN_PORT_PAGES; ++p) {
+        if (state->port_pages[p]) {
+            for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+                if (state->port_pages[p][i].semaphore_view) {
+                    host_memory_unmap(state->port_pages[p][i].semaphore_view,
+                                      state->port_pages[p][i].semaphore_size);
+                }
+            }
+        }
         free(state->port_pages[p]);
         state->port_pages[p] = NULL;
     }

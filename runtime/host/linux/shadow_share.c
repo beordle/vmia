@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -89,7 +90,12 @@ static struct {
     int keeping;
     long loaded;
     uint64_t build[4];
-} shared = {.code_fd = -1, .cells_fd = -1, .views_lock = PTHREAD_MUTEX_INITIALIZER};
+    int cache_fd;
+    struct {
+        uint64_t file_offset;
+        size_t size;
+    } cache_map[SHADOW_SHARED_MAX_BANKS];
+} shared = {.code_fd = -1, .cells_fd = -1, .cache_fd = -1, .views_lock = PTHREAD_MUTEX_INITIALIZER};
 
 // Where `address` is in the shared banks, at base or in a view: 0, with its offset from the banks'
 // start in *offset, or -1 when it is in none.
@@ -116,6 +122,16 @@ unsigned char *linux_shadow_share_writable(const void *address) {
     return in_bank >= (size_t)SHADOW_SHARED_HEADER_BYTES && in_bank < linux_shadow_share_layout.code_end
                ? shared.code + offset
                : NULL;
+}
+
+int linux_shadow_share_readonly(const void *address) {
+    size_t offset;
+    if (shared.cache_fd < 0 || shared_offset((uintptr_t)address, &offset)) return 0;
+    size_t bank = offset / (size_t)SHADOW_SHARED_BANK_BYTES;
+    size_t in_bank = offset % (size_t)SHADOW_SHARED_BANK_BYTES;
+    return bank < shared.count && shared.cache_map[bank].size &&
+           in_bank >= (size_t)SHADOW_SHARED_HEADER_BYTES &&
+           in_bank - (size_t)SHADOW_SHARED_HEADER_BYTES < shared.cache_map[bank].size;
 }
 
 static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
@@ -176,7 +192,7 @@ static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock);
 
 // A memfd of `size` bytes, sparse. -1 when there is none.
 static int sparse_memfd(const char *name, size_t size) {
-    int fd = memfd_create(name, MFD_CLOEXEC);
+    int fd = (int)syscall(SYS_memfd_create, name, 1u /* MFD_CLOEXEC */);
     if (fd >= 0 && ftruncate(fd, (off_t)size)) {
         close(fd);
         fd = -1;
@@ -243,6 +259,45 @@ static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unloc
     return banks;
 }
 
+// Bank `bank`'s first `size` bytes of code are the shared memory's again, not the cache file's. The
+// file's are no translation of this instance's, so a worker that could not take them out would run them.
+static void unmap_bank_file(size_t bank, size_t size) {
+    size_t at = bank * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES;
+    if (mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
+            MAP_FAILED ||
+        mmap(shared.code + at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
+            MAP_FAILED) {
+        perror("vmia: shared translations");
+        abort();
+    }
+    shared.cache_map[bank].size = 0;
+}
+
+#if defined(__aarch64__)
+static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset, size_t size) {
+    int fd = *(const int *)context;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0 || (file_offset & ((uint64_t)ps - 1u)) || (size & ((size_t)ps - 1u)) ||
+        bank_index >= SHADOW_SHARED_MAX_BANKS)
+        return 1; // fall back to read
+    size_t at = bank_index * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES;
+    if (mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_offset) ==
+        MAP_FAILED)
+        return 1;
+    if (mmap(shared.code + at, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_offset) == MAP_FAILED) {
+        unmap_bank_file(bank_index, size); // before falling back to read
+        return 1;
+    }
+    if (lseek(fd, (off_t)(file_offset + size), SEEK_SET) < 0) {
+        unmap_bank_file(bank_index, size);
+        return -1;
+    }
+    shared.cache_map[bank_index].file_offset = file_offset;
+    shared.cache_map[bank_index].size = size;
+    return 0;
+}
+#endif
+
 // The instance's first worker, before anything runs: the file for `program` names this instance's
 // file, and what it holds goes into the banks and `area`. The broker opens it (host/linux/broker.h,
 // linux_broker_cache): the worker names no path in the state directory.
@@ -260,17 +315,46 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     shared.keeping = 1;
     snprintf(shared.cache, sizeof(shared.cache), "%s/%s", settings->cache_directory, file); // for messages
     if (fd < 0) return;
+    int keep_fd = 0;
     struct stat status;
     if (!fstat(fd, &status)) {
         ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
+#if defined(__aarch64__)
+        banks.map_bank = linux_map_bank;
+#endif
         shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
+        if (shared.loaded > 0) {
+            for (size_t i = 0; i < shared.count; ++i)
+                if (shared.cache_map[i].size) keep_fd = 1;
+#if defined(__aarch64__)
+            // Only flush I-cache for bytes copied into the memfd (tail after lazy file-backed mmap).
+            const ShadowShareArea *sa = (const ShadowShareArea *)area->bytes;
+            for (size_t i = 0; i < shared.count; ++i) {
+                uint32_t handed = sa->banks[i].code;
+                if (handed > SHADOW_SHARED_HEADER_BYTES) {
+                    size_t bytes = (size_t)(handed - SHADOW_SHARED_HEADER_BYTES);
+                    size_t mapped = shared.cache_map[i].size;
+                    if (bytes > mapped) {
+                        char *rx = (char *)shared.base + i * (size_t)SHADOW_SHARED_BANK_BYTES +
+                                   SHADOW_SHARED_HEADER_BYTES + mapped;
+                        __builtin___clear_cache(rx, rx + (bytes - mapped));
+                    }
+                }
+            }
+#endif
+        } else {
+            // Undo any partial file mappings on failed load.
+            for (size_t i = 0; i < shared.count; ++i)
+                if (shared.cache_map[i].size) unmap_bank_file(i, shared.cache_map[i].size);
+        }
         linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED,
                            LINUX_BROKER_CACHE_SHADOW, NULL);
         if (debug_option("shadow-trace"))
-            fprintf(stderr, "%s: %ld kept translations taken from %s\n", linux_shadow_share_layout.name,
-                    shared.loaded, shared.cache);
+            fprintf(stderr, "%s: %ld kept translations taken from %s%s\n", linux_shadow_share_layout.name,
+                    shared.loaded, shared.cache, keep_fd ? " (lazy mmap)" : "");
     }
-    close(fd);
+    if (keep_fd) shared.cache_fd = fd;
+    else close(fd);
     if (shared.loaded < 0) shared.loaded = 0;
 }
 
@@ -312,6 +396,10 @@ static int map_banks(unsigned char *base, size_t count, int code, int cells) {
         if (mmap(base + at, L->code_end - (size_t)SHADOW_SHARED_HEADER_BYTES, PROT_READ | PROT_EXEC,
                  MAP_SHARED | MAP_FIXED, code, (off_t)at) == MAP_FAILED)
             return -1;
+        if (shared.cache_fd >= 0 && shared.cache_map[i].size &&
+            mmap(base + at, shared.cache_map[i].size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, shared.cache_fd,
+                 (off_t)shared.cache_map[i].file_offset) == MAP_FAILED)
+            return -1;
         if (L->cell_bytes > 0) {
             size_t cells_at = bank + (size_t)SHADOW_SHARED_BANK_BYTES - L->cell_bytes;
             if (mmap(base + cells_at, L->cell_bytes, PROT_READ | PROT_WRITE,
@@ -341,11 +429,12 @@ void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *set
     if (debug_option("shadow-no-share")) return;
     size_t count = L->banks, size = count * (size_t)SHADOW_SHARED_BANK_BYTES;
     unsigned char *base = reserve_at(MM_ARENA_END, size);
-    // An address space that ends below the arena's end (39 bits, as some AArch64 kernels have):
+    // An address space that ends below the arena's end (39 bits, as some AArch64 kernels have),
+    // or a kernel older than Linux 4.17 without MAP_FIXED_NOREPLACE (e.g. Android Linux 4.4):
     // every guest there lives in a window (refactor/22-single-process.md), so a low place is the
     // worker's own; the same one each run, for the kept translations' sake (cache_load names their
     // file by it), or any at all. Elsewhere such an address could be in the guest's arena.
-    if (!base && errno == ENOMEM) {
+    if (!base) {
         base = reserve_at(UINT64_C(0x5000000000), size);
         void *got = base ? base : mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         base = got == MAP_FAILED ? NULL : got;
