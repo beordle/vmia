@@ -2614,7 +2614,7 @@ static void vk_dump_repro_bundle(const AirMtlb *mtlb, const char *fn_name, uint6
             fprintf(mf, "fc[%u]: id=%u name=%s val=%u\n",
                     i, fc_ids ? fc_ids[i] : 0u, (fc_names && fc_names[i]) ? fc_names[i] : "", w0);
         }
-        fclose(mf);
+        (void)fclose(mf);
     }
     if (mtlb && snprintf(air_path, sizeof(air_path), "%s/%s_%016llx.air",
                          dir, safe, (unsigned long long)key) < (int)sizeof(air_path)) {
@@ -2623,7 +2623,7 @@ static void vk_dump_repro_bundle(const AirMtlb *mtlb, const char *fn_name, uint6
             FILE *af = fopen(air_path, "wb");
             if (af) {
                 (void)fwrite(mtlb->slice + mfn->bitcode_offset, 1, (size_t)mfn->bitcode_size, af);
-                fclose(af);
+                (void)fclose(af);
             }
         }
     }
@@ -4750,6 +4750,14 @@ typedef struct {
 // Shadow state-cache verifier (active when --debug darwin-gpu-trace=3):
 // Verifies that whenever desc_dirty[set]==0 (or pc_dirty==0), the live stage bindings and push
 // constants match the last flushed state byte-for-byte; flags & force-flushes any stale cache.
+static int vk_img_infos_diff(const VkDescriptorImageInfo *a, const VkDescriptorImageInfo *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (a[i].sampler != b[i].sampler || a[i].imageView != b[i].imageView ||
+            a[i].imageLayout != b[i].imageLayout) return 1;
+    }
+    return 0;
+}
+
 static void vk_shadow_verify_set(VkShadowCache *sc, uint32_t set, int *dirty,
                                  const VkDescriptorBufferInfo *bufs,
                                  const VkDescriptorImageInfo *imgs,
@@ -4759,11 +4767,11 @@ static void vk_shadow_verify_set(VkShadowCache *sc, uint32_t set, int *dirty,
     if (!sc || set >= VMIA_VK_SET_COUNT) return;
     if (!*dirty && sc->set_valid[set]) {
         int bad = (memcmp(sc->bufs[set], bufs, sizeof(sc->bufs[set])) != 0) ||
-                  (memcmp(sc->imgs[set], imgs, sizeof(sc->imgs[set])) != 0) ||
-                  (memcmp(sc->smps[set], smps, sizeof(sc->smps[set])) != 0) ||
+                  vk_img_infos_diff(sc->imgs[set], imgs, VMIA_VK_MAX_TEXTURES) ||
+                  vk_img_infos_diff(sc->smps[set], smps, VMIA_VK_MAX_SAMPLERS) ||
                   (sc->simg_mask[set] != simg_mask) ||
-                  (simgs && simg_mask && memcmp(sc->simgs[set], simgs, sizeof(sc->simgs[set])) != 0) ||
-                  (set == VMIA_VK_SET_FRAGMENT && in_atts && memcmp(sc->in_atts, in_atts, sizeof(sc->in_atts)) != 0);
+                  (simgs && simg_mask && vk_img_infos_diff(sc->simgs[set], simgs, VMIA_VK_MAX_STORAGE_IMAGES)) ||
+                  (set == VMIA_VK_SET_FRAGMENT && in_atts && vk_img_infos_diff(sc->in_atts, in_atts, 4u));
         if (bad) {
             sc->mismatches++;
             fprintf(stderr, "[vk-cache-MISMATCH] set=%u stale descriptor state (desc_dirty=0)\n", set);
