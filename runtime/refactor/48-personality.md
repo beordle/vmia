@@ -545,8 +545,29 @@ MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点�
 ### 第 8、9 步已做的部分
 
 - 第 8 步：`core/task/darwin_*` 和 `core/instance/darwin_ptable.*` 搬到 `personality/darwin/`，去掉前缀，代码
-  不变；搬家的提交记在 `.git-blame-ignore-revs`。还没有按子系统再拆：`mach.c`（约 5,900 行）仍远超 3,000 行，
-  `iokit.c` 和 `bootstrap.c` 略超。
+  不变；搬家的提交记在 `.git-blame-ignore-revs`。
+  - `mach.c`（拆前 6,388 行）按子系统拆成下表的文件，函数体不变，只有跨文件用到的去掉了 `static`。它们之间共用的
+    声明在 `personality/darwin/mach.h`，personality 的其余部分调用的在 `internal.h` 的 Mach 一节，按文件排列。
+    `ulock` 归 `psynch.c`，不属于 Mach 的 `identitysvc` 归它唯一的调用者 `syscall.c`。
+
+    | 文件 | 职责 | 主要由它改的状态 |
+    | --- | --- | --- |
+    | `mach_port.c` | 端口名空间：查名、分配、按 channel 和对象找到或新建名字 | `DarwinAbiState` 的端口表和它的全部索引（名字、channel、种类、集合、空闲槽、就绪和定时器位图、活动 channel） |
+    | `mach_right.c` | guest 对权利的操作：引用计数、端口集合、guard、属性、销毁 | 端口上的计数、选项和集合成员 |
+    | `mach_message.c` | 进程内的消息：包、队列、收发的等待 | `DarwinPort` 的消息队列和等待者、包的缓存池 |
+    | `mach_channel.c` | 跨进程的消息：权利和内存与 channel 的互译，轮询 | 轮询的进度（`last_mach_poll_seq` 等）和缓冲 |
+    | `mach_notify.c` | no-senders、dead-name、send-possible 通知 | 端口上的通知登记、可写通知的登记 |
+    | `mach_timer.c` | `mk_timer_*` | 端口上的定时器 |
+    | `mach_semaphore.c` | 信号量，进程内的和共享的 | 端口上的计数和等待者、共享计数的映射 |
+    | `mach_host.c` | host 端口的请求、日历通知、host 特殊端口 | 实例的 `KernelDarwinHostPorts` |
+    | `mach_task.c` | task 和 thread 端口的请求：信息、策略、特殊端口、voucher | 进程的特殊端口、登记的端口、活动号 |
+    | `mach_vm.c` | `mach_vm` 的请求和 trap | 无，经 core 的 mmap 一族 |
+    | `mach.c` | `mach_msg` 的入口和分派 | bootstrap 查找失败的缓存、调用统计 |
+
+    归属还不完整的地方（只搬不改，所以留着）：进程的 fork、exec、退出在 `syscall.c` 里直接清空端口表、索引和包的
+    缓存池；`spawn.c` 直接设子进程的 bootstrap 和登记的端口；`snapshot.c` 恢复时直接写端口再重建索引；
+    `notify_watch_count` 由 `mach_message.c`、`mach_channel.c`、`mach_notify.c` 三处改；`mach_msg` 的分派函数约 700 行。
+  - 还没有拆：`iokit.c` 和 `bootstrap.c` 略超 3,000 行。
 - 第 9 步：core 和 abi（除 `abi/darwin/`）不再包含、也不再需要任何 Darwin 的头文件和单元。
   - 实例共享内存里 Darwin 的部分是 `KernelDarwinShared`（`personality/darwin/shared.h`），接在
     `KernelInstanceShared` 之后：会跑 Darwin 程序的宿主（Linux、macOS、iOS）映射
