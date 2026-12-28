@@ -747,7 +747,8 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
     if (strncmp(s, "gather_texture_2d", 17) == 0 || strncmp(s, "gather_depth_2d", 15) == 0) {
         return AIR_INTRIN_GATHER_2D;
     }
-    if (strncmp(s, "write_texture_3d", 16) == 0 || strncmp(s, "write_texture_2d_array", 22) == 0) {
+    if (strncmp(s, "write_texture_3d", 16) == 0 || strncmp(s, "write_texture_2d_array", 22) == 0 ||
+        strncmp(s, "write_texture_1d_array", 22) == 0) {
         return AIR_INTRIN_WRITE_3D;
     }
     if (strncmp(s, "write_texture_2d", 16) == 0 || strncmp(s, "write_texture_cube", 18) == 0 ||
@@ -771,7 +772,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         strncmp(s, "simd_ballot", 11) == 0 ||
         strcmp(s, "simd_all") == 0 || strncmp(s, "simd_all.", 9) == 0 ||
         strcmp(s, "simd_any") == 0 || strncmp(s, "simd_any.", 9) == 0 ||
-        strncmp(s, "simd_shuffle", 12) == 0 || strncmp(s, "quad_shuffle_xor.", 17) == 0 ||
+        strncmp(s, "simd_shuffle", 12) == 0 || strncmp(s, "quad_shuffle", 12) == 0 ||
         strncmp(s, "quad_broadcast.", 15) == 0 || strncmp(s, "quad_sum.", 9) == 0 ||
         strncmp(s, "simd_prefix_inclusive_sum.", 26) == 0 ||
         strncmp(s, "simd_prefix_exclusive_sum.", 26) == 0 ||
@@ -1464,6 +1465,29 @@ static uint32_t spv_as_raw_int_vec_f32(SpvEmitCtx *c, const SpvVal *v, SpvValKin
 
 // Pure 32-bit SPIR-V 1.0 emulation of 64-bit integers as uvec2 (lo, hi) so 64-bit Metal shaders
 // work universally on SwiftShader, WebGPU, and mobile Vulkan without Capability Int64.
+static uint32_t spv_u64_lt(SpvEmitCtx *c, uint32_t a, uint32_t b, int is_s) {
+    uint32_t alo = (*c->next_id)++, ahi = (*c->next_id)++, blo = (*c->next_id)++, bhi = (*c->next_id)++;
+    uint32_t hi_eq = (*c->next_id)++, hi_lt = (*c->next_id)++, lo_lt = (*c->next_id)++;
+    uint32_t eq_and = (*c->next_id)++, res = (*c->next_id)++;
+    spv_op(c->body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(c->body, c->id_u32); spv_push(c->body, alo); spv_push(c->body, a); spv_push(c->body, 0u);
+    spv_op(c->body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(c->body, c->id_u32); spv_push(c->body, ahi); spv_push(c->body, a); spv_push(c->body, 1u);
+    spv_op(c->body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(c->body, c->id_u32); spv_push(c->body, blo); spv_push(c->body, b); spv_push(c->body, 0u);
+    spv_op(c->body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(c->body, c->id_u32); spv_push(c->body, bhi); spv_push(c->body, b); spv_push(c->body, 1u);
+    spv_op(c->body, SPV_OP_IEQUAL, 5); spv_push(c->body, c->id_bool); spv_push(c->body, hi_eq); spv_push(c->body, ahi); spv_push(c->body, bhi);
+    if (is_s) {
+        uint32_t ahis = (*c->next_id)++, bhis = (*c->next_id)++;
+        spv_op(c->body, SPV_OP_BITCAST, 4); spv_push(c->body, c->id_i32); spv_push(c->body, ahis); spv_push(c->body, ahi);
+        spv_op(c->body, SPV_OP_BITCAST, 4); spv_push(c->body, c->id_i32); spv_push(c->body, bhis); spv_push(c->body, bhi);
+        spv_op(c->body, SPV_OP_SLESS_THAN, 5); spv_push(c->body, c->id_bool); spv_push(c->body, hi_lt); spv_push(c->body, ahis); spv_push(c->body, bhis);
+    } else {
+        spv_op(c->body, SPV_OP_ULESS_THAN, 5); spv_push(c->body, c->id_bool); spv_push(c->body, hi_lt); spv_push(c->body, ahi); spv_push(c->body, bhi);
+    }
+    spv_op(c->body, SPV_OP_ULESS_THAN, 5); spv_push(c->body, c->id_bool); spv_push(c->body, lo_lt); spv_push(c->body, alo); spv_push(c->body, blo);
+    spv_op(c->body, SPV_OP_LOGICAL_AND, 5); spv_push(c->body, c->id_bool); spv_push(c->body, eq_and); spv_push(c->body, hi_eq); spv_push(c->body, lo_lt);
+    spv_op(c->body, SPV_OP_LOGICAL_OR, 5); spv_push(c->body, c->id_bool); spv_push(c->body, res); spv_push(c->body, hi_lt); spv_push(c->body, eq_and);
+    return res;
+}
+
 static uint32_t spv_as_u64_pair(SpvEmitCtx *c, const SpvVal *v) {
     if (!c->id_uvec2) return 0u;
     if (v && (v->kind == SPV_VAL_U64 || v->kind == SPV_VAL_I64) && v->spv_id) return v->spv_id;
@@ -2834,7 +2858,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             const char *cn = mod->funcs[ins->callee_func_idx].name;
             if (!cn) continue;
             int is_w3d = (strncmp(cn, "air.write_texture_3d", 20) == 0);
-            int is_w2da = (strncmp(cn, "air.write_texture_2d_array", 26) == 0);
+            int is_w2da = (strncmp(cn, "air.write_texture_2d_array", 26) == 0 ||
+                           strncmp(cn, "air.write_texture_1d_array", 26) == 0);
             int is_w2da_u = (strncmp(cn, "air.write_texture_2d_array.u.", 29) == 0);
             int is_w2da_s = (strncmp(cn, "air.write_texture_2d_array.s.", 29) == 0);
             int is_w3d_u  = (strncmp(cn, "air.write_texture_3d.u.", 23) == 0);
@@ -5753,7 +5778,25 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             r = sext_r;
                         }
                     }
-                    PUB_V(this_val, ik, r);
+                    if (has_i64 && id_uvec2 && (ins->subop == 1 || ins->subop == 2) &&
+                        ins->type_idx < mod->type_count &&
+                        mod->types[ins->type_idx].kind == AIR_TY_INT &&
+                        mod->types[ins->type_idx].bits == 64u) {
+                        uint32_t lo_u = r, hi_u = id_c_u32_zero;
+                        if (ins->subop == 2) {
+                            uint32_t c31 = spv_emit_u32_const(&ctx, 31u);
+                            uint32_t hi_s = next_id++;
+                            lo_u = next_id++; hi_u = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_u32); spv_push(&body, lo_u); spv_push(&body, r);
+                            spv_op(&body, SPV_OP_SHIFT_RIGHT_ARITHMETIC, 5); spv_push(&body, id_i32); spv_push(&body, hi_s); spv_push(&body, r); spv_push(&body, c31);
+                            spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_u32); spv_push(&body, hi_u); spv_push(&body, hi_s);
+                        }
+                        uint32_t pair = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5); spv_push(&body, id_uvec2); spv_push(&body, pair); spv_push(&body, lo_u); spv_push(&body, hi_u);
+                        PUB_V(this_val, SPV_VAL_U64, pair);
+                    } else {
+                        PUB_V(this_val, ik, r);
+                    }
                     if (sv && sv->has_const_u32 && this_val < ssa_cap && ssa_vals) {
                         ssa_vals[this_val].has_const_u32 = 1;
                         ssa_vals[this_val].const_u32 = sv->const_u32;
@@ -7588,6 +7631,26 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t emit_glsl_op = glsl_op;
                     int is_vec = (dk >= SPV_VAL_VEC2 && dk <= SPV_VAL_VEC4) ||
                                  (v0 && v0->kind >= SPV_VAL_VEC2 && v0->kind <= SPV_VAL_VEC4);
+                    if (has_i64 && id_uvec2 && (glsl_op == GLSL_UCLAMP || glsl_op == GLSL_SCLAMP) &&
+                        ins->type_idx < mod->type_count &&
+                        mod->types[ins->type_idx].kind == AIR_TY_INT && mod->types[ins->type_idx].bits == 64u) {
+                        int is_s = (glsl_op == GLSL_SCLAMP);
+                        uint32_t xv = spv_as_u64_pair(&ctx, v0);
+                        uint32_t lov = spv_as_u64_pair(&ctx, v1);
+                        uint32_t hiv = spv_as_u64_pair(&ctx, v2);
+                        uint32_t c_lo = spv_u64_lt(&ctx, xv, lov, is_s);
+                        uint32_t c_lo_v = next_id++, t = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5); spv_push(&body, id_bvec2); spv_push(&body, c_lo_v); spv_push(&body, c_lo); spv_push(&body, c_lo);
+                        spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_uvec2); spv_push(&body, t); spv_push(&body, c_lo_v); spv_push(&body, lov); spv_push(&body, xv);
+                        uint32_t c_hi = spv_u64_lt(&ctx, hiv, t, is_s); // hiv < t <=> t > hiv
+                        uint32_t c_hi_v = next_id++, res = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5); spv_push(&body, id_bvec2); spv_push(&body, c_hi_v); spv_push(&body, c_hi); spv_push(&body, c_hi);
+                        spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_uvec2); spv_push(&body, res); spv_push(&body, c_hi_v); spv_push(&body, hiv); spv_push(&body, t);
+                        PUB_V(this_val, SPV_VAL_U64, res);
+                        out->lowered_intrinsics++;
+                        out->translated_insts++;
+                        continue;
+                    }
                     if (is_vec && has_int_vec_ops && (glsl_op == GLSL_UCLAMP || glsl_op == GLSL_SCLAMP)) {
                         int is_s = (glsl_op == GLSL_SCLAMP);
                         rk = (dk >= SPV_VAL_VEC2 && dk <= SPV_VAL_VEC4) ? dk :
@@ -8670,7 +8733,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->lowered_intrinsics++;
                     out->translated_insts++;
                 } else if (ik == AIR_INTRIN_WRITE_3D && has_stimg && id_uvec3) {
-                    int is_2da = (cname && strstr(cname, "2d_array") != NULL);
+                    int is_1da = (cname && strstr(cname, "1d_array") != NULL);
+                    int is_2da = (is_1da || (cname && strstr(cname, "2d_array") != NULL));
                     uint32_t stimg_var = 0u;
                     uint32_t stimg_ty = is_2da ? id_stimg_2da_ty : id_stimg_3d_ty;
                     int write_int_mode = 0; // 0=float, 1=uint, 2=sint
@@ -8695,7 +8759,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             const SpvVal *xyv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv0) : NULL;
                             const SpvVal *slv = (ins->op_count >= 3) ? READ_V(ins->ops[2], tv1) : NULL;
                             const SpvVal *dv = (ins->op_count >= 4) ? READ_V(ins->ops[3], tv2) : NULL;
-                            if (xyv && xyv->kind == SPV_VAL_VEC2 && xyv->spv_id) {
+                            if (is_1da) {
+                                cx = spv_as_u32(&ctx, xyv, id_c_u32_zero);
+                                cy = id_c_u32_zero;
+                            } else if (xyv && xyv->kind == SPV_VAL_VEC2 && xyv->spv_id) {
                                 uint16_t cop = ((stage == AIR_FUNC_KERNEL || has_int_vec_ops) && !xyv->is_num_int_vec)
                                                    ? SPV_OP_BITCAST : SPV_OP_CONVERT_F_TO_U;
                                 uint32_t fx = next_id++, fy = next_id++;
