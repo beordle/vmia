@@ -105,6 +105,7 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 }
 
 #include "wave5.m"
+#include "wave6.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -114,9 +115,11 @@ int main(int argc, char **argv) {
         }
         const char *lib_path = argv[1];
         const char *out_dir = argv[2];
-        const char *w5_filter = (argc >= 4) ? argv[3] : NULL;
-        int only_wave5 = (w5_filter != NULL);
-        if (w5_filter && strcmp(w5_filter, "--wave5") == 0) w5_filter = NULL;
+        const char *w_filter = (argc >= 4) ? argv[3] : NULL;
+        int only_wave5 = (w_filter && strcmp(w_filter, "--wave5") == 0);
+        int only_wave6 = (w_filter && strcmp(w_filter, "--wave6") == 0);
+        int only_filtered = (w_filter != NULL);
+        if (only_wave5 || only_wave6) w_filter = NULL;
         [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         char mpath[512];
@@ -135,7 +138,7 @@ int main(int argc, char **argv) {
         if (!lib) { fprintf(stderr, "newLibraryWithData failed: %s\n", err.localizedDescription.UTF8String); return 1; }
         id<MTLCommandQueue> queue = [dev newCommandQueue];
 
-        if (!only_wave5) {
+        if (!only_filtered) {
 
         // ---- 01: Clear color (BGRA8Unorm & RGBA8Unorm swizzle check) ----
         {
@@ -2236,9 +2239,10 @@ int main(int argc, char **argv) {
                 dump_tex2d_rgba8(out_dir, "68_stencil_render_clear_load", rt, W, H);
             }
         }
-        } // end if (!only_wave5)
+        } // end if (!only_filtered)
 
-        run_wave5_tests(dev, queue, lib, out_dir, w5_filter);
+        if (!only_wave6) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }
