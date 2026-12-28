@@ -1049,6 +1049,49 @@ static uint32_t llvm_struct_field_offset(LLVMTypeRef st, unsigned field_idx) {
     return off;
 }
 
+static void llvm_flatten_const_to_words(LLVMValueRef v, uint32_t *words, uint32_t max_words, uint32_t byte_off, int depth) {
+    if (!v || depth > 8 || g_llvm.is_undef(v) || g_llvm.is_null(v)) return;
+    LLVMTypeRef ty = g_llvm.type_of(v);
+    if (!ty) return;
+    unsigned tk = g_llvm.type_kind(ty);
+    if (tk == LLVM_TK_FLOAT || tk == LLVM_TK_HALF || tk == LLVM_TK_DOUBLE || tk == LLVM_TK_BFLOAT) {
+        int loses = 0;
+        float fv = (float)g_llvm.const_real_dbl(v, &loses);
+        uint32_t wi = byte_off >> 2;
+        if (wi < max_words) memcpy(&words[wi], &fv, 4);
+    } else if (tk == LLVM_TK_INT) {
+        uint64_t uv = g_llvm.const_int_zext(v);
+        uint32_t wi = byte_off >> 2;
+        if (wi < max_words) words[wi] = (uint32_t)uv;
+        if (g_llvm.int_width && g_llvm.int_width(ty) == 64u && wi + 1u < max_words) {
+            words[wi + 1u] = (uint32_t)(uv >> 32);
+        }
+    } else if (tk == LLVM_TK_VEC && g_llvm.get_agg_elem) {
+        unsigned vn = g_llvm.vec_size(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(et, &esz, &eal, 0);
+        for (unsigned k = 0; k < vn; ++k) {
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + k * esz, depth + 1);
+        }
+    } else if (tk == LLVM_TK_ARRAY && g_llvm.get_agg_elem) {
+        unsigned n = g_llvm.array_len(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(et, &esz, &eal, 0);
+        uint32_t stride = align_up_u32(esz, eal);
+        for (unsigned k = 0; k < n; ++k) {
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + k * stride, depth + 1);
+        }
+    } else if (tk == LLVM_TK_STRUCT && g_llvm.get_agg_elem) {
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        for (unsigned k = 0; k < nf && k < 256u; ++k) {
+            uint32_t foff = llvm_struct_field_offset(ty, k);
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + foff, depth + 1);
+        }
+    }
+}
+
 static void lower_compute_gep_layout(AirInst *ai, LLVMValueRef ins) {
     LLVMTypeRef cur_ty = g_llvm.gep_src_elem_ty(ins);
     if (!cur_ty) return;
@@ -1613,6 +1656,29 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                              vetk == LLVM_TK_BFLOAT || vetk == LLVM_TK_INT)) {
                             comps = (uint8_t)vn;
                             if (vetk == LLVM_TK_INT) is_int = 1;
+                        }
+                    } else if (etk == LLVM_TK_STRUCT && !inner_len) {
+                        uint32_t ssz = 0u, sal = 4u;
+                        llvm_type_size_align(ety, &ssz, &sal, 0);
+                        uint32_t sstride = align_up_u32(ssz, sal);
+                        uint32_t total_words = (sstride >= 4u && (sstride & 3u) == 0u) ? (outer_len * (sstride >> 2)) : 0u;
+                        if (total_words >= 1u && total_words <= 256u) {
+                            uint32_t *words = calloc(total_words, sizeof(uint32_t));
+                            if (words) {
+                                for (unsigned ei = 0; ei < outer_len; ++ei) {
+                                    LLVMValueRef ev = g_llvm.get_agg_elem(init, ei);
+                                    llvm_flatten_const_to_words(ev, words, total_words, ei * sstride, 0);
+                                }
+                                uint32_t sid = global_ssa++;
+                                uint32_t idx = out->const_arr_count++;
+                                out->const_arr_ssas[idx] = sid;
+                                out->const_arr_lens[idx] = total_words;
+                                out->const_arr_inner[idx] = 0u;
+                                out->const_arr_comps[idx] = 1u;
+                                out->const_arr_is_int[idx] = 0u;
+                                out->const_arr_data[idx] = words;
+                                lower_put_val(&lc, g, sid);
+                            }
                         }
                     }
                     if (alen >= 1u && alen <= 256u && comps >= 1u) {
