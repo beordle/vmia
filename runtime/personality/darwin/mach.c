@@ -1,32 +1,21 @@
-// Darwin Mach ports, channel IPC transport, local messaging, semaphores/timers, and Mach VM/Task RPCs.
-// Split from personality/darwin/syscall.c (shared internal helpers in personality/darwin/internal.h).
+// The Mach message trap (mach_msg): it sends to and receives from ports, and passes a request on a port
+// the kernel itself answers to the file that has the port's subject (mach_right.c, mach_host.c,
+// mach_task.c, mach_vm.c, ...). What --debug syscall-stats says of these calls is counted here too.
 
 #include "personality/darwin/mach.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/iokit.h"
-#include "personality/darwin/surface.h"
 #include "personality/darwin/windowserver.h"
-#include "personality/darwin/workqueue.h"
 #include "personality/darwin/xpc.h"
-#include "personality/darwin/shared.h"
 #include "core/linux_errno.h"
-#include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/waiter.h"
-#include "core/host_memory.h"
-#include "core/instance/instance.h"
-#include "core/instance/process_table.h"
-#include "core/mm/mm.h"
 #include "core/task/clock.h"
-#include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
-#include "core/task/sys_signal.h"
-#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <assert.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret) {

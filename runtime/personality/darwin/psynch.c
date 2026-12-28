@@ -1,4 +1,4 @@
-// Darwin psynch_mutex, psynch_cv, psynch_rwlock, and ulock owner validation.
+// Darwin psynch_mutex, psynch_cv, psynch_rwlock, and ulock (__ulock_wait, __ulock_wake).
 // Split from personality/darwin/syscall.c (shared internal helpers in personality/darwin/internal.h).
 
 #include "personality/darwin/internal.h"
