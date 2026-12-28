@@ -120,6 +120,7 @@ typedef struct {
 typedef struct {
     uint32_t type_idx;
     uint8_t is_float;
+    uint8_t is_raw_bits;      // 1 = vec_bits[0..vec_len-1] hold raw 32-bit int bit patterns (not f32)
     uint8_t is_null;
     uint8_t is_undef;
     uint8_t vec_len;          // 0 = scalar, 2..4 = float vector constant (lanes in vec_bits[0..vec_len-1])

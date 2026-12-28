@@ -617,20 +617,36 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
             } else {
                 // air_spirv represents <2..4 x int> vectors as float vec2/3/4 (SPV_VAL_VEC2/3/4).
                 // Sign-extend integer lanes so negative offsets (e.g. <-1, 0> in sdf_gen_gradients) stay exact.
+                // For 32-bit int vectors with lanes outside exact f32 integer range (±2^24, e.g. 0x7FFFFFFF /
+                // 0x80000000 bitmasks), store raw 32-bit words with is_raw_bits=1 to avoid float rounding/overflow.
                 c->is_float = 1;
+                int64_t svs[4] = {0, 0, 0, 0};
+                uint32_t uvs[4] = {0, 0, 0, 0};
+                int needs_raw = 0;
                 for (unsigned k = 0; k < vn; ++k) {
                     LLVMValueRef ev = g_llvm.get_agg_elem(v, k);
                     int64_t sv = 0;
+                    uint64_t uv = 0;
                     if (ev && !g_llvm.is_undef(ev) && !g_llvm.is_null(ev)) {
-                        uint64_t uv = g_llvm.const_int_zext(ev);
+                        uv = g_llvm.const_int_zext(ev);
                         if (eb < 64u && (uv & (1ULL << (eb - 1u)))) {
                             sv = (int64_t)(uv | (~0ULL << eb));
                         } else {
                             sv = (int64_t)uv;
                         }
                     }
-                    float fv = (float)sv;
-                    memcpy(&c->vec_bits[k], &fv, sizeof(fv));
+                    svs[k] = sv;
+                    uvs[k] = (uint32_t)uv;
+                    if (eb == 32u && (sv < -16777216LL || sv > 16777216LL)) needs_raw = 1;
+                }
+                if (needs_raw) {
+                    c->is_raw_bits = 1;
+                    for (unsigned k = 0; k < vn; ++k) c->vec_bits[k] = uvs[k];
+                } else {
+                    for (unsigned k = 0; k < vn; ++k) {
+                        float fv = (float)svs[k];
+                        memcpy(&c->vec_bits[k], &fv, sizeof(fv));
+                    }
                 }
             }
             c->bits = c->vec_bits[0];
@@ -1796,7 +1812,15 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         if (aty && g_llvm.type_kind(aty) == LLVM_TK_ARRAY) {
                             unsigned alen = g_llvm.array_len(aty);
                             LLVMTypeRef ety = g_llvm.elem_type(aty);
-                            if (alen >= 2u && alen <= 64u && ety) {
+                            if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT) {
+                                uint32_t sz = 0, al = 4;
+                                llvm_type_size_align(aty, &sz, &al, 0);
+                                uint32_t nwords = (sz + 3u) >> 2;
+                                if (nwords >= 2u && nwords <= 255u) {
+                                    ai->subop = (uint8_t)nwords;
+                                    ai->type_idx = UINT32_MAX; // flat f32 word array
+                                }
+                            } else if (alen >= 2u && alen <= 64u && ety) {
                                 ai->subop = (uint8_t)alen;
                                 ai->type_idx = lower_add_type(&lc, ety);
                             }
