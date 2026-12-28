@@ -7595,7 +7595,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     mod->types[mod->types[ins->type_idx].elem_type].bits >= 32u) {
                     ivec_n = mod->types[ins->type_idx].count;
                 }
-                int is_sub32_ivec_shift = (has_int_vec_ops && !is_bool_op && !ivec_n && ins->subop >= 7 && ins->subop <= 12 &&
+                int is_sub32_ivec_shift = (has_int_vec_ops && !is_bool_op && !ivec_n &&
+                                           (ins->subop <= 2 || (ins->subop >= 7 && ins->subop <= 12)) &&
                                            ins->type_idx < mod->type_count &&
                                            mod->types[ins->type_idx].kind == AIR_TY_VEC &&
                                            mod->types[ins->type_idx].count >= 2u && mod->types[ins->type_idx].count <= 4u &&
@@ -7966,28 +7967,71 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_push(&body, res);
                     spv_push(&body, lhs);
                     spv_push(&body, rhs);
+                    if (ik == SPV_VAL_U32 && (ins->subop <= 2 || ins->subop == 7) &&
+                        ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_INT &&
+                        (mod->types[ins->type_idx].bits == 8u || mod->types[ins->type_idx].bits == 16u)) {
+                        uint32_t cm = spv_emit_u32_const(&ctx, (1u << mod->types[ins->type_idx].bits) - 1u);
+                        uint32_t mres = next_id++;
+                        spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                        spv_push(&body, id_u32); spv_push(&body, mres); spv_push(&body, res); spv_push(&body, cm);
+                        res = mres;
+                    }
                     PUB_V(this_val, ik, res);
-                } else if (has_int_vec_ops && !is_bool_op && !ivec_n && ins->subop >= 7 && ins->subop <= 12 &&
-                           ins->type_idx < mod->type_count &&
-                           mod->types[ins->type_idx].kind == AIR_TY_VEC &&
-                           mod->types[ins->type_idx].count >= 2u && mod->types[ins->type_idx].count <= 4u &&
-                           mod->types[ins->type_idx].elem_type < mod->type_count &&
-                           mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
-                           mod->types[mod->types[ins->type_idx].elem_type].bits < 32u) {
+                } else if (is_sub32_ivec_shift) {
                     uint32_t vn = mod->types[ins->type_idx].count;
                     uint32_t ebits = mod->types[mod->types[ins->type_idx].elem_type].bits;
                     SpvValKind vk = (vn == 2u) ? SPV_VAL_VEC2 : ((vn == 3u) ? SPV_VAL_VEC3 : SPV_VAL_VEC4);
+                    int is_arith = (ins->subop <= 2);
                     int is_s = (ins->subop == 9);
-                    uint32_t vty = is_s ? ((vn == 2u) ? id_ivec2 : ((vn == 3u) ? id_ivec3 : id_ivec4))
-                                        : ((vn == 2u) ? id_uvec2 : ((vn == 3u) ? id_uvec3 : id_uvec4));
+                    if (is_arith && (ebits == 8u || ebits == 16u)) {
+                        /* Check if this narrow-int vector result (or an extracted lane) is consumed as signed */
+                        for (size_t ui = i + 1; ui < mod->inst_count && !is_s; ++ui) {
+                            const AirInst *uins = &mod->insts[ui];
+                            int uses_me = 0;
+                            for (uint32_t oi = 0; oi < uins->op_count; ++oi)
+                                if (uins->ops[oi] == this_val) { uses_me = 1; break; }
+                            if (!uses_me) continue;
+                            if ((uins->op == AIR_OP_CAST && (uins->subop == 2 || uins->subop == 6)) ||
+                                (uins->op == AIR_OP_BINOP && (uins->subop == 4 || uins->subop == 6 || uins->subop == 9)) ||
+                                (uins->op == AIR_OP_CMP && uins->subop >= 38)) {
+                                is_s = 1;
+                            } else if (uins->op == AIR_OP_CALL && uins->callee_func_idx < mod->func_count) {
+                                const char *ucn = mod->funcs[uins->callee_func_idx].name;
+                                if (ucn && (strstr(ucn, ".s.") || strncmp(ucn, "llvm.abs.", 9) == 0)) is_s = 1;
+                            } else if (uins->op == AIR_OP_EXTRACTELT) {
+                                uint32_t essa = uins->ssa_id;
+                                for (size_t vi = ui + 1; vi < mod->inst_count && !is_s; ++vi) {
+                                    const AirInst *vins = &mod->insts[vi];
+                                    int uses_e = 0;
+                                    for (uint32_t oi = 0; oi < vins->op_count; ++oi)
+                                        if (vins->ops[oi] == essa) { uses_e = 1; break; }
+                                    if (!uses_e) continue;
+                                    if ((vins->op == AIR_OP_CAST && (vins->subop == 2 || vins->subop == 6)) ||
+                                        (vins->op == AIR_OP_BINOP && (vins->subop == 4 || vins->subop == 6 || vins->subop == 9)) ||
+                                        (vins->op == AIR_OP_CMP && vins->subop >= 38)) {
+                                        is_s = 1;
+                                    } else if (vins->op == AIR_OP_CALL && vins->callee_func_idx < mod->func_count) {
+                                        const char *vcn = mod->funcs[vins->callee_func_idx].name;
+                                        if (vcn && (strstr(vcn, ".s.") || strncmp(vcn, "llvm.abs.", 9) == 0)) is_s = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    uint32_t uty = (vn == 2u) ? id_uvec2 : ((vn == 3u) ? id_uvec3 : id_uvec4);
+                    uint32_t ity = (vn == 2u) ? id_ivec2 : ((vn == 3u) ? id_ivec3 : id_ivec4);
+                    uint32_t vty = (is_s || is_arith) ? ity : uty;
                     uint16_t spv_bin = SPV_OP_SHIFT_LEFT_LOGICAL;
-                    if (ins->subop == 8) spv_bin = SPV_OP_SHIFT_RIGHT_LOGICAL;
+                    if (ins->subop == 0) spv_bin = SPV_OP_IADD;
+                    else if (ins->subop == 1) spv_bin = SPV_OP_ISUB;
+                    else if (ins->subop == 2) spv_bin = SPV_OP_IMUL;
+                    else if (ins->subop == 8) spv_bin = SPV_OP_SHIFT_RIGHT_LOGICAL;
                     else if (ins->subop == 9) spv_bin = SPV_OP_SHIFT_RIGHT_ARITHMETIC;
                     else if (ins->subop == 10) spv_bin = SPV_OP_BITWISE_AND;
                     else if (ins->subop == 11) spv_bin = SPV_OP_BITWISE_OR;
                     else if (ins->subop == 12) spv_bin = SPV_OP_BITWISE_XOR;
-                    uint32_t lhs = spv_as_int_vec(&ctx, vl, vn, is_s);
-                    uint32_t rhs = spv_as_int_vec(&ctx, vr, vn, 0);
+                    uint32_t lhs = spv_as_int_vec(&ctx, vl, vn, (is_s || is_arith) ? 1 : 0);
+                    uint32_t rhs = spv_as_int_vec(&ctx, vr, vn, is_arith ? 1 : 0);
                     if (ins->subop == 8 && (ebits == 8u || ebits == 16u)) {
                         uint32_t cm = spv_emit_u32_const(&ctx, (1u << ebits) - 1u);
                         uint32_t vm = next_id++, ml = next_id++;
@@ -8000,6 +8044,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     uint32_t iv = next_id++;
                     spv_op(&body, spv_bin, 5); spv_push(&body, vty); spv_push(&body, iv); spv_push(&body, lhs); spv_push(&body, rhs);
+                    if (is_arith && is_s && (ebits == 8u || ebits == 16u)) {
+                        uint32_t c_nb = spv_emit_u32_const(&ctx, ebits);
+                        uint32_t sx = next_id++;
+                        spv_op(&body, SPV_OP_BIT_FIELD_S_EXTRACT, 6);
+                        spv_push(&body, ity); spv_push(&body, sx); spv_push(&body, iv);
+                        spv_push(&body, id_c_u32_zero); spv_push(&body, c_nb);
+                        iv = sx;
+                    } else if (is_arith) {
+                        uint32_t uiv = next_id++;
+                        spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, uty); spv_push(&body, uiv); spv_push(&body, iv);
+                        iv = uiv;
+                        vty = uty;
+                    }
                     if (!is_s && (ebits == 8u || ebits == 16u)) {
                         uint32_t cm = spv_emit_u32_const(&ctx, (1u << ebits) - 1u);
                         uint32_t vm = next_id++, mi = next_id++;

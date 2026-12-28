@@ -1997,14 +1997,48 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     }
                     break;
                 case LLVM_OP_INSERTVAL:
-                    ai = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
-                    if (ai && g_llvm.num_operands(ins) >= 2) {
+                    if (g_llvm.num_operands(ins) >= 2) {
                         const unsigned *idxs = g_llvm.get_indices(ins);
                         unsigned ni = g_llvm.get_num_indices(ins);
-                        ai->ops[0] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 0));
-                        ai->ops[1] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 1));
-                        ai->ops[2] = (idxs && ni >= 1) ? idxs[0] : 0u;
-                        ai->op_count = 3;
+                        uint32_t dst_fi = (idxs && ni >= 1) ? idxs[0] : 0u;
+                        LLVMValueRef op0 = g_llvm.get_operand(ins, 0);
+                        LLVMTypeRef ty0 = op0 ? g_llvm.type_of(op0) : NULL;
+                        uint32_t base_ssa = UINT32_MAX;
+                        if (op0 && ty0 && g_llvm.is_const(op0) && !g_llvm.is_undef(op0) &&
+                            g_llvm.type_kind(ty0) == LLVM_TK_STRUCT &&
+                            g_llvm.count_struct_elems && g_llvm.get_agg_elem) {
+                            unsigned nf = g_llvm.count_struct_elems(ty0);
+                            if (nf > 0 && nf <= 16) {
+                                uint32_t st_ty_idx = lower_add_type(&lc, ty0);
+                                uint32_t agg_ssa = UINT32_MAX;
+                                for (unsigned fi = 0; fi < nf; ++fi) {
+                                    if (fi == dst_fi) continue;
+                                    LLVMValueRef fv = g_llvm.get_agg_elem(op0, fi);
+                                    if (!fv || g_llvm.is_undef(fv)) continue;
+                                    uint32_t f_ssa = lower_resolve_op(&lc, fv);
+                                    AirInst *iv = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
+                                    if (!iv) break;
+                                    uint32_t new_ssa = ssa_next++;
+                                    iv->ssa_id = new_ssa;
+                                    iv->type_idx = st_ty_idx;
+                                    iv->ops[0] = agg_ssa;
+                                    iv->ops[1] = f_ssa;
+                                    iv->ops[2] = fi;
+                                    iv->op_count = 3;
+                                    agg_ssa = new_ssa;
+                                }
+                                base_ssa = agg_ssa;
+                            }
+                        }
+                        if (base_ssa == UINT32_MAX) base_ssa = lower_resolve_op(&lc, op0);
+                        uint32_t val_ssa = lower_resolve_op(&lc, g_llvm.get_operand(ins, 1));
+                        ai = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
+                        if (ai) {
+                            ai->ops[0] = base_ssa;
+                            ai->ops[1] = val_ssa;
+                            ai->ops[2] = dst_fi;
+                            ai->op_count = 3;
+                        }
                     }
                     break;
                 case LLVM_OP_PHI:
