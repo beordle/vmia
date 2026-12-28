@@ -1108,6 +1108,7 @@ typedef struct {
     VkVertexInputBindingDescription vbinds[16];
     VkVertexInputAttributeDescription vattrs[16];
     struct { uint32_t binding; uint32_t divisor; } vdivs[16];
+    uint32_t vdiv_strides[16];
     uint32_t ndiv;
     uint32_t natt;
     VkPipelineColorBlendAttachmentState cbas[4];
@@ -1678,6 +1679,7 @@ static void *vk_context_create(void) {
     int has_occ_precise = enabled_features[23] ? 1 : 0;
     int has_vtx_divisor = 0;
     static const char *const kExtsBoth[2] = {"VK_EXT_vertex_attribute_divisor", "VK_KHR_sampler_mirror_clamp_to_edge"};
+    static const char *const kExtDiv[1] = {"VK_EXT_vertex_attribute_divisor"};
     static const char *const kExtMirror[1] = {"VK_KHR_sampler_mirror_clamp_to_edge"};
     struct { uint32_t sType; void *pNext; uint32_t div; uint32_t zero_div; } div_feats = {
         1000190002u, NULL, 1u, 0u,
@@ -1713,14 +1715,22 @@ static void *vk_context_create(void) {
     if (dev_rc == VK_SUCCESS && dev) {
         has_vtx_divisor = 1;
     } else {
-        dci.pNext = NULL;
+        dci.pNext = &div_feats;
         dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = kExtMirror;
+        dci.ppEnabledExtensionNames = kExtDiv;
         dev_rc = create_dev(chosen, &dci, NULL, &dev);
-        if (dev_rc != VK_SUCCESS || !dev) {
-            dci.enabledExtensionCount = 0;
-            dci.ppEnabledExtensionNames = NULL;
+        if (dev_rc == VK_SUCCESS && dev) {
+            has_vtx_divisor = 1;
+        } else {
+            dci.pNext = NULL;
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = kExtMirror;
             dev_rc = create_dev(chosen, &dci, NULL, &dev);
+            if (dev_rc != VK_SUCCESS || !dev) {
+                dci.enabledExtensionCount = 0;
+                dci.ppEnabledExtensionNames = NULL;
+                dev_rc = create_dev(chosen, &dci, NULL, &dev);
+            }
         }
     }
 #endif
@@ -3829,6 +3839,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             VkVertexInputBindingDescription vbinds[16];
             VkVertexInputAttributeDescription vattrs[16];
             struct { uint32_t binding; uint32_t divisor; } vdivs[16];
+            uint32_t vdiv_strides[16] = {0};
             uint32_t ndiv = 0;
             uint32_t nb = d->vertex_layout_count < 16 ? d->vertex_layout_count : 16;
             uint32_t na = d->vertex_attr_count < 16 ? d->vertex_attr_count : 16;
@@ -3842,16 +3853,18 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 uint32_t sr = d->vertex_layouts[i].step_rate;
                 uint32_t eff_stride = (sf == 0u) ? 0u : d->vertex_layouts[i].stride;
                 uint32_t eff_rate = (sf == 2u) ? 1u : 0u;
+                if (sf == 2u && sr > 1u && ndiv < 16u) {
+                    vdivs[ndiv].binding = bi;
+                    vdivs[ndiv].divisor = sr;
+                    vdiv_strides[ndiv] = eff_stride;
+                    ndiv++;
+                    if (!c->has_vtx_divisor) eff_stride = 0u;
+                }
                 vbinds[out_nb++] = (VkVertexInputBindingDescription){
                     .binding = bi,
                     .stride = eff_stride,
                     .inputRate = eff_rate,
                 };
-                if (sf == 2u && sr > 1u && ndiv < 16u) {
-                    vdivs[ndiv].binding = bi;
-                    vdivs[ndiv].divisor = sr;
-                    ndiv++;
-                }
             }
             nb = out_nb;
             for (uint32_t i = 0; i < na; ++i) {
@@ -4007,6 +4020,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             memcpy(pso->vbinds, vbinds, sizeof(vbinds));
             memcpy(pso->vattrs, vattrs, sizeof(vattrs));
             memcpy(pso->vdivs, vdivs, sizeof(vdivs));
+            memcpy(pso->vdiv_strides, vdiv_strides, sizeof(vdiv_strides));
             pso->natt = natt;
             memcpy(pso->cbas, cbas, sizeof(cbas));
             pso->rp = pso_rp ? pso_rp : c->default_rp;
@@ -4015,8 +4029,8 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             pso->vspec_info = vfn->spec_info;
             if (ffn) pso->fspec_info = ffn->spec_info;
             if (g_vk_trace) {
-                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u (lazy)",
-                        pso->vname, pso->fname, natt, na, nb);
+                fprintf(stderr, "[vk-pso] vs=%s fs=%s natt=%u na=%u nb=%u ndiv=%u hdiv=%d (lazy)",
+                        pso->vname, pso->fname, natt, na, nb, ndiv, c->has_vtx_divisor);
                 for (uint32_t ci = 0; ci < dcnt; ++ci) {
                     const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
                     if (ci > 0 && ca->pixel_format == 0u) continue;
@@ -5212,6 +5226,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuBuffer *blit_out_bufs[16] = {0};
         uint32_t blit_out_n = 0;
         VkGpuBuffer *cur_vbs[VMIA_VK_MAX_BUFFERS] = {0};
+        VkBuffer cur_vb_h[VMIA_VK_MAX_BUFFERS] = {0};
+        VkDeviceSize cur_vb_offs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_fbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_cbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuTexture *cur_comp_texs[VMIA_VK_MAX_STORAGE_IMAGES] = {0};
@@ -5647,6 +5663,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i) {
                                     vbs[i] = c->dummy_buf;
                                     offs[i] = 0;
+                                    cur_vb_h[i] = c->dummy_buf;
+                                    cur_vb_offs[i] = 0;
                                 }
                                 c->cmd_bind_vbs(cb, 0, VMIA_VK_MAX_BUFFERS, vbs, offs);
                             }
@@ -5822,6 +5840,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     desc_dirty[VMIA_VK_SET_VERTEX] = 1;
                     pc_dirty = 1;
                     // Pitfall 2: dual-bind as stage-in vertex buffer too.
+                    cur_vb_h[bb.index] = buf->buf;
+                    cur_vb_offs[bb.index] = bb.offset;
                     if (cb && in_rp && c->cmd_bind_vbs) {
                         VkDeviceSize off = bb.offset;
                         c->cmd_bind_vbs(cb, bb.index, 1, &buf->buf, &off);
@@ -5839,6 +5859,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     vk_pc_set_sub_words(&pc, VMIA_VK_SET_VERTEX, bb.index, sub_words);
                     desc_dirty[VMIA_VK_SET_VERTEX] = 1;
                     pc_dirty = 1;
+                    cur_vb_h[bb.index] = buf->buf;
+                    cur_vb_offs[bb.index] = bb.offset;
                     if (cb && in_rp && c->cmd_bind_vbs) {
                         VkDeviceSize off = bb.offset;
                         c->cmd_bind_vbs(cb, bb.index, 1, &buf->buf, &off);
@@ -6067,8 +6089,30 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].dstColorBlendFactor : 0,
                             (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].colorWriteMask : 0);
                 }
-                c->cmd_draw(cb, dr.vertex_count, dr.instance_count ? dr.instance_count : 1,
-                            dr.vertex_start, dr.base_instance);
+                uint32_t inst_cnt = dr.instance_count ? dr.instance_count : 1u;
+                if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
+                    for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                        for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                            uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                            uint32_t sr = cur_pso->vdivs[di_idx].divisor;
+                            if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
+                                VkDeviceSize off = cur_vb_offs[bi] +
+                                                   (VkDeviceSize)((dr.base_instance + ii) / sr) *
+                                                       (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
+                                c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                            }
+                        }
+                        c->cmd_draw(cb, dr.vertex_count, 1u, dr.vertex_start, dr.base_instance + ii);
+                    }
+                    for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                        uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                        if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
+                            c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
+                        }
+                    }
+                } else {
+                    c->cmd_draw(cb, dr.vertex_count, inst_cnt, dr.vertex_start, dr.base_instance);
+                }
                 stat_draws++;
                 rp_draw_count++;
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED && hdr.size >= sizeof(VmiaGpuCmdDrawIndexed) &&
@@ -6180,8 +6224,30 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         rp_mega_h = sh;
                         scaled_this_draw = 1;
                     }
-                    c->cmd_draw_indexed(cb, di.index_count, di.instance_count ? di.instance_count : 1,
-                                        0, di.base_vertex, di.base_instance);
+                    uint32_t inst_cnt = di.instance_count ? di.instance_count : 1u;
+                    if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
+                        for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                            for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                                uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                                uint32_t sr = cur_pso->vdivs[di_idx].divisor;
+                                if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
+                                    VkDeviceSize off = cur_vb_offs[bi] +
+                                                       (VkDeviceSize)((di.base_instance + ii) / sr) *
+                                                           (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
+                                    c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                                }
+                            }
+                            c->cmd_draw_indexed(cb, di.index_count, 1u, 0, di.base_vertex, di.base_instance + ii);
+                        }
+                        for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                            uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                            if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
+                                c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
+                            }
+                        }
+                    } else {
+                        c->cmd_draw_indexed(cb, di.index_count, inst_cnt, 0, di.base_vertex, di.base_instance);
+                    }
                     if (scaled_this_draw) {
                         VkViewport fvp = {0.0f, (float)cur_rt->height, (float)cur_rt->width, -(float)cur_rt->height, 0.0f, 1.0f};
                         VkRect2D fsc = {0, 0, cur_rt->width, cur_rt->height};
