@@ -889,8 +889,10 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             }
         } else if (slen == 13 && memcmp(s, "air.sample_id", 13) == 0 && !is_output) {
             desc.kind = AIR_BIND_SAMPLE_ID; has_kind = 1;
-        } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0 && is_output) {
-            desc.kind = AIR_BIND_SAMPLE_MASK_OUT; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0) {
+            desc.kind = is_output ? AIR_BIND_SAMPLE_MASK_OUT : AIR_BIND_SAMPLE_MASK_IN; has_kind = 1;
+        } else if (slen == 18 && memcmp(s, "air.sample_mask_in", 18) == 0 && !is_output) {
+            desc.kind = AIR_BIND_SAMPLE_MASK_IN; has_kind = 1;
         } else if (slen == 12 && memcmp(s, "air.position", 12) == 0) {
             desc.kind = AIR_BIND_POSITION_OUT; has_kind = 1;
         } else if (slen == 14 && memcmp(s, "air.point_size", 14) == 0) {

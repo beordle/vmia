@@ -2296,7 +2296,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         id_var_fout_slots[0] = id_var_out;
     }
     int has_vertex_id = 0, has_instance_id = 0, has_base_instance = 0, has_fragcoord = 0, has_frontfacing = 0, has_pointcoord = 0;
-    int has_sample_id = 0, has_sample_mask_out = 0;
+    int has_sample_id = 0, has_sample_mask_out = 0, has_sample_mask_in = 0;
     int has_point_size_out = 0, has_frag_depth_out = 0, has_dual_src1 = 0;
     uint32_t clip_dist_count = 0u;
     int has_gid = 0, has_lid = 0, has_wid = 0, has_lidx = 0, has_num_wg = 0;
@@ -2323,6 +2323,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_FRONT_FACING) has_frontfacing = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_POINT_COORD) has_pointcoord = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_SAMPLE_ID) has_sample_id = 1;
+        else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_SAMPLE_MASK_IN) has_sample_mask_in = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_SAMPLE_MASK_OUT) {
             has_sample_mask_out = 1;
             uint32_t fi = (b->arg_index < 8u) ? b->arg_index : frag_field_cnt;
@@ -2480,7 +2481,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     }
     uint32_t id_ptr_in_u32 = ((stage == AIR_FUNC_VERTEX && (has_vertex_id || has_instance_id)) ||
                               (stage == AIR_FUNC_KERNEL && (has_lidx || has_sg_sz || has_sg_lid || has_sg_id)) ||
-                              (stage == AIR_FUNC_FRAGMENT && (has_sg_sz || has_sample_id))) ? next_id++ : 0;
+                              (stage == AIR_FUNC_FRAGMENT && (has_sg_sz || has_sample_id || has_sample_mask_in))) ? next_id++ : 0;
     uint32_t id_ptr_in_bool = (stage == AIR_FUNC_FRAGMENT && has_frontfacing) ? next_id++ : 0;
     uint32_t id_ptr_in_vec2 = (stage == AIR_FUNC_FRAGMENT && has_pointcoord) ? next_id++ : 0;
     uint32_t id_ptr_out_f32 = ((stage == AIR_FUNC_VERTEX && (has_point_size_out || clip_dist_count > 0u)) ||
@@ -2506,7 +2507,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_var_pointcoord = (stage == AIR_FUNC_FRAGMENT && has_pointcoord) ? next_id++ : 0;
     uint32_t id_var_sampleid = (stage == AIR_FUNC_FRAGMENT && has_sample_id) ? next_id++ : 0;
     uint32_t id_var_samplemask = (stage == AIR_FUNC_FRAGMENT && has_sample_mask_out) ? next_id++ : 0;
-    uint32_t id_arr_samplemask = 0u, id_ptr_out_samplemask = 0u, id_ptr_out_u32 = 0u;
+    uint32_t id_var_samplemask_in = (stage == AIR_FUNC_FRAGMENT && has_sample_mask_in) ? next_id++ : 0;
+    uint32_t id_arr_samplemask = 0u, id_ptr_out_samplemask = 0u, id_ptr_out_u32 = 0u, id_ptr_in_samplemask = 0u;
     uint32_t id_var_fragdepth = (stage == AIR_FUNC_FRAGMENT && has_frag_depth_out) ? next_id++ : 0;
     uint32_t id_var_fout_dual1 = (stage == AIR_FUNC_FRAGMENT && has_dual_src1) ? next_id++ : 0;
     uint32_t id_var_psize = (stage == AIR_FUNC_VERTEX && has_point_size_out) ? next_id++ : 0;
@@ -3386,16 +3388,23 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
         spv_push(&extra_consts, id_ptr_out_clipdist); spv_push(&extra_consts, SPV_SC_OUTPUT); spv_push(&extra_consts, id_arr_clipdist);
     }
-    if (id_var_samplemask) {
+    if (id_var_samplemask || id_var_samplemask_in) {
         id_arr_samplemask = next_id++;
-        id_ptr_out_samplemask = next_id++;
-        id_ptr_out_u32 = next_id++;
         spv_op(&extra_consts, SPV_OP_TYPE_ARRAY, 4);
         spv_push(&extra_consts, id_arr_samplemask); spv_push(&extra_consts, id_u32); spv_push(&extra_consts, id_c_u32_one);
-        spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
-        spv_push(&extra_consts, id_ptr_out_samplemask); spv_push(&extra_consts, SPV_SC_OUTPUT); spv_push(&extra_consts, id_arr_samplemask);
-        spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
-        spv_push(&extra_consts, id_ptr_out_u32); spv_push(&extra_consts, SPV_SC_OUTPUT); spv_push(&extra_consts, id_u32);
+        if (id_var_samplemask) {
+            id_ptr_out_samplemask = next_id++;
+            id_ptr_out_u32 = next_id++;
+            spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&extra_consts, id_ptr_out_samplemask); spv_push(&extra_consts, SPV_SC_OUTPUT); spv_push(&extra_consts, id_arr_samplemask);
+            spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&extra_consts, id_ptr_out_u32); spv_push(&extra_consts, SPV_SC_OUTPUT); spv_push(&extra_consts, id_u32);
+        }
+        if (id_var_samplemask_in) {
+            id_ptr_in_samplemask = next_id++;
+            spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&extra_consts, id_ptr_in_samplemask); spv_push(&extra_consts, SPV_SC_INPUT); spv_push(&extra_consts, id_arr_samplemask);
+        }
     }
     uint32_t var_ret_fout[4] = {0};
     uint32_t var_ret_fout_dual1 = 0u;
@@ -4028,7 +4037,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             spv_push(&body, id_ld_ff);
             spv_push(&body, id_var_frontfacing);
         }
-        uint32_t id_ld_sid = 0;
+        uint32_t id_ld_sid = 0, id_ld_smask_in = 0;
         if (id_var_pointcoord) {
             id_ld_pc = next_id++;
             spv_op(&body, SPV_OP_LOAD, 4);
@@ -4042,6 +4051,15 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             spv_push(&body, id_u32);
             spv_push(&body, id_ld_sid);
             spv_push(&body, id_var_sampleid);
+        }
+        if (id_var_samplemask_in && id_ptr_in_u32) {
+            uint32_t sm_ptr = next_id++;
+            id_ld_smask_in = next_id++;
+            spv_op(&body, SPV_OP_ACCESS_CHAIN, 5);
+            spv_push(&body, id_ptr_in_u32); spv_push(&body, sm_ptr);
+            spv_push(&body, id_var_samplemask_in); spv_push(&body, id_c_u32_zero);
+            spv_op(&body, SPV_OP_LOAD, 4);
+            spv_push(&body, id_u32); spv_push(&body, id_ld_smask_in); spv_push(&body, sm_ptr);
         }
         uint32_t ld_vin_slots[16] = {0};
         uint32_t ld_fin_slots[16] = {0};
@@ -4173,6 +4191,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_VEC2, id_ld_pc);
             } else if (b->kind == AIR_BIND_SAMPLE_ID && stage == AIR_FUNC_FRAGMENT && id_ld_sid) {
                 spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, id_ld_sid);
+            } else if (b->kind == AIR_BIND_SAMPLE_MASK_IN && stage == AIR_FUNC_FRAGMENT && id_ld_smask_in) {
+                spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, id_ld_smask_in);
             } else if (b->kind == AIR_BIND_COLOR_IN && stage == AIR_FUNC_FRAGMENT &&
                        b->location_index < 4u && id_var_subpass_in[b->location_index]) {
                 uint32_t ld_sp = next_id++;
@@ -4847,6 +4867,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     PUB_V(this_val, SPV_VAL_PTR, ptr_res);
                     ssa_vals[this_val].res_slot = bslot;
                     ssa_vals[this_val].ptr_word_id = idx_id;
+                    if (base_v && base_v->kind == SPV_VAL_PTR && base_v->ptr_slot_id) {
+                        ssa_vals[this_val].ptr_slot_id = base_v->ptr_slot_id;
+                    }
                     ssa_vals[this_val].ptr_byte_rem_id = dyn_byte_rem_id;
                     if (ins->subop == 1u) {
                         uint8_t base_rem = (base_v && base_v->kind == SPV_VAL_PTR) ? base_v->ptr_byte_rem : 0u;
@@ -6363,9 +6386,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const SpvVal *vf = READ_V(ins->ops[1], tv1);
                 const SpvVal *vc = READ_V(ins->ops[2], tv2);
                 if (vt && vf && vt->kind == SPV_VAL_PTR && vf->kind == SPV_VAL_PTR &&
-                    vt->res_slot >= 0 && vt->res_slot == vf->res_slot) {
-                    // Dynamic SSBO pointer select (e.g. binary search over CubicSegment buffer):
-                    // emit OpSelect on the u32 SSBO word offsets.
+                    vt->res_slot >= 0 && vf->res_slot >= 0) {
+                    // Dynamic SSBO pointer select (same-slot or cross-slot):
+                    // emit OpSelect on the u32 SSBO word offsets (and slot IDs when slots differ).
                     uint32_t cond_b = spv_as_bool(&ctx, vc);
                     uint32_t wt = spv_ptr_word_id(&ctx, stage, vt, cur_bb_tag);
                     uint32_t wf = spv_ptr_word_id(&ctx, stage, vf, cur_bb_tag);
@@ -6375,6 +6398,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         ssa_vals[this_val].res_slot = vt->res_slot;
                         ssa_vals[this_val].ptr_word_id = sel_w;
                         ssa_vals[this_val].ptr_byte_rem = vt->ptr_byte_rem;
+                        if (vt->res_slot != vf->res_slot || vt->ptr_slot_id || vf->ptr_slot_id) {
+                            uint32_t st = vt->ptr_slot_id ? vt->ptr_slot_id : spv_emit_u32_const(&ctx, (uint32_t)vt->res_slot);
+                            uint32_t sf = vf->ptr_slot_id ? vf->ptr_slot_id : spv_emit_u32_const(&ctx, (uint32_t)vf->res_slot);
+                            ssa_vals[this_val].ptr_slot_id = spv_emit_select(&ctx, SPV_VAL_U32, cond_b, st, sf);
+                        }
                         spv_store_ptr_fn_var(&ctx, ssa_vals, ssa_cap, this_val, stage, cur_bb_tag);
                     }
                     out->translated_insts++;
@@ -12273,6 +12301,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         if (id_var_frontfacing) iface_cnt++;
         if (id_var_pointcoord) iface_cnt++;
         if (id_var_sampleid) iface_cnt++;
+        if (id_var_samplemask_in) iface_cnt++;
         if (id_var_sg_sz) iface_cnt++;
     } else if (stage == AIR_FUNC_KERNEL) {
         if (id_var_gid) iface_cnt++;
@@ -12313,6 +12342,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         if (id_var_frontfacing) spv_push(&spv, id_var_frontfacing);
         if (id_var_pointcoord) spv_push(&spv, id_var_pointcoord);
         if (id_var_sampleid) spv_push(&spv, id_var_sampleid);
+        if (id_var_samplemask_in) spv_push(&spv, id_var_samplemask_in);
         if (id_var_sg_sz) spv_push(&spv, id_var_sg_sz);
     } else if (stage == AIR_FUNC_KERNEL) {
         if (id_var_gid) spv_push(&spv, id_var_gid);
@@ -12453,6 +12483,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         if (id_var_samplemask) {
             spv_op(&spv, SPV_OP_DECORATE, 4);
             spv_push(&spv, id_var_samplemask);
+            spv_push(&spv, SPV_DEC_BUILTIN);
+            spv_push(&spv, SPV_BUILTIN_SAMPLE_MASK);
+        }
+        if (id_var_samplemask_in) {
+            spv_op(&spv, SPV_OP_DECORATE, 4);
+            spv_push(&spv, id_var_samplemask_in);
             spv_push(&spv, SPV_DEC_BUILTIN);
             spv_push(&spv, SPV_BUILTIN_SAMPLE_MASK);
         }
@@ -13310,6 +13346,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_push(&spv, id_ptr_out_samplemask);
                 spv_push(&spv, id_var_samplemask);
                 spv_push(&spv, SPV_SC_OUTPUT);
+            }
+            if (id_var_samplemask_in && id_ptr_in_samplemask) {
+                spv_op(&spv, SPV_OP_VARIABLE, 4);
+                spv_push(&spv, id_ptr_in_samplemask);
+                spv_push(&spv, id_var_samplemask_in);
+                spv_push(&spv, SPV_SC_INPUT);
             }
             if (id_var_fragdepth) {
                 spv_op(&spv, SPV_OP_VARIABLE, 4);
