@@ -726,8 +726,11 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.sample_id") == 0 && !is_output) {
             b.kind = AIR_BIND_SAMPLE_ID;
             matched = 1;
-        } else if (strcmp(s, "air.sample_mask") == 0 && is_output) {
-            b.kind = AIR_BIND_SAMPLE_MASK_OUT;
+        } else if (strcmp(s, "air.sample_mask") == 0) {
+            b.kind = is_output ? AIR_BIND_SAMPLE_MASK_OUT : AIR_BIND_SAMPLE_MASK_IN;
+            matched = 1;
+        } else if (strcmp(s, "air.sample_mask_in") == 0 && !is_output) {
+            b.kind = AIR_BIND_SAMPLE_MASK_IN;
             matched = 1;
         } else if (strcmp(s, "air.depth") == 0 && is_output) {
             b.kind = AIR_BIND_FRAG_DEPTH_OUT;

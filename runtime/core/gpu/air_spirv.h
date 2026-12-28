@@ -170,6 +170,7 @@ typedef enum {
     AIR_BIND_SAMPLE_ID = 29,
     AIR_BIND_SAMPLE_MASK_OUT = 30,
     AIR_BIND_BASE_INSTANCE = 31,
+    AIR_BIND_SAMPLE_MASK_IN = 32,
 } AirBindingKind;
 
 typedef struct {
