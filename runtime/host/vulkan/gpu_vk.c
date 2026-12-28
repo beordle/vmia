@@ -1032,7 +1032,7 @@ typedef struct {
     uint32_t async_tmp_fb_count;
     VkImageView *async_tmp_views;
     uint32_t async_tmp_view_count;
-    void *async_rb_rts[8];
+    void *async_rb_rts[64];
     uint32_t async_rb_n;
     struct { uint32_t kind; void *obj; } *retired;
     uint32_t retired_count;
@@ -4380,9 +4380,9 @@ static void *vk_async_worker(void *arg) {
             break;
         }
         VkCommandBuffer cb = c->async_cb;
-        void *rts[8];
+        void *rts[64];
         uint32_t rn = c->async_rb_n;
-        if (rn > 8u) rn = 8u;
+        if (rn > 64u) rn = 64u;
         if (rn) memcpy(rts, c->async_rb_rts, (size_t)rn * sizeof(void *));
         uint64_t fval = c->async_pending_fence;
         (void)pthread_mutex_unlock(&c->async_mu);
@@ -5030,7 +5030,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuTexture *cur_rt = NULL;
     VkGpuTexture *cur_dt = NULL;
         VkGpuTexture *cur_resolve_rt = NULL;
-        VkGpuTexture *readback_rts[8] = {0};
+        VkGpuTexture *readback_rts[64] = {0};
         uint32_t readback_rt_n = 0;
         VkGpuTexture *cur_rts[4] = {0};
         VkGpuTexture *trace_rts[8] = {0};
@@ -5080,6 +5080,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stage_smps[s][i] = (VkDescriptorImageInfo){c->dummy_sampler, 0, 0};
         }
         VkCommandBuffer cb = NULL;
+        int iosurface_uploaded = 0;
         if (c->pending_upload_count > 0 && c->cmd_barrier && c->cmd_copy_buf_to_img) {
             VkCommandBufferAllocateInfo cbai = {
                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -5243,8 +5244,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     .flags = 0x1,
                                 };
                                 (void)c->begin_cmd(cb, &bi);
-                                stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
                             }
+                        }
+                        if (cb && !iosurface_uploaded) {
+                            iosurface_uploaded = 1;
+                            stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
                         }
                         if (cb) {
                             if (c->is_adreno && c->cmd_clear_color_image) {
@@ -6186,7 +6190,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 int dup = 0;
                                 for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                     if (readback_rts[ri] == cur_resolve_rt) dup = 1;
-                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
+                                if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = cur_resolve_rt;
                             }
                         }
                         vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -6221,7 +6225,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             int dup = 0;
                             for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                 if (readback_rts[ri] == cur_rt) dup = 1;
-                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                            if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = cur_rt;
                         }
                     }
                     if (need_resolve) {
@@ -6248,7 +6252,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 int dup = 0;
                                 for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                     if (readback_rts[ri] == cur_resolve_rt) dup = 1;
-                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
+                                if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = cur_resolve_rt;
                             }
                             vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             cur_resolve_rt->rt_initialized = 1;
@@ -6261,7 +6265,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_resolve_rt = NULL;
                 for (uint32_t ci = 1u; ci < cur_natt; ++ci) {
                     if (cur_rts[ci] && cur_rts[ci]->img) {
-                        if (cur_rts[ci]->host_pixels && cur_rts[ci]->readback_buf && cur_rts[ci]->readback_mem &&
+                        if (cur_rts[ci]->host_pixels && !cur_rts[ci]->skip_readback &&
+                            cur_rts[ci]->readback_buf && cur_rts[ci]->readback_mem &&
                             c->cmd_copy_img_to_buf && !vk_is_planar_mtl_format(cur_rts[ci]->pixel_format)) {
                             vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             VkBufferImageCopy bic = {
@@ -6273,7 +6278,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             int dup = 0;
                             for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                 if (readback_rts[ri] == cur_rts[ci]) dup = 1;
-                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rts[ci];
+                            if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = cur_rts[ci];
                         } else if (g_vk_trace >= 2 && cur_rts[ci]->readback_buf && c->cmd_copy_img_to_buf &&
                             cur_rts[ci]->width == 440 && cur_rts[ci]->height == 548) {
                             vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -6361,7 +6366,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             int dup = 0;
                             for (uint32_t ri = 0; ri < readback_rt_n; ++ri) if (readback_rts[ri] == dt) dup = 1;
-                            if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = dt;
+                            if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = dt;
                         }
                     }
                 }
@@ -6432,7 +6437,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 int dup = 0;
                                 for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                     if (readback_rts[ri] == dt) dup = 1;
-                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = dt;
+                                if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = dt;
                             }
                             vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             dt->rt_initialized = 1;
@@ -6720,8 +6725,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .flags = 0x1,
                         };
                         (void)c->begin_cmd(cb, &bi);
-                        stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL);
                     }
+                }
+                if (cb && !iosurface_uploaded) {
+                    iosurface_uploaded = 1;
+                    stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL);
                 }
                 if (cb) {
                     if (c->cmd_barrier) {
@@ -6780,7 +6788,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     int dup = 0;
                                     for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                                         if (readback_rts[ri] == ct) dup = 1;
-                                    if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = ct;
+                                    if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = ct;
                                 }
                             }
                         }
@@ -6810,7 +6818,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 int dup = 0;
                 for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
                     if (readback_rts[ri] == cur_rt) dup = 1;
-                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
+                if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = cur_rt;
             }
 #ifndef _WIN32
             // Keep offscreen IOSurface readbacks synchronous so cross-process consumers
@@ -6835,7 +6843,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     c->async_tmp_views = tmp_views;
                     c->async_tmp_view_count = tmp_view_count;
                     c->async_rb_n = readback_rt_n;
-                    for (uint32_t ri = 0; ri < readback_rt_n && ri < 8u; ++ri)
+                    for (uint32_t ri = 0; ri < readback_rt_n && ri < 64u; ++ri)
                         c->async_rb_rts[ri] = readback_rts[ri];
                     c->async_pending_fence = fval;
                     c->async_busy = 1;
@@ -7015,6 +7023,7 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
         uint32_t bpp = t->bpp ? t->bpp : 4u;
         if (d->level < mips && d->slice < lays && d->z + ud <= md &&
             d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0) {
+            if (t->upload_pending) vk_flush_pending_uploads(c);
             uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)ud * (uint64_t)bpp;
             void *mapped = NULL;
             if (c->map_mem(c->device, t->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
