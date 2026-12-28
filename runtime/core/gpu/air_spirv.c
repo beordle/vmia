@@ -2286,6 +2286,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             const AirInst *rins = &mod->insts[ri];
             if (rins->op == AIR_OP_RET && rins->op_count >= 1u) {
                 uint32_t rssa = rins->ops[0];
+                int found_ret_ty = 0;
                 for (size_t di = 0; di < mod->inst_count; ++di) {
                     if (mod->insts[di].ssa_id == rssa && mod->insts[di].type_idx < mod->type_count) {
                         const AirType *rty = &mod->types[mod->insts[di].type_idx];
@@ -2294,7 +2295,22 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                              mod->types[rty->elem_type].kind == AIR_TY_INT)) {
                             frag_out_is_uint = 1;
                         }
+                        found_ret_ty = 1;
                         break;
+                    }
+                }
+                if (!found_ret_ty && rssa >= mod->global_val_base &&
+                    (size_t)(rssa - mod->global_val_base) < mod->const_count) {
+                    const AirConst *rc = &mod->consts[rssa - mod->global_val_base];
+                    if (rc->is_raw_bits) {
+                        frag_out_is_uint = 1;
+                    } else if (rc->type_idx < mod->type_count) {
+                        const AirType *rty = &mod->types[rc->type_idx];
+                        if (rty->kind == AIR_TY_INT ||
+                            (rty->kind == AIR_TY_VEC && rty->elem_type < mod->type_count &&
+                             mod->types[rty->elem_type].kind == AIR_TY_INT)) {
+                            frag_out_is_uint = 1;
+                        }
                     }
                 }
             }
@@ -7260,6 +7276,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         uint32_t col_id = 0;
                         if (rv->kind >= SPV_VAL_F32 && rv->kind <= SPV_VAL_VEC4 && rv->spv_id) {
                             uint32_t v4 = spv_as_vec4(&ctx, rv, id_c_vec4_one);
+                            if (rv->kind == SPV_VAL_VEC4 && !rv->is_num_int_vec && has_int_vec_ops) {
+                                if (frag_out_is_sint && id_ivec4) {
+                                    uint32_t iv = next_id++, fv = next_id++;
+                                    spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_ivec4); spv_push(&body, iv); spv_push(&body, v4);
+                                    spv_op(&body, SPV_OP_CONVERT_S_TO_F, 4); spv_push(&body, id_vec4); spv_push(&body, fv); spv_push(&body, iv);
+                                    v4 = fv;
+                                } else if (frag_out_is_uint && id_uvec4) {
+                                    uint32_t uv = next_id++, fv = next_id++;
+                                    spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_uvec4); spv_push(&body, uv); spv_push(&body, v4);
+                                    spv_op(&body, SPV_OP_CONVERT_U_TO_F, 4); spv_push(&body, id_vec4); spv_push(&body, fv); spv_push(&body, uv);
+                                    v4 = fv;
+                                }
+                            }
                             int loc0 = (frag_field_cnt > 0 && frag_field_loc[0] >= 0) ? frag_field_loc[0] : 0;
                             if (loc0 == 0) {
                                 col_id = v4;
