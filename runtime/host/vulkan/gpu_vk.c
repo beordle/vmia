@@ -5425,12 +5425,33 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         rp_lops[natt] = use_load ? 0u : 1u;
                         // When load_action is DontCare(0) or Load(1) on a fresh texture, clearColor is unused
                         // (defaults to Metal's (0,0,0,1) opaque black); clear to transparent (0,0,0,0) instead!
-                        cvs[natt] = is_clear
-                            ? (VkClearValue){.float32 = {
-                                  (float)rp.colors[ci].clear_r, (float)rp.colors[ci].clear_g,
-                                  (float)rp.colors[ci].clear_b, (float)rp.colors[ci].clear_a,
-                              }}
-                            : (VkClearValue){.float32 = {0.0f, 0.0f, 0.0f, 0.0f}};
+                        if (!is_clear) {
+                            cvs[natt] = (VkClearValue){.uint32 = {0u, 0u, 0u, 0u}};
+                        } else {
+                            uint32_t cf = rp_fmts[natt];
+                            int is_uint_fmt = (cf == 13u || cf == 20u || cf == 41u || cf == 68u || cf == 74u ||
+                                               cf == 81u || cf == 95u || cf == 98u || cf == 101u || cf == 107u);
+                            int is_sint_fmt = (cf == 14u || cf == 21u || cf == 42u || cf == 75u ||
+                                               cf == 82u || cf == 96u || cf == 99u || cf == 102u || cf == 108u);
+                            if (is_uint_fmt) {
+                                cvs[natt] = (VkClearValue){.uint32 = {
+                                    (uint32_t)(rp.colors[ci].clear_r >= 0.0 ? rp.colors[ci].clear_r : 0.0),
+                                    (uint32_t)(rp.colors[ci].clear_g >= 0.0 ? rp.colors[ci].clear_g : 0.0),
+                                    (uint32_t)(rp.colors[ci].clear_b >= 0.0 ? rp.colors[ci].clear_b : 0.0),
+                                    (uint32_t)(rp.colors[ci].clear_a >= 0.0 ? rp.colors[ci].clear_a : 0.0),
+                                }};
+                            } else if (is_sint_fmt) {
+                                cvs[natt] = (VkClearValue){.int32 = {
+                                    (int32_t)rp.colors[ci].clear_r, (int32_t)rp.colors[ci].clear_g,
+                                    (int32_t)rp.colors[ci].clear_b, (int32_t)rp.colors[ci].clear_a,
+                                }};
+                            } else {
+                                cvs[natt] = (VkClearValue){.float32 = {
+                                    (float)rp.colors[ci].clear_r, (float)rp.colors[ci].clear_g,
+                                    (float)rp.colors[ci].clear_b, (float)rp.colors[ci].clear_a,
+                                }};
+                            }
+                        }
                         natt++;
                     }
                     VkGpuTexture *rt = natt ? rts[0] : NULL;
