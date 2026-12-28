@@ -322,6 +322,8 @@ typedef struct {
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;
+    char fallback_names[4][48];        // deduplicated names of unrecognized air.* intrinsics
+    uint8_t fallback_name_count;
     uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 4..7
     uint8_t inline_sampler_mask;       // bit k (0..3) => slot (4 + k) is a constexpr inline sampler
 } AirSpirvModule;
