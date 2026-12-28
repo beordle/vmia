@@ -3349,10 +3349,6 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 c->get_buf_mem_req(c->device, t->readback_buf, &req);
                 uint32_t mt = 0;
                 if (vk_find_mem_type(c, req.memoryTypeBits,
-                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                                     &mt) ||
-                    vk_find_mem_type(c, req.memoryTypeBits,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
                     VkMemoryAllocateInfo mai = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -6286,7 +6282,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_rt;
             }
 #ifndef _WIN32
-            int has_sync_post = (blit_out_n > 0u || occ_bool_fixup_n > 0u || tmp_view_count > 0u || tmp_img_count > 0u);
+            // Keep offscreen IOSurface readbacks synchronous so cross-process consumers
+            // (e.g. iconservicesagent -> SpringBoard/backboardd) never sample half-copied pixels.
+            // AHB display frames have skip_readback=1 (readback_rt_n == 0) and stay fully async.
+            int has_sync_post = (readback_rt_n > 0u || blit_out_n > 0u || occ_bool_fixup_n > 0u ||
+                                 tmp_view_count > 0u || tmp_img_count > 0u);
             for (uint32_t bi = 0; !has_sync_post && bi < VMIA_VK_MAX_BUFFERS; ++bi)
                 if (cur_cbs[bi]) has_sync_post = 1;
             if (c->async_ready && g_vk_trace < 2 && !has_sync_post) {
