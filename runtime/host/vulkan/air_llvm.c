@@ -968,6 +968,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
         } else if (slen == 14 && memcmp(s, "air.read_write", 14) == 0) {
             if (desc.kind == AIR_BIND_TEXTURE_2D) desc.kind = AIR_BIND_STORAGE_IMAGE_2D;
             else if (desc.kind == AIR_BIND_BUFFER && desc.addr_space != 3u) desc.addr_space = 1u;
+        } else if (slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
+            m->early_fragment_tests = 1;
         }
     }
     if (!has_kind && is_output && is_frag) {
@@ -1002,6 +1004,30 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
                 LLVMValueRef ins[64];
                 g_llvm.md_node_ops(eops[2], ins);
                 for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag, UINT32_MAX);
+            }
+        }
+        if (is_frag && g_llvm.md_string) {
+            for (unsigned k = 3; k < en; ++k) {
+                if (!eops[k] || g_llvm.is_const(eops[k])) continue;
+                unsigned slen = 0;
+                const char *s = g_llvm.md_string(eops[k], &slen);
+                if (s && slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
+                    m->early_fragment_tests = 1;
+                } else if (!s) {
+                    unsigned sn = g_llvm.md_node_num(eops[k]);
+                    if (sn > 0 && sn <= 16) {
+                        LLVMValueRef sops[16];
+                        g_llvm.md_node_ops(eops[k], sops);
+                        for (unsigned j = 0; j < sn; ++j) {
+                            if (!sops[j] || g_llvm.is_const(sops[j])) continue;
+                            unsigned sslen = 0;
+                            const char *ss = g_llvm.md_string(sops[j], &sslen);
+                            if (ss && sslen == 20 && memcmp(ss, "early_fragment_tests", 20) == 0) {
+                                m->early_fragment_tests = 1;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -161,6 +161,7 @@ enum {
     SPV_OP_SWITCH = 251,
     SPV_OP_KILL = 252,
     SPV_OP_RETURN = 253,
+    SPV_OP_GROUP_NON_UNIFORM_ELECT = 333,
     SPV_OP_GROUP_NON_UNIFORM_ALL = 334,
     SPV_OP_GROUP_NON_UNIFORM_ANY = 335,
     SPV_OP_GROUP_NON_UNIFORM_BROADCAST_FIRST = 338,
@@ -211,6 +212,7 @@ enum {
     SPV_EXEC_FRAGMENT = 4,
     SPV_EXEC_GLCOMPUTE = 5,
     SPV_MODE_ORIGIN_UPPER_LEFT = 7,
+    SPV_MODE_EARLY_FRAGMENT_TESTS = 9,
     SPV_MODE_DEPTH_REPLACING = 12,
     SPV_MODE_LOCAL_SIZE = 17,
 
@@ -774,6 +776,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         strncmp(s, "simd_xor.", 9) == 0 ||
         strncmp(s, "simd_broadcast.", 15) == 0 ||
         strncmp(s, "simd_broadcast_first.", 21) == 0 ||
+        strcmp(s, "simd_is_first") == 0 || strncmp(s, "simd_is_first.", 14) == 0 ||
         strncmp(s, "simd_ballot", 11) == 0 ||
         strcmp(s, "simd_all") == 0 || strncmp(s, "simd_all.", 9) == 0 ||
         strcmp(s, "simd_any") == 0 || strncmp(s, "simd_any.", 9) == 0 ||
@@ -5565,6 +5568,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         PUB_V(this_val, lk, vres);
                         if (sub_int_vec_signed && this_val < ssa_cap && ssa_vals) {
                             ssa_vals[this_val].is_num_int_vec = 2;
+                        } else if ((int_vec_bits == 8u || int_vec_bits == 16u) && this_val < ssa_cap && ssa_vals) {
+                            ssa_vals[this_val].is_num_int_vec = 1;
                         }
                     } else if (has_i64 && ins->type_idx < mod->type_count &&
                                mod->types[ins->type_idx].kind == AIR_TY_INT &&
@@ -7339,7 +7344,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 if (out_k == SPV_VAL_VEC4) cur_vec4 = res;
                 PUB_V(this_val, out_k, res);
                 if (this_val < ssa_cap && ((v0 && v0->is_num_int_vec) || (v1 && v1->is_num_int_vec)))
-                    ssa_vals[this_val].is_num_int_vec = 1;
+                    ssa_vals[this_val].is_num_int_vec =
+                        ((v0 && v0->is_num_int_vec == 2) || (v1 && v1->is_num_int_vec == 2)) ? 2 : 1;
                 out->translated_insts++;
                 }
             } else if (ins->op == AIR_OP_PHI) {
@@ -11585,14 +11591,22 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->lowered_intrinsics++;
                     out->translated_insts++;
                 } else if (ik == AIR_INTRIN_SIMD_OP) {
+                    uint32_t scope_sg = spv_emit_u32_const(&ctx, 3u); // Subgroup scope
+                    uint32_t res = next_id++;
+                    cap_gn_base = 1;
+                    if (cname && (strcmp(cname, "air.simd_is_first") == 0 || strncmp(cname, "air.simd_is_first.", 18) == 0)) {
+                        spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_ELECT, 4);
+                        spv_push(&body, id_bool); spv_push(&body, res); spv_push(&body, scope_sg);
+                        PUB_V(this_val, SPV_VAL_BOOL, res);
+                        out->lowered_intrinsics++;
+                        out->translated_insts++;
+                        continue;
+                    }
                     const SpvVal *v0 = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
                     SpvValKind dk = spv_air_type_to_kind(mod, ins->type_idx);
                     if (dk == SPV_VAL_NONE || dk > SPV_VAL_VEC4) dk = (v0 && v0->kind >= SPV_VAL_F32 && v0->kind <= SPV_VAL_VEC4) ? v0->kind : SPV_VAL_F32;
                     uint32_t a0 = spv_as_kind(&ctx, v0, dk, cur_scalar);
                     uint32_t dty = spv_kind_type_id(&ctx, dk);
-                    uint32_t scope_sg = spv_emit_u32_const(&ctx, 3u); // Subgroup scope
-                    uint32_t res = next_id++;
-                    cap_gn_base = 1;
                     if (cname && (strcmp(cname, "air.simd_all") == 0 || strncmp(cname, "air.simd_all.", 13) == 0 ||
                                   strcmp(cname, "air.simd_any") == 0 || strncmp(cname, "air.simd_any.", 13) == 0)) {
                         cap_gn_vote = 1;
@@ -13340,6 +13354,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&spv, SPV_OP_EXECUTION_MODE, 3);
         spv_push(&spv, id_main);
         spv_push(&spv, SPV_MODE_ORIGIN_UPPER_LEFT);
+        if (mod->early_fragment_tests) {
+            spv_op(&spv, SPV_OP_EXECUTION_MODE, 3);
+            spv_push(&spv, id_main);
+            spv_push(&spv, SPV_MODE_EARLY_FRAGMENT_TESTS);
+        }
         if (id_var_fragdepth) {
             spv_op(&spv, SPV_OP_EXECUTION_MODE, 3);
             spv_push(&spv, id_main);

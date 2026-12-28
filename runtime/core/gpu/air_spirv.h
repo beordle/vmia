@@ -230,6 +230,7 @@ typedef struct {
     uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
     uint32_t air_intrinsic_count;
     uint32_t llvm_intrinsic_count;
+    uint8_t early_fragment_tests;
 } AirBcModule;
 
 // Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
