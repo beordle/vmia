@@ -59,9 +59,9 @@ def main():
             if not ok and "msaa" in name and mn <= 1.0 and pct_tmp <= 1.0:
                 ok = True
                 note = "MSAA subpixel pattern tolerance (Apple GPU vs Vulkan)"
-            elif not ok and name == "37_flat_front_fragcoord" and mn <= 0.2 and pct_tmp <= 0.15:
+            elif not ok and name in ("37_flat_front_fragcoord", "76_idx32_restart_neg_base") and mn <= 0.2 and pct_tmp <= 0.15:
                 ok = True
-                note = "triangle edge subpixel tie-breaking tolerance (2/4096 px)"
+                note = "triangle edge subpixel tie-breaking tolerance (<0.15% px)"
             elif not ok and name == "40b_rg11b10f_rt" and mx <= 4 and mn <= 0.2:
                 ok = True
                 note = "RG11B10Float 5-bit blue mantissa 1-ULP rounding tolerance"

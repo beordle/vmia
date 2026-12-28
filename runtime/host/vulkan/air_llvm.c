@@ -845,6 +845,10 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_LOCAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 32 && memcmp(s, "air.threadgroup_position_in_grid", 32) == 0) {
             desc.kind = AIR_BIND_WORKGROUP_ID; has_kind = 1;
+        } else if (slen == 27 && memcmp(s, "air.threads_per_threadgroup", 27) == 0) {
+            desc.kind = AIR_BIND_WORKGROUP_SIZE; has_kind = 1;
+        } else if (slen == 25 && memcmp(s, "air.threadgroups_per_grid", 25) == 0) {
+            desc.kind = AIR_BIND_NUM_WORKGROUPS; has_kind = 1;
         } else if (slen == 31 && memcmp(s, "air.thread_index_in_threadgroup", 31) == 0) {
             desc.kind = AIR_BIND_LOCAL_INVOCATION_INDEX; has_kind = 1;
         } else if (slen == 25 && memcmp(s, "air.threads_per_simdgroup", 25) == 0) {
@@ -1708,9 +1712,11 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     ai = lower_add_inst(&lc, AIR_OP_STORE, 0, bi);
                     if (ai && g_llvm.num_operands(ins) >= 2) {
                         // AirInst STORE convention: ops[0]=ptr, ops[1]=val (LLVM is [val, ptr])
+                        LLVMValueRef sval = g_llvm.get_operand(ins, 0);
                         ai->ops[0] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 1));
-                        ai->ops[1] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 0));
+                        ai->ops[1] = lower_resolve_op(&lc, sval);
                         ai->op_count = 2;
+                        if (sval) ai->type_idx = lower_add_type(&lc, g_llvm.type_of(sval));
                     }
                     break;
                 case LLVM_OP_GEP:
@@ -1866,7 +1872,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                 }
                 if (ai) {
                     ai->ssa_id = sid;
-                    if (opc != LLVM_OP_ALLOCA || ai->subop < 2u) {
+                    if ((opc != LLVM_OP_ALLOCA || ai->subop < 2u) && opc != LLVM_OP_STORE) {
                         ai->type_idx = lower_add_type(&lc, g_llvm.type_of(ins));
                     }
                     if (ai->op_count == 0 && opc != LLVM_OP_RET && opc != LLVM_OP_BR &&

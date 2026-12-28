@@ -3376,11 +3376,12 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                          : ((img_type == 2u ? 0u : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            ((img_type == 2u || t->sample_count > 1u || is_planar) ? 0u : (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT))),
+                            ((img_type == 2u || t->sample_count > 1u || is_planar) ? 0u : VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
+                            ((t->sample_count > 1u || is_planar) ? 0u : VK_IMAGE_USAGE_STORAGE_BIT)),
         };
         VkResult ir = c->create_img(c->device, &ici, NULL, &t->img);
         if (ir == VK_SUCCESS && t->img) {
-            t->has_storage_usage = (is_depth || is_planar || img_type == 2u || t->sample_count > 1u) ? 0 : 1;
+            t->has_storage_usage = (is_depth || is_planar || t->sample_count > 1u) ? 0 : 1;
         } else {
             t->img = 0;
             ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
@@ -4254,6 +4255,7 @@ static uint32_t vk_mtl_address_mode(uint32_t mtl_mode) {
     case 2u: return 0u; // Repeat -> VK_SAMPLER_ADDRESS_MODE_REPEAT
     case 3u: return 1u; // MirrorRepeat -> VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
     case 4u: return 3u; // ClampToZero -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+    case 5u: return 3u; // ClampToBorderColor -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
     default: return 2u; // ClampToEdge
     }
 }
@@ -4263,6 +4265,9 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
     VkGpuSampler *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     if (c && c->device && c->create_sampler && d) {
+        uint32_t vk_bc = 0u; // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+        if (d->border_color == 1u) vk_bc = 2u;      // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+        else if (d->border_color == 2u) vk_bc = 4u; // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
         VkSamplerCreateInfo sci = {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = d->mag_filter ? 1u : 0u,
@@ -4273,6 +4278,7 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .addressModeW = vk_mtl_address_mode(d->r_address),
             .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
             .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
+            .borderColor = vk_bc,
         };
         s->normalized_coords = (int)d->normalized_coords;
         (void)c->create_sampler(c->device, &sci, NULL, &s->sampler);
@@ -6401,21 +6407,26 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             for (uint32_t li = 0; li < n_levels; ++li) {
                                 uint32_t smw = (st->width >> (sl + li)) ? (st->width >> (sl + li)) : 1u;
                                 uint32_t smh = (st->height >> (sl + li)) ? (st->height >> (sl + li)) : 1u;
+                                uint32_t smd = ((st->depth ? st->depth : 1u) >> (sl + li)) ? ((st->depth ? st->depth : 1u) >> (sl + li)) : 1u;
                                 uint32_t dmw = (dt->width >> (dl + li)) ? (dt->width >> (dl + li)) : 1u;
                                 uint32_t dmh = (dt->height >> (dl + li)) ? (dt->height >> (dl + li)) : 1u;
+                                uint32_t dmd = ((dt->depth ? dt->depth : 1u) >> (dl + li)) ? ((dt->depth ? dt->depth : 1u) >> (dl + li)) : 1u;
                                 uint32_t cw = (ct.width && li == 0) ? ct.width : smw;
                                 uint32_t ch = (ct.height && li == 0) ? ct.height : smh;
+                                uint32_t cd = (ct.depth && li == 0) ? ct.depth : smd;
                                 if (ct.src_x + cw > smw) cw = smw > ct.src_x ? smw - ct.src_x : 0u;
                                 if (ct.src_y + ch > smh) ch = smh > ct.src_y ? smh - ct.src_y : 0u;
+                                if (ct.src_z + cd > smd) cd = smd > ct.src_z ? smd - ct.src_z : 0u;
                                 if (ct.dst_x + cw > dmw) cw = dmw > ct.dst_x ? dmw - ct.dst_x : 0u;
                                 if (ct.dst_y + ch > dmh) ch = dmh > ct.dst_y ? dmh - ct.dst_y : 0u;
-                                if (cw == 0 || ch == 0) continue;
+                                if (ct.dst_z + cd > dmd) cd = dmd > ct.dst_z ? dmd - ct.dst_z : 0u;
+                                if (cw == 0 || ch == 0 || cd == 0) continue;
                                 VkImageCopy ic = {
                                     .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, sl + li, ss, n_slices},
-                                    .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, 0},
+                                    .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, (int32_t)ct.src_z},
                                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dl + li, ds, n_slices},
-                                    .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, 0},
-                                    .extent = {cw, ch, 1},
+                                    .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, (int32_t)ct.dst_z},
+                                    .extent = {cw, ch, cd},
                                 };
                                 c->cmd_copy_img(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                 dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
@@ -6733,6 +6744,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     ct->rt_initialized = 1;
                                 } else if (ct->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
                                     vk_transition_image(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);
+                                }
+                                if (stage_imgs[VMIA_VK_SET_COMPUTE][si].imageView == ct->view &&
+                                    stage_imgs[VMIA_VK_SET_COMPUTE][si].imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+                                    stage_imgs[VMIA_VK_SET_COMPUTE][si].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                    desc_dirty[VMIA_VK_SET_COMPUTE] = 1;
                                 }
                             }
                         }
