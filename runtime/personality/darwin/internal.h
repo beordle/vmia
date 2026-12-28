@@ -235,7 +235,6 @@ int darwin_translate_access_mode(KernelTask *task, uint64_t darwin_mode, int eac
 // ---- Mach Ports / IPC / VM Traps (defined in darwin_mach.c) -------------------------------------
 
 int darwin_activity_ids(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
-int64_t darwin_identitysvc(const DarwinHost *darwin, const uint64_t args[8]);
 int darwin_iokit_port_mod_refs(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]);
 uint32_t darwin_mach_import(DarwinAbiState *state, uint32_t channel, int once);
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);

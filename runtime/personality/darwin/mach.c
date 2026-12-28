@@ -29,28 +29,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int64_t darwin_identitysvc(const DarwinHost *darwin, const uint64_t args[8]) {
-    enum {
-        KAUTH_EXTLOOKUP_REGISTER = 0,
-        KAUTH_EXTLOOKUP_RESULT = 1,
-        KAUTH_EXTLOOKUP_WORKER = 2,
-        KAUTH_EXTLOOKUP_DEREGISTER = 4,
-    };
-    int opcode = (int)args[0];
-    if (opcode == KAUTH_EXTLOOKUP_REGISTER || opcode == KAUTH_EXTLOOKUP_DEREGISTER) return 0;
-    if (opcode & (KAUTH_EXTLOOKUP_WORKER | KAUTH_EXTLOOKUP_RESULT)) {
-        if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
-        KernelThreadBlocker blocker;
-        kernel_blocker_init(&blocker);
-        kernel_darwin_wait_unlock(kernel_current, darwin);
-        int status = kernel_blocker_wait_interruptible(&blocker, -1);
-        kernel_darwin_wait_lock(kernel_current, darwin);
-        kernel_blocker_destroy(&blocker);
-        return status < 0 ? status : -LINUX_EINTR;
-    }
-    return -LINUX_EINVAL;
-}
-
 static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret) {
     int64_t period = linux_syscall_stats_period();
     if (!period) return;
