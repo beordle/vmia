@@ -6679,14 +6679,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                         uint32_t bpp = dt->bpp ? dt->bpp : 4u;
                         uint32_t row_len = (bt.bytes_per_row && bpp) ? (bt.bytes_per_row / bpp) : 0u;
+                        uint32_t img_h = (bt.bytes_per_image && bt.bytes_per_row) ? (bt.bytes_per_image / bt.bytes_per_row) : 0u;
+                        uint32_t ud = bt.depth ? bt.depth : 1u;
                         vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                         VkBufferImageCopy bic = {
                             .bufferOffset = bt.buffer_offset,
                             .bufferRowLength = row_len,
-                            .bufferImageHeight = 0,
+                            .bufferImageHeight = img_h,
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1},
-                            .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, 0},
-                            .imageExtent = {uw, uh, 1},
+                            .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, (int32_t)bt.z},
+                            .imageExtent = {uw, uh, ud},
                         };
                         c->cmd_copy_buf_to_img(cb, sb->buf, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
                         vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
