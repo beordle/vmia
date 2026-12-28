@@ -1674,6 +1674,7 @@ static void *vk_context_create(void) {
     enabled_features[16] = avail_features[16] ? 1u : 0u; /* largePoints */
     enabled_features[17] = avail_features[17] ? 1u : 0u; /* alphaToOne */
     enabled_features[23] = avail_features[23] ? 1u : 0u; /* occlusionQueryPrecise */
+    enabled_features[25] = avail_features[25] ? 1u : 0u; /* vertexPipelineStoresAndAtomics */
     enabled_features[26] = 1u; /* VkPhysicalDeviceFeatures.fragmentStoresAndAtomics */
     enabled_features[32] = 1u; /* VkPhysicalDeviceFeatures.shaderStorageImageWriteWithoutFormat */
     enabled_features[37] = avail_features[37] ? 1u : 0u; /* shaderClipDistance */
@@ -5910,6 +5911,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (buf && buf->buf && bb.index < VMIA_VK_MAX_BUFFERS && bb.offset < buf->length) {
                     vk_sync_buffer_host_to_dev(c, buf);
                     cur_vbs[bb.index] = buf;
+                    {
+                        int rb_dup = 0;
+                        for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
+                            if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
+                        if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
+                    }
                     // Pitfall 1: align SSBO offset down to 256B and pack sub-alignment word offset in PushConst.
                     uint64_t aligned_off = bb.offset & ~255ull;
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
