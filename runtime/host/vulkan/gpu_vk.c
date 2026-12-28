@@ -7210,7 +7210,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             int has_sync_post = (readback_rt_n > 0u || blit_out_n > 0u || occ_bool_fixup_n > 0u ||
                                  tmp_view_count > 0u || tmp_img_count > 0u);
             for (uint32_t bi = 0; !has_sync_post && bi < VMIA_VK_MAX_BUFFERS; ++bi)
-                if (cur_cbs[bi]) has_sync_post = 1;
+                if (cur_cbs[bi] || cur_fbs[bi]) has_sync_post = 1;
             if (c->async_ready && g_vk_trace < 2 && !has_sync_post) {
                 if (c->async_ready == 1) {
                     if (pthread_create(&c->async_thread, NULL, vk_async_worker, c) == 0) {
@@ -7315,6 +7315,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
                     if (cur_cbs[bi]) vk_sync_buffer_dev_to_host(c, cur_cbs[bi]);
+                    if (cur_fbs[bi]) vk_sync_buffer_dev_to_host(c, cur_fbs[bi]);
                 }
                 for (uint32_t bi = 0; bi < blit_out_n; ++bi) {
                     if (blit_out_bufs[bi]) vk_sync_buffer_dev_to_host(c, blit_out_bufs[bi]);
