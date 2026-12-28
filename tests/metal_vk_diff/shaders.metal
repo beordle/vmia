@@ -6953,3 +6953,471 @@ fragment float4 fs_shadow_pcf_w16(VOut in [[stage_in]],
     float3 base = float3(0.3f + in.uv.x * 0.5f, 0.3f + in.uv.y * 0.5f, 0.7f);
     return float4(saturate(base * (0.25f + 0.75f * vis)), 1.0f);
 }
+
+// ============================================================================
+// Wave 17 Shaders (Tests 549..588) -> 600 Total Milestone
+// ============================================================================
+
+// ---- 549: Geometric vector ops (dot, cross, normalize, length, distance, reflect, refract, faceforward) ----
+fragment float4 fs_geo_vec_all_w17(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv.x * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f, 0.7f));
+    float3 b = normalize(float3(0.4f, -0.6f, 0.8f));
+    float3 c = cross(a, b);
+    float d = dot(a, b);
+    float l = length(c) + length_squared(a) * 0.25f;
+    float dist = distance(a, b) + distance_squared(a, b) * 0.1f;
+    float3 rf = reflect(a, b);
+    float3 rr = refract(a, b, 0.75f);
+    float3 ff = faceforward(b, a, float3(0.0f, 0.0f, 1.0f));
+    float3 col = float3(d * 0.3f + l * 0.3f + 0.3f,
+                        (rf.x + rr.y + ff.z) * 0.25f + 0.5f,
+                        dist * 0.25f + abs(c.z) * 0.4f);
+    return float4(saturate(col), 1.0f);
+}
+
+// ---- 550: Relational vector ops (isnan, isinf, isfinite, isnormal, signbit, select, any, all) ----
+fragment float4 fs_rel_vec_all_w17(VOut in [[stage_in]]) {
+    float4 v = float4(in.uv.x - 0.5f, in.uv.y - 0.5f, in.uv.x * 2.0f + 0.1f, -0.25f);
+    bool4 b_fin = isfinite(v);
+    bool4 b_norm = isnormal(v + float4(0.01f));
+    bool4 b_sb = signbit(v);
+    float4 sel = select(float4(0.2f, 0.3f, 0.4f, 1.0f), float4(0.8f, 0.7f, 0.6f, 1.0f), b_sb);
+    float f_all = all(b_fin) ? 0.2f : 0.0f;
+    float f_any = any(b_sb) ? 0.15f : 0.0f;
+    float f_nrm = all(b_norm) ? 0.1f : 0.0f;
+    return float4(saturate(sel.rgb * 0.6f + float3(f_all, f_any, f_nrm)), 1.0f);
+}
+
+// ---- 551: Derivatives dfdx / dfdy / fwidth ----
+fragment float4 fs_deriv_w17(VOut in [[stage_in]]) {
+    float3 f = float3(in.uv.x * in.uv.x * 8.0f,
+                      in.uv.y * in.uv.y * 8.0f,
+                      (in.uv.x + in.uv.y) * 4.0f);
+    float3 dx = dfdx(f) * 4.0f;
+    float3 dy = dfdy(f) * 4.0f;
+    float3 fw = fwidth(f) * 2.0f;
+    return float4(saturate(float3(dx.x + fw.x, dy.y + fw.y, (dx.z + dy.z + fw.z) * 0.5f)), 1.0f);
+}
+
+// ---- 552: Half matrices half2x2, half3x3, transpose ----
+fragment float4 fs_half_mat_w17(VOut in [[stage_in]]) {
+    half2 uv = half2(in.uv);
+    half2x2 m2 = half2x2(half2(0.8h, 0.2h), half2(-0.2h, 0.9h));
+    half2 v2 = transpose(m2) * uv;
+    half3x3 m3 = half3x3(half3(0.6h, 0.1h, 0.2h),
+                         half3(0.1h, 0.7h, 0.1h),
+                         half3(0.2h, 0.1h, 0.6h));
+    half3 v3 = m3 * half3(v2.x, v2.y, 0.5h);
+    return float4(saturate(float3(v3)), 1.0f);
+}
+
+// ---- 553: Function constants (bool, uint, float, float4, is_function_constant_defined) ----
+constant bool kFcEnableW17 [[function_constant(70)]];
+constant uint kFcModeW17 [[function_constant(71)]];
+constant float kFcScaleW17 [[function_constant(72)]];
+constant float4 kFcTintW17 [[function_constant(73)]];
+constant bool kFcHasTintW17 = is_function_constant_defined(kFcTintW17);
+fragment float4 fs_func_const_w17(VOut in [[stage_in]]) {
+    float3 c = float3(in.uv.x, in.uv.y, 0.4f);
+    if (kFcEnableW17) c *= kFcScaleW17;
+    if (kFcModeW17 == 2u) c = c.bgr;
+    if (kFcHasTintW17) c = c * 0.5f + kFcTintW17.rgb * 0.5f;
+    return float4(saturate(c), 1.0f);
+}
+
+// ---- 554: Early return + discard_fragment in nested branches ----
+fragment float4 fs_early_ret_discard_w17(VOut in [[stage_in]]) {
+    if (in.uv.x < 0.25f) {
+        if (in.uv.y < 0.25f) discard_fragment();
+        return float4(0.9f, 0.2f, 0.2f, 1.0f);
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (in.uv.x > 0.75f && in.uv.y > 0.75f && i == 2) discard_fragment();
+        if (in.uv.y < 0.5f && i == 1) return float4(0.2f, 0.8f, 0.3f, 1.0f);
+    }
+    return float4(in.uv.x * 0.5f, in.uv.y * 0.5f, 0.8f, 1.0f);
+}
+
+// ---- 555: as_type bitcasts (float/uint/ushort2/half2/uchar4) ----
+fragment float4 fs_as_type_all_w17(VOut in [[stage_in]]) {
+    uint x = uint(in.uv.x * 64.0f);
+    uint y = uint(in.uv.y * 64.0f);
+    float f = 0.25f + in.uv.x * 0.5f;
+    uint fu = as_type<uint>(f);
+    float f2 = as_type<float>((fu & 0xFFFF0000u) | 0x4000u);
+    uchar4 uc = uchar4(uchar(x * 3u + 10u), uchar(y * 3u + 20u), uchar((x ^ y) * 4u), 255u);
+    uint ucp = as_type<uint>(uc);
+    uchar4 uc2 = as_type<uchar4>(ucp);
+    ushort2 us = as_type<ushort2>(ucp);
+    half2 h2 = half2(half(in.uv.x), half(in.uv.y));
+    uint hp = as_type<uint>(h2);
+    half2 h2b = as_type<half2>(hp);
+    float3 out = float3(f2 * 0.5f + float(uc2.x) / 510.0f,
+                        float(us.x & 0xFFu) / 255.0f * 0.5f + float(h2b.y) * 0.5f,
+                        float(uc2.z) / 255.0f * 0.5f + float(h2b.x) * 0.5f);
+    return float4(saturate(out), 1.0f);
+}
+
+// ---- 556: Half4 & float4 fma + saturate + copysign ----
+fragment float4 fs_fma_copysign_half_w17(VOut in [[stage_in]]) {
+    half4 a = half4(half(in.uv.x), half(in.uv.y), half(in.uv.x * 0.5f), 0.5h);
+    half4 b = half4(0.6h, 0.8h, 0.7h, 0.5h);
+    half4 c = half4(0.1h, 0.05h, 0.15h, 0.2h);
+    half4 r = saturate(fma(a, b, c));
+    float4 cs = copysign(float4(0.2f, 0.25f, 0.15f, 0.0f),
+                         float4(in.uv.x - 0.51f, in.uv.y - 0.49f, in.uv.x - in.uv.y * 1.13f + 0.07f, 1.0f));
+    return float4(saturate(float3(r.rgb) * 0.6f + cs.rgb + 0.25f), 1.0f);
+}
+
+// ---- 557: Local 2D array float m[4][4] dynamically indexed ----
+fragment float4 fs_local_2d_arr_w17(VOut in [[stage_in]]) {
+    float m[4][4];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            m[r][c] = float(r * 4 + c + 1) / 17.0f;
+        }
+    }
+    int ix = min(int(in.uv.x * 4.0f), 3);
+    int iy = min(int(in.uv.y * 4.0f), 3);
+    float v0 = m[iy][ix];
+    float v1 = m[ix][3 - iy];
+    float v2 = m[3 - iy][3 - ix];
+    return float4(v0, v1, v2, 1.0f);
+}
+
+// ---- 558: Fragment shader reading & writing device SSBO + color RT ----
+struct FragSsboInW17 {
+    float4 col;
+    float weight;
+    float3 pad;
+};
+fragment float4 fs_ssbo_rw_w17(VOut in [[stage_in]],
+                               device const FragSsboInW17 *inbuf [[buffer(0)]],
+                               device uint *outbuf [[buffer(1)]]) {
+    uint px = min(uint(in.pos.x), 63u);
+    uint py = min(uint(in.pos.y), 63u);
+    uint idx = (px + py) & 7u;
+    FragSsboInW17 it = inbuf[idx];
+    if (py == 0u && px < 16u) {
+        outbuf[px] = uint(round(it.col.r * 255.0f)) + (uint(round(it.weight * 100.0f)) << 16);
+    }
+    return float4(saturate(it.col.rgb * it.weight), 1.0f);
+}
+
+// ---- 559: texture1d compute write + fragment read & sample ----
+kernel void cs_write_1d_w17(texture1d<float, access::write> tex [[texture(0)]],
+                            uint tid [[thread_position_in_grid]]) {
+    if (tid < 32u) {
+        float t = float(tid) / 31.0f;
+        tex.write(float4(t, 1.0f - t, 0.5f * t + 0.25f, 1.0f), tid);
+    }
+}
+fragment float4 fs_read_sample_1d_w17(VOut in [[stage_in]],
+                                      texture1d<float> tex [[texture(0)]],
+                                      sampler s [[sampler(0)]]) {
+    if (in.uv.y < 0.5f) {
+        return float4(tex.sample(s, in.uv.x).rgb, 1.0f);
+    } else {
+        uint ix = min(uint(in.uv.x * 32.0f), 31u);
+        return float4(tex.read(ix).rgb, 1.0f);
+    }
+}
+
+// ---- 560: texture2d sample with ConstOffset (plain, level, gradient2d) ----
+fragment float4 fs_sample_2d_offsets_w17(VOut in [[stage_in]],
+                                         texture2d<float> tex [[texture(0)]],
+                                         sampler s [[sampler(0)]]) {
+    if (in.uv.x < 0.333f) {
+        return float4(tex.sample(s, in.uv, int2(-3, 2)).rgb, 1.0f);
+    } else if (in.uv.x < 0.666f) {
+        return float4(tex.sample(s, in.uv, level(1.0f), int2(2, -1)).rgb, 1.0f);
+    } else {
+        return float4(tex.sample(s, in.uv, gradient2d(float2(0.05f, 0.0f), float2(0.0f, 0.05f)), int2(1, 1)).rgb, 1.0f);
+    }
+}
+
+// ---- 561: texture2d gather all 4 components (x, y, z, w) ----
+fragment float4 fs_gather_all_comp_w17(VOut in [[stage_in]],
+                                       texture2d<float> tex [[texture(0)]],
+                                       sampler s [[sampler(0)]]) {
+    float4 gx = tex.gather(s, in.uv, int2(0, 0), component::x);
+    float4 gy = tex.gather(s, in.uv, int2(0, 0), component::y);
+    float4 gz = tex.gather(s, in.uv, int2(0, 0), component::z);
+    float4 gw = tex.gather(s, in.uv, int2(0, 0), component::w);
+    float r = 0.25f * (gx.x + gx.y + gx.z + gx.w);
+    float g = 0.25f * (gy.x + gy.y + gy.z + gy.w);
+    float b = 0.25f * (gz.x + gz.y + gz.z + gz.w) * 0.7f + 0.25f * (gw.x + gw.y + gw.z + gw.w) * 0.3f;
+    return float4(saturate(float3(r, g, b)), 1.0f);
+}
+
+// ---- 562: texturecube_array sample with level(lod) ----
+fragment float4 fs_sample_cube_arr_w17(VOut in [[stage_in]],
+                                       texturecube_array<float> tex [[texture(0)]],
+                                       sampler s [[sampler(0)]]) {
+    uint cube_idx = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 p = float2(fract(in.uv.x * 2.0f) * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f);
+    float3 dir = normalize(float3(p.x, p.y, 0.75f));
+    float lod = (in.uv.y < 0.5f) ? 0.0f : 1.0f;
+    return float4(tex.sample(s, dir, cube_idx, level(lod)).rgb, 1.0f);
+}
+
+// ---- 563 / 564: Render & sample RGB10A2Unorm / RG11B10Float ----
+fragment float4 fs_grad_color_w17(VOut in [[stage_in]]) {
+    return float4(in.uv.x * 0.9f + 0.05f, in.uv.y * 0.9f + 0.05f, (1.0f - in.uv.x) * 0.8f + 0.1f, 0.75f);
+}
+fragment float4 fs_sample_plain_w17(VOut in [[stage_in]],
+                                    texture2d<float> tex [[texture(0)]],
+                                    sampler s [[sampler(0)]]) {
+    return float4(tex.sample(s, in.uv).rgb, 1.0f);
+}
+
+// ---- 565: RGBA32Sint + RGBA32Uint compute write + fragment read ----
+kernel void cs_write_i32_u32_w17(texture2d<int, access::write> ts [[texture(0)]],
+                                 texture2d<uint, access::write> tu [[texture(1)]],
+                                 uint2 tid [[thread_position_in_grid]]) {
+    if (tid.x < 16u && tid.y < 16u) {
+        int4 sv = int4(int(tid.x) * 100000000 - 800000000,
+                       int(tid.y) * 100000000 - 800000000,
+                       (int(tid.x) - int(tid.y)) * 50000000, 123456789);
+        uint4 uv = uint4(2147483648u + tid.x * 100000000u,
+                         2147483648u + tid.y * 100000000u,
+                         (tid.x + tid.y) * 100000000u, 4000000000u);
+        ts.write(sv, tid);
+        tu.write(uv, tid);
+    }
+}
+fragment float4 fs_read_i32_u32_w17(VOut in [[stage_in]],
+                                    texture2d<int> ts [[texture(0)]],
+                                    texture2d<uint> tu [[texture(1)]]) {
+    uint2 p = min(uint2(in.uv * 16.0f), uint2(15u));
+    int4 sv = ts.read(p);
+    uint4 uv = tu.read(p);
+    float3 cs = (float3(sv.xyz) + 1.0e9f) / 2.0e9f;
+    float3 cu = float3(uv.xyz) / 4.294967295e9f;
+    return float4(saturate(cs * 0.5f + cu * 0.5f), 1.0f);
+}
+
+// ---- 566: Custom MSAA4 resolve via texture2d_ms::read + get_num_samples ----
+fragment float4 fs_msaa_resolve_w17(VOut in [[stage_in]],
+                                    texture2d_ms<float> mstex [[texture(0)]]) {
+    uint2 p = min(uint2(in.pos.xy), uint2(63u));
+    uint ns = mstex.get_num_samples();
+    float4 acc = float4(0.0f);
+    for (uint s = 0u; s < ns; ++s) acc += mstex.read(p, s);
+    return float4(saturate(acc.rgb / float(max(ns, 1u))), 1.0f);
+}
+
+// ---- 567: Reinterpret RGBA8Unorm as RGBA8Uint texture view ----
+fragment float4 fs_read_u8_view_w17(VOut in [[stage_in]],
+                                    texture2d<uint> tex [[texture(0)]]) {
+    uint2 p = min(uint2(in.uv * 16.0f), uint2(15u));
+    uint4 v = tex.read(p);
+    return float4(float3(v.xyz) / 255.0f, 1.0f);
+}
+
+// ---- 568: Unnormalized coordinates sampler ----
+fragment float4 fs_sample_unnorm_w17(VOut in [[stage_in]],
+                                     texture2d<float> tex [[texture(0)]],
+                                     sampler s [[sampler(0)]]) {
+    float2 px = in.uv * 32.0f;
+    return float4(tex.sample(s, px).rgb, 1.0f);
+}
+
+// ---- 573: Unnormalized integer vertex attributes (Int4, UInt4, Short2) ----
+struct VInIntW17 {
+    short2 pos [[attribute(0)]];
+    int4 sc [[attribute(1)]];
+    uint4 uc [[attribute(2)]];
+};
+vertex VOut vs_vfmt_int_w17(VInIntW17 in [[stage_in]]) {
+    VOut o;
+    o.pos = float4(float(in.pos.x) / 1000.0f, float(in.pos.y) / 1000.0f, 0.0f, 1.0f);
+    o.uv = float2(0.0f);
+    float3 cs = (float3(in.sc.xyz) + 100.0f) / 200.0f;
+    float3 cu = float3(in.uc.xyz) / 255.0f;
+    o.col = float4(saturate(cs * 0.5f + cu * 0.5f), 1.0f);
+    return o;
+}
+
+// ---- 576: Depth bias coplanar quad ----
+struct VInZ17 {
+    float3 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+vertex VOut vs_pos3_col_w17(VInZ17 in [[stage_in]]) {
+    VOut o;
+    o.pos = float4(in.pos, 1.0f);
+    o.uv = float2(0.0f);
+    o.col = in.col;
+    return o;
+}
+
+// ---- 577: 2-target MRT with per-target blend states ----
+struct Mrt2OutW17 {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+};
+fragment Mrt2OutW17 fs_mrt2_blend_w17(VOut in [[stage_in]]) {
+    Mrt2OutW17 o;
+    o.c0 = float4(in.uv.x * 0.4f, in.uv.y * 0.4f, 0.2f, 0.5f);
+    o.c1 = float4(0.8f, 0.2f, in.uv.x * 0.8f, 0.5f);
+    return o;
+}
+fragment float4 fs_mrt2_combine_w17(VOut in [[stage_in]],
+                                    texture2d<float> t0 [[texture(0)]],
+                                    texture2d<float> t1 [[texture(1)]],
+                                    sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    return float4(saturate(a * 0.5f + b * 0.5f), 1.0f);
+}
+
+// ---- 581: atomic_exchange_explicit (device & threadgroup) ----
+kernel void cs_atomic_xchg_w17(device atomic_uint *dev_a [[buffer(0)]],
+                               device uint *out [[buffer(1)]],
+                               uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint tg_a;
+    if (lid == 0u) atomic_store_explicit(&tg_a, 100u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        uint old_d = atomic_exchange_explicit(&dev_a[0], 4242u, memory_order_relaxed);
+        uint old_t = atomic_exchange_explicit(&tg_a, 9999u, memory_order_relaxed);
+        out[0] = old_d;
+        out[1] = atomic_load_explicit(&dev_a[0], memory_order_relaxed);
+        out[2] = old_t;
+        out[3] = atomic_load_explicit(&tg_a, memory_order_relaxed);
+    }
+}
+
+// ---- 582: 16x16 tiled matrix transpose in threadgroup float tile[16][17] ----
+kernel void cs_tg_transpose_w17(device const uint *in [[buffer(0)]],
+                                device uint *out [[buffer(1)]],
+                                uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint tile[16][17];
+    if (lid.x < 16u && lid.y < 16u) {
+        tile[lid.y][lid.x] = in[lid.y * 16u + lid.x];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid.x < 16u && lid.y < 16u) {
+        out[lid.y * 16u + lid.x] = tile[lid.x][lid.y];
+    }
+}
+
+// ---- 583: simd_shuffle_up / down / rotate_up / rotate_down (float & int) ----
+kernel void cs_simd_shift_f_i_w17(device uint *out [[buffer(0)]],
+                                  uint tid [[thread_position_in_grid]]) {
+    int iv = int(tid & 3u) * 10 - 15;
+    float fv = float(tid & 3u) * 1.25f + 0.5f;
+    int su = simd_shuffle_up(iv, 1u);
+    int sd = simd_shuffle_down(iv, 1u);
+    float ru = simd_shuffle_rotate_up(fv, 1u);
+    float rd = simd_shuffle_rotate_down(fv, 1u);
+    if (tid < 4u) {
+        out[tid * 4u + 0u] = uint(tid >= 1u ? su : 999);
+        out[tid * 4u + 1u] = uint(tid <= 2u ? sd : 999);
+        out[tid * 4u + 2u] = uint(int(round(ru * 100.0f)));
+        out[tid * 4u + 3u] = uint(int(round(rd * 100.0f)));
+    }
+}
+
+// ---- 584: simd_product / simd_and / simd_or / simd_xor ----
+kernel void cs_simd_prod_bit_w17(device uint *out [[buffer(0)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    bool act = (tid < 4u);
+    int iv = act ? (int(tid) + 2) : 1; // 2*3*4*5 = 120
+    float fv = act ? (1.0f + float(tid) * 0.5f) : 1.0f; // 1.0*1.5*2.0*2.5 = 7.5
+    uint bv_and = act ? ((1u << tid) | 0xF0u) : 0xFFFFFFFFu;
+    uint bv_orx = act ? ((1u << tid) | 0xF0u) : 0u;
+    int pi = simd_product(iv);
+    float pf = simd_product(fv);
+    uint ba = simd_and(bv_and);
+    uint bo = simd_or(bv_orx);
+    uint bx = simd_xor(bv_orx);
+    if (tid == 0u) {
+        out[0] = uint(pi);
+        out[1] = uint(int(round(pf * 100.0f)));
+        out[2] = ba;
+        out[3] = bo;
+        out[4] = bx;
+    }
+}
+
+// ---- 585: 64-bit int <-> float and int32/uint32 conversions ----
+kernel void cs_int64_casts_w17(device uint *out [[buffer(0)]],
+                               uint tid [[thread_position_in_grid]]) {
+    if (tid < 8u) {
+        int64_t s64 = int64_t(tid) * 1000000LL - 3500000LL;
+        uint64_t u64 = uint64_t(tid) * 1000000ULL + 500000ULL;
+        float fs = float(s64);
+        float fu = float(u64);
+        int64_t s_back = int64_t(fs * 0.5f);
+        uint64_t u_back = uint64_t(fu * 0.5f);
+        int32_t s32 = int32_t(tid) * -12345 + 60000;
+        int64_t sext = int64_t(s32);
+        out[tid * 4u + 0u] = uint(int32_t(s_back));
+        out[tid * 4u + 1u] = uint(uint32_t(u_back));
+        out[tid * 4u + 2u] = uint(uint64_t(sext) & 0xFFFFFFFFULL);
+        out[tid * 4u + 3u] = uint(uint64_t(sext) >> 32);
+    }
+}
+
+// ---- 586: Vector int4/uint4 mulhi / mul24 / mad24 ----
+kernel void cs_vec_mulhi_24_w17(device uint *out [[buffer(0)]],
+                                uint tid [[thread_position_in_grid]]) {
+    if (tid < 8u) {
+        int4 a = int4(int(tid) * 100000000 - 300000000, 500000000, -700000000, int(tid) * 12345678);
+        int4 b = int4(200000000, -300000000, 400000000, -100000000);
+        int4 mh = mulhi(a, b);
+        uint4 ua = uint4(tid * 100000000u + 1000000000u, 3000000000u, 2000000000u, 0x80000001u);
+        uint4 ub = uint4(2000000000u, 3000000000u, 1500000000u, 4u);
+        uint4 umh = mulhi(ua, ub);
+        int4 m24 = mul24(int4(int(tid) + 10, -20, 300, -400), int4(50, 60, -70, 80));
+        uint4 md24 = mad24(uint4(tid + 1u, 2u, 3u, 4u), uint4(100u, 200u, 300u, 400u), uint4(7u, 8u, 9u, 10u));
+        out[tid * 4u + 0u] = uint(mh.x ^ mh.y ^ mh.z ^ mh.w);
+        out[tid * 4u + 1u] = umh.x ^ umh.y ^ umh.z ^ umh.w;
+        out[tid * 4u + 2u] = uint(m24.x ^ m24.y ^ m24.z ^ m24.w);
+        out[tid * 4u + 3u] = md24.x ^ md24.y ^ md24.z ^ md24.w;
+    }
+}
+
+// ---- 587: Compute kernel with 6 separate device buffers ----
+kernel void cs_multi_6buf_w17(device const uint *b0 [[buffer(0)]],
+                              device const uint *b1 [[buffer(1)]],
+                              device const uint *b2 [[buffer(2)]],
+                              device const uint *b3 [[buffer(3)]],
+                              device const uint *b4 [[buffer(4)]],
+                              device uint *b5 [[buffer(5)]],
+                              uint tid [[thread_position_in_grid]]) {
+    if (tid < 32u) {
+        b5[tid] = (b0[tid] + b1[tid] * 3u) ^ (b2[tid] * 5u + b3[tid] * 7u) + b4[tid];
+    }
+}
+
+// ---- 588: E2E Deferred G-Buffer (Albedo + Normal + Depth) -> Lighting pass ----
+struct GBufferOutW17 {
+    float4 albedo [[color(0)]];
+    float4 normal [[color(1)]];
+};
+fragment GBufferOutW17 fs_gbuf_write_w17(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    float z = sqrt(max(0.01f, 1.0f - min(r2, 0.99f)));
+    float3 n = normalize(float3(p.x, p.y, z));
+    GBufferOutW17 o;
+    o.albedo = float4(0.3f + in.uv.x * 0.6f, 0.2f + in.uv.y * 0.6f, 0.8f - in.uv.x * 0.4f, 1.0f);
+    o.normal = float4(n * 0.5f + 0.5f, 1.0f);
+    return o;
+}
+fragment float4 fs_deferred_lit_w17(VOut in [[stage_in]],
+                                    texture2d<float> g_albedo [[texture(0)]],
+                                    texture2d<float> g_normal [[texture(1)]],
+                                    depth2d<float> g_depth [[texture(2)]],
+                                    sampler s [[sampler(0)]]) {
+    float3 alb = g_albedo.sample(s, in.uv).rgb;
+    float3 n = normalize(g_normal.sample(s, in.uv).xyz * 2.0f - 1.0f);
+    float d = g_depth.sample(s, in.uv);
+    float3 ldir = normalize(float3(0.4f, 0.6f, 0.7f));
+    float ndl = max(dot(n, ldir), 0.0f);
+    float3 lit = alb * (0.2f + 0.8f * ndl) * (1.2f - 0.4f * d);
+    return float4(saturate(lit), 1.0f);
+}

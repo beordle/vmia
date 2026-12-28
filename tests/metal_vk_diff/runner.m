@@ -116,6 +116,7 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave14.m"
 #include "wave15.m"
 #include "wave16.m"
+#include "wave17.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -138,8 +139,9 @@ int main(int argc, char **argv) {
         int only_wave14 = (w_filter && strcmp(w_filter, "--wave14") == 0);
         int only_wave15 = (w_filter && strcmp(w_filter, "--wave15") == 0);
         int only_wave16 = (w_filter && strcmp(w_filter, "--wave16") == 0);
+        int only_wave17 = (w_filter && strcmp(w_filter, "--wave17") == 0);
         int only_filtered = (w_filter != NULL);
-        if (only_wave5 || only_wave6 || only_wave7 || only_wave8 || only_wave9 || only_wave10 || only_wave11 || only_wave12 || only_wave13 || only_wave14 || only_wave15 || only_wave16) w_filter = NULL;
+        if (only_wave5 || only_wave6 || only_wave7 || only_wave8 || only_wave9 || only_wave10 || only_wave11 || only_wave12 || only_wave13 || only_wave14 || only_wave15 || only_wave16 || only_wave17) w_filter = NULL;
         [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         char mpath[512];
@@ -2261,18 +2263,19 @@ int main(int argc, char **argv) {
         }
         } // end if (!only_filtered)
 
-        if (!only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave7_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave8_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave9_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave10_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave11_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave12_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave14 && !only_wave15 && !only_wave16) run_wave13_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave15 && !only_wave16) run_wave14_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave16) run_wave15_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15) run_wave16_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave7_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave8_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave9_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave10_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave11_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave12_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave14 && !only_wave15 && !only_wave16 && !only_wave17) run_wave13_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave15 && !only_wave16 && !only_wave17) run_wave14_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave16 && !only_wave17) run_wave15_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave17) run_wave16_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11 && !only_wave12 && !only_wave13 && !only_wave14 && !only_wave15 && !only_wave16) run_wave17_tests(dev, queue, lib, out_dir, w_filter);
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }
