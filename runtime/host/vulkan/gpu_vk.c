@@ -6097,7 +6097,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             uint32_t sr = cur_pso->vdivs[di_idx].divisor;
                             if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
                                 VkDeviceSize off = cur_vb_offs[bi] +
-                                                   (VkDeviceSize)((dr.base_instance + ii) / sr) *
+                                                   (VkDeviceSize)(dr.base_instance + (ii / sr)) *
                                                        (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
                                 c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
                             }
@@ -6232,7 +6232,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 uint32_t sr = cur_pso->vdivs[di_idx].divisor;
                                 if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
                                     VkDeviceSize off = cur_vb_offs[bi] +
-                                                       (VkDeviceSize)((di.base_instance + ii) / sr) *
+                                                       (VkDeviceSize)(di.base_instance + (ii / sr)) *
                                                            (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
                                     c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
                                 }
