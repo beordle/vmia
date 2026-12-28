@@ -163,6 +163,8 @@ typedef enum {
     AIR_BIND_POINT_COORD = 23,
     AIR_BIND_CLIP_DISTANCE_OUT = 24,
     AIR_BIND_FRAG_DEPTH_OUT = 25,
+    AIR_BIND_WORKGROUP_SIZE = 26,
+    AIR_BIND_NUM_WORKGROUPS = 27,
 } AirBindingKind;
 
 typedef struct {
