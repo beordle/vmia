@@ -5969,6 +5969,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         pc_dirty = 1;
                         if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_BYTES) {
                             stat_vbytes++;
+                            cur_vb_h[bb.index] = ipage->buf;
+                            cur_vb_offs[bb.index] = inline_off;
                             if (cb && in_rp && c->cmd_bind_vbs) {
                                 VkDeviceSize off = inline_off;
                                 c->cmd_bind_vbs(cb, bb.index, 1, &ipage->buf, &off);

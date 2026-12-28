@@ -906,6 +906,21 @@ static void bc_handle_metadata_record(BcParser *p, uint32_t code, const uint64_t
                         }
                     }
                 }
+                if (is_frag) {
+                    for (uint32_t k = 0; k < entry->count; ++k) {
+                        const BcMdSlot *es = bc_md_get(p, entry->elems[k]);
+                        if (es && es->kind == MD_STR && es->str && strcmp(es->str, "early_fragment_tests") == 0) {
+                            p->mod->early_fragment_tests = 1;
+                        } else if (es && es->kind == MD_NODE) {
+                            for (uint32_t j = 0; j < es->count; ++j) {
+                                const BcMdSlot *sub = bc_md_get(p, es->elems[j]);
+                                if (sub && sub->kind == MD_STR && sub->str && strcmp(sub->str, "early_fragment_tests") == 0) {
+                                    p->mod->early_fragment_tests = 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return;
