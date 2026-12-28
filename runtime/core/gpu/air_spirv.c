@@ -2302,15 +2302,28 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 if (!found_ret_ty && rssa >= mod->global_val_base &&
                     (size_t)(rssa - mod->global_val_base) < mod->const_count) {
                     const AirConst *rc = &mod->consts[rssa - mod->global_val_base];
+                    int const_is_int = 0;
                     if (rc->is_raw_bits) {
-                        frag_out_is_uint = 1;
+                        const_is_int = 1;
                     } else if (rc->type_idx < mod->type_count) {
                         const AirType *rty = &mod->types[rc->type_idx];
                         if (rty->kind == AIR_TY_INT ||
                             (rty->kind == AIR_TY_VEC && rty->elem_type < mod->type_count &&
                              mod->types[rty->elem_type].kind == AIR_TY_INT)) {
-                            frag_out_is_uint = 1;
+                            const_is_int = 1;
                         }
+                    }
+                    if (const_is_int) {
+                        int has_neg = 0;
+                        if (rc->vec_len >= 2u && rc->vec_len <= 4u) {
+                            for (uint32_t k = 0; k < rc->vec_len; ++k) {
+                                if ((int32_t)rc->vec_bits[k] < 0) { has_neg = 1; break; }
+                            }
+                        } else if ((int32_t)rc->bits < 0) {
+                            has_neg = 1;
+                        }
+                        if (has_neg) frag_out_is_sint = 1;
+                        else frag_out_is_uint = 1;
                     }
                 }
             }
@@ -2828,7 +2841,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             uint32_t fidx = iv->ops[2];
             if (fidx >= frag_field_cnt) continue;
             int loc = frag_field_loc[fidx];
-            if (loc < 1 || loc >= 4 || !id_var_fout_slots[loc]) continue;
+            if (loc < 0 || loc >= 4 || (loc >= 1 && !id_var_fout_slots[loc])) continue;
             uint32_t vssa = iv->ops[1];
             uint32_t vtype_idx = UINT32_MAX;
             for (size_t di = 0; di < mod->inst_count; ++di) {
@@ -2842,7 +2855,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 if (vty->kind == AIR_TY_INT ||
                     (vty->kind == AIR_TY_VEC && vty->elem_type < mod->type_count &&
                      mod->types[vty->elem_type].kind == AIR_TY_INT)) {
-                    fout_uint_mask |= (uint8_t)(1u << loc);
                     /* Trace def chain (insertelt + 1 binop hop) to detect signed int MRT attachment */
                     uint32_t cur_s = vssa;
                     int is_s_att = (tex_sint_mask != 0u);
@@ -2892,7 +2904,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                         cur_s = next_s;
                     }
-                    if (is_s_att) fout_sint_mask |= (uint8_t)(1u << loc);
+                    if (loc == 0) {
+                        if (is_s_att) { frag_out_is_sint = 1; frag_out_is_uint = 0; }
+                        else if (!frag_out_is_sint) { frag_out_is_uint = 1; }
+                    } else {
+                        fout_uint_mask |= (uint8_t)(1u << loc);
+                        if (is_s_att) fout_sint_mask |= (uint8_t)(1u << loc);
+                    }
                 }
             }
         }
