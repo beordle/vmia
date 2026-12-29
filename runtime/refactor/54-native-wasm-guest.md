@@ -26,7 +26,7 @@
 ### 2.3 独立线性内存与 O(1) 按需精准同步
 
 - Guest `.wasm` 持有自己独立的 `WebAssembly.Memory`（无需 `-fPIC` 动态重定位，也避免 guest 越界写破坏 VMIA 内核内存）。
-- `vmia.mjs` 通过 `#nativeWasmSyncSyscall` 按 syscall 语义做精准字节区间拷贝（`#nativeWasmSyncRange`）：
+- `guest_mirror.mjs` 的 `mirrorSyscall` 按 syscall 语义做精准字节区间拷贝（`mirrorRange`）：
   - 纯标量 syscall（`getpid`、`close`、`lseek`、`exit_group`、`clone` 等）**同步 0 字节**；
   - `write`/`read`/`openat`/`pipe2`/`uname`/`clock_gettime`/`wait4`/`fstat`/`getdents64` 等仅拷贝实际触碰的指针区间；
   - 当 guest 通过 `memory.grow`（如 `malloc`）扩容内存时，在进入 `core/` 前自动扩展 `WasmSpace` 映射。
