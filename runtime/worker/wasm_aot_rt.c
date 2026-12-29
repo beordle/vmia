@@ -1,6 +1,7 @@
 // Shared WebAssembly AOT runtime engine (wasm_aot_rt.h).
 
 #include "wasm_aot_rt.h"
+#include "../arch/ir/ir_region.h"
 
 #include "../core/event/kernel_lock.h"
 #include "../core/snapshot/lazy.h"
@@ -670,22 +671,21 @@ void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t p
     memset(ctx, 0, offsetof(IrWasmContext, tlb));
     ctx->window = (uint32_t)(uintptr_t)&space->paged.view;
     ctx->page_gen = page_gen;
-    ir_wasm_tlb_clear(ctx);
+    wasm_aot_ctx_forget_pages(ctx);
+    memset(ctx->loop_count, 0, sizeof ctx->loop_count);
 }
 
-uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
-                                uint64_t address, uint32_t size) {
+uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size) {
+    if (size & IR_WASM_ACCESS_EXTENT) {
+        // Pages still to come from a snapshot are asked for one access at a time.
+        if (space && snapshot_lazy_active(space->memory.lazy)) return 0;
+        return ir_wasm_extent(wasm, address, size);
+    }
     size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
     if (space && snapshot_lazy_active(space->memory.lazy)) {
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;
     }
     uint32_t host = ir_wasm_access(wasm, address, size);
-    if (!host && (size & IR_WASM_ACCESS_STORE) && space) {
-        if (guest_memory_prefix(&space->memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes) {
-            if (generation) atomic_fetch_add_explicit(generation, 1, memory_order_release);
-            host = ir_wasm_access(wasm, address, size);
-        }
-    }
     if (host) ir_wasm_tlb_fill(wasm, address, host);
     return host;
 }
@@ -854,6 +854,43 @@ static int install_blocks(WasmAotJumps *jumps, const IrBlock *blocks, size_t nbl
     return installed;
 }
 
+static int read_only(void *ctx, const WasmAotLiftOps *ops, const IrBlock *b) {
+    for (uint32_t r = 0; r < b->nranges; ++r)
+        if (ops->writable(ctx, b->ranges[r].pc, b->ranges[r].len)) return 0;
+    return 1;
+}
+
+// Lifts a module's blocks again, cut where more than one of them ran through the same code
+// (ir_region_cuts), and the blocks that start there with them. *blocks and *ptrs are replaced; as
+// they were when any of it cannot be done.
+static void cut_blocks(void *ctx, const WasmAotLiftOps *ops, IrBlock **blocks, const IrBlock ***ptrs, size_t *nblocks) {
+    IrCuts cuts;
+    size_t made = 0;
+    if (*nblocks < 2 || ir_region_cuts(&cuts, *ptrs, *nblocks)) return;
+    IrBlock *cut = cuts.count <= IR_WASM_MODULE_BLOCKS ? calloc(cuts.count, sizeof *cut) : NULL;
+    const IrBlock **cut_ptrs = malloc(cuts.count * sizeof *cut_ptrs);
+    int ok = cut && cut_ptrs;
+    for (size_t i = 0; ok && i < cuts.count; ++i) {
+        char why[128];
+        IrBlock *b = &cut[made];
+        ir_block_init(b, ops->guest);
+        if (ops->lift(ctx, b, cuts.pc[i], &cuts) < 0 || ir_check(b, why, sizeof why) || !read_only(ctx, ops, b)) {
+            ir_block_destroy(b);
+            continue; // a jump there leaves the module, as to any address outside
+        }
+        cut_ptrs[made++] = b;
+    }
+    ir_region_cuts_destroy(&cuts);
+    if (!ok || made < *nblocks) {
+        for (size_t i = 0; i < made; ++i) ir_block_destroy(&cut[i]);
+        free(cut), free(cut_ptrs);
+        return;
+    }
+    for (size_t i = 0; i < *nblocks; ++i) ir_block_destroy(&(*blocks)[i]);
+    free(*blocks), free(*ptrs);
+    *blocks = cut, *ptrs = cut_ptrs, *nblocks = made;
+}
+
 static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *blocks, uint32_t count,
                              const unsigned char *bytes, uint32_t size) {
     if (gc) {
@@ -903,24 +940,18 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         IrBlock *b = &blocks[nblocks];
         ir_block_init(b, ops->guest);
         char why_chk[128];
-        if (ops->lift(ctx, b, pc) < 0 || ir_check(b, why_chk, sizeof why_chk) != 0) {
+        if (ops->lift(ctx, b, pc, NULL) < 0 || ir_check(b, why_chk, sizeof why_chk) != 0) {
             ir_block_destroy(b);
             continue;
         }
-        int ro = 1;
-        for (uint32_t r = 0; r < b->nranges; ++r) {
-            if (ops->writable(ctx, b->ranges[r].pc, b->ranges[r].len)) {
-                ro = 0;
-                break;
-            }
-        }
-        if (!ro) {
+        if (!read_only(ctx, ops, b)) {
             ir_block_destroy(b);
             continue;
         }
-        ir_optimize(b);
         ptrs[nblocks++] = b;
     }
+    cut_blocks(ctx, ops, &blocks, &ptrs, &nblocks);
+    for (size_t i = 0; i < nblocks; ++i) ir_optimize(&blocks[i]);
     if (nblocks >= 2) {
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
@@ -965,8 +996,10 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     uint64_t queue[WASM_AOT_BFS_MAX];
     uint32_t limit = wasm_aot_batch_limit(st);
     IrBlock *blocks = calloc(limit, sizeof(*blocks));
-    const IrBlock *ptrs[WASM_AOT_BFS_MAX];
-    if (!blocks) {
+    const IrBlock **ptrs = calloc(limit, sizeof(*ptrs));
+    if (!blocks || !ptrs) {
+        free(blocks);
+        free(ptrs);
         wasm_aot_reading_end(&reading);
         return;
     }
@@ -995,19 +1028,12 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 
         IrBlock *b = &blocks[nblocks];
         ir_block_init(b, ops->guest);
-        if (ops->lift(ctx, b, pc) < 0) {
+        if (ops->lift(ctx, b, pc, NULL) < 0) {
             ir_block_destroy(b);
             continue;
         }
-        int ro = 1;
-        for (uint32_t r = 0; r < b->nranges; ++r) {
-            if (ops->writable(ctx, b->ranges[r].pc, b->ranges[r].len)) {
-                ro = 0;
-                break;
-            }
-        }
         char why_chk[128];
-        if (!ro || ir_check(b, why_chk, sizeof why_chk) != 0) {
+        if (!read_only(ctx, ops, b) || ir_check(b, why_chk, sizeof why_chk) != 0) {
             ir_block_destroy(b);
             continue;
         }
@@ -1035,6 +1061,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         wasm_aot_reading_end(&reading);
         for (size_t i = 0; i < nblocks; ++i) ir_block_destroy(&blocks[i]);
         free(blocks);
+        free(ptrs);
         return;
     }
 
@@ -1044,6 +1071,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     if (nblocks > 0) {
         // The lift already optimized the block for interpretation. Only
         // refine the copies that actually reach the Wasm encoder.
+        if (limit != WASM_AOT_BFS_LARGE) cut_blocks(ctx, ops, &blocks, &ptrs, &nblocks);
         for (size_t i = 0; i < nblocks; ++i) ir_optimize(&blocks[i]);
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
@@ -1073,6 +1101,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 
     for (size_t i = 0; i < nblocks; ++i) ir_block_destroy(&blocks[i]);
     free(blocks);
+    free(ptrs);
     uint32_t stride = st->super_stride ? st->super_stride : WASM_AOT_SUPER_TRIGGER;
     if (consolidate && st->modules - st->super_mods >= stride && wasm_aot_jumps_live(jumps) <= WASM_AOT_SUPER_MAX_BLOCKS)
         wasm_aot_live_consolidate(jumps, st, gcache, ctx, ops, total_modules);

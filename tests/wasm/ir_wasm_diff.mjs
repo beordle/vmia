@@ -48,6 +48,53 @@ function tableMinimum(bytes) {
     }
     return 0;
 }
+// The branch hints of a module (arch/ir/wasm.h, "Branch hints"): an engine ignores a section that is
+// wrong, and nothing would say so. Each names an `if` of a function of the module, in their order.
+let hinted = 0;
+function checkHints(module, bytes) {
+    const [section, more] = WebAssembly.Module.customSections(module, 'metadata.code.branch_hint');
+    if (!section) return;
+    const reader = (b, at) => ({ at, leb() {
+        for (let result = 0, scale = 1; ; scale *= 128) {
+            const byte = b[this.at++];
+            result += (byte & 0x7f) * scale;
+            if (!(byte & 0x80)) return result;
+        }
+    } });
+    let imported = 0, code = 0;
+    for (const i of WebAssembly.Module.imports(module)) imported += i.kind === 'function';
+    const bodies = [];
+    const m = reader(bytes, 8);
+    while (m.at < bytes.length) {
+        const id = bytes[m.at++], size = m.leb(), end = m.at + size;
+        if (id === 0 && code) throw new Error('branch hints after the code section');
+        if (id === 10) {
+            code = 1;
+            for (let n = m.leb(); n > 0; --n) {
+                const length = m.leb();
+                bodies.push([m.at, length]);
+                m.at += length;
+            }
+        }
+        m.at = end;
+    }
+    const hints = new Uint8Array(section), h = reader(hints, 0);
+    let last = -1;
+    for (let n = h.leb(); n > 0; --n) {
+        const fn = h.leb(), body = bodies[fn - imported];
+        if (more || fn <= last || !body) throw new Error(`branch hints of function ${fn}`);
+        last = fn;
+        let before = -1;
+        for (let k = h.leb(); k > 0; --k) {
+            const at = h.leb(), length = h.leb(), likely = hints[h.at++];
+            if (at <= before || at >= body[1] || ![0x04, 0x0d].includes(bytes[body[0] + at]) || length !== 1 || likely > 1)
+                throw new Error(`branch hint of function ${fn} at ${at}: no if or br_if there`);
+            before = at;
+            ++hinted;
+        }
+    }
+    if (h.at !== hints.length) throw new Error('bytes after the branch hints');
+}
 let base = -1, gate;
 const imports = {
     ...wasi.getImportObject(),
@@ -57,6 +104,7 @@ const imports = {
             const bytes = new Uint8Array(e.memory.buffer, ptr, size).slice();
             try {
                 const module = new WebAssembly.Module(bytes);
+                checkHints(module, bytes);
                 const own = new WebAssembly.Instance(module, {
                     vmia: {
                         memory: e.memory,
@@ -92,3 +140,7 @@ instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
 base = table.grow(blocksPerModule);
 instance.exports.ir_wasm_diff_table(base);
 process.exitCode = wasi.start(instance);
+if (!process.exitCode) {
+    console.log(`branch hints: ${hinted}, each at an if`);
+    if (!hinted) process.exitCode = 1;
+}

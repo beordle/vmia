@@ -188,7 +188,7 @@ typedef struct WasmAotLiftOps {
     // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
     // the code as it is while it is read (wasm_aot_reading_begin).
     struct KernelProcess *(*process)(void *ctx);
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
+    int (*lift)(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts); // cuts: NULL, or where blocks end
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
@@ -432,32 +432,28 @@ void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
-// What a thread's cached guest addresses (the translated code's table, the interpreter's) were made
-// at: the changes of its process's mappings, and the read-only chunks exchanged for equal ones
-// (dedup_ro). Both only grow, so their sum tells every change; one of each may come at once.
-static inline uint64_t wasm_places_version(const _Atomic uint64_t *generation) {
-    return atomic_load_explicit(generation, memory_order_acquire) + wasm_memory_dedup_gen();
-}
-
-// Where the first and the last byte of a guest range are on the host. A chunk's first write may move it
-// (core/mm/guest_paged.h): who writes for the guest compares this before and after, and advances the
-// process's generation where it changed, so that its threads drop what they keep of where pages are.
-typedef struct WasmPlace {
-    uintptr_t first, last;
-} WasmPlace;
-static inline WasmPlace wasm_place(const GuestWindow *view, uint64_t address, size_t size) {
-    return (WasmPlace){guest_window_paged_host(view, address), guest_window_paged_host(view, address + size - 1)};
-}
-static inline int wasm_place_moved(WasmPlace was, WasmPlace is) { return was.first != is.first || was.last != is.last; }
-
-// The window, page translations and contiguous RW arena depend only on the address space.
+// The window and the page translations depend only on the address space.
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
-// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging, COW split,
-// 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching.
-uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
-                                uint64_t address, uint32_t size);
+// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging,
+// and what it finds goes into the context's page table. It never moves the
+// guest's memory: a write that needs a chunk made the process's own first is left to the interpreter
+// (0, as a fault), since the code that asks keeps addresses it read before in its locals and globals,
+// which only its end drops.
+uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size);
+
+// The kernel wrote guest memory for code that goes on after it (a system call or a library function
+// made without leaving the module): the context's page addresses may be of memory that has moved. What
+// the code itself keeps across such a call is only of chunks it may write in place, which do not move.
+static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) {
+    ir_wasm_tlb_clear(ctx);
+    memset(ctx->extent, 0, sizeof ctx->extent);
+}
+
+// Before a context prepared earlier is run with again: what the memory did not allow then, it may now
+// (a chunk of the process's own at last does not change the generation).
+static inline void wasm_aot_ctx_enter(IrWasmContext *ctx) { memset(ctx->refused, 0, sizeof ctx->refused); }
 
 // Compiles hot seeds and their path-selected successors. Discovery still requires
 // read-only code and the current guest bytes, independently of the branch history.

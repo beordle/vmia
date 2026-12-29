@@ -50,6 +50,9 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'ir_diff: no Node (NODE): built ir_wasm_diff.wasm, ran nothing'
     exit 0
 fi
+# With the branch hints the modules carry (arch/ir/wasm.h), where Node still has them behind a flag.
+hints=--experimental-wasm-branch-hinting
+"$node" "$hints" -e 0 >/dev/null 2>&1 || hints=--no-warnings
 # Each run ends within a limit far above its time (tests/wasm/bounded.py, as tests/wasm/run.sh's runs):
 # one that has not ended by then is ended and fails by name.
 limit=1800
@@ -57,7 +60,7 @@ run() { # mode seed cases [file]
     rm -f "$out/.ended"
     status=0
     python3 "$repo/tests/wasm/bounded.py" "$limit" "$out/.ended" \
-        "$node" --no-warnings "$repo/tests/wasm/ir_wasm_diff.mjs" "$out/ir_wasm_diff.wasm" "$@" || status=$?
+        "$node" --no-warnings "$hints" "$repo/tests/wasm/ir_wasm_diff.mjs" "$out/ir_wasm_diff.wasm" "$@" || status=$?
     if [ -e "$out/.ended" ]; then
         rm -f "$out/.ended"
         printf 'ir_diff: %s, seed %s: did not end in %s s, ended\n' "$1" "$2" "$limit"
@@ -68,6 +71,8 @@ run() { # mode seed cases [file]
 seed=1
 while [ "$seed" -le "$seeds" ]; do
     run cfg "$seed" "$cases"
+    run loops "$seed" "$cases"
+    run flags "$seed" "$cases"
     run ir "$seed" "$cases"
     run vex "$seed" "$cases"
     run x87 "$seed" "$cases"

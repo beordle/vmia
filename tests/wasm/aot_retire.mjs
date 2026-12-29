@@ -1,6 +1,6 @@
 // aot_retire.mjs VMIA.WASM ROOTFS.PACK: an embedder that translates a region again each time more of
 // it ran, as the page does (embed/web/worker.mjs), and retires the image before. The modules of the
-// retired images give their slots back (refactor/39-aot.md, section 10.16), the guest prints what it
+// retired images give their slots back (refactor/39-aot.md, section 10.18), the guest prints what it
 // prints without any image, and the number of images made of a region grows with its logarithm.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';

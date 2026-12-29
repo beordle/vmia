@@ -255,7 +255,7 @@ static uint32_t tls_selector(uint32_t base) {
 }
 
 // Into 32-bit code and back again and again, by two functions in turn: translated code goes on in the
-// other mode's (refactor/39-aot.md, section 10.17). `rounds=N`: how often.
+// other mode's (refactor/39-aot.md, section 10.19). `rounds=N`: how often.
 static unsigned mode_rounds = 20000;
 static void case_modes(void) {
     uint32_t sum = 1;

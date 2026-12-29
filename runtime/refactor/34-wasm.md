@@ -117,6 +117,14 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   后在子进程持有的共享内存上 `MAP_FIXED` 一页私有、别的进程持有的共享内存 `MREMAP_FIXED` 到私有块中间、跨私有页和
   共享页边界的 8 字节写和 `memcpy`、两层 fork 加周围的 munmap 和 mprotect，与原生逐行相同；以前第 1 行就不同，第 2 个
   用例挂住。
+- **块搬了家，记着旧地址的都要重读。** 第一次写让进程换到自己的块，别处可能还拿着旧块的宿主地址：解释器的
+  TLB、AOT 上下文的页缓存和它留着的内存范围（[61-regions.md](61-regions.md) 10.7）、模块的全局量和局部变量。`GuestPaged.moves` 只在一处加（`own`），这些地方把它和
+  映射的代际一起比（`wasm_space_moves`、`proc_ctx_gen`），变了就全丢掉。翻译出的代码自己碰到要先复制的写时，
+  不在模块里换块，而是当成出错离开，由解释器写，再进来时一切重读：模块的局部变量里可能还有同一块的读地址，
+  换了块没有办法告诉它。以前由几个写的地方各自加代际，内核替 guest 写内存（`wait4` 的状态、`read`）时漏了，
+  fork 之后的进程会读到写之前的字节；`apk` 的触发脚本以信号 11 结束就是它。`tests/linux/fork_copy_out.c`
+  （检查 V）和 `tests/core/test_guest_paged.c` 守着它。没有覆盖的：vmia-mt.wasm 里同一进程的另一个线程正在
+  模块里跑时块搬了家，它到下一次进入模块前读的仍是旧块。
 - 没有内存给复制时：系统调用的写返回 `EFAULT`，guest 指令得到 `SIGBUS`（Linux 在这里是 OOM killer）；只有
   core 不检查就写的地方（装载程序的段等）会结束整个模块，并在 stderr 说明。
 

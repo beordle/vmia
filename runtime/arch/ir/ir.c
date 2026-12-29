@@ -129,6 +129,26 @@ static int near_target(const IrBlock *b, uint64_t pc) {
     return d >= INT32_MIN && d <= INT32_MAX;
 }
 
+int64_t ir_find_block(const IrBlock *const *blocks, const uint32_t *order, size_t count, uint64_t pc) {
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (blocks[order[middle]]->pc < pc) low = middle + 1;
+        else high = middle;
+    }
+    return low < count && blocks[order[low]]->pc == pc ? (int64_t)order[low] : -1;
+}
+
+int ir_cut_at(const IrCuts *cuts, uint64_t pc) {
+    size_t low = 0, high = cuts ? cuts->count : 0;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (cuts->pc[middle] < pc) low = middle + 1;
+        else high = middle;
+    }
+    return cuts && low < cuts->count && cuts->pc[low] == pc;
+}
+
 int ir_block_movable(const IrBlock *b) {
     if (!b->relocatable) return 0;
     for (uint32_t i = 0; i < b->nops; ++i) {

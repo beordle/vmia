@@ -4254,7 +4254,7 @@ export class Vmia {
   }
 
   // The import "aot_jit_free": the live JIT let go of a module, or a retired image's went
-  // (39-aot.md sections 10.14 and 10.16). Nothing
+  // (39-aot.md sections 10.14 and 10.18). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
   #tableRelease(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;

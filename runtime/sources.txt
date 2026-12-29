@@ -564,6 +564,9 @@ host/darwin/rosetta_cpu.c
 arch/ir/ir.c
 arch/ir/ir_cache.c
 arch/ir/ir_check.c
+arch/ir/ir_flags.c
+arch/ir/ir_loop.c
+arch/ir/ir_region.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
 arch/ir/ir_jit_share.c

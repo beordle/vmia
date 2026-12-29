@@ -1550,13 +1550,14 @@ static int lifted(const IrBlock *b, uint64_t pc) {
 // A superblock goes on after a direct jump or conditional branch that ended the instruction just
 // lifted: at the jump's target, or at a branch's fall-through, with an EXIT_IF to its target in
 // place of the terminator, but for a branch back. 1 when it does (`*cur` is where), 0 when the block ends there. It
-// does not go where it has been (a block has no loops) and keeps to IR_BLOCK_RANGES runs of code.
-static int go_on(Lift *l, uint64_t *cur) {
+// does not go where it has been (a block has no loops) nor where one is cut (`cuts`), and keeps to
+// IR_BLOCK_RANGES runs of code.
+static int go_on(Lift *l, const IrCuts *cuts, uint64_t *cur) {
     IrBlock *b = l->b;
     IrTerm t = b->term;
     uint64_t next = t.kind == IR_TERM_JUMP ? t.pc : t.pc_false;
     if (!l->direct || (t.kind != IR_TERM_JUMP && t.kind != IR_TERM_BRANCH) || b->nranges == IR_BLOCK_RANGES ||
-        lifted(b, next))
+        lifted(b, next) || ir_cut_at(cuts, next))
         return 0;
     // A branch back is a loop's, taken more often than not: the block ends there.
     if (t.kind == IR_TERM_BRANCH && t.pc <= l->pc) return 0;
@@ -2060,12 +2061,12 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         if (b->oom) break;
         if (l.ended) {
             if (!options->superblock || (options->stop_at_call && b->term.hint == IR_HINT_CALL) ||
-                n + 1 >= max || !go_on(&l, &cur))
+                n + 1 >= max || !go_on(&l, options->cuts, &cur))
                 break;
             joined = 1;
             continue;
         }
-        if (n + 1 >= max) {
+        if (n + 1 >= max || ir_cut_at(options->cuts, cur)) {
             ir_term_jump(b, cur);
             break;
         }

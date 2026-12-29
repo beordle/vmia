@@ -505,6 +505,19 @@ static inline int ir_op_exits(const IrOp *op) {
            op->op == IR_EXIT_IF || op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE;
 }
 
+// The index of the block at `pc` among `count` blocks, or -1; `order` sorts them by pc.
+int64_t ir_find_block(const IrBlock *const *blocks, const uint32_t *order, size_t count, uint64_t pc);
+
+// Addresses, sorted, of instructions that blocks end before, so that each only ever starts one
+// (ir_region.h makes them); a front end that is given some takes no block across one.
+typedef struct IrCuts {
+    uint64_t *pc;
+    size_t count;
+} IrCuts;
+
+// Whether `cuts` (NULL: none) has `pc`.
+int ir_cut_at(const IrCuts *cuts, uint64_t pc);
+
 // ---- Checks, printing, optimization ------------------------------------------------------------
 
 // 0 when the block is well formed (SSA, types, the precise-state order above, a terminator), else

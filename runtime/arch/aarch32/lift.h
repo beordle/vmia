@@ -64,7 +64,7 @@ struct IrExit;
 int aarch32_cpu_exit(struct AArch64CpuState *s, const struct IrExit *e);
 
 // Lifts the block at key `pc`. Bytes come from `src` by address (no T bit). Options as AArch64's:
-// max_insns (0: AARCH64_LIFT_MAX_INSNS) and no_optimize; superblock and stop_at_call are ignored.
+// max_insns (0: AARCH64_LIFT_MAX_INSNS), no_optimize and cuts (keys); superblock and stop_at_call are ignored.
 // 0, or -1 without memory.
 int aarch32_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, const AArch64LiftOptions *options);
 
