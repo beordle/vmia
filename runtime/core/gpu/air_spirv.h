@@ -336,6 +336,7 @@ typedef struct {
     uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 4..7
     uint8_t inline_sampler_mask;       // bit k (0..3) => slot (4 + k) is a constexpr inline sampler
     uint16_t cube_read_mask;           // bit s => texture slot s is a cube read via 2D_ARRAY view
+    uint8_t frag_color_out_mask;       // bit c (0..3) => fragment shader declares color output Location c
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.

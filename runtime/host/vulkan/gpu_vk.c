@@ -2542,6 +2542,7 @@ typedef struct {
     uint32_t inline_sampler_states[4];
     uint32_t inline_sampler_mask;
     uint32_t cube_read_mask;
+    uint32_t frag_color_out_mask;
     char entry_name[128];
 } VkSpvCacheHdr;
 
@@ -2554,7 +2555,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 6u &&
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 7u &&
         hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u) {
         AirSpirvBinding bindings[32];
         memset(bindings, 0, sizeof(bindings));
@@ -2575,6 +2576,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 memcpy(out->inline_sampler_states, hdr.inline_sampler_states, sizeof(out->inline_sampler_states));
                 out->inline_sampler_mask = (uint8_t)hdr.inline_sampler_mask;
                 out->cube_read_mask = (uint16_t)hdr.cube_read_mask;
+                out->frag_color_out_mask = (uint8_t)hdr.frag_color_out_mask;
                 rc = 0;
             } else {
                 free(words);
@@ -2660,7 +2662,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 6u;
+    hdr.version = 7u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
@@ -2670,6 +2672,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     memcpy(hdr.inline_sampler_states, spv->inline_sampler_states, sizeof(hdr.inline_sampler_states));
     hdr.inline_sampler_mask = spv->inline_sampler_mask;
     hdr.cube_read_mask = spv->cube_read_mask;
+    hdr.frag_color_out_mask = spv->frag_color_out_mask;
     memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
@@ -3995,10 +3998,15 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             uint32_t pso_lops[4] = {1u, 1u, 1u, 1u};
             uint32_t natt = 0;
             uint32_t dcnt = d->color_count < 4u ? d->color_count : 4u;
+            uint8_t fs_out_mask = (ffn && ffn->has_spv) ? ffn->spv.frag_color_out_mask : 0u;
             for (uint32_t ci = 0; ci < dcnt; ++ci) {
                 const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
                 if (ca->pixel_format == 0u && (ci > 0 || d->depth_format != 0u)) continue;
                 pso_vk_fmts[natt] = vk_mtl_pixel_format(ca->pixel_format, NULL, NULL);
+                uint32_t wm = ca->pixel_format ? vk_mtl_color_write_mask(ca->write_mask) : 0xFu;
+                // In Metal, a fragment shader that does not declare [[color(ci)]] leaves attachment ci unmodified.
+                // In Vulkan, a non-zero colorWriteMask on an undeclared output writes undefined values (e.g. 0).
+                if (fs_out_mask && !(fs_out_mask & (1u << ci))) wm = 0u;
                 cbas[natt] = (VkPipelineColorBlendAttachmentState){
                     .blendEnable = ca->blending_enabled ? 1u : 0u,
                     .srcColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_rgb_factor) : 1u,
@@ -4007,7 +4015,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                     .srcAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_alpha_factor) : 1u,
                     .dstAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_alpha_factor) : 0u,
                     .alphaBlendOp = ca->blending_enabled ? vk_mtl_blend_op(ca->alpha_blend_op) : 0u,
-                    .colorWriteMask = ca->pixel_format ? vk_mtl_color_write_mask(ca->write_mask) : 0xFu,
+                    .colorWriteMask = wm,
                 };
                 natt++;
             }
