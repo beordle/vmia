@@ -701,19 +701,12 @@ static void cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t add
     wasm->bands[slot].store = (uint32_t)(uintptr_t)store;
 }
 
-uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
-                                uint64_t address, uint32_t size) {
+uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size) {
     size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
     if (space && snapshot_lazy_active(space->memory.lazy)) {
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;
     }
     uint32_t host = ir_wasm_access(wasm, address, size);
-    if (!host && (size & IR_WASM_ACCESS_STORE) && space) {
-        if (guest_memory_prefix(&space->memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes) {
-            if (generation) atomic_fetch_add_explicit(generation, 1, memory_order_release);
-            host = ir_wasm_access(wasm, address, size);
-        }
-    }
     if (host && (address & 0xfffu) <= 4096u - bytes) {
         uint32_t set = ir_wasm_tlb_set(address);
         IrWasmTlb *w0 = &wasm->tlb[set];

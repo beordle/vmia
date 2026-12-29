@@ -306,6 +306,9 @@ mkdir -p "$out/written"
 # What the parent writes after fork, clone and clone3 is its own (tests/linux/fork_after_write.c;
 # refactor/34-wasm.md, section 4.0.1: the translations it held before the fork go).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/fork_after_write.c" -o "$out/written/fork_after_write"
+# What a system call, or the program through another pointer, writes into memory a fork shares is what
+# is read next (tests/linux/fork_copy_out.c; core/mm/guest_paged.h, GuestPaged.moves).
+"$zig" cc -target x86_64-linux-musl -O2 -static "$repo/tests/linux/fork_copy_out.c" -o "$out/written/fork_copy_out"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 # Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
@@ -396,6 +399,7 @@ written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
 written_native "$out/want-fork-write" "$out/written/fork_after_write"
+written_native "$out/want-fork-copy-out" "$out/written/fork_copy_out"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -412,6 +416,7 @@ written_others() { # the rest, in this $mode
     written_check 'memory not written, copy on write' "$out/want-lazy" /lazy_memory
     written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks
     written_check 'what the parent writes after a fork' "$out/want-fork-write" /fork_after_write
+    written_check 'what the kernel writes after a fork' "$out/want-fork-copy-out" /fork_copy_out
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others

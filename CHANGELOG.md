@@ -417,6 +417,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- In WebAssembly, a process that shares memory with another after a fork could read bytes from before a
+  system call wrote them (the status of `wait4`, what `read` returned), or from before its own write
+  through another pointer; a script run by `apk` could die of signal 11 by it
+  (`runtime/refactor/34-wasm.md`, section 4.0).
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
   Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).
