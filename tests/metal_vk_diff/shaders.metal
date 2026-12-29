@@ -20885,3 +20885,421 @@ kernel void cs_deferred_lit_w45(texture2d<float, access::read> alb [[texture(0)]
     float ndl = max(dot(n, ldir), 0.1f);
     hdr.write(float4(a * ndl * 1.8f, 1.0f), gid);
 }
+
+
+// ==================== WAVE 46 (1709..1748) ====================
+
+// 1709: Local half4[4] & short4[4] memcpy from cbuf + dynamic modify
+struct HS4ArrW46 { half4 ha[4]; short4 sa[4]; };
+fragment float4 fs_local_hs4_arr_w46(VOut in [[stage_in]], constant HS4ArrW46 &u [[buffer(0)]]) {
+    half4  lh[4];
+    short4 ls[4];
+    for (int i = 0; i < 4; ++i) { lh[i] = u.ha[i]; ls[i] = u.sa[i]; }
+    uint ix = uint(in.pos.x) & 3u, iy = uint(in.pos.y) & 3u;
+    lh[ix] = lh[ix] * half4(0.5h) + half4(half(in.uv.x * 0.5f));
+    ls[iy] = ls[iy] + short4(short(ix * 10), short(-int(iy) * 5), short(20), short(0));
+    half4  rh = lh[iy];
+    short4 rs = ls[ix];
+    float r = saturate(float(rh.x + rh.y) * 0.5f);
+    float g = saturate(float(rh.z + rh.w) * 0.5f);
+    float b = saturate(float((int(rs.x) + int(rs.y) + int(rs.z) + 128) & 255) / 255.0f);
+    return float4(r, g, b, 1.0f);
+}
+
+// 1710: Static constant address-space lookup tables (float, float4, int, uint)
+constant float  kLutF_w46[8]  = {0.1f, 0.25f, 0.4f, 0.55f, 0.7f, 0.82f, 0.91f, 0.98f};
+constant float4 kLutV_w46[4]  = {
+    float4(0.9f, 0.2f, 0.1f, 1.0f), float4(0.2f, 0.85f, 0.3f, 1.0f),
+    float4(0.15f, 0.35f, 0.95f, 1.0f), float4(0.9f, 0.8f, 0.2f, 1.0f)
+};
+constant int    kLutI_w46[4]  = {-40, 25, -15, 60};
+constant uint   kLutU_w46[4]  = {30u, 90u, 150u, 210u};
+fragment float4 fs_const_lut_all_w46(VOut in [[stage_in]]) {
+    uint ix = uint(in.pos.x), iy = uint(in.pos.y);
+    float  f = kLutF_w46[(ix + iy) & 7u];
+    float4 v = kLutV_w46[(ix >> 4u) & 3u];
+    int    iv = kLutI_w46[(iy >> 4u) & 3u];
+    uint   uv = kLutU_w46[((ix + iy) >> 3u) & 3u];
+    return float4(saturate(v.r * f), saturate(v.g * float(uv) / 255.0f), saturate(v.b + float(iv) / 255.0f), 1.0f);
+}
+
+// 1711: select() on float2/3/4, int2/3/4, half4
+fragment float4 fs_select_all_w46(VOut in [[stage_in]]) {
+    bool2 b2 = bool2(in.uv.x > 0.5f, in.uv.y > 0.5f);
+    bool3 b3 = bool3(in.uv.x > 0.3f, in.uv.y > 0.6f, (in.uv.x + in.uv.y) > 1.0f);
+    bool4 b4 = bool4(b2, !b2);
+    float2 f2 = select(float2(0.1f, 0.2f), float2(0.8f, 0.9f), b2);
+    float3 f3 = select(float3(0.2f, 0.3f, 0.4f), float3(0.7f, 0.8f, 0.9f), b3);
+    float4 f4 = select(float4(0.1f), float4(0.9f), b4);
+    int2   i2 = select(int2(-10, 20), int2(50, -30), b2);
+    int3   i3 = select(int3(10, 20, 30), int3(100, 120, 140), b3);
+    int4   i4 = select(int4(5), int4(45), b4);
+    half4  h4 = select(half4(0.2h), half4(0.8h), b4);
+    float r = saturate((f2.x + f3.x + f4.x + float(h4.x)) * 0.25f);
+    float g = saturate((f2.y + f3.y + f4.y + float(h4.y)) * 0.25f);
+    float b = saturate(float(i2.x + i2.y + i3.x + i3.z + i4.w + 100) / 400.0f);
+    return float4(r, g, b, 1.0f);
+}
+
+// 1712: distance, length, normalize, reflect, refract, cross, faceforward on float3 & half3
+fragment float4 fs_geom_all_w46(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv.x * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f, 0.8f));
+    float3 n = normalize(float3(0.2f, -0.3f, 1.0f));
+    float3 rf = reflect(a, n);
+    float3 rr = refract(a, n, 0.75f);
+    float3 cr = cross(a, n);
+    float3 ff = faceforward(n, a, float3(0.0f, 0.0f, 1.0f));
+    half3  ha = normalize(half3(half(in.uv.x), half(in.uv.y), 0.5h));
+    half3  hb = normalize(half3(0.3h, 0.7h, 0.6h));
+    float  hd = float(distance(ha, hb)) + float(length(cross(ha, hb)));
+    float r = saturate(rf.x * 0.5f + 0.5f);
+    float g = saturate((rr.y + cr.z) * 0.25f + 0.5f);
+    float b = saturate((ff.z * 0.5f + 0.5f) * 0.5f + hd * 0.25f);
+    return float4(r, g, b, 1.0f);
+}
+
+// 1713: fast:: math builtins
+fragment float4 fs_fast_math_w46(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f + 0.25f;
+    float y = in.uv.y * 2.0f + 0.25f;
+    float r = saturate(fast::sin(x) * 0.3f + fast::cos(y) * 0.3f + 0.4f);
+    float g = saturate(fast::log2(fast::exp2(in.uv.x) + 1.0f) * 0.5f);
+    float b = saturate(fast::powr(x * 0.4f, 1.5f) * 0.5f + fast::rsqrt(y) * fast::sqrt(x) * 0.25f);
+    return float4(r, g, b, 1.0f);
+}
+
+// 1714: Hyperbolic & inverse hyperbolic on float3
+fragment float4 fs_hyp_vec3_w46(VOut in [[stage_in]]) {
+    float3 v = float3(in.uv.x * 0.8f + 0.05f, in.uv.y * 0.8f + 0.05f, (in.uv.x + in.uv.y) * 0.35f + 0.05f);
+    float3 sh = sinh(v), ch = cosh(v), th = tanh(v);
+    float3 ash = asinh(v), ach = acosh(v + float3(1.1f)), ath = atanh(v * 0.8f);
+    float r = saturate((sh.x + ash.x) * 0.35f);
+    float g = saturate((ch.y - 1.0f + ach.y) * 0.4f);
+    float b = saturate((th.z + ath.z) * 0.4f);
+    return float4(r, g, b, 1.0f);
+}
+
+// 1715: All 8 pack/unpack norm4x8 & norm2x16 builtins
+fragment float4 fs_pack_unpack_8_w46(VOut in [[stage_in]]) {
+    float4 c = float4(in.uv.x, in.uv.y, 1.0f - in.uv.x, 0.75f);
+    float4 s = c * 2.0f - 1.0f;
+    uint pu4 = pack_float_to_unorm4x8(c);
+    uint ps4 = pack_float_to_snorm4x8(s);
+    uint pu2 = pack_float_to_unorm2x16(c.xy);
+    uint ps2 = pack_float_to_snorm2x16(s.zw);
+    float4 u4 = unpack_unorm4x8_to_float(pu4);
+    float4 s4 = unpack_snorm4x8_to_float(ps4) * 0.5f + 0.5f;
+    float2 u2 = unpack_unorm2x16_to_float(pu2);
+    float2 s2 = unpack_snorm2x16_to_float(ps2) * 0.5f + 0.5f;
+    return float4(saturate((u4.x + s4.x + u2.x) / 3.0f),
+                  saturate((u4.y + s4.y + u2.y) / 3.0f),
+                  saturate((u4.z + s4.z + s2.x + s2.y) / 4.0f), 1.0f);
+}
+
+// 1716: fma, clamp, saturate, step, smoothstep, mix on float4
+fragment float4 fs_vec4_interp_w46(VOut in [[stage_in]]) {
+    float4 a = float4(in.uv.x, in.uv.y, in.uv.x * in.uv.y, 1.0f - in.uv.y);
+    float4 f = fma(a, float4(0.8f, 0.7f, 0.9f, 0.6f), float4(0.1f));
+    float4 c = clamp(f, float4(0.15f), float4(0.85f));
+    float4 sm = smoothstep(float4(0.1f), float4(0.9f), c);
+    float4 st = step(float4(0.5f), f);
+    float4 m = mix(sm, st, float4(0.25f));
+    return float4(saturate(m.rgb), 1.0f);
+}
+
+// 1717: Nested do-while loops with continue & break
+fragment float4 fs_nested_dowhile_w46(VOut in [[stage_in]]) {
+    int ix = int(in.pos.x), iy = int(in.pos.y);
+    float3 acc = float3(0.05f);
+    int i = 0;
+    do {
+        int j = 0;
+        do {
+            j++;
+            if (((i + j + ix) & 3) == 0) continue;
+            acc += float3(0.05f, 0.04f, 0.06f);
+            if (j >= 2 + (iy & 3)) break;
+        } while (j < 5);
+        i++;
+        if (acc.z > 0.75f) break;
+    } while (i < 4);
+    return float4(saturate(acc), 1.0f);
+}
+
+// 1718: Deeply nested cbuf struct with inner struct array
+struct InnerW46 { float2 v; int k; int pad; };
+struct OuterW46 { InnerW46 arr[3]; float4 tint; };
+fragment float4 fs_nested_struct_cbuf_w46(VOut in [[stage_in]], constant OuterW46 &u [[buffer(0)]]) {
+    uint idx = (uint(in.pos.x) + uint(in.pos.y)) % 3u;
+    InnerW46 it = u.arr[idx];
+    float3 c = float3(it.v.x * u.tint.r, it.v.y * u.tint.g, saturate(float(it.k) / 100.0f) * u.tint.b);
+    return float4(saturate(c), 1.0f);
+}
+
+// 1719: Non-atomic fragment SSBO write (one uint per pixel in 8x8 render target)
+fragment float4 fs_frag_ssbo_write_w46(VOut in [[stage_in]], device uint *out_buf [[buffer(0)]]) {
+    uint x = uint(in.pos.x), y = uint(in.pos.y);
+    if (x < 8u && y < 8u) {
+        out_buf[y * 8u + x] = y * 100u + x * 7u + 13u;
+    }
+    return float4(in.uv.x, in.uv.y, 0.5f, 1.0f);
+}
+
+// 1720: 4-MRT RGBA16Unorm + RGBA16Snorm + RG16Float + RGBA8Unorm
+struct Mrt4FmtW46 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float2 c2 [[color(2)]]; float4 c3 [[color(3)]]; };
+fragment Mrt4FmtW46 fs_mrt4_fmts_w46(VOut in [[stage_in]]) {
+    Mrt4FmtW46 o;
+    o.c0 = float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+    o.c1 = float4(in.uv.x * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f, 0.5f - in.uv.x, 1.0f);
+    o.c2 = float2(in.uv.x * 2.0f, in.uv.y * 2.0f);
+    o.c3 = float4(1.0f - in.uv.x, in.uv.y, 0.4f, 1.0f);
+    return o;
+}
+fragment float4 fs_mrt4_fmts_comp_w46(VOut in [[stage_in]],
+                                      texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
+                                      texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],
+                                      sampler s [[sampler(0)]]) {
+    if (in.uv.x < 0.5f && in.uv.y < 0.5f) return float4(t0.sample(s, in.uv * 2.0f).rgb, 1.0f);
+    if (in.uv.x >= 0.5f && in.uv.y < 0.5f) return float4(saturate(t1.sample(s, (in.uv - float2(0.5f,0)).xy * 2.0f).rgb * 0.5f + 0.5f), 1.0f);
+    if (in.uv.x < 0.5f && in.uv.y >= 0.5f) return float4(saturate(t2.sample(s, (in.uv - float2(0,0.5f)).xy * 2.0f).rg * 0.5f), 0.3f, 1.0f);
+    return float4(t3.sample(s, (in.uv - float2(0.5f,0.5f)) * 2.0f).rgb, 1.0f);
+}
+
+// 1721..1726: Integer render targets (Sint/Uint 8/16/32) write & read
+fragment int4  fs_rt_sint_w46(VOut in [[stage_in]], constant int &scale [[buffer(0)]]) {
+    int x = int(in.uv.x * 2.0f * float(scale)) - scale;
+    int y = int(in.uv.y * 2.0f * float(scale)) - scale;
+    return int4(x, y, (x - y) / 2, scale / 2);
+}
+fragment uint4 fs_rt_uint_w46(VOut in [[stage_in]], constant uint &scale [[buffer(0)]]) {
+    uint x = uint(in.uv.x * float(scale));
+    uint y = uint(in.uv.y * float(scale));
+    return uint4(x, y, (x + y) / 2u, scale);
+}
+fragment float4 fs_read_3sint_w46(VOut in [[stage_in]],
+                                  texture2d<int> t0 [[texture(0)]], texture2d<int> t1 [[texture(1)]],
+                                  texture2d<int> t2 [[texture(2)]], constant float &inv [[buffer(0)]]) {
+    uint2 p = min(uint2(in.uv * float2(96.0f, 32.0f)) % uint2(32u, 32u), uint2(31u));
+    float3 c;
+    if (in.uv.x < 0.333f)      c = float3(float(t0.read(p).r) * inv * 0.5f + 0.5f, 0.25f, 0.35f);
+    else if (in.uv.x < 0.666f) c = float3(float2(t1.read(p).rg) * inv * 0.5f + 0.5f, 0.45f);
+    else                       c = float3(t2.read(p).rgb) * inv * 0.5f + 0.5f;
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_read_3uint_w46(VOut in [[stage_in]],
+                                  texture2d<uint> t0 [[texture(0)]], texture2d<uint> t1 [[texture(1)]],
+                                  texture2d<uint> t2 [[texture(2)]], constant float &inv [[buffer(0)]]) {
+    uint2 p = min(uint2(in.uv * float2(96.0f, 32.0f)) % uint2(32u, 32u), uint2(31u));
+    float3 c;
+    if (in.uv.x < 0.333f)      c = float3(float(t0.read(p).r) * inv, 0.25f, 0.35f);
+    else if (in.uv.x < 0.666f) c = float3(float2(t1.read(p).rg) * inv, 0.45f);
+    else                       c = float3(t2.read(p).rgb) * inv;
+    return float4(saturate(c), 1.0f);
+}
+
+// 1727: depth2d_array sample_compare across 4 slices
+fragment float4 fs_depth2da_cmp_w46(VOut in [[stage_in]], depth2d_array<float> dta [[texture(0)]], sampler cs [[sampler(0)]]) {
+    uint sl = (in.uv.x < 0.5f ? 0u : 1u) + (in.uv.y < 0.5f ? 0u : 2u);
+    float2 u = fract(in.uv * 2.0f);
+    float c1 = dta.sample_compare(cs, u, sl, 0.35f);
+    float c2 = dta.sample_compare(cs, u, sl, 0.65f);
+    return float4(c1, c2, float(sl) / 3.0f, 1.0f);
+}
+
+// 1728: texturecube_array (2 cubes x 6 faces)
+fragment float4 fs_cube_arr2_w46(VOut in [[stage_in]], texturecube_array<float> tca [[texture(0)]], sampler s [[sampler(0)]]) {
+    uint ci = (in.uv.y < 0.5f) ? 0u : 1u;
+    int f = clamp(int(in.uv.x * 6.0f), 0, 5);
+    float3 dirs[6] = {float3(1,0,0), float3(-1,0,0), float3(0,1,0), float3(0,-1,0), float3(0,0,1), float3(0,0,-1)};
+    return float4(tca.sample(s, dirs[f], ci).rgb, 1.0f);
+}
+
+// 1729: Sampler lodMinClamp/lodMaxClamp + bias
+fragment float4 fs_lod_clamp_bias_w46(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float b = (in.uv.x < 0.5f) ? 0.5f : 4.0f;
+    return float4(t.sample(s, in.uv, bias(b)).rgb, 1.0f);
+}
+
+// 1731: UChar4Norm, Char4Norm, UShort4Norm, Short4Norm vertex formats
+struct VInNorm4W46 {
+    float2 pos [[attribute(0)]];
+    float4 uc4 [[attribute(1)]];
+    float4 c4  [[attribute(2)]];
+    float4 us4 [[attribute(3)]];
+    float4 s4  [[attribute(4)]];
+};
+vertex VOut vs_vfmt_norm4_w46(VInNorm4W46 in [[stage_in]]) {
+    VOut o;
+    o.pos = float4(in.pos, 0.0f, 1.0f);
+    o.uv  = in.pos * 0.5f + 0.5f;
+    float3 c = saturate(in.uc4.rgb * 0.25f + (in.c4.rgb * 0.5f + 0.5f) * 0.25f +
+                        in.us4.rgb * 0.25f + (in.s4.rgb * 0.5f + 0.5f) * 0.25f);
+    o.col = float4(c, 1.0f);
+    return o;
+}
+
+// 1732: 3 vertex streams with mixed strides
+struct VIn3StrW46 {
+    float3 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+    half2  h2  [[attribute(2)]];
+    uchar4 u4  [[attribute(3)]];
+};
+vertex VOut vs_3streams_w46(VIn3StrW46 in [[stage_in]]) {
+    VOut o;
+    o.pos = float4(in.pos.xy, 0.0f, 1.0f);
+    o.uv  = float2(in.h2);
+    o.col = float4(saturate(in.col.rgb * 0.5f + float3(in.u4.rgb) / 510.0f), 1.0f);
+    return o;
+}
+
+// 1733: 512-byte inline vertex & fragment bytes
+struct BigInlineW46 { float4 items[32]; };
+vertex VOut vs_big_inline_w46(constant BigInlineW46 &vb [[buffer(0)]], uint vid [[vertex_id]]) {
+    VOut o;
+    o.pos = vb.items[vid];
+    o.uv  = vb.items[vid + 16u].xy;
+    o.col = vb.items[vid + 28u];
+    return o;
+}
+fragment float4 fs_big_inline_w46(VOut in [[stage_in]], constant BigInlineW46 &fb [[buffer(0)]]) {
+    uint idx = (uint(in.pos.x) + uint(in.pos.y)) & 31u;
+    return float4(saturate(in.col.rgb * 0.5f + fb.items[idx].rgb * 0.5f), 1.0f);
+}
+
+// 1735: Per-instance stepRate=3 + baseInstance=1
+struct VInStep3W46 {
+    float2 pos  [[attribute(0)]];
+    float2 ioff [[attribute(1)]];
+    float4 icol [[attribute(2)]];
+};
+vertex VOut vs_step3_w46(VInStep3W46 in [[stage_in]], uint iid [[instance_id]]) {
+    VOut o;
+    float gx = float(iid % 3u) * 0.6f - 0.6f;
+    float gy = float(iid / 3u) * 0.8f - 0.4f;
+    o.pos = float4(in.pos * 0.22f + float2(gx, gy) + in.ioff * 0.05f, 0.0f, 1.0f);
+    o.uv  = in.pos * 0.5f + 0.5f;
+    o.col = in.icol;
+    return o;
+}
+
+// 1738: Sample mip 2 of 2DArray & Cube side by side
+fragment float4 fs_mip2_arr_cube_w46(VOut in [[stage_in]],
+                                     texture2d_array<float> ta [[texture(0)]],
+                                     texturecube<float> tc [[texture(1)]],
+                                     sampler s [[sampler(0)]]) {
+    if (in.uv.x < 0.5f) {
+        uint sl = clamp(uint(in.uv.y * 4.0f), 0u, 3u);
+        return float4(ta.sample(s, float2(in.uv.x * 2.0f, fract(in.uv.y * 4.0f)), sl, level(2.0f)).rgb, 1.0f);
+    }
+    int f = clamp(int(in.uv.y * 6.0f), 0, 5);
+    float3 dirs[6] = {float3(1,0,0), float3(-1,0,0), float3(0,1,0), float3(0,-1,0), float3(0,0,1), float3(0,0,-1)};
+    return float4(tc.sample(s, dirs[f], level(2.0f)).rgb, 1.0f);
+}
+
+// 1740: Concurrent scalar half SSBO RMW (tests atomic subword half store!)
+kernel void cs_subword_half_w46(device half *bh [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    bh[tid] = bh[tid] + half(float(tid + 1u) * 0.25f);
+}
+
+// 1741: 64-bit long/ulong mul, div, rem, ashr, cmp in compute
+kernel void cs_i64_divmul_w46(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    ulong a = (ulong(tid + 3u) << 33ul) | (ulong(tid + 1u) * 9876543ul);
+    ulong b = ulong(tid + 5u) * 12345ul + 7ul;
+    ulong q = a / b;
+    ulong r = a % b;
+    long  sa = -long(a >> 20ul);
+    long  sb = long(tid + 3u) * 17l;
+    long  sq = sa / sb;
+    long  sr = sa % sb;
+    long  sh = sa >> 9;
+    out[tid * 4u + 0u] = uint(q & 0xFFFFFFFFul);
+    out[tid * 4u + 1u] = uint(r & 0xFFFFFFFFul);
+    out[tid * 4u + 2u] = uint((sq + sr) & 0xFFFFFFFFl);
+    out[tid * 4u + 3u] = uint(sh & 0xFFFFFFFFl);
+}
+
+// 1742: threadgroup short[32] & half[32] arrays + barrier
+kernel void cs_tg_short_half_w46(device uint *out [[buffer(0)]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup short sa[32];
+    threadgroup half  ha[32];
+    sa[tid] = short(int(tid) * 10 - 150);
+    ha[tid] = half(float(tid + 1u) * 0.5f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rev = 31u - tid;
+    float v = float(sa[rev]) + float(ha[rev]) * 10.0f;
+    out[tid] = uint(int(v + 500.5f));
+}
+
+// 1743: simd_prefix_inclusive_sum & simd_prefix_exclusive_sum on uint & float
+kernel void cs_simd_prefix_uf_w46(device uint *out [[buffer(0)]], uint lid [[thread_index_in_simdgroup]]) {
+    uint  uv = (lid + 1u) * 10u;
+    float fv = float(lid + 1u) * 1.5f;
+    uint  ui = simd_prefix_inclusive_sum(uv);
+    uint  ue = simd_prefix_exclusive_sum(uv);
+    float fi = simd_prefix_inclusive_sum(fv);
+    float fe = simd_prefix_exclusive_sum(fv);
+    if (lid < 4u) {
+        out[lid * 4u + 0u] = ui;
+        out[lid * 4u + 1u] = ue;
+        out[lid * 4u + 2u] = uint(fi * 10.0f + 0.5f);
+        out[lid * 4u + 3u] = uint(fe * 10.0f + 0.5f);
+    }
+}
+
+// 1744: quad_broadcast(0..3) & quad_shuffle_xor(2, 3) on float & int
+kernel void cs_quad_bcast_xor_w46(device uint *out [[buffer(0)]], uint lid [[thread_index_in_simdgroup]]) {
+    float fv = float(lid + 1u) * 4.0f;
+    int   iv = int(lid) * 20 - 30;
+    float b0 = quad_broadcast(fv, 0u);
+    float b3 = quad_broadcast(fv, 3u);
+    int   x2 = quad_shuffle_xor(iv, 2u);
+    int   x3 = quad_shuffle_xor(iv, 3u);
+    if (lid < 4u) {
+        out[lid * 4u + 0u] = uint(b0 + 0.5f);
+        out[lid * 4u + 1u] = uint(b3 + 0.5f);
+        out[lid * 4u + 2u] = uint(x2 + 100);
+        out[lid * 4u + 3u] = uint(x3 + 100);
+    }
+}
+
+// 1745: Compute write texture2d_array<float> (RGBA16Float, 4 slices)
+kernel void cs_write_t2da_f16_w46(texture2d_array<float, access::write> ta [[texture(0)]],
+                                  uint3 gid [[thread_position_in_grid]]) {
+    float2 uv = (float2(gid.xy) + 0.5f) / 16.0f;
+    float s = float(gid.z) / 3.0f;
+    ta.write(float4(uv.x * (1.0f - s * 0.5f), uv.y, s, 1.0f), gid.xy, gid.z);
+}
+
+// 1746: Compute read_write R32Uint & R32Sint in-place
+kernel void cs_rw_r32iu_w46(texture2d<uint, access::read_write> tu [[texture(0)]],
+                            texture2d<int,  access::read_write> ti [[texture(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    uint u = tu.read(gid).r;
+    int  s = ti.read(gid).r;
+    tu.write(uint4(u * 2u + gid.x + 1u, 0u, 0u, 0u), gid);
+    ti.write(int4(s - int(gid.y) * 5 - 10, 0, 0, 0), gid);
+}
+kernel void cs_dump_r32iu_w46(texture2d<uint, access::read> tu [[texture(0)]],
+                              texture2d<int,  access::read> ti [[texture(1)]],
+                              device uint *out [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint idx = gid.y * 4u + gid.x;
+    out[idx * 2u + 0u] = tu.read(gid).r;
+    out[idx * 2u + 1u] = uint(ti.read(gid).r + 1000);
+}
+
+// 1747: setBufferOffset mid-encoder across 4 dispatches
+kernel void cs_buf_off_w46(device uint *out [[buffer(0)]], constant uint &tag [[buffer(1)]],
+                           uint tid [[thread_position_in_grid]]) {
+    out[tid] = tag * 100u + tid + 1u;
+}
+
+// 1748: E2E compute 2x2 box-filter mipmap downsample chain
+kernel void cs_mip_down_w46(texture2d<float, access::read> src [[texture(0)]],
+                            texture2d<float, access::write> dst [[texture(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    uint2 p = gid * 2u;
+    float4 s = src.read(p) + src.read(p + uint2(1, 0)) + src.read(p + uint2(0, 1)) + src.read(p + uint2(1, 1));
+    dst.write(s * 0.25f, gid);
+}

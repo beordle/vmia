@@ -3205,7 +3205,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             }
         }
     }
-    int need_fn_ptrs = (use_cfg || has_any_alloca || stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT);
+    int need_fn_ptrs = (use_cfg || has_any_alloca || has_i64 || stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT);
     uint32_t id_ptr_fn_f32 = need_fn_ptrs ? next_id++ : 0;
     uint32_t id_ptr_fn_u32 = need_fn_ptrs ? next_id++ : 0;
     uint32_t id_ptr_fn_i32 = need_fn_ptrs ? next_id++ : 0;
@@ -4765,10 +4765,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t inner = (k < mod->tg_global_count) ? mod->tg_global_inner[k] : 0u;
                     int has_tg_byte_gep = 0;
                     if (ins->subop == 1u && (tg_arr_ekind[k] == SPV_VAL_F32 || tg_arr_ekind[k] == SPV_VAL_U32)) {
+                        int has_subword_stride = 0;
                         if (ins->gep_const_bytes != 0u || base_v->ptr_word_id != 0u) has_tg_byte_gep = 1;
                         for (uint32_t j = 0; j + 1u < ins->op_count && j < 7u; ++j) {
                             if (ins->gep_strides[j] > 4u) has_tg_byte_gep = 1;
+                            if (ins->gep_strides[j] > 0u && ins->gep_strides[j] < 4u) has_subword_stride = 1;
                         }
+                        if (has_subword_stride) has_tg_byte_gep = 0;
                     }
                     if (has_tg_byte_gep) {
                         idx_id = (base_v->ptr_word_id != 0u) ? base_v->ptr_word_id : id_c_u32_zero;
@@ -5108,6 +5111,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (ek == SPV_VAL_F32) cur_scalar = lv;
                         else if (ek == SPV_VAL_VEC4) cur_vec4 = lv;
                         PUB_V(this_val, ek, lv);
+                        if (ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4 && ins->type_idx < mod->type_count &&
+                            mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                            mod->types[ins->type_idx].elem_type < mod->type_count &&
+                            mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                            mod->types[mod->types[ins->type_idx].elem_type].bits < 32u &&
+                            this_val < ssa_cap && ssa_vals) {
+                            ssa_vals[this_val].is_num_int_vec = 1;
+                        }
                         if (mod->const_arr_is_int[k] && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4 &&
                             this_val < ssa_cap && ssa_vals) {
                             ssa_vals[this_val].is_num_int_vec = 2;
@@ -5291,6 +5302,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (ek == SPV_VAL_F32) cur_scalar = lv;
                         else if (ek == SPV_VAL_VEC4) cur_vec4 = lv;
                         PUB_V(this_val, ek, lv);
+                        if (ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4 && ins->type_idx < mod->type_count &&
+                            mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                            mod->types[ins->type_idx].elem_type < mod->type_count &&
+                            mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                            mod->types[mod->types[ins->type_idx].elem_type].bits < 32u &&
+                            this_val < ssa_cap && ssa_vals) {
+                            ssa_vals[this_val].is_num_int_vec = 1;
+                        }
                     }
                     out->translated_insts++;
                 } else if (pv && pv->res_slot == -3 && pv->spv_id != 0) {
@@ -5909,7 +5928,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, aptr); spv_push(&body, bc);
                     } else {
                         uint32_t val_id = spv_as_kind(&ctx, vv, ek, cur_scalar);
-                        if (has_int_vec_ops && vv && vv->is_num_int_vec && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) {
+                        int is_sub32_ivec_st = (ins->type_idx < mod->type_count &&
+                                                mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                                                mod->types[ins->type_idx].elem_type < mod->type_count &&
+                                                mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                                                mod->types[mod->types[ins->type_idx].elem_type].bits < 32u);
+                        if (has_int_vec_ops && !is_sub32_ivec_st && vv && vv->is_num_int_vec && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) {
                             uint32_t vn = (ek == SPV_VAL_VEC2) ? 2u : ((ek == SPV_VAL_VEC3) ? 3u : 4u);
                             uint32_t iv = spv_as_int_vec(&ctx, vv, vn, vv->is_num_int_vec == 2 ? 1 : 0);
                             uint32_t bv = next_id++;
