@@ -264,6 +264,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, translated code tells the engine which branches are almost never taken, where the
+  engine takes such hints (Chromium does; Node 22 with `--experimental-wasm-branch-hinting`): in
+  Chromium a byte-by-byte copy takes 26 % less time, recursive calls 15 % less, a sort 8 % less
+  (`runtime/refactor/39-aot.md`, section 10.16).
 - In WebAssembly, translated code no longer works out the CPU's condition flags between blocks that do
   not read them: a colour-keyed blit takes 17 % less time and a byte-by-byte copy 16 % less (Node 22);
   other loads change little. Images of code made ahead of time have to be made again

@@ -46,6 +46,9 @@
 //     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
 //     a block of the same module (its function is within base and the module's count), or leaves:
 //     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
+//   - Branch hints: the custom section "metadata.code.branch_hint" (the WebAssembly branch hinting
+//     proposal) says which way the branches to a way out, a slow access or a cached page almost
+//     always go. They change no result; an engine that does not know them ignores them.
 //   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
 //     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
 //     matching the interpreter's alignment limitation.
