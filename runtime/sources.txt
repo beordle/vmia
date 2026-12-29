@@ -1053,6 +1053,8 @@ guest/gles/glx.c
 include third_party/virglrenderer
 include third_party/virglrenderer/vmia
 include third_party/virglrenderer/src
+include third_party/virglrenderer/src/vrend
+include third_party/virglrenderer/vmia/generated
 include third_party/virglrenderer/src/gallium/include
 include third_party/virglrenderer/src/gallium/auxiliary
 include third_party/virglrenderer/src/gallium/auxiliary/util
@@ -1062,6 +1064,7 @@ include third_party/virglrenderer/src/mesa/util
 include third_party/virglrenderer/src/mesa/compat
 include third_party/virglrenderer/src/venus
 include third_party/virglrenderer/src/drm
+include third_party/virglrenderer/src/drm/drm-uapi
 include third_party/virglrenderer/src/proxy
 third_party/virglrenderer/vmia/units/cso_cache_cso_cache.c
 third_party/virglrenderer/vmia/units/cso_cache_cso_hash.c

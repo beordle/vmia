@@ -17,6 +17,7 @@ GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
 // Nonzero while an asynchronous backend (WebGPU mapAsync) has a pending readback.
 GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
+GL_IMPORT(vmia_gpu_export_texture) void gl_export_texture(uint32_t texture, uint32_t res_id);
 GL_IMPORT(vmia_gpu_snapshot_supported) int gl_snapshot_supported(void);
 GL_IMPORT(vmia_gpu_snapshot_save_size) uint32_t gl_snapshot_save_size(void);
 GL_IMPORT(vmia_gpu_snapshot_save_copy) int gl_snapshot_save_copy(void *dst, uint32_t cap);
@@ -61,11 +62,17 @@ static int make_current(void *ctx, uintptr_t context) {
     return gl_make_current((uint32_t)context);
 }
 
+static void show_texture(void *ctx, uint32_t texture, uint32_t resource) {
+    (void)ctx;
+    gl_export_texture(texture, resource);
+}
+
 const HostGlContexts *wasm_gl_contexts(void) {
     static const HostGlContexts contexts = {
         .create = context_create,
         .destroy = context_destroy,
         .make_current = make_current,
+        .show_texture = show_texture,
     };
     return &contexts;
 }

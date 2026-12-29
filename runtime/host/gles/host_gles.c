@@ -819,7 +819,7 @@ static int gpu_resource_create(void *ctx, uint32_t resource, const HostGpuResour
         g->resource_cap = next;
     }
     int in_fb = 0;
-    if (g->has_fallback && info && info->target != 0) {
+    if (g->has_fallback && info && !host_gpu_resource_is_blob(info)) {
         int err = g->fallback.resource_create(g->fallback.ctx, resource, info, backing, size);
         if (err) return err;
         in_fb = 1;

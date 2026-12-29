@@ -108,7 +108,10 @@ export class WebGL2Gl {
   #error = 0; // an error of ours, before WebGL's
   #reported = new Set();
   #pristine; // the state of a new context
-  #exported = new Map(); // virtio-gpu resource id -> host renderbuffer id
+  // virtio-gpu resource id -> [kind, name]: what a compositor shows of it. A 'renderbuffer' is the
+  // GLES forwarding's, its first row the bottom one, as GL draws; a 'texture' is virglrenderer's,
+  // its first row the top one, as Gallium lays out what it shares.
+  #exported = new Map();
   #exportFb = null;
   #pendingSnapshot = null; // Uint8Array prepared by prepareSnapshot() for vmia_gpu_snapshot_save_*
   // Lightweight O(live objects) metadata for v2 live-state snapshots (zero command journal).
@@ -138,44 +141,50 @@ export class WebGL2Gl {
   #exportRaw = null;
   #exportOut = null;
 
-  // Hardware GPU-to-GPU blit of an exported renderbuffer onto this context's OffscreenCanvas.
+  // Attaches what `resId` exports to READ_FRAMEBUFFER (#exportFb); its kind, or null for none.
+  #attachExported(resId) {
+    const gl = this.#gl;
+    const [kind, name] = this.#exported.get(resId) ?? [];
+    const object = kind ? this.#names[kind].get(name) : null;
+    if (!object) return null;
+    if (!this.#exportFb) this.#exportFb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
+    if (kind === 'texture') gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, object, 0);
+    else gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, object);
+    return kind;
+  }
+
+  // Hardware GPU-to-GPU blit of an exported resource onto this context's OffscreenCanvas.
   // Eliminates gl.readPixels() synchronous GPU pipeline stall and CPU RGBA->BGRA swizzle!
   blitExportedToCanvas(resId, width, height) {
     const gl = this.#gl;
-    const rbId = this.#exported.get(resId);
-    const rb = rbId ? this.#names.renderbuffer.get(rbId) : null;
-    if (!gl || !rb || width <= 0 || height <= 0) return null;
+    if (!gl || !this.#exported.has(resId) || width <= 0 || height <= 0) return null;
     if (gl.canvas.width !== width || gl.canvas.height !== height) {
       gl.canvas.width = width;
       gl.canvas.height = height;
     }
-    if (!this.#exportFb) this.#exportFb = gl.createFramebuffer();
     const prevRead = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     const prevDraw = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
     const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
     if (prevScissor) gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
-    gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    const kind = this.#attachExported(resId);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    const [bottom, top] = kind === 'texture' ? [height, 0] : [0, height];
+    gl.blitFramebuffer(0, 0, width, height, 0, bottom, width, top, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevRead);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, prevDraw);
     if (prevScissor) gl.enable(gl.SCISSOR_TEST);
-    return gl.canvas;
+    return kind && gl.canvas;
   }
 
-  // Fallback for 2D canvas screen: reads an exported renderbuffer as top-down BGRA8888 pixels.
+  // Fallback for 2D canvas screen: reads an exported resource as top-down BGRA8888 pixels.
   readExportedPixels(resId, width, height) {
     const gl = this.#gl;
-    const rbId = this.#exported.get(resId);
-    const rb = rbId ? this.#names.renderbuffer.get(rbId) : null;
-    if (!gl || !rb || width <= 0 || height <= 0) return null;
-    if (!this.#exportFb) this.#exportFb = gl.createFramebuffer();
+    if (!gl || !this.#exported.has(resId) || width <= 0 || height <= 0) return null;
     const prevFb = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     const prevPack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
-    gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    const topDown = this.#attachExported(resId) === 'texture';
     const need = width * height * 4;
     if (!this.#exportRaw || this.#exportRaw.byteLength < need) {
       this.#exportRaw = new Uint8Array(need);
@@ -188,7 +197,7 @@ export class WebGL2Gl {
     const raw32 = new Uint32Array(this.#exportRaw.buffer, 0, width * height);
     const out32 = new Uint32Array(this.#exportOut.buffer, 0, width * height);
     for (let y = 0; y < height; ++y) {
-      const srcRow = (height - 1 - y) * width;
+      const srcRow = (topDown ? y : height - 1 - y) * width;
       const dstRow = y * width;
       for (let x = 0; x < width; ++x) {
         const px = raw32[srcRow + x];
@@ -774,7 +783,8 @@ export class WebGL2Gl {
     for (const [id, st] of meta.contexts || []) {
       this.#contexts.set(id, {state: this.#deserializeState(st), vertexArray: gl.createVertexArray()});
     }
-    for (const [resId, rbId] of meta.exported || []) this.#exported.set(resId, rbId);
+    for (const [resId, what] of meta.exported || [])
+      this.#exported.set(resId, Array.isArray(what) ? what : ['renderbuffer', what]);
     this.#current = meta.current || 0;
     const cur = this.#contexts.get(this.#current);
     if (cur) {
@@ -916,8 +926,9 @@ export class WebGL2Gl {
     if (name === GL.EXTENSIONS) return index >= 0 ? this.#extensions[index] ?? null : this.#extensions.join(' ');
     if (index >= 0) return null;
     switch (name) {
-    case GL.VERSION: return `3.3 (${gl.getParameter(gl.VERSION)})`;
-    case GL.SHADING_LANGUAGE_VERSION: return '3.30 (vmia WebGL2)';
+    // What it is: virglrenderer writes the shaders and lays out BGRA by it.
+    case GL.VERSION: return `OpenGL ES 3.0 (${gl.getParameter(gl.VERSION)})`;
+    case GL.SHADING_LANGUAGE_VERSION: return 'OpenGL ES GLSL ES 3.00';
     case GL.VENDOR: return gl.getParameter(gl.VENDOR);
     case GL.RENDERER: return `vmia WebGL2 (${gl.getParameter(gl.RENDERER)})`;
     }
@@ -961,7 +972,11 @@ export class WebGL2Gl {
       vmia_context_destroy: id => this.#contextDestroy(id),
       vmia_make_current: id => this.#makeCurrent(id),
       vmia_gpu_async_pending: () => 0,
-      vmia_gpu_export_rb: (rbId, resId) => { this.#exported.set(resId, rbId); },
+      vmia_gpu_export_rb: (rbId, resId) => { this.#exported.set(resId, ['renderbuffer', rbId]); },
+      vmia_gpu_export_texture: (texture, resId) => {
+        if (texture) this.#exported.set(resId, ['texture', texture]);
+        else this.#exported.delete(resId);
+      },
       vmia_gpu_snapshot_supported: () => (this.#gl ? 1 : 0),
       vmia_gpu_snapshot_save_size: () => (this.#pendingSnapshot ? this.#pendingSnapshot.byteLength : 0),
       vmia_gpu_snapshot_save_copy: (dstPtr, cap) => {

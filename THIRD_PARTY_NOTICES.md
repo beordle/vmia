@@ -21,7 +21,7 @@ files. SoftFloat includes local changes documented beside the sources.
 | **Zstandard (decoder)** | 1.5.7 | BSD-3-Clause *(dual BSD-3-Clause / GPL-2.0; VMIA selects BSD-3-Clause)* | https://github.com/facebook/zstd | [LICENSE](runtime/third_party/zstd/LICENSE) |
 | **Berkeley SoftFloat** | 3e | BSD-3-Clause | http://www.jhauser.us/arithmetic/SoftFloat.html | [COPYING.txt](runtime/third_party/softfloat3/COPYING.txt) |
 | **musl** *(wasm32 SDK only)* | 1.2.5 | MIT | https://musl.libc.org | [COPYRIGHT](runtime/third_party/musl/COPYRIGHT) |
-| **virglrenderer** | 1.1.0 | MIT, BSD-2-Clause, BSD-3-Clause, BSL-1.0 and Khronos Apache-2.0 | https://gitlab.freedesktop.org/virgl/virglrenderer | [COPYING](runtime/third_party/virglrenderer/COPYING), [file notices](LICENSES/virglrenderer.txt) |
+| **virglrenderer** | 1.3.0 | MIT, BSD-2-Clause, BSD-3-Clause, BSL-1.0 and Khronos Apache-2.0 | https://gitlab.freedesktop.org/virgl/virglrenderer | [COPYING](runtime/third_party/virglrenderer/COPYING), [file notices](LICENSES/virglrenderer.txt) |
 | **xterm.js** | `@xterm/xterm` 6.0.0, `@xterm/addon-fit` 0.11.0 | MIT | https://github.com/xtermjs/xterm.js | [LICENSE](runtime/third_party/xterm/LICENSE), [LICENSE-addon-fit](runtime/third_party/xterm/LICENSE-addon-fit) |
 
 ---

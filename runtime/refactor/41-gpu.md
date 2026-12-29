@@ -8,8 +8,9 @@ guest 里没改过的程序用 OpenGL/GLES（以后是 Vulkan），命令序列�
 Metal、Windows 的 D3D、浏览器的 WebGL2/WebGPU、Linux 的 GL/Vulkan。这是虚拟机里 virgl 的做法，只是
 没有虚拟机：
 
-> 路线更新：浏览器上改走 GLES API 转发（guest 里放我们的 `libEGL`/`libGLESv2`），原因和步骤见 `42-gles.md`。
-> 下面"guest 侧不改"是 virgl 那条路的前提；core 的设备、原语表和 `gl.mjs` 两条路共用。
+> 浏览器上两条路都通：GLES API 转发（guest 里放我们的 `libEGL`/`libGLESv2`，`42-gles.md`），给没有 Mesa 的
+> 根目录和 GLES 程序，装载快；virgl（guest 侧不改，发行版的 Mesa），给桌面 GL 的程序，如 Wine 的 Direct3D
+> （第 6 节）。core 的设备、原语表和 `gl.mjs` 两条路共用。
 
 - **guest 侧不改。** Alpine 3.21 的 Mesa 24.2.8 自带 virgl 的 Gallium 驱动（`virtio_gpu_dri.so`，在
   `libgallium-24.2.8.so` 里）和 Venus（Vulkan）驱动的协议。它们只认 Linux 的接口：`/dev/dri/renderD128`
@@ -64,7 +65,7 @@ core 用 `host_memory_create` 建、映射在 worker 里的那一块；guest 的
 
 | 宿主 | 后端 | 状态 |
 | --- | --- | --- |
-| 浏览器 | virglrenderer（vendored，不改）编进 `vmia.wasm`，GL 调用是 `vmia.wasm` 的导入，由 JS 落到 **WebGL2** | 本轮做 |
+| 浏览器 | virglrenderer（vendored，不改）编进 `vmia.wasm`，GL 调用是 `vmia.wasm` 的导入，由 JS 落到 **WebGL2** | 做了（第 6 节） |
 | macOS | virglrenderer 在 ANGLE（Metal 后端）上；或 Venus 在 MoltenVK 上 | 设计 |
 | Windows | virglrenderer 在 ANGLE（D3D11 后端）上 | 设计 |
 | Linux | virglrenderer 在宿主 EGL 上（`vtest` 协议的服务进程也可以，worker 是静态链接的） | 设计 |
@@ -106,9 +107,10 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 | --- | --- |
 | `memory_object` 的偏移 | 做了；所有宿主的调用方都改了 |
 | core 的 virtio-gpu 设备 | 做了：`core/gpu/virtgpu.c`；`/dev/dri/renderD128` 和 `/sys` 的拓扑在实例有 GPU（`Instance.gpu`）时出现；ioctl 在 `core/fd/sys_file.c` 分发。`tests/core/test_virtgpu.c` 用记录调用的假后端测了上表每个 ioctl、`mmap` 的偏移、句柄和 PRIME 的生命周期（ASan 下也过）。fork：Linux 的 GEM 句柄属于打开文件描述，fork 后父子共用；只有 M:1 的宿主有 GPU，那里父子本来就共用描述（`tests/core/test_scope.c` 的豁免） |
-| wasm 后端（virglrenderer + WebGL2） | 编进 `vmia.wasm`，Chromium 里在 WebGL2 上初始化成功；guest 程序经它出图没做成：Alpine 的 Mesa 拖着 154 MB 的 libLLVM，先是 128 MiB 窗口放不下（已修，地址空间按需长大），再是装载在解释器里要几分钟。浏览器改走转发，见 `42-gles.md` |
+| wasm 后端（virglrenderer + WebGL2） | 做了（1.3.0，`third_party/virglrenderer/UPSTREAM.txt`），页面要用 WebGL2（`?gpu=webgl2`；WebGPU 上没有）。在 Chromium 里看过：`tests/web/gl_triangle.c` 的 7 个像素对；32 位的 Windows 游戏（Direct3D 8 → Wine 的 wined3d → winewayland → Alpine 的 Mesa virgl）颜色、方向对。检查里还没有它：测试用的根目录没有 Mesa（约 300 MB） |
+| GLSL ES 的版本 | WebGL2 只收 3.00。TGSI 译出来的本来就是；virglrenderer 的 blitter 固定写 3.10，由我们的编译单元（`vmia/units/vrend_blitter.c`）换成 3.00，着色器的正文不变 |
 | GLES API 转发 | 设计和路线：`42-gles.md` |
-| 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 未做 |
+| 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 做了（浏览器）：`display/wayland.c` 按 DRM 的 fourcc 收缓冲，`win_present_gpu` 把资源的纹理交给页面画，不经过 guest 内存 |
 | 多进程宿主（Linux、macOS、Windows 的 worker）上 virtio-gpu 设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
 | Venus（Vulkan） | 未做；只对原生宿主有意义，落不到 WebGPU 上 |
 

@@ -20,6 +20,10 @@ typedef struct {
     void (*destroy)(void *ctx, uintptr_t context);
     // Makes `context` the current one (0: none). Returns 0 or a negative errno.
     int (*make_current)(void *ctx, uintptr_t context);
+    // `texture` (GL's name) holds what a compositor shows of virtio-gpu resource `resource`, its
+    // first row the top one: the display presents the resource from it, with no copy through the
+    // guest. 0: the resource is gone. NULL when the host's display shows no GPU resources.
+    void (*show_texture)(void *ctx, uint32_t texture, uint32_t resource);
 } HostGlContexts;
 
 // Starts virglrenderer on `gl`, which must stay valid until host_gpu_virgl_stop. Returns the GPU,

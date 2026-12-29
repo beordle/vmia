@@ -1,3 +1,3 @@
-// Upstream's src/vrend_shader.c, as it is (UPSTREAM.txt).
+// Upstream's src/vrend/vrend_shader.c, as it is (UPSTREAM.txt).
 #include "port.h"
-#include "src/vrend_shader.c"
+#include "src/vrend/vrend_shader.c"

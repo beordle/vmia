@@ -59,9 +59,9 @@
 #include "virgl_hw.h"
 #include "virgl_resource.h"
 #include "virglrenderer.h"
-#include "virglrenderer_hw.h"
 #include "virgl_protocol.h"
 #include "virgl_fence.h"
+#include "virtgpu_drm.h"
 
 #include "tgsi/tgsi_text.h"
 
@@ -70,7 +70,7 @@
 #endif
 
 #ifdef ENABLE_VIDEO
-#include <vrend_video.h>
+#include "vrend_video.h"
 #endif
 
 #ifdef WIN32
@@ -78,10 +78,10 @@
 #endif
 
 /*
- * VIRGL_RENDERER_CAPSET_VIRGL has version 0 and 1, but they are both
+ * VIRTGPU_DRM_CAPSET_VIRGL has version 0 and 1, but they are both
  * virgl_caps_v1 and are exactly the same.
  *
- * VIRGL_RENDERER_CAPSET_VIRGL2 has version 0, 1, and 2, but they are
+ * VIRTGPU_DRM_CAPSET_VIRGL2 has version 0, 1, and 2, but they are
  * all virgl_caps_v2 and are exactly the same.
  *
  * Since virgl_caps_v2 is growable and no backward-incompatible change is
@@ -402,6 +402,7 @@ struct global_renderer_state {
    bool use_egl_fence : 1;
 #endif
    bool d3d_share_texture : 1;
+   bool gbm_layout_feat : 1;
 };
 
 struct sysval_uniform_block {
@@ -471,9 +472,9 @@ struct vrend_linked_shader_program {
    GLuint *attrib_locs;
 
    GLuint separate_virgl_block_id[PIPE_SHADER_TYPES];
-   GLint virgl_block_bind;
+   GLuint virgl_block_bind;
    uint32_t sysvalue_data_cookie;
-   GLint ubo_sysval_buffer_id;
+   GLuint ubo_sysval_buffer_id;
 
    uint32_t images_used_mask[PIPE_SHADER_TYPES];
    GLint *img_locs[PIPE_SHADER_TYPES];
@@ -499,7 +500,6 @@ struct vrend_shader {
    GLuint id;
    GLuint program_id; /* only used for separable shaders */
    GLuint last_pipeline_id;
-   uint32_t uid;
    bool is_compiled;
    bool is_linked; /* only used for separable shaders */
    struct vrend_shader_key key;
@@ -718,7 +718,6 @@ struct vrend_sub_context {
    struct vrend_vertex_buffer vbo[PIPE_MAX_ATTRIBS];
 
    struct pipe_index_buffer ib;
-   uint32_t index_buffer_res_id;
 
    bool vbo_dirty;
    bool shader_dirty;
@@ -742,7 +741,7 @@ struct vrend_sub_context {
    uint32_t const_bufs_dirty[PIPE_SHADER_TYPES];
 
    uint32_t fb_id;
-   int nr_cbufs;
+   uint32_t nr_cbufs;
    struct vrend_surface *zsurf;
    struct vrend_surface *surf[PIPE_MAX_COLOR_BUFS];
 
@@ -778,10 +777,6 @@ struct vrend_sub_context {
    bool framebuffer_srgb_enabled;
 
    int last_shader_idx;
-
-   GLint draw_indirect_buffer;
-
-   GLint draw_indirect_params_buffer;
 
    struct pipe_rasterizer_state hw_rs_state;
    struct pipe_blend_state hw_blend_state;
@@ -890,7 +885,7 @@ static void vrend_destroy_program(struct vrend_linked_shader_program *ent);
 static void vrend_apply_sampler_state(struct vrend_sub_context *sub_ctx,
                                       struct vrend_resource *res,
                                       struct vrend_sampler_state *sampler_state,
-                                      int sampler_id,
+                                      GLuint sampler_id,
                                       struct vrend_sampler_view *tview);
 static void vrend_object_bind_dsa_to_sub_context(struct vrend_sub_context *sub_ctx,
                                                  uint32_t handle);
@@ -907,7 +902,7 @@ static inline bool vrend_format_can_sample(enum virgl_formats format)
    if (tex_conv_table[format].bindings & VIRGL_BIND_SAMPLER_VIEW)
       return true;
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    uint32_t gbm_format = 0;
    if (virgl_gbm_convert_format(&format, &gbm_format))
       return false;
@@ -944,7 +939,7 @@ static inline bool vrend_format_is_ds(enum virgl_formats format)
 
 static inline bool vrend_format_can_scanout(enum virgl_formats format)
 {
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    uint32_t gbm_format = 0;
    if (virgl_gbm_convert_format(&format, &gbm_format))
       return false;
@@ -959,7 +954,7 @@ static inline bool vrend_format_can_scanout(enum virgl_formats format)
 #endif
 }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
 static inline bool vrend_format_can_texture_view(enum virgl_formats format)
 {
    return has_feature(feat_texture_view) &&
@@ -1003,6 +998,8 @@ static GLuint vrend_resource_get_internal_format_override(const struct vrend_res
          return GL_RGB8;
       case VIRGL_FORMAT_R16G16B16X16_FLOAT:
          return GL_RGB16F;
+      case VIRGL_FORMAT_R16G16B16X16_UNORM:
+         return GL_RGB16;
       default:
          ;
       }
@@ -1227,7 +1224,7 @@ static void buffered_logger(const char *fmt,
 static void vrend_dump_tgsi(const struct tgsi_token *tokens,
                             unsigned flags)
 {
-   struct vrend_strbuf logger_buffer = { NULL, };
+   struct vrend_strbuf logger_buffer = {0};
    strbuf_alloc(&logger_buffer, STRBUF_MIN_MALLOC);
 
    tgsi_dump_with_logger(tokens, flags, buffered_logger, &logger_buffer);
@@ -1453,35 +1450,18 @@ static bool vrend_is_timer_query(GLenum gltype)
       gltype == GL_TIME_ELAPSED;
 }
 
-static inline void use_program(struct vrend_sub_context *sub_ctx, uint32_t id)
-{
-      if (sub_ctx->current_program_id != id) {
-         sub_ctx->current_program_id = id;
-         glUseProgram(id);
-      }
-}
-
-static inline void bind_pipeline(struct vrend_sub_context *sub_ctx, uint32_t id)
-{
-      if (sub_ctx->current_pipeline_id != id) {
-         sub_ctx->current_pipeline_id = id;
-         glBindProgramPipeline(id);
-      }
-}
-
-static void vrend_use_program(struct vrend_sub_context *sub_ctx,
-                              struct vrend_linked_shader_program *program)
+static void vrend_use_program(struct vrend_linked_shader_program *program)
 {
    GLuint id = !program ? 0 :
                           program->is_pipeline ? program->id.pipeline :
                                                  program->id.program;
    if (program && program->is_pipeline) {
-      use_program(sub_ctx, 0);
-      bind_pipeline(sub_ctx, id);
+      glUseProgram(0);
+      glBindProgramPipeline(id);
    } else {
        if (has_feature(feat_separate_shader_objects))
-          bind_pipeline(sub_ctx, 0);
-       use_program(sub_ctx, id);
+          glBindProgramPipeline(0);
+       glUseProgram(id);
    }
 }
 
@@ -1730,7 +1710,7 @@ vrend_get_uniform_block_index(struct vrend_linked_shader_program *sprog,
 
 static inline void
 vrend_uniform_block_binding(struct vrend_linked_shader_program *sprog,
-                            int shader_type, int loc, int value)
+                            int shader_type, GLuint loc, GLuint value)
 {
     assert(!sprog->is_pipeline || sprog->ss[shader_type]->sel->sinfo.separable_program);
 
@@ -1741,8 +1721,8 @@ vrend_uniform_block_binding(struct vrend_linked_shader_program *sprog,
     glUniformBlockBinding(id, loc, value);
 }
 
-static int bind_ubo_locs(struct vrend_linked_shader_program *sprog,
-                         enum pipe_shader_type shader_type, int next_ubo_id)
+static unsigned bind_ubo_locs(struct vrend_linked_shader_program *sprog,
+                              enum pipe_shader_type shader_type, GLuint next_ubo_id)
 {
    const struct vrend_shader_info *sinfo = &sprog->ss[shader_type]->sel->sinfo;
    if (sinfo->ubo_used_mask) {
@@ -1769,7 +1749,7 @@ static int bind_ubo_locs(struct vrend_linked_shader_program *sprog,
 
 static void bind_virgl_block_loc(struct vrend_linked_shader_program *sprog,
                                  enum pipe_shader_type shader_type,
-                                 int virgl_block_ubo_id)
+                                 GLuint virgl_block_ubo_id)
 {
    sprog->separate_virgl_block_id[shader_type] =
       vrend_get_uniform_block_index(sprog, "VirglBlock", shader_type);
@@ -1777,10 +1757,10 @@ static void bind_virgl_block_loc(struct vrend_linked_shader_program *sprog,
    if (sprog->separate_virgl_block_id[shader_type] != GL_INVALID_INDEX) {
       bool created_virgl_block_buffer = false;
 
-      if (sprog->virgl_block_bind == -1) {
+      if (sprog->virgl_block_bind == GL_INVALID_INDEX) {
          sprog->virgl_block_bind = virgl_block_ubo_id;
-         if (sprog->ubo_sysval_buffer_id == -1) {
-             glGenBuffers(1, (GLuint *) &sprog->ubo_sysval_buffer_id);
+         if (sprog->ubo_sysval_buffer_id == GL_INVALID_INDEX) {
+             glGenBuffers(1, &sprog->ubo_sysval_buffer_id);
              created_virgl_block_buffer = true;
          }
       }
@@ -1809,7 +1789,7 @@ static void rebind_ubo_and_sampler_locs(struct vrend_linked_shader_program *spro
                                         enum pipe_shader_type last_shader)
 {
    int next_sampler_id = 0;
-   int next_ubo_id = 0;
+   GLuint next_ubo_id = 0;
 
    for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
         shader_type <= last_shader;
@@ -1825,7 +1805,7 @@ static void rebind_ubo_and_sampler_locs(struct vrend_linked_shader_program *spro
    }
 
    /* Now `next_ubo_id` is the last ubo id, which is used for the VirglBlock. */
-   sprog->virgl_block_bind = -1;
+   sprog->virgl_block_bind = GL_INVALID_INDEX;
    for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
         shader_type <= last_shader;
         shader_type++) {
@@ -1991,7 +1971,7 @@ static struct vrend_linked_shader_program *add_cs_shader_program(struct vrend_co
    sprog->id.program = prog_id;
    list_addtail(&sprog->head, &ctx->sub->cs_programs);
 
-   vrend_use_program(ctx->sub, sprog);
+   vrend_use_program(sprog);
 
    bind_sampler_locs(sprog, PIPE_SHADER_COMPUTE, 0);
    bind_ubo_locs(sprog, PIPE_SHADER_COMPUTE, 0);
@@ -2018,7 +1998,6 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
 {
    struct vrend_linked_shader_program *sprog = CALLOC_STRUCT(vrend_linked_shader_program);
    char name[64];
-   int i;
    GLuint prog_id = 0;
    GLuint pipeline_id = 0;
    GLuint vs_id, fs_id, gs_id, tes_id = 0;
@@ -2094,7 +2073,7 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
    if (has_feature(feat_gles31_vertex_attrib_binding)) {
       uint32_t mask = vs->sel->sinfo.attrib_input_mask;
       while (mask) {
-         i = u_bit_scan(&mask);
+         int i = u_bit_scan(&mask);
          snprintf(name, 32, "in_%d", i);
          glBindAttribLocation(vs_id, i, name);
       }
@@ -2176,11 +2155,11 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
 
    list_addtail(&sprog->head, &sub_ctx->gl_programs[vs->id & VREND_PROGRAM_NQUEUE_MASK]);
 
-   sprog->virgl_block_bind = -1;
-   sprog->ubo_sysval_buffer_id = -1;
+   sprog->virgl_block_bind = GL_INVALID_INDEX;
+   sprog->ubo_sysval_buffer_id = GL_INVALID_INDEX;
    sprog->sysvalue_data_cookie = UINT32_MAX;
 
-   vrend_use_program(sub_ctx, sprog);
+   vrend_use_program(sprog);
 
    for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
         shader_type <= last_shader;
@@ -2201,7 +2180,7 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
       if (vs->sel->sinfo.num_inputs) {
          sprog->attrib_locs = calloc(vs->sel->sinfo.num_inputs, sizeof(uint32_t));
          if (sprog->attrib_locs) {
-            for (i = 0; i < vs->sel->sinfo.num_inputs; i++) {
+            for (int i = 0; i < vs->sel->sinfo.num_inputs; i++) {
                snprintf(name, 32, "in_%d", i);
                sprog->attrib_locs[i] = glGetAttribLocation(vs_id, name);
             }
@@ -2267,8 +2246,8 @@ static void vrend_destroy_program(struct vrend_linked_shader_program *ent)
    if (ent->ref_context && ent->ref_context->prog == ent)
       ent->ref_context->prog = NULL;
 
-   if (ent->ubo_sysval_buffer_id != -1) {
-       glDeleteBuffers(1, (GLuint *) &ent->ubo_sysval_buffer_id);
+   if (ent->ubo_sysval_buffer_id != GL_INVALID_INDEX) {
+       glDeleteBuffers(1, &ent->ubo_sysval_buffer_id);
    }
 
    if (ent->is_pipeline)
@@ -2279,12 +2258,16 @@ static void vrend_destroy_program(struct vrend_linked_shader_program *ent)
    list_del(&ent->head);
 
    for (i = PIPE_SHADER_VERTEX; i <= PIPE_SHADER_COMPUTE; i++) {
-      if (ent->ss[i])
+      if (ent->ss[i]) {
          list_del(&ent->sl[i]);
+         if (ent->ss[i]->last_pipeline_id == ent->id.pipeline)
+            ent->ss[i]->last_pipeline_id = 0xffffffff;
+      }
       free(ent->sampler_locs[i]);
       free(ent->shadow_samp_mask_locs[i]);
       free(ent->shadow_samp_add_locs[i]);
       free(ent->img_locs[i]);
+
    }
    free(ent->attrib_locs);
    free(ent);
@@ -2685,7 +2668,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
    int ret_handle;
    enum pipe_swizzle swizzle[4];
 
-   if (unlikely(!util_format_description(format))) {
+   assert(format < PIPE_FORMAT_COUNT);
+   if (unlikely(format >= PIPE_FORMAT_COUNT)) {
       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_FORMAT, format);
       return EINVAL;
    }
@@ -2976,8 +2960,8 @@ void debug_texture(ASSERTED const char *f, const struct vrend_resource *gt)
 }
 
 void vrend_fb_bind_texture_id(struct vrend_resource *res,
-                              int id, int idx, uint32_t level,
-                              uint32_t layer, uint32_t samples)
+                              int id, GLuint idx, GLint level,
+                              GLint layer, uint32_t samples)
 {
    const struct util_format_description *desc = util_format_description(res->base.format);
    GLenum attachment = GL_COLOR_ATTACHMENT0 + idx;
@@ -2999,7 +2983,7 @@ void vrend_fb_bind_texture_id(struct vrend_resource *res,
    case GL_TEXTURE_2D_ARRAY:
    case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
    case GL_TEXTURE_CUBE_MAP_ARRAY:
-      if (layer == 0xffffffff)
+      if (layer < 0)
          glFramebufferTexture(GL_FRAMEBUFFER, attachment,
                               id, level);
       else
@@ -3007,7 +2991,7 @@ void vrend_fb_bind_texture_id(struct vrend_resource *res,
                                    id, level, layer);
       break;
    case GL_TEXTURE_3D:
-      if (layer == 0xffffffff)
+      if (layer < 0)
          glFramebufferTexture(GL_FRAMEBUFFER, attachment,
                               id, level);
       else if (vrend_state.use_gles)
@@ -3018,7 +3002,7 @@ void vrend_fb_bind_texture_id(struct vrend_resource *res,
                                 res->target, id, level, layer);
       break;
    case GL_TEXTURE_CUBE_MAP:
-      if (layer == 0xffffffff)
+      if (layer < 0)
          glFramebufferTexture(GL_FRAMEBUFFER, attachment,
                               id, level);
       else
@@ -3053,8 +3037,8 @@ void vrend_fb_bind_texture_id(struct vrend_resource *res,
 }
 
 void vrend_fb_bind_texture(struct vrend_resource *res,
-                           int idx,
-                           uint32_t level, uint32_t layer)
+                           GLuint idx,
+                           GLint level, GLint layer)
 {
    vrend_fb_bind_texture_id(res, res->gl_id, idx, level, layer, 0);
 }
@@ -3071,12 +3055,12 @@ static void vrend_hw_set_zsurf_texture(struct vrend_context *ctx)
          return;
 
       vrend_fb_bind_texture_id(surf->texture, surf->gl_id, 0, surf->level,
-                               surf->first_layer != surf->last_layer ? 0xffffffff :
-                               surf->first_layer, surf->nr_samples);
+                               surf->first_layer != surf->last_layer ? -1 :
+                               (GLint)surf->first_layer, surf->nr_samples);
    }
 }
 
-static void vrend_hw_set_color_surface(struct vrend_sub_context *sub_ctx, int index)
+static void vrend_hw_set_color_surface(struct vrend_sub_context *sub_ctx, GLuint index)
 {
    struct vrend_surface *surf = sub_ctx->surf[index];
 
@@ -3090,7 +3074,7 @@ static void vrend_hw_set_color_surface(struct vrend_sub_context *sub_ctx, int in
       uint32_t last_layer = sub_ctx->surf[index]->last_layer;
 
       vrend_fb_bind_texture_id(surf->texture, surf->gl_id, index, surf->level,
-                               first_layer != last_layer ? 0xffffffff : first_layer,
+                               first_layer != last_layer ? -1 : (GLint)first_layer,
                                surf->nr_samples);
    }
 }
@@ -3117,8 +3101,7 @@ static void vrend_hw_emit_framebuffer_state(struct vrend_sub_context *sub_ctx)
    } else if (has_feature(feat_srgb_write_control)) {
       struct vrend_surface *surf = NULL;
       bool use_srgb = false;
-      int i;
-      for (i = 0; i < sub_ctx->nr_cbufs; i++) {
+      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
          if (sub_ctx->surf[i]) {
             surf = sub_ctx->surf[i];
             if (util_format_is_srgb(surf->format)) {
@@ -3137,7 +3120,7 @@ static void vrend_hw_emit_framebuffer_state(struct vrend_sub_context *sub_ctx)
 
    sub_ctx->swizzle_output_rgb_to_bgr = 0;
    sub_ctx->needs_manual_srgb_encode_bitmask = 0;
-   for (int i = 0; i < sub_ctx->nr_cbufs; i++) {
+   for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
       struct vrend_surface *surf = sub_ctx->surf[i];
       if (!surf)
          continue;
@@ -3172,8 +3155,7 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
                                  uint32_t zsurf_handle)
 {
    struct vrend_surface *surf, *zsurf;
-   int i;
-   int old_num;
+   uint32_t old_num;
    GLenum status;
    GLint new_height = -1;
    bool new_fbo_origin_upper_left = false;
@@ -3199,7 +3181,7 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
    old_num = sub_ctx->nr_cbufs;
    sub_ctx->nr_cbufs = nr_cbufs;
 
-   for (i = 0; i < (int)nr_cbufs; i++) {
+   for (uint32_t i = 0; i < nr_cbufs; i++) {
       if (surf_handle[i] != 0) {
          surf = vrend_object_lookup(sub_ctx->object_hash, surf_handle[i], VIRGL_OBJECT_SURFACE);
          if (!surf) {
@@ -3216,7 +3198,7 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
    }
 
    if (old_num > sub_ctx->nr_cbufs) {
-      for (i = sub_ctx->nr_cbufs; i < old_num; i++) {
+      for (uint32_t i = sub_ctx->nr_cbufs; i < old_num; i++) {
          vrend_surface_reference(&sub_ctx->surf[i], NULL);
          vrend_hw_set_color_surface(sub_ctx, i);
       }
@@ -3232,14 +3214,14 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
    }
    else {
       surf = NULL;
-      for (i = 0; i < sub_ctx->nr_cbufs; i++) {
+      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
          if (sub_ctx->surf[i]) {
             surf = sub_ctx->surf[i];
             break;
          }
       }
       if (surf == NULL) {
-         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, i);
+         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, sub_ctx->nr_cbufs);
          return;
       }
       new_height = u_minify(surf->texture->base.height0, surf->level);
@@ -3374,12 +3356,12 @@ int vrend_create_vertex_elements_state(struct vrend_context *ctx,
    for (i = 0; i < num_elements; i++) {
       memcpy(&v->elements[i].base, &elements[i], sizeof(struct pipe_vertex_element));
 
-      desc = util_format_description(elements[i].src_format);
-      if (!desc) {
+      if (unlikely(elements[i].src_format >= PIPE_FORMAT_COUNT)) {
          FREE(v);
          return EINVAL;
       }
 
+      desc = util_format_description(elements[i].src_format);
       type = GL_FALSE;
       switch (desc->channel[0].type) {
       case UTIL_FORMAT_TYPE_FLOAT:
@@ -3566,20 +3548,17 @@ void vrend_set_index_buffer(struct vrend_context *ctx,
    ctx->sub->ib.index_size = index_size;
    ctx->sub->ib.offset = offset;
    if (res_handle) {
-      if (ctx->sub->index_buffer_res_id != res_handle) {
-         res = vrend_renderer_ctx_res_lookup(ctx, res_handle);
+      res = vrend_renderer_ctx_res_lookup(ctx, res_handle);
+      if ((struct vrend_resource *)ctx->sub->ib.buffer != res) {
          if (!res || !res->gl_id) {
             vrend_resource_reference((struct vrend_resource **)&ctx->sub->ib.buffer, NULL);
-            ctx->sub->index_buffer_res_id = 0;
             vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_handle);
             return;
          }
          vrend_resource_reference((struct vrend_resource **)&ctx->sub->ib.buffer, res);
-         ctx->sub->index_buffer_res_id = res_handle;
       }
    } else {
       vrend_resource_reference((struct vrend_resource **)&ctx->sub->ib.buffer, NULL);
-      ctx->sub->index_buffer_res_id = 0;
    }
 }
 
@@ -4282,7 +4261,6 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
    enum pipe_shader_type type = sel->type;
 
    if (vrend_state.use_core_profile) {
-      int i;
       bool add_alpha_test = true;
 
       /* Only use integer info when drawing to avoid stale info.
@@ -4294,7 +4272,7 @@ static inline void vrend_fill_shader_key(struct vrend_sub_context *sub_ctx,
          key->vs.attrib_unsigned_int_bitmask = sub_ctx->ve->unsigned_int_bitmask;
       }
       if (type == PIPE_SHADER_FRAGMENT) {
-         for (i = 0; i < sub_ctx->nr_cbufs; i++) {
+         for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
             if (!sub_ctx->surf[i])
                continue;
             if (vrend_format_is_emulated_alpha(sub_ctx->surf[i]->format))
@@ -4363,10 +4341,6 @@ static int vrend_shader_create(struct vrend_context *ctx,
                                struct vrend_shader *shader,
                                struct vrend_shader_key *key)
 {
-   static uint32_t uid;
-
-   shader->uid = ++uid;
-
    if (shader->sel->tokens) {
 
       VREND_DEBUG(dbg_shader_tgsi, ctx, "TGSI received:");
@@ -4841,7 +4815,7 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
    if (sub_ctx->viewport_state_dirty)
       vrend_update_viewport_state(sub_ctx);
 
-   vrend_use_program(ctx->sub, NULL);
+   vrend_use_program(NULL);
 
    glDisable(GL_SCISSOR_TEST);
 
@@ -4853,15 +4827,14 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
 
    if (buffers & PIPE_CLEAR_COLOR) {
       uint32_t mask = 0;
-      int i;
-      for (i = 0; i < sub_ctx->nr_cbufs; i++) {
+      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
          if (sub_ctx->surf[i])
             mask |= (1 << i);
       }
       if (mask != (buffers >> 2)) {
          mask = buffers >> 2;
          while (mask) {
-            i = u_bit_scan(&mask);
+            int i = u_bit_scan(&mask);
             if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] &&
                 util_format_is_pure_uint(sub_ctx->surf[i] &&
                                          sub_ctx->surf[i]->format))
@@ -4957,7 +4930,7 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
    glBindFramebuffer(GL_FRAMEBUFFER, ctx->sub->blit_fb_ids[0]);
    vrend_fb_bind_texture_id(
        surf->texture, surf->gl_id, 0, surf->level,
-       surf->first_layer != surf->last_layer ? 0xffffffff : surf->first_layer,
+       surf->first_layer != surf->last_layer ? -1 : (GLint)surf->first_layer,
        surf->nr_samples);
 
    // When doing clear_render_target color->f contains clear color
@@ -5258,9 +5231,9 @@ static void vrend_draw_bind_vertex_binding(struct vrend_context *ctx,
    }
 }
 
-static int vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
-                                           int shader_type,
-                                           int next_sampler_id)
+static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+                                              int shader_type,
+                                              GLuint next_sampler_id)
 {
    struct vrend_linked_shader_program *sprog = sub_ctx->prog;
    struct vrend_shader_view *shader_view = &sub_ctx->views[shader_type];
@@ -5345,8 +5318,8 @@ static int vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
    return next_sampler_id;
 }
 
-static int vrend_draw_bind_ubo_shader(struct vrend_sub_context *sub_ctx,
-                                      int shader_type, int next_ubo_id)
+static GLuint vrend_draw_bind_ubo_shader(struct vrend_sub_context *sub_ctx,
+                                         int shader_type, GLuint next_ubo_id)
 {
    uint32_t mask, dirty, update;
    struct pipe_constant_buffer *cb;
@@ -5580,7 +5553,7 @@ static void vrend_draw_bind_images_shader(struct vrend_sub_context *sub_ctx, int
 static void
 vrend_fill_sysval_uniform_block (struct vrend_sub_context *sub_ctx)
 {
-   if (sub_ctx->prog->virgl_block_bind == -1)
+   if (sub_ctx->prog->virgl_block_bind == GL_INVALID_INDEX)
       return;
 
    if (sub_ctx->sysvalue_data_cookie != sub_ctx->prog->sysvalue_data_cookie) {
@@ -5594,7 +5567,7 @@ vrend_fill_sysval_uniform_block (struct vrend_sub_context *sub_ctx)
 
 static void vrend_draw_bind_objects(struct vrend_sub_context *sub_ctx, bool new_program)
 {
-   int next_ubo_id = 0, next_sampler_id = 0;
+   GLuint next_ubo_id = 0, next_sampler_id = 0;
    for (int shader_type = PIPE_SHADER_VERTEX; shader_type <= sub_ctx->last_shader_idx; shader_type++) {
       vrend_set_active_pipeline_stage(sub_ctx->prog, shader_type);
 
@@ -5615,7 +5588,7 @@ static void vrend_draw_bind_objects(struct vrend_sub_context *sub_ctx, bool new_
       }
    }
 
-   if (sub_ctx->prog->virgl_block_bind != -1)
+   if (sub_ctx->prog->virgl_block_bind != GL_INVALID_INDEX)
       glBindBufferRange(GL_UNIFORM_BUFFER, sub_ctx->prog->virgl_block_bind,
                         sub_ctx->prog->ubo_sysval_buffer_id,
                         0, sizeof(struct sysval_uniform_block));
@@ -5817,7 +5790,7 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
           }
 
           if (need_rebind) {
-             vrend_use_program(sub_ctx, prog);
+             vrend_use_program(prog);
              rebind_ubo_and_sampler_locs(prog, last_shader);
           }
       }
@@ -5991,7 +5964,7 @@ int vrend_draw_vbo(struct vrend_context *ctx,
       return 0;
    }
 
-   vrend_use_program(sub_ctx, sub_ctx->prog);
+   vrend_use_program(sub_ctx->prog);
 
    if (has_feature(feat_draw_parameters) &&
        sub_ctx->prog->reads_drawid &&
@@ -6085,17 +6058,11 @@ int vrend_draw_vbo(struct vrend_context *ctx,
 
    if (has_feature(feat_indirect_draw)) {
       GLint buf = indirect_res ? indirect_res->gl_id : 0;
-      if (sub_ctx->draw_indirect_buffer != buf) {
-         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf);
-         sub_ctx->draw_indirect_buffer = buf;
-      }
+      glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf);
 
       if (has_feature(feat_indirect_params)) {
          GLint buf = indirect_params_res ? indirect_params_res->gl_id : 0;
-         if (sub_ctx->draw_indirect_params_buffer != buf) {
-            glBindBuffer(GL_PARAMETER_BUFFER_ARB, buf);
-            sub_ctx->draw_indirect_params_buffer = buf;
-         }
+         glBindBuffer(GL_PARAMETER_BUFFER_ARB, buf);
       }
    }
 
@@ -6273,7 +6240,7 @@ void vrend_launch_grid(struct vrend_context *ctx,
       return;
    }
 
-   vrend_use_program(sub_ctx, sub_ctx->prog);
+   vrend_use_program(sub_ctx->prog);
 
    vrend_set_active_pipeline_stage(sub_ctx->prog, PIPE_SHADER_COMPUTE);
    vrend_draw_bind_ubo_shader(sub_ctx, PIPE_SHADER_COMPUTE, 0);
@@ -6556,14 +6523,13 @@ static void vrend_patch_blend_state(struct vrend_sub_context *sub_ctx)
    struct pipe_blend_state *state = &sub_ctx->blend_state;
    bool swizzle_blend_color = false;
    struct pipe_blend_color blend_color = sub_ctx->blend_color;
-   int i;
 
    if (sub_ctx->nr_cbufs == 0) {
       sub_ctx->blend_state_dirty = false;
       return;
    }
 
-   for (i = 0; i < (state->independent_blend_enable ? PIPE_MAX_COLOR_BUFS : 1); i++) {
+   for (uint32_t i = 0; i < (state->independent_blend_enable ? PIPE_MAX_COLOR_BUFS : 1); i++) {
       if (i < sub_ctx->nr_cbufs && sub_ctx->surf[i]) {
          if (vrend_format_is_emulated_alpha(sub_ctx->surf[i]->format)) {
             if (state->rt[i].blend_enable) {
@@ -7099,7 +7065,7 @@ void vrend_bind_sampler_states(struct vrend_context *ctx,
 static void vrend_apply_sampler_state(struct vrend_sub_context *sub_ctx,
                                       struct vrend_resource *res,
                                       struct vrend_sampler_state *sampler_state,
-                                      int sampler_id,
+                                      GLuint sampler_id,
                                       struct vrend_sampler_view *tview)
 {
    struct vrend_texture *tex = (struct vrend_texture *)res;
@@ -7451,11 +7417,13 @@ static void vrend_renderer_use_threaded_sync(void)
       return;
    }
 
-   vrend_state.eventfd = create_eventfd(0);
    if (vrend_state.eventfd == -1) {
-      virgl_error("Failed to create eventfd\n");
-      vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
-      return;
+      vrend_state.eventfd = create_eventfd(0);
+      if (vrend_state.eventfd == -1) {
+         virgl_error("Failed to create eventfd\n");
+         vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+         return;
+      }
    }
 
    cnd_init(&vrend_state.fence_cond);
@@ -7463,6 +7431,8 @@ static void vrend_renderer_use_threaded_sync(void)
    cnd_init(&vrend_state.poll_cond);
    mtx_init(&vrend_state.poll_mutex, mtx_plain);
    vrend_state.polling = false;
+
+   assert(!vrend_state.sync_thread);
 
    vrend_state.sync_thread = u_thread_create(thread_sync, NULL);
    if (!vrend_state.sync_thread) {
@@ -7530,7 +7500,7 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
                                                                  UNUSED int *fd,
                                                                  UNUSED void *data)
 {
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    struct vrend_resource *res = (struct vrend_resource *)pres;
 
    if (res->storage_bits & VREND_STORAGE_GBM_BUFFER) {
@@ -7591,6 +7561,32 @@ static bool use_integer(void) {
    if (strcmp(a, "ARM") == 0)
       return true;
    return false;
+}
+
+static bool vrend_use_gbm_layout_feature(UNUSED uint32_t flags)
+{
+#if defined(ENABLE_GBM_ALLOCATION) && !defined(MINIGBM)
+   if (!gbm || !gbm->device)
+      return false;
+
+   if (debug_get_bool_option("VIRGL_GBM_LAYOUT_FORCE_ENABLE", false))
+      return true;
+
+   if (!debug_get_bool_option("VIRGL_GBM_LAYOUT_ENABLE", false))
+      return false;
+
+   if (!(flags & VREND_USE_GBM_LAYOUT))
+      return false;
+
+   /* gbm-layout needs a linear modifier quirk today, enable it by default only for
+    * drivers known to work properly */
+   if (!strstr((const char *) glGetString(GL_VERSION), "Mesa"))
+      return false;
+
+   return true;
+#else
+   return false;
+#endif
 }
 
 int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
@@ -7770,6 +7766,8 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
 
    vrend_state.d3d_share_texture = flags & VREND_D3D11_SHARE_TEXTURE;
 
+   vrend_state.gbm_layout_feat = vrend_use_gbm_layout_feature(flags);
+
    return 0;
 cleanup_and_fail:
    vrend_renderer_fini();
@@ -7902,7 +7900,7 @@ static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
    if (sub->zsurf)
       vrend_surface_reference(&sub->zsurf, NULL);
 
-   for (int i = 0; i < sub->nr_cbufs; i++) {
+   for (uint32_t i = 0; i < sub->nr_cbufs; i++) {
       if (!sub->surf[i])
          continue;
       vrend_surface_reference(&sub->surf[i], NULL);
@@ -8197,7 +8195,7 @@ static int check_resource_valid(const struct vrend_renderer_resource_create_args
          return -1;
       }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
       if (!virgl_gbm_gpu_import_required(args->bind)) {
          return 0;
       }
@@ -8311,7 +8309,7 @@ static void vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint3
          glBufferStorage(gr->target, width, NULL, buffer_storage_flags);
          gr->map_info = vrend_state.inferred_gl_caching_type;
       }
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
       else if (has_feature(feat_memory_object_fd) && has_feature(feat_memory_object)) {
          GLuint memobj = 0;
          int fd = -1;
@@ -8589,7 +8587,7 @@ fail:
  */
 static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
 {
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    uint32_t gbm_flags = virgl_gbm_convert_flags(gr->base.bind);
    uint32_t gbm_format = 0;
    if (virgl_gbm_convert_format(&format, &gbm_format))
@@ -8605,6 +8603,24 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
 
    if (!virgl_gbm_external_allocation_preferred(gr->base.bind))
       return;
+
+#if !defined(MINIGBM)
+   /*
+    * GBM allocation may be less optimal compared to a regular GL allocation.
+    * Skip GBM allocation when we don't actually need it.
+    */
+   if (!vrend_state.gbm_layout_feat)
+      return;
+
+   /*
+    * Kernel virtio-gpu driver doesn't support modifiers other than linear and
+    * venus needs a real modifier that backs GBM buffer when it imports vrend
+    * resource. Linear allocation is needed when venus works in KMS mode on guest
+    * and it wants to present vrend resources.
+    */
+   if (gr->base.bind & VIRGL_BIND_SHARED)
+      gbm_flags |= GBM_BO_USE_LINEAR;
+#endif
 
    if (!gbm_device_is_format_supported(gbm->device, gbm_format, gbm_flags))
       return;
@@ -8811,7 +8827,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
    glBindTexture(gr->target, 0);
 
    if (image_oes && gr->gbm_bo) {
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
       if (!has_bit(gr->storage_bits, VREND_STORAGE_GL_BUFFER) &&
             !vrend_format_can_texture_view(gr->base.format)) {
          for (int i = 0; i < gbm_bo_get_plane_count(gr->gbm_bo); i++) {
@@ -8913,7 +8929,7 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
       }
    }
 #endif
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (res->gbm_bo)
       gbm_bo_destroy(res->gbm_bo);
 #endif
@@ -9309,7 +9325,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
       uint32_t stride = info->stride;
       uint32_t layer_stride = info->layer_stride;
 
-      vrend_use_program(ctx->sub, 0);
+      vrend_use_program(NULL);
 
       if (!stride)
          stride = util_format_get_nblocksx(res->base.format, u_minify(res->base.width0, info->level)) * elsize;
@@ -9731,7 +9747,7 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
    int row_stride = info->stride / elsize;
    GLint old_fbo;
 
-   vrend_use_program(ctx->sub, 0);
+   vrend_use_program(NULL);
 
    enum virgl_formats fmt = res->base.format;
 
@@ -9982,7 +9998,7 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
       num_iovs = res->num_iovs;
    }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
                        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
       const bool success = virgl_gbm_transfer(res->gbm_bo, transfer_mode, iov, num_iovs, info) == 0;
@@ -10075,7 +10091,7 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
       return EINVAL;
    }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (res->gbm_bo) {
       assert(!info->synchronized);
       return virgl_gbm_transfer(res->gbm_bo,
@@ -10107,7 +10123,7 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
       return EINVAL;
    }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (dst_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
       bool use_gbm = true;
 
@@ -10164,7 +10180,7 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
       return EINVAL;
    }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (src_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
       bool use_gbm = true;
 
@@ -12366,7 +12382,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
     * this value to avoid regressions when a guest with a new mesa version is
     * run on an old virgl host. Use it also to indicate non-cap fixes on the
     * host that help enable features in the guest. */
-   caps->v2.host_feature_check_version = 22;
+   caps->v2.host_feature_check_version = 23;
 
    /* Forward host GL_RENDERER to the guest. */
    strncpy(caps->v2.renderer, renderer, sizeof(caps->v2.renderer) - 1);
@@ -12400,7 +12416,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
 
    caps->v2.max_vertex_attribs = vrend_state.max_vertex_attributes;
 
-   if (gl_ver >= 32 || (vrend_state.use_gles && gl_ver >= 30))
+   if (gl_ver >= 32 || gles_ver >= 30)
       glGetIntegerv(GL_MAX_VERTEX_OUTPUT_COMPONENTS, &max);
    else
       max = 64; // minimum required value
@@ -12448,13 +12464,29 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
       glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, (GLint*)&caps->v2.shader_buffer_offset_alignment);
 
       glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &max);
-      if (max > PIPE_MAX_SHADER_BUFFERS)
-         max = PIPE_MAX_SHADER_BUFFERS;
-      caps->v2.max_shader_buffer_other_stages = max;
+      caps->v2.max_shader_buffer_other_stages = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+      caps->v2.max_shader_storage_blocks[PIPE_SHADER_VERTEX] = caps->v2.max_shader_buffer_other_stages;
       glGetIntegerv(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, &max);
-      if (max > PIPE_MAX_SHADER_BUFFERS)
-         max = PIPE_MAX_SHADER_BUFFERS;
-      caps->v2.max_shader_buffer_frag_compute = max;
+      caps->v2.max_shader_buffer_frag_compute = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+      caps->v2.max_shader_storage_blocks[PIPE_SHADER_FRAGMENT] = caps->v2.max_shader_buffer_frag_compute;
+
+      if (has_feature(feat_geometry_shader)) {
+         glGetIntegerv(GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS, &max);
+         caps->v2.max_shader_storage_blocks[PIPE_SHADER_GEOMETRY] = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+      }
+
+      if (has_feature(feat_tessellation)) {
+         glGetIntegerv(GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS, &max);
+         caps->v2.max_shader_storage_blocks[PIPE_SHADER_TESS_CTRL] = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+         glGetIntegerv(GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS, &max);
+         caps->v2.max_shader_storage_blocks[PIPE_SHADER_TESS_EVAL] = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+      }
+
+      if (has_feature(feat_compute_shader)) {
+         glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &max);
+         caps->v2.max_shader_storage_blocks[PIPE_SHADER_COMPUTE] = MIN2(max, PIPE_MAX_SHADER_BUFFERS);
+      }
+
       glGetIntegerv(GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS, &max);
       /* We use a 32 bit mask for the binding points and the binding points
        * must be sufficient for all shader stages combined. */
@@ -12700,7 +12732,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
          caps->v2.capability_bits |= VIRGL_CAP_ARB_BUFFER_STORAGE;
    }
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (gbm) {
       if (has_feature(feat_memory_object) && has_feature(feat_memory_object_fd)) {
          if ((!strcmp(gbm_device_get_backend_name(gbm->device), "i915") ||
@@ -12824,6 +12856,8 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
 #else
    caps->v2.num_video_caps = 0;
 #endif
+   if (vrend_state.gbm_layout_feat)
+      caps->v2.capability_bits_v2 |= VIRGL_CAP_V2_RESOURCE_LAYOUT;
 }
 
 void vrend_renderer_fill_caps(uint32_t set, uint32_t version,
@@ -12837,13 +12871,13 @@ void vrend_renderer_fill_caps(uint32_t set, uint32_t version,
       return;
 
    switch (set) {
-   case VIRGL_RENDERER_CAPSET_VIRGL:
+   case VIRTGPU_DRM_CAPSET_VIRGL:
       if (version > VREND_CAPSET_VIRGL_MAX_VERSION)
          return;
       memset(caps, 0, sizeof(struct virgl_caps_v1));
       caps->max_version = VREND_CAPSET_VIRGL_MAX_VERSION;
       break;
-   case VIRGL_RENDERER_CAPSET_VIRGL2:
+   case VIRTGPU_DRM_CAPSET_VIRGL2:
       if (version > VREND_CAPSET_VIRGL2_MAX_VERSION)
          return;
       memset(caps, 0, sizeof(*caps));
@@ -13100,11 +13134,11 @@ void vrend_renderer_get_cap_set(uint32_t cap_set, uint32_t *max_ver,
                                 uint32_t *max_size)
 {
    switch (cap_set) {
-   case VIRGL_RENDERER_CAPSET_VIRGL:
+   case VIRTGPU_DRM_CAPSET_VIRGL:
       *max_ver = VREND_CAPSET_VIRGL_MAX_VERSION;
       *max_size = sizeof(struct virgl_caps_v1);
       break;
-   case VIRGL_RENDERER_CAPSET_VIRGL2:
+   case VIRTGPU_DRM_CAPSET_VIRGL2:
       *max_ver = VREND_CAPSET_VIRGL2_MAX_VERSION;
       *max_size = sizeof(struct virgl_caps_v2);
       break;
@@ -13239,7 +13273,9 @@ void vrend_renderer_reset(void)
    vrend_destroy_context(vrend_state.ctx0);
 
    vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
-   /* TODO respawn sync thread */
+
+   if (vrend_state.use_async_fence_cb)
+      vrend_renderer_use_threaded_sync();
 }
 
 int vrend_renderer_get_poll_fd(void)
@@ -13255,7 +13291,7 @@ int vrend_renderer_export_query(struct pipe_resource *pres,
 {
    struct vrend_resource *res = (struct vrend_resource *)pres;
 
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_MINIGBM_ALLOCATION)
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (res->gbm_bo)
       return virgl_gbm_export_query(res->gbm_bo, export_query);
 #else
@@ -13660,5 +13696,96 @@ void vrend_context_emit_string_marker(struct vrend_context *ctx, GLsizei length,
 struct vrend_video_context *vrend_context_get_video_ctx(struct vrend_context *ctx)
 {
     return ctx->video;
+}
+#endif
+
+#ifdef ENABLE_GBM
+static size_t get_gbm_bo_plane_size(struct gbm_bo *bo, int plane)
+{
+   off_t size;
+   int fd;
+
+   fd = gbm_bo_get_fd_for_plane(bo, plane);
+   if (fd < 0)
+      return 0;
+
+   size = lseek(fd, 0, SEEK_END);
+   close(fd);
+
+   if (size < 0)
+      return 0;
+
+   return size;
+}
+
+int
+vrend_renderer_pipe_resource_get_layout(struct vrend_context *ctx,
+                                        uint32_t out_res_id, uint32_t res_id)
+{
+   struct virgl_resource_layout layout = { 0 };
+   struct vrend_resource *out_res, *res;
+
+   out_res = vrend_renderer_ctx_res_lookup(ctx, out_res_id);
+   if (!out_res) {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+      return EINVAL;
+   }
+
+   res = vrend_renderer_ctx_res_lookup(ctx, res_id);
+   if (!res) {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_id);
+      return EINVAL;
+   }
+
+   if (res->gbm_bo) {
+      int num_planes = gbm_bo_get_plane_count(res->gbm_bo);
+
+      if (layout.num_planes > VIRGL_RESOURCE_MAX_PLANES) {
+         virgl_error("resource GBM has too many planes\n");
+         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_UNKNOWN, res_id);
+         return EINVAL;
+      }
+
+      layout.num_planes = num_planes;
+      layout.modifier = gbm_bo_get_modifier(res->gbm_bo);
+
+      for (uint32_t i = 0; i < layout.num_planes; i++) {
+         layout.planes[i].offset = gbm_bo_get_offset(res->gbm_bo, i);
+         layout.planes[i].stride = gbm_bo_get_stride_for_plane(res->gbm_bo, i);
+         layout.planes[i].size = get_gbm_bo_plane_size(res->gbm_bo, i);
+
+         if (!layout.planes[i].size) {
+            virgl_error("failed to get GBM plane size\n");
+            vrend_report_context_error(ctx, VIRGL_ERROR_CTX_UNKNOWN, res_id);
+            return EINVAL;
+         }
+      }
+   }
+
+   if (out_res->iov) {
+      if (vrend_write_to_iovec(out_res->iov, out_res->num_iovs, 0,
+                               (const void *) &layout, sizeof(layout)) != sizeof(layout)) {
+         virgl_error("resource layout does not fit IOV size\n");
+         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+         return EINVAL;
+      }
+   } else {
+      if (out_res->base.width0 >= sizeof(layout)) {
+         *((struct virgl_resource_layout *) out_res->ptr) = layout;
+      } else {
+         virgl_error("resource layout does not fit buffer size\n");
+         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+         return EINVAL;
+      }
+   }
+
+   return 0;
+}
+#else
+int
+vrend_renderer_pipe_resource_get_layout(UNUSED struct vrend_context *ctx,
+                                        UNUSED uint32_t out_res_id, UNUSED uint32_t res_id)
+{
+   return EINVAL;
 }
 #endif

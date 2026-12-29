@@ -1,3 +1,3 @@
-// Upstream's src/vrend_decode.c, as it is (UPSTREAM.txt).
+// Upstream's src/vrend/vrend_decode.c, as it is (UPSTREAM.txt).
 #include "port.h"
-#include "src/vrend_decode.c"
+#include "src/vrend/vrend_decode.c"

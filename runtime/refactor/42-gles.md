@@ -25,10 +25,10 @@ guest 自己选，创建对象不用往返。上一轮先走 virgl（guest 用�
 | 浏览器桌面：guest 的 Wayland 窗口画在 canvas 上（WebGPU → WebGL2 → 2D），窗口管理和输入 | 做了，检查 H 的 desktop 用例在三种渲染器下都过 | `de0b57e` |
 | core 的 virtio-gpu 设备（`core/gpu/virtgpu.c`、`core/host_gpu.h`）：渲染节点、`/sys` 拓扑、GEM、`mmap`、PRIME、等待 | 做了，`tests/core/test_virtgpu.c` 用假后端测 | `77105ec` |
 | `vmia run --gpu`（`RunSpec.gpu`），页面 `?gpu` | 做了 | `fb61bef` |
-| virglrenderer 1.1.0 原样 vendored 进 `vmia.wasm`（`third_party/virglrenderer/`），WASI 的移植层（`vmia/port.h`、`vmia/wasi/`），GL 入口是 wasm 导入（`host/wasm/gl.c`，263 个） | 做了：Chromium 里 virglrenderer 在 WebGL2 上初始化成功，guest 能看到 `/dev/dri/renderD128` | `fb61bef` |
+| virglrenderer（现在是 1.3.0）原样 vendored 进 `vmia.wasm`（`third_party/virglrenderer/`），WASI 的移植层（`vmia/port.h`、`vmia/wasi/`），GL 入口是 wasm 导入（`host/wasm/gl.c`，263 个） | 做了：Chromium 里 virglrenderer 在 WebGL2 上初始化成功，guest 能看到 `/dev/dri/renderD128` | `fb61bef` |
 | `embed/web/gl.mjs`：WebGL2 上的 GL 入口，含虚拟上下文（一个 WebGL2 上下文，切换时保存/恢复状态）、名字表、扩展名映射、`glMapBufferRange` 的影子内存 | 做了，**转发路线直接复用** | `fb61bef` |
 | wasm 进程的地址空间按需长大（`MmHost.grow`，`host/wasm/memory.h` 的 "Growing"） | 做了：以前每个进程固定 128 MiB，放不下 154 MB 的 libLLVM 就 ENOMEM | `12293c8` |
-| guest 的 GLES 程序经 virgl 在浏览器里出图 | **没做成**，原因见第 3 节；按新路线这一项被第 6 节的步骤取代 | |
+| guest 的 GLES 程序经 virgl 在浏览器里出图 | 当时**没做成**，原因见第 3 节。后来做成了（`41-gpu.md` 第 6 节）：`gl_triangle` 经 Alpine 的 Mesa 26.3.2 在页面里 7 个像素都对，连装载共 3.7 秒（解释器执行，在本容器的 Chromium 里） | |
 
 测试素材：
 
@@ -195,8 +195,8 @@ Khronos 的 `gl.xml` 里有每个函数的签名和部分 `len` 属性。它没�
 
 ### 4.8 virgl 那条路的去留
 
-已经 vendored 的 virglrenderer 先留着：原生宿主上，用发行版 Mesa、需要桌面 GL 4.x 的 guest 还用得上它。浏览器
-默认走转发。`vmia.wasm` 的体积（virglrenderer 加了约 1 MB）以后可以按 capset 拆成可选的部分；在转发出图之前
+两条路都留着：需要桌面 GL 的 guest（Wine 的 Direct3D）在浏览器里走 virgl 和发行版的 Mesa，GLES 程序走转发。选哪条
+由 guest 装载的 `libEGL`/`libGL` 决定，设备是同一个。`vmia.wasm` 的体积（virglrenderer 加了约 1 MB）以后可以按 capset 拆成可选的部分；在转发出图之前
 不动它。
 
 ## 5. 不做什么、什么没核实

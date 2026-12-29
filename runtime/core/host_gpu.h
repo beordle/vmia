@@ -21,6 +21,16 @@ typedef struct {
     uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags;
 } HostGpuResource;
 
+// Whether it is a blob (drm_virtgpu_resource_create_blob): bytes with no format, which no renderer
+// draws with. Its target tells nothing: Gallium's target 0 is a buffer, whose format is one.
+static inline int host_gpu_resource_is_blob(const HostGpuResource *info) { return !info->format; }
+
+// The capability sets of virgl, as virtio-gpu numbers them (include/uapi/drm/virtgpu_drm.h).
+enum {
+    HOST_GPU_CAPSET_VIRGL = 1,
+    HOST_GPU_CAPSET_VIRGL2 = 2,
+};
+
 // Private capset ID for vmia's GLES 3.0 command-stream forwarding (refactor/42-gles.md, section 4.2).
 // Linux include/uapi/linux/virtio_gpu.h uses 1..6 (virgl, virgl2, gfxstream-vulkan, venus,
 // cross-domain, drm) and crosvm/rutabaga reserves 7..15; 25 is conflict-free and fits in the

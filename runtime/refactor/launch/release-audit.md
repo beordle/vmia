@@ -303,7 +303,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
 | Mbed TLS 3.6.8 | Apache-2.0（双许可中选） | 有 | 有 | 是 |
 | zstd 1.5.7（解码器） | BSD-3-Clause（双许可中选） | 有 | 有 | 是 |
 | SoftFloat 3e | BSD-3-Clause，**有本地修改**（UPSTREAM.txt 第 14 行起） | 有，并写明有本地修改 | 有 | 是 |
-| virglrenderer 1.1.0 | MIT 等 | 有，并有逐文件声明 `LICENSES/virglrenderer.txt` | 有 | 是 |
+| virglrenderer 1.3.0 | MIT 等 | 有，并有逐文件声明 `LICENSES/virglrenderer.txt` | 有 | 是 |
 | xterm.js（`@xterm/xterm` 6.0.0、`addon-fit` 0.11.0） | MIT | 有 | 有 | 是 |
 
 五个组件与两份清单一致，许可文件都在。缺口：

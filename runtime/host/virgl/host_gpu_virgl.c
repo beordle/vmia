@@ -10,10 +10,10 @@
 #include <sys/uio.h>
 
 #include "virglrenderer.h"
-#include "virglrenderer_hw.h"
+#include "virgl_hw.h" // struct virgl_box, VIRGL_BIND_*
 
 // virglrenderer's capability sets, in the order the device lists them.
-static const uint32_t capsets[] = {VIRGL_RENDERER_CAPSET_VIRGL, VIRGL_RENDERER_CAPSET_VIRGL2};
+static const uint32_t capsets[] = {HOST_GPU_CAPSET_VIRGL, HOST_GPU_CAPSET_VIRGL2};
 
 static struct {
     const HostGlContexts *gl;
@@ -108,15 +108,28 @@ static int resource_create(void *ctx, uint32_t resource, const HostGpuResource *
         .width = info->width, .height = info->height, .depth = info->depth, .array_size = info->array_size,
         .last_level = info->last_level, .nr_samples = info->nr_samples, .flags = info->flags,
     };
-    int error = linux_error(virgl_renderer_resource_create(&args, vector, 1));
-    if (error) free(vector);
-    return error;
+    // As a monitor does for virtio-gpu's two commands: a vector given to create itself does not
+    // reach the renderer's resource, which TRANSFER3D in a command stream reads.
+    int error = linux_error(virgl_renderer_resource_create(&args, NULL, 0));
+    if (!error && (error = linux_error(virgl_renderer_resource_attach_iov((int)resource, vector, 1))))
+        virgl_renderer_resource_unref(resource);
+    if (error) {
+        free(vector);
+        return error;
+    }
+    // What the guest's driver makes to hand to a compositor.
+    struct virgl_renderer_resource_info made;
+    if (state.gl->show_texture && (info->bind & (VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED)) &&
+        !virgl_renderer_resource_get_info((int)resource, &made) && made.tex_id)
+        state.gl->show_texture(state.gl->ctx, made.tex_id, resource);
+    return 0;
 }
 
 static void resource_destroy(void *ctx, uint32_t resource) {
     (void)ctx;
     struct iovec *vector = NULL;
     int count = 0;
+    if (state.gl->show_texture) state.gl->show_texture(state.gl->ctx, 0, resource);
     virgl_renderer_resource_detach_iov((int)resource, &vector, &count);
     virgl_renderer_resource_unref(resource);
     free(vector);

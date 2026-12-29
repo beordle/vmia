@@ -17,9 +17,10 @@ def virgl_notices():
             continue
         source = path.read_text(encoding="utf-8-sig")
         name = path.relative_to(VIRGL).as_posix()
-        if name == "gallium/auxiliary/util/u_dual_blend.h" and "Copyright" not in source:
+        if name in ("gallium/auxiliary/util/u_dual_blend.h", "gallium/auxiliary/util/u_format.yaml") \
+                and "Copyright" not in source:
             continue  # No file-specific header. The package COPYING is distributed separately.
-        if name == "iov.c":
+        if name == "vrend/iov.c":
             text = source[source.index("// Copyright"):source.index("#include")]
         elif path.suffix == ".csv":
             text = source.split("\n\n", 1)[0]
@@ -30,7 +31,7 @@ def virgl_notices():
         if "copyright" not in text.lower():
             raise ValueError(f"review the license header in {name}")
         groups[text].append(name)
-    yield "virglrenderer 1.1.0 — notices by upstream path under src/"
+    yield "virglrenderer 1.3.0 — notices by upstream path under src/"
     for text, paths in groups.items():
         yield "\n".join(paths) + "\n\n" + text
 

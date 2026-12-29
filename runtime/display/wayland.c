@@ -425,6 +425,27 @@ struct WaylandCompositor {
 // Helpers: time, alignment, keymap memfd
 // ============================================================================
 
+// DRM's names of pixel formats (drm_fourcc.h).
+#define DRM_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+#define DRM_ARGB8888 DRM_FOURCC('A', 'R', '2', '4')
+#define DRM_XRGB8888 DRM_FOURCC('X', 'R', '2', '4')
+#define DRM_ABGR8888 DRM_FOURCC('A', 'B', '2', '4')
+#define DRM_XBGR8888 DRM_FOURCC('X', 'B', '2', '4')
+
+// The formats and modifiers a client's dmabuf may have, laid out as the file of
+// zwp_linux_dmabuf_feedback_v1.format_table is. Modifier 0 is DRM_FORMAT_MOD_LINEAR.
+static const struct { uint32_t format, pad; uint64_t modifier; } dmabuf_formats[] = {
+    {DRM_ARGB8888, 0, 0},
+    {DRM_XRGB8888, 0, 0},
+    {DRM_ABGR8888, 0, 0},
+    {DRM_XBGR8888, 0, 0},
+};
+#define DMABUF_FORMATS (sizeof(dmabuf_formats) / sizeof(dmabuf_formats[0]))
+
+static int drm_format_has_alpha(uint32_t format) {
+    return format == DRM_ARGB8888 || format == DRM_ABGR8888;
+}
+
 static uint32_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1093,7 +1114,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                 }
                 if (target->has_window && is_gpu_buf && c->comp->hal.win_present_gpu) {
                     if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
-                        int has_alpha = (buf->format == 0x34325241u || buf->format == 0x34324241u); // ARGB8888 / ABGR8888
+                        int has_alpha = drm_format_has_alpha(buf->format);
                         free(target->last_pixels);
                         target->last_pixels = NULL;
                         target->last_gpu_res = buf->gpu_resource;
@@ -1421,12 +1442,11 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_TEXT_INPUT_MGR_V3, ver, NULL);
             } else if (!strcmp(iface, "zwp_linux_dmabuf_v1")) {
                 obj_add(c, new_id, OBJ_DMABUF, ver, NULL);
-                static const uint32_t fmts[] = {0x34325241u, 0x34325841u, 0x34324241u, 0x34324258u}; // ARGB/XRGB/ABGR/XBGR
-                for (size_t fi = 0; fi < sizeof(fmts) / sizeof(fmts[0]); ++fi) {
+                for (size_t fi = 0; fi < DMABUF_FORMATS; ++fi) {
                     WlMsg m;
-                    msg_begin(&m, new_id, 0); msg_u32(&m, fmts[fi]); client_send(c, &m); // format
+                    msg_begin(&m, new_id, 0); msg_u32(&m, dmabuf_formats[fi].format); client_send(c, &m); // format
                     if (ver >= 3) {
-                        msg_begin(&m, new_id, 1); msg_u32(&m, fmts[fi]); msg_u32(&m, 0); msg_u32(&m, 0);
+                        msg_begin(&m, new_id, 1); msg_u32(&m, dmabuf_formats[fi].format); msg_u32(&m, 0); msg_u32(&m, 0);
                         client_send(c, &m); // modifier (LINEAR = 0)
                     }
                 }
@@ -1434,8 +1454,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_WL_DRM, ver, NULL);
                 WlMsg m;
                 msg_begin(&m, new_id, 0); msg_str(&m, "/dev/dri/renderD128"); client_send(c, &m); // device
-                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325241u); client_send(c, &m); // ARGB8888
-                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325841u); client_send(c, &m); // XRGB8888
+                msg_begin(&m, new_id, 1); msg_u32(&m, DRM_ARGB8888); client_send(c, &m);
+                msg_begin(&m, new_id, 1); msg_u32(&m, DRM_XRGB8888); client_send(c, &m);
                 if (ver >= 2) {
                     msg_begin(&m, new_id, 3); msg_u32(&m, 1u); client_send(c, &m); // capabilities: PRIME
                 }
@@ -1521,7 +1541,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     msg_begin(&m, fid, 4); // zwp_linux_dmabuf_feedback_v1.tranche_target_device
                     msg_array(&m, &dev_id, sizeof(dev_id));
                     client_send(c, &m);
-                    static const uint16_t idxs[4] = {0, 1, 2, 3};
+                    uint16_t idxs[DMABUF_FORMATS];
+                    for (size_t fi = 0; fi < DMABUF_FORMATS; ++fi) idxs[fi] = (uint16_t)fi;
                     msg_begin(&m, fid, 5); // zwp_linux_dmabuf_feedback_v1.tranche_formats
                     msg_array(&m, idxs, sizeof(idxs));
                     client_send(c, &m);
@@ -3469,16 +3490,9 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
     comp->legacy_wine_popups = options && options->legacy_wine_popups;
     wl_debug = options && options->debug;
     comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
-    {
-        static const struct { uint32_t fmt, pad; uint64_t mod; } tbl[4] = {
-            {0x34325241u, 0, 0}, // ARGB8888, LINEAR
-            {0x34325841u, 0, 0}, // XRGB8888, LINEAR
-            {0x34324241u, 0, 0}, // ABGR8888, LINEAR
-            {0x34324258u, 0, 0}, // XBGR8888, LINEAR
-        };
-        comp->dmabuf_table_fd = comp->io.memory_file ? comp->io.memory_file(comp->io.ctx, tbl, sizeof(tbl)) : -1;
-        comp->dmabuf_table_size = (uint32_t)sizeof(tbl);
-    }
+    comp->dmabuf_table_fd =
+        comp->io.memory_file ? comp->io.memory_file(comp->io.ctx, dmabuf_formats, sizeof(dmabuf_formats)) : -1;
+    comp->dmabuf_table_size = (uint32_t)sizeof(dmabuf_formats);
     return comp;
 }
 
@@ -4463,7 +4477,7 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
                         WlBuffer *b = bo->data;
                         if (!b->gpu_resource) continue;
                         if (b->width == s->width && b->height == s->height) {
-                            int has_alpha = (b->format == 0x34325241u || b->format == 0x34324241u);
+                            int has_alpha = drm_format_has_alpha(b->format);
                             s->last_gpu_res = b->gpu_resource;
                             s->last_w = b->width;
                             s->last_h = b->height;

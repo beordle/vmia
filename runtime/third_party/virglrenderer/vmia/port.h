@@ -30,10 +30,7 @@ static inline int dup(int fd) {
 #ifndef ETIME
 #define ETIME ETIMEDOUT
 #endif
-#define _IOC(direction, type, nr, size) (((direction) << 30) | ((size) << 16) | ((type) << 8) | (nr))
-#define _IOR(type, nr, argument) _IOC(2, (type), (nr), sizeof(argument))
-#define _IOW(type, nr, argument) _IOC(1, (type), (nr), sizeof(argument))
-#define _IOWR(type, nr, argument) _IOC(3, (type), (nr), sizeof(argument))
+#include <sys/ioccom.h>
 #endif
 
 // Upstream's code is not written for vmia's warnings; it is checked by upstream, not here.
