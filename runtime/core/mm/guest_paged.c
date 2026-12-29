@@ -80,6 +80,9 @@ static void settle(GuestPaged *window, uint64_t chunk) {
         if (slot) let_go(window, slot);
         window->slot[chunk] = slot = any ? window->host->zero : 0;
     }
+    // Every slot given is settled after. (guest_paged_own, which other threads may run beside a reader
+    // of `used`, only settles chunks that had one.)
+    if (slot && chunk >= window->used) window->used = chunk + 1;
     int copy = slot && (slot == window->host->zero || (!(held & SHARED) && shared(window, slot)));
     for (uint64_t i = 0; slot && !copy && i < count; ++i) { // runs of writable pages in the slot
         if ((page[i] & (GUEST_WINDOW_PAGE_WRITE | APART)) != GUEST_WINDOW_PAGE_WRITE) continue;
@@ -204,6 +207,7 @@ static int zero_range(GuestPaged *window, uint64_t start, uint64_t size) {
 static void set_pages(GuestPaged *window, uint64_t start, uint64_t size, int all, unsigned bits) {
     uint64_t first = start / PAGE, end = (start + size) / PAGE, per = pages_per_chunk(window);
     if (all) guest_paged_apart_drop(window, first, end); // what was apart there is not
+    if (end > window->used * per) end = window->used * per;
     while (first < end) {
         uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
         if (window->slot[chunk]) {
@@ -313,7 +317,7 @@ int guest_paged_map_unmapped(GuestPaged *window, uint64_t start, uint64_t size, 
 
 int guest_paged_empty(const GuestPaged *window) {
     if (window->apart) return 0;
-    for (uint64_t chunk = 0; chunk < window->chunks; ++chunk)
+    for (uint64_t chunk = 0; chunk < window->used; ++chunk)
         if (window->slot[chunk]) return 0;
     return 1;
 }
@@ -569,6 +573,6 @@ void guest_paged_borrow(GuestPaged *window, uint64_t start, uintptr_t bytes) {
 }
 
 void guest_paged_clear(GuestPaged *window) {
-    for (uint64_t chunk = 0; chunk < window->chunks; ++chunk)
+    for (uint64_t chunk = 0; chunk < window->used; ++chunk)
         if (window->slot[chunk]) guest_paged_unmap(window, chunk << window->view.shift, chunk_bytes(window));
 }

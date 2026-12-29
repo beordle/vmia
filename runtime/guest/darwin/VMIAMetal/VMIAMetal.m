@@ -2160,6 +2160,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 @implementation VMIAMetalCommandBuffer
 VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDevice->_connect : 0)
 - (void)dealloc {
+    if (__atomic_load_n(&_vmiaStatus, __ATOMIC_ACQUIRE) >= MTLCommandBufferStatusCommitted &&
+        __atomic_exchange_n(&_vmiaCompletedFired, 1, __ATOMIC_ACQ_REL) == 0) {
+        [self didCompleteWithStartTime:0 endTime:0 error:nil];
+    }
     free(_cmdBuf);
     _cmdBuf = NULL;
     _cmdLen = 0;

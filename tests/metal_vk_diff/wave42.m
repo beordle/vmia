@@ -651,16 +651,16 @@ static void run_wave42_tests(id<MTLDevice> dev, id<MTLCommandQueue> queue,
         id<MTLComputePipelineState> cp = make_cpso_w42(dev, lib, @"cs_chain_step_w42");
         id<MTLBuffer> ins[3] = {b0, b1, b2}, outs[3] = {b1, b2, b3};
         uint32_t ks[3] = {3u, 7u, 11u};
-        id<MTLCommandBuffer> last_cb = nil;
+        id<MTLCommandBuffer> cbs[3];
         for (int i=0;i<3;++i) {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:cp]; [ce setBuffer:ins[i] offset:0 atIndex:0]; [ce setBuffer:outs[i] offset:0 atIndex:1];
             [ce setBytes:&ks[i] length:4 atIndex:2];
             [ce dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
-            [ce endEncoding]; [cb commit]; last_cb = cb;
+            [ce endEncoding]; [cb commit]; cbs[i] = cb;
         }
-        [last_cb waitUntilCompleted];
+        [cbs[2] waitUntilCompleted]; [cbs[0] waitUntilCompleted]; [cbs[1] waitUntilCompleted];
         dump_buf_u32(out_dir, "1586_comp_multiple_command_buffers_sequential_chain", b3, 8);
     }
 

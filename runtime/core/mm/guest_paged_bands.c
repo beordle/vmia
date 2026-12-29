@@ -155,6 +155,29 @@ int guest_paged_bands_settle(GuestPagedBands *bands, GuestPagedBand *band) {
     return 1;
 }
 
+static void unmap_in(GuestPagedBands *bands, GuestPagedBand *band, uint64_t start, uint64_t end) {
+    uint64_t base = guest_paged_band_base(bands, band), last = base + band->paged.view.size;
+    if (start < base) start = base;
+    if (end > last) end = last;
+    if (start >= end) return;
+    guest_paged_unmap(&band->paged, start - base, end - start);
+    guest_paged_bands_settle(bands, band);
+}
+
+void guest_paged_bands_unmap(GuestPagedBands *bands, uint64_t start, uint64_t size) {
+    if (!size) return;
+    uint64_t end = start + size, first = start >> bands->band_shift, last = (end - 1) >> bands->band_shift;
+    if (last - first >= bands->count) { // no more bands than places for one: each band there is
+        // From the last: one that goes has its number taken by the last, which has been looked at.
+        for (size_t i = bands->count; i-- > 0;) unmap_in(bands, bands->list->band[i], start, end);
+        return;
+    }
+    for (uint64_t at = first; at <= last; ++at) {
+        GuestPagedBand *band = guest_paged_bands_find(bands, at << bands->band_shift);
+        if (band) unmap_in(bands, band, start, end);
+    }
+}
+
 size_t guest_paged_bands_count(const GuestPagedBands *bands) { return LOAD(&bands->count); }
 
 GuestPagedBand *guest_paged_bands_at(const GuestPagedBands *bands, size_t number) {

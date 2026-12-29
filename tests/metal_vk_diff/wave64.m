@@ -1128,17 +1128,20 @@ static void run_wave64_tests(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MT
         id<MTLRenderPipelineState> pso = make_pso(dev, lib, @"vs_fullscreen", @"fs_t2482_w64", MTLPixelFormatRGBA8Unorm, nil, nil);
         id<MTLTexture> rt = make_rt_w64(dev, 64, 64, MTLPixelFormatRGBA8Unorm);
         // 3 separate command buffers chained
+        id<MTLCommandBuffer> cbs[2];
         for (int pass = 0; pass < 2; ++pass) {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:cps]; [ce setBuffer:buf offset:0 atIndex:0];
             [ce dispatchThreads:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)]; [ce endEncoding]; [cb commit];
+            cbs[pass] = cb;
         }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:make_rpd_w64(rt, MTLClearColorMake(0,0,0,1))];
         [re setRenderPipelineState:pso]; [re setFragmentBuffer:buf offset:0 atIndex:0];
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
         [cb commit]; [cb waitUntilCompleted];
+        [cbs[0] waitUntilCompleted]; [cbs[1] waitUntilCompleted];
         dump_tex_rgba8(rt, out_dir, "2482_e2e_multi_cmdbuf_chained_compute_to_render", 4);
     }
     // 2483: e2e_render_msaa4_depth_resolve_and_sample

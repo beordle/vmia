@@ -3295,15 +3295,21 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     return 1;
 }
 
-// Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
-// compared with their code again before they run (arch/ir/ir_cache.h).
+// The tables of the address space may have changed: what was read from them is read again (the
+// translated code's context, the interpreter's), and the kept blocks are compared with their code
+// again before they run (arch/ir/ir_cache.h). What was derived from the bytes of a range stays:
+// core names the range when they change (invalidate).
+static void mappings_changed(WasmProcess *self) {
+    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+}
+
+// Core changed what is mapped, or its permissions (core/task/exec_hooks.h).
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmProcess *self = (WasmProcess *)backend;
-    if ((!start && !size) || (start < self->musl_text + worker.musl.size && start + size > self->musl_text))
-        self->musl_text = 0;
-    for (int mode = 0; mode < CODE_MODES && (start || size); ++mode)
+    if (start < self->musl_text + worker.musl.size && start + size > self->musl_text) self->musl_text = 0;
+    for (int mode = 0; mode < CODE_MODES; ++mode)
         wasm_aot_jumps_invalidate_range(&self->code[mode].live_jumps, start, size);
-    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+    mappings_changed(self);
 }
 
 // Compare the whole text, not just the symbol's name or entry stub. Only
@@ -4229,7 +4235,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 end = system_call(t);
                 if (compat) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
                 if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                    invalidate(self, 0, 0);
+                    mappings_changed(self);
             } else if (kind == WASM_CROSS_TRAP) {
                 end = safe_point(t, a64_fault, a64_fault_addr);
             } else if (kind < 0) {
@@ -4262,7 +4268,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                     if (nr == 42 && wasm_net_has_relayed()) kernel_sched_pin(&t->sched, 0);
                     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
                         nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
-                        invalidate(self, 0, 0);
+                        mappings_changed(self);
                 }
             }
         } else if (kind == X86_EXIT_TRAP) {

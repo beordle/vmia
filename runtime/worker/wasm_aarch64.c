@@ -419,10 +419,15 @@ static int writable_code(void *ctx, uint64_t pc, size_t len) {
 
 static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)->process; }
 
+// As the x86-64 worker's (wasm_x86_64.c).
+static void mappings_changed(WasmA64Process *self) {
+    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+}
+
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmA64Process *self = backend;
-    if (start || size) wasm_aot_jumps_invalidate_range(&self->jumps, start, size);
-    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+    wasm_aot_jumps_invalidate_range(&self->jumps, start, size);
+    mappings_changed(self);
 }
 
 static void no_op(void *backend) { (void)backend; }
@@ -663,7 +668,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             end = system_call(t);
             // AArch64 mm/process syscalls: brk(214), munmap(215), mremap(216), clone(220), execve(221), mmap(222), mprotect(226), madvise(233)
             if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                invalidate(self, 0, 0);
+                mappings_changed(self);
         } else if (kind == AARCH64_EXIT_TRAP) {
             if (debug_option("unimpl")) {
                 fprintf(stderr, "vmia-aarch64: TRAP pid=%d sig=%llu code=%llu addr=%#llx pc=%#llx x30=%#llx sp=%#llx\n",

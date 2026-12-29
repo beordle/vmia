@@ -88,6 +88,9 @@ typedef struct GuestPaged {
     uintptr_t *slot, *load, *store;
     uint8_t *pages;
     uint64_t chunks;         // the tables' entries
+    // No chunk from this one on has ever had a slot: where whoever goes through the tables (theirs to
+    // find what is mapped, a translator's to find the longest run) may stop.
+    uint64_t used;
     // How often guest_paged_own has moved a chunk of the window, or of one behind high_paged, to a
     // copy of its own: host addresses read from the tables before are not where the guest's memory
     // is any more. Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this
