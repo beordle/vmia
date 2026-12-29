@@ -937,6 +937,8 @@ typedef struct {
 #ifndef _WIN32
     pthread_mutex_t submit_mu;
     int submit_mu_ready;
+    pthread_mutex_t rp_mu;
+    int rp_mu_ready;
 #endif
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t queue_family;
@@ -2273,6 +2275,9 @@ static void *vk_context_create(void) {
     if (pthread_mutex_init(&c->submit_mu, NULL) == 0) {
         c->submit_mu_ready = 1;
     }
+    if (pthread_mutex_init(&c->rp_mu, NULL) == 0) {
+        c->rp_mu_ready = 1;
+    }
     // On Adreno the submitting thread waits for the queue itself: that is the only way its drivers have
     // been run with (an Adreno 512).
     if (!c->is_adreno && pthread_mutex_init(&c->async_mu, NULL) == 0) {
@@ -2341,6 +2346,10 @@ static void vk_context_destroy(void *ctx) {
     if (c->submit_mu_ready) {
         (void)pthread_mutex_destroy(&c->submit_mu);
         c->submit_mu_ready = 0;
+    }
+    if (c->rp_mu_ready) {
+        (void)pthread_mutex_destroy(&c->rp_mu);
+        c->rp_mu_ready = 0;
     }
 #endif
     vk_pipeline_cache_save(c);
@@ -3119,6 +3128,9 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         if (load_ops[0] == 0u && c->load_rp) return c->load_rp;
         if (load_ops[0] != 0u && c->default_rp) return c->default_rp;
     }
+#ifndef _WIN32
+    if (c->rp_mu_ready) (void)pthread_mutex_lock(&c->rp_mu);
+#endif
     for (uint32_t i = 0; i < c->rp_cache_count; ++i) {
         if (c->rp_cache[i].count != count || c->rp_cache[i].depth_fmt != depth_fmt ||
             c->rp_cache[i].samples != samples || c->rp_cache[i].resolve_mask != resolve_mask ||
@@ -3131,10 +3143,20 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
                 break;
             }
         }
-        if (eq) return c->rp_cache[i].rp;
+        if (eq) {
+            VkRenderPass hit = c->rp_cache[i].rp;
+#ifndef _WIN32
+            if (c->rp_mu_ready) (void)pthread_mutex_unlock(&c->rp_mu);
+#endif
+            return hit;
+        }
     }
     if (!c->create_render_pass || c->rp_cache_count >= 64u) {
-        return (load_ops[0] == 0u && c->load_rp) ? c->load_rp : c->default_rp;
+        VkRenderPass fb_rp = (load_ops[0] == 0u && c->load_rp) ? c->load_rp : c->default_rp;
+#ifndef _WIN32
+        if (c->rp_mu_ready) (void)pthread_mutex_unlock(&c->rp_mu);
+#endif
+        return fb_rp;
     }
     VkAttachmentDescription atts[9];
     VkAttachmentReference refs[4];
@@ -3234,8 +3256,14 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         }
         e.rp = rp;
         c->rp_cache[c->rp_cache_count++] = e;
+#ifndef _WIN32
+        if (c->rp_mu_ready) (void)pthread_mutex_unlock(&c->rp_mu);
+#endif
         return rp;
     }
+#ifndef _WIN32
+    if (c->rp_mu_ready) (void)pthread_mutex_unlock(&c->rp_mu);
+#endif
     return c->default_rp;
 }
 
@@ -3417,7 +3445,6 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
-    t->soft_tex = kernel_gpu_soft_backend.texture_create(c ? c->soft_ctx : NULL, gctx, d, va);
     t->host_pixels = (uint8_t *)va;
     t->host_pixels_size = (va && d) ? d->pixels_size : 0u;
     t->cur_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3449,6 +3476,10 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             }
         }
     }
+    // Pass NULL gctx so soft_texture_create never casts Vulkan backend objects (VkGpuBuffer /
+    // VkGpuTexture) to SoftBuffer / SoftTexture; t->host_pixels already resolves backing_buffer /
+    // parent_texture safely above.
+    t->soft_tex = kernel_gpu_soft_backend.texture_create(c ? c->soft_ctx : NULL, NULL, d, t->host_pixels);
 #ifdef __ANDROID__
     if (c && c->ahb_va_count && t->host_pixels && t->width == c->ahb_w && t->height == c->ahb_h) {
         for (uint32_t ai = 0; ai < c->ahb_va_count; ++ai) {

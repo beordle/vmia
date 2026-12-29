@@ -4268,12 +4268,18 @@ static void start_restored_threads(WorkerProcess *self) {
     if (kernel_ptable_needs_child_receiver(processes(), self->process.pid) &&
         linux_signals_watch_children(&self->process))
         fail("cannot watch the restored worker's children");
+    // Hold KSYS_LOCK_SIGNAL (mm read + signals mutex) until every restored thread is attached,
+    // linked into process->tasks, and registered in ptable. mm-read lets shadow_restore()
+    // take lock_engine() without deadlocking, while the signals mutex holds every restored
+    // thread at run_on_dispatch_stack's KSYS_LOCK_SIGNAL barrier until all siblings are linked.
+    kernel_lock_acquire(&self->main_thread.task, KSYS_LOCK_SIGNAL);
     for (size_t i = 1; i < self->restoring.count; ++i) {
         int32_t tid = self->restoring.threads[i]->task.tid;
         int64_t host = start_thread(self->restoring.threads[i]);
         if (host < 0) fail("cannot start a thread of the snapshot");
         kernel_ptable_set_host(processes(), tid, getpid(), host);
     }
+    kernel_lock_release(&self->main_thread.task);
     free(self->restoring.threads);
     self->restoring.threads = NULL;
     receive_signals(&self->process);

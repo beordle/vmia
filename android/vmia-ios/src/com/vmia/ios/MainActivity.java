@@ -516,7 +516,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     bos.write(b);
                     written += b.length;
                     long now = System.currentTimeMillis();
-                    if (now - lastFlushMs >= 1000L) {
+                    if (written < 65536L || now - lastFlushMs >= 1000L) {
                         bos.flush();
                         lastFlushMs = now;
                     }
@@ -881,10 +881,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private boolean handleTouch(MotionEvent ev) {
-        if (!running || dstRect.width() <= 0 || dstRect.height() <= 0) return true;
+        if (!running) return true;
+        int left = dstRect.left, top = dstRect.top, width = dstRect.width(), height = dstRect.height();
+        if (width <= 1 || height <= 1) {
+            int cw = surfaceView.getWidth();
+            int ch = surfaceView.getHeight();
+            if (cw <= 0 || ch <= 0) return true;
+            float scale = Math.min((float) cw / 1179f, (float) ch / 2556f);
+            width = Math.round(1179f * scale);
+            height = Math.round(2556f * scale);
+            left = (cw - width) / 2;
+            top = (ch - height) / 2;
+        }
         int action = ev.getActionMasked();
-        float fx = (ev.getX() - dstRect.left) / (float) dstRect.width();
-        float fy = (ev.getY() - dstRect.top) / (float) dstRect.height();
+        float fx = (ev.getX() - left) / (float) width;
+        float fy = (ev.getY() - top) / (float) height;
         if (action == MotionEvent.ACTION_DOWN) {
             if (fx < 0f || fx > 1f || fy < 0f || fy > 1f) {
                 touchDown = false;
