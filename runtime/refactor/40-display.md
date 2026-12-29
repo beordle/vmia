@@ -60,7 +60,9 @@ Worker 的 `OffscreenCanvas`，在同一个 Worker 里画：帧从模块内存�
 - 选 WebGPU 在前，是因为 GPU 转发（`41-gpu.md`）以后要在同一个设备上画；2D 合成本身它不比 WebGL2 快
   （瓶颈是 guest 的软件渲染）。
 - `desktop.mjs` 是窗口管理：它就是 `vmia.mjs` 的 `output.display`。窗口的位置、层次、焦点、弹出窗口
-  跟着父窗口、`xdg_toplevel.move` 拖动、最大化和全屏（`configure` 回给 guest）在这里；指针按住时
+  跟着父窗口、`xdg_toplevel.move` 拖动、最大化和全屏（`configure` 回给 guest）在这里。占了大半个屏幕的
+  新窗口页面会替它最大化，但最小和最大尺寸相同的窗口（`xdg_toplevel.set_min_size`、`set_max_size`，
+  Wine 对不能改大小的窗口这样发）不会：拉大它，程序仍按原来的尺寸理解指针的坐标。指针按住时
   抓住那个窗口。页面的输入（`pointer`、`button`、`wheel`、`key`）从主线程发来，键按
   `KeyboardEvent.code` 查 `keys.mjs` 换成 evdev 码，修饰键按 xkb 的位（Shift 1、Lock 2、Control 4、
   Mod1 8、Mod4 64）。

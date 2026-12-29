@@ -27,10 +27,11 @@ enum {
 
 // A window `id` of `width` x `height` logical pixels titled `title` (`length` bytes of UTF-8);
 // `flags` bit 0: it draws its own decorations or has none; a popup is placed at (x, y) of its
-// parent's content, `parent` (0: a toplevel). 0, or not 0 when it cannot be had.
+// parent's content, `parent` (0: a toplevel). The guest wants it no smaller than min_w x min_h and
+// no greater than max_w x max_h (0: it does not say), as display_policy tells later. 0, or not 0 when it cannot be had.
 WASM_IMPORT("display_create") int32_t display_create(uint32_t id, int32_t width, int32_t height, const char *title,
                                                      uint32_t length, uint32_t flags, uint32_t parent, int32_t x,
-                                                     int32_t y);
+                                                     int32_t y, int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h);
 WASM_IMPORT("display_destroy") void display_destroy(uint32_t id);
 WASM_IMPORT("display_title") void display_title(uint32_t id, const char *title, uint32_t length);
 WASM_IMPORT("display_resize") void display_resize(uint32_t id, int32_t width, int32_t height);
@@ -69,9 +70,10 @@ static uint32_t now_ms(void) {
 
 static int win_create(void *ctx, uint32_t id, int32_t width, int32_t height, const char *title, int borderless,
                       HostPopupPlacement popup, HostWindowPolicy policy) {
-    (void)ctx, (void)policy;
+    (void)ctx;
     return display_create(id, width, height, title, (uint32_t)strlen(title), borderless ? 1u : 0u, popup.parent_id,
-                          popup.x, popup.y);
+                          popup.x, popup.y, policy.limits.min_width, policy.limits.min_height, policy.limits.max_width,
+                          policy.limits.max_height);
 }
 
 static void win_destroy(void *ctx, uint32_t id) { (void)ctx, display_destroy(id); }

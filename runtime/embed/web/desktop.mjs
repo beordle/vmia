@@ -24,6 +24,11 @@ import {evdevKey} from './keys.mjs';
 const BTN = [0x110, 0x112, 0x111, 0x113, 0x114]; // a browser's buttons 0..4: left, middle, right, back, forward
 const MOD_SHIFT = 1, MOD_LOCK = 2, MOD_CTRL = 4, MOD_ALT = 8, MOD_META = 64; // display_hal.h
 
+// Whether the guest says that a window has one size only (xdg_toplevel's least size is its greatest):
+// such a one is shown as it is, never made to fill the screen, which its program does not expect.
+const fixedSize = window => window.minWidth > 0 && window.minWidth === window.maxWidth &&
+  window.minHeight > 0 && window.minHeight === window.maxHeight;
+
 export class Desktop {
   #screen;
   #vmia;
@@ -108,8 +113,9 @@ export class Desktop {
 
   // ---- What the guest's compositor shows (vmia.mjs's `display`) -----------------------------------
 
-  create({id, width, height, title, parent, x, y}) {
+  create({id, width, height, title, parent, x, y, limits}) {
     const window = {id, x: 0, y: 0, width, height, scale: 1, parent, title, shown: false, state: ''};
+    this.#limit(window, limits);
     if (parent && this.#windows.has(parent)) {
       const owner = this.#windows.get(parent);
       if (x === 0 && y === 0) {
@@ -118,8 +124,8 @@ export class Desktop {
       } else {
         window.x = owner.x + x, window.y = owner.y + y;
       }
-    } else if ((width >= this.#width - 8 && height >= this.#height - 8) ||
-               (width >= 600 && height >= 400 && (width >= this.#width * 0.75 || height >= this.#height * 0.75))) {
+    } else if (!fixedSize(window) && ((width >= this.#width - 8 && height >= this.#height - 8) ||
+               (width >= 600 && height >= 400 && (width >= this.#width * 0.75 || height >= this.#height * 0.75)))) {
       window.x = 0;
       window.y = 0;
       window.state = 'maximize';
@@ -271,7 +277,10 @@ export class Desktop {
   }
 
   policy(id, limits) {
-    const window = this.#windows.get(id);
+    this.#limit(this.#windows.get(id), limits);
+  }
+
+  #limit(window, limits) {
     if (!window || !limits) return;
     window.minWidth = Math.max(0, limits.minWidth || 0);
     window.minHeight = Math.max(0, limits.minHeight || 0);
@@ -331,7 +340,7 @@ export class Desktop {
       for (const window of this.#windows.values()) {
         if (window.parent) continue;
         if (window.state === 'maximize' ||
-            (window.shown && window.width >= 600 && window.height >= 400)) {
+            (window.shown && !fixedSize(window) && window.width >= 600 && window.height >= 400)) {
           window.x = 0;
           window.y = 0;
           window.state = 'maximize';
