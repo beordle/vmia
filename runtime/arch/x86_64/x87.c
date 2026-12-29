@@ -30,11 +30,13 @@ typedef struct {
     unsigned top;
     uint16_t fop;
     uint64_t fip, fdp;
-    extFloat80_t st[8]; // in stack order: st[i] is ST(i)
+    // The registers stay in the image, FXSAVE's: in stack order as `image_top` had it. An instruction
+    // reads and writes those it names there (get, put); save turns them when TOP has changed.
+    unsigned char *image;
+    unsigned image_top;
     unsigned raised;    // the exceptions this instruction raised (SW_IE .. SW_SF)
-    // Out of the instruction: its bytes for memory (out, out_bytes, store), its result for FCOMI.
-    unsigned char out[512];
-    unsigned out_bytes;
+    // Out of the instruction: its bytes for memory (out, store), its result for FCOMI.
+    unsigned char *out; // the scratch
     int store;
     uint64_t ret;
     int fx_restore; // FXRSTOR: MXCSR and the XMM registers come from the image too
@@ -44,31 +46,41 @@ typedef struct {
 
 // ---- The state -------------------------------------------------------------------------------
 
-static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const unsigned char *p) { return (uint32_t)rd16(p) | (uint32_t)rd16(p + 2) << 16; }
-static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
-static void wr16(unsigned char *p, uint16_t v) { p[0] = (unsigned char)v, p[1] = (unsigned char)(v >> 8); }
-static void wr32(unsigned char *p, uint32_t v) { wr16(p, (uint16_t)v), wr16(p + 2, (uint16_t)(v >> 16)); }
-static void wr64(unsigned char *p, uint64_t v) { wr32(p, (uint32_t)v), wr32(p + 4, (uint32_t)(v >> 32)); }
+static uint16_t rd16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rd64(const unsigned char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static void wr16(unsigned char *p, uint16_t v) { memcpy(p, &v, 2); }
+static void wr32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+static void wr64(unsigned char *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static extFloat80_t rd80(const unsigned char *p) { return x87_ext(rd16(p + 8), rd64(p)); }
 static void wr80(unsigned char *p, extFloat80_t v) { wr64(p, v.signif), wr16(p + 8, v.signExp); }
 
 static unsigned es_bits(uint16_t fsw, uint16_t fcw) { return fsw & ~fcw & SW_FLAGS ? SW_ES | SW_B : 0; }
 
-static void load(X87 *x, const unsigned char *fx) {
+static unsigned phys(const X87 *x, unsigned i) { return (x->top + i) & 7; }
+static unsigned char *image_register(const X87 *x, unsigned physical) {
+    return x->image + X86_FX_ST + 16 * ((physical - x->image_top) & 7);
+}
+static extFloat80_t get(const X87 *x, unsigned i) { return rd80(image_register(x, phys(x, i))); }
+static void put(X87 *x, unsigned i, extFloat80_t v) {
+    unsigned char *p = image_register(x, phys(x, i));
+    wr64(p, v.signif), wr64(p + 8, v.signExp); // and the 6 bytes after them, zero
+}
+
+static void load(X87 *x, unsigned char *fx) {
     x->fcw = rd16(fx);
     uint16_t fsw = rd16(fx + FX_FSW);
-    x->top = (fsw >> 11) & 7;
+    x->image = fx;
+    x->top = x->image_top = (fsw >> 11) & 7;
     x->fsw = fsw & (uint16_t)~(SW_TOP | SW_ES | SW_B);
     x->ftw = fx[FX_FTW];
     x->fop = rd16(fx + FX_FOP);
     x->fip = rd64(fx + FX_FIP);
     x->fdp = rd64(fx + FX_FDP);
-    for (unsigned i = 0; i < 8; ++i) x->st[i] = rd80(fx + X86_FX_ST + 16 * i);
 }
 
-static void save(const X87 *x, unsigned char *fx) {
+static void save_control(const X87 *x, unsigned char *fx) {
     wr16(fx, x->fcw);
     wr16(fx + FX_FSW, (uint16_t)(x->fsw | x->top << 11 | es_bits(x->fsw, x->fcw)));
     fx[FX_FTW] = x->ftw;
@@ -76,11 +88,21 @@ static void save(const X87 *x, unsigned char *fx) {
     wr16(fx + FX_FOP, x->fop);
     wr64(fx + FX_FIP, x->fip);
     wr64(fx + FX_FDP, x->fdp);
-    for (unsigned i = 0; i < 8; ++i) {
-        unsigned char *p = fx + X86_FX_ST + 16 * i;
-        wr80(p, x->st[i]);
-        memset(p + 10, 0, 6);
-    }
+}
+
+// Into the image it was loaded from.
+static void save(X87 *x) {
+    save_control(x, x->image);
+    unsigned turn = (x->top - x->image_top) & 7;
+    if (!turn) return;
+    typedef struct {
+        uint64_t v[2];
+    } Slot;
+    Slot slots[8], *st = slots;
+    unsigned char *p = x->image + X86_FX_ST;
+    memcpy(slots, p, sizeof slots);
+    for (unsigned i = 0; i < 8; ++i) memcpy(p + 16 * i, &st[(i + turn) & 7], 16);
+    x->image_top = x->top;
 }
 
 void x86_x87_init(unsigned char fx[512]) {
@@ -99,32 +121,19 @@ void x86_x87_normalize(unsigned char fx[512]) {
     for (unsigned i = 0; i < 8; ++i) memset(fx + X86_FX_ST + 16 * i + 10, 0, 6);
 }
 
-static unsigned phys(const X87 *x, unsigned i) { return (x->top + i) & 7; }
 static int empty(const X87 *x, unsigned i) { return !(x->ftw >> phys(x, i) & 1); }
 static void set_valid(X87 *x, unsigned i) { x->ftw |= (uint8_t)(1u << phys(x, i)); }
 static void set_empty(X87 *x, unsigned i) { x->ftw &= (uint8_t) ~(1u << phys(x, i)); }
 
 static void push(X87 *x, extFloat80_t v) {
     x->top = (x->top - 1) & 7;
-    memmove(&x->st[1], &x->st[0], 7 * sizeof x->st[0]);
-    x->st[0] = v;
+    put(x, 0, v);
     set_valid(x, 0);
 }
 
 static void pop(X87 *x) {
     set_empty(x, 0);
-    extFloat80_t old = x->st[0];
-    memmove(&x->st[0], &x->st[1], 7 * sizeof x->st[0]);
-    x->st[7] = old;
     x->top = (x->top + 1) & 7;
-}
-
-// A new TOP: the registers stay where they are, so ST(i) names another one.
-static void set_top(X87 *x, unsigned top) {
-    extFloat80_t physical[8];
-    for (unsigned i = 0; i < 8; ++i) physical[phys(x, i)] = x->st[i];
-    x->top = top & 7;
-    for (unsigned i = 0; i < 8; ++i) x->st[i] = physical[phys(x, i)];
 }
 
 static void set_cc(X87 *x, unsigned cc) { x->fsw = (uint16_t)((x->fsw & ~SW_CC) | cc); }
@@ -242,6 +251,100 @@ static int finish(X87 *x, extFloat80_t r, unsigned e, Recompute again, const voi
     return 0;
 }
 
+// The usual case of an instruction: normal operands, a normal result well inside the exponent's
+// range. Done here in integers, in one step: the result, whether it is inexact and whether it was
+// rounded up (C1). Everything else is SoftFloat's, which gives the same answers here at several
+// times the cost (tests/arch/x86_64/test_x87_fast.c compares the two).
+typedef struct {
+    extFloat80_t v;
+    int inexact, up;
+} Rounded;
+
+// The significand's bits by the precision control (`precision`).
+static unsigned precision_bits(const X87 *x) {
+    static const unsigned char bits[4] = {24, 64, 53, 64};
+    return bits[(x->fcw >> 8) & 3];
+}
+
+// sig (its top bit set) and `rest`, the 64 bits after it (the last one sticky), to `bits` bits.
+// 0: the exponent, as `exp`, is near an end of [min, max] and SoftFloat decides.
+static int round_normal(const X87 *x, unsigned bits, int min, int max, int sign, int exp, uint64_t sig, uint64_t rest,
+                        Rounded *r) {
+    if (exp <= min || exp >= max) return 0;
+    unsigned drop = 64 - bits;
+    uint64_t last = UINT64_C(1) << drop, half = UINT64_C(1) << 63;
+    if (drop) rest = sig << bits | (rest != 0), sig &= ~(last - 1);
+    int up = 0;
+    if (rest) switch (x->fcw >> 10 & 3) {
+        case 0: up = rest > half || (rest == half && (sig & last)); break;
+        case 1: up = sign; break;
+        case 2: up = !sign; break;
+        default: break;
+        }
+    if (up) {
+        sig += last;
+        if (!sig) sig = half, ++exp;
+    }
+    *r = (Rounded){x87_ext((uint16_t)(sign << 15 | exp), sig), rest != 0, up};
+    return 1;
+}
+
+// Its C1 and its exception.
+static void rounded(X87 *x, const Rounded *r) {
+    set_c1(x, r->up);
+    if (r->inexact) raise(x, SW_PE);
+}
+
+static void wide_mul(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t ll = al * bl, m = ah * bl + (ll >> 32), n = al * bh + (uint32_t)m;
+    *hi = ah * bh + (m >> 32) + (n >> 32);
+    *lo = n << 32 | (uint32_t)ll;
+}
+
+static int arith_normal(const X87 *x, ArithOp op, extFloat80_t a, extFloat80_t b, Rounded *r) {
+    unsigned bits = precision_bits(x);
+    if (op == OP_MUL) {
+        uint64_t hi, lo;
+        int exp = (a.signExp & 0x7fff) + (b.signExp & 0x7fff) - 0x3ffe;
+        wide_mul(a.signif, b.signif, &hi, &lo);
+        if (!(hi >> 63)) hi = hi << 1 | lo >> 63, lo <<= 1, --exp;
+        return round_normal(x, bits, 1, 0x7ffd, sign_of(a) ^ sign_of(b), exp, hi, lo, r);
+    }
+    if (op == OP_SUB) b.signExp ^= 0x8000;
+    else if (op == OP_SUBR) a.signExp ^= 0x8000;
+    else if (op != OP_ADD) return 0;
+    int ea = a.signExp & 0x7fff, eb = b.signExp & 0x7fff;
+    if (ea < eb || (ea == eb && a.signif < b.signif)) { // |a| >= |b|
+        extFloat80_t t = a;
+        a = b, b = t;
+        int e = ea;
+        ea = eb, eb = e;
+    }
+    unsigned d = (unsigned)(ea - eb);
+    uint64_t hi = d < 64 ? b.signif >> d : 0, lo; // b at a's exponent
+    if (d == 0) lo = 0;
+    else if (d < 64) lo = b.signif << (64 - d);
+    else if (d == 64) lo = b.signif;
+    else if (d < 128) lo = b.signif >> (d - 64) | (b.signif << (128 - d) != 0);
+    else lo = 1;
+    int sign = sign_of(a);
+    if (sign == sign_of(b)) {
+        hi += a.signif;
+        if (hi < a.signif) lo = hi << 63 | lo >> 1 | (lo & 1), hi = hi >> 1 | UINT64_C(1) << 63, ++ea;
+    } else {
+        hi = a.signif - hi - (lo != 0), lo = 0 - lo;
+        if (!(hi | lo)) { // exactly zero: +0, or -0 rounding down
+            *r = (Rounded){x87_ext((x->fcw >> 10 & 3) == 1 ? 0x8000 : 0, 0), 0, 0};
+            return 1;
+        }
+        if (!hi) hi = lo, lo = 0, ea -= 64;
+        unsigned n = (unsigned)__builtin_clzll(hi);
+        if (n) hi = hi << n | lo >> (64 - n), lo <<= n, ea -= (int)n;
+    }
+    return round_normal(x, bits, 1, 0x7ffd, sign, ea, hi, lo, r);
+}
+
 typedef struct {
     ArithOp op;
     extFloat80_t a, b;
@@ -270,18 +373,24 @@ static int check_operands(X87 *x, extFloat80_t a, extFloat80_t b, extFloat80_t *
     return 0;
 }
 
-// dst = a op b, rounded by the control word. -1: nothing written.
+// ST(to) = a op b, rounded by the control word. -1: nothing written.
 // A division by zero: its exception, not the denormal operand's.
 static int by_zero(ArithOp op, extFloat80_t a, extFloat80_t b) {
     return (op == OP_DIV && kind(b) == K_ZERO) || (op == OP_DIVR && kind(a) == K_ZERO);
 }
 
-static int arith(X87 *x, ArithOp op, extFloat80_t a, extFloat80_t b, extFloat80_t *dst) {
+static int arith(X87 *x, ArithOp op, extFloat80_t a, extFloat80_t b, unsigned to) {
+    Rounded fast;
+    if (kind(a) == K_NORMAL && kind(b) == K_NORMAL && arith_normal(x, op, a, b, &fast)) {
+        rounded(x, &fast);
+        put(x, to, fast.v);
+        return 0;
+    }
     extFloat80_t r;
     int c = by_zero(op, a, b) && kind(a) != K_UNSUPPORTED && kind(b) != K_UNSUPPORTED ? 0 : check_operands(x, a, b, &r);
     if (c < 0) return -1;
     if (c > 0) {
-        *dst = r;
+        put(x, to, r);
         return 0;
     }
     ArithCtx ctx = {op, canonical(a), canonical(b)};
@@ -289,7 +398,7 @@ static int arith(X87 *x, ArithOp op, extFloat80_t a, extFloat80_t b, extFloat80_
     x87_sf_begin(rounding(x), prec);
     r = arith_again(&ctx);
     if (finish(x, r, sf_exceptions(), arith_again, &ctx, prec)) return -1;
-    *dst = r;
+    put(x, to, r);
     return 0;
 }
 
@@ -298,7 +407,11 @@ static int arith(X87 *x, ArithOp op, extFloat80_t a, extFloat80_t b, extFloat80_
 // A single or a double as an extended value, exactly; a NaN keeps its payload and stays signaling
 // (the arithmetic's NaN rules see it as it was). *denormal: it was one.
 static extFloat80_t from_f32(uint32_t v, int *denormal) {
-    *denormal = (v & 0x7f800000) == 0 && (v & 0x7fffff);
+    unsigned exp = v >> 23 & 0xff;
+    *denormal = 0;
+    if (exp && exp != 0xff) // a normal number
+        return x87_ext((uint16_t)(v >> 31 << 15 | (exp + 0x3fff - 0x7f)), UINT64_C(1) << 63 | (uint64_t)(v & 0x7fffff) << 40);
+    *denormal = exp == 0 && (v & 0x7fffff);
     if ((v & 0x7f800000) == 0x7f800000 && (v & 0x7fffff))
         return x87_ext((uint16_t)(v >> 31 << 15 | 0x7fff), UINT64_C(1) << 63 | (uint64_t)(v & 0x7fffff) << 40);
     float32_t f = {v};
@@ -308,6 +421,9 @@ static extFloat80_t from_f32(uint32_t v, int *denormal) {
 
 static extFloat80_t from_f64(uint64_t v, int *denormal) {
     uint64_t exp = v & UINT64_C(0x7ff0000000000000), frac = v & UINT64_C(0xfffffffffffff);
+    *denormal = 0;
+    if (exp && exp != UINT64_C(0x7ff0000000000000))
+        return x87_ext((uint16_t)(v >> 63 << 15 | ((exp >> 52) + 0x3fff - 0x3ff)), UINT64_C(1) << 63 | frac << 11);
     *denormal = exp == 0 && frac;
     if (exp == UINT64_C(0x7ff0000000000000) && frac)
         return x87_ext((uint16_t)(v >> 63 << 15 | 0x7fff), UINT64_C(1) << 63 | frac << 11);
@@ -443,8 +559,9 @@ static int prepare_float_load(X87 *x, extFloat80_t *v, const void *ctx) {
 
 // Stores of ST(0): what goes to memory, and its exceptions.
 static void out_bytes(X87 *x, uint64_t v, unsigned n) {
-    for (unsigned i = 0; i < n; ++i) x->out[i] = (unsigned char)(v >> (8 * i));
-    x->out_bytes = n;
+    if (n == 4) wr32(x->out, (uint32_t)v);
+    else if (n == 8) wr64(x->out, v);
+    else wr16(x->out, (uint16_t)v);
 }
 
 typedef struct {
@@ -483,6 +600,17 @@ static const unsigned store_size[5] = {4, 8, 2, 4, 8};
 static const uint64_t store_indefinite[5] = {0xffc00000u, UINT64_C(0xfff8000000000000), 0x8000, 0x80000000u,
                                              UINT64_C(0x8000000000000000)};
 
+// FST of a normal number that is one as a single or a double too (round_normal).
+static int store_normal(const X87 *x, int k, extFloat80_t a, uint64_t *bits, Rounded *r) {
+    int bias = k == 0 ? 0x7f : 0x3ff;
+    if (k > 1 || !round_normal(x, k == 0 ? 24 : 53, 0x3fff - bias + 1, 0x3fff + bias, sign_of(a), a.signExp & 0x7fff,
+                               a.signif, 0, r)) return 0;
+    uint64_t sign = (uint64_t)sign_of(r->v), exp = (uint64_t)((r->v.signExp & 0x7fff) - 0x3fff + bias);
+    *bits = k == 0 ? sign << 31 | exp << 23 | (r->v.signif >> 40 & 0x7fffff)
+                   : sign << 63 | exp << 52 | (r->v.signif >> 11 & UINT64_C(0xfffffffffffff));
+    return 1;
+}
+
 // FST, FIST, FISTTP (to memory) of ST(0); pops after when `do_pop`.
 static void store_value(X87 *x, int k, int do_pop) {
     unsigned size = store_size[k & 7];
@@ -493,10 +621,15 @@ static void store_value(X87 *x, int k, int do_pop) {
         if (do_pop) pop(x);
         return;
     }
-    extFloat80_t a = x->st[0];
+    extFloat80_t a = get(x, 0);
     Kind ka = kind(a);
     set_c1(x, 0);
-    if (ka == K_UNSUPPORTED) {
+    Rounded fast;
+    uint64_t normal;
+    if (ka == K_NORMAL && store_normal(x, k, a, &normal, &fast)) {
+        rounded(x, &fast);
+        out_bytes(x, normal, size);
+    } else if (ka == K_UNSUPPORTED) {
         if (raise(x, SW_IE)) return;
         out_bytes(x, store_indefinite[k & 7], size);
     } else {
@@ -524,7 +657,6 @@ static void store_value(X87 *x, int k, int do_pop) {
 // FBSTP: ST(0) rounded to an integer, as 18 packed decimal digits and a sign.
 static void store_bcd(X87 *x) {
     static const unsigned char indefinite_bcd[10] = {0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff};
-    x->out_bytes = 10;
     if (empty(x, 0)) {
         if (stack_fault(x, 0)) return;
         memcpy(x->out, indefinite_bcd, 10);
@@ -532,7 +664,7 @@ static void store_bcd(X87 *x) {
         pop(x);
         return;
     }
-    extFloat80_t a = x->st[0];
+    extFloat80_t a = get(x, 0);
     Kind ka = kind(a);
     set_c1(x, 0);
     int bad = ka == K_UNSUPPORTED || is_nan(ka) || ka == K_INF;
@@ -589,7 +721,7 @@ static int unary_operand(X87 *x, extFloat80_t *a) {
         *a = indefinite();
         return 1;
     }
-    *a = x->st[0];
+    *a = get(x, 0);
     return 0;
 }
 
@@ -609,7 +741,7 @@ static void sqrt_or_round(X87 *x, int which) {
     int u = unary_operand(x, &a);
     if (u < 0) return;
     if (u > 0) {
-        x->st[0] = a;
+        put(x, 0, a);
         set_valid(x, 0);
         return;
     }
@@ -617,13 +749,13 @@ static void sqrt_or_round(X87 *x, int which) {
     set_c1(x, 0);
     if (k == K_UNSUPPORTED) {
         if (raise(x, SW_IE)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         return;
     }
     if (!which && sign_of(a) && k != K_ZERO && !is_nan(k)) { // the square root of a negative: no DE
         set_c1(x, 0);
         if (raise(x, SW_IE)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         return;
     }
     if (is_denormal(k) && raise(x, SW_DE)) return;
@@ -632,23 +764,23 @@ static void sqrt_or_round(X87 *x, int which) {
     x87_sf_begin(rounding(x), prec);
     extFloat80_t r = unary_again(&ctx);
     if (finish(x, r, sf_exceptions(), unary_again, &ctx, prec)) return;
-    x->st[0] = r;
+    put(x, 0, r);
 }
 
 // FSCALE: ST(0) * 2^trunc(ST(1)).
 static void fscale(X87 *x) {
     if (empty(x, 0) || empty(x, 1)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_valid(x, 0);
         return;
     }
-    extFloat80_t a = x->st[0], b = x->st[1], r;
+    extFloat80_t a = get(x, 0), b = get(x, 1), r;
     set_c1(x, 0);
     int c = check_operands(x, a, b, &r);
     if (c < 0) return;
     if (c > 0) {
-        x->st[0] = r;
+        put(x, 0, r);
         return;
     }
     a = canonical(a), b = canonical(b);
@@ -657,18 +789,18 @@ static void fscale(X87 *x) {
         x87_sf_begin(softfloat_round_near_even, 80);
         struct uint128 n = softfloat_propagateNaNExtF80UI(a.signExp, a.signif, b.signExp, b.signif);
         if (softfloat_exceptionFlags & softfloat_flag_invalid && raise(x, SW_IE)) return;
-        x->st[0] = x87_ext((uint16_t)n.v64, n.v0);
+        put(x, 0, x87_ext((uint16_t)n.v64, n.v0));
         return;
     }
     int sa = sign_of(a), sb = sign_of(b);
     if (kb == K_INF) {
         if ((ka == K_ZERO && !sb) || (ka == K_INF && sb)) { // 0 * 2^inf, inf * 2^-inf
             if (raise(x, SW_IE)) return;
-            x->st[0] = indefinite();
+            put(x, 0, indefinite());
             return;
         }
         if (ka == K_ZERO || ka == K_INF) return;            // unchanged
-        x->st[0] = sb ? x87_ext((uint16_t)(sa << 15), 0) : x87_ext((uint16_t)(sa << 15 | 0x7fff), UINT64_C(1) << 63);
+        put(x, 0, sb ? x87_ext((uint16_t)(sa << 15), 0) : x87_ext((uint16_t)(sa << 15 | 0x7fff), UINT64_C(1) << 63));
         return;
     }
     if (ka == K_ZERO || ka == K_INF) return;
@@ -690,25 +822,25 @@ static void fscale(X87 *x) {
     if ((e & SW_OE) && kind(r) == K_INF) up = 1; // out of range even adjusted
     set_c1(x, up);
     raise(x, e);
-    x->st[0] = r;
+    put(x, 0, r);
 }
 
 // FXTRACT: ST(0) becomes its exponent, and its significand is pushed.
 static void fxtract(X87 *x) {
     if (empty(x, 0)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_valid(x, 0);
         push(x, indefinite()); // whether or not ST(7) is empty
         return;
     }
     if (!empty(x, 7)) {
         if (stack_fault(x, 1)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         push(x, indefinite());
         return;
     }
-    extFloat80_t a = x->st[0], exp, sig;
+    extFloat80_t a = get(x, 0), exp, sig;
     Kind k = kind(a);
     set_c1(x, 0);
     switch (k) {
@@ -744,7 +876,7 @@ static void fxtract(X87 *x) {
         break;
     }
     }
-    x->st[0] = exp;
+    put(x, 0, exp);
     push(x, sig);
 }
 
@@ -755,11 +887,11 @@ static void fprem(X87 *x, int ieee) {
     x->fsw &= (uint16_t)~SW_C2;
     if (empty(x, 0) || empty(x, 1)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_valid(x, 0);
         return;
     }
-    extFloat80_t a = x->st[0], b = x->st[1], r;
+    extFloat80_t a = get(x, 0), b = get(x, 1), r;
     set_c1(x, 0);
     {
         // An infinite dividend or a zero divisor is invalid before an operand is denormal.
@@ -767,7 +899,7 @@ static void fprem(X87 *x, int ieee) {
         if (ka == K_INF || kb == K_ZERO) {
             if (is_nan(ka) || is_nan(kb) || ka == K_UNSUPPORTED || kb == K_UNSUPPORTED) goto checks;
             if (raise(x, SW_IE)) return;
-            x->st[0] = indefinite();
+            put(x, 0, indefinite());
             return;
         }
     }
@@ -775,7 +907,7 @@ checks:;
     int c = check_operands(x, a, b, &r);
     if (c < 0) return;
     if (c > 0) {
-        x->st[0] = r;
+        put(x, 0, r);
         return;
     }
     a = canonical(a), b = canonical(b);
@@ -784,19 +916,19 @@ checks:;
         x87_sf_begin(softfloat_round_near_even, 80);
         struct uint128 n = softfloat_propagateNaNExtF80UI(a.signExp, a.signif, b.signExp, b.signif);
         if (softfloat_exceptionFlags & softfloat_flag_invalid && raise(x, SW_IE)) return;
-        x->st[0] = x87_ext((uint16_t)n.v64, n.v0);
+        put(x, 0, x87_ext((uint16_t)n.v64, n.v0));
         set_c1(x, 0);
         return;
     }
     if (ka == K_INF || kb == K_ZERO) {
         if (raise(x, SW_IE)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_c1(x, 0);
         return;
     }
     if (ka == K_ZERO || kb == K_INF) { // the remainder is ST(0), canonical
         set_cc(x, 0);
-        x->st[0] = a;
+        put(x, 0, a);
         return;
     }
     int32_t ea = (int32_t)(a.signExp & 0x7fff), eb = (int32_t)(b.signExp & 0x7fff);
@@ -857,18 +989,18 @@ checks:;
     if (!(cc & SW_C2)) cc = (q & 1 ? SW_C1 : 0) | (q & 2 ? SW_C3 : 0) | (q & 4 ? SW_C0 : 0);
     set_cc(x, cc);
     if (rem == 0) {
-        x->st[0] = x87_ext((uint16_t)(sign_of(x->st[0]) << 15), 0);
+        put(x, 0, x87_ext((uint16_t)(sign_of(get(x, 0)) << 15), 0));
         return;
     }
     x87_sf_begin(rounding(x), 80);
     r = softfloat_normRoundPackToExtF80((bool)sign, rexp, rem, 0, 80);
     raise(x, sf_exceptions());
-    x->st[0] = r;
+    put(x, 0, r);
 }
 
 // FXAM: the class of ST(0) in C3, C2, C0, its sign in C1.
 static void fxam(X87 *x) {
-    extFloat80_t a = x->st[0];
+    extFloat80_t a = get(x, 0);
     unsigned cc = sign_of(a) ? SW_C1 : 0;
     if (empty(x, 0)) cc |= SW_C3 | SW_C0;
     else
@@ -939,18 +1071,18 @@ static void trig(X87 *x, int which) {
     int pushes = which >= 2;
     if (empty(x, 0)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_valid(x, 0);
         if (pushes && empty(x, 7)) push(x, indefinite());
         return;
     }
     if (pushes && !empty(x, 7)) {
         if (stack_fault(x, 1)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         push(x, indefinite());
         return;
     }
-    extFloat80_t a = x->st[0], r;
+    extFloat80_t a = get(x, 0), r;
     set_c1(x, 0);
     int s = nan_operand(x, a, &r);
     if (s < 0) return;
@@ -961,7 +1093,7 @@ static void trig(X87 *x, int which) {
         s = 1;
     }
     if (s) {
-        x->st[0] = r;
+        put(x, 0, r);
         if (pushes) push(x, r);
         return;
     }
@@ -987,17 +1119,17 @@ static void trig(X87 *x, int which) {
         unsigned e = sf_exceptions();
         raise(x, which == 1 ? e & ~(unsigned)SW_UE : e);
         switch (which) {
-        case 0: x->st[0] = a; break;
-        case 1: x->st[0] = one; break;
-        case 2: x->st[0] = a, push(x, one); break;
-        default: x->st[0] = a, push(x, x87_ext(0x3fff, UINT64_C(1) << 63)); break;
+        case 0: put(x, 0, a); break;
+        case 1: put(x, 0, one); break;
+        case 2: put(x, 0, a), push(x, one); break;
+        default: put(x, 0, a), push(x, x87_ext(0x3fff, UINT64_C(1) << 63)); break;
         }
         return;
     }
     if (which == 3) {
         r = x87_math_tan(a, rc);
         transcendental_flags(x);
-        x->st[0] = r;
+        put(x, 0, r);
         push(x, x87_ext(0x3fff, UINT64_C(1) << 63));
         return;
     }
@@ -1005,9 +1137,9 @@ static void trig(X87 *x, int which) {
     x87_math_sincos(a, rc, &sn, &cs);
     transcendental_flags(x);
     switch (which) {
-    case 0: x->st[0] = sn; break;
-    case 1: x->st[0] = cs; break;
-    default: x->st[0] = sn, push(x, cs); break;
+    case 0: put(x, 0, sn); break;
+    case 1: put(x, 0, cs); break;
+    default: put(x, 0, sn), push(x, cs); break;
     }
 }
 
@@ -1017,7 +1149,7 @@ static void f2xm1(X87 *x) {
     int u = unary_operand(x, &a);
     if (u < 0) return;
     if (u > 0) {
-        x->st[0] = a;
+        put(x, 0, a);
         set_valid(x, 0);
         return;
     }
@@ -1047,19 +1179,19 @@ static void f2xm1(X87 *x) {
             }
         }
     }
-    x->st[0] = r;
+    put(x, 0, r);
 }
 
 // FPATAN, FYL2X, FYL2XP1: ST(1) = f(ST(1), ST(0)), then a pop.
 static void binary_math(X87 *x, int which) {
     if (empty(x, 0) || empty(x, 1)) {
         if (stack_fault(x, 0)) return;
-        x->st[1] = indefinite();
+        put(x, 1, indefinite());
         set_valid(x, 1);
         pop(x);
         return;
     }
-    extFloat80_t a = x->st[0], b = x->st[1], r;
+    extFloat80_t a = get(x, 0), b = get(x, 1), r;
     set_c1(x, 0);
     int s = two_nan_operands(x, b, a, &r);
     if (s < 0) return;
@@ -1160,7 +1292,7 @@ static void binary_math(X87 *x, int which) {
             }
         }
     }
-    x->st[1] = r;
+    put(x, 1, r);
     pop(x);
 }
 
@@ -1172,7 +1304,7 @@ static uint16_t full_tag(const X87 *x) {
     for (unsigned p = 0; p < 8; ++p) {
         unsigned tag = 3;
         if (x->ftw >> p & 1) {
-            extFloat80_t v = x->st[(p - x->top) & 7];
+            extFloat80_t v = rd80(image_register(x, p));
             switch (kind(v)) {
             case K_NORMAL: tag = 0; break;
             case K_ZERO: tag = 1; break;
@@ -1221,7 +1353,7 @@ static unsigned store_env(const X87 *x, unsigned char *p, int o16, const X86CpuS
 static unsigned load_env(X87 *x, const unsigned char *p, int o16) {
     uint16_t fcw = rd16(p), fsw = rd16(p + (o16 ? 2 : 4)), tw = rd16(p + (o16 ? 4 : 8));
     x->fcw = (uint16_t)((fcw & CW_KEPT) | CW_RESERVED_ONE);
-    set_top(x, (fsw >> 11) & 7);
+    x->top = (fsw >> 11) & 7;
     x->fsw = fsw & (uint16_t)~(SW_TOP | SW_ES | SW_B);
     x->ftw = 0;
     for (unsigned p8 = 0; p8 < 8; ++p8)
@@ -1241,7 +1373,7 @@ static unsigned load_env(X87 *x, const unsigned char *p, int o16) {
 static void finit(X87 *x) {
     x->fcw = 0x37f;
     x->fsw = 0;
-    set_top(x, 0);
+    x->top = 0;
     x->ftw = 0;
     x->fop = 0;
     x->fip = x->fdp = 0;
@@ -1311,24 +1443,24 @@ int x86_x87_waits(unsigned fop, int mem) {
 static void fcmov(X87 *x, unsigned i) {
     if (empty(x, 0) || empty(x, i)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite(); // whatever the condition
+        put(x, 0, indefinite()); // whatever the condition
         set_valid(x, 0);
         return;
     }
-    if (x->value) x->st[0] = x->st[i]; // C1 as it was
+    if (x->value) put(x, 0, get(x, i)); // C1 as it was
 }
 
 static void fxch(X87 *x, unsigned i) {
     if (empty(x, 0) || empty(x, i)) {
         if (stack_fault(x, 0)) return;
-        if (empty(x, 0)) x->st[0] = indefinite(), set_valid(x, 0);
-        if (empty(x, i)) x->st[i] = indefinite(), set_valid(x, i);
+        if (empty(x, 0)) put(x, 0, indefinite()), set_valid(x, 0);
+        if (empty(x, i)) put(x, i, indefinite()), set_valid(x, i);
     } else {
         set_c1(x, 0);
     }
-    extFloat80_t t = x->st[0];
-    x->st[0] = x->st[i];
-    x->st[i] = t;
+    extFloat80_t t = get(x, 0);
+    put(x, 0, get(x, i));
+    put(x, i, t);
 }
 
 // FCOM, FCOMP, FCOMPP, FUCOM*, FICOM*, FTST: C3, C2, C0; then `pops` pops.
@@ -1341,11 +1473,11 @@ static void fcom(X87 *x, extFloat80_t b, int b_empty, int unordered_ok, int pops
         set_c1(x, 0);
         res = -2;
         int stop = 0;
-        if (denormal_b && !is_nan(kind(x->st[0])) && kind(x->st[0]) != K_UNSUPPORTED && raise(x, SW_DE)) {
+        if (denormal_b && !is_nan(kind(get(x, 0))) && kind(get(x, 0)) != K_UNSUPPORTED && raise(x, SW_DE)) {
             stop = 1; // the condition codes still say what the comparison would have
-            res = compare(canonical(x->st[0]), b);
+            res = compare(canonical(get(x, 0)), b);
         } else {
-            stop = compare_checked(x, x->st[0], b, unordered_ok, &res);
+            stop = compare_checked(x, get(x, 0), b, unordered_ok, &res);
         }
         if (res != -2) set_cc(x, compare_cc(res));
         if (stop) return;
@@ -1362,7 +1494,7 @@ static uint64_t fcomi(X87 *x, unsigned i, int unordered_ok, int do_pop, uint64_t
         if (stack_fault(x, 0)) return out;
     } else { // C1 as it was; the flags even when an exception stops the instruction
         res = -2;
-        int stop = compare_checked(x, x->st[0], x->st[i], unordered_ok, &res);
+        int stop = compare_checked(x, get(x, 0), get(x, i), unordered_ok, &res);
         if (res != -2) out = compare_flags(res);
         if (stop) return out;
     }
@@ -1373,9 +1505,9 @@ static uint64_t fcomi(X87 *x, unsigned i, int unordered_ok, int do_pop, uint64_t
 static void arith_st(X87 *x, ArithOp op, unsigned i, int to_sti, int do_pop) {
     if (empty(x, 0) || empty(x, i)) {
         if (stack_fault(x, 0)) return;
-        x->st[to_sti ? i : 0] = indefinite();
+        put(x, to_sti ? i : 0, indefinite());
         set_valid(x, to_sti ? i : 0);
-    } else if (arith(x, op, x->st[0], x->st[i], &x->st[to_sti ? i : 0])) {
+    } else if (arith(x, op, get(x, 0), get(x, i), to_sti ? i : 0)) {
         return;
     }
     if (do_pop) pop(x);
@@ -1390,18 +1522,18 @@ static void arith_mem(X87 *x, unsigned op8, ArithOp op) {
     }
     if (empty(x, 0)) {
         if (stack_fault(x, 0)) return;
-        x->st[0] = indefinite();
+        put(x, 0, indefinite());
         set_valid(x, 0);
         return;
     }
     if (denormal) {
-        Kind ka = kind(x->st[0]);
-        if (!is_nan(ka) && ka != K_UNSUPPORTED && kind(b) != K_SNAN && !by_zero(op, x->st[0], b)) {
+        Kind ka = kind(get(x, 0));
+        if (!is_nan(ka) && ka != K_UNSUPPORTED && kind(b) != K_SNAN && !by_zero(op, get(x, 0), b)) {
             set_c1(x, 0);
             if (raise(x, SW_DE)) return;
         }
     }
-    arith(x, op, x->st[0], b, &x->st[0]);
+    arith(x, op, get(x, 0), b, 0);
 }
 
 static void run(X87 *x, unsigned a, X86CpuState *s) {
@@ -1409,7 +1541,8 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
     int mem = (a & X86_X87_MEM) != 0, o16 = (a & X86_X87_O16) != 0;
     if (a & X86_X87_FXSAVE) {
         if (reg == 0) { // FXSAVE: the state as it is, in the image's layout
-            save(x, x->out);
+            save_control(x, x->out);
+            memcpy(x->out + X86_FX_ST, x->image + X86_FX_ST, 128);
             memcpy(x->out + 24, s->fx + 24, 8); // MXCSR
             wr32(x->out + FX_MXCSR_MASK, MXCSR_MASK);
             memcpy(x->out + X86_FX_XMM, s->fx + X86_FX_XMM, 256);
@@ -1424,7 +1557,6 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             // vol. 5, FXSAVE; measured on Zen 4c, CPUID's XSaveErPtr notwithstanding.
             if (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(rd16(x->out + FX_FSW) & SW_ES))
                 memset(x->out + FX_FOP, 0, X86_FX_MXCSR - FX_FOP); // FOP, FIP (FCS), FDP (FDS)
-            x->out_bytes = 464;
             x->store = 1;
         } else { // FXRSTOR
             unsigned char image[512];
@@ -1437,7 +1569,9 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             // FOP, FIP and FDP whatever the image's ES, on AMD's too: measured on Zen 4c, FXRSTOR64
             // of an image with ES clear and a following FXSAVE64 show 0, a following FNSTENV the
             // image's (refactor/37-ir.md, 11.6). Only AMD's FXSAVE hides them.
-            load(x, image);
+            memcpy(s->fx, image, X86_FX_MXCSR);
+            memcpy(s->fx + X86_FX_ST, image + X86_FX_ST, 128);
+            load(x, s->fx);
             x->fx_restore = 1;
         }
         return;
@@ -1457,7 +1591,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             case 4: load_env(x, x->in, o16); return;
             case 5: x->fcw = (uint16_t)((x->value & CW_KEPT) | CW_RESERVED_ONE); return;
             case 6:
-                x->out_bytes = store_env(x, x->out, o16, s);
+                store_env(x, x->out, o16, s);
                 x->store = 1;
                 x->fcw |= SW_FLAGS; // every exception masked after
                 return;
@@ -1475,9 +1609,8 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                     wr80(x->out, indefinite());
                 } else {
                     set_c1(x, 0);
-                    wr80(x->out, x->st[0]);
+                    wr80(x->out, get(x, 0));
                 }
-                x->out_bytes = 10;
                 x->store = 1;
                 pop(x);
                 return;
@@ -1495,13 +1628,12 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             case 2: case 3: store_value(x, 1, reg == 3); return;
             case 4: { // FRSTOR
                 unsigned at = load_env(x, x->in, o16);
-                for (unsigned k = 0; k < 8; ++k) x->st[k] = rd80(x->in + at + 10 * k);
+                for (unsigned k = 0; k < 8; ++k) put(x, k, rd80(x->in + at + 10 * k));
                 return;
             }
             case 6: { // FNSAVE, then FNINIT
                 unsigned at = store_env(x, x->out, o16, s);
-                for (unsigned k = 0; k < 8; ++k) wr80(x->out + at + 10 * k, x->st[k]);
-                x->out_bytes = at + 80;
+                for (unsigned k = 0; k < 8; ++k) wr80(x->out + at + 10 * k, get(x, k));
                 x->store = 1;
                 finit(x);
                 return;
@@ -1522,7 +1654,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
     }
     switch (op) {
     case 0: // ST(0) op= ST(i)
-        if (reg == OP_COM || reg == OP_COMP) fcom(x, x->st[i], empty(x, i), 0, reg == OP_COMP, 0);
+        if (reg == OP_COM || reg == OP_COMP) fcom(x, get(x, i), empty(x, i), 0, reg == OP_COMP, 0);
         else arith_st(x, (ArithOp)reg, i, 0, 0);
         return;
     case 1:
@@ -1532,7 +1664,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                 push(x, indefinite());
                 return;
             }
-            push_checked(x, x->st[i], NULL, NULL);
+            push_checked(x, get(x, i), NULL, NULL);
             return;
         }
         if (reg == 1) {
@@ -1554,13 +1686,13 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             int u = unary_operand(x, &v);
             if (u < 0) return;
             if (u > 0) {
-                x->st[0] = v;
+                put(x, 0, v);
                 set_valid(x, 0);
                 return;
             }
             set_c1(x, 0);
             v.signExp = modrm == 0xe0 ? v.signExp ^ 0x8000 : v.signExp & 0x7fff;
-            x->st[0] = v;
+            put(x, 0, v);
             return;
         }
         case 0xe4: fcom(x, x87_ext(0, 0), 0, 0, 0, 0); return; // FTST
@@ -1574,8 +1706,8 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
         case 0xf3: binary_math(x, 0); return;
         case 0xf4: fxtract(x); return;
         case 0xf5: fprem(x, 1); return;
-        case 0xf6: set_top(x, x->top - 1), set_c1(x, 0); return;
-        case 0xf7: set_top(x, x->top + 1), set_c1(x, 0); return;
+        case 0xf6: x->top = (x->top - 1) & 7, set_c1(x, 0); return;
+        case 0xf7: x->top = (x->top + 1) & 7, set_c1(x, 0); return;
         case 0xf8: fprem(x, 0); return;
         case 0xf9: binary_math(x, 2); return;
         case 0xfa: sqrt_or_round(x, 0); return;
@@ -1587,7 +1719,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
         default: return;
         }
     case 2: // FCMOVB, FCMOVE, FCMOVBE, FCMOVU; FUCOMPP
-        if (modrm == 0xe9) fcom(x, x->st[1], empty(x, 1), 1, 2, 0);
+        if (modrm == 0xe9) fcom(x, get(x, 1), empty(x, 1), 1, 2, 0);
         else fcmov(x, i);
         return;
     case 3:
@@ -1606,7 +1738,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
         if (reg == 5 || reg == 6) x->ret = fcomi(x, i, reg == 5, 0, x->value);
         return; // FENI, FDISI, FSETPM: nothing
     case 4: // ST(i) op= ST(0)
-        if (reg == OP_COM || reg == OP_COMP) fcom(x, x->st[i], empty(x, i), 0, reg == OP_COMP, 0);
+        if (reg == OP_COM || reg == OP_COMP) fcom(x, get(x, i), empty(x, i), 0, reg == OP_COMP, 0);
         else arith_st(x, (ArithOp)reg, i, 1, 0);
         return;
     case 5:
@@ -1614,13 +1746,13 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
         case 0: set_empty(x, i), set_c1(x, 0); return; // FFREE
         case 1: fxch(x, i); return;
         case 2: case 3: goto fstp;
-        case 4: case 5: fcom(x, x->st[i], empty(x, i), 1, reg == 5, 0); return;
+        case 4: case 5: fcom(x, get(x, i), empty(x, i), 1, reg == 5, 0); return;
         default: return;
         }
     case 6:
         if (reg == OP_COM || reg == OP_COMP) { // FCOMP5, an alias; FCOMPP
-            if (reg == OP_COMP) fcom(x, x->st[1], empty(x, 1), 0, 2, 0);
-            else fcom(x, x->st[i], empty(x, i), 0, 1, 0);
+            if (reg == OP_COMP) fcom(x, get(x, 1), empty(x, 1), 0, 2, 0);
+            else fcom(x, get(x, i), empty(x, i), 0, 1, 0);
         } else {
             arith_st(x, (ArithOp)reg, i, 1, 1);
         }
@@ -1639,11 +1771,11 @@ fstp: // FST ST(i) (DD D0+i), FSTP ST(i) and its aliases
         int do_pop = !(op == 5 && reg == 2);
         if (empty(x, 0)) {
             if (stack_fault(x, 0)) return;
-            x->st[i] = indefinite();
+            put(x, i, indefinite());
             set_valid(x, i);
         } else {
             set_c1(x, 0);
-            x->st[i] = x->st[0];
+            put(x, i, get(x, 0));
             set_valid(x, i);
         }
         if (do_pop) pop(x);
@@ -1652,10 +1784,11 @@ fstp: // FST ST(i) (DD D0+i), FSTP ST(i) and its aliases
 
 static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, int commit) {
     X86CpuState *s = state;
-    X87 x;
-    memset(&x, 0, sizeof x);
+    X87 x; // load gives it the registers; the rest is here
     load(&x, s->fx);
-    x.in = s->scratch;
+    x.raised = 0;
+    x.out = s->scratch, x.in = s->scratch;
+    x.store = 0, x.ret = 0, x.fx_restore = 0;
     x.value = value;
     uint16_t fcw_before = x.fcw;
     // An unmasked overflow or underflow delivers the result with its exponent adjusted by 24576.
@@ -1672,19 +1805,16 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
         (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(a & X86_X87_FXSAVE) && !x86_x87_is_control(fop, mem)))
         note_operand(&x, fop, mem, addr);
     x.fsw |= (uint16_t)x.raised;
-    if (!commit) {
-        memcpy(s->scratch, x.out, x.out_bytes);
-        return (uint64_t)x.store;
-    }
+    if (!commit) return (uint64_t)x.store;
     if (x.fx_restore) {
         uint32_t mxcsr = rd32(x.in + 24);
-        save(&x, s->fx);
+        save(&x);
         wr32(s->fx + 24, mxcsr);
         wr32(s->fx + FX_MXCSR_MASK, MXCSR_MASK);
         memcpy(s->fx + X86_FX_XMM, x.in + X86_FX_XMM, 16 * x86_cpu_vector_registers(s));
         return 0;
     }
-    save(&x, s->fx);
+    save(&x);
     return x.ret;
 }
 
