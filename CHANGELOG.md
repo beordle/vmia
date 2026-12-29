@@ -409,6 +409,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A multithreaded program that uses Syscall User Dispatch, as Windows programs under Wine 11 do, no longer
+  ends with a segmentation fault at random when another of its threads maps or unmaps memory. A selector
+  byte that is neither ALLOW nor BLOCK now ends the program with SIGSYS, as on Linux, and `prctl` takes and
+  refuses the same ranges and selector addresses as Linux.
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
   Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).

@@ -3,9 +3,13 @@
 // both natively and under the worker and expects 0 from each. x86-64 only (SUD is where Wine's PE
 // ntdll reaches its dispatcher; 57-windows.md).
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdio.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -63,6 +67,20 @@ static void check(const char *name, int ok) {
     if (!ok) { fprintf(stderr, "FAIL %s\n", name); ++fails; }
 }
 
+// Maps and unmaps memory all over the address space while another thread's calls read their selector.
+static atomic_int churning;
+static void *churn(void *arg) {
+    (void)arg;
+    while (atomic_load(&churning)) {
+        void *map[16];
+        for (int i = 0; i < 16; ++i) // alternating protections: neighbours do not merge into one mapping
+            map[i] = mmap(NULL, 4096, i & 1 ? PROT_READ : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (int i = 0; i < 16; ++i)
+            if (map[i] != MAP_FAILED) munmap(map[i], 4096);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     unsigned long lo = (unsigned long)sud_in_range;
     unsigned long len = (unsigned long)((char *)sud_in_range_end - (char *)sud_in_range);
@@ -104,6 +122,37 @@ int main(int argc, char **argv) {
     long pid2 = sud_in_range();
     check("in-range-runs", got == 0 && pid2 > 0);
 
+    // The selector is read at every call, whatever the process's other threads do to the address space
+    // meanwhile: it stays mapped here, so no call may find it gone (which ends the process with SIGSEGV).
+    selector = FILTER_ALLOW; got = 0;
+    pthread_t churners[2];
+    int started = 0;
+    atomic_store(&churning, 1);
+    while (started < 2 && pthread_create(&churners[started], NULL, churn, NULL) == 0) ++started;
+    check("churn-threads", started == 2);
+    long wrong = 0;
+    for (int i = 0; i < 100000; ++i) wrong += raw_getpid() != pid;
+    atomic_store(&churning, 0);
+    for (int i = 0; i < started; ++i) pthread_join(churners[i], NULL);
+    check("selector-while-mapping", got == 0 && wrong == 0);
+
+    // A selector that is really gone ends the process with SIGSEGV at the next call; one that holds
+    // neither ALLOW nor BLOCK ends it with SIGSYS, whatever its handler (on_sigsys is not asked).
+    for (int gone = 0; gone < 2; ++gone) {
+        pid_t bad = fork();
+        if (bad == 0) {
+            volatile char *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (own == MAP_FAILED || prctl(PR_SET_SYSCALL_USER_DISPATCH, SUD_ON, lo, len, own) != 0) _exit(44);
+            if (gone) munmap((void *)own, 4096);
+            else *own = 5;
+            raw_getpid();
+            _exit(45);
+        }
+        int bst = 0;
+        waitpid(bad, &bst, 0);
+        check(gone ? "selector-unmapped" : "selector-invalid", WIFSIGNALED(bst) && WTERMSIG(bst) == (gone ? SIGSEGV : SIGSYS));
+    }
+
     // Fork resets dispatch to off in the child (kernel's syscall-user-dispatch contract): with it
     // still armed, a child's out-of-range syscall runs even with the selector blocking.
     selector = FILTER_ALLOW;
@@ -113,6 +162,24 @@ int main(int argc, char **argv) {
         raw_getpid();
         _exit(got ? 1 : 0); // 1 = still armed in the child (blocked), 0 = reset
     }
+    // What arming takes: an address that is not mapped (found out later, as above) but not one the
+    // process cannot have; a range from 0 of any length, but no empty or wrapping one elsewhere.
+    pid_t args = fork();
+    if (args == 0) {
+        void *hole = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        munmap(hole, 4096);
+        int bad = 0;
+        bad |= prctl(PR_SET_SYSCALL_USER_DISPATCH, SUD_ON, 0, 0, 0xffff800000000000ul) != -1 || errno != EFAULT ? 1 : 0;
+        bad |= prctl(PR_SET_SYSCALL_USER_DISPATCH, SUD_ON, lo, 0, &selector) != -1 || errno != EINVAL ? 2 : 0;
+        bad |= prctl(PR_SET_SYSCALL_USER_DISPATCH, SUD_ON, ~0ul - 9, 10, &selector) != -1 || errno != EINVAL ? 4 : 0;
+        if (bad) _exit(bad);
+        prctl(PR_SET_SYSCALL_USER_DISPATCH, SUD_ON, 0, ~0ul, hole); // exempts every address: calls go on
+        _exit(raw_getpid() > 0 ? 0 : 8);
+    }
+    int ast = 0;
+    waitpid(args, &ast, 0);
+    check("arguments", WIFEXITED(ast) && WEXITSTATUS(ast) == 0);
+
     int wst = 0;
     waitpid(kid, &wst, 0);
     check("fork-resets-sud", WIFEXITED(wst) && WEXITSTATUS(wst) == 0);

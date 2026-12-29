@@ -47,13 +47,14 @@ Wine 在它上面跑得和在真实 Linux 内核上一样，再对少数跨 Linu
 
 - `op = PR_SYS_DISPATCH_OFF(0)`：关闭。此时 `offset`、`length`、`selector` 必须为 0，否则 `EINVAL`。
 - `op = PR_SYS_DISPATCH_ON(1)`：开启。`[offset, offset+length)` 是**豁免区**（区内的 `syscall` 永远
-  放行，一般是 dispatcher 自己的代码）；`offset+length` 不得回绕（`EINVAL`）。`selector` 若非 0，须是
-  guest 内存里可读的一个字节，否则 `EFAULT`。
+  放行，一般是 dispatcher 自己的代码）；`offset` 非 0 时区间不得为空或回绕（`EINVAL`）。`selector` 若非 0，
+  须是用户地址，否则 `EFAULT`；这里不查它是否映射着（Linux 只做 `access_ok`），没映射要到下一次调用才
+  以 SIGSEGV 结束进程。
 - 开启后，每个 `syscall`：
   - 指令指针（syscall 返回地址）落在豁免区内 → 放行。精确判定是无符号式 `ip - offset < length`
     （`ip < offset` 回绕成大数而不命中；`length == 0` 不豁免任何指令）。
   - 否则看 selector：为 0（无 selector）→ 一律拦截；读到 `SYSCALL_DISPATCH_FILTER_ALLOW(0)` → 放行；
-    读到 `SYSCALL_DISPATCH_FILTER_BLOCK(1)` → 拦截；读到别的值或读不出来 → `SIGSEGV`（强制、致命）。
+    读到 `SYSCALL_DISPATCH_FILTER_BLOCK(1)` → 拦截；读到别的值 → `SIGSYS`，读不出来 → `SIGSEGV`（都是强制、致命，不问处理函数）。
   - 拦截 = 不执行该系统调用，投递 `SIGSYS`，`si_code = SYS_USER_DISPATCH(2)`、`si_syscall = 调用号`、
     `si_arch`、`si_call_addr = ip`；结果寄存器回滚到 syscall 指令处的值（x86-64 是调用号，AArch64 是
     第一个参数），和处理器看到的上下文一致。
@@ -74,6 +75,10 @@ Wine 在它上面跑得和在真实 Linux 内核上一样，再对少数跨 Linu
   `kernel_observe_refresh`（`observe.c`）按 `sud_on` 置位；`setter` 改状态后 `kernel_observe_mark`
   触发重算。检查点在 `core/syscall.c` 的 `run_observed` 里、**seccomp 之前**（原生内核也在系统调用入口
   里先做 SUD 再做过滤器）。
+- 检查在调用取锁**之前**跑，所以它读 selector 时自己持 `KSYS_LOCK_MM_READ`（`read_selector`）：地址是在
+  区域表里查的，另一个线程的 mmap/munmap 会移动表项。最初的版本没持锁，偶尔查不到一直映射着的 selector，
+  按"selector 没了"以 SIGSEGV 结束进程；Wine 11 的多线程程序因此随机消失。selector 真的没了
+  （SIGSEGV）或值非法（SIGSYS）时，升到 `KSYS_LOCK_SIGNAL` 再结束进程，与 seccomp 的致命分支一样。
 - 拦截时复用 seccomp 的 SIGSYS 投递槽（`task->seccomp_trap` + `kernel_observe_exit(KERNEL_EXIT_STATE)`，
   `kernel_syscall_exit` 在调用返回时抬起信号）：一次调用里 SUD 和 seccomp 只会有一个命中（被 SUD 拦下的
   调用根本到不了 seccomp），所以共用一个槽不冲突，只是 `si_code` 不同。
@@ -85,7 +90,10 @@ Wine 在它上面跑得和在真实 Linux 内核上一样，再对少数跨 Linu
 触发 `SIGSYS`（`si_code==SYS_USER_DISPATCH`、`si_syscall==__NR_getpid`、`si_call_addr!=0`）；区内（一段
 定长 asm 桩）即使 selector=BLOCK 也照跑；fork 子进程不继承武装（`fork-resets-sud`）；子进程重新武装后
 `execve` 回本程序、新映像里武装状态已清（`exec-resets-sud`，靠"若未清则新映像首个越界调用被 SIGSYS 打死"
-判别，已用临时去掉 exec 复位的 worker 反证过非空转）；关闭后区外照跑。x86-64。
+判别，已用临时去掉 exec 复位的 worker 反证过非空转）；两个线程不停 mmap/munmap 时 selector 始终读得到
+（`selector-while-mapping`，不持锁的 worker 上会 SIGSEGV）；selector 被 munmap 时进程以 SIGSEGV
+结束、值非法时以 SIGSYS 结束（`selector-unmapped`、`selector-invalid`）；`prctl` 参数的边界
+（`arguments`：未映射的 selector 可以武装，内核地址是 EFAULT，非零起点的空区间或回绕是 EINVAL）；关闭后区外照跑。x86-64。
 
 ## 3. Wine 12：带 `0x67` 的 FS/GS 操作数（TEB 在 4 GiB 之上）
 
@@ -159,6 +167,8 @@ macOS 的分块窗口和 Windows 的槽、reg 变体只是编译过，这里用 
   Linux worker 这条路上有实际意义，未在 win32 上验证。
 - `si_call_addr` 是否逐位等于原生（返回地址 vs syscall 指令地址）：`sud.c` 只断言非 0 和行为正确，没有
   断言精确地址；seccomp 的 `si_call_addr` 用同一个 `program_counter`，两者应当一致，但未逐位对照。
+- Linux 6.18 新加的 `PR_SYS_DISPATCH_INCLUSIVE_ON`（mode 2，只拦区间内的调用）没有做，返回 EINVAL，
+  与更早的内核一样。
 - AArch64 的 SUD：实现里 `si_arch` 和回滚寄存器已按 AArch64 分支写了，但 `sud.c` 是 x86-64，AArch64
   没测。
 - 非 x86-64 host（wasm、Windows worker）上的 SUD：没有测。

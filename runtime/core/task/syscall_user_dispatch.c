@@ -5,6 +5,7 @@
 // sud.c checks this against it.
 
 #include "core/task/syscall_user_dispatch.h"
+#include "core/event/kernel_lock.h"
 #include "core/task/observe.h"
 #include "core/task/sys_signal.h"
 #include "abi/guest_abi.h"
@@ -35,12 +36,10 @@ int64_t kernel_syscall_user_dispatch_set(KernelTask *task, uint64_t mode, uint64
         return 0;
     }
     if (mode != PR_SYS_DISPATCH_ON) return -LINUX_EINVAL;
-    if (offset + length < offset) return -LINUX_EINVAL; // the range must not wrap
-    // A selector, when given, has to be a readable byte in the guest's memory; Linux checks it here
-    // so that a bad pointer is EFAULT at the prctl rather than SIGSEGV at the first syscall.
-    if (selector &&
-        guest_memory_prefix(task->process->memory, (GuestAddress){selector}, 1, GUEST_READ) != 1)
-        return -LINUX_EFAULT;
+    if (offset && offset + length <= offset) return -LINUX_EINVAL; // empty, or it wraps
+    // Linux checks only that the selector's address is a user one (access_ok): one that is not mapped
+    // is found out at the first call, which ends the process.
+    if (selector >= task->process->abi->task_size) return -LINUX_EFAULT;
     task->sud_offset = offset;
     task->sud_len = length;
     task->sud_selector = selector;
@@ -59,6 +58,19 @@ void kernel_syscall_user_dispatch_reset(KernelTask *task) {
     kernel_observe_mark(task);
 }
 
+// The selector's byte, or -1 where it cannot be read. The check runs before the call takes its locks
+// (core/syscall.c), so it holds the address space as it is for itself: another thread's mmap or
+// munmap moves the regions the address is looked up in.
+static int read_selector(KernelTask *task) {
+    const GuestMemory *memory = task->process->memory;
+    uint8_t state;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int readable = guest_memory_prefix(memory, (GuestAddress){task->sud_selector}, 1, GUEST_READ) == 1;
+    if (readable) guest_memory_read(memory, task->sud_selector, &state, 1);
+    kernel_lock_release(task);
+    return readable ? state : -1;
+}
+
 int kernel_syscall_user_dispatch_check(KernelTask *task, GuestMachine machine,
                                        const GuestSyscall *call, GuestSyscallResult *result) {
     if (!task->sud_on) return 0;
@@ -69,16 +81,12 @@ int kernel_syscall_user_dispatch_check(KernelTask *task, GuestMachine machine,
     // exact unsigned test the kernel uses: ip < offset wraps and fails, length 0 exempts nothing.
     if ((uint64_t)(ip - task->sud_offset) < task->sud_len) return 0;
     if (task->sud_selector) {
-        uint8_t state;
-        if (guest_memory_prefix(task->process->memory, (GuestAddress){task->sud_selector}, 1, GUEST_READ) != 1) {
-            kernel_signal_fatal(task->process, GUEST_SIGSEGV); // the selector went away
-            *result = (GuestSyscallResult){.value = -LINUX_ENOSYS};
-            return 1;
-        }
-        guest_memory_read(task->process->memory, task->sud_selector, &state, 1);
+        int state = read_selector(task);
         if (state == SYSCALL_DISPATCH_FILTER_ALLOW) return 0;
         if (state != SYSCALL_DISPATCH_FILTER_BLOCK) {
-            kernel_signal_fatal(task->process, GUEST_SIGSEGV); // neither ALLOW nor BLOCK
+            // Unreadable, or neither ALLOW nor BLOCK: the process ends, no handler asked.
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            kernel_signal_fatal(task->process, state < 0 ? GUEST_SIGSEGV : GUEST_SIGSYS);
             *result = (GuestSyscallResult){.value = -LINUX_ENOSYS};
             return 1;
         }
