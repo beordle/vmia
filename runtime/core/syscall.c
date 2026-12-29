@@ -204,12 +204,15 @@ static int64_t execve_guest(KernelTask *task, const uint64_t args[6]) {
 static int64_t arch_prctl_guest(KernelTask *task, const uint64_t args[6]) {
     // do_arch_prctl_common's CPUID codes, the same for every engine: CPUID always executes, as on a
     // CPU without CPUID faulting, which cannot turn it off (ENODEV). The FS and GS bases are the
-    // engine's (HostTask.arch_prctl).
+    // engine's (HostTask.arch_prctl), and the registers the call returns with say so too.
     enum { ARCH_GET_CPUID = 0x1011, ARCH_SET_CPUID = 0x1012 };
     if (args[0] == ARCH_GET_CPUID) return 1;
     if (args[0] == ARCH_SET_CPUID) return args[1] ? 0 : -LINUX_ENODEV;
     const HostTask *tasks = tasks_of(task);
-    return tasks->arch_prctl ? tasks->arch_prctl(task, args[0], args[1]) : -LINUX_ENOSYS;
+    int64_t result = tasks->arch_prctl ? tasks->arch_prctl(task, args[0], args[1]) : -LINUX_ENOSYS;
+    const GuestAbi *abi = task->process->abi;
+    if (!result && task->regs && abi->arch_prctl_done) abi->arch_prctl_done(task->regs, args[0]);
+    return result;
 }
 
 // modify_ldt(func, ptr, bytecount), as Linux's arch/x86/kernel/ldt.c: the table is the host's

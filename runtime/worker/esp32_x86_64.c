@@ -327,9 +327,7 @@ static int safe_point(Esp32Thread *t, const int fault[2], uint64_t address) {
         }
         task->regs = &t->regs;
         if (fault) {
-            t->regs.trapno = t->s.exit_info[3] & 0xffffffffu;
-            t->regs.error = t->s.exit_info[3] >> 32;
-            t->regs.cr2 = fault[0] == SIGSEGV_ || fault[0] == 7 ? address : 0;
+            x86_cpu_trap_context(&t->s, &t->regs);
             kernel_signal_fault(task, fault[0], fault[1], address);
         } else {
             kernel_signal_deliver(task);
@@ -861,7 +859,7 @@ static int thread_fork(void *ctx, KernelTask *parent, KernelInprocessChild *chil
     first->s = from->s;
     first->s.gpr[X86_RAX] = 0;
     if (request->stack) first->s.gpr[X86_RSP] = request->stack;
-    if (request->flags & KERNEL_CLONE_SETTLS) first->s.fs_base = request->tls;
+    if (request->flags & KERNEL_CLONE_SETTLS) x86_cpu_set_base(&first->s, 4, request->tls);
     first->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     return 0;
 }
@@ -922,7 +920,7 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
     child->s = parent->s;
     child->s.gpr[X86_RAX] = 0;
     if (request.stack) child->s.gpr[X86_RSP] = request.stack;
-    if (request.flags & KERNEL_CLONE_SETTLS) child->s.fs_base = request.tls;
+    if (request.flags & KERNEL_CLONE_SETTLS) x86_cpu_set_base(&child->s, 4, request.tls);
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID) child->clear_child_tid = request.child_tid;
     ++self->live_threads;
     kernel_task_link(&child->task);

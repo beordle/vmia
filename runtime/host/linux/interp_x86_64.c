@@ -220,17 +220,13 @@ static void worker_context(InterpThread *it, GuestContext *regs) {
 
 static void engine_context(InterpThread *it, const GuestContext *regs) {
     x86_cpu_state_load(&it->s, regs);
-    it->s.fs_base = it->thread->guest_fs;
+    x86_cpu_thread_tls(&it->s, it->thread->guest_fs);
 }
 
 static void safe_point(InterpThread *it, const KernelGuestFault *fault) {
     GuestContext regs;
     worker_context(it, &regs);
-    if (fault) {
-        regs.trapno = it->s.exit_info[3] & 0xffffffffu;
-        regs.error = it->s.exit_info[3] >> 32;
-        regs.cr2 = fault->signal == SIGSEGV || fault->signal == SIGBUS ? fault->address : 0;
-    }
+    if (fault) x86_cpu_trap_context(&it->s, &regs);
     engine.safe_point(it->thread, &regs, fault);
     engine_context(it, &regs);
 }
@@ -344,7 +340,7 @@ static void interp_start(LinuxGuestThread *thread, const LinuxProgram *program, 
     x86_cpu_state_init(&it->s, &engine.env);
     it->s.rip = program->entry;
     it->s.gpr[X86_RSP] = program->sp;
-    it->s.fs_base = thread->guest_fs;
+    x86_cpu_thread_tls(&it->s, thread->guest_fs);
     if (regs) worker_context(it, regs);
 }
 
@@ -356,7 +352,7 @@ static int copy_thread(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
     it->s = of(parent)->s;
     it->s.gpr[X86_RAX] = 0;
     if (stack) it->s.gpr[X86_RSP] = stack;
-    it->s.fs_base = child->guest_fs;
+    x86_cpu_thread_tls(&it->s, child->guest_fs);
     it->thread = child;
     it->space = space;
     child->engine_state = it;
@@ -463,8 +459,8 @@ static void interp_interrupted(LinuxGuestThread *thread, void *context) {
 static int64_t interp_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
     InterpThread *it = of(thread);
     switch (code) {
-    case ARCH_SET_FS: it->s.fs_base = thread->guest_fs = argument; return 0;
-    case ARCH_SET_GS: it->s.gs_base = argument; return 0;
+    case ARCH_SET_FS: x86_cpu_set_base(&it->s, 4, thread->guest_fs = argument); return 0;
+    case ARCH_SET_GS: x86_cpu_set_base(&it->s, 5, argument); return 0;
     case ARCH_GET_FS: case ARCH_GET_GS: {
         uint64_t value = code == ARCH_GET_FS ? it->s.fs_base : it->s.gs_base;
         return guest_copy_out(&it->space->space->memory, argument, &value, sizeof value) ? -LINUX_EFAULT : 0;

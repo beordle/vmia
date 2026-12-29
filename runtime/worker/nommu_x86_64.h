@@ -6,6 +6,7 @@
 
 #include "abi/cpu_model.h"
 #include "abi/guest_abi.h"
+#include "abi/x86_64/user_desc.h"
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
@@ -22,11 +23,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
-enum {
-    NOMMU_X86_USER_CS = 0x33,
-    NOMMU_X86_USER_SS = 0x2b,
-};
 
 static inline size_t nommu_x86_read_code(const GuestMemory *memory, uint64_t pc, unsigned char *out, size_t max) {
     size_t n = guest_memory_prefix(memory, (GuestAddress){pc}, max, GUEST_EXEC);
@@ -72,8 +68,7 @@ static inline int nommu_x86_memory_write(const GuestMemory *memory, uint64_t add
 // and SSE, X86_CPU_XSAVE_BYTES AVX too where the guest's model has it).
 static inline void nommu_x86_save_regs(const X86CpuState *s, unsigned char *xsave, size_t size, GuestContext *regs) {
     *regs = (GuestContext){.xsave = xsave, .xsave_size = size,
-                           .xsave_features = x86_cpu_xsave_features(s->env ? s->env->cpu : NULL, size),
-                           .cs = NOMMU_X86_USER_CS, .ss = NOMMU_X86_USER_SS};
+                           .xsave_features = x86_cpu_xsave_features(s->env ? s->env->cpu : NULL, size)};
     memset(xsave + 512, 0, 64);
     x86_cpu_state_save(s, regs);
 }
@@ -91,12 +86,28 @@ static inline void nommu_x86_call_from_regs(const X86CpuState *s, GuestContext *
                            .regs = regs};
 }
 
+// INT 0x80 of a 64-bit process, whose one system call here is i386's set_thread_area (Wine's, for
+// the FS of its 32-bit code): what EAX becomes.
+static inline int64_t nommu_x86_compat_syscall(X86CpuState *s, const GuestMemory *memory) {
+    enum { SET_THREAD_AREA = 243 };
+    if ((uint32_t)s->gpr[X86_RAX] != SET_THREAD_AREA) return -LINUX_ENOSYS;
+    X86TlsDescriptor desc;
+    uint32_t address = (uint32_t)s->gpr[X86_RBX];
+    if (guest_copy_in(memory, address, &desc, sizeof desc)) return -LINUX_EFAULT;
+    int allocate = desc.entry == -1;
+    X86ThreadSegments thread = {s->compat_tls, (uint16_t)s->selectors[4], (uint16_t)s->selectors[5], &s->fs_base,
+                                &s->gs_base};
+    int64_t result = x86_user_desc_tls_area(&thread, 1, &desc);
+    if (!result && allocate && guest_copy_out(memory, address, &desc.entry, sizeof desc.entry)) result = -LINUX_EFAULT;
+    return result;
+}
+
 static inline int64_t nommu_x86_arch_prctl(X86CpuState *s, const GuestMemory *memory, uint64_t code,
                                            uint64_t argument) {
     enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004 };
     switch (code) {
-    case ARCH_SET_FS: s->fs_base = argument; return 0;
-    case ARCH_SET_GS: s->gs_base = argument; return 0;
+    case ARCH_SET_FS: x86_cpu_set_base(s, 4, argument); return 0;
+    case ARCH_SET_GS: x86_cpu_set_base(s, 5, argument); return 0;
     case ARCH_GET_FS: case ARCH_GET_GS: {
         uint64_t value = code == ARCH_GET_FS ? s->fs_base : s->gs_base;
         return guest_copy_out(memory, argument, &value, sizeof value) ? -LINUX_EFAULT : 0;

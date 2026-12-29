@@ -919,6 +919,7 @@ int x86_sse_lane(X86CpuState *s, uint32_t desc, unsigned imm, uint8_t a[16], uin
         write = 0;
         ret = crc32c((uint32_t)ld(b + 8, 4), ld(b, 8), imm);
         break;
+    case X86_SSE_MMX_ENTER: write = 0; break; // the helper's, before every MMX operation
     case X86_SSE_LDMXCSR:
         write = 0;
         st(s->fx + X86_FX_MXCSR, ld(b, 4), 4);
@@ -1074,9 +1075,23 @@ int x86_sse_lane(X86CpuState *s, uint32_t desc, unsigned imm, uint8_t a[16], uin
     return write;
 }
 
+// The MMX registers are the x87's physical ones, which the FXSAVE image has from the top of the stack
+// on: every MMX instruction makes physical register 0 the top, and all of them valid.
+static void enter_mmx(unsigned char *fx) {
+    unsigned top = fx[3] >> 3 & 7;
+    if (top) {
+        unsigned char st[128];
+        memcpy(st, fx + X86_FX_ST, sizeof st);
+        for (unsigned i = 0; i < 8; ++i) memcpy(fx + X86_FX_ST + 16 * ((top + i) & 7), st + 16 * i, 16);
+        fx[3] &= (uint8_t)~0x38u;
+    }
+    fx[4] = 0xff;
+}
+
 static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t imm_arg) {
     X86CpuState *s = state;
     int mmx = (desc & X86_SSE_MMX) != 0;
+    if (mmx) enter_mmx(s->fx);
     unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & (mmx ? 7u : X86_SSE_DST_MASK), imm = (unsigned)imm_arg & 0xff;
     uint8_t *d = (uint8_t *)state + (mmx ? X86_SLOT_MM(dst) : X86_SLOT_XMM(dst));
     uint8_t a[16] = {0}, b[16] = {0}, r[16] = {0};
@@ -1095,8 +1110,6 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
             d[8] = 0xff;
             d[9] = 0xff;
             memset(d + 10, 0, 6);
-            s->fx[4] = 0xff;
-            s->fx[3] &= (uint8_t)~0x38u;
         } else {
             memcpy(d, r, 16);
         }

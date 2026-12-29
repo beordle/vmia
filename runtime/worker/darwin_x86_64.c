@@ -295,7 +295,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     }
     child->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&child->state, &parent->state, NULL, args[1]);
-    if (args[0] & KERNEL_CLONE_SETTLS) child->state.fs_base = args[4];
+    if (args[0] & KERNEL_CLONE_SETTLS) x86_shadow_set_base(&child->state, 4, args[4]);
     child->thread.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     pthread_t host;
     int error = darwin_guest_create_host_thread(&host, start_thread, child);
@@ -442,7 +442,7 @@ static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, Gues
         kernel_clone3_decode(&worker.memory, guest_abi_x86_64.task_size, call->args[0], call->args[1], &request);
     thread->clear_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0;
     if (request.stack) guest_abi_x86_64.set_stack_pointer(regs, request.stack);
-    if (request.flags & KERNEL_CLONE_SETTLS) thread->state.fs_base = request.tls;
+    if (request.flags & KERNEL_CLONE_SETTLS) x86_shadow_set_base(&thread->state, 4, request.tls);
     darwin_guest_after_fork_ready();
     (void)darwin_snapshot_gate_start_peer(NULL);
 }

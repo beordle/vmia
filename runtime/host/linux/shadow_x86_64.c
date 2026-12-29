@@ -903,7 +903,7 @@ static void worker_context(GuestContext *regs, LinuxGuestThread *thread, X86Thre
 }
 
 static void engine_context(X86ThreadState *state, LinuxGuestThread *thread, const GuestContext *regs) {
-    state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
+    x86_shadow_thread_tls(state, thread->guest_fs); // arch_prctl(ARCH_SET_FS)
     x86_shadow_load_context(state, regs); // an FS selector the context changes brings its base
     thread->guest_fs = state->fs_base;
 }
@@ -1268,7 +1268,7 @@ static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, 
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
     if (program->machine == GUEST_I386) x86_shadow_thread_ia32(&shadow->state);
     if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
-    shadow->state.fs_base = thread->guest_fs;
+    x86_shadow_thread_tls(&shadow->state, thread->guest_fs);
     shadow->state.task = thread->task;
     if (regs) worker_context(regs, thread, &shadow->state);
 }
@@ -1279,7 +1279,7 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     x86_shadow_thread_clone(&shadow->state, &shadow_of(parent)->state, NULL, stack);
     shadow->thread = child;
     shadow->space = shadow_of(parent)->space;
-    shadow->state.fs_base = child->guest_fs;
+    x86_shadow_thread_tls(&shadow->state, child->guest_fs);
     shadow->state.task = child->task;
     child->engine_state = &shadow->state;
     return 0;
@@ -1293,7 +1293,7 @@ static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
     x86_shadow_thread_fork(&shadow->state, &shadow_of(parent)->state, space->shadow, stack);
     shadow->thread = child;
     shadow->space = space;
-    shadow->state.fs_base = child->guest_fs;
+    x86_shadow_thread_tls(&shadow->state, child->guest_fs);
     shadow->state.task = child->task;
     child->engine_state = &shadow->state;
     return 0;
@@ -1379,7 +1379,7 @@ static void shadow_interrupted(LinuxGuestThread *thread, void *context) {
 
 static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
     X86ThreadState *state = &shadow_of(thread)->state;
-    state->fs_base = thread->guest_fs;
+    x86_shadow_thread_tls(state, thread->guest_fs);
     int64_t result = x86_shadow_arch_prctl(state, code, argument);
     thread->guest_fs = state->fs_base;
     return result;
@@ -1398,7 +1398,7 @@ static int64_t shadow_modify_ldt(LinuxGuestThread *thread, const LinuxUserDesc *
     X86TlsDescriptor ldt = desc ? (X86TlsDescriptor){.entry = desc->entry, .base = desc->base, .limit = desc->limit,
                                                       .flags = desc->flags}
                                 : (X86TlsDescriptor){0};
-    state->fs_base = thread->guest_fs;
+    x86_shadow_thread_tls(state, thread->guest_fs);
     int64_t result = x86_shadow_modify_ldt(state, desc ? &ldt : NULL, old_mode, bytes, size);
     thread->guest_fs = state->fs_base;
     return result;
@@ -1406,7 +1406,7 @@ static int64_t shadow_modify_ldt(LinuxGuestThread *thread, const LinuxUserDesc *
 
 static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
     X86ThreadState *state = &shadow_of(thread)->state;
-    state->fs_base = thread->guest_fs;
+    x86_shadow_thread_tls(state, thread->guest_fs);
     x86_shadow_thread_bases(state, set, base);
     thread->guest_fs = state->fs_base;
 }

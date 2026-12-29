@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
+  engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
+  section 6.1). Tried with command-line programs and one that plays sound.
 - Sound for ALSA programs, and so for Windows programs under Wine: with `--audio` an instance has a sound
   card (`/dev/snd`, beside the `/dev/dsp` there was). The browser page has one by default (`?audio=off` for
   none) and plays 50 ms behind the guest, more only where that proves too little. A snapshot keeps
@@ -415,6 +418,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- 32-bit Windows programs that start threads under Wine: `arch_prctl(ARCH_SET_FS)`, `ARCH_SET_GS` and a
+  thread's `CLONE_SETTLS` leave the null selector in the register, as on Linux, so a later
+  `set_thread_area` no longer moves the base they set.
 - A multithreaded program that uses Syscall User Dispatch, as Windows programs under Wine 11 do, no longer
   ends with a segmentation fault at random when another of its threads maps or unmaps memory. A selector
   byte that is neither ALLOW nor BLOCK now ends the program with SIGSYS, as on Linux, and `prctl` takes and

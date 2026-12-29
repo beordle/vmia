@@ -89,7 +89,11 @@ typedef struct X86CpuState {
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
     const X86CpuEnv *env;
-    uint64_t gdt_tls[3];
+    // The selectors in ES, CS, SS, DS, FS and GS (the hardware's order), but CS, which `compat` says:
+    // 1 in 32-bit code (0x23), 0 in 64-bit code (0x33). And the thread's TLS entries of the GDT,
+    // which FS's and GS's name (abi/x86_64/user_desc.h).
+    uint32_t selectors[6];
+    uint32_t compat_tls[3][3];
     uint32_t compat;
 } X86CpuState;
 
@@ -119,7 +123,7 @@ enum {
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
-#define X86_SLOT_GDT_TLS(i) ((uint32_t)(offsetof(X86CpuState, gdt_tls) + 8u * (unsigned)(i)))
+#define X86_SLOT_SELECTOR(i) ((uint32_t)(offsetof(X86CpuState, selectors) + 4u * (unsigned)(i)))
 #define X86_SLOT_COMPAT ((uint32_t)offsetof(X86CpuState, compat))
 #define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
 #define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
@@ -138,6 +142,25 @@ enum { X86_SSE_REG_YMMH = 22, X86_SSE_REG_XTMP = 38, X86_SSE_REG_SCRATCH = 39 };
 #define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
 #define X86_SLOT_FIP ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FIP))
 
+// Whether the guest may load `selector` into segment register `index` (X86CpuState.selectors; CS by
+// a far branch): the base it gives the segment, or X86_SEGMENT_REFUSED, for which the instruction
+// raises #GP naming the selector: IR_TRAP_GENERAL with the info X86_TRAP_SELECTOR, whose error code
+// x86_cpu_exit takes from the scratch, where this left it.
+#define X86_SEGMENT_REFUSED (UINT64_C(1) << 63)
+#define X86_TRAP_SELECTOR (UINT64_C(1) << 32)
+uint64_t x86_cpu_segment(X86CpuState *s, unsigned index, uint16_t selector);
+
+// The base of FS (`index` 4) or GS (5) given by itself, as ARCH_SET_FS, ARCH_SET_GS and an x86-64
+// CLONE_SETTLS do: the segment register has the null selector then, so that a TLS descriptor it named
+// before no longer says its base.
+void x86_cpu_set_base(X86CpuState *s, unsigned index, uint64_t base);
+// The FS base a host keeps for the thread beside its state: one that is not the state's was given so.
+void x86_cpu_thread_tls(X86CpuState *s, uint64_t tls);
+
+// How many of the 16 vector registers the guest's code sees now: FXSAVE, XSAVE and what restores
+// their images leave the others, and their places in the image, alone in 32-bit code.
+static inline unsigned x86_cpu_vector_registers(const X86CpuState *s) { return s->compat ? 8 : 16; }
+
 // The layout for the IR (IrGuest).
 extern const IrGuest x86_ir_guest;
 
@@ -155,9 +178,15 @@ enum {
     X86_HELPER_AVX = 9,          // avx.h: permutations across lanes, XRSTOR
     X86_HELPER_AVX_SCRATCH = 10, // avx.h: XSAVE's image, XGETBV, masked stores (writes only the scratch)
     X86_HELPER_VENDOR_AMD = 11,  // whether the guest's CPU is AMD's (x86_cpu_vendor), when the code runs
+    X86_HELPER_SEGMENT = 12,     // what a selector names (x86_cpu_segment)
+    X86_HELPER_BCD = 13,         // DAA, DAS, AAA, AAS, AAM and AAD (bcd.h)
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
+
+// The trap, error code, CR2 (the address of a page fault) and RF of the signal frame for the trap that
+// stopped the state (X86_EXIT_TRAP), into the registers saved from it.
+void x86_cpu_trap_context(const X86CpuState *s, GuestContext *ctx);
 
 // A state as a new thread's would be: registers 0, the x87 and SSE control words at their reset
 // values (FCW 0x37f, MXCSR 0x1f80), RFLAGS 0x202.

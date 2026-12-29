@@ -1,5 +1,6 @@
 // The x86-64 guest's state for the IR tiers (cpu_state.h).
 
+#include "../../abi/x86_64/user_desc.h"
 #include "cpu_state.h"
 #include "x87.h"
 #include "sse.h"
@@ -204,6 +205,7 @@ _Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint3
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     memset(s, 0, sizeof *s);
     s->rflags_rest = X86_FLAGS_FIXED;
+    s->selectors[2] = X86_USER_DS;
     uint32_t mxcsr = 0x1f80, mxcsr_mask = 0xffff;
     x86_x87_init(s->fx);
     memcpy(s->fx + X86_FX_MXCSR, &mxcsr, sizeof mxcsr);
@@ -223,12 +225,12 @@ uint64_t x86_cpu_xsave_features(const GuestCpuModel *cpu, size_t size) {
 int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char *xsave, size_t xsave_size,
                           const X86CpuEnv *env, const GuestAbi *abi, const unsigned char *encoded,
                           size_t encoded_size, uint64_t fs_base, uint64_t gs_base) {
-    enum { USER_CS_ = 0x33, USER_SS_ = 0x2b, ENOTSUP_ = 95, XSTATE_HDR_OFF = 4 + 18 * 8 };
+    enum { ENOTSUP_ = 95, XSTATE_HDR_OFF = 4 + 18 * 8 };
     x86_cpu_state_init(s, env);
     memset(xsave, 0, xsave_size);
     *ctx = (GuestContext){.xsave = xsave, .xsave_size = xsave_size,
                           .xsave_features = x86_cpu_xsave_features(env ? env->cpu : NULL, xsave_size),
-                          .cs = USER_CS_, .ss = USER_SS_};
+                          .cs = X86_USER_CS, .ss = X86_USER_DS};
     int err = abi->context_decode(ctx, encoded, encoded_size);
     if (err == -ENOTSUP_ && encoded_size >= XSTATE_HDR_OFF + 8 + 512) {
         // Host-side components in XSTATE_BV that the guest's model lacks: keep x87 and SSE alone.
@@ -241,10 +243,33 @@ int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char *xsav
         }
     }
     if (err) return err;
+    // The record has no DS and ES; 32-bit code runs with the user data segment in them.
+    if (ctx->cs == X86_USER32_CS) ctx->ds = ctx->es = X86_USER_DS;
     x86_cpu_state_load(s, ctx);
     s->fs_base = fs_base;
     s->gs_base = gs_base;
     return 0;
+}
+
+void x86_cpu_set_base(X86CpuState *s, unsigned index, uint64_t base) {
+    s->selectors[index] = 0;
+    if (index == 4) s->fs_base = base;
+    else s->gs_base = base;
+}
+
+void x86_cpu_thread_tls(X86CpuState *s, uint64_t tls) {
+    if (s->fs_base != tls) x86_cpu_set_base(s, 4, tls);
+}
+
+uint64_t x86_cpu_segment(X86CpuState *s, unsigned index, uint16_t selector) {
+    uint64_t base = 0;
+    int refused = index == 1   ? selector != X86_USER_CS && selector != X86_USER32_CS
+                  : index == 2 ? selector != X86_USER_DS
+                               : x86_user_desc_base((const uint32_t(*)[3])s->compat_tls, selector, &base) != 0;
+    if (!refused) return base;
+    uint32_t error = selector & 0xfffcu;
+    memcpy(s->scratch, &error, sizeof error);
+    return X86_SEGMENT_REFUSED;
 }
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s) {
@@ -283,6 +308,11 @@ void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
 #undef SAVE_GPR
     ctx->rip = s->rip;
     ctx->rflags = x86_cpu_state_rflags(s);
+    ctx->compat_mode = 1;
+    ctx->cs = s->compat ? X86_USER32_CS : X86_USER_CS;
+    ctx->es = (uint16_t)s->selectors[0], ctx->ss = (uint16_t)s->selectors[2], ctx->ds = (uint16_t)s->selectors[3];
+    ctx->fs = (uint16_t)s->selectors[4], ctx->gs = (uint16_t)s->selectors[5];
+    memcpy(ctx->compat_tls, s->compat_tls, sizeof s->compat_tls);
     if (ctx->xsave && ctx->xsave_size >= sizeof s->fx) {
         memcpy(ctx->xsave, s->fx, sizeof s->fx);
         if (ctx->xsave_size >= XSAVE_HEADER + 8) {
@@ -305,7 +335,12 @@ void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx) {
 #define LOAD_GPR(n, name) s->gpr[n] = ctx->name;
     CONTEXT_GPRS(LOAD_GPR)
 #undef LOAD_GPR
-    s->rip = ctx->rip;
+    s->compat = ctx->cs == X86_USER32_CS;
+    s->rip = s->compat ? (uint32_t)ctx->rip : ctx->rip;
+    if (s->compat) s->gpr[X86_RSP] = (uint32_t)s->gpr[X86_RSP];
+    s->selectors[0] = ctx->es, s->selectors[2] = X86_USER_DS, s->selectors[3] = ctx->ds;
+    s->selectors[4] = ctx->fs, s->selectors[5] = ctx->gs;
+    memcpy(s->compat_tls, ctx->compat_tls, sizeof s->compat_tls);
     x86_cpu_state_set_rflags(s, ctx->rflags);
     if (ctx->xsave && ctx->xsave_size >= sizeof s->fx) {
         memcpy(s->fx, ctx->xsave, sizeof s->fx);
@@ -327,7 +362,7 @@ enum {
     ILL_ILLOPN_ = 2, FPE_INTDIV_ = 1, SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2, BUS_ADRERR_ = 2, TRAP_BRKPT_ = 1,
     SI_KERNEL_ = 0x80,
     FPE_FLTDIV_ = 3, FPE_FLTOVF_ = 4, FPE_FLTUND_ = 5, FPE_FLTRES_ = 6, FPE_FLTINV_ = 7,
-    TRAP_DE = 0, TRAP_DB = 1, TRAP_BP = 3, TRAP_OF = 4, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14,
+    TRAP_DE = 0, TRAP_DB = 1, TRAP_BP = 3, TRAP_OF = 4, TRAP_BR = 5, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14,
     TRAP_MF = 16,
     PF_PROT = 1, PF_WRITE = 2, PF_USER = 4, PF_INSTR = 16,
 };
@@ -351,6 +386,15 @@ static void trap(X86CpuState *s, uint64_t signal, uint64_t code, uint64_t addr, 
     s->exit_info[1] = code;
     s->exit_info[2] = addr;
     s->exit_info[3] = trapno | error << 32;
+}
+
+void x86_cpu_trap_context(const X86CpuState *s, GuestContext *ctx) {
+    enum { RFLAGS_RF = 0x10000 };
+    ctx->trapno = s->exit_info[3] & 0xffffffffu;
+    ctx->error = s->exit_info[3] >> 32;
+    ctx->cr2 = s->exit_info[0] == SIGSEGV_ || s->exit_info[0] == SIGBUS_ ? s->exit_info[2] : 0;
+    // The CPU sets RF in the EFLAGS it saves for a fault, not for a trap (past the instruction).
+    if (ctx->trapno != TRAP_DB && ctx->trapno != TRAP_BP && ctx->trapno != TRAP_OF) ctx->rflags |= RFLAGS_RF;
 }
 
 int x86_cpu_fetch_faulted(const X86CpuState *s) {
@@ -398,12 +442,17 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
         switch ((IrTrapKind)exit.trap) {
         case IR_TRAP_DIVIDE: trap(s, SIGFPE_, FPE_INTDIV_, exit.pc, TRAP_DE, 0); break;
         case IR_TRAP_BREAKPOINT: // INT3, INT 3, INT 4 and ICEBP, as Linux reports each for a 64-bit process
-            if (exit.info == TRAP_OF) trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_OF, 0); // do_error_trap
+            if (exit.info == TRAP_OF || exit.info == TRAP_BR) trap(s, SIGSEGV_, SI_KERNEL_, 0, exit.info, 0); // do_error_trap
             else if (exit.info == TRAP_DB) trap(s, SIGTRAP_, TRAP_BRKPT_, exit.pc, TRAP_DB, 0); // exc_debug_user
             else trap(s, SIGTRAP_, SI_KERNEL_, 0, TRAP_BP, 0);
             break;
         // #GP; of INT n, its error code names the IDT entry
-        case IR_TRAP_GENERAL: trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, exit.info); break;
+        case IR_TRAP_GENERAL: {
+            uint32_t selector;
+            memcpy(&selector, s->scratch, sizeof selector); // x86_cpu_segment's
+            trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, exit.info == X86_TRAP_SELECTOR ? selector : exit.info);
+            break;
+        }
         case IR_TRAP_FETCH:
             // The 16th byte of an instruction whose first 15 do not end it (lift.c): fetched before
             // the length's #GP(0) only by some CPUs, the guest's model's rule, as the block runs.

@@ -1681,7 +1681,7 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
         save(&x, s->fx);
         wr32(s->fx + 24, mxcsr);
         wr32(s->fx + FX_MXCSR_MASK, MXCSR_MASK);
-        memcpy(s->fx + X86_FX_XMM, x.in + X86_FX_XMM, 256);
+        memcpy(s->fx + X86_FX_XMM, x.in + X86_FX_XMM, 16 * x86_cpu_vector_registers(s));
         return 0;
     }
     save(&x, s->fx);

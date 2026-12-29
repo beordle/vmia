@@ -1097,7 +1097,7 @@ static int thread_restore(WindowsEngineSpace *engine, WindowsEngineThread *threa
 }
 
 static uint64_t thread_tls(const WindowsEngineThread *thread) { return thread->shadow.fs_base; }
-static void set_thread_tls(WindowsEngineThread *thread, uint64_t tls) { thread->shadow.fs_base = tls; }
+static void set_thread_tls(WindowsEngineThread *thread, uint64_t tls) { x86_shadow_thread_tls(&thread->shadow, tls); }
 
 static void thread_snapshot(const WindowsEngineThread *thread, KernelSnapshotThread *out) {
     out->tls = thread->shadow.fs_base;
@@ -1154,7 +1154,7 @@ static int fork_thread_load(WindowsEngineSpace *engine, WindowsEngineThread *thr
     thread_entry(engine, thread, (GuestAddress){regs.rip}, (GuestAddress){regs.rsp});
     x86_shadow_load_context(&thread->shadow, &regs);
     memcpy(x86_xsave_area(&thread->shadow), record->xsave, X86_XSAVE_BYTES);
-    thread->shadow.fs_base = record->fs_base;
+    x86_shadow_thread_tls(&thread->shadow, record->fs_base);
     thread->shadow.gs_base = record->gs_base;
     return 0;
 }
@@ -1167,7 +1167,7 @@ static void space_fork(WindowsEngineSpace *child, WindowsEngineSpace *parent) {
 static int thread_fork(WindowsEngineSpace *engine, WindowsEngineThread *child, WindowsEngineThread *parent,
                        uint64_t stack, uint64_t tls) {
     x86_shadow_thread_fork(&child->shadow, &parent->shadow, engine->shadow, stack);
-    child->shadow.fs_base = tls;
+    x86_shadow_thread_tls(&child->shadow, tls);
     return 0;
 }
 

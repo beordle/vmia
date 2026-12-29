@@ -697,12 +697,25 @@ static void rm_op(Lift *l, unsigned op, unsigned dst, unsigned extra, IrValue s,
     call(l, op, dst, extra, src, imm);
 }
 
+// What an MMX instruction does to the x87 before its own work: #MF for a pending exception, and the
+// switch to MMX state (sse.c, enter_mmx), which the helper does itself for an instruction that calls
+// it (`helped`). Once an earlier one of the block has, there is nothing left to do. The switch comes
+// before a store: where that faults, the registers shown have switched already.
+static void enter_mmx(Lift *l, int helped) {
+    if (!l->mmx) {
+        lift_x87_pending(l);
+        if (!helped) call(l, X86_SSE_MMX_ENTER, 0, X86_SSE_MMX, X86_SLOT_XTMP, 0);
+    }
+    l->mmx = 1;
+}
+
 // MOVD and MOVQ to a general register or memory (66 0F 7E), PEXTRx and EXTRACTPS (66 0F 3A 14..17),
 // MOVNTI (0F C3), LDMXCSR and STMXCSR (0F AE /2, /3), CRC32 (F2 0F 38 F0, F1). -1: not one of them.
 static int special(Lift *l) {
     const X86Decoded *d = &l->d;
     if (d->map == 1 && d->opcode == 0x7e && (d->pp == P || d->pp == N)) {
         unsigned size = rex_w(l) ? 8 : 4;
+        if (d->pp == N) enter_mmx(l, 0);
         IrValue v = d->pp == P ? xmm_part(l, xmm_reg(l), 0, size)
                                : lift_get(l, size == 8 ? IR_I64 : IR_I32, X86_SLOT_MM(mmx_reg(l)));
         LiftOperand dst = lift_rm(l, size);
@@ -711,6 +724,7 @@ static int special(Lift *l) {
         return 0;
     }
     if (d->map == 1 && d->opcode == 0xd6 && (d->pp == S || d->pp == D) && is_reg(l)) {
+        enter_mmx(l, d->pp == D);
         if (d->pp == S) { // MOVQ2DQ xmm, mm
             IrValue v = lift_get(l, IR_I64, X86_SLOT_MM(mmx_rm(l)));
             lift_put(l, X86_SLOT_XMM(xmm_reg(l)), ir_conv(l->b, IR_ZEXT, IR_V128, v));
@@ -767,7 +781,9 @@ static int special(Lift *l) {
         return 0;
     }
     if (d->map == 1 && d->opcode == 0x77 && d->pp == N) {
-        lift_put(l, X86_SLOT_FTW, lift_const(l, IR_I8, 0));
+        enter_mmx(l, 0);
+        lift_put(l, X86_SLOT_FTW, lift_const(l, IR_I8, 0)); // EMMS
+        l->mmx = 0;
         return 0;
     }
     return -1;
@@ -784,6 +800,7 @@ int lift_sse(Lift *l) {
     unsigned imm = e->flags & E_IMM ? imm8(l) : 0;
     unsigned w = rex_w(l) ? X86_SSE_W : 0;
     unsigned mmx = (e->flags & E_MMX) ? X86_SSE_MMX : 0;
+    if (mmx) enter_mmx(l, e->kind != K_STORE || is_reg(l));
     switch (e->kind) {
     case K_RM: {
         unsigned op = is_reg(l) && e->regop ? e->regop : e->op,

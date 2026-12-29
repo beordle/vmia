@@ -8,6 +8,8 @@
 // then store; MOVS loads, then stores).
 
 #include "lift_internal.h"
+#include "../../abi/x86_64/user_desc.h"
+#include "bcd.h"
 #include "compat.h"
 #include "insn_isa.h"
 #include "avx.h"
@@ -788,13 +790,16 @@ static uint64_t vendor_amd_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
 static const IrHelper vendor_amd_helper = {"vendor_amd", vendor_amd_fn, IR_HELPER_READS_STATE, X86_HELPER_VENDOR_AMD,
                                            1};
 
+static const IrHelper segment_helper, bcd_helper;
+
 const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
     [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
     [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
     [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
-    [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper,
+    [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper, [X86_HELPER_SEGMENT] = &segment_helper,
+    [X86_HELPER_BCD] = &bcd_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -842,7 +847,10 @@ static int lockable(const Lift *l) {
 
 static void lift_map1(Lift *l);
 
+static int lift_segments(Lift *l);
+
 static void lift_insn(Lift *l) {
+    if (lift_segments(l)) return;
     const X86Decoded *d = &l->d;
     uint8_t op = d->opcode;
     unsigned v = l->osz;
@@ -961,24 +969,6 @@ static void lift_insn(Lift *l) {
         lift_write_reg(l, sized_reg(l, lift_modrm_reg(l), size), size, lift_read(l, &src));
         return;
     }
-    case 0x8c: {
-        unsigned sreg = modrm_op(l);
-        if (sreg >= 6) {
-            lift_illegal(l);
-            return;
-        }
-        static const uint8_t selectors[6] = {0, 0x33, 0x2b, 0, 0, 0};
-        static const uint8_t compat_selectors[6] = {0x2b, 0x23, 0x2b, 0x2b, 0x63, 0x63};
-        uint64_t sel = l->compat ? compat_selectors[sreg] : selectors[sreg];
-        if (modrm_is_reg(l)) {
-            unsigned reg = (l->d.modrm & 7u) | ((l->d.ext & 1u) << 3);
-            lift_write_reg(l, sized_reg(l, reg, v), v, lift_const(l, lift_type(v), sel));
-        } else {
-            LiftOperand dst = lift_rm(l, 2);
-            lift_write(l, &dst, lift_const(l, IR_I16, sel));
-        }
-        return;
-    }
     case 0x8d:
         if (modrm_is_reg(l)) {
             lift_illegal(l);
@@ -986,27 +976,6 @@ static void lift_insn(Lift *l) {
         }
         lift_write_reg(l, lift_modrm_reg(l), v, lift_zext(l, effective_address(l, 1), lift_type(v)));
         return;
-    case 0x8e: {
-        unsigned sreg = modrm_op(l);
-        if (sreg == 1 || sreg >= 6) {
-            lift_illegal(l);
-            return;
-        }
-        LiftOperand src = lift_rm(l, 2);
-        IrValue sel = lift_read(l, &src);
-        if (sreg == 4 || sreg == 5) {
-            uint32_t base_slot = sreg == 4 ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE;
-            IrValue sel64 = lift_zext(l, sel, IR_I64);
-            IrValue idx = bin(l, IR_SHR, sel64, C64(l, 3));
-            IrValue v = ir_select(l->b, cmp(l, IR_EQ, sel64, C64(l, 0)), C64(l, 0), lift_get(l, IR_I64, base_slot));
-            for (unsigned i = 0; i < 3; ++i) {
-                v = ir_select(l->b, cmp(l, IR_EQ, idx, C64(l, 12u + i)),
-                              lift_get(l, IR_I64, X86_SLOT_GDT_TLS(i)), v);
-            }
-            lift_put(l, base_slot, v);
-        }
-        return;
-    }
     case 0x8f: {
         if (modrm_op(l) != 0) {
             lift_unimplemented(l); // (never: the decoder refuses 8F /1 to /7, XOP or not)
@@ -1092,28 +1061,6 @@ static void lift_insn(Lift *l) {
         uint64_t extra = op == 0xc2 ? field(l, d->imm_pos, 2) : 0;
         lift_put(l, gpr(X86_RSP), bin(l, IR_ADD, sp, C64(l, 8 + extra)));
         jump_ind(l, target, IR_HINT_RETURN);
-        return;
-    }
-    case 0xcf: {
-        if (!(d->ext & 8u)) {
-            lift_unimplemented(l);
-            return;
-        }
-        IrValue sp = lift_get(l, IR_I64, gpr(X86_RSP));
-        IrValue new_rip = lift_load(l, IR_I64, sp, IR_MEM_STACK);
-        IrValue new_cs = lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 8)), IR_MEM_STACK);
-        IrValue f = lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 16)), IR_MEM_STACK);
-        IrValue new_rsp = lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 24)), IR_MEM_STACK);
-        (void)lift_load(l, IR_I64, bin(l, IR_ADD, sp, C64(l, 32)), IR_MEM_STACK);
-        IrValue is_compat = cmp(l, IR_EQ, bin(l, IR_AND, new_cs, C64(l, 0xffff)), C64(l, 0x23));
-        lift_put(l, X86_SLOT_COMPAT, is_compat);
-        lift_set_flags_bits(l, f);
-        set_flag(l, X86_SLOT_DF, bit(l, f, 10));
-        lift_put(l, X86_SLOT_RFLAGS_REST,
-                 bin(l, IR_OR, bin(l, IR_AND, f, C64(l, X86_FLAGS_KEPT)), C64(l, X86_FLAGS_FIXED)));
-        lift_put(l, gpr(X86_RSP), sel(l, is_compat, bin(l, IR_AND, new_rsp, C64(l, 0xffffffffu)), new_rsp));
-        jump_ind(l, sel(l, is_compat, bin(l, IR_AND, new_rip, C64(l, 0xffffffffu)), new_rip), 0);
-        l->b->term.no_chain = 1;
         return;
     }
     case 0xc6: case 0xc7: {
@@ -1230,22 +1177,7 @@ static void lift_insn(Lift *l) {
             return;
         }
         if (reg == 7) lift_illegal(l);
-        else { // far CALL (3) and JMP (5)
-            LiftOperand m = lift_rm(l, size);
-            if (!m.mem) { lift_illegal(l); return; }
-            IrValue off = lift_zext(l, lift_load(l, lift_type(size), m.addr, 0), IR_I64);
-            IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, size)), 0);
-            if (reg == 3) {
-                push(l, C64(l, 0x33));
-                push(l, PC64(l, l->next));
-            }
-            IrValue is_compat =
-                cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23));
-            lift_put(l, X86_SLOT_COMPAT, is_compat);
-            jump_ind(l, sel(l, is_compat, bin(l, IR_AND, off, C64(l, 0xffffffffu)), off),
-                     reg == 3 ? IR_HINT_CALL : IR_HINT_NONE);
-            l->b->term.no_chain = 1;
-        }
+        else lift_illegal(l); // (never: /3 and /5 are far branches, lift_segments)
         return;
     }
     default:
@@ -1459,6 +1391,7 @@ static void lift_map1(Lift *l) {
             return;
         }
         if (modrm_op(l) == 7 && !d->has_66 && !l->rep) return; // CLFLUSH
+        l->mmx = 0; // FXRSTOR and XRSTOR load another x87 state
         if (modrm_op(l) <= 1 && !d->has_66 && !l->rep) {       // FXSAVE, FXRSTOR
             lift_fxsave(l, modrm_op(l));
             return;
@@ -1554,20 +1487,167 @@ static void compat_push(Lift *l, unsigned size, IrValue val) {
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
+// ---- Segment registers and far branches ------------------------------------------------------------
+//
+// The same instructions in 64-bit and in 32-bit code (l->compat), but for the stack's width. Their
+// operands are read first, then the selector is asked about (x86_cpu_segment), which may raise #GP;
+// only then is anything written.
+
+static uint64_t segment_fn(void *state, uint64_t index, uint64_t selector, uint64_t c) {
+    (void)c;
+    return x86_cpu_segment(state, (unsigned)index, (uint16_t)selector);
+}
+static const IrHelper segment_helper = {"segment", segment_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
+                                        X86_HELPER_SEGMENT, 1};
+
+// The base `selector` (i64) gives segment register `index`; #GP when it may not be loaded.
+static IrValue segment_base(Lift *l, unsigned index, IrValue selector) {
+    IrValue base = ir_call(l->b, &segment_helper, IR_I64, C64(l, index), selector, C64(l, 0));
+    ir_exit_if(l->b, cmp(l, IR_EQ, base, C64(l, X86_SEGMENT_REFUSED)), IR_TRAP_GENERAL, X86_TRAP_SELECTOR);
+    return base;
+}
+
+static void load_segment(Lift *l, unsigned index, IrValue selector) {
+    selector = bin(l, IR_AND, lift_zext(l, selector, IR_I64), C64(l, 0xffff));
+    IrValue base = segment_base(l, index, selector);
+    lift_put(l, X86_SLOT_SELECTOR(index), lift_zext(l, selector, IR_I32));
+    if (index >= 4) lift_put(l, index == 4 ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE, base);
+}
+
+static IrValue read_segment(Lift *l, unsigned index) {
+    return index == 1 ? C32(l, l->compat ? X86_USER32_CS : X86_USER_CS) : lift_get(l, IR_I32, X86_SLOT_SELECTOR(index));
+}
+
+// The stack pointer moved by `delta`, as the stack addresses memory: 32-bit code's wraps at 4 GiB.
+static IrValue stack_at(Lift *l, int64_t delta) {
+    IrValue sp = bin(l, IR_ADD, lift_get(l, IR_I64, gpr(X86_RSP)), C64(l, (uint64_t)delta));
+    return l->compat ? bin(l, IR_AND, sp, C64(l, 0xffffffffu)) : sp;
+}
+
+static IrValue stack_read(Lift *l, int64_t at, unsigned width) {
+    return lift_zext(l, lift_load(l, lift_type(width), stack_at(l, at), IR_MEM_STACK), IR_I64);
+}
+
+// The thread goes on at cs:offset, which segment_base allowed, with the stack pointer `rsp`; into
+// 32-bit code both are 32 bits wide.
+static void far_transfer(Lift *l, IrValue cs, IrValue offset, IrValue rsp, unsigned hint) {
+    IrValue compat = cmp(l, IR_EQ, cs, C64(l, X86_USER32_CS)), low = C64(l, 0xffffffffu);
+    lift_put(l, X86_SLOT_COMPAT, compat);
+    lift_put(l, gpr(X86_RSP), sel(l, compat, bin(l, IR_AND, rsp, low), rsp));
+    jump_ind(l, sel(l, compat, bin(l, IR_AND, offset, low), offset), hint);
+    l->b->term.no_chain = 1;
+}
+
+// CALL and JMP to selector:offset, `width` bytes of offset: a call pushes CS and the return address.
+static void far_branch(Lift *l, int call, unsigned width, IrValue offset, IrValue selector) {
+    IrValue cs = bin(l, IR_OR, selector, C64(l, 3)); // the CPU puts in the privilege level, 3
+    segment_base(l, 1, cs);
+    if (!call) {
+        far_transfer(l, cs, offset, lift_get(l, IR_I64, gpr(X86_RSP)), IR_HINT_NONE);
+        return;
+    }
+    ir_store(l->b, stack_at(l, -(int64_t)width), lift_zext(l, read_segment(l, 1), lift_type(width)), IR_MEM_STACK);
+    ir_store(l->b, stack_at(l, -2 * (int64_t)width), lift_zext(l, PC64(l, l->next), lift_type(width)), IR_MEM_STACK);
+    far_transfer(l, cs, offset, stack_at(l, -2 * (int64_t)width), IR_HINT_CALL);
+}
+
+static void far_return(Lift *l, unsigned width) {
+    IrValue offset = stack_read(l, 0, width);
+    IrValue cs = bin(l, IR_AND, stack_read(l, width, width), C64(l, 0xffff));
+    segment_base(l, 1, cs);
+    uint64_t release = l->d.opcode == 0xca ? field(l, l->d.imm_pos, 2) : 0;
+    far_transfer(l, cs, offset, stack_at(l, (int64_t)(2 * width + release)), IR_HINT_RETURN);
+}
+
+// 64-bit mode's IRET pops RIP, CS, RFLAGS, RSP and SS; 32-bit code's, which stays at its privilege
+// level, only EIP, CS and EFLAGS.
+static void interrupt_return(Lift *l, unsigned width) {
+    IrValue offset = stack_read(l, 0, width);
+    IrValue cs = bin(l, IR_AND, stack_read(l, width, width), C64(l, 0xffff));
+    IrValue flags = stack_read(l, 2 * width, width);
+    IrValue rsp = l->compat ? stack_at(l, 3 * width) : stack_read(l, 3 * width, width);
+    IrValue ss = l->compat ? C64(l, X86_USER_DS) : bin(l, IR_AND, stack_read(l, 4 * width, width), C64(l, 0xffff));
+    segment_base(l, 1, cs);
+    if (!l->compat) segment_base(l, 2, ss);
+    lift_set_flags_bits(l, flags);
+    set_flag(l, X86_SLOT_DF, bit(l, flags, 10));
+    lift_put(l, X86_SLOT_RFLAGS_REST,
+             bin(l, IR_OR, bin(l, IR_AND, flags, C64(l, X86_FLAGS_KEPT)), C64(l, X86_FLAGS_FIXED)));
+    far_transfer(l, cs, offset, rsp, IR_HINT_NONE);
+}
+
+// Lifts the instruction when it is one of these, and returns 1; else 0.
+static int lift_segments(Lift *l) {
+    const X86Decoded *d = &l->d;
+    unsigned v = l->osz, reg = modrm_op(l);
+    if (d->has_vex || d->map > 1) return 0;
+    unsigned op = d->opcode | d->map << 8;
+    switch (op) {
+    case 0x8c: { // MOV r/m, Sreg: 16 bits to memory, zero-extended into a register
+        if (reg >= 6) break;
+        LiftOperand dst = lift_rm(l, modrm_is_reg(l) ? v : 2);
+        lift_write(l, &dst, lift_zext(l, read_segment(l, reg), lift_type(modrm_is_reg(l) ? v : 2)));
+        return 1;
+    }
+    case 0x8e: { // MOV Sreg, r/m16
+        if (reg == 1 || reg >= 6) break;
+        LiftOperand src = lift_rm(l, 2);
+        load_segment(l, reg, lift_read(l, &src));
+        return 1;
+    }
+    case 0x07: case 0x17: case 0x1f: case 0x1a1: case 0x1a9: { // POP ES, SS, DS, FS, GS
+        if (op < 0x100 && !l->compat) return 0;
+        unsigned width = d->has_66 ? 2 : l->compat ? 4 : 8;
+        IrValue selector = stack_read(l, 0, 2), sp = stack_at(l, width);
+        load_segment(l, op == 0x1a1 ? 4 : op == 0x1a9 ? 5 : op >> 3, selector);
+        lift_put(l, gpr(X86_RSP), sp);
+        return 1;
+    }
+    case 0xc4: case 0xc5: case 0x1b2: case 0x1b4: case 0x1b5: { // LES, LDS, LSS, LFS, LGS r, m16:width
+        if (op < 0x100 && !l->compat) return 0;
+        LiftOperand m = lift_rm(l, v);
+        if (!m.mem) break;
+        IrValue offset = lift_read(l, &m);
+        IrValue selector = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, v)), 0);
+        load_segment(l, op == 0xc4 ? 0 : op == 0xc5 ? 3 : op & 7u, selector);
+        lift_write_reg(l, lift_modrm_reg(l), v, offset);
+        return 1;
+    }
+    case 0x9a: case 0xea: // CALL and JMP ptr16:width
+        if (!l->compat) break;
+        far_branch(l, op == 0x9a, v, C64(l, field(l, d->imm_pos, v)), C64(l, field(l, d->imm_pos + v, 2)));
+        return 1;
+    case 0xff: { // CALL and JMP m16:width
+        if (reg != 3 && reg != 5) return 0;
+        LiftOperand m = lift_rm(l, v);
+        if (!m.mem) break;
+        IrValue offset = lift_zext(l, lift_read(l, &m), IR_I64);
+        IrValue selector = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, v)), 0);
+        far_branch(l, reg == 3, v, offset, lift_zext(l, selector, IR_I64));
+        return 1;
+    }
+    case 0xca: case 0xcb: far_return(l, v); return 1;
+    case 0xcf: interrupt_return(l, v); return 1;
+    default: return 0;
+    }
+    lift_illegal(l);
+    return 1;
+}
+
 // PUSH of a segment register: ESP moves by the operand's size, and a 32-bit slot gets the selector
 // as the guest's vendor's CPU puts it there, which the SDM leaves to it (refactor/37-ir.md, 11.6):
 // Intel's with a 16-bit store, which leaves the upper half as it was, AMD's zero-extended. Two
 // 16-bit stores: AMD's 0 into the upper half, or Intel's selector into the lower one once more,
 // then the selector; the vendor is asked when the code runs (vendor_amd_helper).
-static void compat_push_selector(Lift *l, unsigned size, uint16_t selector) {
+static void compat_push_selector(Lift *l, unsigned size, IrValue selector) {
     if (size != 4) {
-        compat_push(l, size, C32(l, selector));
+        compat_push(l, size, selector);
         return;
     }
     IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, 4));
     IrValue sp64 = lift_zext(l, sp, IR_I64);
     IrValue amd = ir_call(l->b, &vendor_amd_helper, IR_I32, IR_NONE, IR_NONE, IR_NONE);
-    IrValue value = lift_const(l, IR_I16, selector);
+    IrValue value = lift_zext(l, selector, IR_I16);
     ir_store(l->b, sel(l, amd, bin(l, IR_ADD, sp64, C64(l, 2)), sp64), sel(l, amd, lift_const(l, IR_I16, 0), value),
              IR_MEM_STACK);
     ir_store(l->b, sp64, value, IR_MEM_STACK);
@@ -1582,9 +1662,82 @@ static IrValue compat_pop(Lift *l, unsigned size) {
     return val;
 }
 
+static uint64_t bcd_fn(void *state, uint64_t ax_flags, uint64_t op_imm, uint64_t c) {
+    (void)c;
+    uint16_t ax = (uint16_t)ax_flags;
+    uint32_t flags = (uint32_t)(ax_flags >> 32);
+    x86_bcd((uint8_t)op_imm, (uint8_t)(op_imm >> 8), x86_cpu_vendor(state) == GUEST_CPU_VENDOR_AMD, &ax, &flags);
+    return ax | (uint64_t)flags << 32;
+}
+static const IrHelper bcd_helper = {"bcd", bcd_fn, IR_HELPER_READS_STATE, X86_HELPER_BCD, 1};
+
+// What 64-bit mode does not have (X86_COMPAT_EMULATED), but the loads of segment registers.
+static void lift_compat_only(Lift *l) {
+    const X86Decoded *d = &l->d;
+    unsigned v = l->osz, op = d->opcode;
+    if (d->map == 1) {
+        if (op == 0xa0 || op == 0xa8) compat_push_selector(l, v, read_segment(l, op == 0xa0 ? 4 : 5)); // PUSH FS, GS
+        else if (op == 0xae && modrm_op(l) <= 1) lift_fxsave(l, modrm_op(l));
+        else if (op == 0xae) lift_xsave(l, modrm_op(l));
+        else lift_unimplemented(l); // XSAVEC, which no guest here has
+        return;
+    }
+    switch (op) {
+    case 0x06: case 0x0e: case 0x16: case 0x1e: // PUSH ES, CS, SS, DS
+        compat_push_selector(l, v, read_segment(l, op >> 3));
+        return;
+    case 0x27: case 0x2f: case 0x37: case 0x3f: case 0xd4: case 0xd5: { // DAA DAS AAA AAS AAM AAD
+        uint64_t base = d->imm_size ? field(l, d->imm_pos, 1) : 0;
+        if (op == 0xd4 && !base) {
+            trap(l, IR_TRAP_DIVIDE, l->pc, 0);
+            return;
+        }
+        IrValue in = bin(l, IR_OR, lift_zext(l, lift_read_reg(l, X86_RAX, 2), IR_I64),
+                         bin(l, IR_SHL, rflags(l), C64(l, 32)));
+        IrValue out = ir_call(l->b, &bcd_helper, IR_I64, in, C64(l, op | base << 8), C64(l, 0));
+        lift_write_reg(l, X86_RAX, 2, lift_zext(l, out, IR_I16));
+        lift_set_flags_bits(l, bin(l, IR_SHR, out, C64(l, 32)));
+        return;
+    }
+    case 0xd6: // SALC
+        lift_write_reg(l, X86_RAX, 1, lift_zext(l, bin(l, IR_SUB, C32(l, 0), flag(l, X86_SLOT_CF)), IR_I8));
+        return;
+    case 0xce: // INTO
+        ir_exit_if(l->b, not1(l, flag(l, X86_SLOT_OF)), IR_TRAP_NONE, l->next);
+        trap(l, IR_TRAP_BREAKPOINT, l->next, 4);
+        return;
+    case 0x62: { // BOUND r, m&m: #BR at the instruction
+        LiftOperand m = lift_rm(l, v);
+        if (!m.mem) {
+            lift_illegal(l);
+            return;
+        }
+        IrValue low = lift_read(l, &m), high = lift_load(l, lift_type(v), bin(l, IR_ADD, m.addr, C64(l, v)), 0);
+        IrValue x = lift_read_reg(l, lift_modrm_reg(l), v);
+        ir_exit_if(l->b, bin(l, IR_AND, cmp(l, IR_LES, low, x), cmp(l, IR_LES, x, high)), IR_TRAP_NONE, l->next);
+        trap(l, IR_TRAP_BREAKPOINT, l->pc, 5);
+        return;
+    }
+    case 0x63: { // ARPL r/m16, r16
+        LiftOperand dst = lift_rm(l, 2);
+        IrValue x = lift_read(l, &dst), three = C(l, IR_I16, 3);
+        IrValue want = bin(l, IR_AND, lift_read_reg(l, lift_modrm_reg(l), 2), three);
+        IrValue less = cmp(l, IR_LTU, bin(l, IR_AND, x, three), want);
+        IrValue adjusted = bin(l, IR_OR, bin(l, IR_AND, x, C(l, IR_I16, 0xfffc)), want);
+        lift_write(l, &dst, sel(l, less, adjusted, x));
+        set_flag(l, X86_SLOT_ZF, less);
+        return;
+    }
+    default:
+        lift_unimplemented(l);
+        return;
+    }
+}
+
 static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     const X86Decoded *d = &l->d;
     unsigned v = l->osz; // 2 or 4
+    if (lift_segments(l)) return;
     switch (ck) {
     case X86_COMPAT_PUSH_REG: {
         unsigned r = d->opcode == 0xff ? modrm_rm(l) : (d->opcode & 7u);
@@ -1607,8 +1760,9 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
         return;
     }
     case X86_COMPAT_POP_MEM: {
+        IrValue x = compat_pop(l, v); // the address is computed with ESP as it is after the pop
         LiftOperand dst = lift_rm(l, v);
-        lift_write(l, &dst, compat_pop(l, v));
+        lift_write(l, &dst, x);
         return;
     }
     case X86_COMPAT_PUSHA: {
@@ -1639,11 +1793,17 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     case X86_COMPAT_ENTER: {
         uint64_t alloc = field(l, d->imm_pos, 2);
         uint64_t level = field(l, d->imm_pos + 2, 1) & 31u;
-        if (level != 0) { lift_unimplemented(l); return; }
-        compat_push(l, v, lift_read_reg(l, X86_RBP, v));
+        IrValue bp = lift_read_reg(l, X86_RBP, 4);
+        compat_push(l, 4, bp);
         IrValue frame = lift_read_reg(l, X86_RSP, 4);
-        lift_write_reg(l, X86_RBP, v, lift_zext(l, frame, lift_type(v)));
-        if (alloc) lift_write_reg(l, X86_RSP, 4, bin(l, IR_SUB, frame, C32(l, alloc)));
+        // Each frame pointer is read after the pushes before it, which it may be.
+        for (uint64_t i = 1; i < level; ++i) {
+            IrValue at = lift_zext(l, bin(l, IR_SUB, bp, C32(l, 4 * i)), IR_I64);
+            compat_push(l, 4, lift_load(l, IR_I32, at, IR_MEM_STACK));
+        }
+        if (level) compat_push(l, 4, frame);
+        lift_write_reg(l, X86_RBP, 4, frame);
+        if (alloc) lift_write_reg(l, X86_RSP, 4, bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, alloc)));
         return;
     }
     case X86_COMPAT_LEAVE: {
@@ -1698,85 +1858,8 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
         jump_ind(l, target, 0);
         return;
     }
-    case X86_COMPAT_SYSTEM:
-        if (d->map == 0 && d->opcode == 0xea) { // JMP ptr16:32
-            uint32_t off = (uint32_t)field(l, d->imm_pos, 4);
-            uint16_t seg = (uint16_t)field(l, d->imm_pos + 4, 2);
-            if (seg == 0x33) {
-                lift_put(l, X86_SLOT_COMPAT, C32(l, 0));
-                jump(l, off);
-                l->direct = 0;
-                l->b->term.no_chain = 1;
-            } else if (seg == 0x23) {
-                jump(l, off);
-            } else {
-                lift_general(l);
-            }
-            return;
-        }
-        if (d->map == 0 && d->opcode == 0x9a) { // CALL ptr16:32
-            uint32_t off = (uint32_t)field(l, d->imm_pos, 4);
-            uint16_t seg = (uint16_t)field(l, d->imm_pos + 4, 2);
-            if (seg == 0x33) {
-                compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, PC32(l, (uint32_t)l->next));
-                lift_put(l, X86_SLOT_COMPAT, C32(l, 0));
-                jump(l, off);
-                l->direct = 0;
-                l->b->term.no_chain = 1;
-            } else {
-                lift_general(l);
-            }
-            return;
-        }
-        if (d->map == 0 && (d->opcode == 0xcb || d->opcode == 0xca)) { // RETF
-            IrValue off = lift_zext(l, compat_pop(l, 4), IR_I64);
-            IrValue cs = compat_pop(l, 4);
-            if (d->opcode == 0xca) {
-                uint64_t extra = field(l, d->imm_pos, 2);
-                lift_write_reg(l, X86_RSP, 4, bin(l, IR_ADD, lift_read_reg(l, X86_RSP, 4), C32(l, extra)));
-            }
-            lift_put(l, X86_SLOT_COMPAT,
-                     cmp(l, IR_EQ, bin(l, IR_AND, cs, C32(l, 0xffff)), C32(l, 0x23)));
-            jump_ind(l, off, IR_HINT_RETURN);
-            l->b->term.no_chain = 1;
-            return;
-        }
-        if (d->map == 0 && d->opcode == 0xff && (modrm_op(l) == 5 || modrm_op(l) == 3)) { // JMP/CALL m16:32
-            LiftOperand m = lift_rm(l, 4);
-            if (!m.mem) { lift_illegal(l); return; }
-            IrValue off = lift_zext(l, lift_load(l, IR_I32, m.addr, 0), IR_I64);
-            IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, 4)), 0);
-            if (modrm_op(l) == 3) {
-                compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, PC32(l, (uint32_t)l->next));
-            }
-            lift_put(l, X86_SLOT_COMPAT,
-                     cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23)));
-            jump_ind(l, off, modrm_op(l) == 3 ? IR_HINT_CALL : 0);
-            l->b->term.no_chain = 1;
-            return;
-        }
-        lift_insn(l);
-        return;
     case X86_COMPAT_EMULATED:
-        if (d->map == 1 && d->opcode == 0xae && modrm_op(l) <= 1 && !d->has_66 && !l->rep) {
-            lift_fxsave(l, modrm_op(l));
-            return;
-        }
-        if (d->map == 1 && (d->opcode == 0xa0 || d->opcode == 0xa8)) { // PUSH FS / PUSH GS
-            compat_push_selector(l, v, 0x63);
-            return;
-        }
-        if (d->map == 0 && (d->opcode == 0x06 || d->opcode == 0x0e || d->opcode == 0x16 || d->opcode == 0x1e)) {
-            compat_push_selector(l, v, d->opcode == 0x0e ? 0x23 : 0x2b);
-            return;
-        }
-        if (d->map == 0 && (d->opcode == 0x07 || d->opcode == 0x17 || d->opcode == 0x1f)) {
-            (void)compat_pop(l, v);
-            return;
-        }
-        lift_unimplemented(l);
+        lift_compat_only(l);
         return;
     case X86_COMPAT_INVALID:
         lift_illegal(l);

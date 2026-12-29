@@ -21,6 +21,8 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
         if (op >= 0x80u && op <= 0x8fu) return d->has_66 ? X86_COMPAT_INVALID : X86_COMPAT_JCC;
         if (op == 0x05u || op == 0x07u) return X86_COMPAT_INVALID; // SYSCALL, SYSRET: #UD outside 64-bit mode
         if (op == 0xb2u) return X86_COMPAT_EMULATED;              // LSS
+        if (op == 0xa1u || op == 0xa9u) return X86_COMPAT_SYSTEM; // POP FS, POP GS
+        if ((op == 0xb4u || op == 0xb5u) && has_memory_operand(d)) return X86_COMPAT_SYSTEM; // LFS, LGS
         return X86_COMPAT_PLAIN;
     }
     if (d->map != 0) return X86_COMPAT_PLAIN;
@@ -32,6 +34,8 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
     case 0x27: case 0x2f: case 0x37: case 0x3f: case 0xd4: case 0xd5: case 0xd6: case 0xce:
     case 0x62: case 0x63: case 0xc4: case 0xc5:
         return X86_COMPAT_EMULATED; // DAA DAS AAA AAS AAM AAD SALC INTO BOUND ARPL LES LDS
+    case 0x8c: case 0x8e: case 0x9a: case 0xca: case 0xcb: case 0xcf: case 0xea:
+        return X86_COMPAT_SYSTEM; // MOV of a segment register, CALL and JMP ptr16:32, RETF, IRET
     case 0x60: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_PUSHA;
     case 0x61: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_POPA;
     case 0x68: case 0x6a: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_PUSH_IMM;

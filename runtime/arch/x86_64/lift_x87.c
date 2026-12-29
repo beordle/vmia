@@ -23,8 +23,7 @@ static IrValue packed_flags(Lift *l) {
     return v;
 }
 
-// #MF before a waiting instruction: an exception the control word does not mask is pending.
-static void check_pending(Lift *l) {
+void lift_x87_pending(Lift *l) {
     IrValue fsw = lift_get(l, IR_I16, X86_SLOT_FSW), fcw = lift_get(l, IR_I16, X86_SLOT_FCW);
     IrValue pending = ir_bin(l->b, IR_AND, ir_bin(l->b, IR_ANDN, fcw, fsw), lift_const(l, IR_I16, 0x3f));
     ir_exit_if(l->b, ir_cmp(l->b, IR_NE, pending, lift_const(l, IR_I16, 0)), IR_TRAP_FLOAT, 0);
@@ -58,9 +57,10 @@ static void call(Lift *l, uint64_t a, IrValue addr, IrValue value, unsigned stor
 }
 
 int lift_x87(Lift *l) {
+    l->mmx = 0;
     const X86Decoded *d = &l->d;
     if (d->map == 0 && d->opcode == 0x9b) { // FWAIT
-        check_pending(l);
+        lift_x87_pending(l);
         return 0;
     }
     if (d->map != 0 || d->opcode < 0xd8 || d->opcode > 0xdf) return -1;
@@ -71,7 +71,7 @@ int lift_x87(Lift *l) {
         lift_illegal(l);
         return 0;
     }
-    if (x86_x87_waits(fop, mem)) check_pending(l);
+    if (x86_x87_waits(fop, mem)) lift_x87_pending(l);
     int control = x86_x87_is_control(fop, mem);
     uint64_t a = fop | (mem ? X86_X87_MEM : 0) | (o16 ? X86_X87_O16 : 0);
     if (!mem) {
@@ -114,7 +114,8 @@ int lift_fxsave(Lift *l, unsigned reg) {
     uint64_t a = X86_X87_FXSAVE | reg << 3 | ((l->d.ext & 8u) ? X86_X87_REX_W : 0);
     if (reg == 0) {
         IrValue go = ir_call(l->b, &x86_x87_store_helper, IR_I64, C64(l, a), m.addr, C64(l, 0));
-        ir_store_state(l->b, m.addr, X86_SLOT_SCRATCH, 464, lift_zext(l, go, IR_I32), m.flags);
+        // up to the last XMM register's in 32-bit code, whose image has 8 of them
+        ir_store_state(l->b, m.addr, X86_SLOT_SCRATCH, l->compat ? X86_FX_XMM + 8 * 16 : 464, lift_zext(l, go, IR_I32), m.flags);
         return 0;
     }
     ir_load_state(l->b, m.addr, X86_SLOT_SCRATCH, 512, m.flags);

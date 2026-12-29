@@ -405,18 +405,9 @@ static void segment_string(Insn *insn) {
 }
 
 int x86_shadow_selector_base(const X86ThreadState *state, uint16_t selector, uint64_t *base) {
-    *base = 0;
-    if (!(selector & 0xfffcu)) return 0; // a null selector
-    switch (selector | 3u) { // any RPL: the segments' DPL is 3
-    case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: return 0;
-    default: break;
-    }
-    // The table bit: the address space's LDT (modify_ldt); else the thread's GDT TLS entries.
-    if (selector & 4u) return x86_shadow_ldt_base(state, (unsigned)selector >> 3, base);
-    unsigned slot = (selector >> 3) - X86_TLS_FIRST;
-    if (slot >= 3 || !state->compat_tls[slot][2]) return -1;
-    *base = state->compat_tls[slot][0];
-    return 0;
+    // The table bit: the address space's LDT (modify_ldt); else the thread's GDT.
+    if ((selector & 0xfffcu) && (selector & 4u)) return x86_shadow_ldt_base(state, (unsigned)selector >> 3, base);
+    return x86_user_desc_base(state->compat_tls, selector, base);
 }
 
 static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
@@ -824,36 +815,9 @@ static void restore_extended_state(Insn *insn) {
 }
 
 int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc) {
-    int64_t slot = desc->entry - (int64_t)X86_TLS_FIRST;
-    if (!set) {
-        if (slot < 0 || slot >= 3) return -LINUX_EINVAL;
-        *desc = (X86TlsDescriptor){.entry = desc->entry, .base = state->compat_tls[slot][0],
-                                   .limit = state->compat_tls[slot][1],
-                                   .flags = state->compat_tls[slot][2] ? state->compat_tls[slot][2] : 0x28};
-        return 0;
-    }
-    int allocate = desc->entry == -1;
-    if (allocate) {
-        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
-        if (slot == 3) return -LINUX_ESRCH;
-    }
-    int empty = x86_user_desc_empty(desc->base, desc->limit, desc->flags);
-    if (slot < 0 || slot >= 3 || !x86_user_desc_tls_okay(desc->base, desc->limit, desc->flags)) return -LINUX_EINVAL;
-    desc->entry = X86_TLS_FIRST + (int32_t)slot;
-    state->compat_tls[slot][0] = desc->base;
-    state->compat_tls[slot][1] = desc->limit;
-    // The fields alone (get_thread_area gives back no padding), and 0 for an empty entry.
-    state->compat_tls[slot][2] = empty ? 0 : desc->flags & X86_DESC_FIELDS;
-    // As Linux's set_tls_desc and its reload of the segments: an FS or GS that names the entry
-    // takes its new base now (a clone child's GS, which CLONE_SETTLS gives its own descriptor).
-    for (unsigned index = 4; index <= 5; ++index) {
-        uint16_t selector = state->segment_selectors[index];
-        if ((selector & 4u) || (selector >> 3) != (unsigned)desc->entry) continue;
-        uint64_t base = empty ? 0 : desc->base;
-        if (index == 4) state->fs_base = base;
-        else state->gs_base = base;
-    }
-    return 0;
+    X86ThreadSegments thread = {state->compat_tls, state->segment_selectors[4], state->segment_selectors[5],
+                                &state->fs_base, &state->gs_base};
+    return x86_user_desc_tls_area(&thread, set, desc);
 }
 
 // Linux's i386 set_thread_area, for a host that leaves int $0x80 to the engine
@@ -872,6 +836,16 @@ out:
     return result;
 }
 
+void x86_shadow_set_base(X86ThreadState *state, unsigned index, uint64_t base) {
+    state->segment_selectors[index] = 0;
+    if (index == 4) state->fs_base = base;
+    else state->gs_base = base;
+}
+
+void x86_shadow_thread_tls(X86ThreadState *state, uint64_t tls) {
+    if (state->fs_base != tls) x86_shadow_set_base(state, 4, tls);
+}
+
 // arch_prctl(2) for the bases of FS and GS, as Linux's do_arch_prctl_64: a base at or above
 // TASK_SIZE_MAX is EPERM, a GET stores 8 bytes or fails with EFAULT, and every other code is
 // EINVAL. Both bases are the guest's own, in the thread state: translated code adds them to fs: and
@@ -884,8 +858,7 @@ int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t arg
     case SET_FS:
     case SET_GS:
         if (argument >= task_size_max) return -LINUX_EPERM;
-        if (code == SET_FS) state->fs_base = argument;
-        else state->gs_base = argument;
+        x86_shadow_set_base(state, code == SET_FS ? 4 : 5, argument);
         return 0;
     case GET_FS:
     case GET_GS: {

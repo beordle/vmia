@@ -36,6 +36,7 @@
 #include "../../arch/window.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../abi/x86_64/context.h"
+#include "../../abi/x86_64/user_desc.h"
 #include "core/task/clock.h"
 #include "../../core/guest.h"
 #include "share.h"
@@ -347,12 +348,6 @@ const char *x86_shadow_configure(const char *insn_policy, const char *cpu, X86In
 // (core/syscall_fast.h), for the thread's kernel task (X86ThreadState.task) when the host gave it
 // one.
 uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip);
-// A Linux IA-32 TLS descriptor: struct user_desc, its flag bits as Linux packs them after base_addr
-// and limit (seg_32bit, contents, read_exec_only, limit_in_pages, seg_not_present, useable).
-typedef struct {
-    int32_t entry;
-    uint32_t base, limit, flags;
-} X86TlsDescriptor;
 // set_thread_area (`set`) and get_thread_area on the thread's GDT TLS entries, without guest
 // memory: the caller copied the descriptor in and copies it out. Entry -1 allocates a free entry,
 // whose number set_thread_area writes back to desc->entry. 0, -EINVAL or -ESRCH.
@@ -435,6 +430,12 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
 // arch_prctl(2)'s ARCH_SET_FS, ARCH_GET_FS, ARCH_SET_GS and ARCH_GET_GS on the thread's state, as
 // Linux answers them (engine/shadow/x86_64_system.c); EINVAL for other codes. Every worker's
 // arch_prctl goes here.
+// The base of FS (`index` 4) or GS (5) given by itself, as ARCH_SET_FS, ARCH_SET_GS and an x86-64
+// CLONE_SETTLS do: the segment register has the null selector then, so that a TLS descriptor it named
+// before no longer says its base.
+void x86_shadow_set_base(X86ThreadState *state, unsigned index, uint64_t base);
+// The FS base a host keeps for the thread beside its state: one that is not the state's was given so.
+void x86_shadow_thread_tls(X86ThreadState *state, uint64_t tls);
 int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument);
 // The thread's FS and GS bases, read into `base` or (`set`) set from it, as ptrace's registers
 // show them (HostTask.thread_bases).

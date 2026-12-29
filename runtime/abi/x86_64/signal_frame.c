@@ -72,6 +72,12 @@ static uint64_t stack_pointer(const GuestContext *regs) { return regs->rsp; }
 
 static void set_stack_pointer(GuestContext *regs, uint64_t sp) { regs->rsp = sp; }
 
+static void arch_prctl_done(GuestContext *regs, uint64_t code) {
+    enum { ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002 };
+    if (code == ARCH_SET_FS) regs->fs = 0;
+    if (code == ARCH_SET_GS) regs->gs = 0;
+}
+
 static int64_t syscall_value(const GuestContext *regs) { return (int64_t)regs->rax; }
 
 static void syscall_return(GuestContext *regs, int64_t value) { regs->rax = (uint64_t)value; }
@@ -544,6 +550,7 @@ const GuestAbi guest_abi_x86_64 = {
     .program_counter = program_counter,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,
+    .arch_prctl_done = arch_prctl_done,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
     .syscall_arguments = syscall_arguments,

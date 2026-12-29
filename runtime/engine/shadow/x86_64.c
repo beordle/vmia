@@ -837,8 +837,8 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
     x86_shadow_save_context(&regs, state); // the state's own vector area, to decode into
     int error = guest_abi_x86_64.context_decode(&regs, record, size);
     if (error) return error;
+    memcpy(state->compat_tls, regs.compat_tls, sizeof(state->compat_tls)); // what the selectors name
     x86_shadow_load_context(state, &regs);
-    memcpy(state->compat_tls, regs.compat_tls, sizeof(state->compat_tls));
     state->fs_base = fs_base;
     return 0;
 }

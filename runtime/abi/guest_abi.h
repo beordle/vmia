@@ -66,6 +66,10 @@ typedef struct GuestAbi {
     // The system call's result register.
     int64_t (*syscall_value)(const GuestContext *regs);
     void (*syscall_return)(GuestContext *regs, int64_t value);
+    // After an arch_prctl `code` that succeeded: one that set the base of FS or GS left the null
+    // selector in that segment register (Linux's do_arch_prctl_64), which a later change of the TLS
+    // descriptor it named no longer reaches. NULL but for x86-64.
+    void (*arch_prctl_done)(GuestContext *regs, uint64_t code);
     // The six arguments of a system call as Linux's syscall_get_arguments reads them from the
     // registers now (after a signal's frame, the handler's), over `args`, which holds the call's
     // own: x86-64's rdi, rsi, rdx, r10, r8, r9; AArch64's x1 to x5, its first being orig_x0, the

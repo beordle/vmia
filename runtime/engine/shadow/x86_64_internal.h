@@ -49,7 +49,7 @@ _Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a share
 _Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
 _Static_assert((size_t)X86_BANK_EMPTY_HEADER == (size_t)X86_SHADOW_EMPTY_HEADER, "the empty header a shared bank's cells hold");
 
-enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12, X86_LDT_ENTRIES = 8192 };
+enum { X86_LDT_ENTRIES = 8192 };
 // The base of the data segment LDT entry `index` of the thread's address space gives, as a load of
 // a selector with the table bit sets it: 0, or -1 when the entry is past the table, not present, or
 // not a data (or readable code) segment of privilege 3, which the load faults on.

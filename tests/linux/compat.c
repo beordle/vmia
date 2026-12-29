@@ -12,6 +12,7 @@
 //                     bcd case hashes, for working out a CPU's undefined flags
 
 #define _GNU_SOURCE
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -255,6 +256,51 @@ static void case_fs(void) {
     printf("fs %#x\n", run32(c32_fs));
 }
 
+// ARCH_SET_FS and ARCH_SET_GS, and the CLONE_SETTLS of a new thread, leave the null selector with the
+// base they give: changing the TLS descriptor that FS or GS named before leaves that base alone.
+static void case_tls_base(void) {
+    enum { SET_GS = 0x1001, SET_FS = 0x1002, GET_FS = 0x1003, GET_GS = 0x1004 };
+    static uint64_t base[2], after[2];
+    static uint32_t selectors[2], child_selector = ~0u, child_tid;
+    static char child_stack[4096] __attribute__((aligned(16)));
+    uint32_t selector = tls_selector(0x1000);
+    if (!selector) {
+        printf("tls_base set_thread_area failed\n");
+        return;
+    }
+    struct { uint32_t entry, base, limit, flags; } *desc = (void *)(uintptr_t)(stack_top - 64);
+    *desc = (__typeof__(*desc)){selector >> 3, 0x2000, 0xfffff, 0x51};
+    long result;
+    // Nothing between the loads and the last ARCH_SET_FS may use thread-local storage.
+#define PRCTL "mov $158, %%eax\n syscall\n"
+    __asm__ volatile("mov $0x1003, %%edi\n lea %[base], %%rsi\n" PRCTL
+                     "mov %[selector], %%fs\n mov %[selector], %%gs\n"
+                     "mov $0x1002, %%edi\n mov %[base], %%rsi\n" PRCTL
+                     "mov $0x1001, %%edi\n lea %[after], %%rsi\n" PRCTL
+                     "mov %%fs, %[fs]\n mov %%gs, %[gs]\n"
+                     "mov $243, %%eax\n mov %[desc], %%ebx\n int $0x80\n"
+                     "mov $0x1003, %%edi\n lea %[after], %%rsi\n" PRCTL
+                     "mov $0x1004, %%edi\n lea 8+%[after], %%rsi\n" PRCTL
+                     // a thread of a parent whose FS names the entry: CLONE_VM, FS, FILES, SIGHAND,
+                     // THREAD, SYSVSEM, SETTLS, PARENT_SETTID and CHILD_CLEARTID
+                     "mov %[selector], %%fs\n"
+                     "mov $0x3d0f00, %%edi\n mov %[stack], %%rsi\n lea %[tid], %%rdx\n mov %%rdx, %%r10\n"
+                     "mov %[base], %%r8\n mov $56, %%eax\n syscall\n test %%eax, %%eax\n jnz 1f\n"
+                     "mov %%fs, %[child]\n xor %%edi, %%edi\n mov $60, %%eax\n syscall\n"
+                     "1: mov $0x1002, %%edi\n mov %[base], %%rsi\n" PRCTL
+                     : "=a"(result), [base] "+m"(base), [after] "+m"(after), [fs] "+m"(selectors[0]),
+                       [gs] "+m"(selectors[1]), [child] "+m"(child_selector), [tid] "+m"(child_tid)
+                     : [selector] "r"(selector), [desc] "r"((uint32_t)(uintptr_t)desc),
+                       [stack] "r"(child_stack + sizeof child_stack)
+                     : "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory", "cc");
+#undef PRCTL
+    while (__atomic_load_n(&child_tid, __ATOMIC_ACQUIRE)) sched_yield();
+    __asm__ volatile("mov %0, %%gs" :: "r"(0));
+    printf("tls_base %ld selectors %#x %#x, bases %s, %s, thread's selector %#x\n", result, selectors[0] & 0xffff,
+           selectors[1] & 0xffff, after[0] == base[0] ? "kept" : "changed",
+           after[1] == (uint64_t)(uintptr_t)after ? "kept" : "changed", child_selector & 0xffff);
+}
+
 static volatile int fault_seen;
 static void on_segv(int signal, siginfo_t *info, void *context) {
     (void)signal;
@@ -339,7 +385,7 @@ static const struct {
     {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
     {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
     {"x87_selectors", NULL, case_x87_selectors}, {"bcd", NULL, case_bcd},
-    {"push_selector", c32_push_selector, NULL},
+    {"push_selector", c32_push_selector, NULL}, {"tls_base", NULL, case_tls_base},
 };
 
 static void run_case(size_t i) {

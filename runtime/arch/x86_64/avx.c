@@ -64,8 +64,9 @@ static uint64_t xsave(X86CpuState *s, unsigned flags, uint64_t rfbm) {
         memcpy(area + 32, image + 32, 128); // ST0 .. ST7
     }
     if (rfbm & 6) memcpy(area + 24, image + 24, 8); // MXCSR, MXCSR_MASK
-    if (write & 2) memcpy(area + X86_FX_XMM, s->fx + X86_FX_XMM, 256);
-    if (write & 4) memcpy(area + X86_XSAVE_AVX, s->ymmh, sizeof s->ymmh);
+    size_t vectors = 16 * x86_cpu_vector_registers(s);
+    if (write & 2) memcpy(area + X86_FX_XMM, s->fx + X86_FX_XMM, vectors);
+    if (write & 4) memcpy(area + X86_XSAVE_AVX, s->ymmh, vectors);
     bv = (bv & ~rfbm) | (in_use & rfbm);
     memcpy(area + 512, &bv, 8);
     memcpy(s->scratch, area, sizeof area);
@@ -87,14 +88,15 @@ static void xrstor(X86CpuState *s, unsigned flags, uint64_t rfbm) {
     // FXRSTOR's took the XMM registers and MXCSR too: they are this instruction's own
     memcpy(s->fx + X86_FX_XMM, xmm, sizeof xmm);
     memcpy(s->fx + X86_FX_MXCSR, mxcsr, 4);
+    size_t vectors = 16 * x86_cpu_vector_registers(s);
     if (rfbm & 2) {
-        if (bv & 2) memcpy(s->fx + X86_FX_XMM, area + X86_FX_XMM, 256);
-        else memset(s->fx + X86_FX_XMM, 0, 256);
+        if (bv & 2) memcpy(s->fx + X86_FX_XMM, area + X86_FX_XMM, vectors);
+        else memset(s->fx + X86_FX_XMM, 0, vectors);
     }
     if (rfbm & 6) memcpy(s->fx + X86_FX_MXCSR, area + X86_FX_MXCSR, 4); // whatever XSTATE_BV says
     if (rfbm & 4) {
-        if (bv & 4) memcpy(s->ymmh, area + X86_XSAVE_AVX, sizeof s->ymmh);
-        else memset(s->ymmh, 0, sizeof s->ymmh);
+        if (bv & 4) memcpy(s->ymmh, area + X86_XSAVE_AVX, vectors);
+        else memset(s->ymmh, 0, vectors);
     }
 }
 

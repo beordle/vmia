@@ -15,8 +15,13 @@
 // it may use.
 //
 //   compat_fuzz [seed=N] [count=N] [first=N] [units=N] [trunc=N] [isa=sse|avx2|avx512]
-//               [only=CAT,...] [skip=CAT,...] [add=CAT,...] [slots=N] [xhigh=zero] [dump] [data]
+//               [only=CAT,...] [skip=CAT,...] [add=CAT,...] [slots=N] [xhigh=zero] [defined]
+//               [dump] [data]
 //
+// defined, for an engine that computes results itself rather than on the CPU: no result the
+// architecture leaves to the CPU. Each unit ends with an instruction that defines every arithmetic
+// flag (SHLD, BSR and the like do not), and SHLD and SHRD of 16 bits (by more) and the x87's
+// transcendental functions (the last bit) are left out, as is SHA, which the CPU x86-64-v3 has not.
 // trunc=N keeps the first N units of each case (the narrowing); dump prints each case's code in
 // hex, with the offset of each unit, for objdump -D -b binary -mi386.
 //
@@ -75,6 +80,7 @@ static const char *const cat_names[CAT_COUNT] = {"gpr", "bcd",  "string", "stack
                                                  "int80", "tf", "o16stack", "addr16", "xsave", "csw", "vvvv"};
 static unsigned enabled;
 static int isa; // 0 sse4.2, 1 avx2, 2 avx512
+static int opt_defined;
 
 // ---------------------------------------------------------------------------------------------
 // Random numbers.
@@ -445,7 +451,7 @@ static int u_shift(void) {
 }
 
 static int u_shxd(void) {
-    unsigned size = chance(20) ? 2 : 4;
+    unsigned size = chance(20) && !opt_defined ? 2 : 4;
     int cl = chance(50);
     if (cl) {
         if (!is_free(ECX)) return 0;
@@ -814,7 +820,10 @@ static int u_x87(void) {
     if (k == 5) { // D9 E0..FF, the defined ones
         static const uint8_t ops[] = {0xe0, 0xe1, 0xe4, 0xe5, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xf0, 0xf1,
                                       0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff};
-        b(0xd9), b(ops[below(sizeof ops)]);
+        uint8_t op = ops[below(sizeof ops)];
+        int transcendental = (op >= 0xf0 && op <= 0xf3) || op == 0xf9 || op == 0xfb || op >= 0xfe;
+        if (opt_defined && transcendental) return 0;
+        b(0xd9), b(op);
         return 1;
     }
     // Register forms: arithmetic, exchanges, compares into EFLAGS, conditional moves.
@@ -930,6 +939,7 @@ static int u_sse(void) {
     }
     const SseOp *o = &sse_ops[below(sizeof sse_ops / sizeof sse_ops[0])];
     if ((o->flags & WRITES_ECX) && !is_free(ECX)) return 0;
+    if (opt_defined && o->map == 2 && o->op == 0xc8) return 0; // SHA1NEXTE
     int gpr = -1;
     RM x;
     unsigned reg = below(8);
@@ -1641,7 +1651,10 @@ static void unit(int simple) {
         uint8_t *start = P;
         unsigned saved_r = R;
         int depth = stack_depth;
-        if (units[i].fn()) return;
+        if (units[i].fn()) {
+            if (opt_defined) b(0x3c), b(0x5a); // CMP AL, 5Ah
+            return;
+        }
         P = start, R = saved_r, stack_depth = depth, overflow = 0;
     }
 }
@@ -1955,6 +1968,7 @@ int main(int argc, char **argv) {
         // xmm8-15 of the 64-bit code zero: an XRSTOR that leaves SSE or AVX state initial in 32-bit
         // code leaves it so in the worker only then (keep_wide_registers, engine/shadow).
         else if (!strcmp(a, "xhigh=zero")) opt_xhigh_zero = 1;
+        else if (!strcmp(a, "defined")) opt_defined = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
             return 2;

@@ -3469,15 +3469,6 @@ static void save_regs(WasmThread *t) {
         return;
     }
     nommu_x86_save_regs(&t->s, t->xsave, sizeof t->xsave, &t->regs);
-    t->regs.cs = t->s.compat ? 0x23 : 0x33;
-    memset(t->regs.compat_tls, 0, sizeof(t->regs.compat_tls));
-    for (int i = 0; i < 3; ++i) {
-        if (t->s.gdt_tls[i]) {
-            t->regs.compat_tls[i][0] = t->s.gdt_tls[i];
-            t->regs.compat_tls[i][1] = 0xfffffu;
-            t->regs.compat_tls[i][2] = 0x51u; // 32-bit, limit_in_pages, useable
-        }
-    }
 }
 static void load_regs(WasmThread *t) {
     if (is_cross(t->process)) {
@@ -3485,12 +3476,6 @@ static void load_regs(WasmThread *t) {
         return;
     }
     nommu_x86_load_regs(&t->s, &t->regs);
-    if ((t->regs.cs & 0xffff) == 0x23 || (t->regs.cs & 0xffff) == 0x33)
-        t->s.compat = (t->regs.cs & 0xffff) == 0x23;
-    if (t->s.compat) {
-        t->s.rip = (uint32_t)t->s.rip;
-        t->s.gpr[X86_RSP] = (uint32_t)t->s.gpr[X86_RSP];
-    }
 }
 
 // ---- Threads ending -------------------------------------------------------------------------------
@@ -3643,9 +3628,7 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
         task->regs = regs;
         if (fault) {
             if (!a64) {
-                t->regs.trapno = t->s.exit_info[3] & 0xffffffffu;
-                t->regs.error = t->s.exit_info[3] >> 32;
-                t->regs.cr2 = fault[0] == SIGSEGV_ || fault[0] == 7 ? address : 0;
+                x86_cpu_trap_context(&t->s, &t->regs);
             }
             kernel_signal_fault(task, fault[0], fault[1], address);
         } else {
@@ -4164,27 +4147,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             void *held = wasm_memory_hold(&self->process);
             if (t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
                 op2[0] == 0xcd && op2[1] == 0x80) {
-                uint32_t nr32 = (uint32_t)t->s.gpr[0];
-                if (nr32 == 243) { // IA-32 set_thread_area
-                    uint32_t desc[4] = {0};
-                    uint64_t uaddr = (uint32_t)t->s.gpr[3];
-                    if (guest_copy_in(&self->space.memory, uaddr, desc, sizeof(desc))) {
-                        t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_EFAULT;
-                    } else {
-                        int32_t entry = (int32_t)desc[0];
-                        if (entry == -1) entry = 12;
-                        if (entry < 12 || entry >= 15) {
-                            t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_EINVAL;
-                        } else {
-                            t->s.gdt_tls[entry - 12] = desc[1];
-                            desc[0] = (uint32_t)entry;
-                            guest_copy_out(&self->space.memory, uaddr, desc, sizeof(desc));
-                            t->s.gpr[0] = 0;
-                        }
-                    }
-                } else {
-                    t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_ENOSYS;
-                }
+                t->s.gpr[X86_RAX] = (uint64_t)nommu_x86_compat_syscall(&t->s, &self->space.memory);
                 wasm_memory_release(held);
             } else {
                 wasm_memory_release(held);
@@ -4997,7 +4960,7 @@ static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *
         first->s = from->s;
         first->s.gpr[X86_RAX] = 0;
         if (request->stack) first->s.gpr[X86_RSP] = request->stack;
-        if (request->flags & KERNEL_CLONE_SETTLS) first->s.fs_base = request->tls;
+        if (request->flags & KERNEL_CLONE_SETTLS) x86_cpu_set_base(&first->s, 4, request->tls);
     }
     first->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     return 0;
@@ -5080,7 +5043,7 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
         child->s = parent->s;
         child->s.gpr[X86_RAX] = 0;
         if (request.stack) child->s.gpr[X86_RSP] = request.stack;
-        if (request.flags & KERNEL_CLONE_SETTLS) child->s.fs_base = request.tls;
+        if (request.flags & KERNEL_CLONE_SETTLS) x86_cpu_set_base(&child->s, 4, request.tls);
     }
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID) child->clear_child_tid = request.child_tid;
     ++self->live_threads;
@@ -6432,9 +6395,6 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
             snprintf(err_msg, err_cap, "cannot decode snapshot thread registers");
             return dec_err;
         }
-        if ((t->regs.cs & 0xffff) == 0x23 || (t->regs.cs & 0xffff) == 0x33)
-            t->s.compat = (t->regs.cs & 0xffff) == 0x23;
-        for (int g = 0; g < 3; ++g) t->s.gdt_tls[g] = t->regs.compat_tls[g][0];
         proc->live_threads++;
         kernel_task_link(&t->task);
         kernel_sched_add(&worker.sched, &t->sched, &t->task);

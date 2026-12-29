@@ -513,6 +513,32 @@ bounded "$guest_limit" 'the sound card' "$node" "$repo/tests/wasm/sound.mjs" --e
 bounded "$guest_limit" 'sound through a snapshot' "$node" "$repo/tests/wasm/sound.mjs" --snapshot 'sound: holding' \
     "$out/vmia.wasm" "$out/sound.pack" /sound held || failures=$((failures + 1))
 
+# 32-bit code (refactor/37-ir.md, section 6.1), as the CPU runs it: every case of tests/linux/compat.c,
+# and random code (compat_fuzz.c, "defined": the results the architecture says).
+mkdir -p "$out/compat32"
+for program in compat compat_fuzz; do
+    "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repo/tests/linux/$program.c" \
+        -o "$out/compat32/$program"
+done
+python3 "$runtime/tools/pack_rootfs.py" "$out/compat32" "$out/compat32.pack" >/dev/null
+for program in compat 'compat_fuzz seed=1 count=400 isa=sse defined skip=int80,tf,xsave,smc' \
+    'compat_fuzz seed=2 count=400 isa=sse defined skip=int80,tf,xsave,smc'; do
+    # shellcheck disable=SC2086 # the program's arguments
+    if bounded "$native_limit" "$program, natively" "$out/compat32/"$program >"$out/want" 2>/dev/null; then
+        bounded "$guest_limit" "$program" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+            --image "c=$out/compat32.pack" run c /$program >"$out/got" 2>&1 || :
+        if cmp -s "$out/want" "$out/got"; then
+            printf 'wasm: 32-bit code, %s: %s lines as the CPU gives them\n' "$program" "$(wc -l <"$out/want")"
+        else
+            printf 'wasm: 32-bit code, %s: differs from the CPU\n' "$program"
+            diff "$out/want" "$out/got" | head -n 10
+            failures=$((failures + 1))
+        fi
+    else
+        printf 'wasm: 32-bit code: %s does not run natively here, skipped\n' "$program"
+    fi
+done
+
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
 # pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;
 # what the embedder hands over is typed at it. Its output modes end lines with CR LF, as Linux's;

@@ -26,6 +26,7 @@ typedef struct Lift {
     uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
     uint8_t inline_float; // X86LiftOptions.inline_float
+    uint8_t mmx; // the block's last x87 or MMX instruction was one that entered MMX state (lift_sse.c)
     uint8_t compat; // 32-bit compatibility mode (CS 0x23)
     // What the current instruction writes to the state, put when it ends (the precise-state
     // order, ir.h), and what the block's earlier ones left in a slot: reads of a slot see both.
@@ -105,6 +106,8 @@ void lift_xgetbv(Lift *l);
 
 // lift_x87.c: the x87 (D8..DF) and FWAIT, as lift_sse; FXSAVE (reg 0) and FXRSTOR (1) of 0F AE.
 int lift_x87(Lift *l);
+// #MF before a waiting instruction, an MMX one among them: an exception the control word does not mask.
+void lift_x87_pending(Lift *l);
 int lift_fxsave(Lift *l, unsigned reg);
 
 #endif

@@ -522,6 +522,8 @@ tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/sound.c                 LKVH
+tests/linux/compat.c                LV
+tests/linux/compat_fuzz.c           LV
 tests/linux/audio_file.py           L
 tests/linux/fork_after_write.c      V
 tests/linux/isa_*                   LK
