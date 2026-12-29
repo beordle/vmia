@@ -2699,6 +2699,7 @@ static int aot_start(void) {
     const char *setting = debug_option("aot");
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
+    if (setting && !strcmp(setting, "check-loops")) worker.live_gcache.wasm_flags |= IR_WASM_F_LOOP_CHECK;
     aot.profiling |= debug_option("aot-profile") != NULL;
     aot.live_profile = debug_option("aot-profile-hot") != NULL;
     const char *jit = debug_option("aot-jit");
@@ -2799,6 +2800,7 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
     t->aot_ctx.jumps = (uint32_t)(uintptr_t)jumps;
     t->aot_ctx.jump_mask = mask;
     t->aot_ctx.cross_depth = 0;
+    wasm_aot_ctx_enter(&t->aot_ctx);
 }
 
 // Run compiled code at t->s.rip (`function`) with the given scheduling budget.
@@ -6977,7 +6979,7 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
                                .gui = true, .gui_screen = true, .gpu = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
-    {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
+    {"aot", "off|stats|check-loops", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each; check-loops: look at each address of the loops made to look at none, and trap where one is wrong"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
     {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
     {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
