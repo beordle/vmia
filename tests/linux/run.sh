@@ -531,7 +531,12 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
         sleep "$EXPECT_HUNG" & nap=$!
         wait "$nap"
         : >"$out/.hung"
+        # What they are doing, for the failed output kept: were they stuck or slow, and where.
         # shellcheck disable=SC2046 # one pid per word
+        if command -v python3 >/dev/null 2>&1; then
+            python3 "$here/../flaky/state.py" $(host_tree "$watched_job") >"$out/.hung" 2>&1 || :
+        fi
+        # shellcheck disable=SC2046
         kill -STOP $(host_tree "$watched_job") 2>/dev/null || :
         # shellcheck disable=SC2046
         kill -KILL $(host_tree "$watched_job") 2>/dev/null || :
@@ -542,6 +547,7 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
     kill -TERM "$watched_dog" 2>/dev/null || :
     wait "$watched_dog" 2>/dev/null || :
     if [ -e "$out/.hung" ]; then
+        cat "$out/.hung" >>"$watched_err"
         rm -f "$out/.hung"
         hung=1
         # For the failed output kept, and a registered hang's signature (tests/flaky/known.txt).

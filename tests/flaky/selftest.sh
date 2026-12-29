@@ -11,7 +11,8 @@
 # when the entry is another cell's or its signature misses an attempt. flaky.py lookup (the
 # external suites' side) decides each case as flaky.sh did, and flaky.py report lists the three
 # kinds, keeps the failed attempts' logs, and reports an entry that stays quiet as one to remove.
-# tests/elf-runtime/suite.py's reruns (rerun_failures) decide stand-in cases alike.
+# tests/elf-runtime/suite.py's reruns (rerun_failures) decide stand-in cases alike. state.py says of
+# a hung program (hang.c) whether it is stuck and where.
 # Without python3 the Python half says that it skipped.
 set -eu
 
@@ -162,12 +163,36 @@ for case in problems:
 (out / 'linux-native.flaky' / 'flaky-records.tsv').rename(out / 'linux-native.flaky' / 'fixture-records.tsv')
 sys.exit(bool(problems))
 EOF
+    # What a hung test was doing (state.py), as the external suites' runner asks at a timeout.
+    if [ "$(uname -s)" != Linux ]; then
+        state_check='state.py: skipped (it reads Linux'"'"'s /proc)'
+    elif ! ${CC:-cc} -O1 -pthread "$here/hang.c" -o "$out/hang" 2>"$out/hang.log"; then
+        problem "hang.c does not compile: $(tail -n 3 "$out/hang.log")"
+    else
+        state_check='state.py: ok (stuck and spinning told apart, and where each thread stands)'
+        python3 - "$here/../elf-runtime" "$out/hang" >"$out/state.log" 2>&1 <<'EOF' || problem "state.py: $(tail -n 60 "$out/state.log")"
+import re
+import sys
+sys.path.insert(0, sys.argv[1])
+import backends
+for word, says in (('stuck', 'none ran: it is stuck'), ('spins', 'some ran: it is slow, or it spins')):
+    launch = backends.Launch([sys.argv[2], word], {}, None)
+    fields = backends.execute(launch, '/', 0.5)
+    state = fields['state']
+    print(state)
+    assert fields['timed_out'] and says in state, word
+    assert re.search(r'futex wait on 0x[0-9a-f]+ for a change from 0x7: it is 0x7, no timeout\n    at .*waits_here\+', state)
+    assert word != 'spins' or re.search(r'in no system call\n    at spins_here\+', state)
+assert not backends.execute(backends.Launch(['/bin/true'], {}, None), '/', 30)['state']
+EOF
+    fi
 fi
 
 # The verdicts, one line each; everything when something is wrong.
 printf 'flaky self-test: the fixture cases decided as they must:\n'
 grep -E '^[a-z-]+: (ok|FAILED)' "$out/run.log" | sed 's/;.*/)/; s/^/  /'
 grep -E '^(PASS|FAIL) ' "$out/suite.log" 2>/dev/null | sed 's/;.*//; s/^/  suite.py: /' || :
+[ -z "${state_check:-}" ] || printf '  %s\n' "$state_check"
 if [ "$problems" -ne 0 ]; then
     sed 's/^/    /' "$out/run.log" "$out/report.3" 2>/dev/null || :
     printf 'flaky self-test: %d problems\n' "$problems"
