@@ -30,18 +30,6 @@
 #define HOST_CHANNEL_SLOTS 8
 #define HOST_FUSE_FILES 16
 
-// Shared socket, pty, netlink, and lock tables sized for a single browser instance.
-// Keep fd/object/unix endpoint counts at full desktop capacity (1024/4096) so multi-process
-// Wine/Electron snapshots with hundreds of open pipes, eventfds, and AF_UNIX sockets never hit ENFILE.
-#define HOST_INET_SOCKETS 256
-#define HOST_BROKER_SOCKETS 256
-#define HOST_PTY_ENDS 32
-#define HOST_NETLINK_SOCKETS 32
-#define HOST_INSTANCE_FILE_LOCKS 512
-#define HOST_INSTANCE_POSIX_LOCK_WAITERS 256
-#define HOST_INSTANCE_EPOLL_WAITERS 256
-#define HOST_SHARED_FUTEX_WAITERS 512
-
 // Android Binder: minimal placeholder on Wasm (unused by Linux ELF guests).
 #define HOST_BINDER_PROCS 4
 #define HOST_BINDER_NODES 16

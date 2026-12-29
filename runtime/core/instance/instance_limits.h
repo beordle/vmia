@@ -6,11 +6,65 @@
 // address in any process. Each limit, when reached, fails with the errno Linux gives when the
 // matching resource of its own runs out (refactor/12-fuse.md, "Capacities").
 //
-// The pools of bytes (pipes, AF_UNIX and loopback TCP data, the shadow engine's shared index) are
-// the host's to size, by what memory the instance costs it: host_instance_limits.h, found through
+// The pools of bytes (pipes, AF_UNIX and loopback TCP data, the shadow engine's shared index) and the
+// process table are the host's to size, by what memory the instance costs it: host_instance_limits.h, found through
 // the include path (-I runtime/host/<name>), as host_sync_host.h is.
 
 #include "host_instance_limits.h"
+
+// How many files, pipes, sockets, events, locks and waiters the instance has at once is Linux's
+// behaviour, so it is said here, once, and is the same on every host. Linux has no such count short
+// of fs.file-max, and one Windows program under Wine has thousands: its server holds each file and
+// section the program opens and sends it with SCM_RIGHTS, each a shared description, an object, a
+// hold for each process that has it and a right while it is in flight (refactor/14-unix-sockets.md,
+// "Capacities"). A record is 24 to a few hundred bytes, and every host gives the instance memory that
+// costs nothing before it is touched, which the tables are only as far as they are used. A host whose
+// whole memory is smaller than the tables (ESP32's 8 MiB) says less in host_instance_limits.h.
+#ifndef HOST_OBJECTS
+#define HOST_OBJECTS 65536
+#endif
+#ifndef HOST_OBJECT_HOLDS
+#define HOST_OBJECT_HOLDS 262144
+#endif
+#ifndef HOST_TMPFS_DESCRIPTIONS
+#define HOST_TMPFS_DESCRIPTIONS 65536
+#endif
+#ifndef HOST_UNIX_RIGHTS
+#define HOST_UNIX_RIGHTS 65536
+#endif
+#ifndef HOST_PIPE_ENDS
+#define HOST_PIPE_ENDS 4096
+#endif
+#ifndef HOST_PIPES
+#define HOST_PIPES 2048
+#endif
+#ifndef HOST_EVENTS
+#define HOST_EVENTS 4096
+#endif
+#ifndef HOST_INET_SOCKETS
+#define HOST_INET_SOCKETS 1024
+#endif
+#ifndef HOST_BROKER_SOCKETS
+#define HOST_BROKER_SOCKETS 1024
+#endif
+#ifndef HOST_PTY_ENDS
+#define HOST_PTY_ENDS 256
+#endif
+#ifndef HOST_NETLINK_SOCKETS
+#define HOST_NETLINK_SOCKETS 128
+#endif
+#ifndef HOST_INSTANCE_FILE_LOCKS
+#define HOST_INSTANCE_FILE_LOCKS 4096
+#endif
+#ifndef HOST_INSTANCE_POSIX_LOCK_WAITERS
+#define HOST_INSTANCE_POSIX_LOCK_WAITERS 1024
+#endif
+#ifndef HOST_INSTANCE_EPOLL_WAITERS
+#define HOST_INSTANCE_EPOLL_WAITERS 1024
+#endif
+#ifndef HOST_SHARED_FUTEX_WAITERS
+#define HOST_SHARED_FUTEX_WAITERS 1024
+#endif
 
 #ifndef HOST_CHANNELS
 #define HOST_CHANNELS 2048
@@ -36,59 +90,14 @@
 #ifndef HOST_UNIX_MESSAGES
 #define HOST_UNIX_MESSAGES 8192
 #endif
-#ifndef HOST_UNIX_RIGHTS
-#define HOST_UNIX_RIGHTS 4096
-#endif
 #ifndef HOST_UNIX_HOLDS
 #define HOST_UNIX_HOLDS 4096
 #endif
 #ifndef HOST_UNIX_NAME_BUCKETS
 #define HOST_UNIX_NAME_BUCKETS 256
 #endif
-#ifndef HOST_OBJECTS
-#define HOST_OBJECTS 1024
-#endif
-#ifndef HOST_PIPE_ENDS
-#define HOST_PIPE_ENDS HOST_OBJECTS
-#endif
-#ifndef HOST_PIPES
-#define HOST_PIPES HOST_OBJECTS
-#endif
-#ifndef HOST_EVENTS
-#define HOST_EVENTS HOST_OBJECTS
-#endif
-#ifndef HOST_PTY_ENDS
-#define HOST_PTY_ENDS 256
-#endif
-#ifndef HOST_NETLINK_SOCKETS
-#define HOST_NETLINK_SOCKETS 128
-#endif
-#ifndef HOST_TMPFS_DESCRIPTIONS
-#define HOST_TMPFS_DESCRIPTIONS 1024
-#endif
-#ifndef HOST_INET_SOCKETS
-#define HOST_INET_SOCKETS 1024
-#endif
-#ifndef HOST_BROKER_SOCKETS
-#define HOST_BROKER_SOCKETS 1024
-#endif
-#ifndef HOST_OBJECT_HOLDS
-#define HOST_OBJECT_HOLDS 8192
-#endif
-#ifndef HOST_INSTANCE_FILE_LOCKS
-#define HOST_INSTANCE_FILE_LOCKS 4096
-#endif
-#ifndef HOST_INSTANCE_POSIX_LOCK_WAITERS
-#define HOST_INSTANCE_POSIX_LOCK_WAITERS 1024
-#endif
 #ifndef HOST_INSTANCE_EPOLL_WATCHES
 #define HOST_INSTANCE_EPOLL_WATCHES 8192
-#endif
-#ifndef HOST_INSTANCE_EPOLL_WAITERS
-#define HOST_INSTANCE_EPOLL_WAITERS 1024
-#endif
-#ifndef HOST_SHARED_FUTEX_WAITERS
-#define HOST_SHARED_FUTEX_WAITERS 1024
 #endif
 
 enum {
