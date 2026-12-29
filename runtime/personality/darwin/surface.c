@@ -380,8 +380,8 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwi
     // bypasses copy_frame_backing and all CPU pixel copies when active.
     if (darwin && darwin->scanout_present_gpu && !surface->host_ref && surface->mapping) {
         uint64_t page = task->process->memory->page_size;
-        if (surface->length >= 2 * page + display.size) {
-            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + 2 * page);
+        if (surface->length >= page + display.size) {
+            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + page);
             if (pixels_va && darwin->scanout_present_gpu(pixels_va, display.width, display.height)) {
                 return 0;
             }
