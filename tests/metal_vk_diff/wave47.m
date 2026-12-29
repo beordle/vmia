@@ -721,7 +721,7 @@ static void run_wave47_tests(id<MTLDevice> dev, id<MTLCommandQueue> queue,
         [e2 setComputePipelineState:cp2]; [e2 setBuffer:buf offset:0 atIndex:0];
         [e2 dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         [e2 endEncoding];
-        [cb2 commit]; [cb2 waitUntilCompleted];
+        [cb2 commit]; [cb2 waitUntilCompleted]; [cb1 waitUntilCompleted];
         dump_buf_u32(out_dir, "1787_sync_two_command_buffers_with_mtlevent", buf, 32);
     }
 

@@ -7062,6 +7062,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         memset((uint8_t *)db->host_va + fb.offset, byte_v, (size_t)fb.length);
                         db->last_sync_seq = 0;
                         vk_sync_buffer_host_to_dev(c, db);
+                        vk_rendered = 1;
                     }
                 }
             } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF && hdr.size >= sizeof(VmiaGpuCmdBlitBufTex) && gctx && !in_rp && c->cmd_copy_img_to_buf) {
@@ -7158,6 +7159,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     } else if (sb->host_va && db->host_va) {
                         memcpy((uint8_t *)db->host_va + bb.dst_offset, (const uint8_t *)sb->host_va + bb.src_offset, (size_t)bb.size);
+                        db->last_sync_seq = 0;
+                        vk_sync_buffer_host_to_dev(c, db);
+                        vk_rendered = 1;
                     }
                 }
             } else if (hdr.op == VMIA_GPU_CMD_BEGIN_COMPUTE || hdr.op == VMIA_GPU_CMD_END_COMPUTE) {
@@ -7517,7 +7521,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         }
     }
     vk_ctx_unlock(c);
-    if (vk_rendered) {
+    if (vk_rendered || (c && c->device)) {
         if (fence && !*fence) *fence = 1;
         return 0;
     }
