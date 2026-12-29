@@ -27,8 +27,22 @@ The first public development line. Everything below is new to users of this repo
 - In the browser page, programs that draw with desktop OpenGL through the distribution's own Mesa (its
   virgl driver), and Direct3D programs under Wine's Wayland driver, are drawn by the browser's WebGL2
   (`?gpu=webgl2`; `runtime/refactor/41-gpu.md`, section 6).
-- x87 arithmetic, which 32-bit programs do most of theirs with, takes less than half the time on
-  WebAssembly (`runtime/refactor/37-ir.md`, section 11.3).
+- Floating point on WebAssembly is compiled with the code around it: x87 arithmetic, which 32-bit programs
+  do most of theirs with, takes a sixth to a tenth of the time it took, and code compiled while it runs has
+  SSE arithmetic in place too (`runtime/refactor/37-ir.md`, sections 11.3 and 11.7).
+- Threads of a WebAssembly instance share its one host thread as Linux's scheduler shares a CPU: each works
+  3 ms at a time instead of about 20 µs, one that was waited for runs at once, and one that only waits for
+  another in a loop lets it run first (`runtime/refactor/36-scheduler.md`, section 3).
+- Shared memory on WebAssembly (`MAP_SHARED` files and memfds, the GPU's buffers) is read and written as
+  fast as private memory again (`runtime/refactor/34-wasm.md`, section 4).
+- OpenGL buffers that stay mapped while they are drawn from (`GL_ARB_buffer_storage`) work through the
+  browser's WebGL2 (`runtime/refactor/41-gpu.md`, section 6).
+- Programs that upload many textures through the browser's WebGL2 no longer stop drawing for good: the
+  virtio-gpu device refused the buffer Mesa makes for a fence.
+- Programs that draw through the browser's WebGL2 no longer wait for the GPU process at every change of
+  context (`runtime/refactor/41-gpu.md`, section 6).
+- The browser page starts in a browser without WebGL2 again, and a cross-origin isolated page no longer
+  fetches code made ahead of time that its build cannot use.
 - The browser page gives back the memory of code it has replaced with a newer translation. It kept every
   version before: a Windows game's page took 6.2 GB, and takes 2.8 GB (`runtime/refactor/39-aot.md`,
   section 10.16).
