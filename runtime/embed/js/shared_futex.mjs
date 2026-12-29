@@ -5,7 +5,9 @@
 // successor to the mutex with FUTEX_REQUEUE). Atomics cannot move a waiter to another word: a
 // requeued waiter is woken instead, the spurious wakeup every futex waiter allows for. The
 // priority-inheritance operations, whose state is the kernel's, still go to it (null).
-export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n, stw = null) {
+//
+// Nor does the kernel wake one when another thread ends the program: `ended` tells, and the wait is 'ended'.
+export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n, stw = null, ended = null) {
   const addr = Number(a0) >>> 0;
   if ((addr & 3) !== 0 || addr + 4 > guestMemory.buffer.byteLength) return -14n; // -EFAULT
   const op = Number(a1) | 0;
@@ -41,6 +43,7 @@ export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n,
       if (r === 'ok') return 0n;
       if (stw && Atomics.load(stw, 0) === 1) return 'stw';
       if (performance.now() >= deadline) return -110n; // -ETIMEDOUT
+      if (ended?.()) return 'ended';
     }
   }
   if (cmd === 1 /* FUTEX_WAKE */ || cmd === 10 /* FUTEX_WAKE_BITSET */) {

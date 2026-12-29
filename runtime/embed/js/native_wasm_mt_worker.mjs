@@ -4,6 +4,7 @@
 // Runs in Node worker_threads or browser Web Worker, sharing both vmia-mt.wasm's
 // SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
+import {endGuest, reasonOf} from './guest_exit.mjs';
 import {newGuestThread, workerPort} from './guest_thread.mjs';
 import {kernelStubs} from './kernel_stubs.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
@@ -148,7 +149,11 @@ async function runGuestThread(msg, postMsg) {
       return 0n;
     }
     if (bNr === 98n) {
-      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3, b4, b5, stw);
+      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3, b4, b5, stw, () => {
+        vx.vmia_native_wasm_syscall_on(proc, threadPtr, 172n, 0n, 0n, 0n, 0n, 0n, 0n, actionPtr); // getpid
+        return vmiaView().getInt32(actionPtr, true) === 1;
+      });
+      if (fr === 'ended') endGuest(new ThreadExit());
       if (fr === 'stw') {
         if (asyncBase) triggerStwUnwind(0n);
         return 0n;
@@ -179,7 +184,7 @@ async function runGuestThread(msg, postMsg) {
         return 0n;
       }
     }
-    if (bNr === 93n) throw new ThreadExit();
+    if (bNr === 93n) endGuest(new ThreadExit());
     if (bNr === 0x564d0006n) {
       const thread = newGuestThread({
         exports: vx, kernelMemory: vmiaMemory, proc, program: msg.program, guestMemory, stwSab,
@@ -197,7 +202,7 @@ async function runGuestThread(msg, postMsg) {
     syncSyscall(bNr, b0, b1, b2, b3, b4, b5, true, 0n);
     const ret = vx.vmia_native_wasm_syscall_on(proc, threadPtr, bNr, b0, b1, b2, b3, b4, b5, actionPtr);
     const act = vmiaView().getInt32(actionPtr, true);
-    if (act === 1) throw new ThreadExit();
+    if (act === 1) endGuest(new ThreadExit());
     syncSyscall(bNr, b0, b1, b2, b3, b4, b5, false, ret);
     if (stw && asyncBase && Atomics.load(stw, 0) === 1) {
       triggerStwUnwind(ret);
@@ -258,7 +263,9 @@ async function runGuestThread(msg, postMsg) {
       break;
     }
   } catch (e) {
-    if (!(e instanceof ThreadExit)) {
+    if (!(reasonOf(e) instanceof ThreadExit)) {
+      // Its trap ends the program, as one of the main thread does, which may be asleep until this one is done.
+      vx.vmia_native_wasm_syscall_on(proc, threadPtr, 94n, 125n, 0n, 0n, 0n, 0n, 0n, actionPtr); // exit_group
       postMsg({type: 'error', message: String(e?.stack || e)});
     }
   } finally {

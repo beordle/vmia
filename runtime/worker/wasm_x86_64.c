@@ -3592,6 +3592,18 @@ static int park_on_async_io(WasmThread *t) {
     return KERNEL_SLICE_PARKED;
 }
 
+// A thread's exit_group: its process's other threads end as they reach the kernel.
+static void end_process(KernelTask *task, int status) {
+    if (!kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
+        finish(status);
+        return;
+    }
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    kernel_process_end_request(task->process, status << 8);
+    kernel_process_end_apply(task->process);
+    kernel_lock_release(task);
+}
+
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
@@ -3611,17 +3623,7 @@ static int system_call(WasmThread *t) {
         atomic_store(&t->host.kicked, 1); // a stop or a freeze: asked at the next safe point
     if (!result.exited && task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS && kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
-        // exit_group of a process that ends alone: its other threads end as they reach the kernel.
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        kernel_process_end_request(task->process, ((int32_t)result.value & 0xff) << 8);
-        kernel_process_end_apply(task->process);
-        kernel_lock_release(task);
-    }
-    if (result.exited == GUEST_EXIT_PROCESS && !kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
-        finish((int)result.value & 0xff);
-        return end_thread(t, (int)result.value);
-    }
+    if (result.exited == GUEST_EXIT_PROCESS) end_process(task, (int)result.value & 0xff);
     if (result.exited) return end_thread(t, (int)result.value);
     if (t->process->native_wasm) return KERNEL_SLICE_YIELD;
     load_regs(t);
@@ -4727,6 +4729,7 @@ int64_t vmia_native_wasm_syscall_on(uint32_t proc, uint32_t thread_ptr, uint64_t
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
     task->regs = NULL;
     kernel_lock_release(task);
+    if (result.exited == GUEST_EXIT_PROCESS) end_process(task, (int)result.value & 0xff);
     kernel_current = prev_cur;
     if (result.exited || task->exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
         if (action_out) *action_out = 1;

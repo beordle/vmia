@@ -1211,6 +1211,7 @@ tasks:
       node tests/wasm/native_wasm_dylink_advanced.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-adv"
       node tests/wasm/native_wasm_mt_pthread.mjs "$WASM_MT" "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-mt"
       node tests/wasm/native_wasm_thread_spawn.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-threads"
+      node tests/wasm/native_wasm_exit.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-exit"
       node tests/wasm/native_wasm_swap.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-swap"
       node tests/wasm/native_wasm_sjlj_signal.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-sjlj"
       if [ -x "$VMIA_MOON_OUT/rootfs-x86_64/sbin/apk" ]; then
@@ -1224,6 +1225,7 @@ tasks:
       - 'runtime/embed/js/native_wasm_mt_worker.mjs'
       - 'runtime/embed/js/thread_spawner.mjs'
       - 'runtime/embed/js/guest_thread.mjs'
+      - 'runtime/embed/js/guest_exit.mjs'
       - 'runtime/embed/js/kernel_stubs.mjs'
       - 'runtime/embed/js/shared_futex.mjs'
       - 'runtime/embed/js/swap.mjs'
@@ -1234,6 +1236,8 @@ tasks:
       - 'runtime/tools/vmia_mkapk.py'
       - 'runtime/worker/wasm_x86_64.c'
       - 'tests/wasm/native_wasm_dylink_advanced.mjs'
+      - 'tests/wasm/native_wasm_exit.mjs'
+      - 'tests/wasm/exit.cpp'
       - 'tests/wasm/native_wasm_mt_pthread.mjs'
       - 'tests/wasm/native_wasm_swap.mjs'
       - 'tests/wasm/native_wasm_thread_spawn.mjs'

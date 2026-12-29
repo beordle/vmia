@@ -109,6 +109,7 @@ def build_worker_source(runtime: Path) -> str:
         f"const {{ {names} }} = (() => {{\n{strip_es_module_syntax((runtime / 'embed/js' / file).read_text('utf-8'))}\nreturn {{ {names} }};\n}})();\n"
         for file, names in (
             ("guest_thread.mjs", "describeGuestThread, newGuestThread, workerFactory"),
+            ("guest_exit.mjs", "endGuest, reasonOf"),
             ("shared_futex.mjs", "handleSharedFutex"),
             ("swap.mjs", "nativeWasmSwapSyscall, openSwapBackend, swapImports"),
         )

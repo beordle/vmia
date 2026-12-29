@@ -89,6 +89,8 @@ SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.m
 
 2026-12-28 在 WebKitGTK 2.52.6（Linux x86-64，`tests/wasm/webkit.mjs`）上，guest 不插桩：改之前建一个线程并等它，12 秒没有结果；改之后 24 个线程一个建一个 1.2 秒，40 个同时存在 1.0 秒，中途结束网页的 worker 后线程不再运行。
 
+**怎么结束程序。** `exit`、`execve` 和崩溃都发生在 guest 调用 JavaScript 的途中，得把它的调用栈整个丢掉。抛 JavaScript 异常不行：C++ 的 `catch (...)` 会接住它，而 `std::terminate` 里正有一个，于是 `abort` 永远不结束。`guest_exit.mjs` 的 `endGuest` 因此用一个真的 wasm trap，它不会被 wasm 接住，JavaScript 再抛出同一个对象也一样；结束的原因记在旁边，外层用 `reasonOf` 取回。别的线程 `exit_group` 或崩溃时，睡在 `Atomics.wait` 里的线程没人叫醒，所以每段等待之后问一次 core 程序是否已经结束。检查：`tests/wasm/native_wasm_exit.mjs`（在 Node，主线程和另一个线程各四种结束方式）；2026-12-29 同样的程序在 WebKitGTK 2.52.6 上也都结束。
+
 优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
 
 ### 2.9 `munmap` 的页都能再用

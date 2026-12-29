@@ -74,6 +74,7 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread.mjs';
+import {endGuest, reasonOf} from './guest_exit.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
@@ -173,15 +174,10 @@ class Exit extends Error {
   constructor(code) {
     super(`exit ${code}`);
     this.code = code;
-    this.vmiaControlFlow = true;
   }
 }
 
-class ExecveReplaced {
-  constructor() {
-    this.vmiaControlFlow = true;
-  }
-}
+class ExecveReplaced {}
 
 // The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
 // message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
@@ -612,7 +608,7 @@ export class Vmia {
       proc, 56n, -100n, BigInt(base), 0x800n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
     );
     const openAct = this.#view().getInt32(entry.actionPtr, true);
-    if (openAct === 1) throw new Exit(Number(fd & 0xffn));
+    if (openAct === 1) endGuest(new Exit(Number(fd & 0xffn)));
     if ((openAct !== 0 && openAct !== 4) || fd < 0n) return null;
     const readBuf = base + 4096;
     const chunkCap = 61440;
@@ -626,7 +622,7 @@ export class Vmia {
           proc, 63n, fd, BigInt(readBuf), BigInt(chunkCap), 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
         );
         const readAct = this.#view().getInt32(entry.actionPtr, true);
-        if (readAct === 1) throw new Exit(Number(n & 0xffn));
+        if (readAct === 1) endGuest(new Exit(Number(n & 0xffn)));
         if (readAct !== 0 && readAct !== 4) { readErr = true; break; }
         if (n === -4n || n === -512n) continue; // -EINTR / -ERESTARTSYS
         if (n < 0n) { readErr = true; break; }
@@ -1302,7 +1298,7 @@ export class Vmia {
     switch (n) {
       // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
       case 19: case 20: case 23: case 24: case 32: case 46: case 47: case 55: case 57: case 62:
-      case 81: case 82: case 83: case 93: case 94: case 124: case 129: case 131:
+      case 81: case 82: case 83: case 93: case 94: case 124: case 129: case 130: case 131:
       case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
       case 198: case 201: case 210: case 215: case 226: case 233:
         return true;
@@ -1863,7 +1859,11 @@ export class Vmia {
           return 0n;
         }
       }
-      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3, b4, b5);
+      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3, b4, b5, null, () => {
+        this.#exports.vmia_native_wasm_syscall(proc, 172n, 0n, 0n, 0n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr); // getpid
+        return this.#view().getInt32(entry.actionPtr, true) === 1;
+      });
+      if (fr === 'ended') return this.#nativeWasmSyscall(proc, 172n, 0n, 0n, 0n, 0n, 0n, 0n); // which ends it
       if (fr !== null) return fr;
     }
 
@@ -2022,7 +2022,7 @@ export class Vmia {
       if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
       if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
       if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
-      throw new ExecveReplaced();
+      endGuest(new ExecveReplaced());
     }
     const action = this.#view().getInt32(entry.actionPtr, true);
     if (action === 1) {
@@ -2037,7 +2037,7 @@ export class Vmia {
         dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
         return 0n;
       }
-      throw new Exit(Number(ret & 0xffn));
+      endGuest(new Exit(Number(ret & 0xffn)));
     }
     if (action === 2) {
       cur.parked = true;
@@ -2180,13 +2180,13 @@ export class Vmia {
             entry.sigDepth = depth;
             if (normalReturn) {
               const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
-              if (exitCode >= 0) throw new Exit(exitCode & 0xff);
+              if (exitCode >= 0) endGuest(new Exit(exitCode & 0xff));
             }
           }
           if (cur.parked || entry.pendingFork) return;
         } else {
           const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
-          if (exitCode >= 0) throw new Exit(exitCode & 0xff);
+          if (exitCode >= 0) endGuest(new Exit(exitCode & 0xff));
         }
       }
     }
@@ -2455,7 +2455,8 @@ export class Vmia {
         return 0;
       }
       return typeof r === 'number' ? (r & 0xff) : 0;
-    } catch (e) {
+    } catch (error) {
+      const e = reasonOf(error);
       if (e instanceof ExecveReplaced) return -2; // KERNEL_SLICE_YIELD: run new execve image
       if (!cur.isMain) {
         if (cur.ctid) {

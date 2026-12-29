@@ -5,6 +5,7 @@
 // machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
+import {endGuest, reasonOf} from './guest_exit.mjs';
 import {httpHostfsImports} from './hostfs_http.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
@@ -230,7 +231,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       try {
         threadEntry(cur.fn, cur.arg, cur.tp || 0);
       } catch (e) {
-        if (e instanceof MtThreadExit) cur.exited = e.code & 0xff;
+        const reason = reasonOf(e);
+        if (reason instanceof MtThreadExit) cur.exited = reason.code & 0xff;
         else return 125;
       } finally {
         if (spGlobal) cur.sp = spGlobal.value;
@@ -266,7 +268,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     const nrN = Number(nr);
     const b0 = BigInt(a0 ?? 0), b1 = BigInt(a1 ?? 0), b2 = BigInt(a2 ?? 0);
     const b3 = BigInt(a3 ?? 0), b4 = BigInt(a4 ?? 0), b5 = BigInt(a5 ?? 0);
-    if (nrN === 93) throw new MtThreadExit(Number(b0) & 0xff); // NR_EXIT
+    if (nrN === 93) endGuest(new MtThreadExit(Number(b0) & 0xff)); // NR_EXIT
     if (nrN === 220 && (Number(b0) & 0x00010000) !== 0 && exports.vmia_native_wasm_spawn_thread_mt) {
       const stackTop = Number(b1) >>> 0, fnPtr = Number(b2) >>> 0, argPtr = Number(b3) >>> 0;
       const tAsyncBase = Number(b4) >>> 0, newTls = Number(b5) >>> 0;
