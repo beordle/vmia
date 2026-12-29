@@ -61,38 +61,35 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 26,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 27,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
-    IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
+    IR_WASM_TLB = 512,           // IrWasmContext.tlb's entries, a power of two
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
     IR_WASM_CROSS_TAILS = -1, // IrWasmContext.cross_depth
     IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
 };
 
-// Cached 64 MiB high-address band for inline 47-bit paged lookup (base == 0: empty).
-typedef struct IrWasmBand {
-    uint64_t base;  // 64 MiB aligned guest base (>= 4 GiB), or 0 when empty
-    uint32_t load;  // band's GuestWindow.load (1024 entries)
-    uint32_t store; // band's GuestWindow.store (1024 entries)
-} IrWasmBand;
-_Static_assert(sizeof(IrWasmBand) == 16, "IrWasmBand layout is the blocks'");
-
-// Direct-mapped 4 KiB page TLB for mixed-permission (APART) chunks and high-band misses.
+// Where the bytes of a guest page are, as the blocks look them up: page `p` in entry
+// (p >> 12) & (IR_WASM_TLB - 1), for reads (index 0) and for writes, read-modify-writes too (1). An
+// access of n bytes at g goes to the 32-bit sum of g and `delta` where `page` is the page of its last
+// byte: so one comparison finds the page, that it allows the access and that the access stays in it.
+// IR_WASM_TLB_EMPTY is no page. An entry is only for bytes that stay where they are until the
+// guest's mappings change (ir_wasm_tlb_fill), which who runs the blocks tells them by an empty table
+// (ir_wasm_tlb_clear).
+#define IR_WASM_TLB_EMPTY (~UINT64_C(0))
 typedef struct IrWasmTlb {
-    uint64_t page;  // (guest & ~0xfff) | 1; 0 when empty
-    uint32_t read;  // host chunk base for read, or 0
-    uint32_t write; // host chunk base for write, or 0
+    uint64_t page[2];
+    uint32_t delta[2];
+    uint32_t reserved[2];
 } IrWasmTlb;
-_Static_assert(sizeof(IrWasmTlb) == 16, "IrWasmTlb layout is the blocks'");
+_Static_assert(sizeof(IrWasmTlb) == 32, "IrWasmTlb layout is the blocks'");
 
 // What a block's context pointer points at, in the module's memory (the layout is wasm32's: an
 // address is 4 bytes). Written by who calls a block, but for `exit`, which the block writes as it
 // leaves.
 typedef struct IrWasmContext {
     uint32_t state;     // the guest state's address
-    uint32_t load;      // the paged window's load table's address (arch/window.h)
-    uint32_t store;     // its store table's
     uint32_t window;    // the window's (a GuestWindow), for ir_wasm_access
     uint32_t jumps;     // the jump cache's address: ir_wasm_jump_cells(jump_mask) IrWasmJump
     uint32_t jump_mask; // a power of two less one
@@ -102,17 +99,10 @@ typedef struct IrWasmContext {
         uint8_t kind;  // IrExitKind
         uint8_t code;  // IR_EXIT_TRAP: IrTrapKind; IR_EXIT_FAULT: IrFault
         uint8_t hint;  // IR_EXIT_JUMP: IrJumpHint
-        uint8_t flags; // IR_EXIT_FAULT: IR_WASM_EXIT_WRITE, IR_WASM_EXIT_STACK
+        uint8_t flags; // IR_EXIT_FAULT: IR_WASM_EXIT_*
         uint32_t insn; // IrExit.insn, of the block that left
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
-    // Contiguous RW arena direct-map window: when (uint64_t)(addr - arena_va) < arena_limit,
-    // host_addr = (uint32_t)addr + arena_delta with zero soft-TLB lookup. arena_limit == 0 disables.
-    uint64_t arena_va;
-    uint32_t arena_limit;
-    uint32_t arena_delta;
-    IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
-    IrWasmTlb tlb[256];  // 2-way set-associative 4 KiB page TLB (128 sets x 2 ways)
     // How deep in calls of other modules it is, where the host cannot tail-call them; or
     // IR_WASM_CROSS_TAILS: it can, and a module made without IR_WASM_F_CROSS_TAIL does so too.
     uint32_t cross_depth;
@@ -130,15 +120,24 @@ typedef struct IrWasmContext {
     // and a jump into that mode leaves. Such a jump swaps the two.
     uint32_t other_jumps;
     uint32_t other_mask;
+    IrWasmTlb tlb[IR_WASM_TLB]; // last: what is before it is near the context's address
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4320, "the context's layout is the blocks'");
+_Static_assert(offsetof(IrWasmContext, tlb) == 72 && sizeof(IrWasmContext) == 72 + 32 * IR_WASM_TLB,
+               "the context's layout is the blocks'");
 
-// Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
-static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
-    return (uint32_t)((((addr >> 12) ^ (addr >> 19)) & 127u) << 1);
-}
+// No page's bytes are known.
+void ir_wasm_tlb_clear(IrWasmContext *context);
+// The page of `address`, where an access the context's window allowed is at host address `host`
+// (ir_wasm_access), into the table: for what the page allows, and only if its bytes stay there. A page of
+// a chunk that is copied before it is first written (GUEST_WINDOW_PAGE_COPY) is not entered while the
+// chunk has a page the guest may write: another thread's first write there moves it with no change of
+// the mappings.
+void ir_wasm_tlb_fill(IrWasmContext *context, uint64_t address, uint32_t host);
 
-enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
+enum {
+    IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2,
+    IR_WASM_EXIT_UPDATE = 4, // times the bytes of a read-modify-write: the fault is of its read or its write
+};
 
 // The jump cache: where the block of guest address `pc` is in the table. It is in the first cell that
 // was free from ir_wasm_jump_slot(pc, mask) on, of IR_WASM_JUMP_REACH: the engine finds it in any of
@@ -205,7 +204,6 @@ enum {
     // table (V8 12.4, Node 22) can then let go of a module once table 0 no longer holds its blocks.
     IR_WASM_F_DETACHED = 1u << 5,
     IR_WASM_F_AGGRESSIVE = 1u << 4, // opt-in offline aggressive AOT: superblock fusion, inverted loops, full reg promotion & arena hoisting
-    IR_WASM_F_ACCESS_TEMPLATE = 1u << 2, // share checked guest address translation
     IR_WASM_F_EDGE_REGS = 1u << 3, // permit edge-selected private parameters in small compact batches
     IR_WASM_F_COMPACT = 1u << 1, // use the public block ABI internally, retaining loop-local promotion
     IR_WASM_F_CROSS_TAIL = 1u << 0, // allow cross-instance return_call_indirect via table 0 (non-WebKit hosts)

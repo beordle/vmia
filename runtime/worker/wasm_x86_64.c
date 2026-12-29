@@ -601,10 +601,9 @@ uint32_t vmia_jit_path_stats(uint32_t field) {
 }
 
 WASM_EXPORT("vmia_jit_set_codegen")
-void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+void vmia_jit_set_codegen(uint32_t edge_regs) {
     uint32_t *flags = &worker.live_gcache.wasm_flags;
-    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
-    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    *flags &= ~(uint32_t)IR_WASM_F_EDGE_REGS;
     if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
 }
 
@@ -3575,9 +3574,10 @@ static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
         if (guest_memory_ready(memory, addr, size) < 0 && tls_lazy_pending) {
             fault = IR_FAULT_BUS;
         } else {
+            WasmPlace was = wasm_place(&self->space.paged.view, addr, size);
             guest_memory_write(memory, addr, in, size);
-            // Slow-path writes may have promoted a COW/zero chunk: notify AOT TLBs and sibling threads.
-            atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+            if (wasm_place_moved(was, wasm_place(&self->space.paged.view, addr, size)))
+                atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
         }
     }
     wasm_memory_release(held);

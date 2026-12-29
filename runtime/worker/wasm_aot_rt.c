@@ -666,73 +666,11 @@ void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions
     live_unlock(gc);
 }
 
-static void scan_arena_run(const uintptr_t *load, const uintptr_t *store, size_t nchunks, uint64_t base_va,
-                           uint32_t *best_chunks, uint64_t *best_va, uint32_t *best_host) {
-    if (!load || !store) return;
-    size_t c = 0;
-    while (c < nchunks) {
-        uintptr_t h0 = store[c];
-        if (!h0 || load[c] != h0) {
-            ++c;
-            continue;
-        }
-        size_t len = 1;
-        while (c + len < nchunks) {
-            uintptr_t expect = h0 + (len << IR_WASM_CHUNK_SHIFT);
-            if (store[c + len] != expect || load[c + len] != expect) break;
-            ++len;
-        }
-        if (len > *best_chunks) {
-            *best_chunks = (uint32_t)len;
-            *best_va = base_va + ((uint64_t)c << IR_WASM_CHUNK_SHIFT);
-            *best_host = (uint32_t)h0;
-        }
-        c += len;
-    }
-}
-
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen) {
-    const GuestWindow *window = &space->paged.view;
-    memset(ctx, 0, sizeof *ctx);
-    ctx->load = (uint32_t)(uintptr_t)window->load;
-    ctx->store = (uint32_t)(uintptr_t)window->store;
-    ctx->window = (uint32_t)(uintptr_t)window;
+    memset(ctx, 0, offsetof(IrWasmContext, tlb));
+    ctx->window = (uint32_t)(uintptr_t)&space->paged.view;
     ctx->page_gen = page_gen;
-
-    uint32_t best_chunks = 0, best_host = 0;
-    uint64_t best_va = 0;
-    if (window->shift == IR_WASM_CHUNK_SHIFT) {
-        uint64_t chunks = window->size >> IR_WASM_CHUNK_SHIFT;
-        scan_arena_run(window->load, window->store, chunks < 65536 ? (size_t)chunks : 65536, 0,
-                       &best_chunks, &best_va, &best_host);
-    }
-    for (size_t i = 0; space->full_64bit && i < 8; ++i) {
-        uint64_t base;
-        const uintptr_t *ld, *st;
-        if (!wasm_space_high_band_at(space, i, &base, &ld, &st)) break;
-        unsigned slot = (unsigned)((base >> IR_WASM_BAND_SHIFT) & 7);
-        if (ctx->bands[slot].base) continue;
-        ctx->bands[slot].base = base;
-        ctx->bands[slot].load = (uint32_t)(uintptr_t)ld;
-        ctx->bands[slot].store = (uint32_t)(uintptr_t)st;
-        scan_arena_run(ld, st, 1u << (IR_WASM_BAND_SHIFT - IR_WASM_CHUNK_SHIFT), base,
-                       &best_chunks, &best_va, &best_host);
-    }
-    if (best_chunks > 0) {
-        ctx->arena_va = best_va;
-        ctx->arena_limit = (best_chunks << IR_WASM_CHUNK_SHIFT) - 16u;
-        ctx->arena_delta = best_host - (uint32_t)best_va;
-    }
-}
-
-static void cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t address) {
-    uint64_t base = 0;
-    const uintptr_t *load = NULL, *store = NULL;
-    if (!wasm_space_find_high_band(space, address, &base, &load, &store)) return;
-    unsigned slot = (unsigned)((base >> IR_WASM_BAND_SHIFT) & 7);
-    wasm->bands[slot].base = base;
-    wasm->bands[slot].load = (uint32_t)(uintptr_t)load;
-    wasm->bands[slot].store = (uint32_t)(uintptr_t)store;
+    ir_wasm_tlb_clear(ctx);
 }
 
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
@@ -748,38 +686,7 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic u
             host = ir_wasm_access(wasm, address, size);
         }
     }
-    if (host && (address & 0xfffu) <= 4096u - bytes) {
-        uint32_t set = ir_wasm_tlb_set(address);
-        IrWasmTlb *w0 = &wasm->tlb[set];
-        IrWasmTlb *w1 = &wasm->tlb[set + 1u];
-        uint64_t page = (address & ~UINT64_C(0xfff)) | 1u;
-        uint32_t base = host - (uint32_t)(address & 0xffffu);
-        IrWasmTlb *tlb;
-        if (w0->page == page) {
-            tlb = w0;
-        } else if (w1->page == page) {
-            IrWasmTlb tmp = *w1;
-            *w1 = *w0;
-            *w0 = tmp;
-            tlb = w0;
-        } else {
-            *w1 = *w0;
-            w0->page = page;
-            w0->read = 0;
-            w0->write = 0;
-            tlb = w0;
-        }
-        if (size & IR_WASM_ACCESS_STORE) {
-            tlb->write = base;
-            tlb->read = base;
-        } else {
-            tlb->read = base;
-            if (!tlb->write && ir_wasm_access(wasm, address, (uint32_t)(bytes | IR_WASM_ACCESS_STORE)) == host)
-                tlb->write = base;
-        }
-    }
-    if (host && space && address >= WASM_SPACE_BYTES)
-        cache_band(wasm, space, address);
+    if (host) ir_wasm_tlb_fill(wasm, address, host);
     return host;
 }
 

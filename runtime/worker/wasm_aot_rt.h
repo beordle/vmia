@@ -432,6 +432,17 @@ void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
+// Where the first and the last byte of a guest range are on the host. A chunk's first write may move it
+// (core/mm/guest_paged.h): who writes for the guest compares this before and after, and advances the
+// process's generation where it changed, so that its threads drop what they keep of where pages are.
+typedef struct WasmPlace {
+    uintptr_t first, last;
+} WasmPlace;
+static inline WasmPlace wasm_place(const GuestWindow *view, uint64_t address, size_t size) {
+    return (WasmPlace){guest_window_paged_host(view, address), guest_window_paged_host(view, address + size - 1)};
+}
+static inline int wasm_place_moved(WasmPlace was, WasmPlace is) { return was.first != is.first || was.last != is.last; }
+
 // The window, page translations and contiguous RW arena depend only on the address space.
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);

@@ -432,8 +432,8 @@ export class Vmia {
     const ua = globalThis.navigator?.userAgent ?? '';
     const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
     vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
-    if (output.jitAccessTemplate || output.jitEdgeRegisters) {
-      vmia.#exports.vmia_jit_set_codegen(+!!output.jitAccessTemplate, +!!output.jitEdgeRegisters);
+    if (output.jitEdgeRegisters) {
+      vmia.#exports.vmia_jit_set_codegen(+!!output.jitEdgeRegisters);
     }
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);

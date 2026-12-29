@@ -56,7 +56,10 @@ __attribute__((export_name("ir_wasm_diff_op"))) uint64_t op_import(uint32_t opco
 }
 __attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint32_t context, uint64_t address,
                                                                             uint32_t size) {
-    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
+    IrWasmContext *of = (IrWasmContext *)(uintptr_t)context;
+    uint32_t host = ir_wasm_access(of, address, size);
+    if (host) ir_wasm_tlb_fill(of, address, host);
+    return host;
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
 static uint32_t table_base;
@@ -441,6 +444,28 @@ static GuestWindow paged_window(unsigned char *window) {
     return (GuestWindow){.size = UINT64_C(1) << 32, .shift = IR_WASM_CHUNK_SHIFT, .slot = slot, .load = load,
                          .store = store, .pages = pages};
 }
+
+// The pages of both windows for the next case: all readable and writable, or at times some that allow
+// less, in a chunk whose other pages the guest writes or not (guest_paged.h's settle): what the page
+// table may keep (ir_wasm_tlb_fill), and faults in the middle of a chunk.
+static void give_pages(int mixed) {
+    enum { PAGES = WINDOW >> GUEST_WINDOW_PAGE_SHIFT, R = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ,
+           RW = R | GUEST_WINDOW_PAGE_WRITE };
+    unsigned copy = mixed && rn(3) == 0 ? GUEST_WINDOW_PAGE_COPY : 0, all = RW, any = 0;
+    for (unsigned i = 0; i < PAGES; ++i) {
+        unsigned bits = !mixed ? RW : rn(4) ? RW : rn(3) ? R : 0;
+        if (copy && rn(2)) bits &= ~(unsigned)GUEST_WINDOW_PAGE_WRITE;
+        if (bits) bits |= copy;
+        ((uint8_t *)(uintptr_t)paged_a.pages)[i] = ((uint8_t *)(uintptr_t)paged_b.pages)[i] = (uint8_t)bits;
+        all &= bits, any |= bits;
+    }
+    GuestWindow *const both[] = {&paged_a, &paged_b};
+    for (unsigned i = 0; i < 2; ++i) {
+        ((uintptr_t *)(uintptr_t)both[i]->load)[0] = all & GUEST_WINDOW_PAGE_READ ? both[i]->slot[0] : 0;
+        ((uintptr_t *)(uintptr_t)both[i]->store)[0] = (all & RW) == RW && !(any & GUEST_WINDOW_PAGE_COPY) ? both[i]->slot[0] : 0;
+    }
+}
+
 static IrWasmJump *jumps[2]; // by IrBlock.compat
 static IrWasmContext *context;
 
@@ -504,9 +529,8 @@ static void give_jumps(unsigned mode, uint32_t mask) {
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
-    context->load = (uint32_t)(uintptr_t)paged_b.load;
-    context->store = (uint32_t)(uintptr_t)paged_b.store;
     context->window = (uint32_t)(uintptr_t)&paged_b;
+    ir_wasm_tlb_clear(context);
     memset(&context->exit, 0xa5, sizeof context->exit);
     uint32_t mask = apart ? apart_mask : JUMP_SLOTS - 1;
     for (unsigned mode = 0; mode < 2; ++mode)
@@ -725,7 +749,7 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
     if ((stats_cases & 15u) == 0) {
         unsigned char saved[WINDOW];
         memcpy(saved, window_a, WINDOW);
-        uint32_t flags = IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS;
+        uint32_t flags = IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS;
         if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel, flags, NULL))
             return 1;
         memcpy(window_a, saved, WINDOW);
@@ -739,7 +763,7 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
                     edges[plan.count++] = (IrWasmEdge){.from = b->pc, .to = b->term.pc_false};
             }
             if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel,
-                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, &plan)) return 1;
+                           IR_WASM_F_COMPACT, &plan)) return 1;
             memcpy(window_a, saved, WINDOW);
         }
     }
@@ -792,7 +816,7 @@ static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned i
             a = ir_bin(b, IR_XOR, a, ext);
         }
         IrValue res = ir_bin(b, rn(3) == 0 ? IR_ADD : rn(2) ? IR_SUB : IR_XOR, a, c);
-        // Same-base multi-access memory ops (tests G_STK_CHUNK, G_TLS_CHUNK + 3A Soft-TLB CSE).
+        // Same-base multi-access memory ops (tests the reuse of a page's address in a block).
         if (rn(2) == 0) {
             unsigned rflags = rn(3);
             unsigned flags = rflags == 0 ? IR_MEM_STACK : rflags == 1 ? IR_MEM_TLS : 0;
@@ -874,8 +898,7 @@ static int check_fixed(const IrBlock *const *list, unsigned n, const unsigned ch
             return 1;
         }
     }
-    const uint32_t modes[] = {IR_WASM_F_ACCESS_TEMPLATE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
-                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE,
+    const uint32_t modes[] = {IR_WASM_F_COMPACT, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
                               IR_WASM_F_AGGRESSIVE, 0};
     unsigned char saved[WINDOW];
     memcpy(saved, window_a, WINDOW);
@@ -1017,7 +1040,7 @@ static int check_cold_recovery(IrBlock *orig, IrBlock *opt, IrInterp *interp) {
             memcpy(state + 16, &addr, sizeof addr);
             if (compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1, 0, NULL) ||
                 compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1,
-                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, NULL)) return 1;
+                           IR_WASM_F_COMPACT, NULL)) return 1;
         }
         // The same optimized IR with hints removed must encode differently.
         // Otherwise an encoder that always computes eagerly could pass.
@@ -1595,7 +1618,11 @@ static int run_ir_cases(unsigned count) {
         unsigned char state[STATE];
         for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
         random_window();
+        give_pages(rn(4) == 0);
+        interp.tlb_window = NULL;
         if (compare(list, n, state, STATE, STATE, &interp)) return 1;
+        give_pages(0);
+        interp.tlb_window = NULL;
         IrBlock *each[MAX_BLOCKS];
         for (unsigned i = 0; i < n; ++i) each[i] = &blocks[i];
         if (compare_apart(list, each, n, state, STATE, STATE, &interp, rn(n))) return 1;
@@ -2025,7 +2052,11 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
         s.fs_base = rn(WINDOW), s.gs_base = rn(WINDOW); // thread pointers into the window
         s.rip = blocks[0].pc;
         random_window();
+        give_pages(rn(4) == 0);
+        interp.tlb_window = NULL;
         if (compare(list, n, (const unsigned char *)&s, sizeof s, offsetof(X86CpuState, xtmp), &interp)) return 1;
+        give_pages(0);
+        interp.tlb_window = NULL;
     }
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
     ir_interp_destroy(&interp);

@@ -47,8 +47,7 @@ assert.equal(v1.hotBudget, cold.hotBudget);
 assert.equal(v1.hotBytes, 0);
 assert.equal((await run(cache)).repeatBytes, 0);
 // Neither compiled L1 entries nor L2 bytecode can cross a code generation change.
-for (const opts of [{jitAccessTemplate: true}, {jitEdgeRegisters: true},
-                    {jitAccessTemplate: true, jitEdgeRegisters: true}]) {
+for (const opts of [{jitEdgeRegisters: true}]) {
   const changed = await run(cache, '/written', [], opts);
   assert.equal(changed.reused, 0);
   assert.equal(changed.rejected, cold.recorded);

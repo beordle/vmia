@@ -460,11 +460,11 @@ static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     WasmA64Process *self = ctx;
     void *held = wasm_memory_hold(&self->process);
+    WasmPlace was = wasm_place(&self->space.paged.view, addr, size);
     int fault = nommu_aarch64_memory_write(&self->space.memory, addr, in, size);
+    if (!fault && wasm_place_moved(was, wasm_place(&self->space.paged.view, addr, size)))
+        atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
     wasm_memory_release(held);
-    // A slow-path write can split a COW chunk, replacing its host slot; bump generation so AOT's
-    // G_STK / G_TLS / page TLB / Arena drop the old shared slot before the sibling process frees it.
-    if (!fault) atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
     return fault;
 }
 
@@ -986,10 +986,9 @@ static const HostTask host_task = {
 // ---- Wasm embedder exports ------------------------------------------------------------------------
 
 WASM_EXPORT("vmia_jit_set_codegen")
-void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+void vmia_jit_set_codegen(uint32_t edge_regs) {
     uint32_t *flags = &worker.gcache.wasm_flags;
-    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
-    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    *flags &= ~(uint32_t)IR_WASM_F_EDGE_REGS;
     if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
 }
 
