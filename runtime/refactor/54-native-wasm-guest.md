@@ -32,6 +32,14 @@
   - 当 guest 通过 `memory.grow`（如 `malloc`）扩容内存时，在进入 `core/` 前自动扩展 `WasmSpace` 映射。
 - 嵌入方从 `vmia.mjs` 的 `programMemory`（`{bytes, limit}`）读到正在运行的 guest 自己的内存：内核的内存（`onMemory`）里没有它。共享内存的 `limit` 是链接时的 `--max-memory`，其余是 4 GiB（模块自己的上限从外面读不到）。guest 一直占着线程时定时器不会触发，所以要在 `stdout`、`stderr` 之类的回调里读。
 
+每个线程都用同一份同步表（`embed/js/guest_mirror.mjs`）：跑内核的那个线程和 guest 的其他线程各有一个内核实例，
+但哪个调用读写哪些字节只写一次。线程还要做两件事：
+- 调用前把 guest 新增长的内存告诉内核（`mirrorGrowth`），否则内核认为刚分配的地址不存在；镜像块的查找和增长在
+  地址空间的锁下进行（`native_wasm_lock_space`），因为几个线程会同时来。
+- 别的线程增长共享内存后，本线程的 `memory.buffer` 可能还是旧长度，用之前先刷新（`embed/js/shared_memory.mjs`）。
+
+`tests/wasm/native_wasm_thread_files.mjs` 让一到八个线程在内存增长的同时做文件调用，并逐字节核对。
+
 ### 2.4 `vmia.meta` 特征码与零 AST 流式插桩（`runtime/embed/js/wasm_stream_instrument.mjs`）
 
 原生 WASM 的调用栈对宿主不可见，普通同步 syscall 不受影响，但真 `fork()` 与单线程阻塞 syscall（`KERNEL_PARK`，如读空管道、`wait4`）需要把调用栈落入线性内存：

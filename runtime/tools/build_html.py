@@ -110,6 +110,8 @@ def build_worker_source(runtime: Path) -> str:
         for file, names in (
             ("guest_thread.mjs", "describeGuestThread, newGuestThread, workerFactory"),
             ("guest_exit.mjs", "endGuest, reasonOf"),
+            ("shared_memory.mjs", "refreshed"),
+            ("guest_mirror.mjs", "guestMirror, mirrorGrowth, mirrorRange, mirrorSyscall"),
             ("shared_futex.mjs", "handleSharedFutex"),
             ("swap.mjs", "nativeWasmSwapSyscall, openSwapBackend, swapImports"),
         )

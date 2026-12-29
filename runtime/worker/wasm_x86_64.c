@@ -266,7 +266,7 @@ struct WasmProcess {
     SnapshotLazyOps fork_lazy_ops;
     int native_wasm;
     int native_wasm_shared;
-    uint64_t native_wasm_mem_bytes;
+    _Atomic uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
     NativeWasmSignal native_wasm_sigs[32];
     uint8_t native_wasm_sig_top;
@@ -4357,16 +4357,32 @@ static int native_wasm_ensure_mapped(WasmProcess *self, uint64_t need_bytes) {
     return 0;
 }
 
+// The guest's threads look their mirror up beside each other and beside the system calls that change
+// the address space. Under the locks the caller holds already (an execve loads its program), or
+// else those of `cls`; returns whether it took them.
+static int native_wasm_lock_space(WasmProcess *self, KernelTask *holder, KernelLockClass cls) {
+    const KernelTask *current = kernel_current;
+    if (current && current->process == &self->process && current->locks_held) return 0;
+    *holder = (KernelTask){.process = &self->process};
+    kernel_lock_acquire(holder, cls);
+    return 1;
+}
+
+static int native_wasm_grow(WasmProcess *self, uint64_t need) {
+    KernelTask holder;
+    int locked = native_wasm_lock_space(self, &holder, KSYS_LOCK_MM_WRITE);
+    int error = native_wasm_ensure_mapped(self, need);
+    if (locked) kernel_lock_release(&holder);
+    return error;
+}
+
 WASM_EXPORT("vmia_native_wasm_map")
 uint32_t vmia_native_wasm_map(uint32_t proc, uint32_t bytes) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm || bytes == 0) return 0;
     uint64_t need = ((uint64_t)bytes + WASM_CHUNK_BYTES - 1u) & ~((uint64_t)WASM_CHUNK_BYTES - 1u);
     if (need > WASM_SPACE_BYTES) need = WASM_SPACE_BYTES;
-    if (need > self->native_wasm_mem_bytes) {
-        if (native_wasm_ensure_mapped(self, need) < 0) return 0;
-    }
-    return 1;
+    return native_wasm_grow(self, need) == 0;
 }
 
 WASM_EXPORT("vmia_native_wasm_chunk")
@@ -4375,14 +4391,16 @@ uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
     if (!self || !self->native_wasm || chunk == 0 || chunk >= (uint32_t)(WASM_SPACE_BYTES >> WASM_CHUNK_SHIFT))
         return 0;
     uint64_t need = ((uint64_t)chunk + 1u) << WASM_CHUNK_SHIFT;
-    if (need > self->native_wasm_mem_bytes) {
-        if (native_wasm_ensure_mapped(self, need) < 0) return 0;
-    }
+    if (need > atomic_load_explicit(&self->native_wasm_mem_bytes, memory_order_acquire) && native_wasm_grow(self, need) < 0) return 0;
     uint64_t addr = (uint64_t)chunk << WASM_CHUNK_SHIFT;
-    if (guest_memory_prefix(&self->space.memory, (GuestAddress){addr}, WASM_CHUNK_BYTES, GUEST_WRITE) != WASM_CHUNK_BYTES)
-        return 0;
-    if (guest_memory_ready(&self->space.memory, addr, WASM_CHUNK_BYTES) < 0) return 0;
-    return (uint32_t)(uintptr_t)guest_memory_data(&self->space.memory, addr);
+    void *data = NULL;
+    KernelTask holder;
+    int locked = native_wasm_lock_space(self, &holder, KSYS_LOCK_MM_READ);
+    if (guest_memory_prefix(&self->space.memory, (GuestAddress){addr}, WASM_CHUNK_BYTES, GUEST_WRITE) == WASM_CHUNK_BYTES &&
+        guest_memory_ready(&self->space.memory, addr, WASM_CHUNK_BYTES) >= 0)
+        data = guest_memory_data(&self->space.memory, addr);
+    if (locked) kernel_lock_release(&holder);
+    return (uint32_t)(uintptr_t)data;
 }
 
 static GuestAbi native_wasm_abi_storage;

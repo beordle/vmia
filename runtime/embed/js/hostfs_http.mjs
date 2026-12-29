@@ -1,6 +1,8 @@
 // The kernel's imports for the host's files (core/fs), over synchronous requests to the embedder's
 // server: what a worker uses, which cannot call the embedder's JavaScript. `config` is
 // {baseUrl, token}; without one, or outside a browser, there are none.
+import {refreshed} from './shared_memory.mjs';
+
 export function httpHostfsImports(config, memory) {
   if (!config || !config.baseUrl || typeof XMLHttpRequest === 'undefined') {
     return {
@@ -27,7 +29,7 @@ export function httpHostfsImports(config, memory) {
     const p = ptr >>> 0, n = len >>> 0;
     if (!n) return '';
     // Copy out of SharedArrayBuffer before TextDecoder.decode (V8/JSC reject shared views).
-    return dec.decode(new Uint8Array(memory.buffer, p, n).slice());
+    return dec.decode(new Uint8Array(refreshed(memory).buffer, p, n).slice());
   };
   const syncReq = (op, queryObj, bodyBytes) => {
     const params = token ? {token, ...queryObj} : queryObj;
@@ -44,7 +46,7 @@ export function httpHostfsImports(config, memory) {
       const x = syncReq('fstat', {path: readStr(pathPtr, pathLen)});
       if (x.status !== 200) return -1;
       const info = JSON.parse(x.responseText);
-      const dv = new DataView(memory.buffer);
+      const dv = new DataView(refreshed(memory).buffer);
       if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
       if (isDirOut) {
         const kind = info.isSymlink ? 2 : (info.isDir ? 1 : 0);
@@ -69,12 +71,12 @@ export function httpHostfsImports(config, memory) {
       if (x.status !== 200) return -1;
       const src = new Uint8Array(x.response);
       const n = Math.min(src.byteLength, len >>> 0);
-      if (n > 0) new Uint8Array(memory.buffer, dstPtr >>> 0, n).set(src.subarray(0, n));
+      if (n > 0) new Uint8Array(refreshed(memory).buffer, dstPtr >>> 0, n).set(src.subarray(0, n));
       return n;
     },
     hostfs_pwrite: (pathPtr, pathLen, offset, srcPtr, len) => {
       const n = len >>> 0;
-      const slice = new Uint8Array(memory.buffer, srcPtr >>> 0, n).slice();
+      const slice = new Uint8Array(refreshed(memory).buffer, srcPtr >>> 0, n).slice();
       const x = syncReq('pwrite', {
         path: readStr(pathPtr, pathLen),
         offset: String(Number(offset)),
@@ -91,7 +93,7 @@ export function httpHostfsImports(config, memory) {
       const x = syncReq('readdir', {path: readStr(pathPtr, pathLen)});
       if (x.status !== 200) return -1;
       const entries = (JSON.parse(x.responseText).entries) || [];
-      const out = new Uint8Array(memory.buffer, dstPtr >>> 0, cap >>> 0);
+      const out = new Uint8Array(refreshed(memory).buffer, dstPtr >>> 0, cap >>> 0);
       let pos = 0;
       for (const e of entries) {
         const nb = enc.encode(String(e.name || ''));
@@ -111,7 +113,7 @@ export function httpHostfsImports(config, memory) {
       const target = JSON.parse(x.responseText).target ?? '';
       const tb = enc.encode(String(target));
       const n = Math.min(tb.length, cap >>> 0);
-      if (n > 0) new Uint8Array(memory.buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
+      if (n > 0) new Uint8Array(refreshed(memory).buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
       return n;
     },
     hostfs_rename: (fPtr, fLen, tPtr, tLen) =>

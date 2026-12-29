@@ -75,7 +75,9 @@ import {
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread.mjs';
 import {endGuest, reasonOf} from './guest_exit.mjs';
+import {guestMirror, mirrorGrowth, mirrorRange, mirrorSyscall} from './guest_mirror.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
+import {refreshed} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
@@ -409,9 +411,9 @@ export class Vmia {
       native_wasm_resume: (proc, tid, ret) => vmia.#nativeWasmResume(proc >>> 0, tid >>> 0, ret),
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
-      ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
-      ...hostfsImports(output.hostfs, () => getMemory()),
-      ...swapImports(vmia.#swap, () => getMemory()),
+      ...netImports(output.network, () => refreshed(getMemory()).buffer, () => vmia.#poke()),
+      ...hostfsImports(output.hostfs, () => refreshed(getMemory())),
+      ...swapImports(vmia.#swap, () => refreshed(getMemory())),
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
@@ -480,7 +482,7 @@ export class Vmia {
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #asyncImage = null;   // non-blocking async range cache for rootfs.pack (per-thread kernel I/O park)
-  #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
+  #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
   #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
   #nativeSnapRestore = null; // { rawBytes, asyncBase, memBytes, pages: [{idx, data}] }
@@ -562,19 +564,9 @@ export class Vmia {
     return {instance, asyncGlobal, memory, isSharedMem};
   }
 
-  #nativeWasmSyncMapped(proc, entry) {
-    const curBytes = entry.memory.buffer.byteLength >>> 0;
-    if (curBytes > entry.mappedBytes) {
-      if (this.#exports.vmia_native_wasm_map) {
-        // Demand-paged virtual mapping: 0 physical shadow bytes allocated until a syscall touches a chunk.
-        this.#exports.vmia_native_wasm_map(proc, curBytes);
-      } else {
-        for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
-          this.#exports.vmia_native_wasm_chunk(proc, c);
-        }
-      }
-      entry.mappedBytes = curBytes;
-    }
+  #mirrorOf(proc, entry) {
+    if (entry.mirror?.guestMemory !== entry.memory || entry.mirror.proc !== proc) entry.mirror = guestMirror(this.#exports, this.#memory ?? this.#exports.memory, proc, entry.memory);
+    return entry.mirror;
   }
 
   #nativeWasmReadVfsFile(proc, entry, pathStr) {
@@ -594,7 +586,7 @@ export class Vmia {
     if (!entry.dlScratchBase) {
       const prevPages = entry.memory.grow(1);
       entry.dlScratchBase = (prevPages << 16) >>> 0;
-      this.#nativeWasmSyncMapped(proc, entry);
+      mirrorGrowth(this.#mirrorOf(proc, entry));
     }
     const base = entry.dlScratchBase;
     const pathBytes = new TextEncoder().encode(pathStr);
@@ -602,7 +594,7 @@ export class Vmia {
     const gBuf = new Uint8Array(entry.memory.buffer);
     gBuf.set(pathBytes, base);
     gBuf[base + pathBytes.length] = 0;
-    this.#nativeWasmSyncRange(proc, entry.memory, base, pathBytes.length + 1, true);
+    mirrorRange(this.#mirrorOf(proc, entry), base, pathBytes.length + 1, true);
     // NR_OPENAT = 56, AT_FDCWD = -100, O_RDONLY | O_NONBLOCK = 0x800
     const fd = this.#exports.vmia_native_wasm_syscall(
       proc, 56n, -100n, BigInt(base), 0x800n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
@@ -628,7 +620,7 @@ export class Vmia {
         if (n < 0n) { readErr = true; break; }
         if (n === 0n) break;
         const len = Number(n);
-        this.#nativeWasmSyncRange(proc, entry.memory, readBuf, len, false);
+        mirrorRange(this.#mirrorOf(proc, entry), readBuf, len, false);
         const cur = new Uint8Array(entry.memory.buffer);
         chunks.push(cur.slice(readBuf, readBuf + len));
         total += len;
@@ -953,7 +945,7 @@ export class Vmia {
         try { entry.instance.exports.__tls_base.value = snap.dylinkMeta.tlsBase >>> 0; } catch {}
       }
       new DataView(mem.buffer).setInt32(snap.asyncBase, 2, true); // REWINDING
-      this.#nativeWasmSyncMapped(proc, entry);
+      mirrorGrowth(this.#mirrorOf(proc, entry));
       if (Array.isArray(snap.dylinkMeta?.threads) && snap.dylinkMeta.threads.length > 0 && entry.isSharedMem) {
         for (const t of snap.dylinkMeta.threads) {
           const guest = this.#guestOf(proc, entry);
@@ -1017,7 +1009,7 @@ export class Vmia {
     if (typeof inst.exports.__wasm_call_ctors === 'function') {
       inst.exports.__wasm_call_ctors();
     }
-    this.#nativeWasmSyncMapped(proc, entry);
+    mirrorGrowth(this.#mirrorOf(proc, entry));
     return true;
   }
 
@@ -1215,7 +1207,6 @@ export class Vmia {
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
-        mappedBytes: mem.buffer.byteLength >>> 0,
         memoryLimit: (isSharedMem && sharedSpec ? sharedSpec.maximum : 65536) * 65536,
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
@@ -1231,41 +1222,6 @@ export class Vmia {
       if (childPtr) this.#exports.vmia_free(childPtr);
       return 0;
     }
-  }
-
-  // O(len) targeted byte-range sync between guest linear memory and VMIA WasmSpace chunks.
-  #nativeWasmSyncRange(proc, guestMem, addr, len, toKernel) {
-    let a = Number(addr) >>> 0;
-    let rem = Number(len) >>> 0;
-    if (!rem) return;
-    const guestBuf = new Uint8Array(guestMem.buffer);
-    if (a >= guestBuf.byteLength) return;
-    if (a + rem > guestBuf.byteLength) rem = guestBuf.byteLength - a;
-    while (rem > 0) {
-      const c = a >>> 16;
-      const offInChunk = a & 0xffff;
-      const take = Math.min(rem, 65536 - offInChunk);
-      if (c > 0) {
-        const hostPtr = this.#exports.vmia_native_wasm_chunk(proc, c) >>> 0;
-        if (hostPtr) {
-          const vmiaBytes = this.#bytes();
-          if (toKernel) vmiaBytes.set(guestBuf.subarray(a, a + take), hostPtr + offInChunk);
-          else guestBuf.set(vmiaBytes.subarray(hostPtr + offInChunk, hostPtr + offInChunk + take), a);
-        }
-      }
-      a += take;
-      rem -= take;
-    }
-  }
-
-  #nativeWasmSyncCstr(proc, guestMem, addr, limit = 4096) {
-    const a = Number(addr) >>> 0;
-    const guestBuf = new Uint8Array(guestMem.buffer);
-    if (a === 0 || a >= guestBuf.byteLength) return;
-    const max = Math.min(limit, guestBuf.byteLength - a);
-    let len = 0;
-    while (len < max && guestBuf[a + len] !== 0) ++len;
-    this.#nativeWasmSyncRange(proc, guestMem, a, Math.min(len + 1, max), true);
   }
 
   #nativeWasmSyncAll(proc, guestMem, toKernel) {
@@ -1289,463 +1245,6 @@ export class Vmia {
       else guestBuf.set(vmiaBytes.subarray(hostPtr, hostPtr + 65536), off);
     }
     if (savedAsync) guestBuf.set(savedAsync, entry.asyncBase);
-  }
-
-  // Targeted per-syscall memory sync (Linux aarch64/asm-generic syscall numbers).
-  // Returns true if handled with exact range sync, false to fall back to full sync.
-  #nativeWasmSyncSyscall(proc, guestMem, nr, a0, a1, a2, a3, a4, a5, toKernel, retVal = 0n) {
-    const n = Number(nr);
-    switch (n) {
-      // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
-      case 19: case 20: case 23: case 24: case 32: case 46: case 47: case 55: case 57: case 62:
-      case 81: case 82: case 83: case 93: case 94: case 124: case 129: case 130: case 131:
-      case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
-      case 198: case 201: case 210: case 215: case 226: case 233:
-        return true;
-      case 222: { // mmap (device MAP_SHARED | MAP_FIXED mappings such as /dev/dri/renderD128)
-        const len = Number(a1) >>> 0;
-        const flags = Number(a3) >>> 0;
-        const fd = Number(a4) | 0;
-        if (toKernel) {
-          const addr = Number(a0) >>> 0;
-          if (addr && len > 0 && (flags & 0x10)) {
-            // Advance native_wasm_mem_bytes before kernel mm_map installs the device mapping.
-            this.#exports.vmia_native_wasm_chunk(proc, ((addr + len - 1) >>> 16));
-          }
-        } else if (retVal >= 0n && (flags & 1) && fd >= 0 && len > 0) {
-          const addr = Number(retVal) >>> 0;
-          const entry = this.#nativeWasm.get(proc);
-          if (entry) {
-            if (!entry.sharedMaps) entry.sharedMaps = [];
-            entry.sharedMaps = entry.sharedMaps.filter((m) => !(m.addr === addr && m.len === len));
-            entry.sharedMaps.push({ fd, addr, len });
-          }
-          this.#nativeWasmSyncRange(proc, guestMem, addr, len, false);
-        }
-        return true;
-      }
-      case 25: { // fcntl (pointer args for F_GETLK/F_SETLK/F_SETLKW/F_OFD_* and F_GETOWN_EX/F_SETOWN_EX)
-        const cmd = Number(a1) | 0;
-        if (cmd === 5 || cmd === 6 || cmd === 7 || cmd === 36 || cmd === 37 || cmd === 38) {
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, toKernel);
-        } else if (cmd === 15 || cmd === 16) {
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, toKernel);
-        }
-        return true;
-      }
-      case 21: // epoll_ctl (struct epoll_event = 16 bytes on aarch64/wasm32)
-        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
-        return true;
-      case 22: // epoll_pwait
-        if (toKernel && a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 8, true);
-        if (!toKernel && retVal > 0n && a1) {
-          this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
-        }
-        return true;
-      case 29: { // ioctl (Linux _IOC_SIZE(req) + legacy TTY/socket ioctls + DRM virtgpu nested pointers)
-        const req = Number(a1) >>> 0;
-        let size = (req >>> 16) & 0x3fff;
-        if (size === 0) {
-          if (req === 0x5401 || req === 0x5402 || req === 0x5403 || req === 0x5404) size = 60; // TCGETS/TCSETS*
-          else if (req === 0x5413 || req === 0x5414) size = 8; // TIOCGWINSZ/TIOCSWINSZ
-          else if (req === 0x541b || req === 0x5421 || req === 0x540f || req === 0x5410) size = 4; // FIONREAD/FIONBIO/TIOCGPGRP/TIOCSPGRP
-          else if (a2) return false; // unlisted legacy ioctl with pointer arg: fall back to full sync
-        }
-        if (a2 && size > 0) this.#nativeWasmSyncRange(proc, guestMem, a2, size, toKernel);
-        if (a2 && ((req >>> 8) & 0xff) === 0x64) {
-          const drmNr = req & 0xff;
-          const base = Number(a2) >>> 0;
-          const dv = new DataView(guestMem.buffer);
-          const blen = guestMem.buffer.byteLength;
-          if (toKernel) {
-            if (drmNr === 0x4b && base + 16 <= blen) { // VIRTGPU_CONTEXT_INIT
-              const numParams = dv.getUint32(base, true);
-              const ptr = Number(dv.getBigUint64(base + 8, true)) >>> 0;
-              if (ptr && numParams > 0) this.#nativeWasmSyncRange(proc, guestMem, ptr, numParams * 16, true);
-            } else if (drmNr === 0x42 && base + 32 <= blen) { // VIRTGPU_EXECBUFFER
-              const cmdSize = dv.getUint32(base + 4, true);
-              const cmdPtr = Number(dv.getBigUint64(base + 8, true)) >>> 0;
-              const boPtr = Number(dv.getBigUint64(base + 16, true)) >>> 0;
-              const numBo = dv.getUint32(base + 24, true);
-              if (cmdPtr && cmdSize > 0) this.#nativeWasmSyncRange(proc, guestMem, cmdPtr, cmdSize, true);
-              if (boPtr && numBo > 0) this.#nativeWasmSyncRange(proc, guestMem, boPtr, numBo * 4, true);
-            } else if (drmNr === 0x4a && base + 40 <= blen) { // VIRTGPU_RESOURCE_CREATE_BLOB
-              const cmdSize = dv.getUint32(base + 28, true);
-              const cmdPtr = Number(dv.getBigUint64(base + 32, true)) >>> 0;
-              if (cmdPtr && cmdSize > 0) this.#nativeWasmSyncRange(proc, guestMem, cmdPtr, cmdSize, true);
-            }
-          } else if (drmNr === 0x48 && retVal === 0n) { // VIRTGPU_WAIT: pull host-written DRM reply blobs
-            const entry = this.#nativeWasm.get(proc);
-            const fd = Number(a0) | 0;
-            if (entry?.sharedMaps?.length) {
-              for (const m of entry.sharedMaps) {
-                if (m.fd === fd) this.#nativeWasmSyncRange(proc, guestMem, m.addr, m.len, false);
-              }
-            }
-          }
-        }
-        return true;
-      }
-      case 73: { // ppoll
-        const nfds = Number(a1) >>> 0;
-        if (a0 && nfds > 0) this.#nativeWasmSyncRange(proc, guestMem, a0, nfds * 8, toKernel);
-        if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, toKernel);
-        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, true);
-        return true;
-      }
-      case 199: // socketpair
-        if (!toKernel && retVal === 0n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, false);
-        return true;
-      case 200: // bind
-      case 203: // connect
-        if (toKernel && a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
-        return true;
-      case 202: case 204: case 205: { // accept / getsockname / getpeername
-        if (toKernel) {
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, true);
-        } else if (retVal >= 0n && a2) {
-          const lenAddr = Number(a2) >>> 0;
-          const dv = new DataView(guestMem.buffer);
-          const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
-          const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
-          this.#nativeWasmSyncRange(proc, guestMem, a2, 4, false);
-          if (a1 && hasLen) {
-            const outLen = dv.getUint32(lenAddr, true);
-            const take = Math.min(inLen, outLen);
-            if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a1, take, false);
-          }
-        }
-        return true;
-      }
-      case 206: // sendto
-        if (toKernel) {
-          if (a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
-          if (a4 && a5 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a4, a5, true);
-        }
-        return true;
-      case 207: { // recvfrom
-        if (toKernel) {
-          if (a5) this.#nativeWasmSyncRange(proc, guestMem, a5, 4, true);
-        } else if (retVal >= 0n) {
-          const payTake = a2 <= 0n ? 0n : (retVal > a2 ? a2 : retVal);
-          if (a1 && payTake > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, payTake, false);
-          if (a5) {
-            const lenAddr = Number(a5) >>> 0;
-            const dv = new DataView(guestMem.buffer);
-            const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
-            const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
-            this.#nativeWasmSyncRange(proc, guestMem, a5, 4, false);
-            if (a4 && hasLen) {
-              const outLen = dv.getUint32(lenAddr, true);
-              const take = Math.min(inLen, outLen);
-              if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a4, take, false);
-            }
-          }
-        }
-        return true;
-      }
-      case 208: // setsockopt
-        if (toKernel && a3 && a4 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a3, a4, true);
-        return true;
-      case 209: { // getsockopt
-        if (toKernel) {
-          if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, true);
-        } else if (retVal === 0n && a4) {
-          const lenAddr = Number(a4) >>> 0;
-          const dv = new DataView(guestMem.buffer);
-          const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
-          const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
-          this.#nativeWasmSyncRange(proc, guestMem, a4, 4, false);
-          if (a3 && hasLen) {
-            const outLen = dv.getUint32(lenAddr, true);
-            const take = Math.min(inLen, outLen);
-            if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a3, take, false);
-          }
-        }
-        return true;
-      }
-      case 211: case 212: { // sendmsg / recvmsg (Linux 64-bit msghdr = 56 bytes, iovec = 16 bytes)
-        const mhAddr = Number(a1) >>> 0;
-        if (!mhAddr) return true;
-        const dv = new DataView(guestMem.buffer);
-        if (mhAddr + 56 > guestMem.buffer.byteLength) return false;
-        const namePtr = Number(dv.getBigUint64(mhAddr + 0, true)) >>> 0;
-        const nameLen = dv.getUint32(mhAddr + 8, true);
-        const iovPtr = Number(dv.getBigUint64(mhAddr + 16, true)) >>> 0;
-        const iovLenBig = dv.getBigUint64(mhAddr + 24, true);
-        if (iovPtr && iovLenBig > 64n) return false;
-        const iovLen = Number(iovLenBig) >>> 0;
-        if (iovPtr && iovLen > 0 && iovPtr + iovLen * 16 > guestMem.buffer.byteLength) return false;
-        const ctrlPtr = Number(dv.getBigUint64(mhAddr + 32, true)) >>> 0;
-        const ctrlLen = Number(dv.getBigUint64(mhAddr + 40, true)) >>> 0;
-        if (toKernel) {
-          this.#nativeWasmSyncRange(proc, guestMem, mhAddr, 56, true);
-          if (namePtr && nameLen) this.#nativeWasmSyncRange(proc, guestMem, namePtr, nameLen, true);
-          if (iovPtr && iovLen > 0) {
-            this.#nativeWasmSyncRange(proc, guestMem, iovPtr, iovLen * 16, true);
-            if (n === 211) {
-              for (let i = 0; i < iovLen; ++i) {
-                const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
-                const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
-                if (base && len) this.#nativeWasmSyncRange(proc, guestMem, base, len, true);
-              }
-            }
-          }
-          if (n === 211 && ctrlPtr && ctrlLen) this.#nativeWasmSyncRange(proc, guestMem, ctrlPtr, ctrlLen, true);
-        } else if (n === 212 && retVal >= 0n) {
-          this.#nativeWasmSyncRange(proc, guestMem, mhAddr, 56, false);
-          const outNameLen = dv.getUint32(mhAddr + 8, true);
-          const syncNameLen = Math.min(nameLen, outNameLen);
-          if (namePtr && syncNameLen) this.#nativeWasmSyncRange(proc, guestMem, namePtr, syncNameLen, false);
-          const outCtrlLen = Number(dv.getBigUint64(mhAddr + 40, true)) >>> 0;
-          const syncCtrlLen = Math.min(ctrlLen, outCtrlLen);
-          if (ctrlPtr && syncCtrlLen) this.#nativeWasmSyncRange(proc, guestMem, ctrlPtr, syncCtrlLen, false);
-          let rem = Number(retVal) >>> 0;
-          if (iovPtr && iovLen > 0) {
-            for (let i = 0; i < iovLen && rem > 0; ++i) {
-              const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
-              const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
-              const take = Math.min(rem, len);
-              if (base && take) this.#nativeWasmSyncRange(proc, guestMem, base, take, false);
-              rem -= take;
-            }
-          }
-        }
-        return true;
-      }
-      case 279: // memfd_create
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);
-        return true;
-      case 64: case 68: // write / pwrite64
-        if (toKernel) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
-        return true;
-      case 63: case 67: // read / pread64
-        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
-        return true;
-      case 65: case 66: case 69: case 70: { // readv / writev / preadv / pwritev (16-byte iovec64)
-        const iovPtr = Number(a1) >>> 0;
-        const iovCnt = Number(a2) | 0;
-        if (!iovPtr || iovCnt <= 0) return true;
-        if (iovCnt > 64 || iovPtr + iovCnt * 16 > guestMem.buffer.byteLength) return false;
-        const dv = new DataView(guestMem.buffer);
-        const isWrite = (n === 66 || n === 70);
-        if (toKernel) {
-          this.#nativeWasmSyncRange(proc, guestMem, iovPtr, iovCnt * 16, true);
-          if (isWrite) {
-            for (let i = 0; i < iovCnt; ++i) {
-              const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
-              const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
-              if (base && len) this.#nativeWasmSyncRange(proc, guestMem, base, len, true);
-            }
-          }
-        } else if (!isWrite && retVal > 0n) {
-          let rem = Number(retVal) >>> 0;
-          for (let i = 0; i < iovCnt && rem > 0; ++i) {
-            const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
-            const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
-            const take = Math.min(rem, len);
-            if (base && take) this.#nativeWasmSyncRange(proc, guestMem, base, take, false);
-            rem -= take;
-          }
-        }
-        return true;
-      }
-      case 71: // sendfile(out_fd, in_fd, offset_ptr, count)
-        if (a2) {
-          if (toKernel || retVal >= 0n) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, toKernel);
-        }
-        return true;
-      case 291: // statx(dirfd, pathname, flags, mask, statxbuf)
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-        else if (retVal === 0n && a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 256, false);
-        return true;
-      case 278: // getrandom(buf, buflen, flags)
-        if (!toKernel && retVal > 0n && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, retVal, false);
-        return true;
-      case 88: // utimensat(dirfd, pathname, times, flags)
-        if (toKernel) {
-          if (a1) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, true);
-        }
-        return true;
-      case 43: // statfs(path, buf)
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);
-        else if (retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 120, false);
-        return true;
-      case 44: // fstatfs(fd, buf)
-        if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 120, false);
-        return true;
-      case 96: // set_tid_address
-        if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
-        return true;
-      case 98: { // futex
-        const fop = Number(a1) & 0x7f;
-        if (toKernel) {
-          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
-          if ((fop === 0 || fop === 9 || fop === 6 || fop === 11) && a3) {
-            this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
-          }
-          if ((fop === 3 || fop === 4 || fop === 5 || fop === 11 || fop === 12) && a4) {
-            this.#nativeWasmSyncRange(proc, guestMem, a4, 4, true);
-          }
-        } else {
-          if ((fop === 6 || fop === 7 || fop === 8 || fop === 11 || fop === 12) && a0) {
-            this.#nativeWasmSyncRange(proc, guestMem, a0, 4, false);
-          }
-          if (fop === 5 && a4) {
-            this.#nativeWasmSyncRange(proc, guestMem, a4, 4, false);
-          }
-        }
-        return true;
-      }
-      case 165: // getrusage
-        if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 144, false);
-        return true;
-      case 169: // gettimeofday
-        if (!toKernel && retVal === 0n) {
-          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 16, false);
-          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, false);
-        }
-        return true;
-      case 179: // sysinfo
-        if (!toKernel && retVal === 0n && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 112, false);
-        return true;
-      case 123: // sched_getaffinity(pid, cpusetsize, mask)
-        if (!toKernel && retVal > 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
-        return true;
-      case 148: case 150: // getresuid / getresgid
-        if (!toKernel && retVal === 0n) {
-          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, false);
-          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, false);
-        }
-        return true;
-      case 167: { // prctl
-        const opt = Number(a0) | 0;
-        if (opt === 15 && toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, true); // PR_SET_NAME
-        else if (opt === 16 && !toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false); // PR_GET_NAME
-        return true;
-      }
-      case 261: // prlimit64
-        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
-        if (!toKernel && retVal === 0n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, false);
-        return true;
-      case 34: case 35: case 48: case 53: case 54: // mkdirat / unlinkat / faccessat / fchmodat / fchownat
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-        return true;
-      case 36: // symlinkat(target, newdirfd, linkpath)
-        if (toKernel) {
-          this.#nativeWasmSyncCstr(proc, guestMem, a0);
-          this.#nativeWasmSyncCstr(proc, guestMem, a2);
-        }
-        return true;
-      case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
-      case 38: // renameat
-      case 276: // renameat2
-        if (toKernel) {
-          this.#nativeWasmSyncCstr(proc, guestMem, a1);
-          this.#nativeWasmSyncCstr(proc, guestMem, a3);
-        }
-        return true;
-      case 78: // readlinkat(dirfd, pathname, buf, bufsiz)
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-        else if (retVal > 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
-        return true;
-      case 49: // chdir
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);
-        return true;
-      case 56: // openat
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-        return true;
-      case 59: // pipe2
-        if (!toKernel && retVal === 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, false);
-        return true;
-      case 61: // getdents64
-        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
-        return true;
-      case 17: // getcwd
-        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, retVal, false);
-        return true;
-      case 79: // newfstatat
-        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
-        else if (retVal === 0n) this.#nativeWasmSyncRange(proc, guestMem, a2, 128, false);
-        return true;
-      case 80: // fstat
-        if (!toKernel && retVal === 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, 128, false);
-        return true;
-      case 101: // nanosleep
-        if (toKernel) this.#nativeWasmSyncRange(proc, guestMem, a0, 16, true);
-        else if (retVal === -4n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
-        return true;
-      case 115: // clock_nanosleep
-        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
-        else if (retVal === -4n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, false);
-        return true;
-      case 133: // rt_sigsuspend
-        if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
-        return true;
-      case 137: // rt_sigtimedwait(set, info, timeout, sigsetsize)
-        if (toKernel) {
-          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
-          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
-        } else if (retVal > 0n && a1) {
-          this.#nativeWasmSyncRange(proc, guestMem, a1, 128, false);
-        }
-        return true;
-      case 113: case 114: // clock_gettime / clock_getres
-        if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
-        return true;
-      case 160: // uname
-        if (!toKernel && retVal === 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, 390, false);
-        return true;
-      case 220: // clone (fork: no user pointer args unless tid ptrs set)
-        if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, toKernel);
-        if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, toKernel);
-        return true;
-      case 134: // rt_sigaction(sig, act64, oldact64, sigsetsize)
-        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 32, true);
-        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, false);
-        return true;
-      case 135: // rt_sigprocmask(how, set, oldset, sigsetsize)
-        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, true);
-        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, false);
-        return true;
-      case 123: // sched_getaffinity(pid, cpusetsize, mask)
-        if (!toKernel && retVal > 0n && a2) {
-          this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
-        }
-        return true;
-      case 221: { // execve(path, argv64, envp64)
-        if (toKernel) {
-          this.#nativeWasmSyncCstr(proc, guestMem, a0);
-          const syncStrVec64 = vecAddr => {
-            const base = Number(vecAddr) >>> 0;
-            if (!base) return;
-            const dv = new DataView(guestMem.buffer);
-            const maxLen = guestMem.buffer.byteLength;
-            let count = 0;
-            while (count < 4096 && base + (count + 1) * 8 <= maxLen) {
-              const ptr = Number(dv.getBigUint64(base + count * 8, true)) >>> 0;
-              count++;
-              if (ptr === 0) break;
-              this.#nativeWasmSyncCstr(proc, guestMem, ptr, 131072);
-            }
-            if (count > 0) this.#nativeWasmSyncRange(proc, guestMem, base, count * 8, true);
-          };
-          syncStrVec64(a1);
-          syncStrVec64(a2);
-        }
-        return true;
-      }
-      case 260: // wait4
-        if (!toKernel && retVal > 0n) {
-          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
-          if (a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 144, false);
-        }
-        return true;
-      default:
-        return false;
-    }
   }
 
   // What a thread of `entry`'s program is made with (guest_thread.mjs), or null: no threads here.
@@ -1780,8 +1279,9 @@ export class Vmia {
   #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock = false) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
+    refreshed(entry.memory);
     // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
-    this.#nativeWasmSyncMapped(proc, entry);
+    mirrorGrowth(this.#mirrorOf(proc, entry));
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
 
@@ -1958,7 +1458,7 @@ export class Vmia {
           r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
         } finally {
           entry.inInit--;
-          this.#nativeWasmSyncMapped(proc, entry);
+          mirrorGrowth(this.#mirrorOf(proc, entry));
         }
         if (!r.handle) {
           if (/^lib(GL|EGL|GLESv2|vulkan)\.so(\.\d+)?$/.test(name)) return 1n; // statically linked GL/EGL/Vulkan in main image
@@ -2011,7 +1511,7 @@ export class Vmia {
     }
     const swapped = nativeWasmSwapSyscall(this.#exports, this.#swap, proc, entry.memory, bNr, b0, b1, b2, b3);
     if (swapped !== null) return swapped;
-    if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, true)) {
+    if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, true)) {
       this.#nativeWasmSyncAll(proc, entry.memory, true);
     }
     const ret = this.#exports.vmia_native_wasm_syscall(
@@ -2048,7 +1548,7 @@ export class Vmia {
       return 0n;
     }
     if (action === 3) {
-      if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
+      if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
         this.#nativeWasmSyncAll(proc, entry.memory, false);
       }
       const childProc = this.#view().getUint32(entry.childPtr, true);
@@ -2063,7 +1563,7 @@ export class Vmia {
       if (cur.parked || entry.pendingFork) return 0n;
       return this.#nativeWasmSyscall(proc, bNr, b0, b1, b2, b3, b4, b5);
     }
-    if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
+    if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     this.#nativeWasmDeliverSignals(proc, entry, cur);
@@ -2153,7 +1653,7 @@ export class Vmia {
                 if (!entry.sigScratchBase) {
                   const prev = entry.memory.grow(1);
                   entry.sigScratchBase = (prev << 16) >>> 0;
-                  this.#nativeWasmSyncMapped(proc, entry);
+                  mirrorGrowth(this.#mirrorOf(proc, entry));
                 }
                 sigBase = entry.sigScratchBase;
                 sigFloor = sigBase;
@@ -2203,7 +1703,7 @@ export class Vmia {
     const isRestart = BigInt(retVal) === -512n; // ERESTARTSYS from SA_RESTART
     if (!c && !isRestart) return;
     if (!isRestart) {
-      if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
+      if (!c || !mirrorSyscall(this.#mirrorOf(proc, entry), c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
         this.#nativeWasmSyncAll(proc, entry.memory, false);
       }
     }
@@ -2430,7 +1930,6 @@ export class Vmia {
           actionPtr: childActionPtr, childPtr: childChildPtr,
           asyncGlobal: childAsyncGlobal, asyncBase: cur.asyncBase,
           dynamicAsyncBase: entry.dynamicAsyncBase,
-          mappedBytes: childMem.buffer.byteLength >>> 0,
           memoryLimit: entry.memoryLimit,
           instrumented: entry.instrumented, fpCastEmu: entry.fpCastEmu, stats: entry.stats,
           pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
@@ -2743,8 +2242,8 @@ export class Vmia {
     this.#output = output;
   }
 
-  #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
-  #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+  #bytes() { return new Uint8Array(refreshed(this.#memory ?? this.#exports.memory).buffer); }
+  #view() { return new DataView(refreshed(this.#memory ?? this.#exports.memory).buffer); }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
   // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,

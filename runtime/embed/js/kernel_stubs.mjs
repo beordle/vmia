@@ -3,6 +3,7 @@
 // memory of those threads (thread_spawner.mjs). What it does not need, answers 0.
 
 import {httpHostfsImports} from './hostfs_http.mjs';
+import {refreshed} from './shared_memory.mjs';
 import {swapImports} from './swap.mjs';
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -10,8 +11,8 @@ const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
 export function kernelStubs(compiled, memory, swap = null, hostfs = null) {
-  const bytes = () => new Uint8Array(memory.buffer);
-  const view = () => new DataView(memory.buffer);
+  const bytes = () => new Uint8Array(refreshed(memory).buffer);
+  const view = () => new DataView(refreshed(memory).buffer);
   const wasi = {
     fd_write: (fd, iovs, count, written) => {
       if (fd !== 1 && fd !== 2) return EBADF;
@@ -43,7 +44,7 @@ export function kernelStubs(compiled, memory, swap = null, hostfs = null) {
     environ_get: () => ESUCCESS,
     proc_exit: () => {},
   };
-  const vmia = {...httpHostfsImports(hostfs, memory), ...swapImports(swap, () => memory)};
+  const vmia = {...httpHostfsImports(hostfs, memory), ...swapImports(swap, () => refreshed(memory))};
   const gl = {};
   const vk = {};
   for (const {module: from, name} of WebAssembly.Module.imports(compiled)) {

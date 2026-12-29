@@ -7,6 +7,7 @@
 
 import {endGuest, reasonOf} from './guest_exit.mjs';
 import {httpHostfsImports} from './hostfs_http.mjs';
+import {refreshed} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -88,8 +89,8 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
 }
 
 function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, swap, nativeWasmHooks) {
-  const bytes = () => new Uint8Array(memory.buffer);
-  const view = () => new DataView(memory.buffer);
+  const bytes = () => new Uint8Array(refreshed(memory).buffer);
+  const view = () => new DataView(refreshed(memory).buffer);
   const wasi = {
     fd_write: (fd, iovs, count, written) => {
       if (fd !== 1 && fd !== 2) return EBADF;
@@ -130,7 +131,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
       return reader(offset, length >>> 0, dst) | 0;
     },
     ...httpHostfsImports(hostfsConfig, memory),
-    ...swapImports(swap, () => memory),
+    ...swapImports(swap, () => refreshed(memory)),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();
       if (!reader) return -5;

@@ -5,9 +5,11 @@
 // SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
 import {endGuest, reasonOf} from './guest_exit.mjs';
+import {guestMirror, mirrorGrowth, mirrorSyscall} from './guest_mirror.mjs';
 import {newGuestThread, workerPort} from './guest_thread.mjs';
 import {kernelStubs} from './kernel_stubs.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
+import {refreshed} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend} from './swap.mjs';
 
 async function runGuestThread(msg, postMsg) {
@@ -27,106 +29,9 @@ async function runGuestThread(msg, postMsg) {
   if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
 
   const actionPtr = vx.vmia_alloc(4);
-  const vmiaBytes = () => new Uint8Array(vmiaMemory.buffer);
   const vmiaView = () => new DataView(vmiaMemory.buffer);
 
-  const syncRange = (addr, len, toKernel) => {
-    let a = Number(addr) >>> 0;
-    let rem = Number(len) >>> 0;
-    const gBuf = new Uint8Array(guestMemory.buffer);
-    if (a >= gBuf.byteLength || rem === 0) return;
-    if (a + rem > gBuf.byteLength) rem = gBuf.byteLength - a;
-    while (rem > 0) {
-      const chunk = a >>> 16;
-      const off = a & 0xffff;
-      const take = Math.min(rem, 65536 - off);
-      const dst = vx.vmia_native_wasm_chunk(proc, chunk) >>> 0;
-      if (dst) {
-        const vb = vmiaBytes();
-        if (toKernel) vb.set(gBuf.subarray(a, a + take), dst + off);
-        else gBuf.set(vb.subarray(dst + off, dst + off + take), a);
-      }
-      a += take;
-      rem -= take;
-    }
-  };
-
-  const syncCstr = (addr, limit = 4096) => {
-    const a = Number(addr) >>> 0;
-    const gBuf = new Uint8Array(guestMemory.buffer);
-    if (!a || a >= gBuf.byteLength) return;
-    const max = Math.min(limit, gBuf.byteLength - a);
-    let len = 0;
-    while (len < max && gBuf[a + len] !== 0) ++len;
-    syncRange(a, Math.min(len + 1, max), true);
-  };
-
-  const syncSyscall = (nr, a0, a1, a2, a3, a4, a5, toKernel, retVal) => {
-    switch (Number(nr)) {
-      case 64: case 68: // write / pwrite64
-        if (toKernel && a2 > 0n) syncRange(a1, a2, true);
-        return true;
-      case 63: case 67: // read / pread64
-        if (!toKernel && retVal > 0n) syncRange(a1, retVal, false);
-        return true;
-      case 65: { // readv
-        const cnt = Number(a2) | 0;
-        if (cnt <= 0 || cnt > 1024) return true;
-        if (toKernel) {
-          syncRange(a1, cnt * 16, true);
-          return true;
-        }
-        const dv = new DataView(guestMemory.buffer);
-        const base = Number(a1) >>> 0;
-        for (let i = 0, left = Number(retVal); i < cnt && left > 0; ++i) {
-          const p = Number(dv.getBigUint64(base + i * 16, true)) >>> 0;
-          const l = Math.min(left, Number(dv.getBigUint64(base + i * 16 + 8, true)));
-          syncRange(p, l, false);
-          left -= l;
-        }
-        return true;
-      }
-      case 66: { // writev
-        const cnt = Number(a2) | 0;
-        if (toKernel && cnt > 0 && cnt <= 1024) {
-          syncRange(a1, cnt * 16, true);
-          const dv = new DataView(guestMemory.buffer);
-          const base = Number(a1) >>> 0;
-          for (let i = 0; i < cnt; ++i) {
-            const p = Number(dv.getBigUint64(base + i * 16, true)) >>> 0;
-            const l = Number(dv.getBigUint64(base + i * 16 + 8, true)) >>> 0;
-            if (p && l) syncRange(p, l, true);
-          }
-        }
-        return true;
-      }
-      case 56: // openat
-        if (toKernel) syncCstr(a1);
-        return true;
-      case 79: // newfstatat
-        if (toKernel) syncCstr(a1);
-        else if (retVal === 0n) syncRange(a2, 128, false);
-        return true;
-      case 80: // fstat
-        if (!toKernel && retVal === 0n) syncRange(a1, 128, false);
-        return true;
-      case 113: case 114: // clock_gettime / clock_getres
-        if (!toKernel && retVal === 0n && a1) syncRange(a1, 16, false);
-        return true;
-      case 101: // nanosleep
-        if (toKernel && a0) syncRange(a0, 16, true);
-        else if (retVal === -4n && a1) syncRange(a1, 16, false);
-        return true;
-      case 278: // getrandom
-        if (!toKernel && retVal > 0n) syncRange(a0, retVal, false);
-        return true;
-      case 57: case 62: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
-      case 93: case 94: case 124:
-        return true;
-      default:
-        return false;
-    }
-  };
+  const mirror = guestMirror(vx, vmiaMemory, proc, guestMemory);
 
   class ThreadExit {}
   let parkAfterUnwind = false;
@@ -141,6 +46,7 @@ async function runGuestThread(msg, postMsg) {
   };
 
   const guestSyscall = (nr, a0, a1, a2, a3, a4, a5) => {
+    refreshed(guestMemory);
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
     // Loop-fuel preemption hook: park cleanly if STW snapshot requested!
@@ -199,11 +105,12 @@ async function runGuestThread(msg, postMsg) {
       if (stw && asyncBase && Atomics.load(stw, 0) === 1) triggerStwUnwind(swapped);
       return swapped;
     }
-    syncSyscall(bNr, b0, b1, b2, b3, b4, b5, true, 0n);
+    mirrorGrowth(mirror);
+    mirrorSyscall(mirror, bNr, b0, b1, b2, b3, b4, b5, true);
     const ret = vx.vmia_native_wasm_syscall_on(proc, threadPtr, bNr, b0, b1, b2, b3, b4, b5, actionPtr);
     const act = vmiaView().getInt32(actionPtr, true);
     if (act === 1) endGuest(new ThreadExit());
-    syncSyscall(bNr, b0, b1, b2, b3, b4, b5, false, ret);
+    mirrorSyscall(mirror, bNr, b0, b1, b2, b3, b4, b5, false, ret);
     if (stw && asyncBase && Atomics.load(stw, 0) === 1) {
       triggerStwUnwind(ret);
       return 0n;
