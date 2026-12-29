@@ -395,7 +395,7 @@ export class Vmia {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
       aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
-      aot_jit_free: (base, functions) => vmia.#aotJitFree(base >>> 0, functions >>> 0),
+      aot_jit_free: (base, functions) => vmia.#tableRelease(base >>> 0, functions >>> 0),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_write: (srcPtr, length) => vmia.#onSnapshotWrite(srcPtr, length),
@@ -461,7 +461,7 @@ export class Vmia {
   #output;
   #table; // the blocks of the modules made ahead of time and of the live JIT's
   #jitGate; // JIT_GATE's exports
-  #jitFree = []; // [base, count]: runs of #table the live JIT let go of, by base, none adjacent
+  #tableFree = []; // [base, count]: runs of #table let go of, by base, none adjacent
   #aotLoaders = []; // aot()'s loads, by image
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
@@ -3727,10 +3727,11 @@ export class Vmia {
     this.#exports.vmia_aot_hot_reset?.();
   }
 
-  // Records, from now on, the blocks the interpreter runs that no image has (as `run --debug
-  // aot-profile`): for aotProfile, and for aotPending.
-  aotRecord() {
-    this.#exports.vmia_aot_record();
+  // Records, from now on, the blocks that run and no image has (as `run --debug aot-profile`): for
+  // aotProfile, and for aotPending. With `hot`, only those the live JIT chose to make code of (as
+  // `run --debug aot-profile-hot`). The live JIT runs either way.
+  aotRecord({hot = false} = {}) {
+    this.#exports.vmia_aot_record(+hot);
   }
 
   // The profile of the blocks the interpreter ran that no image had (aotRecord, or `run --debug
@@ -4194,7 +4195,7 @@ export class Vmia {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
       const compiled = binding?.compiled ?? binding?.precompiled ?? this.#jitRunCompiled?.get(binding) ?? new WebAssembly.Module(encoded);
       if (binding && !binding.compiled && this.#jitRunCompiled) this.#jitRunCompiled.set(binding, compiled);
-      base = this.#jitPlace(functions);
+      base = this.#tablePlace(functions);
       const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
       // A detached module's blocks into the table; one that imports the table put them there.
       if (own) {
@@ -4213,15 +4214,15 @@ export class Vmia {
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
-      if (base) this.#aotJitFree(base, functions);
+      if (base) this.#tableRelease(base, functions);
       return 0;
     }
   }
 
-  // Where `functions` slots of the table for the live JIT are: the first run let go of that is
+  // Where `functions` slots of the table for a module are: the first run let go of that is
   // long enough, else the table's end.
-  #jitPlace(functions) {
-    const free = this.#jitFree;
+  #tablePlace(functions) {
+    const free = this.#tableFree;
     for (let i = 0; i < free.length; ++i) {
       const run = free[i];
       if (run[1] < functions) continue;
@@ -4243,9 +4244,10 @@ export class Vmia {
     }
   }
 
-  // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
+  // The import "aot_jit_free": the live JIT let go of a module, or a retired image's went
+  // (39-aot.md sections 10.14 and 10.16). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
-  #aotJitFree(base, functions) {
+  #tableRelease(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
     this.#flushJitBroadcast();
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
@@ -4253,7 +4255,7 @@ export class Vmia {
       for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
     }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
-    const free = this.#jitFree;
+    const free = this.#tableFree;
     let at = 0;
     while (at < free.length && free[at][0] < base) ++at;
     free.splice(at, 0, [base, functions]);
@@ -4317,16 +4319,22 @@ export class Vmia {
       });
     };
     const place = compiled => {
-      const base = this.#table.grow(functions);
+      const base = this.#tablePlace(functions);
       try {
         told('instantiating');
         new WebAssembly.Instance(compiled, imports(base));
         told('instantiated');
         return broadcastMt(compiled, base);
       } catch (error) {
-        if (!(error instanceof RangeError)) throw error;
+        if (!(error instanceof RangeError)) {
+          this.#tableRelease(base, functions);
+          throw error;
+        }
         return WebAssembly.instantiate(compiled, imports(base))
-          .then(() => (told('instantiated'), broadcastMt(compiled, base)));
+          .then(() => (told('instantiated'), broadcastMt(compiled, base)), later => {
+            this.#tableRelease(base, functions);
+            throw later;
+          });
       }
     };
     const ready = base => this.#exports.vmia_aot_ready(number, base);
@@ -4364,8 +4372,9 @@ export class Vmia {
     const to = (method, ...args) => this.#output.display?.[method]?.(...args);
     const requests = ['', 'move', 'resize', 'minimize', 'maximize', 'fullscreen'];
     return {
-      display_create: (id, width, height, title, length, flags, parent, x, y) =>
-        to('create', {id, width, height, title: text(title, length), decorated: !(flags & 1), parent, x, y}) ? 0 : 1,
+      display_create: (id, width, height, title, length, flags, parent, x, y, minWidth, minHeight, maxWidth, maxHeight) =>
+        to('create', {id, width, height, title: text(title, length), decorated: !(flags & 1), parent, x, y,
+                      limits: {minWidth, minHeight, maxWidth, maxHeight}}) ? 0 : 1,
       display_destroy: id => to('destroy', id),
       display_title: (id, title, length) => to('title', id, text(title, length)),
       display_resize: (id, width, height) => to('resize', id, width, height),

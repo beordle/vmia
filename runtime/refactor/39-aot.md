@@ -134,7 +134,7 @@ guest PC ─┬─ 跳转缓存命中（模块里查，或引擎查）→ 进模
 - **模块**：项说块在哪个模块的第几个函数。模块没装时 worker 经导入 `vmia.aot_load(module, sha256, functions, image)` 请嵌入方装：返回块 0 在表里的号（当场装好）、0（之后装好时调 `vmia_aot_ready(module, base)`；这之间解释）、-1（装不了，这个模块不再用）。嵌入方（`embed/js/vmia.mjs`）从调用方为这个映像给的 `load(name)` 取模块：字节、编译好的 `WebAssembly.Module`，或者两者之一的 promise（`node.mjs`：同步读 `INDEX.d/<摘要>.wasm`；页面：编译好的模块，第 10 节），字节当场在手就同步编译（`new WebAssembly.Module`；被拒时，如浏览器主线程的大小限制，改异步），否则异步编译，然后加长**块表**、实例化（导入同一块内存、块表、表里的位置 `base`、`vmia.helper` 和 `vmia.op`，后两个是 `vmia.wasm` 的导出 `vmia_aot_helper`、`vmia_aot_op`）。
 - **块表和蹦床**：块不进 `vmia.wasm` 自己的函数表：wasm-ld 导出的表不能加长（`--growable-table` 经 zig cc 传不进去），导入的表又要改 worker 的整个链接。块表是嵌入方建的第二张表（`anyfunc`，槽 0 空着，所以函数号 0 是"没有"）；`vmia.wasm` 经导入 `vmia.aot_call(function, context, fuel)` 进块，它是嵌入方里手写的一个几十字节的蹦床模块（`call_indirect` 块表）。块之间的尾调用和跳转缓存的号都在块表里，所以一串块在块表里接着跑，只在出口回到 `vmia.wasm`。
 - **执行**：worker 的一片里，每块先查跳转缓存，再查区域和索引（`aot_function`）；是 AOT 的块就经蹦床调用它，传入当前时间片剩余的调度预算（fuel）。返回时读取出口记录，按剩余预算计算消耗量，与解释器的出口同样处理（`x86_cpu_exit`）。跳转缓存是每个进程一份（4096 项），由 worker 填、块读。
-- **开关**：有 AOT 索引就用（`node.mjs --aot INDEX`；`Vmia` 的 `aot(index, load)`）；`--debug aot=off` 关掉它，结果必须相同（检查 V 两种都跑）；`--debug aot=stats` 在实例结束时报告编译代码的预算消耗和解释器执行的块数；`--debug aot-profile`（或嵌入方的 `vmia_aot_record`）记下解释器跑过的、没有映像有的块（`node.mjs --aot-profile FILE` 在结束时写出，`vmia_aot_profile`；第 10 节的 `vmia_aot_pending` 一次交出一个区域的）。
+- **开关**：有 AOT 索引就用（`node.mjs --aot INDEX`；`Vmia` 的 `aot(index, load)`）；`--debug aot=off` 关掉它，结果必须相同（检查 V 两种都跑）；`--debug aot=stats` 在实例结束时报告编译代码的预算消耗和解释器执行的块数；`--debug jit=off` 不在运行时生成代码，映像没有的都解释；`--debug aot-profile`（或嵌入方的 `vmia_aot_record`）记下跑过的、没有映像有的块（`node.mjs --aot-profile FILE` 在结束时写出，`vmia_aot_profile`；第 10 节的 `vmia_aot_pending` 一次交出一个区域的）。
 - **翻译器的摘要**（第 2 节"构建身份"）：`engine/aot/ir_wasm.c` 的 `x86_64_wasm_translator`，构建工具和 `vmia.wasm` 编进的是同一份 C：IR 和后端契约的版本、guest 状态的布局、辅助函数的号和版本，加一段固定的 x86-64 代码在每个字节起点提升出的块。每块先不优化，按 `ir_canonical_order`（`arch/ir/opt.c`）重排，再 `ir_optimize`；摘要取重排、优化后每个操作的全部字段（调用的 `imm` 是辅助函数的地址，换成它的号）、终结，和这些块的模块的字节。
   - 为什么要重排：同一份源码被不同的 C 编译器编译时，一个操作的几个操作数在函数实参里按编译器的求值顺序做出，前端做出的块里操作的顺序不同（gcc 编出的构建工具和 clang 编出的 `vmia.wasm` 就是这样），代码等价。以前摘要只取每块操作的多重集和模块的大小，以为与顺序无关；但优化器的值编号是一张会忘的直接映射表（`simplify` 的 `cse_tab`，256 个槽，按操作数的号散列），哪些常量和表达式被合并取决于顺序，优化后的操作个数和模块大小也随之不同。于是两边对同一个翻译器给出两个摘要，`vmia_aot_index` 拒绝构建工具做的每一个映像（"the image made ahead of time is not for this build"，检查 H 和 `aot_wasm_image.sh` 的映像）。2026-12-13 实测：gcc 13 编的工具 `dbb51eda…`，zig 0.15.2 的 clang 编的工具和 `vmia.wasm` 都是 `1b394e35…`；探针 86 个块里 22 个块优化后的操作个数不同，模块 90506 对 91683 字节。
   - 重排做什么：每条指令里有作用的操作（`has_effect` 的，加每个调用）保持原来的顺序，每个之前按操作数 a、b、c 深度优先放它用到、还没放的值；GET 留在它前后两个写状态的操作（PUT、LOAD_STATE、调用）之间；一条指令算给后面用的值在指令末尾（结束它的 EXIT_IF 之前，它必须是最后一个）按内容的散列排序放下；没有作用、算的一样的操作（同一段写之间读同样字节的 GET）合成一个，没人用的去掉。块做的事不变：检查（`tests/arch/x86_64/test_ir_diff.c`）有一半的提升走"不优化、重排、再优化"，对照这台 CPU 和 `ir_check`（20 万条指令，0 个不同）。实测重排后 gcc、clang 原生和 `vmia.wasm` 三者的摘要相同（`4c0faebf…`）。只用于摘要：真正翻译的块（构建工具、页面、在线 JIT）照旧按前端做出的顺序优化，所以两边做出的模块字节仍可能不同，那不影响谁接受谁的映像。
@@ -299,11 +299,11 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 
 | 导出 | `Vmia` 的方法 | 做什么 |
 | --- | --- | --- |
-| `vmia_aot_record` | `aotRecord()` | 从现在起记下解释器跑的、没有（未退的）映像有的块（和 `--debug aot-profile` 相同），按区域，每个块一次（每个区域一个散列集合） |
+| `vmia_aot_record` | `aotRecord({hot})` | 从现在起记下跑过的、没有（未退的）映像有的块（和 `--debug aot-profile` 相同；`hot`：只记在线 JIT 选中的，和 `--debug aot-profile-hot` 相同）。在线 JIT 照常工作，按区域，每个块一次（每个区域一个散列集合） |
 | `vmia_aot_pending(out, at_least)` | `aotPending(atLeast)` | 新块最多的那个区域（至少 `at_least` 个）的**翻译请求**：这些块的 profile（第 4 节的文本格式，只有一个区域）、区域的字节（guest 映射时的样子，文件末尾之后是零）、实例的 CPU 基线名；交出的块不再交第二次 |
 | `vmia_aot_build(profile, bytes, cpu)` | `aotBuild(request)` | 用 `x86_64_wasm_aot` 把请求翻译成一个模块映像：索引加模块（按摘要命名）；profile 可以是几份连起来的（页面把这个区域以前的加在前面）。不碰实例的状态：可以在一个不跑 guest 的实例里调（页面这样做），也可以在跑的实例里调 |
 | `vmia_aot_index(bytes)` | `aot(index, load)` | 交一个映像，实例开始前或运行中都行，返回映像的号；运行中交的，下一个块就查它（第 6 节"几个映像"）。`load(name)` 给模块：字节、`WebAssembly.Module` 或它们的 promise；已经在手的 `Module` 同步实例化，当场进块表 |
-| `vmia_aot_retire(number)` | `retire(number)` | 映像被一个包含它的新映像替换：不再查它，它的索引字节释放 |
+| `vmia_aot_retire(number)` | `retire(number)` | 映像被一个包含它的新映像替换：不再查它，它的索引字节释放，它的模块的表项还给嵌入方（10.16） |
 | `vmia_aot_module(number, i)` | `aotModules(number)` | 映像的模块名和块数，嵌入方据此在块要跑之前就取、编译 |
 | `vmia_aot_translator` | `translator()` | 这个构建的翻译器摘要（第 2 节"构建身份"）：存放的键的前缀 |
 | `vmia_aot_counts` | `aotCounts()` | 编译代码消耗的调度预算、解释器执行的块数、装上的模块数、profile 里的块数 |
@@ -319,7 +319,7 @@ profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不�
 `embed/web/worker.mjs`（跑终端的 Worker）：
 
 1. 同时取 `rootfs.pack`、清单 `rootfs.aot.json` 和 `vmia.wasm`；`vmia.wasm` 边下边编（`compileStreaming`），实例化之后 pack 一块一块写进实例的内存（`imageFrom`；之前到的块先排队，下载不等），打开存放（10.3），按清单里索引的摘要从存放里拿索引（没有就取，浏览器按 `integrity` 核对 SHA-256，存下），`aot()` 交给实例；然后取它的全部模块（存放里有就从 Blob 边读边编，没有就带 `integrity` 取、`compileStreaming` 边下边编、同时存下 Blob），也交上存放里这个翻译器以前做的每个区域的映像。这些都和 pack 的下载同时进行；全部编译好（或失败）才开始实例，所以第一个提示符之前跑的块已经在映像里。不在主线程上编译任何东西；不要求跨源隔离，不用 `SharedArrayBuffer`。
-2. `aotRecord()`，开始运行；每秒一次，翻译器空着时 `aotPending(1)`，把请求（区域的字节转移过去）发给 `translator.mjs`。
+2. `aotRecord({hot: true})`，开始运行；每秒一次，翻译器空着时 `aotPending(1)`，把请求（区域的字节转移过去）发给 `translator.mjs`。
 3. `translator.mjs`（嵌套的专用 Worker，有请求时才建，`TRANSLATOR_IDLE_MS`（10 秒）没有请求就结束：wasm 内存只增不减，翻译器的实例随翻译过的东西长大，Worker 结束才把它全部还给浏览器；下一个请求再建一个，同一个编译好的模块，实例化几毫秒）有自己的一个 `vmia.wasm` 实例（同一个编译好的 `Module` 经 `postMessage` 传过来，不再编译；不跨源隔离也可以传），它把存放里这个区域以前的 profile 加在请求的前面，`aotBuild`，异步编译模块，把映像和模块在一个事务里存下（替换这个区域以前的，旧模块删掉），把编译好的 `Module` 发回去。
 4. 终端的 Worker 收到后 `aot()`，再 `retire()` 这个区域以前的映像：本次运行从下一个块起就用上了。
 
@@ -645,9 +645,10 @@ for (let i = 0; i < 2; ++i) {
 不能像常驻根镜像那样缓存摘要。Node 同步散列可用时优先使用，否则由 Wasm 计算。
 共享、可写和惰性恢复的映射不安装新子窗口。映射变化沿用现有重叠失效处理。
 
-`--debug aot-profile` 仍记录解释器路径，关闭在线补编。新增 `--debug aot-profile-hot` 保持
-x86-64 在线 JIT 运行，只记录在线编译器选择提升的块，包含超级块各段入口和可能的推测后继。
-两种训练方式分别使用。热点画像更适合带在线补编的运行方式。它不保证覆盖所有冷启动路径。
+`--debug aot-profile` 记录解释器和在线 JIT 取到的每个块，`--debug aot-profile-hot`
+只记录在线编译器选择提升的块，包含超级块各段入口和可能的推测后继。
+两种记录都不改变代码怎样运行：在线 JIT 照常工作（原来 `aot-profile` 和嵌入方的记录会关掉它，网页一直在记录，
+所以网页里从来没有在线 JIT，等翻译器的映像时全靠解释）。只要离线映像时另给 `--debug jit=off`。两种训练方式分别使用。热点画像更适合带在线补编的运行方式。它不保证覆盖所有冷启动路径。
 单线程 Wasm 示例使用同一个快照、镜像和兼容的构建工具。下面的 `regions` 目录包含客体代码，
 按快照的访问权限管理。
 
@@ -854,3 +855,47 @@ worker 上 `free`。当时并没有出错，靠的是另一个没写下来的前
 数字（Node 22，Intel Xeon，4 个 CPU，`x86-64-v2`，单次运行；32 位的 CRC 和递归斐波那契，346 万块）：只有解释器 393–507 ms，在线 JIT 68 ms，离线映像 64 ms；同样的 64 位程序 67–74 ms；原生 27 ms。
 
 没有验证的：浏览器里 32 位模块的保存和恢复（代码与 64 位的相同，只在 Node 里跑过 32 位代码）；AArch64 客体不受影响（没有这个模式）。多线程版（`vmia-mt.wasm`）手工跑过同一节：结果都相同；它异步装模块，几毫秒的程序等不到离线映像。
+
+### 10.16 退休的映像把模块还给浏览器
+
+**问题。** 页面的翻译器每次把一个区域整个重做（一个区域一个映像），`retire` 只让旧映像
+不再被查到，它的模块仍占着共用函数表的表项，浏览器就一直留着那些实例。跑得久、热区域大的程序越积越多：
+一个 32 位 Windows 游戏（Wine，Chromium）到登录界面时有 3088 个活的模块、2253 MB 字节码、1.5 GB 机器码，
+渲染进程 6164 MB。
+
+**表项何时没人用。** 代码只从本进程的跳转表找到别的块；每个时间片在跑代码之前先核对 `aot.generation`
+（`aot_function`），退休会改它并清表。所以退休之后开始的时间片不会再用旧映像的函数号，只要等退休那一刻
+正在跑的时间片都结束。`aot_slots_retire` 把模块的 `[base, base+functions)` 挂到 `leaving`，记下每个
+worker 的片号（`aot.slice[w]`，在片里时是奇数）；`aot_slots_collect` 在这些片都结束后调用 10.14 的导入
+`aot_jit_free`，在宽限期里又退休的放在 `next`，等下一轮。`vmia.wasm` 是单线程，嵌入方调用 `retire`
+时没有时间片在跑，当场就还；`vmia-mt.wasm` 在 0 号 worker 离开时间片时再看一次。worker 先写片号、再读代数，退休的
+一方先改代数、再读片号，中间都有 `seq_cst` 的栅栏。编译途中就退休的映像，模块装好（`vmia_aot_ready`）时直接还。
+
+还回的表项和在线 JIT 的放在同一个空闲表里（`vmia.mjs` 的 `#tableFree`），离线模块也先从那里取，表不再只增。
+页面的模块加载器（`worker.mjs` 的 `moduleLoader`）在实例取走模块后也不再留它。
+
+**不必每多一点就重做。** 以前每多 16 个块就把整个区域再翻译一遍，总工作量是块数的平方。现在新块要达到
+已有的四分之一，几何增长，一个区域所有映像合计不超过最后一个的五倍；或者新块已经被解释得足够多
+（每个已有的块 256 次，约等于重译它的时间），值得早做（`AOT_REBUILD_HEAT`）。等待期间这些块由在线 JIT 运行。
+
+**数字**（同一个游戏，Chromium，4 核 x86-64 Linux 虚拟机，同一份浏览器档案，关声音，启动后两分多钟，各一次）：
+
+| | 改前 | 改后 |
+| --- | --- | --- |
+| 渲染进程 RSS | 6164 MB | 2796 MB |
+| 活的模块 | 3088 个，2253 MB | 1915 个，221 MB |
+| 机器码 | 1556 MB | 318 MB |
+| vmia 的线性内存 | 1693 MB | 1685 MB |
+
+登录界面的帧率没有变（2.17 和 2.20 帧/秒）。
+
+**检查。** 检查 V 的 `tests/wasm/aot_retire.mjs`：像页面那样边跑边重做、退休，退休的模块须全部还回，输出须与不用映像时
+相同，一个区域的映像数有上限。
+
+**没有做的。** 线性内存里最大的一块是整份读进来的 pack（这个游戏 782 MB）。页面的 `?lazy-root=1` 按需读它，
+但那样映射文件是拷贝，不是借用 pack 的字节，同一个文件每个进程一份：同一个游戏的线性内存反而从 1.7 GB 涨到
+2.9 GB。要先有一个各进程共用的、按需镜像的页缓存。
+
+**没有验证的。** Node 22（V8 12.4）里导入共用表的实例即使表项清空也不回收（10.14），离线模块仍导入那张表，所以那里只省表项、
+不省内存；Safari 和 Firefox 没有量；多线程构建的宽限期只由现有的多线程检查跑到，没有专门的检查。
+

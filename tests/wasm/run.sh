@@ -217,8 +217,8 @@ else
 fi
 
 # Three dynamically linked guests, one loader, and three independent tiers.
-# aot-profile disables live compilation on AOT misses, so the image alone must
-# account for every intrinsic hit in the final run.
+# jit=off makes no code of what the image misses, so the image alone must account for every
+# intrinsic hit in the final run.
 loader=$root/lib/ld-musl-x86_64.so.1
 if [ -f "$loader" ]; then
     mkdir -p "$out/musl/lib"
@@ -250,7 +250,7 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
     bounded "$script_limit" 'vmia-aot-build musl' "$out/aot-tool/vmia-aot-build" -o "$out/aot/musl.idx" \
         --target wasm32 --guest x86_64 --root "$out/musl" -p "$out/aot/musl.decimal" -p "$out/aot/musl.libc" -p "$out/aot/musl.simd"
     for guest in decimal libc simd; do
-        musl_run --aot "$out/aot/musl.idx" run --debug aot=stats --debug aot-profile \
+        musl_run --aot "$out/aot/musl.idx" run --debug aot=stats --debug jit=off \
             >"$out/$guest.aot" 2>"$out/$guest.aot.log" || { cat "$out/$guest.aot.log"; exit 1; }
         expected_fns='strtof strtod'
         if [ "$guest" = simd ]; then
@@ -325,6 +325,7 @@ python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/written" "$out/written.pack"
 image=written pack=$out/written.pack
 bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
+bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then
@@ -448,6 +449,9 @@ mkdir -p "$out/shared"
 # boundary is checked there always; the native run checks it only as root, and unprivileged says
 # that it skipped it (shown here, and not part of what the module's run must print).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/nofile_inherit.c" -o "$out/shared/nofile_inherit"
+# Thousands of memfds sent to another process and mapped shared by it, all open at once, as Wine's
+# server has them: the instance's tables are one size on every host (core/instance/instance_limits.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/memfd_many.c" -o "$out/shared/memfd_many"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/shared" "$out/shared.pack"
 image=shared pack=$out/shared.pack mode=
@@ -456,6 +460,8 @@ if bounded "$native_limit" 'native shared_memory' "$out/shared/shared_memory" >"
 else
     printf '%s\n' 'wasm: shared mappings: does not run natively here, skipped'
 fi
+printf 'memfd_many ok (10000 memfds)\n' >"$out/want"
+check 'thousands of shared files' 0 "$out/want" /dev/null -- run shared /memfd_many
 if ! bounded "$native_limit" 'native nofile_inherit' "$out/shared/nofile_inherit" >"$out/want" 2>&1; then
     printf '%s\n' 'wasm: RLIMIT_NOFILE: does not run natively here, skipped'
 elif grep -q '^nofile_inherit skipped' "$out/want"; then
@@ -553,10 +559,10 @@ for seed in 1 2; do
     compat32 'made while it runs' '' '--cpu x86-64-v3-crypto' \
         compat_fuzz "seed=$seed" count=200 isa=avx2 defined skip=int80,tf,xsave,smc hot=40
 done
-# Ahead of time: the image alone (aot-profile makes no code while it runs) must run the cases' loops.
+# Ahead of time: the image alone (jit=off makes no code while it runs) must run the cases' loops.
 compat32 'a profile' "--aot-profile $out/aot/compat32.profile" '--debug aot-profile' compat
 build_image compat32 "$out/compat32"
-compat32 'ahead of time' "--aot $out/aot/compat32.idx" '--debug aot=stats --debug aot-profile' compat
+compat32 'ahead of time' "--aot $out/aot/compat32.idx" '--debug aot=stats --debug jit=off' compat
 if grep -q ' compat$' "$out/aot/compat32.profile" &&
     awk '/^vmia: aot: / { ok = $3 > 20 * $10 } END { exit !ok }' "$out/compat32.err"; then
     sed -n 's/^vmia: aot: \([0-9]* .* interpreter\).*/wasm: 32-bit code:   \1/p' "$out/compat32.err"

@@ -147,7 +147,8 @@ async function compileFrom(source) {
 const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/../g).map(h => parseInt(h, 16))))}`;
 
 // The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (the
-// browser checking its digest) and kept, as a Blob (store.mjs). One promise a name.
+// browser checking its digest) and kept, as a Blob (store.mjs). One promise a name, until the
+// instance takes the module: it asks for each once, and keeps it as long as its image is in use.
 function moduleLoader(store, url, onUse = null) {
   const loading = new Map();
   const load = async name => {
@@ -170,8 +171,13 @@ function moduleLoader(store, url, onUse = null) {
   };
   const compiled = new Map(); // what came: given as it is, so that the instance takes it at once
   return (name, preload = false) => {
+    const taken = module => {
+      compiled.delete(name);
+      loading.delete(name);
+      return module;
+    };
     if (!preload) onUse?.(name);
-    if (compiled.has(name)) return compiled.get(name);
+    if (compiled.has(name)) return preload ? compiled.get(name) : taken(compiled.get(name));
     if (!loading.has(name)) loading.set(name, load(name).then(module => {
       compiled.set(name, module);
       return module;
@@ -179,7 +185,7 @@ function moduleLoader(store, url, onUse = null) {
       ++aot.modules.failed;
       throw error;
     }));
-    return loading.get(name);
+    return preload ? loading.get(name) : loading.get(name).then(taken);
   };
 }
 
@@ -890,7 +896,7 @@ async function takeImages(wasm, manifest) {
     }
   }
   aot.takeMs = performance.now() - began;
-  vmia.aotRecord();
+  vmia.aotRecord({hot: true}); // the live JIT runs it meanwhile; what ran a few times is not worth an image
   return {
     wasm, regions, tier2: new AotTier2Scheduler(),
     pool: [], inFlight: new Set(), deferred: [],

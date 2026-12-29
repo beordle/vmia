@@ -458,6 +458,16 @@ typedef struct AotMapping {
     uint8_t *mod_verified; // [mod_verified_cap]: 0=unchecked, 1=verified OK, 2=mismatch (O(1) fast path)
 } AotMapping;
 
+// Runs of a region's new blocks, for each block it already has code of, that are worth translating
+// that one again: a block takes the translator some 30 us, and the interpreter 100 ns or so a run.
+enum { AOT_REBUILD_HEAT = 256 };
+
+// The slots of one module that no jump table will name again.
+typedef struct AotSlots {
+    struct AotSlots *next;
+    uint32_t base, functions;
+} AotSlots;
+
 enum { MODULE_NONE = 0, MODULE_WANT, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
 
 typedef struct {
@@ -479,6 +489,7 @@ typedef struct {
         uint8_t region_count; // distinct code regions referenced by this module (<= 32)
         uint8_t region_overflow;
         uint32_t base;        // MODULE_READY: where its function 0 is in the blocks' table
+        uint32_t functions;   // its slots there, from base
         uint32_t regions[32]; // precomputed distinct 1-based region indices for O(1) mapping checks
     } *modules;
 } AotImage;
@@ -505,8 +516,17 @@ typedef struct {
     uint64_t owner_serial; // process serial that recorded this region (prevents cross-process super-module mixing)
 } AotProfileRegion;
 
+// Which blocks the profile has (vmia_aot_record). What is recorded changes nothing of how they run.
+typedef enum AotRecord {
+    AOT_RECORD_NONE,
+    AOT_RECORD_RUN, // every block the interpreter or the live JIT took up
+    AOT_RECORD_HOT, // those the live JIT chose to make code of
+} AotRecord;
+
 static struct {
-    int off, stats, profiling, live_profile, started, has_ro_deps;
+    int off, stats, started, has_ro_deps;
+    int jit_off;          // --debug jit=off: no code is made while the guest runs
+    AotRecord record;     // which blocks the profile takes; never whether the live JIT runs
     WasmProcess *last_process;
     uint64_t last_pending_owner;
     AotImage *images;
@@ -514,6 +534,14 @@ static struct {
     uint32_t module_count; // of every image
     _Atomic uint32_t generation;   // bumped when an image comes or goes: mappings look again
     uint32_t retire_gen;   // bumped only on retire: forces jump-cache clear across processes
+    // The slots of retired images' modules on their way back to the embedder (aot_slots_retire):
+    // `leaving` goes once every worker that was in a slice when it was put there has left that
+    // slice (its number in `since`), `next` after it.
+    AotSlots *leaving, *next;
+    uint32_t since[MAX_WASM_WORKERS];
+    _Atomic uint32_t slice[MAX_WASM_WORKERS]; // odd while the worker runs a slice (run_slice)
+    _Atomic int slots_wait;                   // `leaving` is not empty
+    uint64_t slots_freed;                     // modules whose slots went back
     // Digests of files mapped as code, by their bytes (an image's files stay where they are).
     struct {
         const void *contents;
@@ -529,8 +557,6 @@ static struct {
     uint64_t loaded;         // modules put into the blocks' table
     _Atomic uint32_t page_gen_seq; // monotonic nonzero (process, mapping-gen) token for Wasm stub cache persistence
     _Atomic uint32_t mt_want_loads; // helper workers requested Worker 0 to instantiate AOT modules
-    uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
-    uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
     // Zero-overhead per-process hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
     struct {
         uint64_t owner;
@@ -705,6 +731,7 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
         aot_mt_unlock();
         return -1;
     }
+    for (uint32_t m = 0; m < im->module_count; ++m) im->modules[m].functions = image.modules[m].entry_count;
     // Detect multi-region super-modules, precompute per-module region lists, and mark RO deps.
     if (image.header->region_count) {
         uint8_t *has_entries = calloc(image.header->region_count, sizeof(*has_entries));
@@ -748,9 +775,54 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
     return id;
 }
 
+// ---- Slots of the blocks' table that go back to the embedder (refactor/39-aot.md, 10.16) ------------
+//
+// Code finds a block of an image only through its process's jump table, and a slice looks at
+// aot.generation (aot_function) before it runs any: one that begins after an image was retired
+// has forgotten the table that named it. So a retired image's slots are nobody's once the slices
+// that ran when it was retired are over. Under M:1 none runs while the embedder calls: at once.
+
+// Takes back what may go now. Under aot_mt_lock, on worker 0, whose table is the embedder's.
+static void aot_slots_collect(void) {
+    while (aot.leaving) {
+        for (int w = 0; w < MAX_WASM_WORKERS; ++w)
+            if ((aot.since[w] & 1u) && atomic_load_explicit(&aot.slice[w], memory_order_seq_cst) == aot.since[w])
+                return;
+        for (AotSlots *s = aot.leaving, *after; s; s = after) {
+            after = s->next;
+            wasm_aot_jit_free_import(s->base, s->functions);
+            ++aot.slots_freed;
+            free(s);
+        }
+        aot.leaving = aot.next;
+        aot.next = NULL;
+        atomic_thread_fence(memory_order_seq_cst);
+        for (int w = 0; w < MAX_WASM_WORKERS; ++w)
+            aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
+    }
+    atomic_store_explicit(&aot.slots_wait, 0, memory_order_relaxed);
+}
+
+// Module `local` of `im`, which is retired: its slots are given back. Under aot_mt_lock, after
+// aot.generation has changed. Without memory they stay as they are, unused.
+static void aot_slots_retire(AotImage *im, uint32_t local) {
+    AotSlots *s = im->modules[local].state == MODULE_READY ? malloc(sizeof(*s)) : NULL;
+    if (!s) return;
+    *s = (AotSlots){.base = im->modules[local].base, .functions = im->modules[local].functions};
+    im->modules[local].state = MODULE_FAILED;
+    if (aot.leaving) {
+        s->next = aot.next, aot.next = s;
+        return;
+    }
+    aot.leaving = s;
+    atomic_store_explicit(&aot.slots_wait, 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    for (int w = 0; w < MAX_WASM_WORKERS; ++w)
+        aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
+}
+
 // The embedder replaced image `number` (with one that has all of it and more): nothing more is
-// looked up in it, and its bytes are freed. Code of it already in the blocks' table stays there,
-// and runs where the jump caches have it: it is the same code.
+// looked up in it, its bytes are freed, and its modules' slots go back.
 WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
     aot_mt_lock();
     if (number < 0 || (size_t)number >= aot.image_count || aot.images[number].retired) {
@@ -767,6 +839,8 @@ WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
     im->has_ro_deps = 0;
     ++aot.retire_gen;
     ++aot.generation;
+    for (uint32_t m = 0; m < im->module_count; ++m) aot_slots_retire(im, m);
+    aot_slots_collect();
     aot_mt_unlock();
 }
 
@@ -798,6 +872,11 @@ static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, in
     im->modules[local].base = base;
     if (base) {
         ++aot.loaded;
+        if (im->retired) { // while it was being compiled: no block of it was ever looked up
+            aot_slots_retire(im, local);
+            aot_slots_collect();
+            return;
+        }
         if (async_ready && im != &aot.images[0]) {
             // Async WebAssembly.compile() finished after jumps[] may have been refilled with older
             // Tier-1 fragments: bump generation + retire_gen so the new Tier-2 module takes over.
@@ -1043,8 +1122,16 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
 }
 
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
+static uint64_t aot_special_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c);
+
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
+    if (id >= x86_ir_guest.helper_count || (aot_running && is_cross(aot_running)))
+        return aot_special_helper(id, state, a, b, c);
+    return x86_ir_guest.helpers[id]->fn((void *)(uintptr_t)state, a, b, c);
+}
+// What is not one of the x86-64 front end's: apart, so that those stay cheap to call.
+__attribute__((noinline)) static uint64_t aot_special_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
     if (aot_running && is_cross(aot_running)) {
         const IrGuest *g = process_cross(aot_running)->ir;
@@ -1053,8 +1140,7 @@ WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t st
     }
     if (id >= 0x1000 && id < 0x1010)
         return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
-    const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
-    return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
+    return 0;
 }
 WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.ops;
@@ -1096,14 +1182,12 @@ WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
     out[5] = st.table_bytes;
 }
 
-// Records the blocks the interpreter runs that no image has, from now on (as --debug aot-profile).
-WASM_EXPORT("vmia_aot_record") void vmia_aot_record(void) { aot.profiling = 1; }
+// Whether hot blocks are made into code while the guest runs.
+static int live_jit(void) { return !aot.off && !aot.jit_off; }
 
-// Enables block-level runtime JIT recording with a hotness threshold (0: default 16 hits).
-WASM_EXPORT("vmia_aot_jit") void vmia_aot_jit(uint32_t threshold) {
-    aot.profiling = 1;
-    aot.jit_threshold = threshold ? threshold : 16;
-}
+// Records the blocks that run and no image has, from now on (as --debug aot-profile), or with `hot`
+// those the live JIT makes code of (as --debug aot-profile-hot).
+WASM_EXPORT("vmia_aot_record") void vmia_aot_record(int hot) { aot.record = hot ? AOT_RECORD_HOT : AOT_RECORD_RUN; }
 
 static int in_image(const void *contents, uint64_t length);
 
@@ -1376,7 +1460,7 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
                         uint64_t offset) {
     WasmProcess *self = context;
     aot_mt_lock();
-    if (!aot.profiling && !aot.live_profile && (aot.off || !image_has_size(length))) {
+    if (!aot.record && (aot.off || !image_has_size(length))) {
         aot_mt_unlock();
         return;
     }
@@ -1395,7 +1479,7 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
         scan_native_intrinsics((const unsigned char *)contents, length, start, size, offset, &mapping, 0);
     // Its bytes, for a translation of it made while the instance runs: an image's stay where they are;
     // another file's are copied, once a content and place (a file of the upper layer may change).
-    if (aot.profiling || aot.live_profile) {
+    if (aot.record) {
         uint64_t have = offset < length ? length - offset : 0;
         if (have > size) have = size;
         if (in_image(contents, length)) {
@@ -1777,11 +1861,6 @@ static void record_resolved_ifunc(WasmProcess *self, uint64_t target_pc, uint8_t
 // A block at `pc` the interpreter is to run, for the profile: unless an image has it.
 static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     aot.last_process = self;
-    if (aot.jit_threshold) {
-        uint8_t *h = &aot.jit_hits[(pc >> 2) & 4095];
-        if (*h < 255) ++*h;
-        if (*h < aot.jit_threshold) return;
-    }
     AotMapping *m = mapping_at(self, pc, compat);
     if (!m && !(m = jit_register_region(self, pc, compat))) return;
     for (size_t k = 0; k < m->found_count; ++k) {
@@ -1910,7 +1989,11 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
         if (!pending) continue;
         // Hot-first JIT: compile immediately if either batch threshold is reached OR a smaller
         // set of hot blocks (>= 16) has accumulated significant runtime heat (>= 2048 hits).
-        int ready = (pending >= min_batch) || (pending >= 16 && region->hits >= 2048);
+        // What is made is the whole region again (39-aot.md, 10.4), so it must have grown by a
+        // quarter: all the images of a region together then cost at most five times the last. Or its
+        // new blocks were run so often that making the old ones again pays.
+        int grown = pending >= region->handed / 4u || region->hits >= AOT_REBUILD_HEAT * region->handed;
+        int ready = grown && ((pending >= min_batch) || (pending >= 16 && region->hits >= 2048));
         if (!ready) continue;
         if (!best || region->hits > best->hits ||
             (region->hits == best->hits && pending > best->count - best->handed))
@@ -2709,14 +2792,10 @@ static int aot_start(void) {
     const char *setting = debug_option("aot");
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
-    aot.profiling |= debug_option("aot-profile") != NULL;
-    aot.live_profile = debug_option("aot-profile-hot") != NULL;
-    const char *jit = debug_option("aot-jit");
-    if (jit) {
-        aot.profiling = 1;
-        unsigned long n = *jit ? strtoul(jit, NULL, 10) : 16;
-        aot.jit_threshold = n ? (uint32_t)n : 16;
-    }
+    if (debug_option("aot-profile")) aot.record = AOT_RECORD_RUN;
+    if (debug_option("aot-profile-hot")) aot.record = AOT_RECORD_HOT;
+    const char *jit = debug_option("jit");
+    aot.jit_off = jit && !strcmp(jit, "off");
     aot.started = 1;
     for (size_t i = 0; i < aot.image_count; ++i) aot_image_fingerprint(&aot.images[i]);
     ++aot.generation;
@@ -2893,6 +2972,8 @@ static void aot_finish(void) {
         for (unsigned i = 1; i < MUSL_COUNT; ++i)
             fprintf(stderr, " %s=%llu", musl_names[i], (unsigned long long)aot.musl_hits[i]);
         fputs(")\n", stderr);
+        if (aot.slots_freed)
+            fprintf(stderr, "vmia: aot: %llu modules of retired images let go of\n", (unsigned long long)aot.slots_freed);
         const WasmAotLiveCode *live = &worker.live_gcache.live;
         fprintf(stderr, "vmia: jit: %llu modules made, %u kept (%llu bytes, at most %llu of %llu), %llu let go of"
                         " unnamed, %llu evicted, in %llu passes\n",
@@ -2953,8 +3034,8 @@ _Static_assert(sizeof(JitReceipt) == 40 && offsetof(JitReceipt, ranges) == 40 &&
 
 static int jit_eligible(WasmProcess *p) {
     return p && !is_cross(p) && !tls_worker_id && !worker.lazy_head_cap &&
-           !tls_lazy_pending && !aot.off && !aot.profiling &&
-           !aot.live_profile && !aot.image_count;
+           !tls_lazy_pending && live_jit() &&
+           !aot.record && !aot.image_count; // code taken from the cache would be missing in a profile
 }
 
 // Include every run of a superblock, even if its address has no jump-table
@@ -3330,13 +3411,13 @@ static int lift_held(void *ctx, IrBlock *b, uint64_t pc) {
     if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
     // Keep verified entries visible to the dispatcher even when reached in the
     // middle of an interpreter chain. The live compiler uses this same lift.
-    if (!aot.off && !aot.profiling && tls_worker_id == 0) {
+    if (live_jit() && tls_worker_id == 0) {
         b->native_fn = native_entry(ctx, pc);
         if (tls_lazy_pending) return -1;
     }
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
-    if (aot.profiling && !aot.jit_threshold) {
+    if (aot.record == AOT_RECORD_RUN) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
         aot_mt_unlock();
@@ -3356,7 +3437,7 @@ static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
     X86LiftSource source = {&window, wasm_decode_fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
     if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
-    if (aot.profiling && !aot.jit_threshold) {
+    if (aot.record == AOT_RECORD_RUN) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 1);
         aot_mt_unlock();
@@ -3718,7 +3799,7 @@ static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc, int compat) {
 static int lift_live(void *ctx, IrBlock *b, uint64_t pc, int compat) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
     int rc = lift_live_block(ctx, b, pc, compat);
-    if (!rc && aot.live_profile) {
+    if (!rc && aot.record) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, compat);
         aot_mt_unlock();
@@ -3976,7 +4057,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 break;
             }
-        } else if (!aot.off && !aot.profiling) {
+        } else if (live_jit()) {
             const WasmAotJumps *live = &self->code[compat].live_jumps;
             uint32_t live_fn = 0;
 #ifdef __wasm_atomics__
@@ -4031,14 +4112,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 if (tls_lazy_pending) break;
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
                 abort();
-            }
-            if (!a64 && aot.profiling && aot.jit_threshold) {
-                void *held = wasm_memory_hold(&self->process); // before aot_mt_lock, as a lift takes them
-                aot_mt_lock();
-                profile_block(self, pc, compat);
-                aot_mt_unlock();
-                wasm_memory_release(held);
-                if (tls_lazy_pending) break;
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
             if (t->interp.tlb_gen != gen) {
@@ -4100,8 +4173,8 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 if (t->ifunc_ret_pc) chain_fuel = 1;
             }
-            int live_eligible = !aot.off && tls_worker_id == 0 && !aot.profiling;
-            if (((aot.profiling && aot.jit_threshold) || live_eligible) && chain_fuel > WASM_AOT_CHAIN)
+            int live_eligible = live_jit() && tls_worker_id == 0;
+            if (live_eligible && chain_fuel > WASM_AOT_CHAIN)
                 chain_fuel = WASM_AOT_CHAIN;
             uint64_t path[WASM_AOT_CHAIN];
             IrExit exit;
@@ -4127,7 +4200,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
             }
 #ifdef __wasm_atomics__
-            else if (tls_worker_id != 0 && !aot.off && !a64 && !aot.profiling && !kind) {
+            else if (tls_worker_id != 0 && live_jit() && !a64 && !kind) {
                 static _Thread_local uint8_t helper_jit_hits[256];
                 uint8_t *hc = &helper_jit_hits[(pc >> 2) & 255u];
                 if (++(*hc) >= 16u) {
@@ -4145,7 +4218,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
             }
 #endif
-            if (!a64 && tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
+            if (!a64 && tls_worker_id == 0 && aot.record && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
                 code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN) {
                 aot_mt_lock();
                 profile_ic(self, pc, exit.pc, compat);
@@ -4231,11 +4304,20 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
 
 // Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
 // of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
+// And every worker says that it is in one: the slots of a retired image go back after it.
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
-    if (tls_worker_id != 0) return run_slice_on(context, thread);
-    wasm_aot_live_enter(&worker.live_gcache);
+    uint32_t wid = tls_worker_id < MAX_WASM_WORKERS ? tls_worker_id : 0;
+    atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst); // before it reads aot.generation
+    if (!wid) wasm_aot_live_enter(&worker.live_gcache);
     KernelSliceEnd end = run_slice_on(context, thread);
-    wasm_aot_live_leave(&worker.live_gcache);
+    if (!wid) wasm_aot_live_leave(&worker.live_gcache);
+    atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
+    if (!wid && atomic_load_explicit(&aot.slots_wait, memory_order_relaxed)) {
+        aot_mt_lock();
+        aot_slots_collect();
+        aot_mt_unlock();
+    }
     return end;
 }
 
@@ -4850,7 +4932,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     if (error) return error;
     for (int mode = 0; mode < CODE_MODES; ++mode) {
         self->code[mode].live_aot = (WasmAotLiveState){0};
-        if (!aot.off && !aot.profiling)
+        if (live_jit())
             wasm_aot_global_preload(&worker.live_gcache, &self->code[mode].live_jumps, self, &x86_live_lift_ops[mode]);
     }
     show_program(self);
@@ -4948,7 +5030,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         }
         if (parent->space.full_64bit) wasm_space_enable_64bit(&child->space);
         nommu_space_set_compat32(&child->space, parent->space.compat32);
-        if (!aot.off && !aot.profiling) {
+        if (live_jit()) {
             for (int mode = 0; mode < CODE_MODES; ++mode) {
                 wasm_aot_jumps_clone(&child->code[mode].live_jumps, &parent->code[mode].live_jumps);
                 child->code[mode].live_aot = parent->code[mode].live_aot;
@@ -6696,7 +6778,7 @@ int instance_start(const RunSpec *spec) {
     // Only worker 0 can compile and run live translations. Keep the initial
     // thread there before publishing the runnable queue to helpers. Forked
     // processes and additional guest threads remain eligible for any worker.
-    if (self->native_wasm || (!aot.off && !aot.profiling && !aot.image_count))
+    if (self->native_wasm || (live_jit() && !aot.image_count))
         kernel_sched_pin(&self->main_thread.sched, 0);
 #endif
     kernel_mutex_lock(&worker.mt_lock);
@@ -6882,7 +6964,7 @@ WASM_EXPORT("vmia_mt_jit_ack") void vmia_mt_jit_ack(uint32_t worker_id, uint32_t
 
 static void mt_jit_drain_requests(void) {
 #ifdef __wasm_atomics__
-    if (aot.off || aot.profiling) return;
+    if (!live_jit()) return;
     uint32_t head = atomic_load_explicit(&worker.mt_jit_req.head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(&worker.mt_jit_req.tail, memory_order_acquire);
     if (head == tail) return;
@@ -6976,9 +7058,9 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
-    {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
-    {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
-    {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
+    {"aot-profile", NULL, "record which blocks of which files ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
+    {"aot-profile-hot", NULL, "as aot-profile, but only the blocks the live JIT chose to make code of"},
+    {"jit", "off", "make no code while the guest runs: what no image made ahead of time has, the interpreter runs"},
     {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
