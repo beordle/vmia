@@ -943,7 +943,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } else if (action == MotionEvent.ACTION_MOVE) {
             if (!touchDown) return true;
             long now = System.currentTimeMillis();
-            if (now - lastMoveSendMs < 20L) return true;
+            if (now - lastMoveSendMs < 8L) return true;
             fx = Math.max(0f, Math.min(1f, fx));
             fy = Math.max(0f, Math.min(1f, fy));
             int rx = Math.round(fx * 32767f);
