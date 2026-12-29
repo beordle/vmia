@@ -447,6 +447,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
             renderThread = new Thread(this::renderLoop, "vmia-render");
             renderThread.start();
+
+            if (useRestore) {
+                final Process restoreProc = vmiaProcess;
+                final File ctrlSock = new File(runDir, "ios");
+                new Thread(() -> {
+                    try {
+                        // Wait for control socket to appear, then let SpringBoard/backboardd finish
+                        // Vulkan resource materialization before nudging the idle Home Screen.
+                        long deadline = System.currentTimeMillis() + 10000L;
+                        while (running && vmiaProcess == restoreProc && !ctrlSock.exists() &&
+                               System.currentTimeMillis() < deadline) {
+                            Thread.sleep(100);
+                        }
+                        Thread.sleep(5500);
+                        // Gentle right-peek and snap-back in the lower area above the dock so
+                        // SpringBoard + backboardd render the full Home Screen Page 1 automatically.
+                        for (int attempt = 0; attempt < 2; attempt++) {
+                            if (!running || vmiaProcess != restoreProc || frameCount > 1) return;
+                            int[] xs = new int[] {12000, 15000, 18500, 21000, 17500, 14000, 12000};
+                            for (int x : xs) {
+                                enqueuePointer(x, 24000, 1);
+                                Thread.sleep(30);
+                            }
+                            enqueuePointer(12000, 24000, 0);
+                            Thread.sleep(1500);
+                        }
+                    } catch (InterruptedException ignored) {
+                    }
+                }, "vmia-restore-wake").start();
+            }
         } catch (Exception ex) {
             appendLog("Start failed: " + ex);
             setStatus("Start failed: " + ex.getMessage());
