@@ -626,7 +626,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             canvas = holder.lockHardwareCanvas();
             if (canvas == null) return;
-            canvas.drawColor(Color.BLACK);
             int cw = canvas.getWidth();
             int ch = canvas.getHeight();
             int sw = bmp.getWidth();
@@ -636,6 +635,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             int dh = Math.round(sh * scale);
             int dx = (cw - dw) / 2;
             int dy = (ch - dh) / 2;
+            if (dx > 0 || dy > 0) canvas.drawColor(Color.BLACK);
             dstRect.set(dx, dy, dx + dw, dy + dh);
             canvas.drawBitmap(bmp, null, dstRect, drawPaint);
         } finally {

@@ -913,6 +913,12 @@ typedef struct {
     VkDescPoolPage *ds_pages;
     uint32_t ds_page_count;
     uint32_t ds_page_cap;
+    VkWriteDescriptorSet *ds_batch_ws;
+    VkDescriptorBufferInfo *ds_batch_bis;
+    VkDescriptorImageInfo *ds_batch_iis;
+    uint32_t ds_batch_nw, ds_batch_wcap;
+    uint32_t ds_batch_nbi, ds_batch_bicap;
+    uint32_t ds_batch_nii, ds_batch_iicap;
     VkInlinePage *inline_pages;
     uint32_t inline_page_count;
     uint32_t inline_page_cap;
@@ -2372,6 +2378,9 @@ static void vk_context_destroy(void *ctx) {
         free(c->ds_pages[i].shadows);
     }
     free(c->ds_pages);
+    free(c->ds_batch_ws);
+    free(c->ds_batch_bis);
+    free(c->ds_batch_iis);
     for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
         if (c->desc_layouts[set] && c->device && c->destroy_desc_layout)
             c->destroy_desc_layout(c->device, c->desc_layouts[set], NULL);
@@ -4972,13 +4981,84 @@ static void vk_shadow_verify_pc(VkShadowCache *sc, int *pc_dirty, const VmiaVkPu
     }
 }
 
+static void vk_desc_batch_flush(VkGpuCtx *c) {
+    if (!c || !c->ds_batch_nw || !c->device || !c->update_desc_sets) {
+        if (c) c->ds_batch_nw = c->ds_batch_nbi = c->ds_batch_nii = 0;
+        return;
+    }
+    for (uint32_t i = 0; i < c->ds_batch_nw; ++i) {
+        VkWriteDescriptorSet *w = &c->ds_batch_ws[i];
+        if (w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            w->pBufferInfo = &c->ds_batch_bis[(uintptr_t)w->pBufferInfo];
+        } else {
+            w->pImageInfo = &c->ds_batch_iis[(uintptr_t)w->pImageInfo];
+        }
+    }
+    c->update_desc_sets(c->device, c->ds_batch_nw, c->ds_batch_ws, 0, NULL);
+    c->ds_batch_nw = 0;
+    c->ds_batch_nbi = 0;
+    c->ds_batch_nii = 0;
+}
+
+static int vk_desc_batch_push_buf(VkGpuCtx *c, VkDescriptorSet ds, uint32_t binding, VkDescriptorBufferInfo bi) {
+    if (c->ds_batch_nw == c->ds_batch_wcap) {
+        uint32_t ncap = c->ds_batch_wcap ? c->ds_batch_wcap * 2u : 256u;
+        VkWriteDescriptorSet *nw = realloc(c->ds_batch_ws, (size_t)ncap * sizeof(*nw));
+        if (!nw) return 0;
+        c->ds_batch_ws = nw;
+        c->ds_batch_wcap = ncap;
+    }
+    if (c->ds_batch_nbi == c->ds_batch_bicap) {
+        uint32_t ncap = c->ds_batch_bicap ? c->ds_batch_bicap * 2u : 256u;
+        VkDescriptorBufferInfo *nb = realloc(c->ds_batch_bis, (size_t)ncap * sizeof(*nb));
+        if (!nb) return 0;
+        c->ds_batch_bis = nb;
+        c->ds_batch_bicap = ncap;
+    }
+    uint32_t bidx = c->ds_batch_nbi++;
+    c->ds_batch_bis[bidx] = bi;
+    c->ds_batch_ws[c->ds_batch_nw++] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds, .dstBinding = binding, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = (const VkDescriptorBufferInfo *)(uintptr_t)bidx,
+    };
+    return 1;
+}
+
+static int vk_desc_batch_push_img(VkGpuCtx *c, VkDescriptorSet ds, uint32_t binding, uint32_t dtype,
+                                  VkDescriptorImageInfo ii) {
+    if (c->ds_batch_nw == c->ds_batch_wcap) {
+        uint32_t ncap = c->ds_batch_wcap ? c->ds_batch_wcap * 2u : 256u;
+        VkWriteDescriptorSet *nw = realloc(c->ds_batch_ws, (size_t)ncap * sizeof(*nw));
+        if (!nw) return 0;
+        c->ds_batch_ws = nw;
+        c->ds_batch_wcap = ncap;
+    }
+    if (c->ds_batch_nii == c->ds_batch_iicap) {
+        uint32_t ncap = c->ds_batch_iicap ? c->ds_batch_iicap * 2u : 256u;
+        VkDescriptorImageInfo *ni = realloc(c->ds_batch_iis, (size_t)ncap * sizeof(*ni));
+        if (!ni) return 0;
+        c->ds_batch_iis = ni;
+        c->ds_batch_iicap = ncap;
+    }
+    uint32_t iidx = c->ds_batch_nii++;
+    c->ds_batch_iis[iidx] = ii;
+    c->ds_batch_ws[c->ds_batch_nw++] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds, .dstBinding = binding, .descriptorCount = 1,
+        .descriptorType = dtype,
+        .pImageInfo = (const VkDescriptorImageInfo *)(uintptr_t)iidx,
+    };
+    return 1;
+}
+
 static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32_t *ds_cursor,
                                                const VkDescriptorBufferInfo *bufs,
                                                const VkDescriptorImageInfo *imgs,
                                                const VkDescriptorImageInfo *smps,
                                                const VkDescriptorImageInfo *in_atts,
-                                               const VkDescriptorImageInfo *simgs, uint8_t simg_mask,
-                                               VkWriteDescriptorSet *ws, uint32_t *nw_io) {
+                                               const VkDescriptorImageInfo *simgs, uint8_t simg_mask) {
     if (!c || set >= VMIA_VK_SET_COUNT || !ds_cursor) return 0;
     uint32_t idx = *ds_cursor;
     uint32_t page_idx = idx / VMIA_VK_DS_PAGE_SIZE;
@@ -4992,18 +5072,13 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
         : NULL;
     int force_all = (!sh);
     (*ds_cursor)++;
-    uint32_t nw = *nw_io;
     for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i) {
         if (bufs[i].buffer && (force_all ||
             sh->bufs[i].buffer != bufs[i].buffer ||
             sh->bufs[i].offset != bufs[i].offset ||
             sh->bufs[i].range != bufs[i].range)) {
-            if (sh) sh->bufs[i] = bufs[i];
-            ws[nw++] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = ds, .dstBinding = VMIA_VK_BIND_BUF_BASE + i, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bufs[i],
-            };
+            if (vk_desc_batch_push_buf(c, ds, VMIA_VK_BIND_BUF_BASE + i, bufs[i]) && sh)
+                sh->bufs[i] = bufs[i];
         }
     }
     for (uint32_t i = 0; i < VMIA_VK_MAX_TEXTURES; ++i) {
@@ -5011,23 +5086,17 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             sh->imgs[i].imageView != imgs[i].imageView ||
             sh->imgs[i].imageLayout != imgs[i].imageLayout ||
             sh->imgs[i].sampler != imgs[i].sampler)) {
-            if (sh) sh->imgs[i] = imgs[i];
-            ws[nw++] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = ds, .dstBinding = VMIA_VK_BIND_TEX_BASE + i, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &imgs[i],
-            };
+            if (vk_desc_batch_push_img(c, ds, VMIA_VK_BIND_TEX_BASE + i,
+                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, imgs[i]) && sh)
+                sh->imgs[i] = imgs[i];
         }
     }
     uint32_t smp_base = (set == VMIA_VK_SET_COMPUTE) ? VMIA_VK_BIND_COMP_SMP_BASE : VMIA_VK_BIND_SMP_BASE;
     for (uint32_t i = 0; i < VMIA_VK_MAX_SAMPLERS; ++i) {
         if (smps[i].sampler && (force_all || sh->smps[i].sampler != smps[i].sampler)) {
-            if (sh) sh->smps[i] = smps[i];
-            ws[nw++] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = ds, .dstBinding = smp_base + i, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &smps[i],
-            };
+            if (vk_desc_batch_push_img(c, ds, smp_base + i,
+                                       VK_DESCRIPTOR_TYPE_SAMPLER, smps[i]) && sh)
+                sh->smps[i] = smps[i];
         }
     }
     if (set == VMIA_VK_SET_FRAGMENT && in_atts) {
@@ -5035,12 +5104,9 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             if (in_atts[i].imageView && (force_all ||
                 sh->in_atts[i].imageView != in_atts[i].imageView ||
                 sh->in_atts[i].imageLayout != in_atts[i].imageLayout)) {
-                if (sh) sh->in_atts[i] = in_atts[i];
-                ws[nw++] = (VkWriteDescriptorSet){
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = ds, .dstBinding = 40u + i, .descriptorCount = 1,
-                    .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &in_atts[i],
-                };
+                if (vk_desc_batch_push_img(c, ds, 40u + i,
+                                           VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, in_atts[i]) && sh)
+                    sh->in_atts[i] = in_atts[i];
             }
         }
     }
@@ -5050,16 +5116,12 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             if ((simg_mask & (1u << i)) && simgs[i].imageView && (force_all ||
                 sh->simgs[i].imageView != simgs[i].imageView ||
                 sh->simgs[i].imageLayout != simgs[i].imageLayout)) {
-                if (sh) sh->simgs[i] = simgs[i];
-                ws[nw++] = (VkWriteDescriptorSet){
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = ds, .dstBinding = simg_base + i, .descriptorCount = 1,
-                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &simgs[i],
-                };
+                if (vk_desc_batch_push_img(c, ds, simg_base + i,
+                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, simgs[i]) && sh)
+                    sh->simgs[i] = simgs[i];
             }
         }
     }
-    *nw_io = nw;
     return ds;
 }
 
@@ -5072,11 +5134,8 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
         !c->empty_layout || !c->cmd_bind_desc_sets || !c->update_desc_sets) {
         return;
     }
-    VkWriteDescriptorSet ws[56];
-    uint32_t nw = 0;
-    VkDescriptorSet ds = vk_collect_stage_writes(c, set, ds_cursor, bufs, imgs, smps, in_atts, simgs, simg_mask, ws, &nw);
+    VkDescriptorSet ds = vk_collect_stage_writes(c, set, ds_cursor, bufs, imgs, smps, in_atts, simgs, simg_mask);
     if (!ds) return;
-    if (nw) c->update_desc_sets(c->device, nw, ws, 0, NULL);
     c->cmd_bind_desc_sets(cb, bind_point, c->empty_layout, set, 1, &ds, 0, NULL);
 }
 
@@ -5089,19 +5148,16 @@ static void vk_flush_gfx_sets(VkGpuCtx *c, VkCommandBuffer cb, int dirty_v, int 
                               const VkDescriptorImageInfo *fs_simgs, uint8_t fs_simg_mask) {
     if (!c || !cb || (!dirty_v && !dirty_f) || !c->empty_layout || !c->cmd_bind_desc_sets || !c->update_desc_sets)
         return;
-    VkWriteDescriptorSet ws[112];
-    uint32_t nw = 0;
     VkDescriptorSet ds_v = dirty_v
         ? vk_collect_stage_writes(c, VMIA_VK_SET_VERTEX, &ds_cursor[VMIA_VK_SET_VERTEX],
                                   bufs[VMIA_VK_SET_VERTEX], imgs[VMIA_VK_SET_VERTEX], smps[VMIA_VK_SET_VERTEX],
-                                  NULL, NULL, 0, ws, &nw)
+                                  NULL, NULL, 0)
         : 0;
     VkDescriptorSet ds_f = dirty_f
         ? vk_collect_stage_writes(c, VMIA_VK_SET_FRAGMENT, &ds_cursor[VMIA_VK_SET_FRAGMENT],
                                   bufs[VMIA_VK_SET_FRAGMENT], imgs[VMIA_VK_SET_FRAGMENT], smps[VMIA_VK_SET_FRAGMENT],
-                                  in_atts, fs_simgs, fs_simg_mask, ws, &nw)
+                                  in_atts, fs_simgs, fs_simg_mask)
         : 0;
-    if (nw) c->update_desc_sets(c->device, nw, ws, 0, NULL);
     if (ds_v && ds_f) {
         VkDescriptorSet both[2] = {ds_v, ds_f};
         c->cmd_bind_desc_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->empty_layout, 0, 2, both, 0, NULL);
@@ -5118,23 +5174,28 @@ static uint64_t vk_hash_host_pixels(const uint8_t *p, uint32_t w, uint32_t h, ui
     uint32_t row_bytes = w * bpp;
     uint32_t copy_w = row_bytes < src_stride ? row_bytes : src_stride;
     uint64_t total = (uint64_t)copy_w * (uint64_t)h;
-    uint32_t step = (total > 65536u) ? 64u : 8u;
-    for (uint32_t y = 0; y < h; ++y) {
+    uint32_t x_step = (total > 262144u) ? 256u : ((total > 65536u) ? 128u : ((total > 4096u) ? 32u : 8u));
+    uint32_t y_step = (total > 262144u) ? 4u : ((total > 4096u) ? 2u : 1u);
+    for (uint32_t y = 0; y < h; ) {
         uint64_t row_off = (uint64_t)y * src_stride;
         if (max_size && row_off + copy_w > max_size) break;
         const uint8_t *row = p + row_off;
-        uint32_t x = 0;
-        for (; x + 8u <= copy_w; x += step) {
+        for (uint32_t x = 0; x + 8u <= copy_w; x += x_step) {
             uint64_t v;
             memcpy(&v, row + x, 8);
             hash ^= v;
             hash *= 1099511628211ull;
         }
-        if (step > 8u && copy_w >= 8u) {
+        if (x_step > 8u && copy_w >= 8u) {
             uint64_t tail;
             memcpy(&tail, row + copy_w - 8u, 8);
             hash ^= tail;
             hash *= 1099511628211ull;
+        }
+        if (y + y_step >= h && y < h - 1u) {
+            y = h - 1u;
+        } else {
+            y += y_step;
         }
     }
     return hash;
@@ -6857,6 +6918,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     fprintf(stderr, "[vk-rp-flush] submitting RP (draws=%u idx=%u)\n", stat_draws, stat_indexed);
                     fflush(stderr);
                     (void)c->end_cmd(cb);
+                    vk_desc_batch_flush(c);
                     VkSubmitInfo fsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
                     if (c->queue_submit(c->queue, 1, &fsi, 0) == VK_SUCCESS) (void)c->queue_wait_idle(c->queue);
                     fprintf(stderr, "[vk-rp-flush] OK\n");
@@ -7122,6 +7184,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     } else if (db->host_va) {
                         if (cb) {
                             (void)c->end_cmd(cb);
+                            vk_desc_batch_flush(c);
                             VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
                             if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                                 (void)c->queue_wait_idle(c->queue);
@@ -7414,6 +7477,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         if (cb) {
             if (in_rp && c->cmd_end_rp) c->cmd_end_rp(cb);
             (void)c->end_cmd(cb);
+            vk_desc_batch_flush(c);
             VkSubmitInfo si = {
                 .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 .commandBufferCount = 1,
