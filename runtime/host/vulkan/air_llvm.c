@@ -1680,6 +1680,13 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     unsigned alen = g_llvm.array_len(gvty);
                     unsigned inner_len = 0u;
                     LLVMTypeRef ety = g_llvm.elem_type(gvty);
+                    if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
+                        g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
+                        g_llvm.count_struct_elems(ety) == 1u) {
+                        // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
+                        // or metal::matrix<T, C, R> { [C x <R x T>] } BEFORE inner-array check.
+                        ety = g_llvm.struct_elem_at(ety, 0u);
+                    }
                     if (ety && g_llvm.type_kind(ety) == LLVM_TK_ARRAY) {
                         inner_len = g_llvm.array_len(ety);
                         if (inner_len >= 1u && inner_len <= 1024u) {
@@ -1750,7 +1757,9 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     if (etk == LLVM_TK_FLOAT || etk == LLVM_TK_HALF || etk == LLVM_TK_DOUBLE || etk == LLVM_TK_BFLOAT) {
                         comps = 1;
                     } else if (etk == LLVM_TK_INT) {
-                        comps = 1; is_int = 1;
+                        unsigned eb = g_llvm.int_width ? g_llvm.int_width(ety) : 32u;
+                        comps = 1;
+                        is_int = (eb == 64u) ? 2 : 1;
                     } else if (etk == LLVM_TK_VEC) {
                         unsigned vn = g_llvm.vec_size(ety);
                         LLVMTypeRef vet = g_llvm.elem_type(ety);
@@ -1785,8 +1794,9 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             }
                         }
                     }
-                    if (alen >= 1u && alen <= 256u && comps >= 1u) {
-                        uint32_t *words = calloc((size_t)alen * comps, sizeof(uint32_t));
+                    if (alen >= 1u && alen <= 256u && comps >= 1u && (is_int != 2u || alen <= 128u)) {
+                        size_t nwords = (is_int == 2u) ? ((size_t)alen * 2u) : ((size_t)alen * comps);
+                        uint32_t *words = calloc(nwords, sizeof(uint32_t));
                         if (words) {
                             for (unsigned ei = 0; ei < alen; ++ei) {
                                 LLVMValueRef ev;
@@ -1799,7 +1809,11 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                                 }
                                 if (!ev || g_llvm.is_undef(ev) || g_llvm.is_null(ev)) continue;
                                 if (comps == 1u) {
-                                    if (is_int) {
+                                    if (is_int == 2u) {
+                                        uint64_t uv = g_llvm.const_int_zext(ev);
+                                        words[ei * 2u + 0u] = (uint32_t)(uv & 0xFFFFFFFFULL);
+                                        words[ei * 2u + 1u] = (uint32_t)(uv >> 32u);
+                                    } else if (is_int) {
                                         words[ei] = (uint32_t)g_llvm.const_int_zext(ev);
                                     } else {
                                         int loses = 0;
@@ -1832,7 +1846,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             uint32_t sid = global_ssa++;
                             uint32_t idx = out->const_arr_count++;
                             out->const_arr_ssas[idx] = sid;
-                            out->const_arr_lens[idx] = alen;
+                            out->const_arr_lens[idx] = (is_int == 2u) ? (alen * 2u) : alen;
                             out->const_arr_inner[idx] = inner_len;
                             out->const_arr_comps[idx] = comps;
                             out->const_arr_is_int[idx] = is_int;
