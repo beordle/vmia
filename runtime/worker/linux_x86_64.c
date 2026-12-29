@@ -703,10 +703,16 @@ static int64_t start_thread(WorkerThread *child);
 // engine state is then made after one of the process's threads.
 static int linux_darwin_thread_start_locked(KernelTask *parent, const DarwinThreadStart *start,
                                             const DarwinAbiThread *darwin_thread) {
-    KernelTask *from = parent->process->tasks;
-    while (from && from != parent) from = from->next_task;
-    if (!from) from = parent->process->tasks;
-    if (!from) return -LINUX_ESRCH;
+    KernelTask *from = NULL;
+    for (KernelTask *t = parent->process->tasks; t; t = t->next_task) {
+        if (!task_thread(t)->guest.engine_state) continue;
+        if (t == parent) {
+            from = t;
+            break;
+        }
+        if (!from) from = t;
+    }
+    if (!from) return -LINUX_EAGAIN;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = start->tls;

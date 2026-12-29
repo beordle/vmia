@@ -585,6 +585,7 @@ static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, 
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
     ShadowThread *pst = shadow_of(parent);
+    if (!pst) return -LINUX_EAGAIN;
     ShadowThread *cst = alloc_shadow_thread(child, pst->space);
     if (!cst) return -LINUX_ENOMEM;
     GuestContext regs;
