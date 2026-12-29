@@ -8,6 +8,8 @@
 //                          window's edges, misaligned and faulting accesses, exits of each kind
 //   x86  SEED COUNT FILE   blocks of x86-64 code lifted from FILE (an ELF executable, as busybox),
 //                          from places in its code, run from random registers, XMM and x87 state
+//   x87  SEED COUNT        blocks of random x87 instructions, half of the states with doubles and
+//                          the precision of a Windows thread or of Direct3D
 //   vex  SEED COUNT        blocks of random x86-64-v3-crypto instructions (VEX: AVX, AVX2, FMA3,
 //                          F16C, BMI, AES-NI, gathers, masked moves; LZCNT, MOVBE, XSAVE and the
 //                          rest), the guest's CPU x86-64-v3-crypto, from random YMM state too
@@ -109,7 +111,14 @@ static uint64_t scratch_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     return 0;
 }
 static const IrHelper scratch_helper = {"scratch", scratch_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH, 3, 1};
-static const IrHelper *const small_helpers[] = {NULL, &mix_helper, &bump_helper, &scratch_helper};
+// Of the state it touches the scratch alone.
+static uint64_t note_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    uint64_t v[2] = {a ^ c, b + c};
+    memcpy((unsigned char *)state + SCRATCH + 16, v, sizeof v);
+    return a + b;
+}
+static const IrHelper note_helper = {"note", note_fn, IR_HELPER_WRITES_SCRATCH, 4, 1};
+static const IrHelper *const small_helpers[] = {NULL, &mix_helper, &bump_helper, &scratch_helper, &note_helper};
 static const IrGuest small_guest = {
     .name = "small",
     .state_size = STATE,
@@ -332,6 +341,13 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
     }
     case 24: {
         IrValue c = ir_cmp(b, IR_LTU, value(b, IR_I32), ir_const(b, IR_I32, 1u << 31));
+        if (rn(3) == 0) { // and a result in the scratch
+            if (rn(2)) c = ir_select(b, c, value(b, IR_I64), ir_const(b, IR_I64, 0));
+            keep(b, ir_get(b, IR_I64, SCRATCH + 24));
+            v = ir_call_if(b, c, &note_helper, IR_I64, value(b, IR_I64), value(b, IR_I64));
+            keep(b, ir_get(b, IR_I64, SCRATCH + 16 + 8 * rn(2)));
+            break;
+        }
         v = ir_call_if(b, c, &mix_helper, rn(5) ? int_type() : IR_VOID, value(b, IR_I64), rn(2) ? value(b, IR_I64) : IR_NONE);
         break;
     }
@@ -392,7 +408,7 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
         }
         if (!rn(6)) keep(b, ir_call(b, &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64), IR_NONE));
         else if (!rn(6))
-            keep(b, ir_call_if(b, value(b, IR_I32), &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64)));
+            keep(b, ir_call_if(b, value(b, rn(2) ? IR_I32 : IR_I64), &bump_helper, IR_I64, value(b, IR_I64), value(b, IR_I64)));
     }
     uint64_t to = rn(4) ? pcs[rn(npcs)] : rnd();
     switch (rn(8)) {
@@ -1696,7 +1712,7 @@ static int check_sse_select(IrBlock *b, IrInterp *interp, const X86CpuEnv *env, 
 // every map with random L, W, vvvv, registers, ModRM, SIB, displacement and immediate (encodings
 // that are #UD among them), and the legacy-encoded ones v3 adds.
 enum { VEX_TEXT = 1 << 16, VEX_TEXT_ADDR = 0x400000 };
-static uint64_t vex_starts[VEX_TEXT / 4];
+static uint64_t vex_starts[VEX_TEXT / 2];
 static unsigned vex_nstarts;
 
 static size_t buf_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
@@ -1719,7 +1735,8 @@ static int vex_lifts(const unsigned char *p, const X86LiftOptions *options) {
     return !(b.term.kind == IR_TERM_TRAP && b.term.insn == 0);
 }
 
-static void vex_text(const X86LiftOptions *options) {
+// `x87`: mostly x87 instructions, with a few of those between them.
+static void vex_text(const X86LiftOptions *options, int x87) {
     static const unsigned char map1[] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
                                          0x2e, 0x2f, 0x50, 0x51, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
                                          0x5e, 0x5f, 0x60, 0x64, 0x66, 0x67, 0x6b, 0x6c, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73,
@@ -1745,7 +1762,12 @@ static void vex_text(const X86LiftOptions *options) {
     while (at + 32 < VEX_TEXT) {
         unsigned char p[24];
         size_t n = 0;
-        if (rn(8) == 0) {
+        if (x87 && rn(8)) {
+            static const unsigned char usual[] = {0xd8, 0xd9, 0xdc, 0xdd, 0xde}; // of doubles and singles
+            p[n++] = rn(2) ? usual[rn(sizeof usual)] : (unsigned char)(0xd8 + rn(8));
+            if (rn(5) < 3) p[n++] = (unsigned char)(0xc0 | rn(8) << 3 | rn(rn(2) ? 2 : 8));
+            else p[n++] = (unsigned char)(0x40 | rn(8) << 3 | (rn(8) | 1)), p[n++] = (unsigned char)rn(128);
+        } else if (rn(8) == 0) {
             unsigned k = rn(sizeof legacy / sizeof legacy[0]);
             for (unsigned i = 0; i < 5 && legacy[k][i]; ++i) p[n++] = legacy[k][i];
             if (legacy[k][1] == 0xae) { // XSAVE and the like: the ModRM is in the template, memory through rbx
@@ -1780,7 +1802,7 @@ static void vex_text(const X86LiftOptions *options) {
     text_size = at;
 }
 
-static int run_x86_cases(unsigned count, const char *path) {
+static int run_x86_cases(unsigned count, const char *path, int x87) {
     int vex = path == NULL;
     if (!vex && load_text(path)) {
         fprintf(stderr, "cannot read the code of %s\n", path);
@@ -1795,8 +1817,8 @@ static int run_x86_cases(unsigned count, const char *path) {
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
     X86LiftSource src = {NULL, fetch};
-    X86LiftOptions options = {.policy = &policy, .inline_float = 1}; // as vmia-aot-build lifts
-    if (vex) vex_text(&options);
+    X86LiftOptions options = {.policy = &policy, .inline_float = 1, .may_retry = 1}; // as vmia-aot-build lifts
+    if (vex) vex_text(&options, x87);
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
@@ -1843,8 +1865,21 @@ static int run_x86_cases(unsigned count, const char *path) {
             for (int i = 0; i < 8 * 16; ++i) st[i] = (unsigned char)rnd();
             s.fx[4] = (unsigned char)rnd(); // the abridged tag word
             uint16_t top = (uint16_t)(rn(8) << 11);
+            if (x87) { // rounded to 53 digits or to 24, with doubles in the registers (x87.h, "Values")
+                static const uint16_t controls[] = {0x27f, 0x27f, 0x7f, 0x37f, 0xe7f, 0x23f};
+                uint16_t control = controls[rn(6)];
+                memcpy(s.fx + X86_FX_FCW, &control, 2);
+                top |= 0x20;
+                s.fx[4] |= (unsigned char)rnd();
+            }
             memcpy(s.fx + X86_FX_FSW, &top, 2);
             x86_x87_normalize(s.fx);
+            for (int i = 0; x87 && i < 8; ++i) {
+                if (rn(8) == 0) continue;
+                uint64_t v[2] = {(rnd() & ~(UINT64_C(0x7ff) << 52)) | (uint64_t)(1023 - 40 + rn(80)) << 52, X86_X87_TAG_DOUBLE};
+                if (rn(2)) v[0] &= ~UINT64_C(0x1fffffff); // a single's digits
+                memcpy(st + 16 * i, v, 16);
+            }
         }
         s.fs_base = rn(WINDOW), s.gs_base = rn(WINDOW); // thread pointers into the window
         s.rip = blocks[0].pc;
@@ -1857,9 +1892,10 @@ static int run_x86_cases(unsigned count, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
+    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex") &&
+                     strcmp(argv[1], "x87")) ||
         (!strcmp(argv[1], "x86") && argc < 5)) {
-        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|vex SEED COUNT | x86 SEED COUNT FILE\n");
+        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|vex|x87 SEED COUNT | x86 SEED COUNT FILE\n");
         return 2;
     }
     rng = strtoull(argv[2], NULL, 0) * 0x9e3779b97f4a7c15u + 1;
@@ -1874,8 +1910,9 @@ int main(int argc, char **argv) {
     paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
-               : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL)
-                                         : run_x86_cases(count, argv[4]);
+               : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL, 0)
+               : !strcmp(argv[1], "x87") ? run_x86_cases(count, NULL, 1)
+                                         : run_x86_cases(count, argv[4], 0);
     printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",
            argv[1], argv[2], stats_cases, stats_blocks, stats_chained, stats_ops, stats_exits[0], stats_exits[1],

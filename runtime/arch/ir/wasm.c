@@ -569,6 +569,40 @@ static uint32_t hot_overlap_mask(const Fn *f, uint32_t off, uint32_t bytes) {
     }
     return mask;
 }
+
+// The bytes of the state that `helper` reads or writes: the scratch, or all of it.
+static void helper_span(const Fn *f, const IrHelper *helper, uint32_t *off, uint32_t *bytes) {
+    const IrGuest *guest = f->block->guest;
+    *off = 0, *bytes = guest->state_size;
+    if (!(helper->effects & (IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE)))
+        *off = guest->scratch_offset, *bytes = helper->effects ? guest->scratch_size : 0;
+}
+
+// Before its call: what the state does not have yet of those bytes. The hot registers among them.
+static uint32_t helper_reads(Fn *f, const IrHelper *helper) {
+    uint32_t off, bytes;
+    helper_span(f, helper, &off, &bytes);
+    if (!bytes) return 0;
+    def_flush_overlap(f, off, bytes);
+    uint32_t hot = hot_overlap_mask(f, off, bytes);
+    hot_flush(f, hot & f->hot_dirty);
+    return hot;
+}
+
+// After it, with its result (an i64) on the stack: what of them is cached is no longer so.
+static void helper_wrote(Fn *f, const IrHelper *helper, uint32_t hot) {
+    if (!(helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH))) return;
+    uint32_t off, bytes;
+    helper_span(f, helper, &off, &bytes);
+    state_invalidate(f, off, bytes);
+    if (hot) {
+        uint32_t result = f->t64[0];
+        set(f, result);
+        hot_reload(f, hot);
+        get(f, result);
+    }
+}
+
 static void if_(Fn *f, unsigned char type) {
     op(f, OP_IF);
     put(f->b, type);
@@ -2598,11 +2632,8 @@ static int emit_operation(Fn *f, uint32_t i) {
             f->why = "a helper not in its guest's table";
             return -1;
         }
-        if (helper->effects & (IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) {
-            def_flush(f, 1);
-            hot_flush(f, f->hot_dirty);
-            f->hot_dirty = 0;
-        }
+        uint32_t hot = helper_reads(f, helper);
+        f->hot_dirty &= ~hot;
         int simd = simd_call(f, o, helper->id);
         if (simd != SIMD_DONE) {
             i32c(f, helper->id);
@@ -2616,16 +2647,7 @@ static int emit_operation(Fn *f, uint32_t i) {
             uleb(f->b, FN_HELPER);
             if (simd == SIMD_GUARDED) op(f, OP_END);
         }
-        if (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) {
-            f->state_n = 0;
-            if (f->nhot) {
-                uint32_t t64 = f->t64[0];
-                set(f, t64);
-                hot_reload(f, (1u << f->nhot) - 1);
-                f->hot_dirty = 0;
-                get(f, t64);
-            }
-        }
+        helper_wrote(f, helper, hot);
         if (ty == IR_VOID) {
             op(f, OP_DROP);
             return 0;
@@ -2643,13 +2665,16 @@ static int emit_operation(Fn *f, uint32_t i) {
             f->why = "a helper not in its guest's table";
             return -1;
         }
-        if (helper->effects & (IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) {
-            def_flush(f, 1);
-            hot_flush(f, f->hot_dirty);
-            f->hot_dirty = 0;
-        }
-        value_as(f, o->a, IR_I32);
+        // What is written back for the call is written where it is made; the hot registers stay
+        // dirty, for the other arm.
+        uint32_t off, bytes;
+        helper_span(f, helper, &off, &bytes);
+        if (bytes) def_flush_overlap(f, off, bytes);
+        IrType cond = (IrType)f->block->ops[o->a].ty;
+        value(f, o->a);
+        if (wide(cond)) i64c(f, 0), op(f, OP_I64_NE);
         if_(f, T_I64);
+        uint32_t hot = helper_reads(f, helper);
         i32c(f, helper->id);
         get(f, f->state);
         IrValue args[2] = {o->b, o->c};
@@ -2657,19 +2682,10 @@ static int emit_operation(Fn *f, uint32_t i) {
             if (args[a] == IR_NONE) i64c(f, 0);
             else value_as(f, args[a], IR_I64);
         }
-        i64c(f, 0);
+        value_as(f, o->a, IR_I64);
         op(f, OP_CALL);
         uleb(f->b, FN_HELPER);
-        if (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) {
-            f->state_n = 0;
-            if (f->nhot) {
-                uint32_t t64 = f->t64[0];
-                set(f, t64);
-                hot_reload(f, (1u << f->nhot) - 1);
-                f->hot_dirty = 0;
-                get(f, t64);
-            }
-        }
+        helper_wrote(f, helper, hot);
         op(f, OP_ELSE);
         i64c(f, 0);
         op(f, OP_END);

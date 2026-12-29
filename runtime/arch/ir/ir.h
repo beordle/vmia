@@ -141,6 +141,8 @@ typedef enum {
     IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n); info is its error code
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
+    IR_TRAP_RETRY,         // no trap: the state is as before the instruction, which this block's translation does not
+                           // do as it now stands (a rare case); another translation of it does
     IR_TRAP_COUNT,
 } IrTrapKind;
 
@@ -486,8 +488,8 @@ void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, I
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
 IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm);
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z);
-// helper(y, z) when cond (an i32) is not 0, else 0 and no call. It is a CALL of the helper for
-// everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
+// helper(y, z, cond) when cond (an i32 or an i64) is not 0, else 0 and no call: a call that has more
+// to say than y and z describes itself in its condition. It is a CALL of the helper for everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
 IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z);
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info);
 

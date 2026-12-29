@@ -12,6 +12,25 @@
 
 enum { LIFT_PENDING = 40, LIFT_KNOWN = 96 };
 
+// The x87 as the block has it (lift_x87_inline.c). A register's `place` is its number in the stack
+// as the block found it; `turned` pops, less pushes, later, ST(i) is the one at place i + turned.
+typedef struct {
+    uint8_t on;           // the rest is so
+    uint8_t none_pending; // no unmasked exception can be pending
+    unsigned turned;
+    unsigned valid, empty; // the places known to be valid, or empty
+    unsigned changed;      // the places whose tag is not what the block found
+    IrValue fcw, flags, cc, top, ftw; // i32: the control word; the status word's exceptions, SF, ES and B, its
+                                      // condition codes, and its TOP as the block found it; the tag word then
+    IrValue status;                   // the last exact path's condition codes
+    IrValue all_operands, fop, fdp;   // X86CpuState.x87_operands, FOP and FDP
+    IrValue valid_bits, exact_control, pc24, pc53; // computed once: IR_NONE until then
+    struct {
+        IrValue payload, tag;
+        uint8_t is_double;
+    } reg[8]; // by place
+} LiftX87;
+
 typedef struct Lift {
     IrBlock *b;
     const GuestIsaPolicy *policy;
@@ -26,6 +45,7 @@ typedef struct Lift {
     uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
     uint8_t inline_float; // X86LiftOptions.inline_float
+    uint8_t inline_x87;   // and may_retry
     uint8_t mmx; // the block's last x87 or MMX instruction was one that entered MMX state (lift_sse.c)
     uint8_t compat; // 32-bit compatibility mode (CS 0x23)
     // What the current instruction writes to the state, put when it ends (the precise-state
@@ -36,6 +56,7 @@ typedef struct Lift {
         IrValue v;
     } pending[LIFT_PENDING], known[LIFT_KNOWN];
     unsigned npending, nknown;
+    LiftX87 x87;
 } Lift;
 
 // An operand of ModRM's r/m: memory at `addr`, or register `reg` (0..15, or for a byte register
@@ -109,5 +130,8 @@ int lift_x87(Lift *l);
 // #MF before a waiting instruction, an MMX one among them: an exception the control word does not mask.
 void lift_x87_pending(Lift *l);
 int lift_fxsave(Lift *l, unsigned reg);
+// lift_x87_inline.c: x87 instruction D8 + op with `modrm` as IR operations (`condition`: FCMOVcc's);
+// `waits`: after a check for a pending exception. -1: not done, but for that check.
+int lift_x87_inline(Lift *l, unsigned op, unsigned modrm, int waits, IrValue condition);
 
 #endif

@@ -197,7 +197,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     GuestIsaPolicy isa;
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .may_retry = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
     hash_probe(&hash, &(Probe){probe_code, sizeof(probe_code)}, &options);
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
@@ -499,7 +499,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     x86_64_wasm_fingerprint(&isa, &fingerprint);
     uint32_t wasm_flags = IR_WASM_F_PIC | (options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
-    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
+    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .may_retry = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));

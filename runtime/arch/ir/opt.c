@@ -474,14 +474,16 @@ static int may_be_cold(const IrOp *op) {
 
 // The bytes [offset, offset + bytes) of the state that an operation writes or reads, other than by
 // PUT and GET: 0 when it touches none, 1 for the span, -1 for all of the state (a helper).
-static int touches(const IrOp *op, uint32_t *offset, uint32_t *bytes) {
+static int touches(const IrBlock *b, const IrOp *op, uint32_t *offset, uint32_t *bytes) {
     if (op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE) {
         *offset = ir_state_span_offset(op->imm), *bytes = ir_state_span_bytes(op->imm);
         return 1;
     }
     if (op->op == IR_CALL || op->op == IR_CALL_IF) {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
-        return !helper || helper->effects ? -1 : 0;
+        if (!helper || (helper->effects & (IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE))) return -1;
+        *offset = b->guest->scratch_offset, *bytes = b->guest->scratch_size;
+        return helper->effects ? 1 : 0;
     }
     return 0;
 }
@@ -534,7 +536,7 @@ static void mark_cold(IrBlock *b) {
             // so that leaving there costs no more than the end.
             floor = i;
         } else {
-            int t = touches(op, &offset, &bytes);
+            int t = touches(b, op, &offset, &bytes);
             if (t < 0) {
                 floor = i;
             } else if (t > 0 && (uint64_t)offset + bytes <= size) {

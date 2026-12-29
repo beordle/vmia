@@ -2866,6 +2866,13 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
 // and says which fault it is, if any.
 enum { AOT_INTERPRET = -2 };
 
+// Whether the instruction where compiled code left is for the interpreter: it faulted there (which
+// the interpreter finds out for itself), or the code does not do what it needs (IR_TRAP_RETRY).
+static int aot_leaves_to_interpreter(WasmThread *t, const IrExit *exit) {
+    if (exit->kind == IR_EXIT_FAULT) t->aot_ctx_valid = 0;
+    return exit->kind == IR_EXIT_FAULT || (exit->kind == IR_EXIT_TRAP && exit->trap == IR_TRAP_RETRY);
+}
+
 // Both dispatch paths use the same guest thread and mappings. Keep their translation
 // state across a change of code source, but never across a mapping change or fault.
 static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps, uint32_t mask) {
@@ -2954,10 +2961,7 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
     aot_running_thread = NULL;
     IrExit exit;
     ir_wasm_exit(&t->aot_ctx, t->s.rip, &exit);
-    if (exit.kind == IR_EXIT_FAULT) {
-        t->aot_ctx_valid = 0;
-        return AOT_INTERPRET;
-    }
+    if (aot_leaves_to_interpreter(t, &exit)) return AOT_INTERPRET;
     return x86_cpu_exit(&t->s, &exit);
 }
 
@@ -3397,53 +3401,39 @@ static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = invalidate, .host_block = no_op,
                                      .host_unblock = no_op};
 
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
-    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_held(ctx, b, pc);
-    wasm_memory_release(held);
-    return rc;
-}
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc) {
+// The block at `pc` of the process's code, for the interpreter or to be compiled: a tier's block has
+// floating point as that tier runs it fastest (X86LiftOptions).
+typedef enum { FOR_INTERPRETER, FOR_COMPILER } LiftTier;
+
+static int lift_code(void *ctx, IrBlock *b, uint64_t pc, int compat, LiftTier tier) {
+    int compiled = tier == FOR_COMPILER;
     WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
     X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
-    if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = compat,
+                              .inline_float = compiled, .may_retry = compiled};
+    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
+    int rc = x86_lift_block(b, pc, &source, &options) || tls_lazy_pending ? -1 : 0;
     // Keep verified entries visible to the dispatcher even when reached in the
-    // middle of an interpreter chain. The live compiler uses this same lift.
-    if (live_jit() && tls_worker_id == 0) {
+    // middle of an interpreter chain. The compiler's block has them too.
+    if (!rc && !compat && live_jit() && tls_worker_id == 0) {
         b->native_fn = native_entry(ctx, pc);
-        if (tls_lazy_pending) return -1;
+        if (tls_lazy_pending) rc = -1;
     }
     // The profile has where each run of its code starts: where a block of the image (made
-    // ahead of time, one block a run) would.
-    if (aot.record == AOT_RECORD_RUN) {
+    // ahead of time, one block a run) would. And offline code is trained on the paths the live
+    // compiler selects: a superblock can include several discontinuous runs, and the offline
+    // lifter needs them all.
+    if (!rc && (compiled ? aot.record != 0 : aot.record == AOT_RECORD_RUN)) {
         aot_mt_lock();
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, compat);
         aot_mt_unlock();
     }
-    return 0;
-}
-
-static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) {
-    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_compat_held(ctx, b, pc);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
-    WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
-    X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
-    if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
-    if (aot.record == AOT_RECORD_RUN) {
-        aot_mt_lock();
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 1);
-        aot_mt_unlock();
-    }
-    return 0;
-}
+
+static int lift(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_64, FOR_INTERPRETER); }
+static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_32, FOR_INTERPRETER); }
 
 static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc);
 static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) {
@@ -3769,46 +3759,8 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
     return -1;
 }
 
-// A hot seed was usually just interpreted. The JIT optimizes its own
-// mutable copy, never the prepared block or a pointer into its arrays.
-static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc, int compat) {
-    WasmProcess *self = ctx;
-    const IrCacheHost host = {
-        .guest = &x86_ir_guest, .generation = &self->generation, .owner = cache_owner(self, compat)};
-    const IrBlock *src = ir_cache_readonly(&worker.cache, &host, pc);
-    if (!src || src->compat != compat || !src->nops || !src->ninsns)
-        return compat ? lift_compat(ctx, b, pc) : lift(ctx, b, pc);
-    IrOp *ops = malloc(src->nops * sizeof *ops);
-    uint64_t *pcs = malloc(src->ninsns * sizeof *pcs);
-    if (!ops || !pcs) {
-        free(ops);
-        free(pcs);
-        return -1;
-    }
-    *b = *src;
-    b->ops = memcpy(ops, src->ops, src->nops * sizeof *ops);
-    b->insn_pc = memcpy(pcs, src->insn_pc, src->ninsns * sizeof *pcs);
-    b->op_cap = b->nops;
-    b->insn_cap = b->ninsns;
-    b->native_fn = compat ? IR_NATIVE_NONE : native_entry(self, pc);
-    return tls_lazy_pending ? -1 : 0;
-}
-
-// Train offline code on the live compiler's selected paths. A superblock
-// can include several discontinuous runs; the offline lifter needs them all.
-static int lift_live(void *ctx, IrBlock *b, uint64_t pc, int compat) {
-    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_live_block(ctx, b, pc, compat);
-    if (!rc && aot.record) {
-        aot_mt_lock();
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, compat);
-        aot_mt_unlock();
-    }
-    wasm_memory_release(held);
-    return rc;
-}
-static int lift_live_64(void *ctx, IrBlock *b, uint64_t pc) { return lift_live(ctx, b, pc, CODE_64); }
-static int lift_live_32(void *ctx, IrBlock *b, uint64_t pc) { return lift_live(ctx, b, pc, CODE_32); }
+static int lift_live_64(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_64, FOR_COMPILER); }
+static int lift_live_32(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_32, FOR_COMPILER); }
 
 static KernelProcess *live_process(void *ctx) { return &((WasmProcess *)ctx)->process; }
 
@@ -3867,10 +3819,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     IrExit exit;
     uint64_t cur_pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
     ir_wasm_exit(&t->aot_ctx, cur_pc, &exit);
-    if (exit.kind == IR_EXIT_FAULT) {
-        t->aot_ctx_valid = 0;
-        return AOT_INTERPRET;
-    }
+    if (aot_leaves_to_interpreter(t, &exit)) return AOT_INTERPRET;
     if (tls_worker_id == 0 && thread_mode(t) == mode && exit.kind == IR_EXIT_JUMP && t->aot_ctx.fuel > 0 &&
         wasm_aot_jumps_lookup(&code->live_jumps, cur_pc) != 0) {
         uint32_t cstride = code->live_aot.cross_stride ? code->live_aot.cross_stride : WASM_AOT_CROSS_TRIGGER;

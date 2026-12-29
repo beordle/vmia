@@ -71,7 +71,13 @@ int lift_x87(Lift *l) {
         lift_illegal(l);
         return 0;
     }
-    if (x86_x87_waits(fop, mem)) lift_x87_pending(l);
+    int waits = x86_x87_waits(fop, mem);
+    if (l->inline_x87 && !(op == 7 && modrm == 0xe0) && !(mem && reg == 7 && (op == 1 || op == 5))) { // FNSTSW, FNSTCW
+        int moves = !mem && (op == 2 || op == 3) && reg < 4;
+        if (!lift_x87_inline(l, op, modrm, waits, moves ? lift_zext(l, fcmov_condition(l, op, reg), IR_I32) : IR_NONE)) return 0;
+        waits = 0;
+    }
+    if (waits) lift_x87_pending(l);
     int control = x86_x87_is_control(fop, mem);
     uint64_t a = fop | (mem ? X86_X87_MEM : 0) | (o16 ? X86_X87_O16 : 0);
     if (!mem) {

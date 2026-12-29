@@ -57,8 +57,16 @@ void lift_put(Lift *l, uint32_t slot, IrValue v) {
     l->pending[l->npending++].v = v;
 }
 
+// Whether the slot has v already.
+static int is_known(const Lift *l, uint32_t slot, IrValue v) {
+    for (unsigned i = 0; i < l->nknown; ++i)
+        if (l->known[i].slot == slot) return l->known[i].v == v;
+    return 0;
+}
+
 static void flush(Lift *l) {
     for (unsigned i = 0; i < l->npending; ++i) {
+        if (is_known(l, l->pending[i].slot, l->pending[i].v)) continue;
         ir_put(l->b, l->pending[i].slot, l->pending[i].v);
         remember(l, l->pending[i].slot, l->pending[i].v);
     }
@@ -68,6 +76,7 @@ static void flush(Lift *l) {
 void lift_sync(Lift *l) {
     flush(l);
     l->nknown = 0;
+    l->x87.on = 0;
 }
 
 void lift_flush(Lift *l) { flush(l); }
@@ -799,7 +808,7 @@ const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
     [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
     [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper, [X86_HELPER_SEGMENT] = &segment_helper,
-    [X86_HELPER_BCD] = &bcd_helper,
+    [X86_HELPER_BCD] = &bcd_helper,         [X86_HELPER_X87_VALUE] = &x86_x87_value_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -1880,6 +1889,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
     l.b = b;
     l.policy = options->policy;
     l.inline_float = options->inline_float != 0;
+    l.inline_x87 = l.inline_float && options->may_retry;
     unsigned max = options->max_insns ? options->max_insns : X86_LIFT_MAX_INSNS;
     uint64_t cur = pc, start = pc; // the run of code (IrBlock.ranges) goes on from `start`
     int joined = 0;                // the instruction at cur is where a jump or branch went on

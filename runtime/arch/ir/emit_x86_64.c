@@ -4955,10 +4955,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             X64Fixup f_skip = x64_jcc_placeholder(b, X64_E);
             emit_load_val(b, X64_RAX, op->b);
             emit_load_val(b, X64_RDX, op->c);
+            emit_load_val(b, X64_RCX, op->a);
             emit_x64_vpins_spill(&st);
             x64_mov_rr(b, 1, X64_RSI, X64_RAX);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
-            x64_mov_ri32(b, X64_RCX, 0);
             emit_call_helper(&st, h);
             emit_x64_vpins_load(&st);
             if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);

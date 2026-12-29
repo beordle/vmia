@@ -70,6 +70,7 @@ while [ "$seed" -le "$seeds" ]; do
     run cfg "$seed" "$cases"
     run ir "$seed" "$cases"
     run vex "$seed" "$cases"
+    run x87 "$seed" "$cases"
     seed=$((seed + 1))
 done
 busybox=${VMIA_TEST_ROOTFS:+$VMIA_TEST_ROOTFS/bin/busybox}

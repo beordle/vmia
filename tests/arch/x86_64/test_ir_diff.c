@@ -353,6 +353,16 @@ static void random_ext(unsigned char *p) {
     }
 }
 
+// A value programs compute with: a double or a single of moderate size, as an extended value.
+static void everyday_ext(unsigned char *p) {
+    uint16_t sign = rn(2) ? 0x8000 : 0;
+    uint64_t digits = rn(4) ? rnd() : rnd() << rn(63);
+    unsigned kept = rn(3) == 0 ? 24 : 53;
+    if (rn(12) == 0) put80(p, sign, 0);
+    else put80(p, (uint16_t)(sign | (0x3fff - 30 + (rn(3) ? 28 + rn(5) : rn(60)))),
+               (UINT64_C(1) << 63 | digits) & ~((UINT64_C(1) << (64 - kept)) - 1));
+}
+
 // An x87 state in FXSAVE64's layout (around the MXCSR and the XMM registers in `regs`).
 static void random_x87(Regs *regs) {
     unsigned char *fx = regs->fx;
@@ -376,6 +386,33 @@ static void random_x87(Regs *regs) {
         memcpy(fx + 32 + 16 * i + 10, &junk, 6);
     }
     memcpy(fx + 160, regs->xmm, 256);
+    if (rn(2)) { // as programs have it: masked, inexact already, half of the stack in use
+        fcw = (uint16_t)(0x7f | (rn(8) ? rn(2) << 9 : 0x300) | (rn(6) ? 0 : rn(4) << 10));
+        fsw = (uint16_t)((fsw & 0x7f00) | (rn(8) ? 0x20 : 0));
+        unsigned top = fsw >> 11 & 7, used = 1 + rn(6);
+        uint8_t valid = 0;
+        for (unsigned i = 0; i < used; ++i) valid |= (uint8_t)(1u << ((top + i) & 7)), everyday_ext(fx + 32 + 16 * i);
+        memcpy(fx, &fcw, 2);
+        memcpy(fx + 2, &fsw, 2);
+        fx[4] = valid;
+    }
+}
+
+// The registers as compiled code leaves them in the state (x87.h, "Values"): doubles where they are
+// ones, so that a block starts with some.
+static void tag_doubles(unsigned char *fx) {
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned char *p = fx + 32 + 16 * i;
+        uint64_t sig, se;
+        memcpy(&sig, p, 8);
+        memcpy(&se, p + 8, 8);
+        unsigned exp = se & 0x7fff;
+        int zero = !exp && !sig, inside = sig >> 63 && !(sig & 0x7ff) && exp >= X86_X87_DOUBLE_MIN && exp <= X86_X87_DOUBLE_MAX;
+        if (se >> 16 || (!zero && !inside) || rn(8) == 0) continue;
+        uint64_t bits = (se >> 15) << 63 | (zero ? 0 : (uint64_t)(exp - 0x3c00) << 52 | sig << 1 >> 12), tag = X86_X87_TAG_DOUBLE;
+        memcpy(p, &bits, 8);
+        memcpy(p + 8, &tag, 8);
+    }
 }
 
 static int x87_transcendental(const X86Decoded *d, const unsigned char *bytes) {
@@ -1001,6 +1038,15 @@ static void x87_domain(const Insn *in, Regs *regs) {
     }
 }
 
+static void everyday_float(unsigned char *p, unsigned n) {
+    random_float_lane(p, n);
+    if (rn(3) == 0) return;
+    uint64_t v = rnd();
+    uint32_t v4 = (uint32_t)(v >> 63 << 31 | (127 - 4 + rn(9)) << 23 | (v & 0x7fffff & ~((1u << rn(23)) - 1)));
+    v = (v & ~(UINT64_C(0x7ff) << 52) & ~((UINT64_C(1) << rn(52)) - 1)) | (uint64_t)(1023 - 4 + rn(9)) << 52;
+    memcpy(p, n == 4 ? (void *)&v4 : (void *)&v, n);
+}
+
 // What an x87 instruction reads from memory, at addr: a value of its type.
 static void x87_operand(const Insn *in, uint64_t addr) {
     const X86Decoded *d = &in->d;
@@ -1017,13 +1063,13 @@ static void x87_operand(const Insn *in, uint64_t addr) {
     }
     unsigned op = d->opcode & 7;
     switch (op) {
-    case 0: random_float_lane(p, 4); return;
-    case 4: random_float_lane(p, 8); return;
+    case 0: everyday_float(p, 4); return;
+    case 4: everyday_float(p, 8); return;
     case 2: case 6: { uint64_t v = interesting(); memcpy(p, &v, 8); return; }
     default: break;
     }
-    if (op == 1 && reg == 0) random_float_lane(p, 4);
-    else if (op == 5 && reg == 0) random_float_lane(p, 8);
+    if (op == 1 && reg == 0) everyday_float(p, 4);
+    else if (op == 5 && reg == 0) everyday_float(p, 8);
     else if (op == 3 && reg == 5) random_ext(p);
     else if (op == 7 && reg == 4) { // packed decimal
         for (unsigned i = 0; i < 9; ++i) p[i] = (unsigned char)(rn(10) << 4 | rn(10));
@@ -1138,6 +1184,9 @@ static GuestIsaPolicy policy;
 static GuestCpuModel model;
 static X86CpuEnv env;
 
+// The next block is one for what an inline_float block leaves (X86_EXIT_RETRY).
+static int retried;
+
 static int lift(IrBlock *b, uint64_t pc) {
     X86LiftSource src = {NULL, fetch};
     static unsigned lifts;
@@ -1147,7 +1196,7 @@ static int lift(IrBlock *b, uint64_t pc) {
     // as the digest of the WebAssembly translator does: engine/aot/ir_wasm.c), which must do the same.
     ++lifts;
     int canonical = (int)((lifts >> 1) & 1);
-    X86LiftOptions options = {.policy = &policy, .max_insns = program_count, .inline_float = (int)(lifts & 1),
+    X86LiftOptions options = {.policy = &policy, .max_insns = pc == CODE ? program_count : 1, .inline_float = (int)(lifts & 1), .may_retry = !retried,
                               .no_optimize = canonical};
     char why[200] = "no canonical order";
     if (x86_lift_block(b, pc, &src, &options) || (canonical && ir_canonical_order(b)) ||
@@ -1196,9 +1245,11 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     s.rip = CODE;
     memcpy(s.fx, start->fx, 512); // as FXRSTOR64 loads it
     x86_x87_normalize(s.fx);
+    tag_doubles(s.fx);
     memcpy(s.fx + X86_FX_MXCSR, &start->mxcsr, 4);
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
     memcpy(s.ymmh, start->ymmh, sizeof s.ymmh);
+    retried = 0;
     if (lift(b, CODE)) return;
     // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
     // the guard page's end, and the host's faults there end the block (ir_interp_abandon); or
@@ -1215,7 +1266,9 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
             in_interp = 1;
             kind = x86_cpu_run_block(&s, interp, b, &mem);
             in_interp = 0;
-        } while (kind == X86_EXIT_MISS && s.rip >= CODE && s.rip < CODE + program_len && ++rounds < 100000);
+            retried = kind == X86_EXIT_RETRY;
+            if (retried) b->pc = 0; // lifted again
+        } while ((kind == X86_EXIT_MISS || kind == X86_EXIT_RETRY) && s.rip >= CODE && s.rip < CODE + program_len && ++rounds < 100000);
     } else {
         IrExit exit;
         int fault = fault_signal == SIGSEGV && fault_code == SEGV_ACCERR ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
@@ -1232,6 +1285,7 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(&out->regs.mxcsr, s.fx + X86_FX_MXCSR, 4);
     memcpy(out->regs.xmm, s.fx + X86_FX_XMM, sizeof out->regs.xmm);
     memcpy(out->regs.fx, s.fx, 512);
+    x86_x87_export(out->regs.fx);
     memcpy(out->regs.ymmh, s.ymmh, sizeof s.ymmh);
     out->rip = s.rip;
     out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;

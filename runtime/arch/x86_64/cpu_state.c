@@ -210,10 +210,13 @@ void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     x86_x87_init(s->fx);
     memcpy(s->fx + X86_FX_MXCSR, &mxcsr, sizeof mxcsr);
     memcpy(s->fx + X86_FX_MXCSR + 4, &mxcsr_mask, sizeof mxcsr_mask);
-    s->env = env;
+    x86_cpu_state_set_env(s, env);
 }
 
-void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env) { s->env = env; }
+void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env) {
+    s->env = env;
+    s->x87_operands = x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD;
+}
 
 uint64_t x86_cpu_xsave_features(const GuestCpuModel *cpu, size_t size) {
     uint64_t features = 3; // x87, SSE
@@ -315,6 +318,7 @@ void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
     memcpy(ctx->compat_tls, s->compat_tls, sizeof s->compat_tls);
     if (ctx->xsave && ctx->xsave_size >= sizeof s->fx) {
         memcpy(ctx->xsave, s->fx, sizeof s->fx);
+        x86_x87_export(ctx->xsave);
         if (ctx->xsave_size >= XSAVE_HEADER + 8) {
             uint64_t bv;
             memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
@@ -460,6 +464,7 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
                 trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
             else trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR);
             break;
+        case IR_TRAP_RETRY: s->exit_kind = X86_EXIT_RETRY; break;
         case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }

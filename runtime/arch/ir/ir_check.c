@@ -190,8 +190,8 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             break;
         case IR_CALL_IF:
             if (!op->imm) bad = "no helper";
-            else if (ta != IR_I32 || (tb != IR_VOID && tb != IR_I64) || (tc != IR_VOID && tc != IR_I64))
-                bad = "an i32 condition and i64 arguments";
+            else if ((ta != IR_I32 && ta != IR_I64) || (tb != IR_VOID && tb != IR_I64) || (tc != IR_VOID && tc != IR_I64))
+                bad = "an i32 or i64 condition and i64 arguments";
             else if (ty != IR_VOID && !is_int(ty)) bad = "an integer result";
             if (op->imm && (((const IrHelper *)(uintptr_t)op->imm)->effects & IR_HELPER_WRITES_STATE)) put = 1;
             break;

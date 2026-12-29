@@ -65,13 +65,17 @@ typedef enum {
     X86_EXIT_TRAP,        // a signal: exit_info[0] the signal, [1] si_code, [2] si_addr, [3] trapno | error << 32
     X86_EXIT_PREEMPT,     // the engine asked the thread to stop between blocks (preempt)
     X86_EXIT_INVALIDATED, // the block was invalidated while it ran (code written)
+    X86_EXIT_RETRY,       // the instruction at rip, which has not run, is for the interpreter (IR_TRAP_RETRY):
+                          // a block lifted without X86LiftOptions.may_retry runs it
 } X86ExitKind;
 
 typedef struct X86CpuState {
     uint64_t gpr[16]; // in the hardware's order: rax rcx rdx rbx rsp rbp rsi rdi r8 .. r15
     uint64_t rip;
     uint32_t cf, pf, af, zf, sf, of, df; // 0 or 1 each
-    uint32_t reserved;
+    // FOP and FDP are of the last non-control x87 instruction (AMD's), not only of the last with an
+    // unmasked exception (Intel's): x87.c. Of env's CPU model, for the IR to read.
+    uint32_t x87_operands;
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
@@ -124,6 +128,7 @@ enum {
 #define X86_SLOT_SF ((uint32_t)offsetof(X86CpuState, sf))
 #define X86_SLOT_OF ((uint32_t)offsetof(X86CpuState, of))
 #define X86_SLOT_DF ((uint32_t)offsetof(X86CpuState, df))
+#define X86_SLOT_X87_OPERANDS ((uint32_t)offsetof(X86CpuState, x87_operands))
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
@@ -142,8 +147,11 @@ enum { X86_SSE_REG_YMMH = 22, X86_SSE_REG_XTMP = 38, X86_SSE_REG_SCRATCH = 39 };
 // of FMA), 32 bytes: the scratch after the second operand's upper half (lift_avx.c).
 #define X86_SLOT_VEX_THIRD ((uint32_t)offsetof(X86CpuState, scratch) + 32u)
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
+#define X86_SLOT_X87_OUTCOME X86_SLOT_SCRATCH // x86_x87_value_helper's
 #define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
 #define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
+#define X86_SLOT_FOP ((uint32_t)(offsetof(X86CpuState, fx) + 6u))
+#define X86_SLOT_FDP ((uint32_t)(offsetof(X86CpuState, fx) + 16u))
 #define X86_SLOT_FIP ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FIP))
 
 // Whether the guest may load `selector` into segment register `index` (X86CpuState.selectors; CS by
@@ -184,6 +192,7 @@ enum {
     X86_HELPER_VENDOR_AMD = 11,  // whether the guest's CPU is AMD's (x86_cpu_vendor), when the code runs
     X86_HELPER_SEGMENT = 12,     // what a selector names (x86_cpu_segment)
     X86_HELPER_BCD = 13,         // DAA, DAS, AAA, AAS, AAM and AAD (bcd.h)
+    X86_HELPER_X87_VALUE = 14, // x87.h, "Values"
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
