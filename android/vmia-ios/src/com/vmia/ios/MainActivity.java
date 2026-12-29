@@ -380,14 +380,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("ios");
         cmd.add("--unsafe");
         cmd.add("--root");
-        cmd.add(rootfs.getAbsolutePath());
+        cmd.add(rootfs.getAbsolutePath() + ":cache=trust");
         if (cacheDir.exists()) {
             cmd.add("-v");
-            cmd.add(cacheDir.getAbsolutePath() + ":/ios-cache:ro");
+            cmd.add(cacheDir.getAbsolutePath() + ":/ios-cache:immutable");
         }
         if (mtlDir.exists()) {
             cmd.add("-v");
-            cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:ro");
+            cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:immutable");
         }
         if (!useRestore) {
             String[] envs = new String[] {

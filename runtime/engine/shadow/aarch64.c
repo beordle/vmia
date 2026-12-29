@@ -94,7 +94,7 @@ struct AArch64ShadowSpace {
     // guest page; how many threads read the list of banks without the lock (collect_banks).
     _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
-    uint64_t code_region_bits[64]; // 4096-bit 1 MiB bloom of translated code ranges
+    _Atomic uint64_t code_region_bits[256]; // 16384-bit 1 MiB bloom of translated/shared code ranges
     _Atomic(size_t) bank_readers;
     AArch64ShadowStats stats;
     _Atomic(CodeBank *) banks;
@@ -533,11 +533,36 @@ static void remove_cached_page(AArch64ShadowSpace *engine, AArch64ShadowPage **l
     consider_retiring(engine, bank);
 }
 
-enum { CODE_REGION_SHIFT = 20, CODE_REGION_BITS = 4096 };
+enum { CODE_REGION_SHIFT = 20, CODE_REGION_BITS = 16384, CODE_REGION_WORDS = CODE_REGION_BITS / 64 };
 
 static inline void mark_code_region(AArch64ShadowSpace *engine, uint64_t guest_page) {
     size_t bit = (size_t)((guest_page >> CODE_REGION_SHIFT) & (CODE_REGION_BITS - 1));
-    engine->code_region_bits[bit >> 6] |= UINT64_C(1) << (bit & 63);
+    uint64_t mask = UINT64_C(1) << (bit & 63);
+    if (!(atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_relaxed) & mask))
+        atomic_fetch_or_explicit(&engine->code_region_bits[bit >> 6], mask, memory_order_release);
+}
+
+static inline void mark_code_region_range(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
+    if (!size) return;
+    uint64_t last = size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1;
+    uint64_t r0 = start >> CODE_REGION_SHIFT;
+    uint64_t r1 = last >> CODE_REGION_SHIFT;
+    if (r1 - r0 >= CODE_REGION_BITS) {
+        for (size_t i = 0; i < CODE_REGION_WORDS; ++i)
+            atomic_store_explicit(&engine->code_region_bits[i], UINT64_MAX, memory_order_release);
+        return;
+    }
+    for (uint64_t r = r0; r <= r1; ++r) {
+        size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
+        uint64_t mask = UINT64_C(1) << (bit & 63);
+        if (!(atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_relaxed) & mask))
+            atomic_fetch_or_explicit(&engine->code_region_bits[bit >> 6], mask, memory_order_release);
+    }
+}
+
+static inline void clear_code_regions(AArch64ShadowSpace *engine) {
+    for (size_t i = 0; i < CODE_REGION_WORDS; ++i)
+        atomic_store_explicit(&engine->code_region_bits[i], 0, memory_order_relaxed);
 }
 
 static inline int range_may_have_code(const AArch64ShadowSpace *engine, uint64_t first, uint64_t last) {
@@ -546,7 +571,9 @@ static inline int range_may_have_code(const AArch64ShadowSpace *engine, uint64_t
     if (r1 - r0 >= CODE_REGION_BITS) return 1;
     for (uint64_t r = r0; r <= r1; ++r) {
         size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
-        if (engine->code_region_bits[bit >> 6] & (UINT64_C(1) << (bit & 63))) return 1;
+        if (atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_acquire) &
+            (UINT64_C(1) << (bit & 63)))
+            return 1;
     }
     return 0;
 }
@@ -980,6 +1007,9 @@ static void share_quit_locked(AArch64ShadowSpace *engine);
 // published it, or what it read may be old; *need is the room the next try needs); -1 when it
 // cannot be translated.
 static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t unit, size_t *need, AArch64ShadowPage **out) {
+    // Mark the 1 MiB region before arming watches or releasing the lock to translate, so
+    // lock-free aarch64_exec_invalidate cannot skip a range with watched or in-flight code.
+    mark_code_region(engine, unit);
     const GuestMemory *memory = engine->host->memory;
     int literal_data;
     int immutable = page_is_immutable(engine, memory, unit, &literal_data);
@@ -1842,6 +1872,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
+    clear_code_regions(engine);
     shadow_watch_reset(&engine->watch);
     // What other threads translate meanwhile is of the old program (their banks go below).
     invalidate_reads(engine, 0, SIZE_MAX);
@@ -1888,7 +1919,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
-    memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
+    clear_code_regions(engine);
     atomic_store(&engine->banks, NULL);
     atomic_store(&engine->bank_readers, 0);
     engine->static_bank = engine->jit_bank = engine->detached = NULL;
@@ -2376,15 +2407,18 @@ static void share_changed_locked(AArch64ShadowSpace *engine, uint64_t start, uin
 
 void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                 const ShadowFileIdentity *file) {
+    mark_code_region_range(engine, start, size);
     shadow_share_mapped_file(&engine->share, start, size, offset, file);
 }
 
 void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                    const ShadowContentIdentity *content) {
+    mark_code_region_range(engine, start, size);
     shadow_share_mapped_content(&engine->share, start, size, offset, content);
 }
 
 void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
+    mark_code_region_range(engine, start, size);
     shadow_share_mapped_images(&engine->share, engine->host->memory, start, size);
 }
 
@@ -2413,6 +2447,13 @@ static void aarch64_exec_no_op(void *backend) { (void)backend; }
 
 static void aarch64_exec_invalidate(void *backend, uint64_t start, size_t size) {
     AArch64ShadowSpace *space = backend;
+    if (!size) return;
+    if (!space->threaded) {
+        uint64_t mask = FN_CODE_SIZE - 1;
+        uint64_t first = start & ~mask;
+        uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
+        if (!range_may_have_code(space, first, last)) return;
+    }
     space->host->lock();
     aarch64_shadow_invalidate(space, start, size);
     space->host->unlock();
