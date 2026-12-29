@@ -38,9 +38,10 @@ const run = async (...args) => {
 };
 await run('nested', '24');
 await run('wide', '40');
+await run('detach', '200');
 const few = await run('churn', '20'), many = await run('churn', '400');
 if (many - few > 1 << 20) { // Each thread's kernel stack is 256 KiB.
   console.error(`FAIL thread_spawn: 380 more threads, one after another, left ${(many - few) >> 10} KiB in the kernel's memory`);
   process.exit(1);
 }
-console.log(`PASS native_wasm_thread_spawn: 24 nested, 40 at once, 400 in turn (kernel +${(many - few) >> 10} KiB)`);
+console.log(`PASS native_wasm_thread_spawn: 24 nested, 40 at once, 200 detached, 400 in turn (kernel +${(many - few) >> 10} KiB)`);

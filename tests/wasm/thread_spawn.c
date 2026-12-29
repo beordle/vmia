@@ -2,9 +2,11 @@
 //   thread_spawn nested N   a chain: each thread starts the next and sleeps until it ends
 //   thread_spawn wide N     N threads that exist at once
 //   thread_spawn churn N    N threads, one after another
+//   thread_spawn detach N   N detached threads, one after another: the pages of their stacks are used again
 //   thread_spawn beat N     N threads that write to the swap device now and then, without end
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +42,14 @@ static void *churn(void *unused) {
     return unused;
 }
 
+static sem_t over;
+
+static void *detached(void *unused) {
+    ++ran;
+    sem_post(&over);
+    return unused;
+}
+
 static void *beat(void *fd) {
     while (pwrite((int)(intptr_t)fd, "beat", 4, 0) == 4) usleep(5000);
     return fd;
@@ -62,6 +72,15 @@ int main(int argc, char **argv) {
             if (start(threads, churn, 0)) return 1;
             pthread_join(threads[0], NULL);
         }
+    } else if (!strcmp(argv[1], "detach")) {
+        size_t few = 0;
+        for (int i = 0; i < count; ++i) {
+            if (start(threads, detached, 0) || pthread_detach(threads[0])) return 1;
+            sem_wait(&over);
+            if (i == 9) few = __builtin_wasm_memory_size(0);
+        }
+        usleep(100000); // The last ones are past their return.
+        if (__builtin_wasm_memory_size(0) > few + 32) printf("%zu pages more\n", __builtin_wasm_memory_size(0) - few);
     } else if (!strcmp(argv[1], "beat") && count <= 256) {
         int fd = open("/dev/vmia-swap", O_RDWR);
         for (int i = 0; i < count; ++i)

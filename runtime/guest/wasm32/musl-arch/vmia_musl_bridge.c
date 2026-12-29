@@ -383,6 +383,13 @@ static long vmia_sys_munmap(void *addr, size_t length) {
     return 0;
 }
 
+/* The end of a detached thread, which has its stack in the mapping that goes: nothing after the unmapping may
+ * use it, and neither call here does. musl's own changes to another stack, which only assembly can. */
+__attribute__((__noreturn__)) void __unmapself(void *base, size_t size) {
+    (void)vmia_sys_munmap(base, size);
+    for (;;) (void)vmia_syscall(VNR_EXIT, 0, 0, 0, 0, 0, 0);
+}
+
 /* ---- 32 -> 64-bit ABI struct adapters ---- */
 typedef struct {
     int64_t tv_sec;
