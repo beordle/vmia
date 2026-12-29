@@ -4916,13 +4916,16 @@ int instance_run(const RunSpec *spec) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams(self);
-    // The banks the instance's processes share translations in, before anything forks (not for a
-    // restored process, whose memory may need their addresses).
+    // The banks the instance's processes share translations in, before anything forks. When a guest
+    // lives in a host-side window (windowed mode, e.g. Android ARM64), the shared banks sit outside
+    // the guest window and never collide with restored guest mappings, so snapshot restores can
+    // share and persist translations across all restored and post-restore processes too.
     char cache[KERNEL_PATH_MAX];
     const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
                                     .root = spec->root.host};
-    if (!restore && chosen_engine() == &linux_shadow_engine)
-        linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    if ((!restore || worker.window.kind != WINDOW_SETTING_NONE) && chosen_engine() == &linux_shadow_engine)
+        linux_shadow_share_reserve(restore ? spec->restore : spec->argv.items[0], &share,
+                                   &worker.instance.shared->code_share_area);
     if (!restore) linux_cross_engine_name(spec, share.cache_directory);
 #if !defined(__aarch64__)
     isa_start(spec);
