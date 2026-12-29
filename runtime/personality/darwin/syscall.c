@@ -1222,7 +1222,7 @@ static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *hos
 static void darwin_syscall_stats_note(KernelTask *task, int64_t number, int64_t dur_ns) {
     int64_t period = linux_syscall_stats_period();
     if (!period || dur_ns < 0) return;
-    enum { DSTATS_SLOTS = 32 };
+    enum { DSTATS_SLOTS = 64 };
     typedef struct {
         int32_t pid, tid;
         int64_t since;

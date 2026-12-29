@@ -8,6 +8,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+static int64_t vk_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+#else
+static int64_t vk_now_ns(void) { return 0; }
+#endif
+static _Thread_local int64_t g_vk_perf_h2d_ns, g_vk_perf_ios_ns, g_vk_perf_desc_ns;
+static _Thread_local uint64_t g_vk_perf_h2d_bytes;
+static _Thread_local uint32_t g_vk_perf_desc_nw;
 
 #ifdef _WIN32
 #include <windows.h>
@@ -988,6 +1001,8 @@ typedef struct {
     PFN_vkDestroyPipelineCache destroy_pipeline_cache;
     PFN_vkGetPipelineCacheData get_pipeline_cache_data;
     VkPipelineCache pipeline_cache;
+    uint32_t pipeline_cache_dirty;
+    int64_t pipeline_cache_saved_ns;
     uint32_t pso_created_since_save;
     PFN_vkCreateGraphicsPipelines create_gfx_pipelines;
     PFN_vkCreateComputePipelines create_comp_pipelines;
@@ -1140,6 +1155,8 @@ typedef struct {
     VkSpecializationInfo vspec_info, fspec_info;
     uint8_t fs_simg_mask;
     uint8_t fs_inline_smp_mask;
+    uint8_t vs_writes_ssbo;
+    uint8_t fs_writes_ssbo;
     uint16_t fs_cube_read_mask;
     VkSampler fs_inline_smps[4];
 } VkGpuPipeline;
@@ -2330,6 +2347,16 @@ static void vk_pipeline_cache_save(VkGpuCtx *c) {
         }
     }
     free(buf);
+}
+
+static void vk_pipeline_cache_maybe_save(VkGpuCtx *c) {
+    if (!c || !c->pipeline_cache || !g_vk_cache_dir[0]) return;
+    if (++c->pipeline_cache_dirty < 16u) return;
+    int64_t now = vk_now_ns();
+    if (c->pipeline_cache_saved_ns && now - c->pipeline_cache_saved_ns < 5000000000LL) return;
+    c->pipeline_cache_dirty = 0u;
+    c->pipeline_cache_saved_ns = now;
+    vk_pipeline_cache_save(c);
 }
 
 static void vk_async_drain(VkGpuCtx *c);
@@ -3911,6 +3938,51 @@ static VkSampler vk_create_inline_sampler(VkGpuCtx *c, uint32_t bits16) {
     return c->dummy_sampler;
 }
 
+static uint8_t vk_spv_writes_ssbo(const uint32_t *words, size_t word_count) {
+    if (!words || word_count < 5u || words[0] != 0x07230203u) return 0u;
+    uint32_t bound = words[3];
+    if (bound == 0u || bound > (1u << 20)) return 1u;
+    uint8_t stack_tags[2048];
+    uint8_t *tags = bound <= sizeof(stack_tags) ? stack_tags : (uint8_t *)calloc(bound, 1u);
+    if (!tags) return 1u;
+    if (tags == stack_tags) memset(stack_tags, 0, bound);
+    uint8_t writes = 0u;
+    for (size_t i = 5u; i < word_count;) {
+        uint32_t w0 = words[i];
+        uint32_t wc = w0 >> 16;
+        uint32_t op = w0 & 0xFFFFu;
+        if (wc == 0u || i + wc > word_count) break;
+        if (op == 32u /* OpTypePointer */ && wc >= 4u) {
+            if (words[i + 3u] == 12u /* StorageBuffer */ && words[i + 1u] < bound)
+                tags[words[i + 1u]] = 1u;
+        } else if (op == 62u /* OpStore */ && wc >= 3u) {
+            if (words[i + 1u] < bound && tags[words[i + 1u]] == 2u) { writes = 1u; break; }
+        } else if (op == 228u /* OpAtomicStore */ && wc >= 5u) {
+            if (words[i + 1u] < bound && tags[words[i + 1u]] == 2u) { writes = 1u; break; }
+        } else if (((op >= 229u && op <= 242u) || op == 5614u || op == 5615u || op == 6035u) && wc >= 4u) {
+            if (words[i + 3u] < bound && tags[words[i + 3u]] == 2u) { writes = 1u; break; }
+        } else if (op != 5u && op != 6u && op != 71u && op != 72u && op != 73u && op != 74u &&
+                   wc >= 3u && words[i + 1u] < bound && tags[words[i + 1u]] == 1u &&
+                   words[i + 2u] < bound) {
+            tags[words[i + 2u]] = 2u;
+        }
+        i += wc;
+    }
+    if (tags != stack_tags) free(tags);
+    return writes;
+}
+
+static void vk_record_ssbo_readbacks(VkGpuBuffer **dst, uint32_t *dst_n, VkGpuBuffer *const *src) {
+    for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+        VkGpuBuffer *b = src[bi];
+        if (!b) continue;
+        int dup = 0;
+        for (uint32_t ri = 0; ri < *dst_n; ++ri)
+            if (dst[ri] == b) { dup = 1; break; }
+        if (!dup && *dst_n < 64u) dst[(*dst_n)++] = b;
+    }
+}
+
 static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *d) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuPipeline *pso = calloc(1, sizeof(*pso));
@@ -3925,7 +3997,9 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
         if (vfn && vfn->shader_module && ((ffn && ffn->shader_module) || d->depth_format != 0u)) {
             snprintf(pso->vname, sizeof(pso->vname), "%s", vfn->spv.entry_name);
             snprintf(pso->fname, sizeof(pso->fname), "%s", (ffn && ffn->spv.entry_name[0]) ? ffn->spv.entry_name : "");
+            if (vfn->has_spv) pso->vs_writes_ssbo = vk_spv_writes_ssbo(vfn->spv.words, vfn->spv.word_count);
             if (ffn && ffn->has_spv) {
+                pso->fs_writes_ssbo = vk_spv_writes_ssbo(ffn->spv.words, ffn->spv.word_count);
                 for (uint32_t bi = 0; bi < ffn->spv.binding_count; ++bi) {
                     if (ffn->spv.bindings[bi].kind == AIR_RES_STORAGE_IMAGE_2D &&
                         ffn->spv.bindings[bi].metal_index < 8u) {
@@ -4014,6 +4088,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                                 }
                             }
                             pso->fs_cube_read_mask |= lspv.cube_read_mask;
+                            pso->fs_writes_ssbo = vk_spv_writes_ssbo(lspv.words, lspv.word_count);
                         }
                     }
                     air_spirv_destroy(&lspv);
@@ -4325,7 +4400,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     return pso->topo_pipes[topo] ? pso->topo_pipes[topo] : pso->pipeline;
 }
 
-static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_t prim_type,
+static VkPipeline vk_pso_for_state(VkGpuCtx *c, VkGpuPipeline *pso, uint32_t prim_type,
                                    const VkGpuDepthStencil *cur_ds,
                                    uint32_t cur_cull, uint32_t cur_front, uint32_t cur_fill,
                                    uint32_t cur_depth_clamp,
@@ -4457,6 +4532,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
     VkResult prc = c->create_gfx_pipelines(c->device, c->pipeline_cache, 1, &gpci, NULL, &np);
     if (prc == VK_SUCCESS && np) {
         pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, np};
+        vk_pipeline_cache_maybe_save(c);
         return np;
     }
     if (g_vk_trace) fprintf(stderr, "[vk-pso-var] create_gfx_pipelines failed rc=%d natt=%u fmod=%p rp=%p\n", (int)prc, pso->natt, (void *)(uintptr_t)pso->fmod, (void *)(uintptr_t)gpci.renderPass);
@@ -4968,8 +5044,10 @@ static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, VkGpuBuffer *b) {
     if (!c || !b || !b->mem || !b->host_va || b->length == 0) return;
     if (c->submit_seq && b->last_sync_seq == c->submit_seq) return;
     b->last_sync_seq = c->submit_seq;
+    int64_t t0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
     if (b->mapped) {
         memcpy(b->mapped, b->host_va, (size_t)b->length);
+        if (g_vk_trace >= 1) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
         return;
     }
     if (!c->map_mem || !c->unmap_mem) return;
@@ -4977,6 +5055,7 @@ static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, VkGpuBuffer *b) {
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(mapped, b->host_va, (size_t)b->length);
         c->unmap_mem(c->device, b->mem);
+        if (g_vk_trace >= 1) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
     }
 }
 
@@ -5118,7 +5197,9 @@ static void vk_desc_batch_flush(VkGpuCtx *c) {
             w->pImageInfo = &c->ds_batch_iis[(uintptr_t)w->pImageInfo];
         }
     }
+    int64_t t0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
     c->update_desc_sets(c->device, c->ds_batch_nw, c->ds_batch_ws, 0, NULL);
+    if (g_vk_trace >= 1) { g_vk_perf_desc_ns += vk_now_ns() - t0; g_vk_perf_desc_nw += c->ds_batch_nw; }
     c->ds_batch_nw = 0;
     c->ds_batch_nbi = 0;
     c->ds_batch_nii = 0;
@@ -5597,6 +5678,8 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
 static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, size_t len, uint64_t *fence) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     int vk_rendered = 0;
+    int64_t t_start = g_vk_trace >= 1 ? vk_now_ns() : 0;
+    if (g_vk_trace >= 1) { g_vk_perf_h2d_ns = 0; g_vk_perf_ios_ns = 0; g_vk_perf_desc_ns = 0; g_vk_perf_h2d_bytes = 0; g_vk_perf_desc_nw = 0; }
     vk_ctx_lock(c);
     vk_async_drain(c);
     if (c) ++c->submit_seq;
@@ -5908,7 +5991,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                         if (cb && !iosurface_uploaded) {
                             iosurface_uploaded = 1;
+                            int64_t ti0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
                             stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
+                            if (g_vk_trace >= 1) g_vk_perf_ios_ns += vk_now_ns() - ti0;
                         }
                         if (cb) {
                             if (c->is_adreno && c->cmd_clear_color_image) {
@@ -6291,12 +6376,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (buf && buf->buf && bb.index < VMIA_VK_MAX_BUFFERS && bb.offset < buf->length) {
                     vk_sync_buffer_host_to_dev(c, buf);
                     cur_vbs[bb.index] = buf;
-                    {
-                        int rb_dup = 0;
-                        for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
-                            if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
-                        if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
-                    }
                     // Align SSBO offset down to a 128 KiB window and pack sub-window word offset
                     // into the 16-bit PushConst sub_words field so offset changes rarely dirty descriptors.
                     uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
@@ -6387,12 +6466,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 uint32_t set = (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER) ? VMIA_VK_SET_COMPUTE : VMIA_VK_SET_FRAGMENT;
                 if (buf && buf->buf && bb.index < VMIA_VK_MAX_BUFFERS && bb.offset < buf->length) {
                     vk_sync_buffer_host_to_dev(c, buf);
-                    if (set == VMIA_VK_SET_COMPUTE) cur_cbs[bb.index] = buf;
-                    else cur_fbs[bb.index] = buf;
-                    int rb_dup = 0;
-                    for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
-                        if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
-                    if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
+                    if (set == VMIA_VK_SET_COMPUTE) {
+                        cur_cbs[bb.index] = buf;
+                        int rb_dup = 0;
+                        for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
+                            if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
+                        if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
+                    } else {
+                        cur_fbs[bb.index] = buf;
+                    }
                     uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     VkDescriptorBufferInfo new_bi = {buf->buf, aligned_off, buf->length - aligned_off};
@@ -6613,6 +6695,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 } else {
                     c->cmd_draw(cb, dr.vertex_count, inst_cnt, dr.vertex_start, dr.base_instance);
                 }
+                if (cur_pso && cur_pso->vs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_vbs);
+                if (cur_pso && cur_pso->fs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_fbs);
                 stat_draws++;
                 rp_draw_count++;
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED && hdr.size >= sizeof(VmiaGpuCmdDrawIndexed) &&
@@ -6753,6 +6837,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->cmd_set_scissor(cb, 0, 1, &fsc);
                     }
                     stat_indexed++;
+                    if (cur_pso && cur_pso->vs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_vbs);
+                    if (cur_pso && cur_pso->fs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_fbs);
                     rp_draw_count++;
                 } else if (g_vk_trace >= 2) {
                     fprintf(stderr, "  [vk-di-SKIP] ib=%p buf=%llu off=%llu idx_bytes=%llu len=%llu\n",
@@ -6817,6 +6903,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                     c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
                     stat_draws++;
+                    if (cur_pso && cur_pso->vs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_vbs);
+                    if (cur_pso && cur_pso->fs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_fbs);
                     rp_draw_count++;
                 }
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndexedIndirect) &&
@@ -6880,6 +6968,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     c->cmd_bind_ib(cb, ib->buf, dii.index_offset, dii.index_type ? 1u : 0u);
                     c->cmd_draw_indexed_indirect(cb, ind->buf, dii.indirect_offset, 1u, 20u);
                     stat_indexed++;
+                    if (cur_pso && cur_pso->vs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_vbs);
+                    if (cur_pso && cur_pso->fs_writes_ssbo) vk_record_ssbo_readbacks(readback_bufs, &readback_buf_n, cur_fbs);
                     rp_draw_count++;
                 }
             } else if (hdr.op == VMIA_GPU_CMD_END_RENDER_PASS && cb && in_rp && c->cmd_end_rp) {
@@ -7766,8 +7856,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
             }
 #endif
+            int64_t t_sub = g_vk_trace >= 1 ? vk_now_ns() : 0;
             if (cb && c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                 (void)c->queue_wait_idle(c->queue);
+                int64_t t_wait = g_vk_trace >= 1 ? vk_now_ns() : 0;
                 if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
                     fflush(stderr);
@@ -7853,6 +7945,18 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             v = 1ull;
                             memcpy((uint8_t *)b->host_va + off, &v, 8);
                         }
+                    }
+                }
+                if (g_vk_trace >= 1) {
+                    int64_t t_end = vk_now_ns();
+                    if (t_end - t_start >= 15000000LL) {
+                        fprintf(stderr, "[vk-perf] total=%.1fms enc=%.1fms(h2d=%.1fms/%lluKB ios=%.1fms desc=%.1fms/%u) wait=%.1fms rb=%.1fms draws=%u idx=%u rb_rt=%u rb_buf=%u\n",
+                                (double)(t_end - t_start) / 1e6, (double)(t_sub - t_start) / 1e6,
+                                (double)g_vk_perf_h2d_ns / 1e6, (unsigned long long)(g_vk_perf_h2d_bytes >> 10),
+                                (double)g_vk_perf_ios_ns / 1e6,
+                                (double)g_vk_perf_desc_ns / 1e6, g_vk_perf_desc_nw,
+                                (double)(t_wait - t_sub) / 1e6, (double)(t_end - t_wait) / 1e6,
+                                stat_draws, stat_indexed, readback_rt_n, readback_buf_n);
                     }
                 }
             }
