@@ -43,9 +43,11 @@
 //     left into the context's exit (IrWasmContext.exit, as IrExit says it), then the block returns
 //     the exit's kind. A jump to a block of the same module is a tail call (return_call) instead;
 //     any other jump (to a constant elsewhere, or indirect) looks its target up in the context's
-//     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
-//     a block of the same module (its function is within base and the module's count), or leaves:
-//     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
+//     jump cache (IrWasmJump) and goes on in what it finds there, whichever module's block it is:
+//     by a tail call (return_call_indirect) within the module, and into another with
+//     IR_WASM_F_CROSS_TAIL or where the context says that its host can (IR_WASM_CROSS_TAILS: an
+//     image is made once for every host); else (JavaScriptCore on iOS dies on a tail call into
+//     another instance) by a plain call, at most IR_WASM_CROSS_DEPTH_MAX deep, and then it leaves.
 //   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
 //     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
 //     matching the interpreter's alignment limitation.
@@ -57,11 +59,12 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 15,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 24,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
+    IR_WASM_CROSS_TAILS = -1, // IrWasmContext.cross_depth
     IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
 };
 
@@ -108,11 +111,20 @@ typedef struct IrWasmContext {
     uint32_t arena_delta;
     IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
     IrWasmTlb tlb[256];  // 2-way set-associative 4 KiB page TLB (128 sets x 2 ways)
-    uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
-    uint32_t cross_pad;
-    uint64_t pc_delta;    // runtime region_start - compiled region_start (for IR_WASM_F_PIC modules)
+    // How deep in calls of other modules it is, where the host cannot tail-call them; or
+    // IR_WASM_CROSS_TAILS: it can, and a module made without IR_WASM_F_CROSS_TAIL does so too.
+    uint32_t cross_depth;
+    // Set by code that burnt its fuel as it waits for another thread (a loop with PAUSE, or one that
+    // only reads memory): whoever runs it lets the others run first, and clears it.
+    uint32_t spun;
+    // The guest address the block running stands for less the one it was made for (IR_WASM_F_PIC;
+    // other blocks do not read it): given with the block called, and by a jump from its entry.
+    uint64_t pc_delta;
+    // The last target an indirect jump had to search its module for, as the jump cache does not have
+    // it: whoever runs the blocks enters it there (and clears this), so that the next jump finds it.
+    uint64_t unnamed;
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4304, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4312, "the context's layout is the blocks'");
 
 // Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
 static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
@@ -128,9 +140,10 @@ enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 typedef struct IrWasmJump {
     uint64_t pc;
     uint32_t function;
-    uint32_t reserved;
+    uint32_t reserved; // the table's owner's
+    uint64_t pc_delta; // IrWasmContext.pc_delta for the block
 } IrWasmJump;
-_Static_assert(sizeof(IrWasmJump) == 16, "the jump cache's layout is the blocks'");
+_Static_assert(sizeof(IrWasmJump) == 24, "the jump cache's layout is the blocks'");
 
 static inline uint32_t ir_wasm_jump_slot(uint64_t pc, uint32_t mask) {
     return ((uint32_t)pc ^ (uint32_t)(pc >> 13)) & mask;

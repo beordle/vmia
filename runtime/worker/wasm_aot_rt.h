@@ -127,11 +127,18 @@ typedef struct WasmJitDeps {
 
 struct WasmAotGlobalCache;
 
+// Where a process's compiled code of one mode is, whoever made it: the live JIT's blocks
+// (wasm_aot_jumps_install), and those of images made ahead of time as the dispatcher finds them
+// (wasm_aot_jumps_name_ahead). Code of either kind looks its jumps up here (IrWasmContext.jumps) and
+// so goes on in the other without its caller. IrWasmJump.reserved says which kind an entry is
+// (WASM_JUMP_AHEAD) and, of a live one, the generation its module came with (mt_gen).
+enum { WASM_JUMP_AHEAD = INT32_MIN };
 typedef struct WasmAotJumps {
     WasmJitDeps *deps; // only allocated for cross-instance replay
     IrWasmJump *entries;
     uint32_t mask;
     uint32_t count;
+    uint32_t ahead; // of those, images' (WASM_JUMP_AHEAD)
     uint32_t alloc_gen;
     uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
@@ -246,6 +253,9 @@ typedef struct WasmAotGlobalCache {
     uint32_t wasm_flags; // IR_WASM_F_* flags (e.g. IR_WASM_F_CROSS_TAIL on non-WebKit hosts)
     WasmAotLiveCode live;
 } WasmAotGlobalCache;
+
+// The blocks of the live JIT among them.
+static inline uint32_t wasm_aot_jumps_live(const WasmAotJumps *j) { return j->count - j->ahead; }
 
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
     if (!j->entries) return 0;
@@ -415,6 +425,11 @@ void wasm_aot_reading_end(WasmAotReading *r);
 // *deps (unless NULL), at once under the lock. 1 when put in (0: no memory).
 int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count, uint32_t base,
                            const WasmJitDeps *deps);
+// The block of an image made ahead of time that has `pc` is `function`, `pc_delta` from where it was
+// made for: put in unless the table has `pc`. Worker 0's; and what a change of the images or of the
+// mappings they are known by takes out again, all of them, before code runs on (aot_function).
+void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta);
+void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
@@ -444,8 +459,8 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 // Returns 1 if a 64-bit Linux x86-64 syscall is strictly non-blocking (never returns KERNEL_PARK,
 // never alters VMA/page tables, never exits) and safe for in-module zero-exit dispatch (id=0x2000).
 // `rootfs_fd` is nonzero when arg0 is known to refer to a synchronous GUEST_FILE_ROOTFS regular file.
-static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg3,
-                                                  int rootfs_fd) {
+static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                                                  uint64_t arg3, int rootfs_fd) {
     switch (nr) {
     case 0:   // read (regular rootfs file only)
     case 1:   // write (regular rootfs file only)
@@ -541,6 +556,8 @@ static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg1, ui
         return 1;
     case 72:  // fcntl (all non-blocking cmds: exclude F_SETLKW=7 and F_OFD_SETLKW=38)
         return arg1 != 7u && arg1 != 38u;
+    case 158: // arch_prctl (ARCH_SET_GS, ARCH_SET_FS: registers of the thread, reloaded after the call)
+        return arg0 == 0x1001u || arg0 == 0x1002u;
     case 202: // futex (FUTEX_WAKE / FUTEX_WAKE_PRIVATE only)
         return (arg1 & 0x7fu) == 1u;
     default:

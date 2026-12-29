@@ -139,8 +139,4 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
 // cache keys them here, with the cache it took the block from (refactor/37-ir.md, section 7).
 void ir_cache_links(IrInterp *in, const IrCache *cache, uint64_t owner, uint64_t generation, uint64_t mode);
 
-// Borrow already checked read-only IR without lifting, evicting or revalidating
-// code. The caller must finish reading before the next cache mutation.
-const IrBlock *ir_cache_readonly(const IrCache *cache, const IrCacheHost *host, uint64_t pc);
-
 #endif

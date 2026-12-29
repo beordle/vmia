@@ -484,6 +484,13 @@ static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned fi
     }
 }
 
+// How far from where its module was made for block i runs (IrWasmJump.pc_delta): 0 but in compare_apart.
+static uint64_t moved[MAX_BLOCKS];
+static int apart;           // in modules apart (compare_apart),
+static uint32_t apart_depth; // begun this deep in calls of one from another
+static int apart_tails;      // every one of them goes into another by a tail call: none leaves while there is fuel
+static unsigned left_early;
+
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
@@ -493,16 +500,27 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
-    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ir_wasm_jump_empty(i), jumps[i].function = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        IrWasmJump *j = &jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)];
-        j->pc = blocks[i]->pc;
-        j->function = table_base + i;
-    }
+    context->pc_delta = moved[first];
+    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    for (unsigned i = 0; i < count; ++i)
+        jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)] =
+            (IrWasmJump){.pc = blocks[i]->pc, .function = table_base + i, .pc_delta = moved[i]};
     IrWasmBlockFn fn = (IrWasmBlockFn)(uintptr_t)(table_base + first);
+    context->cross_depth = apart ? apart_depth : 0;
     uint32_t kind = fn(context, fuel);
     uint64_t pc;
     memcpy(&pc, state + blocks[0]->guest->pc_offset, 8);
+    // Modules that call one another do so only so deep (IR_WASM_CROSS_DEPTH_MAX), then leave with
+    // for a block that is there: the engine goes on with it, or finds it has no fuel.
+    for (int left = 1; apart && kind == IR_EXIT_JUMP && left;) {
+        const IrWasmJump *j = &jumps[ir_wasm_jump_slot(pc, JUMP_SLOTS - 1)];
+        if (j->pc != pc) break;
+        left = context->fuel != 0;
+        left_early += left && apart_tails;
+        context->cross_depth = 0, context->pc_delta = j->pc_delta;
+        kind = ((IrWasmBlockFn)(uintptr_t)j->function)(context, (int)context->fuel);
+        memcpy(&pc, state + blocks[0]->guest->pc_offset, 8);
+    }
     ir_wasm_exit(context, pc, &out->exit);
     out->blocks = 0;
     out->fuel = context->fuel;
@@ -526,30 +544,14 @@ static const char *exit_differs(const IrExit *a, const IrExit *b) {
     }
 }
 
+static unsigned stats_apart;
 static unsigned stats_exits[4], stats_blocks, stats_ops, stats_refused, stats_cases, stats_chained;
 
-// Runs one module both ways from `state0` and the window as it is in window_a; 0 when they agree.
-// `interp_blocks` is the unoptimized oracle; `wasm_blocks` may have been optimized block by block.
-static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
-                      const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp,
-                      unsigned first, int fuel, uint32_t flags, IrWasmPaths *paths) {
-    unsigned char *module = NULL;
-    size_t size = 0;
-    const char *why = NULL;
-    if (ir_wasm_module_paths(wasm_blocks, count, flags, paths, &module, &size, &why)) {
-        ++stats_refused;
-        if (getenv("IR_WASM_DIFF_VERBOSE")) fprintf(stderr, "refused: %s\n", why);
-        return 0;
-    }
-    if (instantiate(module, (uint32_t)size, table_base, count)) {
-        fprintf(stderr, "the module does not compile (%zu bytes)\n", size);
-        for (unsigned i = 0; i < count; ++i) ir_print(wasm_blocks[i], stderr);
-        FILE *f = fopen("/out/bad.wasm", "wb");
-        if (f) fwrite(module, 1, size, f), fclose(f);
-        free(module);
-        return 1;
-    }
-    free(module);
+// Runs what is in the table both ways from `state0` and the window as it is in window_a; 0 when they
+// agree. `interp_blocks` is the unoptimized oracle; `wasm_blocks` may have been optimized block by block.
+static int compare_run(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
+                       const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp,
+                       unsigned first, int fuel) {
     static unsigned char state_a[4096] __attribute__((aligned(16))), state_b[4096] __attribute__((aligned(16)));
     memcpy(state_a, state0, state_size);
     memcpy(state_b, state0, state_size);
@@ -616,6 +618,82 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
     }
     for (unsigned i = 0; i < count; ++i) ir_print(wasm_blocks[i], stderr);
     return 1;
+}
+
+// One module of all the blocks.
+static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
+                      const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp,
+                      unsigned first, int fuel, uint32_t flags, IrWasmPaths *paths) {
+    unsigned char *module = NULL;
+    size_t size = 0;
+    const char *why = NULL;
+    if (ir_wasm_module_paths(wasm_blocks, count, flags, paths, &module, &size, &why)) {
+        ++stats_refused;
+        if (getenv("IR_WASM_DIFF_VERBOSE")) fprintf(stderr, "refused: %s\n", why);
+        return 0;
+    }
+    if (instantiate(module, (uint32_t)size, table_base, count)) {
+        fprintf(stderr, "the module does not compile (%zu bytes)\n", size);
+        for (unsigned i = 0; i < count; ++i) ir_print(wasm_blocks[i], stderr);
+        FILE *f = fopen("/out/bad.wasm", "wb");
+        if (f) fwrite(module, 1, size, f), fclose(f);
+        free(module);
+        return 1;
+    }
+    free(module);
+    return compare_run(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel);
+}
+
+// The addresses `b` holds of its own, `by` further on (IR_WASM_F_PIC's contract: the constants that
+// are addresses are marked IR_CONST_PC).
+static void move_block(IrBlock *b, uint64_t by) {
+    b->pc += by, b->term.pc += by, b->term.pc_false += by;
+    if (b->term.ic_target) b->term.ic_target += by;
+    for (uint32_t i = 0; i < b->nranges; ++i) b->ranges[i].pc += by;
+    for (uint32_t i = 0; i < b->ninsns; ++i) b->insn_pc[i] += by;
+    for (uint32_t i = 0; i < b->nops; ++i)
+        if (ir_is_const_pc(&b->ops[i]) || (b->ops[i].op == IR_EXIT_IF && b->ops[i].aux == IR_TRAP_NONE)) b->ops[i].imm += by;
+}
+
+// The blocks in modules of one to three, half of them position-independent and made for another
+// address: a jump from one to the next goes into another module, with the address the next one runs
+// at, by a tail call or, no deeper than IR_WASM_CROSS_DEPTH_MAX, by a plain one. Modules made apart
+// may have the same addresses of their own (two libraries' code both begin at 0x1000), as these do
+// at times.
+static int compare_apart(const IrBlock *const *interp_blocks, IrBlock *const *wasm_blocks, unsigned count,
+                         const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp,
+                         unsigned first) {
+    int refused = 0, differs = 0, tail_only = rn(2), same = rn(3) == 0, tails = 1;
+    for (unsigned at = 0, n; at < count && !refused && !differs; at += n) {
+        n = 1 + rn(3);
+        if (n > count - at) n = count - at;
+        uint64_t by = same ? wasm_blocks[0]->pc + 0x1000 - wasm_blocks[at]->pc : rn(2) ? (uint64_t)(1 + rn(200)) << 12 : 0;
+        uint32_t flags = (by ? IR_WASM_F_PIC | (rn(2) ? IR_WASM_F_AGGRESSIVE : 0) : rn(2) ? IR_WASM_F_DETACHED : 0) |
+                         (tail_only || rn(2) ? IR_WASM_F_CROSS_TAIL : 0);
+        tails &= !(flags & IR_WASM_F_DETACHED) || (flags & IR_WASM_F_CROSS_TAIL);
+        unsigned char *module = NULL;
+        size_t size = 0;
+        const char *why = NULL;
+        for (unsigned i = at; i < at + n; ++i) moved[i] = -by, move_block(wasm_blocks[i], by);
+        refused = ir_wasm_module_flags((const IrBlock *const *)wasm_blocks + at, n, flags, &module, &size, &why);
+        for (unsigned i = at; i < at + n; ++i) move_block(wasm_blocks[i], -by);
+        if (!refused) differs = instantiate(module, (uint32_t)size, table_base + at, n);
+        if (differs) fprintf(stderr, "a module of %u blocks does not compile (%zu bytes, flags %#x)\n", n, size, flags);
+        free(module);
+    }
+    if (refused) ++stats_refused;
+    else if (!differs) {
+        apart = 1, apart_depth = rn(3) ? rn(2) ? (uint32_t)IR_WASM_CROSS_TAILS : rn(IR_WASM_CROSS_DEPTH_MAX + 1) : 0;
+        apart_tails = tails && apart_depth == (uint32_t)IR_WASM_CROSS_TAILS;
+        left_early = 0;
+        differs = compare_run(interp_blocks, (const IrBlock *const *)wasm_blocks, count, state0, state_size, compared,
+                              interp, first, (int)(1 + rn(4 * IR_WASM_CROSS_DEPTH_MAX)));
+        apart = apart_tails = 0;
+        if (left_early) fprintf(stderr, "modules that can tail-call each other left %u times with fuel\n", left_early), differs = 1;
+        ++stats_apart;
+    }
+    memset(moved, 0, sizeof moved);
+    return differs;
 }
 
 static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
@@ -1421,6 +1499,9 @@ static int run_cfg_cases(unsigned count) {
         for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
         random_window();
         if (compare_pair(orig_list, opt_list, n, state, STATE, STATE, &interp)) return 1;
+        IrBlock *each[MAX_BLOCKS];
+        for (unsigned i = 0; i < n; ++i) each[i] = &opt[i];
+        if (compare_apart(orig_list, each, n, state, STATE, STATE, &interp, rn(n))) return 1;
     }
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&orig[i]), ir_block_destroy(&opt[i]);
     ir_interp_destroy(&interp);
@@ -1458,6 +1539,9 @@ static int run_ir_cases(unsigned count) {
         for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
         random_window();
         if (compare(list, n, state, STATE, STATE, &interp)) return 1;
+        IrBlock *each[MAX_BLOCKS];
+        for (unsigned i = 0; i < n; ++i) each[i] = &blocks[i];
+        if (compare_apart(list, each, n, state, STATE, STATE, &interp, rn(n))) return 1;
     }
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
     ir_interp_destroy(&interp);
@@ -1913,9 +1997,9 @@ int main(int argc, char **argv) {
                : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL, 0)
                : !strcmp(argv[1], "x87") ? run_x86_cases(count, NULL, 1)
                                          : run_x86_cases(count, argv[4], 0);
-    printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
+    printf("ir_wasm_diff %s seed %s: %u cases (%u in modules apart), %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",
-           argv[1], argv[2], stats_cases, stats_blocks, stats_chained, stats_ops, stats_exits[0], stats_exits[1],
+           argv[1], argv[2], stats_cases, stats_apart, stats_blocks, stats_chained, stats_ops, stats_exits[0], stats_exits[1],
            stats_exits[2], stats_exits[3], stats_refused);
     return failed;
 }

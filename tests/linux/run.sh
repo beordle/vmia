@@ -153,6 +153,8 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # string instructions and XLAT with FS/GS (the engine's). Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/seg_addr32.c" -o "$out/seg_addr32"
+# FS and GS bases set by arch_prctl and read in the next instruction, in hot code.
+"$zig" cc -target x86_64-linux-musl -O2 -static "$here/seg_bases.c" -o "$out/seg_bases"
 # Read-write-execute code above the worker's arena (MM_ARENA_END), as Wine maps a Windows program's
 # image, calling into its next page: the hybrid engine runs no page natively there
 # (refactor/44-hybrid-native.md). Self-checking; the native kernel is its oracle.
@@ -1412,6 +1414,10 @@ expect "shadow-sud" 0 $run --root / "$out/sud"
 expect_line "shadow-sud" stdout "sud ok"
 # 0x67 with FS/GS: native first (the oracle), then under the worker, in each window variant (the
 # segment page is at 0x6d1f6b0000: a linear window of 1 TiB holds it) and on the IR's interpreter.
+expect seg_bases-native 0 "$out/seg_bases"
+expect_line seg_bases-native stdout "seg_bases ok"
+expect "shadow-seg_bases" 0 $run --root / "$out/seg_bases"
+expect_line "shadow-seg_bases" stdout "seg_bases ok"
 expect seg_addr32-native 0 "$out/seg_addr32"
 expect_line seg_addr32-native stdout "seg_addr32 ok"
 expect "shadow-seg_addr32" 0 $run --root / "$out/seg_addr32"

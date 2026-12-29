@@ -350,7 +350,6 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     Esp32Thread *t = (Esp32Thread *)thread;
     Esp32Process *self = t->process;
     kernel_current = &t->task;
-    int64_t began = kernel_clock_monotonic_ns();
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
@@ -384,7 +383,6 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         }
         if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
     }
-    if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
 }

@@ -369,7 +369,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
     t->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps.entries;
     t->aot_ctx.jump_mask = self->jumps.mask;
     t->aot_ctx.fuel = fuel;
-    t->aot_ctx.cross_depth = 0;
+    t->aot_ctx.cross_depth = worker.gcache.wasm_flags & IR_WASM_F_CROSS_TAIL ? (uint32_t)IR_WASM_CROSS_TAILS : 0;
     ++worker.aot_calls;
     aot_running = self;
     aot_running_thread = t;
@@ -563,7 +563,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     WasmA64Thread *t = (WasmA64Thread *)thread;
     WasmA64Process *self = t->process;
     kernel_current = &t->task;
-    int64_t began = kernel_clock_monotonic_ns();
     int end = -1;
     if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
@@ -666,7 +665,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         }
         if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
     }
-    if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
 }

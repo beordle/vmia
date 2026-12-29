@@ -442,6 +442,9 @@ mkdir -p "$out/shared"
 # IrInterpLink; refactor/37-ir.md, section 7), with the whole slice chained (aot=off) and as it is
 # by default.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/chain_owner.c" -o "$out/shared/chain_owner"
+# FS and GS bases set by arch_prctl and read in the next instruction, in hot code: the generated
+# code makes the call without leaving (arch/ir/wasm.c, emit_fast_syscall).
+"$zig" cc -target x86_64-linux-musl -O2 -static "$repo/tests/linux/seg_bases.c" -o "$out/shared/seg_bases"
 # RLIMIT_NOFILE kept through fork, vfork and posix_spawn, and set by prlimit on another process, or
 # on a thread of one (tests/linux/nofile_inherit.c; refactor/03-files.md, "描述符表有多大"): the
 # processes of the module are scheduled M:1, with no transfer blocks between them. `alone`: the
@@ -477,6 +480,12 @@ if bounded "$native_limit" 'native chain_owner' "$out/shared/chain_owner" >"$out
     check 'links between blocks, other code at one address' 0 "$out/want" /dev/null -- run shared /chain_owner
 else
     printf '%s\n' 'wasm: links between blocks: does not run natively here, skipped'
+fi
+if bounded "$native_limit" 'native seg_bases' "$out/shared/seg_bases" >"$out/want" 2>&1; then
+    check 'FS and GS bases in hot code' 0 "$out/want" /dev/null -- run shared /seg_bases
+    check 'FS and GS bases (aot=off)' 0 "$out/want" /dev/null -- run --debug aot=off shared /seg_bases
+else
+    printf '%s\n' 'wasm: FS and GS bases: does not run natively here, skipped'
 fi
 
 # A directory made in the record of removed tmpfs nodes and used by its handle, in the in-memory

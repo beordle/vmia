@@ -99,6 +99,10 @@ static const unsigned char probe_code_32[] = {
     0xcb, 0xcf,                         // retf; iret
     0xcd, 0x80,                         // int 0x80
     0xc9, 0xc2, 0x04, 0x00,             // leave; ret 4
+    0xd9, 0x06, 0xdc, 0x4e, 0x08,       // fld dword [esi]; fmul qword [esi + 8]
+    0xde, 0xc1, 0xd9, 0xfa,             // faddp; fsqrt
+    0xdf, 0xf1, 0xdb, 0x5e, 0x04,       // fcomip st1; fistp dword [esi + 4]
+    0xd9, 0x2e, 0xdd, 0x1e,             // fldcw [esi]; fstp qword [esi]
 };
 #define PROBE_PC UINT64_C(0x400000)
 

@@ -2846,7 +2846,12 @@ export class Vmia {
   }
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
-  #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+  #viewed = null;
+  #view() {
+    const {buffer} = this.#memory ?? this.#exports.memory; // another when the memory has grown
+    if (this.#viewed?.buffer !== buffer) this.#viewed = new DataView(buffer);
+    return this.#viewed;
+  }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
   // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
@@ -4927,7 +4932,17 @@ export class Vmia {
       // only uses as clocks that move forward (host/wasm/host_sync.c).
       clock_time_get(id, precision, out) {
         if (id > 3) return EINVAL;
-        vmia.#view().setBigUint64(out >>> 0, id === 0 ? realtimeNs() : monotonicNs(), true);
+        // Read several times in every slice of a thread: no BigInt is made for it. A double holds the
+        // monotonic clock to the nanosecond; the realtime clock's milliseconds and the rest are apart.
+        const view = vmia.#view(), now = performance.now();
+        let ms = 0, ns = Math.round(now * 1e6);
+        if (id === 0) {
+          const real = performance.timeOrigin + now;
+          ms = Math.floor(real), ns = Math.round((real - ms) * 1e6);
+        }
+        if (ms) return view.setBigUint64(out >>> 0, BigInt(ms) * 1000000n + BigInt(ns), true), ESUCCESS;
+        view.setUint32(out >>> 0, ns >>> 0, true);
+        view.setUint32((out >>> 0) + 4, Math.floor(ns / 0x100000000), true);
         return ESUCCESS;
       },
       random_get(at, length) {

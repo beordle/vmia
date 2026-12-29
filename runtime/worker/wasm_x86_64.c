@@ -132,7 +132,7 @@
 #endif
 
 enum {
-    SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
+    SLICE_BLOCKS = 16384,  // the most blocks of guest code a thread runs in one slice
     // A native wasm guest is not preempted: it yields at its first system call once it has run this
     // long in a slice (vmia_native_wasm_syscall), or at sched_yield (54-native-wasm-guest.md, 2.6).
     NATIVE_WASM_SLICE_NS = 10 * 1000 * 1000,
@@ -192,7 +192,6 @@ typedef struct WasmThread {
     uint64_t clear_child_tid;
     IrWasmContext aot_ctx;
     uint64_t aot_ctx_gen;
-    uint32_t aot_jumps_gen;
     int aot_ctx_valid;
     int quiescing; // its fork keeps the process's other threads out of guest code (fork_quiesce)
     NativeWasmSignal native_wasm_sigs[32];
@@ -224,6 +223,7 @@ typedef struct {
 // The modes x86-64 runs user code in (X86CpuState.compat): 64-bit code, which a cross guest's code
 // goes with, and 32-bit code (CS 0x23).
 enum { CODE_64, CODE_32, CODE_MODES };
+enum { MAP_HINT_SLOTS = 256 }; // WasmProcess.aot_map_hint
 
 // What there is translated of a process's code in one mode. A translation is known by its address and
 // its mode: the same bytes are other instructions in the other mode, and Wine's 32-bit programs
@@ -261,6 +261,9 @@ struct WasmProcess {
     // known by their content, and where the blocks of the image are in the table (the jump cache).
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
+    // Which of them mapping_at found last for the addresses of a slot: looked at first, and no more
+    // than a hint, so that who changes the list need not know of it.
+    uint32_t aot_map_hint[MAP_HINT_SLOTS];
     uint64_t aot_chunk_miss[64]; // negative cache of unmatched 64 KiB lazy chunks (pc & ~0xffffULL)
     uint8_t has_ifunc_resolvers;
     WasmCode code[CODE_MODES]; // by the mode its threads run in (code_of)
@@ -450,6 +453,7 @@ typedef struct AotMapping {
     struct {
         uint32_t image, region;
     } found[AOT_MAPPING_IMAGES];
+    size_t profiled; // which of aot.regions it was last (mapping_profile): a hint
     // Per-64 KiB chunk lazy verification state (lazy_chunks == 1): avoids faulting/hashing cold pages.
     uint8_t lazy_chunks;
     uint32_t chunk_count;
@@ -1049,7 +1053,7 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
         rootfs_fd = (res && res->kind == GUEST_FILE_ROOTFS);
     }
 #endif
-    if (!wasm_aot_fast_syscall_ok_x86_64(nr, t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], rootfs_fd)) return 0;
+    if (!wasm_aot_fast_syscall_ok_x86_64(nr, t->s.gpr[7], t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], rootfs_fd)) return 0;
     GuestSyscall call = {
         .number = nr,
         .args = {t->s.gpr[7], t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], t->s.gpr[8], t->s.gpr[9]},
@@ -1223,6 +1227,15 @@ static AotProfileRegion *profile_region(const ShadowShareRegionKey *key) {
     for (size_t r = 0; r < aot.region_count; ++r)
         if (!memcmp(&aot.regions[r].key, key, sizeof(*key))) return &aot.regions[r];
     return NULL;
+}
+
+// The same of a mapping, which remembers where it was.
+static AotProfileRegion *mapping_profile(AotMapping *m) {
+    if (m->profiled < aot.region_count && !memcmp(&aot.regions[m->profiled].key, &m->key, sizeof(m->key)))
+        return &aot.regions[m->profiled];
+    AotProfileRegion *region = profile_region(&m->key);
+    if (region) m->profiled = (size_t)(region - aot.regions);
+    return region;
 }
 
 static const AotProfileRegion *profile_region_by_content(const ShadowShareRegionKey *key) {
@@ -1505,7 +1518,7 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
     aot_mt_unlock();
 }
 
-// No entry of an image in the table, one step for aot_function's reading without the lock.
+// No entry of an image in the tables, one step for aot_function's reading without the lock.
 static void code_forget_jumps(WasmCode *code) {
 #ifdef __wasm_atomics__
     atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
@@ -1515,6 +1528,7 @@ static void code_forget_jumps(WasmCode *code) {
 #ifdef __wasm_atomics__
     atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
 #endif
+    wasm_aot_jumps_forget_ahead(&code->live_jumps);
 }
 
 static void code_changed(void *context, uint64_t start, uint64_t size) {
@@ -1586,12 +1600,14 @@ static AotMapping *mapping_in_mode(WasmProcess *self, const AotMapping *known, u
 // The mapping at `pc`, with the images that have its region as they are now.
 static AotMapping *mapping_at(WasmProcess *self, uint64_t pc, int compat) {
     uint64_t want = compat ? 1 : 0;
-    AotMapping *m = NULL;
+    uint32_t *hint = &self->aot_map_hint[(pc >> 16 ^ pc >> 24 ^ want) % MAP_HINT_SLOTS];
+    AotMapping *m = *hint < self->aot_map_count ? &self->aot_maps[*hint] : NULL;
+    if (m && (pc < m->key.start || pc >= m->key.end || m->key.identity[5] != want)) m = NULL;
     const AotMapping *other = NULL;
     for (size_t i = 0; i < self->aot_map_count && !m; ++i) {
         AotMapping *at = &self->aot_maps[i];
         if (pc < at->key.start || pc >= at->key.end) continue;
-        if (at->key.identity[5] == want) m = at;
+        if (at->key.identity[5] == want) m = at, *hint = (uint32_t)i;
         else if (!at->lazy_chunks) other = at; // of which only some chunks are known yet
     }
     if (!m && other) m = mapping_in_mode(self, other, want);
@@ -1848,7 +1864,7 @@ static void record_resolved_ifunc(WasmProcess *self, uint64_t target_pc, uint8_t
         if (tm->intrinsics[i].off == off) { exists = 1; break; }
     if (!exists && tm->intrinsic_count < 32)
         tm->intrinsics[tm->intrinsic_count++] = (AotIntrinsic){.off = off, .native_fn = tag};
-    AotProfileRegion *reg = profile_region(&tm->key);
+    AotProfileRegion *reg = mapping_profile(tm);
     if (reg) {
         int rexists = 0;
         for (unsigned i = 0; i < reg->intrinsic_count; ++i)
@@ -1868,7 +1884,7 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
         if (image_entry(m, pc, k, &im)) return;
     }
     uint32_t offset = (uint32_t)(pc - m->key.start);
-    AotProfileRegion *region = profile_region(&m->key);
+    AotProfileRegion *region = mapping_profile(m);
     if (!region && !(region = profile_region_add(&m->key))) return;
     if (!region->source) region->source = m->source, region->source_size = m->source_size;
     region->owner_serial = self->serial;
@@ -1912,7 +1928,7 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
 static void profile_ic(WasmProcess *self, uint64_t site_pc, uint64_t target_pc, int compat) {
     AotMapping *m = mapping_at(self, site_pc, compat);
     if (!m || target_pc < m->key.start || target_pc >= m->key.end) return;
-    AotProfileRegion *region = profile_region(&m->key);
+    AotProfileRegion *region = mapping_profile(m);
     if (!region) return;
     uint32_t site_off = (uint32_t)(site_pc - m->key.start);
     uint32_t target_off = (uint32_t)(target_pc - m->key.start);
@@ -2893,74 +2909,80 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
     t->aot_ctx.state = (uint32_t)(uintptr_t)state;
     t->aot_ctx.jumps = (uint32_t)(uintptr_t)jumps;
     t->aot_ctx.jump_mask = mask;
-    t->aot_ctx.cross_depth = 0;
+    t->aot_ctx.cross_depth = worker.live_gcache.wasm_flags & IR_WASM_F_CROSS_TAIL ? (uint32_t)IR_WASM_CROSS_TAILS : 0;
 }
 
-// Run compiled code at t->s.rip (`function`) with the given scheduling budget.
-// Return the X86ExitKind or AOT_INTERPRET and store the fuel used in *ran.
+// Where the thread's compiled code looks up its jumps (IrWasmContext.jumps), once the image's block
+// at `pc` is `function`: on worker 0 the process's one table, which then has the block, so that the
+// live JIT's code goes on in the image's and the image's in the live JIT's. A helper worker's image
+// code has the images' alone: what the live JIT made is not in every worker's table at once.
+static void aot_jump_table(WasmThread *t, WasmCode *code, uint64_t pc, uint32_t function, uint64_t pc_delta) {
+    const IrWasmJump *entries = code->jumps;
+    uint32_t mask = code->jump_slots - 1;
+    if (tls_worker_id == 0) {
+        wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, pc_delta);
+        if (code->live_jumps.entries) entries = code->live_jumps.entries, mask = code->live_jumps.mask;
+    }
+    t->aot_ctx.jumps = (uint32_t)(uintptr_t)entries;
+    t->aot_ctx.jump_mask = mask;
+    t->aot_ctx.pc_delta = pc_delta;
+}
+
+// The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed).
+static void aot_name_jump(WasmProcess *self, WasmCode *code, IrWasmContext *context) {
+    uint64_t pc = context->unnamed, delta = 0;
+    context->unnamed = 0;
+    uint32_t function = aot_function(self, pc, code == &self->code[1], &delta); // a helper worker's table has it by this
+    if (function && tls_worker_id == 0) wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, delta);
+}
+
+// Runs the image's block at t->s.rip (`function`), and what it goes on in, for at most `fuel` blocks
+// (*ran: how many). The X86ExitKind, or AOT_INTERPRET.
 static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel, int *ran) {
     WasmProcess *self = t->process;
     WasmCode *code = thread_code(t);
+    uint64_t entry_pc = t->s.rip;
     prepare_context(t, &t->s, code->jumps, code->jump_slots - 1);
-    t->aot_ctx.pc_delta = pc_delta;
-    t->aot_jumps_gen = code->jumps_alloc_gen;
-    *ran = 0;
+    aot_jump_table(t, code, entry_pc, function, pc_delta);
     aot_running = self;
     aot_running_thread = t;
     if (tls_worker_id == 0) aot.last_process = self;
-    for (;;) {
-        if (aot.stats && tls_worker_id == 0) ++aot.calls;
-        uint64_t entry_pc = t->s.rip;
-        t->aot_ctx.fuel = 0;
+    if (aot.stats && tls_worker_id == 0) ++aot.calls;
+    t->aot_ctx.fuel = 0;
 #ifdef __wasm_atomics__
-        // Hold shared KSYS_LOCK_MM_READ across each bounded AOT burst so concurrent munmap/mprotect
-        // (KSYS_LOCK_MM_WRITE) on sibling workers cannot free guest chunks while AOT reads them.
-        // Multiple workers still execute AOT in full parallel under the shared read lock.
-        int burst = fuel > 16384 ? 16384 : fuel;
-        SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-        if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self))
-            prepare_context(t, &t->s, code->jumps, code->jump_slots - 1);
-        aot_call_import(function, &t->aot_ctx, burst);
-        space_mm_unlock(&t->task, mm_g);
-        int used = burst - t->aot_ctx.fuel;
-        *ran += used;
-        atomic_fetch_add_explicit(&aot.blocks, (uint64_t)used, memory_order_relaxed);
-        fuel -= used;
-#else
-        aot_call_import(function, &t->aot_ctx, fuel);
-        int used = fuel - t->aot_ctx.fuel;
-        *ran += used;
-        atomic_fetch_add_explicit(&aot.blocks, (uint64_t)used, memory_order_relaxed);
-        fuel = t->aot_ctx.fuel;
-#endif
-        if (t->aot_ctx.exit.kind != IR_EXIT_JUMP || tls_lazy_pending) break;
-        if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
-        if (fuel <= 0) {
-            if (tls_worker_id == 0) aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 1);
-            break;
-        }
-        function = aot_function(self, t->s.rip, t->s.compat != 0, &t->aot_ctx.pc_delta);
-        if (!function) {
-            aot_running = NULL;
-            aot_running_thread = NULL;
-            return AOT_INTERPRET;
-        }
-        if (code != thread_code(t) || t->aot_jumps_gen != code->jumps_alloc_gen) { // another mode, or grown
-            code = thread_code(t);
-            t->aot_ctx.jumps = (uint32_t)(uintptr_t)code->jumps;
-            t->aot_ctx.jump_mask = code->jump_slots - 1;
-            t->aot_jumps_gen = code->jumps_alloc_gen;
-        }
-        if (tls_worker_id == 0) {
-            ++aot.cross_jumps;
-            aot_seed_record(t->process->serial, entry_pc, t->s.compat != 0, 2);
-            aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 2);
-        }
+    // Hold shared KSYS_LOCK_MM_READ across each bounded AOT burst so concurrent munmap/mprotect
+    // (KSYS_LOCK_MM_WRITE) on sibling workers cannot free guest chunks while AOT reads them.
+    // Multiple workers still execute AOT in full parallel under the shared read lock.
+    if (fuel > 16384) fuel = 16384;
+    SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self)) {
+        prepare_context(t, &t->s, code->jumps, code->jump_slots - 1);
+        aot_jump_table(t, code, entry_pc, function, pc_delta);
     }
+    aot_call_import(function, &t->aot_ctx, fuel);
+    space_mm_unlock(&t->task, mm_g);
+#else
+    aot_call_import(function, &t->aot_ctx, fuel);
+#endif
     aot_running = NULL;
     aot_running_thread = NULL;
+    if (t->aot_ctx.unnamed) aot_name_jump(self, code, &t->aot_ctx);
+    *ran = fuel - t->aot_ctx.fuel;
+    atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
+    if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
     IrExit exit;
     ir_wasm_exit(&t->aot_ctx, t->s.rip, &exit);
+    if (exit.kind == IR_EXIT_JUMP) {
+        if (tls_worker_id == 0) {
+            int out_of_fuel = t->aot_ctx.fuel <= 0;
+            if (!out_of_fuel) {
+                ++aot.cross_jumps;
+                aot_seed_record(self->serial, entry_pc, t->s.compat != 0, 2);
+            }
+            aot_seed_record(self->serial, t->s.rip, t->s.compat != 0, out_of_fuel ? 1 : 2);
+        }
+        return X86_EXIT_MISS;
+    }
     if (aot_leaves_to_interpreter(t, &exit)) return AOT_INTERPRET;
     return x86_cpu_exit(&t->s, &exit);
 }
@@ -3824,7 +3846,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
         wasm_aot_jumps_lookup(&code->live_jumps, cur_pc) != 0) {
         uint32_t cstride = code->live_aot.cross_stride ? code->live_aot.cross_stride : WASM_AOT_CROSS_TRIGGER;
         if (++code->live_aot.cross_exits >= cstride &&
-            code->live_jumps.count <= WASM_AOT_SUPER_MAX_BLOCKS) {
+            wasm_aot_jumps_live(&code->live_jumps) <= WASM_AOT_SUPER_MAX_BLOCKS) {
             WasmAotLiftOps ops = a64 ? cross_live_lift_ops(process_cross(self)) : x86_live_lift_ops[mode];
             wasm_aot_live_consolidate(&code->live_jumps, &code->live_aot, &worker.live_gcache, self, &ops, &aot.loaded);
         }
@@ -3945,7 +3967,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         kernel_current = NULL;
         return KERNEL_SLICE_YIELD;
     }
-    int64_t began = kernel_clock_monotonic_ns();
     t->io_seq_seen = atomic_load_explicit(&worker.io_seq, memory_order_acquire);
     if (t->io_parked) {
         t->io_parked = 0;
@@ -4049,6 +4070,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 break;
             }
+        }
+        if (t->aot_ctx.spun) {
+            t->aot_ctx.spun = 0;
+            kernel_sched_give_up(&t->sched);
         }
         if (kind == AOT_INTERPRET) {
             compat = a64 ? 0 : (t->s.compat != 0);
@@ -4246,7 +4271,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
     }
     if (end < 0 && tls_lazy_pending) end = park_on_async_io(t);
-    if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
 }
