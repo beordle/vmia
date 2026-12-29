@@ -460,11 +460,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                System.currentTimeMillis() < deadline) {
                             Thread.sleep(100);
                         }
-                        Thread.sleep(5500);
+                        Thread.sleep(4500);
                         // Gentle right-peek and snap-back in the lower area above the dock so
                         // SpringBoard + backboardd render the full Home Screen Page 1 automatically.
-                        for (int attempt = 0; attempt < 2; attempt++) {
-                            if (!running || vmiaProcess != restoreProc || frameCount > 1) return;
+                        // Retry up to 4 times until at least 4 frames are presented (skipping any
+                        // single-frame transitional placeholder).
+                        for (int attempt = 0; attempt < 4; attempt++) {
+                            if (!running || vmiaProcess != restoreProc || frameCount >= 4) return;
                             int[] xs = new int[] {12000, 15000, 18500, 21000, 17500, 14000, 12000};
                             for (int x : xs) {
                                 enqueuePointer(x, 24000, 1);

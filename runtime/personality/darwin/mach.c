@@ -3919,7 +3919,10 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinPort *port = darwin_port(state, name);
     if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_SET)) return MACH_RECEIVE_INVALID_NAME;
-    if (port->sets) return MACH_RECEIVE_IN_SET;
+    // Modern XNU allows receiving directly from a member port even while it belongs to a
+    // port set (MACH_RCV_IN_SET is no longer returned). QuartzCore's CA::Render::Server
+    // relies on this after MACH_RCV_TOO_LARGE | MACH_RCV_LARGE_IDENTITY hands back the
+    // member port name and it immediately retries mach_msg directly on that member port.
     uint32_t size = 0;
     int64_t deadline = -1;
     if (options & MACH_RECEIVE_TIMEOUT) deadline = kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000;
@@ -3937,9 +3940,9 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     DarwinMachWait wait = {.next = port->receivers, .blocker = recv_blocker};
     port->receivers = &wait;
     Instance *instance = task->process->instance;
-    // Only the first waiter on a single exported receive right can take
-    // over the relay's poll. Other threads and port sets keep using it.
-    int try_direct = !wait.next && port->kind == DARWIN_PORT_RECEIVE && state->channels &&
+    // Only the first waiter on a single exported receive right (not in a port set) can
+    // take over the relay's poll. Other threads and port sets keep using it.
+    int try_direct = !wait.next && port->kind == DARWIN_PORT_RECEIVE && !port->sets && state->channels &&
                      port->channel_owner == task->process->pid && instance && instance->wake &&
                      instance->wake->pid == task->process->pid;
     int result;
