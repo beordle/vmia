@@ -39,16 +39,6 @@ static int flag_put(const IrGuest *g, const IrOp *o) {
            o->imm + ir_type_bytes((IrType)o->sty) <= (uint64_t)g->flags_offset + g->flags_size;
 }
 
-static int64_t block_at(const IrBlock *const *blocks, const uint32_t *order, size_t count, uint64_t pc) {
-    size_t low = 0, high = count;
-    while (low < high) {
-        size_t middle = low + (high - low) / 2;
-        if (blocks[order[middle]]->pc < pc) low = middle + 1;
-        else high = middle;
-    }
-    return low < count && blocks[order[low]]->pc == pc ? (int64_t)order[low] : -1;
-}
-
 // ---- What a block does with the flags it is entered with ---------------------------------------
 
 enum { ENTRY_READ, ENTRY_PASSED, ENTRY_SET };
@@ -242,6 +232,7 @@ static void mark_only(const IrBlock *b, uint8_t *mark, const IrFlagsBlock *flags
     uint8_t needed[BLOCK_OPS] = {0};
     if (b->term.cond != IR_NONE) needed[b->term.cond] = 1;
     if (b->term.target != IR_NONE) needed[b->term.target] = 1;
+    assert(flags->leaves <= IR_FLAGS_LEAVES);
     for (uint32_t k = 0; k < flags->leaves; ++k) needed[flags->leaf[k]] = 1;
     for (uint32_t i = b->nops; i-- > 0;) {
         const IrOp *o = &b->ops[i];
@@ -264,6 +255,7 @@ static int same_recipe(const IrBlock *x, const IrFlagsBlock *fx, const IrBlock *
     IrValue other[RECIPE_OPS + 64];
     uint32_t n = 0, j = 0;
     assert(fx->mark && fy->mark); // both have a recipe
+    assert(fx->leaves <= IR_FLAGS_LEAVES && fx->held <= IR_FLAGS_HELD);
     if (fx->leaves != fy->leaves || fx->held != fy->held) return 0;
     for (uint32_t k = 0; k < fx->held; ++k)
         if (fx->held_at[k] != fy->held_at[k] || x->ops[fx->held_value[k]].ty != y->ops[fy->held_value[k]].ty) return 0;
@@ -300,6 +292,7 @@ static int same_recipe(const IrBlock *x, const IrFlagsBlock *fx, const IrBlock *
 // ---- The module ------------------------------------------------------------------------------------
 
 int ir_flags_plan(IrFlagsPlan *plan, const IrBlock *const *blocks, const uint32_t *order, size_t count) {
+    assert(count);
     memset(plan, 0, sizeof *plan);
     const IrGuest *g = blocks[0]->guest;
     size_t ops = 0;
@@ -332,14 +325,14 @@ int ir_flags_plan(IrFlagsPlan *plan, const IrBlock *const *blocks, const uint32_
             for (uint32_t i = 0; ok && i < at->first_write; ++i) {
                 const IrOp *o = &b->ops[i];
                 if (o->op != IR_EXIT_IF || o->aux != IR_TRAP_NONE) continue;
-                int64_t to = block_at(blocks, order, count, o->imm);
+                int64_t to = ir_find_block(blocks, order, count, o->imm);
                 ok = to >= 0 && plan->blocks[to].pending_in;
             }
             if (ok && use[n] == ENTRY_PASSED) {
-                int64_t to = block_at(blocks, order, count, b->term.pc);
+                int64_t to = ir_find_block(blocks, order, count, b->term.pc);
                 ok = to >= 0 && plan->blocks[to].pending_in;
                 if (ok && b->term.kind == IR_TERM_BRANCH) {
-                    to = block_at(blocks, order, count, b->term.pc_false);
+                    to = ir_find_block(blocks, order, count, b->term.pc_false);
                     ok = to >= 0 && plan->blocks[to].pending_in;
                 }
             }
@@ -366,11 +359,11 @@ int ir_flags_plan(IrFlagsPlan *plan, const IrBlock *const *blocks, const uint32_
             if (!at->pending_in) continue;
             for (uint32_t i = 0; i < at->first_write; ++i)
                 if (b->ops[i].op == IR_EXIT_IF && b->ops[i].aux == IR_TRAP_NONE)
-                    at->clobbers |= plan->blocks[block_at(blocks, order, count, b->ops[i].imm)].clobbers;
+                    at->clobbers |= plan->blocks[ir_find_block(blocks, order, count, b->ops[i].imm)].clobbers;
             if (use[n] == ENTRY_PASSED) {
-                at->clobbers |= plan->blocks[block_at(blocks, order, count, b->term.pc)].clobbers;
+                at->clobbers |= plan->blocks[ir_find_block(blocks, order, count, b->term.pc)].clobbers;
                 if (b->term.kind == IR_TERM_BRANCH)
-                    at->clobbers |= plan->blocks[block_at(blocks, order, count, b->term.pc_false)].clobbers;
+                    at->clobbers |= plan->blocks[ir_find_block(blocks, order, count, b->term.pc_false)].clobbers;
             }
             if (at->clobbers != before) changed = 1;
         }
@@ -384,8 +377,8 @@ int ir_flags_plan(IrFlagsPlan *plan, const IrBlock *const *blocks, const uint32_
         // Deferring pays where a way on from the block needs no flags.
         if (b->nops > BLOCK_OPS || b->native_fn || b->bulk.kind != IR_BULK_NONE ||
             (b->term.kind != IR_TERM_JUMP && b->term.kind != IR_TERM_BRANCH)) continue;
-        int64_t to = block_at(blocks, order, count, b->term.pc);
-        int64_t to_false = b->term.kind == IR_TERM_BRANCH ? block_at(blocks, order, count, b->term.pc_false) : -1;
+        int64_t to = ir_find_block(blocks, order, count, b->term.pc);
+        int64_t to_false = b->term.kind == IR_TERM_BRANCH ? ir_find_block(blocks, order, count, b->term.pc_false) : -1;
         const IrFlagsBlock *next = to >= 0 && plan->blocks[to].pending_in ? &plan->blocks[to] : NULL;
         const IrFlagsBlock *other = to_false >= 0 && plan->blocks[to_false].pending_in ? &plan->blocks[to_false] : NULL;
         if (!next && !other) continue;

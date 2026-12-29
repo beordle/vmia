@@ -181,7 +181,7 @@ typedef struct WasmAotLiftOps {
     // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
     // the code as it is while it is read (wasm_aot_reading_begin).
     struct KernelProcess *(*process)(void *ctx);
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
+    int (*lift)(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts); // cuts: NULL, or where blocks end
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64

@@ -49,6 +49,9 @@
 //   - Branch hints: the custom section "metadata.code.branch_hint" (the WebAssembly branch hinting
 //     proposal) says which way the branches to a way out, a slow access or a cached page almost
 //     always go. They change no result; an engine that does not know them ignores them.
+//   - Regions (ir_region.h): blocks one of them dominates are one function too, their edges plain
+//     branches, entered at that block. Fuel, state and faults are as if each block were its own
+//     function, which the others also have; nothing outside the module can tell which one ran.
 //   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
 //     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
 //     matching the interpreter's alignment limitation.
@@ -60,7 +63,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 15,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 16,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)

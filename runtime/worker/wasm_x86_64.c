@@ -3293,17 +3293,18 @@ static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = invalidate, .host_block = no_op,
                                      .host_unblock = no_op};
 
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_held(ctx, b, pc);
+    int rc = lift_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift(void *ctx, IrBlock *b, uint64_t pc) { return lift_cut(ctx, b, pc, NULL); }
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
     X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .cuts = cuts};
     if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
     // Keep verified entries visible to the dispatcher even when reached in the
     // middle of an interpreter chain. The live compiler uses this same lift.
@@ -3341,15 +3342,16 @@ static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cross_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_cross_held(ctx, b, pc);
+    int rc = lift_cross_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc) {
-    const CrossLift from = {.ctx = ctx, .fetch = fetch};
+static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) { return lift_cross_cut(ctx, b, pc, NULL); }
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    const CrossLift from = {.ctx = ctx, .fetch = fetch, .cuts = cuts};
     if (process_cross(ctx)->lift(b, pc, &from) || tls_lazy_pending) return -1;
     return 0;
 }
@@ -3677,8 +3679,9 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
 
 // A hot seed was usually just interpreted. The JIT optimizes its own
 // mutable copy, never the prepared block or a pointer into its arrays.
-static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmProcess *self = ctx;
+    if (cuts) return lift_cut(ctx, b, pc, cuts);
     const IrCacheHost host = {.guest = &x86_ir_guest, .generation = &self->generation, .owner = self->serial};
     const IrBlock *src = ir_cache_readonly(&worker.cache, &host, pc);
     if (!src || src->compat || !src->nops || !src->ninsns) return lift(ctx, b, pc);
@@ -3700,15 +3703,15 @@ static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
 
 // Train offline code on the live compiler's selected paths. A superblock
 // can include several discontinuous runs; the offline lifter needs them all.
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_live(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_live(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_live_held(ctx, b, pc);
+    int rc = lift_live_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc) {
-    int rc = lift_live_block(ctx, b, pc);
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    int rc = lift_live_block(ctx, b, pc, cuts);
     if (!rc && aot.live_profile) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
@@ -3732,7 +3735,7 @@ static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
     return (WasmAotLiftOps){
         .guest = guest->ir,
         .process = live_process,
-        .lift = lift_cross,
+        .lift = lift_cross_cut,
         .writable = writable,
         .align_mask = (1u << guest->align_shift) - 1u,
         .pc_tags = guest->pc_tags,

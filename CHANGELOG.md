@@ -264,6 +264,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, a loop is translated as a loop, with its branches and joins inside, and no longer as
+  one function for each piece of straight code: a colour-keyed blit takes half the time or less in
+  Chromium and Node 22; programs that spend their time in calls change little. Images of code made
+  ahead of time have to be made again (`runtime/refactor/61-regions.md`, section 10).
 - In WebAssembly, translated code tells the engine which branches are almost never taken, where the
   engine takes such hints (Chromium does; Node 22 with `--experimental-wasm-branch-hinting`): in
   Chromium a byte-by-byte copy takes 26 % less time, recursive calls 15 % less, a sort 8 % less

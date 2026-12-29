@@ -260,14 +260,14 @@ static void let_go(void) {
 
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max);
 static int writable_code(void *ctx, uint64_t pc, size_t len);
-static int lift_a64(void *ctx, IrBlock *b, uint64_t pc);
+static int lift_a64_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
 
 static KernelProcess *live_process(void *ctx);
 
 static const WasmAotLiftOps a64_lift_ops = {
     .guest = &aarch64_ir_guest,
     .process = live_process,
-    .lift = lift_a64,
+    .lift = lift_a64_cut,
     .writable = writable_code,
     .fetch = fetch_code,
     .align_mask = 3u,
@@ -427,14 +427,16 @@ static void invalidate(void *backend, uint64_t start, size_t size) {
 static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
 
-static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_a64_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     AArch64LiftSource src = {ctx, fetch_code};
-    AArch64LiftOptions opt = {.superblock = 1};
+    AArch64LiftOptions opt = {.superblock = 1, .cuts = cuts};
     void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
     int rc = aarch64_lift_block(b, pc, &src, &opt);
     wasm_memory_release(held);
     return rc;
 }
+
+static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) { return lift_a64_cut(ctx, b, pc, NULL); }
 
 // The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
 // (vmia-mt.wasm), which it has before it runs a guest thread (helper_ready); a thread may run on
