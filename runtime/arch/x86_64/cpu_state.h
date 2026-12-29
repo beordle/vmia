@@ -7,10 +7,20 @@
 // the one form of the registers at a safe point that signal frames and snapshots use: this file
 // is the only conversion between it and the IR's state.
 //
-// Each arithmetic flag is a slot of its own holding 0 or 1, so that the IR computes and reads
-// them as ordinary values; RFLAGS is put together only where the guest sees it whole (PUSHF,
-// SYSCALL's R11, GuestContext). The x87 and SSE state is FXSAVE's layout, which is also the
-// legacy region of an XSAVE area.
+// The arithmetic flags are kept as what they are flags of, not as six bits: nearly every
+// instruction sets all of them and next to nothing reads them, so what sets them only stores values
+// it has at hand, and what reads one works it out (refactor/37-ir.md, "标志位"). Written by a
+// subtraction r = a - b, each value sign-extended from the operands' size:
+//   ZF: flag_z == 0                         (r)
+//   SF: bit 63 of flag_r                    (r)
+//   PF: the low byte of flag_r has an even number of ones
+//   OF: bit 63 of (flag_a ^ flag_r) & (flag_a ^ flag_b)
+//   AF: bit 4 of flag_a ^ flag_b ^ flag_r
+//   CF: cf, 0 or 1
+// An addition stores b with its sign inverted, which makes OF's rule its own; ZF has a value of its
+// own so that every combination of the six exists (POPF). RFLAGS is put together only where the
+// guest sees it whole (PUSHF, SYSCALL's R11, GuestContext). The x87 and SSE state is FXSAVE's
+// layout, which is also the legacy region of an XSAVE area.
 
 #include "../ir/ir.h"
 #include "../ir/ir_interp.h"
@@ -72,7 +82,8 @@ typedef enum {
 typedef struct X86CpuState {
     uint64_t gpr[16]; // in the hardware's order: rax rcx rdx rbx rsp rbp rsi rdi r8 .. r15
     uint64_t rip;
-    uint32_t cf, pf, af, zf, sf, of, df; // 0 or 1 each
+    uint64_t flag_z, flag_r, flag_a, flag_b; // the arithmetic flags but CF (above)
+    uint32_t cf, df; // 0 or 1 each
     // FOP and FDP are of the last non-control x87 instruction (AMD's), not only of the last with an
     // unmasked exception (Intel's): x87.c. Of env's CPU model, for the IR to read.
     uint32_t x87_operands;
@@ -102,7 +113,7 @@ typedef struct X86CpuState {
     // machine that made it, which has 8-byte pointers where WebAssembly has 4.
     const X86CpuEnv *env;
 } X86CpuState;
-_Static_assert(offsetof(X86CpuState, compat) == 2100, "the slots are where they are on every host");
+_Static_assert(offsetof(X86CpuState, compat) == 2116, "the slots are where they are on every host");
 _Static_assert(offsetof(X86CpuState, env) > offsetof(X86CpuState, compat), "no slot after a host's pointer");
 
 static inline GuestCpuVendor x86_cpu_vendor(const X86CpuState *s) {
@@ -121,12 +132,11 @@ enum {
 // Offsets of the IR's slots.
 #define X86_SLOT_GPR(r) ((uint32_t)(offsetof(X86CpuState, gpr) + 8u * (unsigned)(r)))
 #define X86_SLOT_RIP ((uint32_t)offsetof(X86CpuState, rip))
+#define X86_SLOT_FLAG_Z ((uint32_t)offsetof(X86CpuState, flag_z))
+#define X86_SLOT_FLAG_R ((uint32_t)offsetof(X86CpuState, flag_r))
+#define X86_SLOT_FLAG_A ((uint32_t)offsetof(X86CpuState, flag_a))
+#define X86_SLOT_FLAG_B ((uint32_t)offsetof(X86CpuState, flag_b))
 #define X86_SLOT_CF ((uint32_t)offsetof(X86CpuState, cf))
-#define X86_SLOT_PF ((uint32_t)offsetof(X86CpuState, pf))
-#define X86_SLOT_AF ((uint32_t)offsetof(X86CpuState, af))
-#define X86_SLOT_ZF ((uint32_t)offsetof(X86CpuState, zf))
-#define X86_SLOT_SF ((uint32_t)offsetof(X86CpuState, sf))
-#define X86_SLOT_OF ((uint32_t)offsetof(X86CpuState, of))
 #define X86_SLOT_DF ((uint32_t)offsetof(X86CpuState, df))
 #define X86_SLOT_X87_OPERANDS ((uint32_t)offsetof(X86CpuState, x87_operands))
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))

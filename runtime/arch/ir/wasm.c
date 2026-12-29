@@ -529,6 +529,13 @@ static void def_flush_overlap(Fn *f, uint32_t off, uint32_t bytes) {
     }
 }
 
+// Whether the slot at `off` is of the guest's flags: written again by nearly every instruction, so
+// that a PUT there is worth holding back however wide it is.
+static int flags_slot(const Fn *f, uint64_t off) {
+    const IrGuest *g = f->block->guest;
+    return off >= g->flags_offset && off - g->flags_offset < g->flags_size;
+}
+
 static uint32_t def_find(const Fn *f, uint32_t off, IrType ty) {
     for (uint32_t i = 0; i < f->ndef; ++i)
         if (f->def[i].dirty && f->def[i].off == off && f->def[i].ty == (uint8_t)ty) return f->def[i].local;
@@ -1565,12 +1572,29 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         op(f, OP_CALL), uleb(f->b, fn_chunk(f)), set(f, f->slot);
     }
 
-    // Elsewhere when: past the chunk, or no entry (miss, COW, unmapped, lazy, APART).
-    // Calls the module's shared mem_slow(ctx, addr, size_and_store) -> host_addr.
+    // Elsewhere when: past the chunk, or no entry (miss, COW, unmapped, lazy, APART): two branches to
+    // one slow path, the module's shared mem_slow(ctx, addr, size_and_store) -> host_addr.
+    op(f, OP_BLOCK), put(f->b, T_I32);
+    op(f, OP_BLOCK), put(f->b, T_EMPTY);
     get(f, f->slot), op(f, OP_I32_EQZ);
-    if (size > 1) // a byte cannot run past its chunk
-        get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
-    if_unlikely(f, T_I32);
+    branch_hint(f->b, 0), op(f, OP_BR_IF), uleb(f->b, 0);
+    if (size > 1) { // a byte cannot run past its chunk
+        get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U);
+        branch_hint(f->b, 0), op(f, OP_BR_IF), uleb(f->b, 0);
+    }
+    if (f->has_loop_tlb) {
+        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk[ld_slot];
+        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base[ld_slot];
+        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND), set(f, l_chunk);
+        get(f, f->slot), set(f, l_base);
+    }
+    if (record_slot >= 0) {
+        get(f, f->slot), set(f, f->addr_base[record_slot]);
+        get(f, f->off), set(f, f->addr_off[record_slot]);
+    }
+    get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
+    op(f, OP_BR), uleb(f->b, 1);
+    op(f, OP_END);
     if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
     get(f, L_CONTEXT);
     get(f, address);
@@ -1583,18 +1607,6 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     fault(f, o, IR_FAULT_MAPERR, write_outside, address);
     op(f, OP_END);
     get(f, f->slot);
-    op(f, OP_ELSE);
-    if (f->has_loop_tlb) {
-        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk[ld_slot];
-        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base[ld_slot];
-        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND), set(f, l_chunk);
-        get(f, f->slot), set(f, l_base);
-    }
-    if (record_slot >= 0) {
-        get(f, f->slot), set(f, f->addr_base[record_slot]);
-        get(f, f->off), set(f, f->addr_off[record_slot]);
-    }
-    get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
     op(f, OP_END);
     if (f->has_loop_tlb) op(f, OP_END);
     if (f->has_arena) op(f, OP_END);
@@ -2438,7 +2450,7 @@ static int emit_operation(Fn *f, uint32_t i) {
             state_invalidate(f, (uint32_t)o->imm, bytes);
             return 0;
         }
-        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32 || (f->aggressive && sty == IR_I64)) &&
+        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32 || (sty == IR_I64 && (f->aggressive || flags_slot(f, o->imm)))) &&
             o->a != IR_NONE && (IrType)f->block->ops[o->a].ty == sty) {
             uint32_t off = (uint32_t)o->imm;
             uint32_t slot = UINT32_MAX;
@@ -3363,7 +3375,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     f.has_loop_tlb = has_loop_tlb;
     uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
     f.loop_ld_slots = loop_ld_slots;
-    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || dl.kind || aggressive || load_ops + store_ops >= 2);
+    // Not in 32-bit code: its chunk's entry is one load away, as cheap as the run's three words.
+    int has_arena = !blocks[index]->compat && (uses_load || uses_store) && (self_loop || nested_loop || dl.kind || aggressive || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
     uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
@@ -3857,6 +3870,8 @@ static uint32_t pick_hot_regs(const IrBlock *const *blocks, size_t count, uint32
                 continue;
             uint32_t off = (uint32_t)o->imm;
             if (off == pc_off || (off < pc_off + 8 && off + (is32 ? 4u : 8u) > pc_off)) continue;
+            // The flags are written by nearly every block and read by the next to none.
+            if (off >= blk->guest->flags_offset && off - blk->guest->flags_offset < blk->guest->flags_size) continue;
             uint32_t j = 0;
             for (; j < ncand; ++j)
                 if (cand[j].off == off && cand[j].is32 == is32) {

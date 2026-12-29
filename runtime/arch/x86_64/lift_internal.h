@@ -56,6 +56,13 @@ typedef struct Lift {
         IrValue v;
     } pending[LIFT_PENDING], known[LIFT_KNOWN];
     unsigned npending, nknown;
+    // The block's last subtraction whose flags are of p - q (or of p, with q 0), and the values it
+    // left in FLAG_R, FLAG_A, FLAG_B and CF: while those are still the slots', a condition of them
+    // is a comparison of p and q (lift_condition).
+    struct {
+        IrValue p, q, r, a, b, cf;
+        uint8_t set;
+    } compared;
     LiftX87 x87;
 } Lift;
 
@@ -97,6 +104,13 @@ IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size);
 void lift_write_reg(Lift *l, unsigned reg, unsigned size, IrValue v);
 IrValue lift_load(Lift *l, IrType ty, IrValue addr, unsigned flags);
 void lift_store(Lift *l, IrValue addr, IrValue v);
+// The arithmetic flags (cpu_state.h says how they are kept): condition `cc` as Jcc numbers them, an
+// i32 0 or 1; the six as RFLAGS' bits in an i64; and what sets ZF, SF and PF by r, CF to cf (an i32
+// 0 or 1) and clears OF, with AF left undefined.
+IrValue lift_condition(Lift *l, unsigned cc);
+IrValue lift_flags_bits(Lift *l);
+void lift_flags_logic(Lift *l, IrValue r, IrValue cf);
+void lift_flag_z(Lift *l, IrValue zf); // ZF alone, from an i32 0 or 1
 void lift_set_flags_bits(Lift *l, IrValue packed); // CF, PF, AF, ZF, SF, OF from RFLAGS' bits in an i64
 void lift_unimplemented(Lift *l);
 void lift_illegal(Lift *l);

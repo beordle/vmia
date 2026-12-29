@@ -19,12 +19,11 @@ static const char *slot_name(uint32_t offset) {
         return xmm[(offset - X86_SLOT_XMM(0)) / 16];
     switch (offset) {
     case X86_SLOT_RIP: return "rip";
+    case X86_SLOT_FLAG_Z: return "flag_z";
+    case X86_SLOT_FLAG_R: return "flag_r";
+    case X86_SLOT_FLAG_A: return "flag_a";
+    case X86_SLOT_FLAG_B: return "flag_b";
     case X86_SLOT_CF: return "cf";
-    case X86_SLOT_PF: return "pf";
-    case X86_SLOT_AF: return "af";
-    case X86_SLOT_ZF: return "zf";
-    case X86_SLOT_SF: return "sf";
-    case X86_SLOT_OF: return "of";
     case X86_SLOT_DF: return "df";
     case X86_SLOT_RFLAGS_REST: return "rflags_rest";
     case X86_SLOT_FS_BASE: return "fs_base";
@@ -182,8 +181,8 @@ const IrGuest x86_ir_guest = {
     .slot_name = slot_name,
     .scratch_offset = X86_SLOT_XTMP,
     .scratch_size = sizeof(((X86CpuState *)0)->xtmp) + sizeof(((X86CpuState *)0)->scratch),
-    .flags_offset = X86_SLOT_CF,
-    .flags_size = 6u * sizeof(uint32_t),
+    .flags_offset = X86_SLOT_FLAG_Z,
+    .flags_size = X86_SLOT_CF + sizeof(uint32_t) - X86_SLOT_FLAG_Z,
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
     .simd_call = simd_call,
@@ -199,8 +198,7 @@ _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 1
 _Static_assert(X86_SLOT_XMM(X86_SSE_REG_YMMH) == X86_SLOT_YMMH(0) && X86_SLOT_XMM(X86_SSE_REG_XTMP) == X86_SLOT_XTMP &&
                    X86_SLOT_XMM(X86_SSE_REG_SCRATCH) == X86_SLOT_SCRATCH,
                "the 16-byte slots the SSE helper counts as registers");
-_Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint32_t),
-               "x86 arithmetic flag slots are one contiguous span");
+_Static_assert(X86_SLOT_CF == X86_SLOT_FLAG_Z + 4u * sizeof(uint64_t), "x86 arithmetic flag slots are one contiguous span");
 
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     memset(s, 0, sizeof *s);
@@ -276,18 +274,19 @@ uint64_t x86_cpu_segment(X86CpuState *s, unsigned index, uint16_t selector) {
 }
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s) {
-    return s->rflags_rest | (s->cf ? X86_FLAG_CF : 0) | (s->pf ? X86_FLAG_PF : 0) | (s->af ? X86_FLAG_AF : 0) |
-           (s->zf ? X86_FLAG_ZF : 0) | (s->sf ? X86_FLAG_SF : 0) | (s->of ? X86_FLAG_OF : 0) |
-           (s->df ? X86_FLAG_DF : 0);
+    uint64_t r = s->flag_r, a = s->flag_a, b = s->flag_b;
+    return s->rflags_rest | (s->cf ? X86_FLAG_CF : 0) | (__builtin_parity((unsigned)(r & 0xff)) ? 0 : X86_FLAG_PF) |
+           ((a ^ b ^ r) & X86_FLAG_AF) | (s->flag_z ? 0 : X86_FLAG_ZF) | (r >> 63 ? X86_FLAG_SF : 0) |
+           (((a ^ r) & (a ^ b)) >> 63 ? X86_FLAG_OF : 0) | (s->df ? X86_FLAG_DF : 0);
 }
 
 void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags) {
     s->cf = (rflags & X86_FLAG_CF) != 0;
-    s->pf = (rflags & X86_FLAG_PF) != 0;
-    s->af = (rflags & X86_FLAG_AF) != 0;
-    s->zf = (rflags & X86_FLAG_ZF) != 0;
-    s->sf = (rflags & X86_FLAG_SF) != 0;
-    s->of = (rflags & X86_FLAG_OF) != 0;
+    // The forms lift_set_flags_bits writes.
+    s->flag_z = ~rflags & X86_FLAG_ZF;
+    s->flag_r = (rflags & X86_FLAG_SF) << 56 | (~rflags & X86_FLAG_PF);
+    s->flag_a = s->flag_r ^ (rflags & X86_FLAG_OF) << 52;
+    s->flag_b = (s->flag_r & UINT64_C(1) << 63) | (rflags & X86_FLAG_AF);
     s->df = (rflags & X86_FLAG_DF) != 0;
     s->rflags_rest = (rflags & X86_FLAGS_KEPT) | X86_FLAGS_FIXED;
 }
