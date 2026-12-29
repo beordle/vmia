@@ -29675,3 +29675,6592 @@ fragment float4 fs_t2488_w64(FSIn in [[stage_in]], depth2d<float> sh [[texture(0
     return float4(pow(saturate(col / (col + 1.0f)), float3(1.0f / 2.2f)), 1.0f);
 }
 
+
+// ==================== WAVES 65..74 (2489..3488, +1,000 -> 3,500 TOTAL MILESTONE) ====================
+
+// 2489: comp_alu_char_full
+kernel void cs_t2489_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char a = char(int(uint(tid)*13u) - 90);
+    char b = char((int(tid) & 3) + 3);
+    char c = char(char(a + b) ^ char(a - b));
+    char d = char(char(a / b) ^ char(a % b) ^ char(a >> 2));
+    char e = select(c, d, a < char(0));
+    out[tid] = uint(uchar(c)) ^ (uint(uchar(d)) << 8u) ^ (uint(uchar(e)) << 16u);
+}
+
+// 2490: comp_alu_char2_full
+kernel void cs_t2490_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char2 a = char2(char(int(tid)*5 - 30), char(int(tid)*7 - 37));
+    char2 b = char2(char(3), char(4));
+    char2 k = char2(char(-10), char(-2));
+    char2 c = (a + b) ^ (a - b) ^ (a * b);
+    char2 d = (a / b) ^ (a % b) ^ (a >> char2(1));
+    char2 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uchar(e.x)) << 0u) ^ (uint(uchar(e.y)) << 7u);
+}
+
+// 2491: comp_alu_char3_full
+kernel void cs_t2491_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char3 a = char3(char(int(tid)*5 - 30), char(int(tid)*7 - 37), char(int(tid)*9 - 44));
+    char3 b = char3(char(3), char(4), char(5));
+    char3 k = char3(char(-10), char(-2), char(6));
+    char3 c = (a + b) ^ (a - b) ^ (a * b);
+    char3 d = (a / b) ^ (a % b) ^ (a >> char3(1));
+    char3 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uchar(e.x)) << 0u) ^ (uint(uchar(e.y)) << 7u) ^ (uint(uchar(e.z)) << 14u);
+}
+
+// 2492: comp_alu_char4_full
+kernel void cs_t2492_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(int(tid)*5 - 30), char(int(tid)*7 - 37), char(int(tid)*9 - 44), char(int(tid)*11 - 51));
+    char4 b = char4(char(3), char(4), char(5), char(6));
+    char4 k = char4(char(-10), char(-2), char(6), char(14));
+    char4 c = (a + b) ^ (a - b) ^ (a * b);
+    char4 d = (a / b) ^ (a % b) ^ (a >> char4(1));
+    char4 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uchar(e.x)) << 0u) ^ (uint(uchar(e.y)) << 7u) ^ (uint(uchar(e.z)) << 14u) ^ (uint(uchar(e.w)) << 21u);
+}
+
+// 2493: comp_alu_uchar_full
+kernel void cs_t2493_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar(tid*15u + 17u);
+    uchar b = uchar((tid & 3u) + 3u);
+    uchar c = uchar(uchar(a + b) ^ uchar(a - b));
+    uchar d = uchar(uchar(a / b) ^ uchar(a % b) ^ uchar(a >> 2u));
+    uchar e = select(c, d, a > uchar(50u));
+    out[tid] = uint(c) ^ (uint(d) << 8u) ^ (uint(e) << 16u);
+}
+
+// 2494: comp_alu_uchar2_full
+kernel void cs_t2494_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar(tid*7u + 11u), uchar(tid*10u + 16u));
+    uchar2 b = uchar2(uchar(3u), uchar(4u));
+    uchar2 k = uchar2(uchar(40u), uchar(50u));
+    uchar2 c = (a + b) ^ (a - b) ^ (a * b);
+    uchar2 d = (a / b) ^ (a % b) ^ (a >> uchar2(1u));
+    uchar2 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u);
+}
+
+// 2495: comp_alu_uchar3_full
+kernel void cs_t2495_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar(tid*7u + 11u), uchar(tid*10u + 16u), uchar(tid*13u + 21u));
+    uchar3 b = uchar3(uchar(3u), uchar(4u), uchar(5u));
+    uchar3 k = uchar3(uchar(40u), uchar(50u), uchar(60u));
+    uchar3 c = (a + b) ^ (a - b) ^ (a * b);
+    uchar3 d = (a / b) ^ (a % b) ^ (a >> uchar3(1u));
+    uchar3 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u);
+}
+
+// 2496: comp_alu_uchar4_full
+kernel void cs_t2496_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar(tid*7u + 11u), uchar(tid*10u + 16u), uchar(tid*13u + 21u), uchar(tid*16u + 26u));
+    uchar4 b = uchar4(uchar(3u), uchar(4u), uchar(5u), uchar(6u));
+    uchar4 k = uchar4(uchar(40u), uchar(50u), uchar(60u), uchar(70u));
+    uchar4 c = (a + b) ^ (a - b) ^ (a * b);
+    uchar4 d = (a / b) ^ (a % b) ^ (a >> uchar4(1u));
+    uchar4 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u) ^ (uint(e.w) << 21u);
+}
+
+// 2497: comp_alu_short_full
+kernel void cs_t2497_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(int(uint(tid)*317u) - 12000);
+    short b = short((int(tid) & 3) + 3);
+    short c = short(short(a + b) ^ short(a - b));
+    short d = short(short(a / b) ^ short(a % b) ^ short(a >> 2));
+    short e = select(c, d, a < short(0));
+    out[tid] = uint(ushort(c)) ^ (uint(ushort(d)) << 8u) ^ (uint(ushort(e)) << 16u);
+}
+
+// 2498: comp_alu_short2_full
+kernel void cs_t2498_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(int(tid)*5 - 30), short(int(tid)*7 - 37));
+    short2 b = short2(short(3), short(4));
+    short2 k = short2(short(-10), short(-2));
+    short2 c = (a + b) ^ (a - b) ^ (a * b);
+    short2 d = (a / b) ^ (a % b) ^ (a >> short2(1));
+    short2 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(ushort(e.x)) << 0u) ^ (uint(ushort(e.y)) << 7u);
+}
+
+// 2499: comp_alu_short3_full
+kernel void cs_t2499_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(int(tid)*5 - 30), short(int(tid)*7 - 37), short(int(tid)*9 - 44));
+    short3 b = short3(short(3), short(4), short(5));
+    short3 k = short3(short(-10), short(-2), short(6));
+    short3 c = (a + b) ^ (a - b) ^ (a * b);
+    short3 d = (a / b) ^ (a % b) ^ (a >> short3(1));
+    short3 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(ushort(e.x)) << 0u) ^ (uint(ushort(e.y)) << 7u) ^ (uint(ushort(e.z)) << 14u);
+}
+
+// 2500: comp_alu_short4_full
+kernel void cs_t2500_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(tid)*5 - 30), short(int(tid)*7 - 37), short(int(tid)*9 - 44), short(int(tid)*11 - 51));
+    short4 b = short4(short(3), short(4), short(5), short(6));
+    short4 k = short4(short(-10), short(-2), short(6), short(14));
+    short4 c = (a + b) ^ (a - b) ^ (a * b);
+    short4 d = (a / b) ^ (a % b) ^ (a >> short4(1));
+    short4 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(ushort(e.x)) << 0u) ^ (uint(ushort(e.y)) << 7u) ^ (uint(ushort(e.z)) << 14u) ^ (uint(ushort(e.w)) << 21u);
+}
+
+// 2501: comp_alu_ushort_full
+kernel void cs_t2501_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(tid*401u + 17u);
+    ushort b = ushort((tid & 3u) + 3u);
+    ushort c = ushort(ushort(a + b) ^ ushort(a - b));
+    ushort d = ushort(ushort(a / b) ^ ushort(a % b) ^ ushort(a >> 2u));
+    ushort e = select(c, d, a > ushort(50u));
+    out[tid] = uint(c) ^ (uint(d) << 8u) ^ (uint(e) << 16u);
+}
+
+// 2502: comp_alu_ushort2_full
+kernel void cs_t2502_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(tid*7u + 11u), ushort(tid*10u + 16u));
+    ushort2 b = ushort2(ushort(3u), ushort(4u));
+    ushort2 k = ushort2(ushort(40u), ushort(50u));
+    ushort2 c = (a + b) ^ (a - b) ^ (a * b);
+    ushort2 d = (a / b) ^ (a % b) ^ (a >> ushort2(1u));
+    ushort2 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u);
+}
+
+// 2503: comp_alu_ushort3_full
+kernel void cs_t2503_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(tid*7u + 11u), ushort(tid*10u + 16u), ushort(tid*13u + 21u));
+    ushort3 b = ushort3(ushort(3u), ushort(4u), ushort(5u));
+    ushort3 k = ushort3(ushort(40u), ushort(50u), ushort(60u));
+    ushort3 c = (a + b) ^ (a - b) ^ (a * b);
+    ushort3 d = (a / b) ^ (a % b) ^ (a >> ushort3(1u));
+    ushort3 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u);
+}
+
+// 2504: comp_alu_ushort4_full
+kernel void cs_t2504_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(tid*7u + 11u), ushort(tid*10u + 16u), ushort(tid*13u + 21u), ushort(tid*16u + 26u));
+    ushort4 b = ushort4(ushort(3u), ushort(4u), ushort(5u), ushort(6u));
+    ushort4 k = ushort4(ushort(40u), ushort(50u), ushort(60u), ushort(70u));
+    ushort4 c = (a + b) ^ (a - b) ^ (a * b);
+    ushort4 d = (a / b) ^ (a % b) ^ (a >> ushort4(1u));
+    ushort4 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u) ^ (uint(e.w) << 21u);
+}
+
+// 2505: comp_alu_int_full
+kernel void cs_t2505_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(int(uint(tid)*16909061u) - 805306368);
+    int b = int((int(tid) & 3) + 3);
+    int c = int(int(a + b) ^ int(a - b));
+    int d = int(int(a / b) ^ int(a % b) ^ int(a >> 2));
+    int e = select(c, d, a < int(0));
+    out[tid] = uint(uint(c)) ^ (uint(uint(d)) << 8u) ^ (uint(uint(e)) << 16u);
+}
+
+// 2506: comp_alu_int2_full
+kernel void cs_t2506_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(int(tid)*5 - 30), int(int(tid)*7 - 37));
+    int2 b = int2(int(3), int(4));
+    int2 k = int2(int(-10), int(-2));
+    int2 c = (a + b) ^ (a - b) ^ (a * b);
+    int2 d = (a / b) ^ (a % b) ^ (a >> int2(1));
+    int2 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uint(e.x)) << 0u) ^ (uint(uint(e.y)) << 7u);
+}
+
+// 2507: comp_alu_int3_full
+kernel void cs_t2507_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(int(tid)*5 - 30), int(int(tid)*7 - 37), int(int(tid)*9 - 44));
+    int3 b = int3(int(3), int(4), int(5));
+    int3 k = int3(int(-10), int(-2), int(6));
+    int3 c = (a + b) ^ (a - b) ^ (a * b);
+    int3 d = (a / b) ^ (a % b) ^ (a >> int3(1));
+    int3 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uint(e.x)) << 0u) ^ (uint(uint(e.y)) << 7u) ^ (uint(uint(e.z)) << 14u);
+}
+
+// 2508: comp_alu_int4_full
+kernel void cs_t2508_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(int(tid)*5 - 30), int(int(tid)*7 - 37), int(int(tid)*9 - 44), int(int(tid)*11 - 51));
+    int4 b = int4(int(3), int(4), int(5), int(6));
+    int4 k = int4(int(-10), int(-2), int(6), int(14));
+    int4 c = (a + b) ^ (a - b) ^ (a * b);
+    int4 d = (a / b) ^ (a % b) ^ (a >> int4(1));
+    int4 e = select(c, d, a < k) ^ select(k, c, a >= b);
+    out[tid] = (uint(uint(e.x)) << 0u) ^ (uint(uint(e.y)) << 7u) ^ (uint(uint(e.z)) << 14u) ^ (uint(uint(e.w)) << 21u);
+}
+
+// 2509: comp_alu_uint_full
+kernel void cs_t2509_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(tid*50661129u + 17u);
+    uint b = uint((tid & 3u) + 3u);
+    uint c = uint(uint(a + b) ^ uint(a - b));
+    uint d = uint(uint(a / b) ^ uint(a % b) ^ uint(a >> 2u));
+    uint e = select(c, d, a > uint(50u));
+    out[tid] = uint(c) ^ (uint(d) << 8u) ^ (uint(e) << 16u);
+}
+
+// 2510: comp_alu_uint2_full
+kernel void cs_t2510_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(tid*7u + 11u), uint(tid*10u + 16u));
+    uint2 b = uint2(uint(3u), uint(4u));
+    uint2 k = uint2(uint(40u), uint(50u));
+    uint2 c = (a + b) ^ (a - b) ^ (a * b);
+    uint2 d = (a / b) ^ (a % b) ^ (a >> uint2(1u));
+    uint2 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u);
+}
+
+// 2511: comp_alu_uint3_full
+kernel void cs_t2511_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(tid*7u + 11u), uint(tid*10u + 16u), uint(tid*13u + 21u));
+    uint3 b = uint3(uint(3u), uint(4u), uint(5u));
+    uint3 k = uint3(uint(40u), uint(50u), uint(60u));
+    uint3 c = (a + b) ^ (a - b) ^ (a * b);
+    uint3 d = (a / b) ^ (a % b) ^ (a >> uint3(1u));
+    uint3 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u);
+}
+
+// 2512: comp_alu_uint4_full
+kernel void cs_t2512_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(tid*7u + 11u), uint(tid*10u + 16u), uint(tid*13u + 21u), uint(tid*16u + 26u));
+    uint4 b = uint4(uint(3u), uint(4u), uint(5u), uint(6u));
+    uint4 k = uint4(uint(40u), uint(50u), uint(60u), uint(70u));
+    uint4 c = (a + b) ^ (a - b) ^ (a * b);
+    uint4 d = (a / b) ^ (a % b) ^ (a >> uint4(1u));
+    uint4 e = select(c, d, a > k) ^ select(k, c, a <= b);
+    out[tid] = (uint(e.x) << 0u) ^ (uint(e.y) << 7u) ^ (uint(e.z) << 14u) ^ (uint(e.w) << 21u);
+}
+
+// 2513: comp_bitops_s_char
+kernel void cs_t2513_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar((tid == 0u) ? 0u : ((1u << (tid & 7u)) ^ (tid * 19u + 5u)));
+    uchar r0 = clz(a) + ctz(a) + popcount(a);
+    uchar r1 = reverse_bits(a) ^ rotate(a, uchar((tid & 7u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2514: comp_bitops_s_char2
+kernel void cs_t2514_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))));
+    uchar2 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar2 r1 = reverse_bits(a) ^ rotate(a, uchar2(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2515: comp_bitops_s_char3
+kernel void cs_t2515_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))), uchar((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 7u)) ^ (tid * 21u + 3u))));
+    uchar3 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar3 r1 = reverse_bits(a) ^ rotate(a, uchar3(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u), uchar(((tid + 2u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2516: comp_bitops_s_char4
+kernel void cs_t2516_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))), uchar((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 7u)) ^ (tid * 21u + 3u))), uchar((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 7u)) ^ (tid * 25u + 4u))));
+    uchar4 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar4 r1 = reverse_bits(a) ^ rotate(a, uchar4(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u), uchar(((tid + 2u) & 7u) + 1u), uchar(((tid + 3u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2517: comp_bitops_u_uchar
+kernel void cs_t2517_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar((tid == 0u) ? 0u : ((1u << (tid & 7u)) ^ (tid * 19u + 5u)));
+    uchar r0 = clz(a) + ctz(a) + popcount(a);
+    uchar r1 = reverse_bits(a) ^ rotate(a, uchar((tid & 7u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2518: comp_bitops_u_uchar2
+kernel void cs_t2518_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))));
+    uchar2 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar2 r1 = reverse_bits(a) ^ rotate(a, uchar2(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2519: comp_bitops_u_uchar3
+kernel void cs_t2519_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))), uchar((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 7u)) ^ (tid * 21u + 3u))));
+    uchar3 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar3 r1 = reverse_bits(a) ^ rotate(a, uchar3(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u), uchar(((tid + 2u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2520: comp_bitops_u_uchar4
+kernel void cs_t2520_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 7u)) ^ (tid * 13u + 1u))), uchar((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 7u)) ^ (tid * 17u + 2u))), uchar((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 7u)) ^ (tid * 21u + 3u))), uchar((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 7u)) ^ (tid * 25u + 4u))));
+    uchar4 r0 = clz(a) + ctz(a) + popcount(a);
+    uchar4 r1 = reverse_bits(a) ^ rotate(a, uchar4(uchar(((tid + 0u) & 7u) + 1u), uchar(((tid + 1u) & 7u) + 1u), uchar(((tid + 2u) & 7u) + 1u), uchar(((tid + 3u) & 7u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2521: comp_bitops_s_short
+kernel void cs_t2521_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort((tid == 0u) ? 0u : ((1u << (tid & 15u)) ^ (tid * 19u + 5u)));
+    ushort r0 = clz(a) + ctz(a) + popcount(a);
+    ushort r1 = reverse_bits(a) ^ rotate(a, ushort((tid & 15u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2522: comp_bitops_s_short2
+kernel void cs_t2522_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))));
+    ushort2 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort2 r1 = reverse_bits(a) ^ rotate(a, ushort2(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2523: comp_bitops_s_short3
+kernel void cs_t2523_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))), ushort((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 15u)) ^ (tid * 21u + 3u))));
+    ushort3 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort3 r1 = reverse_bits(a) ^ rotate(a, ushort3(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u), ushort(((tid + 2u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2524: comp_bitops_s_short4
+kernel void cs_t2524_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))), ushort((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 15u)) ^ (tid * 21u + 3u))), ushort((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 15u)) ^ (tid * 25u + 4u))));
+    ushort4 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort4 r1 = reverse_bits(a) ^ rotate(a, ushort4(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u), ushort(((tid + 2u) & 15u) + 1u), ushort(((tid + 3u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2525: comp_bitops_u_ushort
+kernel void cs_t2525_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort((tid == 0u) ? 0u : ((1u << (tid & 15u)) ^ (tid * 19u + 5u)));
+    ushort r0 = clz(a) + ctz(a) + popcount(a);
+    ushort r1 = reverse_bits(a) ^ rotate(a, ushort((tid & 15u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2526: comp_bitops_u_ushort2
+kernel void cs_t2526_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))));
+    ushort2 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort2 r1 = reverse_bits(a) ^ rotate(a, ushort2(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2527: comp_bitops_u_ushort3
+kernel void cs_t2527_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))), ushort((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 15u)) ^ (tid * 21u + 3u))));
+    ushort3 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort3 r1 = reverse_bits(a) ^ rotate(a, ushort3(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u), ushort(((tid + 2u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2528: comp_bitops_u_ushort4
+kernel void cs_t2528_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 15u)) ^ (tid * 13u + 1u))), ushort((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 15u)) ^ (tid * 17u + 2u))), ushort((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 15u)) ^ (tid * 21u + 3u))), ushort((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 15u)) ^ (tid * 25u + 4u))));
+    ushort4 r0 = clz(a) + ctz(a) + popcount(a);
+    ushort4 r1 = reverse_bits(a) ^ rotate(a, ushort4(ushort(((tid + 0u) & 15u) + 1u), ushort(((tid + 1u) & 15u) + 1u), ushort(((tid + 2u) & 15u) + 1u), ushort(((tid + 3u) & 15u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2529: comp_bitops_s_int
+kernel void cs_t2529_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint((tid == 0u) ? 0u : ((1u << (tid & 31u)) ^ (tid * 19u + 5u)));
+    uint r0 = clz(a) + ctz(a) + popcount(a);
+    uint r1 = reverse_bits(a) ^ rotate(a, uint((tid & 31u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2530: comp_bitops_s_int2
+kernel void cs_t2530_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))));
+    uint2 r0 = clz(a) + ctz(a) + popcount(a);
+    uint2 r1 = reverse_bits(a) ^ rotate(a, uint2(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2531: comp_bitops_s_int3
+kernel void cs_t2531_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))), uint((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 31u)) ^ (tid * 21u + 3u))));
+    uint3 r0 = clz(a) + ctz(a) + popcount(a);
+    uint3 r1 = reverse_bits(a) ^ rotate(a, uint3(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u), uint(((tid + 2u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2532: comp_bitops_s_int4
+kernel void cs_t2532_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))), uint((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 31u)) ^ (tid * 21u + 3u))), uint((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 31u)) ^ (tid * 25u + 4u))));
+    uint4 r0 = clz(a) + ctz(a) + popcount(a);
+    uint4 r1 = reverse_bits(a) ^ rotate(a, uint4(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u), uint(((tid + 2u) & 31u) + 1u), uint(((tid + 3u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2533: comp_bitops_u_uint
+kernel void cs_t2533_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint((tid == 0u) ? 0u : ((1u << (tid & 31u)) ^ (tid * 19u + 5u)));
+    uint r0 = clz(a) + ctz(a) + popcount(a);
+    uint r1 = reverse_bits(a) ^ rotate(a, uint((tid & 31u) + 1u));
+    out[tid] = uint(r0) ^ (uint(r1) << 8u);
+}
+
+// 2534: comp_bitops_u_uint2
+kernel void cs_t2534_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))));
+    uint2 r0 = clz(a) + ctz(a) + popcount(a);
+    uint2 r1 = reverse_bits(a) ^ rotate(a, uint2(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u));
+}
+
+// 2535: comp_bitops_u_uint3
+kernel void cs_t2535_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))), uint((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 31u)) ^ (tid * 21u + 3u))));
+    uint3 r0 = clz(a) + ctz(a) + popcount(a);
+    uint3 r1 = reverse_bits(a) ^ rotate(a, uint3(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u), uint(((tid + 2u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u));
+}
+
+// 2536: comp_bitops_u_uint4
+kernel void cs_t2536_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint((tid == 0u) ? 0u : ((1u << ((tid + 0u) & 31u)) ^ (tid * 13u + 1u))), uint((tid == 1u) ? 0u : ((1u << ((tid + 1u) & 31u)) ^ (tid * 17u + 2u))), uint((tid == 2u) ? 0u : ((1u << ((tid + 2u) & 31u)) ^ (tid * 21u + 3u))), uint((tid == 3u) ? 0u : ((1u << ((tid + 3u) & 31u)) ^ (tid * 25u + 4u))));
+    uint4 r0 = clz(a) + ctz(a) + popcount(a);
+    uint4 r1 = reverse_bits(a) ^ rotate(a, uint4(uint(((tid + 0u) & 31u) + 1u), uint(((tid + 1u) & 31u) + 1u), uint(((tid + 2u) & 31u) + 1u), uint(((tid + 3u) & 31u) + 1u)));
+    out[tid] = ((uint(r0.x) << 0u) ^ (uint(r0.y) << 6u) ^ (uint(r0.z) << 12u) ^ (uint(r0.w) << 18u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 6u) ^ (uint(r1.z) << 12u) ^ (uint(r1.w) << 18u));
+}
+
+// 2537: comp_bitfield_char
+kernel void cs_t2537_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char a = char(0xA55A1234u ^ (tid * 0x01030507u));
+    char ins_v = char(tid * 7u + 3u);
+    uint off = (tid & 1u) + 1u;
+    char e = extract_bits(a, off, 3u);
+    char i = insert_bits(a, ins_v, off, 3u);
+    out[tid] = uint(uchar(e)) ^ (uint(uchar(i)) << 8u);
+}
+
+// 2538: comp_bitfield_char2
+kernel void cs_t2538_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char2 a = char2(char(0xA55A1234u ^ (tid * 17u + 0u)), char(0xA55A1234u ^ (tid * 28u + 37u)));
+    char2 ins_v = char2(char(tid * 3u + 1u), char(tid * 4u + 2u));
+    uint off = (tid & 1u) + 1u;
+    char2 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u);
+}
+
+// 2539: comp_bitfield_char3
+kernel void cs_t2539_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char3 a = char3(char(0xA55A1234u ^ (tid * 17u + 0u)), char(0xA55A1234u ^ (tid * 28u + 37u)), char(0xA55A1234u ^ (tid * 39u + 74u)));
+    char3 ins_v = char3(char(tid * 3u + 1u), char(tid * 4u + 2u), char(tid * 5u + 3u));
+    uint off = (tid & 1u) + 1u;
+    char3 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u);
+}
+
+// 2540: comp_bitfield_char4
+kernel void cs_t2540_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(0xA55A1234u ^ (tid * 17u + 0u)), char(0xA55A1234u ^ (tid * 28u + 37u)), char(0xA55A1234u ^ (tid * 39u + 74u)), char(0xA55A1234u ^ (tid * 50u + 111u)));
+    char4 ins_v = char4(char(tid * 3u + 1u), char(tid * 4u + 2u), char(tid * 5u + 3u), char(tid * 6u + 4u));
+    uint off = (tid & 1u) + 1u;
+    char4 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2541: comp_bitfield_uchar
+kernel void cs_t2541_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar(0xA55A1234u ^ (tid * 0x01030507u));
+    uchar ins_v = uchar(tid * 7u + 3u);
+    uint off = (tid & 1u) + 1u;
+    uchar e = extract_bits(a, off, 3u);
+    uchar i = insert_bits(a, ins_v, off, 3u);
+    out[tid] = uint(uchar(e)) ^ (uint(uchar(i)) << 8u);
+}
+
+// 2542: comp_bitfield_uchar2
+kernel void cs_t2542_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar(0xA55A1234u ^ (tid * 17u + 0u)), uchar(0xA55A1234u ^ (tid * 28u + 37u)));
+    uchar2 ins_v = uchar2(uchar(tid * 3u + 1u), uchar(tid * 4u + 2u));
+    uint off = (tid & 1u) + 1u;
+    uchar2 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u);
+}
+
+// 2543: comp_bitfield_uchar3
+kernel void cs_t2543_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar(0xA55A1234u ^ (tid * 17u + 0u)), uchar(0xA55A1234u ^ (tid * 28u + 37u)), uchar(0xA55A1234u ^ (tid * 39u + 74u)));
+    uchar3 ins_v = uchar3(uchar(tid * 3u + 1u), uchar(tid * 4u + 2u), uchar(tid * 5u + 3u));
+    uint off = (tid & 1u) + 1u;
+    uchar3 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u);
+}
+
+// 2544: comp_bitfield_uchar4
+kernel void cs_t2544_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar(0xA55A1234u ^ (tid * 17u + 0u)), uchar(0xA55A1234u ^ (tid * 28u + 37u)), uchar(0xA55A1234u ^ (tid * 39u + 74u)), uchar(0xA55A1234u ^ (tid * 50u + 111u)));
+    uchar4 ins_v = uchar4(uchar(tid * 3u + 1u), uchar(tid * 4u + 2u), uchar(tid * 5u + 3u), uchar(tid * 6u + 4u));
+    uint off = (tid & 1u) + 1u;
+    uchar4 r = extract_bits(a, off, 3u) ^ insert_bits(a, ins_v, off, 3u);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2545: comp_bitfield_short
+kernel void cs_t2545_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(0xA55A1234u ^ (tid * 0x01030507u));
+    short ins_v = short(tid * 7u + 3u);
+    uint off = (tid & 3u) + 1u;
+    short e = extract_bits(a, off, 7u);
+    short i = insert_bits(a, ins_v, off, 7u);
+    out[tid] = uint(ushort(e)) ^ (uint(ushort(i)) << 8u);
+}
+
+// 2546: comp_bitfield_short2
+kernel void cs_t2546_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(0xA55A1234u ^ (tid * 17u + 0u)), short(0xA55A1234u ^ (tid * 28u + 37u)));
+    short2 ins_v = short2(short(tid * 3u + 1u), short(tid * 4u + 2u));
+    uint off = (tid & 3u) + 1u;
+    short2 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u);
+}
+
+// 2547: comp_bitfield_short3
+kernel void cs_t2547_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(0xA55A1234u ^ (tid * 17u + 0u)), short(0xA55A1234u ^ (tid * 28u + 37u)), short(0xA55A1234u ^ (tid * 39u + 74u)));
+    short3 ins_v = short3(short(tid * 3u + 1u), short(tid * 4u + 2u), short(tid * 5u + 3u));
+    uint off = (tid & 3u) + 1u;
+    short3 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u);
+}
+
+// 2548: comp_bitfield_short4
+kernel void cs_t2548_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(0xA55A1234u ^ (tid * 17u + 0u)), short(0xA55A1234u ^ (tid * 28u + 37u)), short(0xA55A1234u ^ (tid * 39u + 74u)), short(0xA55A1234u ^ (tid * 50u + 111u)));
+    short4 ins_v = short4(short(tid * 3u + 1u), short(tid * 4u + 2u), short(tid * 5u + 3u), short(tid * 6u + 4u));
+    uint off = (tid & 3u) + 1u;
+    short4 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2549: comp_bitfield_ushort
+kernel void cs_t2549_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(0xA55A1234u ^ (tid * 0x01030507u));
+    ushort ins_v = ushort(tid * 7u + 3u);
+    uint off = (tid & 3u) + 1u;
+    ushort e = extract_bits(a, off, 7u);
+    ushort i = insert_bits(a, ins_v, off, 7u);
+    out[tid] = uint(ushort(e)) ^ (uint(ushort(i)) << 8u);
+}
+
+// 2550: comp_bitfield_ushort2
+kernel void cs_t2550_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(0xA55A1234u ^ (tid * 17u + 0u)), ushort(0xA55A1234u ^ (tid * 28u + 37u)));
+    ushort2 ins_v = ushort2(ushort(tid * 3u + 1u), ushort(tid * 4u + 2u));
+    uint off = (tid & 3u) + 1u;
+    ushort2 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u);
+}
+
+// 2551: comp_bitfield_ushort3
+kernel void cs_t2551_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(0xA55A1234u ^ (tid * 17u + 0u)), ushort(0xA55A1234u ^ (tid * 28u + 37u)), ushort(0xA55A1234u ^ (tid * 39u + 74u)));
+    ushort3 ins_v = ushort3(ushort(tid * 3u + 1u), ushort(tid * 4u + 2u), ushort(tid * 5u + 3u));
+    uint off = (tid & 3u) + 1u;
+    ushort3 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u);
+}
+
+// 2552: comp_bitfield_ushort4
+kernel void cs_t2552_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(0xA55A1234u ^ (tid * 17u + 0u)), ushort(0xA55A1234u ^ (tid * 28u + 37u)), ushort(0xA55A1234u ^ (tid * 39u + 74u)), ushort(0xA55A1234u ^ (tid * 50u + 111u)));
+    ushort4 ins_v = ushort4(ushort(tid * 3u + 1u), ushort(tid * 4u + 2u), ushort(tid * 5u + 3u), ushort(tid * 6u + 4u));
+    uint off = (tid & 3u) + 1u;
+    ushort4 r = extract_bits(a, off, 7u) ^ insert_bits(a, ins_v, off, 7u);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2553: comp_bitfield_int
+kernel void cs_t2553_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(0xA55A1234u ^ (tid * 0x01030507u));
+    int ins_v = int(tid * 7u + 3u);
+    uint off = (tid & 7u) + 1u;
+    int e = extract_bits(a, off, 15u);
+    int i = insert_bits(a, ins_v, off, 15u);
+    out[tid] = uint(uint(e)) ^ (uint(uint(i)) << 8u);
+}
+
+// 2554: comp_bitfield_int2
+kernel void cs_t2554_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(0xA55A1234u ^ (tid * 17u + 0u)), int(0xA55A1234u ^ (tid * 28u + 37u)));
+    int2 ins_v = int2(int(tid * 3u + 1u), int(tid * 4u + 2u));
+    uint off = (tid & 7u) + 1u;
+    int2 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2555: comp_bitfield_int3
+kernel void cs_t2555_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(0xA55A1234u ^ (tid * 17u + 0u)), int(0xA55A1234u ^ (tid * 28u + 37u)), int(0xA55A1234u ^ (tid * 39u + 74u)));
+    int3 ins_v = int3(int(tid * 3u + 1u), int(tid * 4u + 2u), int(tid * 5u + 3u));
+    uint off = (tid & 7u) + 1u;
+    int3 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2556: comp_bitfield_int4
+kernel void cs_t2556_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(0xA55A1234u ^ (tid * 17u + 0u)), int(0xA55A1234u ^ (tid * 28u + 37u)), int(0xA55A1234u ^ (tid * 39u + 74u)), int(0xA55A1234u ^ (tid * 50u + 111u)));
+    int4 ins_v = int4(int(tid * 3u + 1u), int(tid * 4u + 2u), int(tid * 5u + 3u), int(tid * 6u + 4u));
+    uint off = (tid & 7u) + 1u;
+    int4 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2557: comp_bitfield_uint
+kernel void cs_t2557_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(0xA55A1234u ^ (tid * 0x01030507u));
+    uint ins_v = uint(tid * 7u + 3u);
+    uint off = (tid & 7u) + 1u;
+    uint e = extract_bits(a, off, 15u);
+    uint i = insert_bits(a, ins_v, off, 15u);
+    out[tid] = uint(uint(e)) ^ (uint(uint(i)) << 8u);
+}
+
+// 2558: comp_bitfield_uint2
+kernel void cs_t2558_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(0xA55A1234u ^ (tid * 17u + 0u)), uint(0xA55A1234u ^ (tid * 28u + 37u)));
+    uint2 ins_v = uint2(uint(tid * 3u + 1u), uint(tid * 4u + 2u));
+    uint off = (tid & 7u) + 1u;
+    uint2 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2559: comp_bitfield_uint3
+kernel void cs_t2559_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(0xA55A1234u ^ (tid * 17u + 0u)), uint(0xA55A1234u ^ (tid * 28u + 37u)), uint(0xA55A1234u ^ (tid * 39u + 74u)));
+    uint3 ins_v = uint3(uint(tid * 3u + 1u), uint(tid * 4u + 2u), uint(tid * 5u + 3u));
+    uint off = (tid & 7u) + 1u;
+    uint3 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2560: comp_bitfield_uint4
+kernel void cs_t2560_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(0xA55A1234u ^ (tid * 17u + 0u)), uint(0xA55A1234u ^ (tid * 28u + 37u)), uint(0xA55A1234u ^ (tid * 39u + 74u)), uint(0xA55A1234u ^ (tid * 50u + 111u)));
+    uint4 ins_v = uint4(uint(tid * 3u + 1u), uint(tid * 4u + 2u), uint(tid * 5u + 3u), uint(tid * 6u + 4u));
+    uint off = (tid & 7u) + 1u;
+    uint4 r = extract_bits(a, off, 15u) ^ insert_bits(a, ins_v, off, 15u);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2561: comp_i64_add_sub_mul_neg
+kernel void cs_t2561_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 44) + 0x1122334455LL;
+    int64_t b = (int64_t(4 - int(tid)) << 43) - 0x5544332211LL;
+    int64_t r = (a + b) ^ (a - b) ^ (a * (int64_t(tid) - 7LL));
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2562: comp_u64_add_sub_mul_carry
+kernel void cs_t2562_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = 0xFFFFFFFF00000000ULL + uint64_t(tid) * 0x10000001ULL;
+    uint64_t b = 0x00000001FFFFFFFFULL + uint64_t(tid) * 0x20000003ULL;
+    uint64_t r = (a + b) ^ (a - b) ^ (a * b);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2563: comp_i64_sdiv_srem_all_signs
+kernel void cs_t2563_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = ((tid & 1u) ? -1LL : 1LL) * ((int64_t(tid + 1u) << 36) + 0x123456789LL);
+    int64_t b = ((tid & 2u) ? -1LL : 1LL) * int64_t(tid * 17u + 9u);
+    int64_t r = (a / b) ^ (a % b);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2564: comp_u64_udiv_urem_large
+kernel void cs_t2564_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (uint64_t(tid + 1u) << 50u) | 0x9876543210ABCDEFULL;
+    uint64_t b = (uint64_t(tid + 2u) << 20u) | 0x12345ULL;
+    uint64_t r = (a / b) ^ (a % b);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2565: comp_i64_shl_shr_dynamic_0_63
+kernel void cs_t2565_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 54) ^ 0x5A5A5A5A5A5A5A5ALL;
+    uint sh = (tid * 5u) & 63u;
+    int64_t r = (a << sh) ^ (a >> sh);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2566: comp_u64_shl_shr_dynamic_0_63
+kernel void cs_t2566_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = 0x8000000000000001ULL ^ (uint64_t(tid) * 0x0102030405060708ULL);
+    uint sh = (tid * 7u) & 63u;
+    uint64_t r = (a << sh) ^ (a >> sh);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2567: comp_i64_cmp_all_6_predicates
+kernel void cs_t2567_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 33) + int64_t(tid & 3u);
+    int64_t b = (int64_t(int(tid & 7u) - 4) << 33) + 1LL;
+    uint m = (a==b?1u:0u)|(a!=b?2u:0u)|(a<b?4u:0u)|(a<=b?8u:0u)|(a>b?16u:0u)|(a>=b?32u:0u);
+    out[tid*2u] = m; out[tid*2u+1u] = uint(uint64_t(select(a, b, a < b)));
+}
+
+// 2568: comp_u64_cmp_all_6_predicates
+kernel void cs_t2568_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (uint64_t(tid) << 33u) + uint64_t(tid & 3u);
+    uint64_t b = (uint64_t(tid & 7u) << 33u) + 2ULL;
+    uint m = (a==b?1u:0u)|(a!=b?2u:0u)|(a<b?4u:0u)|(a<=b?8u:0u)|(a>b?16u:0u)|(a>=b?32u:0u);
+    out[tid*2u] = m; out[tid*2u+1u] = uint(select(a, b, a > b));
+}
+
+// 2569: comp_u64_clz_ctz_popcnt_edge
+kernel void cs_t2569_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (tid == 0u) ? 0ULL : ((tid == 1u) ? 1ULL : ((tid == 2u) ? (1ULL << 63u) : ((1ULL << (tid * 3u)) | (1ULL << (63u - tid)))));
+    uint64_t r = clz(a) + (ctz(a) << 8u) + (popcount(a) << 16u);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2570: comp_u64_reverse_bits_rotate
+kernel void cs_t2570_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = 0x0123456789ABCDEFULL ^ (uint64_t(tid) * 0x1111111111111111ULL);
+    uint64_t r = reverse_bits(a) ^ rotate(a, uint64_t(tid * 4u + 1u));
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2571: comp_i64_extract_insert_hi_lo
+kernel void cs_t2571_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = int64_t(0xF0E1D2C3B4A59687ULL ^ (uint64_t(tid) * 0x0101010101010101ULL));
+    uint off = (tid * 3u) & 31u;
+    int64_t r = extract_bits(a, off, 20u) ^ insert_bits(a, -0x12345LL, off, 20u);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2572: comp_u64_bitwise_not_and_or_xor
+kernel void cs_t2572_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = 0xFEDCBA9876543210ULL + uint64_t(tid) * 0x100000001ULL;
+    uint64_t b = 0x55AA55AA55AA55AAULL ^ (uint64_t(tid) << 32u);
+    uint64_t r = (~a & b) | (a ^ ~b);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2573: comp_select_const_dyn_int2
+kernel void cs_t2573_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(int(tid)*3 - 15), int(int(tid)*4 - 15));
+    int2 b = int2(int(2), int(6));
+    bool2 m = (a < b);
+    int2 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2574: comp_select_const_dyn_uint2
+kernel void cs_t2574_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint((tid)*3 + 5u), uint((tid)*4 + 5u));
+    uint2 b = uint2(uint(2), uint(6));
+    bool2 m = (a < b);
+    uint2 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2575: comp_select_const_dyn_int3
+kernel void cs_t2575_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(int(tid)*3 - 15), int(int(tid)*4 - 15), int(int(tid)*5 - 15));
+    int3 b = int3(int(2), int(6), int(10));
+    bool3 m = (a < b);
+    int3 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2576: comp_select_const_dyn_uint3
+kernel void cs_t2576_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint((tid)*3 + 5u), uint((tid)*4 + 5u), uint((tid)*5 + 5u));
+    uint3 b = uint3(uint(2), uint(6), uint(10));
+    bool3 m = (a < b);
+    uint3 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2577: comp_select_const_dyn_int4
+kernel void cs_t2577_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(int(tid)*3 - 15), int(int(tid)*4 - 15), int(int(tid)*5 - 15), int(int(tid)*6 - 15));
+    int4 b = int4(int(2), int(6), int(10), int(14));
+    bool4 m = (a < b);
+    int4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2578: comp_select_const_dyn_uint4
+kernel void cs_t2578_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint((tid)*3 + 5u), uint((tid)*4 + 5u), uint((tid)*5 + 5u), uint((tid)*6 + 5u));
+    uint4 b = uint4(uint(2), uint(6), uint(10), uint(14));
+    bool4 m = (a < b);
+    uint4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2579: comp_select_const_dyn_short4
+kernel void cs_t2579_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(tid)*3 - 15), short(int(tid)*4 - 15), short(int(tid)*5 - 15), short(int(tid)*6 - 15));
+    short4 b = short4(short(2), short(6), short(10), short(14));
+    bool4 m = (a < b);
+    short4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2580: comp_select_const_dyn_ushort4
+kernel void cs_t2580_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort((tid)*3 + 5u), ushort((tid)*4 + 5u), ushort((tid)*5 + 5u), ushort((tid)*6 + 5u));
+    ushort4 b = ushort4(ushort(2), ushort(6), ushort(10), ushort(14));
+    bool4 m = (a < b);
+    ushort4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2581: comp_select_const_dyn_char4
+kernel void cs_t2581_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(int(tid)*3 - 15), char(int(tid)*4 - 15), char(int(tid)*5 - 15), char(int(tid)*6 - 15));
+    char4 b = char4(char(2), char(6), char(10), char(14));
+    bool4 m = (a < b);
+    char4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2582: comp_select_const_dyn_uchar4
+kernel void cs_t2582_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar((tid)*3 + 5u), uchar((tid)*4 + 5u), uchar((tid)*5 + 5u), uchar((tid)*6 + 5u));
+    uchar4 b = uchar4(uchar(2), uchar(6), uchar(10), uchar(14));
+    bool4 m = (a < b);
+    uchar4 r = select(a, b, m) ^ select(b, a, !m);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2583: comp_select_const_dyn_float2
+kernel void cs_t2583_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(float(tid)*0.25f + 0.00f), float(float(tid)*0.25f + 0.50f));
+    float2 b = float2(float(1.00f), float(1.50f));
+    bool2 m = (a > b);
+    float2 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2584: comp_select_const_dyn_float3
+kernel void cs_t2584_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 a = float3(float(float(tid)*0.25f + 0.00f), float(float(tid)*0.25f + 0.50f), float(float(tid)*0.25f + 1.00f));
+    float3 b = float3(float(1.00f), float(1.50f), float(2.00f));
+    bool3 m = (a > b);
+    float3 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2585: comp_select_const_dyn_float4
+kernel void cs_t2585_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(float(float(tid)*0.25f + 0.00f), float(float(tid)*0.25f + 0.50f), float(float(tid)*0.25f + 1.00f), float(float(tid)*0.25f + 1.50f));
+    float4 b = float4(float(1.00f), float(1.50f), float(2.00f), float(2.50f));
+    bool4 m = (a > b);
+    float4 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2586: comp_select_const_dyn_half2
+kernel void cs_t2586_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 a = half2(half(float(tid)*0.25f + 0.00f), half(float(tid)*0.25f + 0.50f));
+    half2 b = half2(half(1.00f), half(1.50f));
+    bool2 m = (a > b);
+    half2 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2587: comp_select_const_dyn_half3
+kernel void cs_t2587_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 a = half3(half(float(tid)*0.25f + 0.00f), half(float(tid)*0.25f + 0.50f), half(float(tid)*0.25f + 1.00f));
+    half3 b = half3(half(1.00f), half(1.50f), half(2.00f));
+    bool3 m = (a > b);
+    half3 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2588: comp_select_const_dyn_half4
+kernel void cs_t2588_w65(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a = half4(half(float(tid)*0.25f + 0.00f), half(float(tid)*0.25f + 0.50f), half(float(tid)*0.25f + 1.00f), half(float(tid)*0.25f + 1.50f));
+    half4 b = half4(half(1.00f), half(1.50f), half(2.00f), half(2.50f));
+    bool4 m = (a > b);
+    half4 r = select(a, b, m) + select(b, a, !m);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2589: comp_abs_minmax_clamp_char
+kernel void cs_t2589_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char a = char(int(uint(tid)*15u) - 100);
+    char b = char(32);
+    char r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, char(-64), char(64));
+    out[tid] = uint(uchar(r));
+}
+
+// 2590: comp_abs_minmax_clamp_char2
+kernel void cs_t2590_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char2 a = char2(char(int(tid)*11 - 60), char(int(tid)*14 - 75));
+    char2 b = char2(char(-20), char(-3));
+    char2 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, char2(-35), char2(35));
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u);
+}
+
+// 2591: comp_abs_minmax_clamp_char3
+kernel void cs_t2591_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char3 a = char3(char(int(tid)*11 - 60), char(int(tid)*14 - 75), char(int(tid)*17 - 90));
+    char3 b = char3(char(-20), char(-3), char(14));
+    char3 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, char3(-35), char3(35));
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u);
+}
+
+// 2592: comp_abs_minmax_clamp_char4
+kernel void cs_t2592_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(int(tid)*11 - 60), char(int(tid)*14 - 75), char(int(tid)*17 - 90), char(int(tid)*20 - 105));
+    char4 b = char4(char(-20), char(-3), char(14), char(31));
+    char4 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, char4(-35), char4(35));
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2593: comp_abs_minmax_clamp_uchar
+kernel void cs_t2593_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar(tid*17u);
+    uchar b = uchar(96u);
+    uchar r = min(a, b) ^ max(a, b) ^ clamp(a, uchar(32u), uchar(96u));
+    out[tid] = uint(r);
+}
+
+// 2594: comp_abs_minmax_clamp_uchar2
+kernel void cs_t2594_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar(tid*13u + 0u), uchar(tid*16u + 20u));
+    uchar2 b = uchar2(uchar(50u), uchar(75u));
+    uchar2 r = min(a, b) ^ max(a, b) ^ clamp(a, uchar2(20u), uchar2(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2595: comp_abs_minmax_clamp_uchar3
+kernel void cs_t2595_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar(tid*13u + 0u), uchar(tid*16u + 20u), uchar(tid*19u + 40u));
+    uchar3 b = uchar3(uchar(50u), uchar(75u), uchar(100u));
+    uchar3 r = min(a, b) ^ max(a, b) ^ clamp(a, uchar3(20u), uchar3(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2596: comp_abs_minmax_clamp_uchar4
+kernel void cs_t2596_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar(tid*13u + 0u), uchar(tid*16u + 20u), uchar(tid*19u + 40u), uchar(tid*22u + 60u));
+    uchar4 b = uchar4(uchar(50u), uchar(75u), uchar(100u), uchar(125u));
+    uchar4 r = min(a, b) ^ max(a, b) ^ clamp(a, uchar4(20u), uchar4(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2597: comp_abs_minmax_clamp_short
+kernel void cs_t2597_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(int(uint(tid)*3500u) - 20000);
+    short b = short(8192);
+    short r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, short(-16384), short(16384));
+    out[tid] = uint(ushort(r));
+}
+
+// 2598: comp_abs_minmax_clamp_short2
+kernel void cs_t2598_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(int(tid)*11 - 60), short(int(tid)*14 - 75));
+    short2 b = short2(short(-20), short(-3));
+    short2 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, short2(-35), short2(35));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u);
+}
+
+// 2599: comp_abs_minmax_clamp_short3
+kernel void cs_t2599_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(int(tid)*11 - 60), short(int(tid)*14 - 75), short(int(tid)*17 - 90));
+    short3 b = short3(short(-20), short(-3), short(14));
+    short3 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, short3(-35), short3(35));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u);
+}
+
+// 2600: comp_abs_minmax_clamp_short4
+kernel void cs_t2600_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(tid)*11 - 60), short(int(tid)*14 - 75), short(int(tid)*17 - 90), short(int(tid)*20 - 105));
+    short4 b = short4(short(-20), short(-3), short(14), short(31));
+    short4 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, short4(-35), short4(35));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2601: comp_abs_minmax_clamp_ushort
+kernel void cs_t2601_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(tid*4000u);
+    ushort b = ushort(24576u);
+    ushort r = min(a, b) ^ max(a, b) ^ clamp(a, ushort(8192u), ushort(24576u));
+    out[tid] = uint(r);
+}
+
+// 2602: comp_abs_minmax_clamp_ushort2
+kernel void cs_t2602_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(tid*13u + 0u), ushort(tid*16u + 20u));
+    ushort2 b = ushort2(ushort(50u), ushort(75u));
+    ushort2 r = min(a, b) ^ max(a, b) ^ clamp(a, ushort2(20u), ushort2(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2603: comp_abs_minmax_clamp_ushort3
+kernel void cs_t2603_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(tid*13u + 0u), ushort(tid*16u + 20u), ushort(tid*19u + 40u));
+    ushort3 b = ushort3(ushort(50u), ushort(75u), ushort(100u));
+    ushort3 r = min(a, b) ^ max(a, b) ^ clamp(a, ushort3(20u), ushort3(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2604: comp_abs_minmax_clamp_ushort4
+kernel void cs_t2604_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(tid*13u + 0u), ushort(tid*16u + 20u), ushort(tid*19u + 40u), ushort(tid*22u + 60u));
+    ushort4 b = ushort4(ushort(50u), ushort(75u), ushort(100u), ushort(125u));
+    ushort4 r = min(a, b) ^ max(a, b) ^ clamp(a, ushort4(20u), ushort4(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2605: comp_abs_minmax_clamp_int
+kernel void cs_t2605_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(uint(tid)*268435456u - 1610612736u);
+    int b = int(536870912);
+    int r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, int(-1073741824), int(1073741824));
+    out[tid] = uint(uint(r));
+}
+
+// 2606: comp_abs_minmax_clamp_int2
+kernel void cs_t2606_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(int(tid)*11 - 60), int(int(tid)*14 - 75));
+    int2 b = int2(int(-20), int(-3));
+    int2 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, int2(-35), int2(35));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2607: comp_abs_minmax_clamp_int3
+kernel void cs_t2607_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(int(tid)*11 - 60), int(int(tid)*14 - 75), int(int(tid)*17 - 90));
+    int3 b = int3(int(-20), int(-3), int(14));
+    int3 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, int3(-35), int3(35));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2608: comp_abs_minmax_clamp_int4
+kernel void cs_t2608_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(int(tid)*11 - 60), int(int(tid)*14 - 75), int(int(tid)*17 - 90), int(int(tid)*20 - 105));
+    int4 b = int4(int(-20), int(-3), int(14), int(31));
+    int4 r = abs(a) ^ min(a, b) ^ max(a, b) ^ clamp(a, int4(-35), int4(35));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2609: comp_abs_minmax_clamp_uint
+kernel void cs_t2609_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(tid*285212672u);
+    uint b = uint(1610612736u);
+    uint r = min(a, b) ^ max(a, b) ^ clamp(a, uint(536870912u), uint(1610612736u));
+    out[tid] = uint(r);
+}
+
+// 2610: comp_abs_minmax_clamp_uint2
+kernel void cs_t2610_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(tid*13u + 0u), uint(tid*16u + 20u));
+    uint2 b = uint2(uint(50u), uint(75u));
+    uint2 r = min(a, b) ^ max(a, b) ^ clamp(a, uint2(20u), uint2(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2611: comp_abs_minmax_clamp_uint3
+kernel void cs_t2611_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(tid*13u + 0u), uint(tid*16u + 20u), uint(tid*19u + 40u));
+    uint3 b = uint3(uint(50u), uint(75u), uint(100u));
+    uint3 r = min(a, b) ^ max(a, b) ^ clamp(a, uint3(20u), uint3(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2612: comp_abs_minmax_clamp_uint4
+kernel void cs_t2612_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(tid*13u + 0u), uint(tid*16u + 20u), uint(tid*19u + 40u), uint(tid*22u + 60u));
+    uint4 b = uint4(uint(50u), uint(75u), uint(100u), uint(125u));
+    uint4 r = min(a, b) ^ max(a, b) ^ clamp(a, uint4(20u), uint4(180u));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2613: comp_minmax_median3_char
+kernel void cs_t2613_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char a = char(int(tid)*11 - 80), b = char(50 - int(tid)*9), c = char(int(tid)*5 - 30);
+    char r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(uchar(r));
+}
+
+// 2614: comp_minmax_median3_char2
+kernel void cs_t2614_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char2 a = char2(char(int(tid)*9 - 60), char(int(tid)*10 - 70));
+    char2 b = char2(char(40 - int(tid)*7), char(45 - int(tid)*8));
+    char2 c = char2(char(-15), char(-3));
+    char2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u);
+}
+
+// 2615: comp_minmax_median3_char3
+kernel void cs_t2615_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char3 a = char3(char(int(tid)*9 - 60), char(int(tid)*10 - 70), char(int(tid)*11 - 80));
+    char3 b = char3(char(40 - int(tid)*7), char(45 - int(tid)*8), char(50 - int(tid)*9));
+    char3 c = char3(char(-15), char(-3), char(9));
+    char3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u);
+}
+
+// 2616: comp_minmax_median3_char4
+kernel void cs_t2616_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(int(tid)*9 - 60), char(int(tid)*10 - 70), char(int(tid)*11 - 80), char(int(tid)*12 - 90));
+    char4 b = char4(char(40 - int(tid)*7), char(45 - int(tid)*8), char(50 - int(tid)*9), char(55 - int(tid)*10));
+    char4 c = char4(char(-15), char(-3), char(9), char(21));
+    char4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uchar(r.x)) << 0u) ^ (uint(uchar(r.y)) << 7u) ^ (uint(uchar(r.z)) << 14u) ^ (uint(uchar(r.w)) << 21u);
+}
+
+// 2617: comp_minmax_median3_uchar
+kernel void cs_t2617_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar(tid*15u + 5u), b = uchar(240u - tid*13u), c = uchar(100u + tid*3u);
+    uchar r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(r);
+}
+
+// 2618: comp_minmax_median3_uchar2
+kernel void cs_t2618_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar(tid*11u + 0u), uchar(tid*13u + 10u));
+    uchar2 b = uchar2(uchar(220u - tid*9u), uchar(205u - tid*10u));
+    uchar2 c = uchar2(uchar(80u), uchar(100u));
+    uchar2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2619: comp_minmax_median3_uchar3
+kernel void cs_t2619_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar(tid*11u + 0u), uchar(tid*13u + 10u), uchar(tid*15u + 20u));
+    uchar3 b = uchar3(uchar(220u - tid*9u), uchar(205u - tid*10u), uchar(190u - tid*11u));
+    uchar3 c = uchar3(uchar(80u), uchar(100u), uchar(120u));
+    uchar3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2620: comp_minmax_median3_uchar4
+kernel void cs_t2620_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar(tid*11u + 0u), uchar(tid*13u + 10u), uchar(tid*15u + 20u), uchar(tid*17u + 30u));
+    uchar4 b = uchar4(uchar(220u - tid*9u), uchar(205u - tid*10u), uchar(190u - tid*11u), uchar(175u - tid*12u));
+    uchar4 c = uchar4(uchar(80u), uchar(100u), uchar(120u), uchar(140u));
+    uchar4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2621: comp_minmax_median3_short
+kernel void cs_t2621_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(int(tid)*11 - 80), b = short(50 - int(tid)*9), c = short(int(tid)*5 - 30);
+    short r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(ushort(r));
+}
+
+// 2622: comp_minmax_median3_short2
+kernel void cs_t2622_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(int(tid)*9 - 60), short(int(tid)*10 - 70));
+    short2 b = short2(short(40 - int(tid)*7), short(45 - int(tid)*8));
+    short2 c = short2(short(-15), short(-3));
+    short2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u);
+}
+
+// 2623: comp_minmax_median3_short3
+kernel void cs_t2623_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(int(tid)*9 - 60), short(int(tid)*10 - 70), short(int(tid)*11 - 80));
+    short3 b = short3(short(40 - int(tid)*7), short(45 - int(tid)*8), short(50 - int(tid)*9));
+    short3 c = short3(short(-15), short(-3), short(9));
+    short3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u);
+}
+
+// 2624: comp_minmax_median3_short4
+kernel void cs_t2624_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(tid)*9 - 60), short(int(tid)*10 - 70), short(int(tid)*11 - 80), short(int(tid)*12 - 90));
+    short4 b = short4(short(40 - int(tid)*7), short(45 - int(tid)*8), short(50 - int(tid)*9), short(55 - int(tid)*10));
+    short4 c = short4(short(-15), short(-3), short(9), short(21));
+    short4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2625: comp_minmax_median3_ushort
+kernel void cs_t2625_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(tid*15u + 5u), b = ushort(240u - tid*13u), c = ushort(100u + tid*3u);
+    ushort r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(r);
+}
+
+// 2626: comp_minmax_median3_ushort2
+kernel void cs_t2626_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(tid*11u + 0u), ushort(tid*13u + 10u));
+    ushort2 b = ushort2(ushort(220u - tid*9u), ushort(205u - tid*10u));
+    ushort2 c = ushort2(ushort(80u), ushort(100u));
+    ushort2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2627: comp_minmax_median3_ushort3
+kernel void cs_t2627_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(tid*11u + 0u), ushort(tid*13u + 10u), ushort(tid*15u + 20u));
+    ushort3 b = ushort3(ushort(220u - tid*9u), ushort(205u - tid*10u), ushort(190u - tid*11u));
+    ushort3 c = ushort3(ushort(80u), ushort(100u), ushort(120u));
+    ushort3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2628: comp_minmax_median3_ushort4
+kernel void cs_t2628_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(tid*11u + 0u), ushort(tid*13u + 10u), ushort(tid*15u + 20u), ushort(tid*17u + 30u));
+    ushort4 b = ushort4(ushort(220u - tid*9u), ushort(205u - tid*10u), ushort(190u - tid*11u), ushort(175u - tid*12u));
+    ushort4 c = ushort4(ushort(80u), ushort(100u), ushort(120u), ushort(140u));
+    ushort4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2629: comp_minmax_median3_int
+kernel void cs_t2629_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(int(tid)*11 - 80), b = int(50 - int(tid)*9), c = int(int(tid)*5 - 30);
+    int r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(uint(r));
+}
+
+// 2630: comp_minmax_median3_int2
+kernel void cs_t2630_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(int(tid)*9 - 60), int(int(tid)*10 - 70));
+    int2 b = int2(int(40 - int(tid)*7), int(45 - int(tid)*8));
+    int2 c = int2(int(-15), int(-3));
+    int2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2631: comp_minmax_median3_int3
+kernel void cs_t2631_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(int(tid)*9 - 60), int(int(tid)*10 - 70), int(int(tid)*11 - 80));
+    int3 b = int3(int(40 - int(tid)*7), int(45 - int(tid)*8), int(50 - int(tid)*9));
+    int3 c = int3(int(-15), int(-3), int(9));
+    int3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2632: comp_minmax_median3_int4
+kernel void cs_t2632_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(int(tid)*9 - 60), int(int(tid)*10 - 70), int(int(tid)*11 - 80), int(int(tid)*12 - 90));
+    int4 b = int4(int(40 - int(tid)*7), int(45 - int(tid)*8), int(50 - int(tid)*9), int(55 - int(tid)*10));
+    int4 c = int4(int(-15), int(-3), int(9), int(21));
+    int4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2633: comp_minmax_median3_uint
+kernel void cs_t2633_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(tid*15u + 5u), b = uint(240u - tid*13u), c = uint(100u + tid*3u);
+    uint r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = uint(r);
+}
+
+// 2634: comp_minmax_median3_uint2
+kernel void cs_t2634_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(tid*11u + 0u), uint(tid*13u + 10u));
+    uint2 b = uint2(uint(220u - tid*9u), uint(205u - tid*10u));
+    uint2 c = uint2(uint(80u), uint(100u));
+    uint2 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2635: comp_minmax_median3_uint3
+kernel void cs_t2635_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(tid*11u + 0u), uint(tid*13u + 10u), uint(tid*15u + 20u));
+    uint3 b = uint3(uint(220u - tid*9u), uint(205u - tid*10u), uint(190u - tid*11u));
+    uint3 c = uint3(uint(80u), uint(100u), uint(120u));
+    uint3 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2636: comp_minmax_median3_uint4
+kernel void cs_t2636_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(tid*11u + 0u), uint(tid*13u + 10u), uint(tid*15u + 20u), uint(tid*17u + 30u));
+    uint4 b = uint4(uint(220u - tid*9u), uint(205u - tid*10u), uint(190u - tid*11u), uint(175u - tid*12u));
+    uint4 c = uint4(uint(80u), uint(100u), uint(120u), uint(140u));
+    uint4 r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2637: comp_sat_hadd_absdiff_char
+kernel void cs_t2637_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char a = char(int(uint(tid)*12u) - 90);
+    char b = char(70);
+    char r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uchar r1 = absdiff(a, b);
+    out[tid] = uint(uchar(r0)) ^ (uint(r1) << 12u);
+}
+
+// 2638: comp_sat_hadd_absdiff_char2
+kernel void cs_t2638_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char2 a = char2(char(int(uint(tid)*12u) - 90), char(int(uint(tid)*12u) - 84));
+    char2 b = char2(char(70), char(-70));
+    char2 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uchar2 r1 = absdiff(a, b);
+    out[tid] = ((uint(uchar(r0.x)) << 0u) ^ (uint(uchar(r0.y)) << 7u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u));
+}
+
+// 2639: comp_sat_hadd_absdiff_char3
+kernel void cs_t2639_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char3 a = char3(char(int(uint(tid)*12u) - 90), char(int(uint(tid)*12u) - 84), char(int(uint(tid)*12u) - 78));
+    char3 b = char3(char(70), char(-70), char(70));
+    char3 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uchar3 r1 = absdiff(a, b);
+    out[tid] = ((uint(uchar(r0.x)) << 0u) ^ (uint(uchar(r0.y)) << 7u) ^ (uint(uchar(r0.z)) << 14u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u));
+}
+
+// 2640: comp_sat_hadd_absdiff_char4
+kernel void cs_t2640_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 a = char4(char(int(uint(tid)*12u) - 90), char(int(uint(tid)*12u) - 84), char(int(uint(tid)*12u) - 78), char(int(uint(tid)*12u) - 72));
+    char4 b = char4(char(70), char(-70), char(70), char(-70));
+    char4 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uchar4 r1 = absdiff(a, b);
+    out[tid] = ((uint(uchar(r0.x)) << 0u) ^ (uint(uchar(r0.y)) << 7u) ^ (uint(uchar(r0.z)) << 14u) ^ (uint(uchar(r0.w)) << 21u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u) ^ (uint(r1.w) << 21u));
+}
+
+// 2641: comp_sat_hadd_absdiff_uchar
+kernel void cs_t2641_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar a = uchar(tid*16u + 15u);
+    uchar b = uchar(140u);
+    uchar r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = uint(r);
+}
+
+// 2642: comp_sat_hadd_absdiff_uchar2
+kernel void cs_t2642_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar2 a = uchar2(uchar(tid*16u + 15u), uchar(tid*16u + 26u));
+    uchar2 b = uchar2(uchar(140u), uchar(140u));
+    uchar2 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2643: comp_sat_hadd_absdiff_uchar3
+kernel void cs_t2643_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar3 a = uchar3(uchar(tid*16u + 15u), uchar(tid*16u + 26u), uchar(tid*16u + 37u));
+    uchar3 b = uchar3(uchar(140u), uchar(140u), uchar(140u));
+    uchar3 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2644: comp_sat_hadd_absdiff_uchar4
+kernel void cs_t2644_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 a = uchar4(uchar(tid*16u + 15u), uchar(tid*16u + 26u), uchar(tid*16u + 37u), uchar(tid*16u + 48u));
+    uchar4 b = uchar4(uchar(140u), uchar(140u), uchar(140u), uchar(140u));
+    uchar4 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2645: comp_sat_hadd_absdiff_short
+kernel void cs_t2645_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(int(uint(tid)*3000u) - 22000);
+    short b = short(18000);
+    short r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    ushort r1 = absdiff(a, b);
+    out[tid] = uint(ushort(r0)) ^ (uint(r1) << 12u);
+}
+
+// 2646: comp_sat_hadd_absdiff_short2
+kernel void cs_t2646_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(int(uint(tid)*3000u) - 22000), short(int(uint(tid)*3000u) - 20500));
+    short2 b = short2(short(18000), short(-18000));
+    short2 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    ushort2 r1 = absdiff(a, b);
+    out[tid] = ((uint(ushort(r0.x)) << 0u) ^ (uint(ushort(r0.y)) << 7u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u));
+}
+
+// 2647: comp_sat_hadd_absdiff_short3
+kernel void cs_t2647_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(int(uint(tid)*3000u) - 22000), short(int(uint(tid)*3000u) - 20500), short(int(uint(tid)*3000u) - 19000));
+    short3 b = short3(short(18000), short(-18000), short(18000));
+    short3 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    ushort3 r1 = absdiff(a, b);
+    out[tid] = ((uint(ushort(r0.x)) << 0u) ^ (uint(ushort(r0.y)) << 7u) ^ (uint(ushort(r0.z)) << 14u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u));
+}
+
+// 2648: comp_sat_hadd_absdiff_short4
+kernel void cs_t2648_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(uint(tid)*3000u) - 22000), short(int(uint(tid)*3000u) - 20500), short(int(uint(tid)*3000u) - 19000), short(int(uint(tid)*3000u) - 17500));
+    short4 b = short4(short(18000), short(-18000), short(18000), short(-18000));
+    short4 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    ushort4 r1 = absdiff(a, b);
+    out[tid] = ((uint(ushort(r0.x)) << 0u) ^ (uint(ushort(r0.y)) << 7u) ^ (uint(ushort(r0.z)) << 14u) ^ (uint(ushort(r0.w)) << 21u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u) ^ (uint(r1.w) << 21u));
+}
+
+// 2649: comp_sat_hadd_absdiff_ushort
+kernel void cs_t2649_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(tid*4000u + 15u);
+    ushort b = ushort(35000u);
+    ushort r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = uint(r);
+}
+
+// 2650: comp_sat_hadd_absdiff_ushort2
+kernel void cs_t2650_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(tid*4000u + 15u), ushort(tid*4000u + 26u));
+    ushort2 b = ushort2(ushort(35000u), ushort(35000u));
+    ushort2 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2651: comp_sat_hadd_absdiff_ushort3
+kernel void cs_t2651_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(tid*4000u + 15u), ushort(tid*4000u + 26u), ushort(tid*4000u + 37u));
+    ushort3 b = ushort3(ushort(35000u), ushort(35000u), ushort(35000u));
+    ushort3 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2652: comp_sat_hadd_absdiff_ushort4
+kernel void cs_t2652_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(tid*4000u + 15u), ushort(tid*4000u + 26u), ushort(tid*4000u + 37u), ushort(tid*4000u + 48u));
+    ushort4 b = ushort4(ushort(35000u), ushort(35000u), ushort(35000u), ushort(35000u));
+    ushort4 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2653: comp_sat_hadd_absdiff_int
+kernel void cs_t2653_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(uint(tid)*268435456u - 1879048192u);
+    int b = int(805306368);
+    int r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uint r1 = absdiff(a, b);
+    out[tid] = uint(uint(r0)) ^ (uint(r1) << 12u);
+}
+
+// 2654: comp_sat_hadd_absdiff_int2
+kernel void cs_t2654_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1744830464u));
+    int2 b = int2(int(805306368), int(-805306368));
+    int2 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uint2 r1 = absdiff(a, b);
+    out[tid] = ((uint(uint(r0.x)) << 0u) ^ (uint(uint(r0.y)) << 7u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u));
+}
+
+// 2655: comp_sat_hadd_absdiff_int3
+kernel void cs_t2655_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1744830464u), int(uint(tid)*268435456u - 1610612736u));
+    int3 b = int3(int(805306368), int(-805306368), int(805306368));
+    int3 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uint3 r1 = absdiff(a, b);
+    out[tid] = ((uint(uint(r0.x)) << 0u) ^ (uint(uint(r0.y)) << 7u) ^ (uint(uint(r0.z)) << 14u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u));
+}
+
+// 2656: comp_sat_hadd_absdiff_int4
+kernel void cs_t2656_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1744830464u), int(uint(tid)*268435456u - 1610612736u), int(uint(tid)*268435456u - 1476395008u));
+    int4 b = int4(int(805306368), int(-805306368), int(805306368), int(-805306368));
+    int4 r0 = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b);
+    uint4 r1 = absdiff(a, b);
+    out[tid] = ((uint(uint(r0.x)) << 0u) ^ (uint(uint(r0.y)) << 7u) ^ (uint(uint(r0.z)) << 14u) ^ (uint(uint(r0.w)) << 21u)) ^ ((uint(r1.x) << 0u) ^ (uint(r1.y) << 7u) ^ (uint(r1.z) << 14u) ^ (uint(r1.w) << 21u));
+}
+
+// 2657: comp_sat_hadd_absdiff_uint
+kernel void cs_t2657_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(tid*268435456u + 15u);
+    uint b = uint(2415919104u);
+    uint r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = uint(r);
+}
+
+// 2658: comp_sat_hadd_absdiff_uint2
+kernel void cs_t2658_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(tid*268435456u + 15u), uint(tid*268435456u + 26u));
+    uint2 b = uint2(uint(2415919104u), uint(2415919104u));
+    uint2 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2659: comp_sat_hadd_absdiff_uint3
+kernel void cs_t2659_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(tid*268435456u + 15u), uint(tid*268435456u + 26u), uint(tid*268435456u + 37u));
+    uint3 b = uint3(uint(2415919104u), uint(2415919104u), uint(2415919104u));
+    uint3 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2660: comp_sat_hadd_absdiff_uint4
+kernel void cs_t2660_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(tid*268435456u + 15u), uint(tid*268435456u + 26u), uint(tid*268435456u + 37u), uint(tid*268435456u + 48u));
+    uint4 b = uint4(uint(2415919104u), uint(2415919104u), uint(2415919104u), uint(2415919104u));
+    uint4 r = addsat(a, b) ^ subsat(a, b) ^ hadd(a, b) ^ rhadd(a, b) ^ absdiff(a, b);
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2661: comp_mulhi_madhi_short
+kernel void cs_t2661_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short a = short(int(uint(tid)*3000u) - 21000);
+    short b = short(15000);
+    short r = mulhi(a, b) ^ madhi(a, b, short(int(tid)*7 - 50));
+    out[tid] = uint(ushort(r));
+}
+
+// 2662: comp_mulhi_madhi_short2
+kernel void cs_t2662_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short2 a = short2(short(int(uint(tid)*3000u) - 21000), short(int(uint(tid)*3000u) - 18000));
+    short2 b = short2(short(15000), short(-12000));
+    short2 r = mulhi(a, b) ^ madhi(a, b, short2(short(-5), short(6)));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u);
+}
+
+// 2663: comp_mulhi_madhi_short3
+kernel void cs_t2663_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short3 a = short3(short(int(uint(tid)*3000u) - 21000), short(int(uint(tid)*3000u) - 18000), short(int(uint(tid)*3000u) - 15000));
+    short3 b = short3(short(15000), short(-12000), short(15000));
+    short3 r = mulhi(a, b) ^ madhi(a, b, short3(short(-5), short(6), short(17)));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u);
+}
+
+// 2664: comp_mulhi_madhi_short4
+kernel void cs_t2664_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 a = short4(short(int(uint(tid)*3000u) - 21000), short(int(uint(tid)*3000u) - 18000), short(int(uint(tid)*3000u) - 15000), short(int(uint(tid)*3000u) - 12000));
+    short4 b = short4(short(15000), short(-12000), short(15000), short(-12000));
+    short4 r = mulhi(a, b) ^ madhi(a, b, short4(short(-5), short(6), short(17), short(28)));
+    out[tid] = (uint(ushort(r.x)) << 0u) ^ (uint(ushort(r.y)) << 7u) ^ (uint(ushort(r.z)) << 14u) ^ (uint(ushort(r.w)) << 21u);
+}
+
+// 2665: comp_mulhi_madhi_ushort
+kernel void cs_t2665_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort a = ushort(tid*4000u + 123u);
+    ushort b = ushort(36000u);
+    ushort r = mulhi(a, b) ^ madhi(a, b, ushort(tid*11u + 5u));
+    out[tid] = uint(r);
+}
+
+// 2666: comp_mulhi_madhi_ushort2
+kernel void cs_t2666_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort2 a = ushort2(ushort(tid*3000u + 100u), ushort(tid*3000u + 150u));
+    ushort2 b = ushort2(ushort(24000u), ushort(27000u));
+    ushort2 r = mulhi(a, b) ^ madhi(a, b, ushort2(ushort(1u), ushort(14u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2667: comp_mulhi_madhi_ushort3
+kernel void cs_t2667_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort3 a = ushort3(ushort(tid*3000u + 100u), ushort(tid*3000u + 150u), ushort(tid*3000u + 200u));
+    ushort3 b = ushort3(ushort(24000u), ushort(27000u), ushort(30000u));
+    ushort3 r = mulhi(a, b) ^ madhi(a, b, ushort3(ushort(1u), ushort(14u), ushort(27u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2668: comp_mulhi_madhi_ushort4
+kernel void cs_t2668_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 a = ushort4(ushort(tid*3000u + 100u), ushort(tid*3000u + 150u), ushort(tid*3000u + 200u), ushort(tid*3000u + 250u));
+    ushort4 b = ushort4(ushort(24000u), ushort(27000u), ushort(30000u), ushort(33000u));
+    ushort4 r = mulhi(a, b) ^ madhi(a, b, ushort4(ushort(1u), ushort(14u), ushort(27u), ushort(40u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2669: comp_mulhi_madhi_int
+kernel void cs_t2669_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(uint(tid)*268435456u - 1879048192u);
+    int b = int(1342177280);
+    int r = mulhi(a, b) ^ madhi(a, b, int(int(tid)*7 - 50));
+    out[tid] = uint(uint(r));
+}
+
+// 2670: comp_mulhi_madhi_int2
+kernel void cs_t2670_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1610612736u));
+    int2 b = int2(int(1342177280), int(-1073741824));
+    int2 r = mulhi(a, b) ^ madhi(a, b, int2(int(-5), int(6)));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u);
+}
+
+// 2671: comp_mulhi_madhi_int3
+kernel void cs_t2671_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1610612736u), int(int(uint(tid)*268435456u) - 1342177280));
+    int3 b = int3(int(1342177280), int(-1073741824), int(1342177280));
+    int3 r = mulhi(a, b) ^ madhi(a, b, int3(int(-5), int(6), int(17)));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u);
+}
+
+// 2672: comp_mulhi_madhi_int4
+kernel void cs_t2672_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(uint(tid)*268435456u - 1879048192u), int(uint(tid)*268435456u - 1610612736u), int(int(uint(tid)*268435456u) - 1342177280), int(int(uint(tid)*268435456u) - 1073741824));
+    int4 b = int4(int(1342177280), int(-1073741824), int(1342177280), int(-1073741824));
+    int4 r = mulhi(a, b) ^ madhi(a, b, int4(int(-5), int(6), int(17), int(28)));
+    out[tid] = (uint(uint(r.x)) << 0u) ^ (uint(uint(r.y)) << 7u) ^ (uint(uint(r.z)) << 14u) ^ (uint(uint(r.w)) << 21u);
+}
+
+// 2673: comp_mulhi_madhi_uint
+kernel void cs_t2673_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = uint(tid*268435456u + 123u);
+    uint b = uint(2415919104u);
+    uint r = mulhi(a, b) ^ madhi(a, b, uint(tid*11u + 5u));
+    out[tid] = uint(r);
+}
+
+// 2674: comp_mulhi_madhi_uint2
+kernel void cs_t2674_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(uint(tid*268435456u + 100u), uint(tid*268435456u + 150u));
+    uint2 b = uint2(uint(2147483648u), uint(2415919104u));
+    uint2 r = mulhi(a, b) ^ madhi(a, b, uint2(uint(1u), uint(14u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u);
+}
+
+// 2675: comp_mulhi_madhi_uint3
+kernel void cs_t2675_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 a = uint3(uint(tid*268435456u + 100u), uint(tid*268435456u + 150u), uint(tid*268435456u + 200u));
+    uint3 b = uint3(uint(2147483648u), uint(2415919104u), uint(2684354560u));
+    uint3 r = mulhi(a, b) ^ madhi(a, b, uint3(uint(1u), uint(14u), uint(27u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u);
+}
+
+// 2676: comp_mulhi_madhi_uint4
+kernel void cs_t2676_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a = uint4(uint(tid*268435456u + 100u), uint(tid*268435456u + 150u), uint(tid*268435456u + 200u), uint(tid*268435456u + 250u));
+    uint4 b = uint4(uint(2147483648u), uint(2415919104u), uint(2684354560u), uint(2952790016u));
+    uint4 r = mulhi(a, b) ^ madhi(a, b, uint4(uint(1u), uint(14u), uint(27u), uint(40u)));
+    out[tid] = (uint(r.x) << 0u) ^ (uint(r.y) << 7u) ^ (uint(r.z) << 14u) ^ (uint(r.w) << 21u);
+}
+
+// 2677: comp_mul24_mad24_w1
+kernel void cs_t2677_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a = int(tid)*1000 - 8000, b = 3000;
+    uint ua = tid*2000u + 500u, ub = 4000u;
+    out[tid] = uint(mul24(a, b) ^ mad24(a, b, -777)) ^ mul24(ua, ub) ^ mad24(ua, ub, 999u);
+}
+
+// 2678: comp_mul24_mad24_w2
+kernel void cs_t2678_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 a = int2(int(tid)*300 - 2000, int(tid)*400 - 2500), b = int2(1000, 1500);
+    uint2 ua = uint2(tid*400u + 100u, tid*500u + 100u), ub = uint2(1500u, 1800u);
+    int2 ri = mul24(a, b) ^ mad24(a, b, int2(-123));
+    uint2 ru = mul24(ua, ub) ^ mad24(ua, ub, uint2(456u));
+    out[tid] = (uint(ri.x) ^ uint(ri.y)) ^ (ru.x ^ ru.y);
+}
+
+// 2679: comp_mul24_mad24_w3
+kernel void cs_t2679_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 a = int3(int(tid)*300 - 2000, int(tid)*400 - 2500, int(tid)*500 - 3000), b = int3(1000, 1500, 2000);
+    uint3 ua = uint3(tid*400u + 100u, tid*500u + 100u, tid*600u + 100u), ub = uint3(1500u, 1800u, 2100u);
+    int3 ri = mul24(a, b) ^ mad24(a, b, int3(-123));
+    uint3 ru = mul24(ua, ub) ^ mad24(ua, ub, uint3(456u));
+    out[tid] = (uint(ri.x) ^ uint(ri.y) ^ uint(ri.z)) ^ (ru.x ^ ru.y ^ ru.z);
+}
+
+// 2680: comp_mul24_mad24_w4
+kernel void cs_t2680_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a = int4(int(tid)*300 - 2000, int(tid)*400 - 2500, int(tid)*500 - 3000, int(tid)*600 - 3500), b = int4(1000, 1500, 2000, 2500);
+    uint4 ua = uint4(tid*400u + 100u, tid*500u + 100u, tid*600u + 100u, tid*700u + 100u), ub = uint4(1500u, 1800u, 2100u, 2400u);
+    int4 ri = mul24(a, b) ^ mad24(a, b, int4(-123));
+    uint4 ru = mul24(ua, ub) ^ mad24(ua, ub, uint4(456u));
+    out[tid] = (uint(ri.x) ^ uint(ri.y) ^ uint(ri.z) ^ uint(ri.w)) ^ (ru.x ^ ru.y ^ ru.z ^ ru.w);
+}
+
+// 2681: comp_i64_addsat_subsat_overflow
+kernel void cs_t2681_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 60);
+    int64_t b = 0x5000000000000000LL;
+    int64_t r = addsat(a, b) ^ subsat(a, b) ^ addsat(a, -b) ^ subsat(a, -b);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2682: comp_u64_addsat_subsat_overflow
+kernel void cs_t2682_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (uint64_t(tid) << 60u);
+    uint64_t b = 0x7000000000000000ULL;
+    uint64_t r = addsat(a, b) ^ subsat(a, b);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2683: comp_i64_hadd_rhadd_sign
+kernel void cs_t2683_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 59) + 0x123456789LL;
+    int64_t b = (int64_t(5 - int(tid)) << 59) - 0x987654321LL;
+    int64_t r = hadd(a, b) ^ rhadd(a, b);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2684: comp_u64_hadd_rhadd_large
+kernel void cs_t2684_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = 0xE000000000000001ULL - (uint64_t(tid) << 58u);
+    uint64_t b = 0x9000000000000003ULL + (uint64_t(tid) << 57u);
+    uint64_t r = hadd(a, b) ^ rhadd(a, b);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2685: comp_i64_u64_absdiff_both
+kernel void cs_t2685_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t sa = (int64_t(int(tid) - 8) << 58), sb = (int64_t(4 - int(tid)) << 57);
+    uint64_t ua = (uint64_t(tid) << 60u), ub = 0x8000000000000000ULL;
+    uint64_t r = absdiff(sa, sb) ^ absdiff(ua, ub);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2686: comp_i64_mulhi_madhi_sign
+kernel void cs_t2686_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int64_t a = (int64_t(int(tid) - 8) << 56) + 0x1122334455LL;
+    int64_t b = (int64_t(6 - int(tid)) << 55) - 0x5566778899LL;
+    int64_t r = mulhi(a, b) ^ madhi(a, b, int64_t(tid) * 1000LL - 5000LL);
+    out[tid*2u] = uint(uint64_t(r)); out[tid*2u+1u] = uint(uint64_t(r) >> 32u);
+}
+
+// 2687: comp_u64_mulhi_madhi_large
+kernel void cs_t2687_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (uint64_t(tid + 1u) << 58u) | 0xFEDCBA9876543211ULL;
+    uint64_t b = (uint64_t(16u - tid) << 57u) | 0x123456789ABCDEF1ULL;
+    uint64_t r = mulhi(a, b) ^ madhi(a, b, uint64_t(tid) * 0x100000001ULL);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2688: comp_u64_min3_max3_median3
+kernel void cs_t2688_w66(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t a = (uint64_t(tid) << 58u), b = 0x8000000000000000ULL, c = (uint64_t(15u - tid) << 58u);
+    uint64_t r = min3(a, b, c) ^ max3(a, b, c) ^ median3(a, b, c);
+    out[tid*2u] = uint(r); out[tid*2u+1u] = uint(r >> 32u);
+}
+
+// 2689: comp_round_suite_float
+kernel void cs_t2689_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(tid)*0.375f - 2.625f);
+    float r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r) + 100.0f) * 16.0f));
+}
+
+// 2690: comp_fma_fmod_fdim_copysign_float
+kernel void cs_t2690_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a = float(float(tid)*0.375f - 2.625f);
+    float b = float(1.25f);
+    float c = float(-0.5f);
+    float r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r) + 100.0f) * 16.0f));
+}
+
+// 2691: comp_step_smooth_mix_sat_float
+kernel void cs_t2691_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(float(tid) / 16.0f));
+    float r = step(float(float(0.375f)), x) + smoothstep(float(float(0.125f)), float(float(0.875f)), x) + mix(x, float(float(1.0f)) - x, float(float(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2692: comp_round_suite_float2
+kernel void cs_t2692_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f));
+    float2 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 100.0f) * 16.0f));
+}
+
+// 2693: comp_fma_fmod_fdim_copysign_float2
+kernel void cs_t2693_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f));
+    float2 b = float2(float(1.25f), float(-0.75f));
+    float2 c = float2(float(0.50f), float(-0.25f));
+    float2 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 100.0f) * 16.0f));
+}
+
+// 2694: comp_step_smooth_mix_sat_float2
+kernel void cs_t2694_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(float(tid) / 16.0f));
+    float2 r = step(float2(float(0.375f)), x) + smoothstep(float2(float(0.125f)), float2(float(0.875f)), x) + mix(x, float2(float(1.0f)) - x, float2(float(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2695: comp_round_suite_float3
+kernel void cs_t2695_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f), float(float(tid)*0.500f - 2.50f));
+    float3 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 100.0f) * 16.0f));
+}
+
+// 2696: comp_fma_fmod_fdim_copysign_float3
+kernel void cs_t2696_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 a = float3(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f), float(float(tid)*0.500f - 2.50f));
+    float3 b = float3(float(1.25f), float(-0.75f), float(1.25f));
+    float3 c = float3(float(0.50f), float(-0.25f), float(0.50f));
+    float3 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 100.0f) * 16.0f));
+}
+
+// 2697: comp_step_smooth_mix_sat_float3
+kernel void cs_t2697_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(float(tid) / 16.0f));
+    float3 r = step(float3(float(0.375f)), x) + smoothstep(float3(float(0.125f)), float3(float(0.875f)), x) + mix(x, float3(float(1.0f)) - x, float3(float(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2698: comp_round_suite_float4
+kernel void cs_t2698_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f), float(float(tid)*0.500f - 2.50f), float(float(tid)*0.625f - 3.00f));
+    float4 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 100.0f) * 16.0f));
+}
+
+// 2699: comp_fma_fmod_fdim_copysign_float4
+kernel void cs_t2699_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(float(float(tid)*0.250f - 1.50f), float(float(tid)*0.375f - 2.00f), float(float(tid)*0.500f - 2.50f), float(float(tid)*0.625f - 3.00f));
+    float4 b = float4(float(1.25f), float(-0.75f), float(1.25f), float(-0.75f));
+    float4 c = float4(float(0.50f), float(-0.25f), float(0.50f), float(-0.25f));
+    float4 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 100.0f) * 16.0f));
+}
+
+// 2700: comp_step_smooth_mix_sat_float4
+kernel void cs_t2700_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(float(tid) / 16.0f));
+    float4 r = step(float4(float(0.375f)), x) + smoothstep(float4(float(0.125f)), float4(float(0.875f)), x) + mix(x, float4(float(1.0f)) - x, float4(float(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2701: comp_round_suite_half
+kernel void cs_t2701_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half x = half(float(tid)*0.375f - 2.625f);
+    half r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r) + 100.0f) * 8.0f));
+}
+
+// 2702: comp_fma_fmod_fdim_copysign_half
+kernel void cs_t2702_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half a = half(float(tid)*0.375f - 2.625f);
+    half b = half(1.25f);
+    half c = half(-0.5f);
+    half r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r) + 100.0f) * 8.0f));
+}
+
+// 2703: comp_step_smooth_mix_sat_half
+kernel void cs_t2703_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half x = half(half(float(tid) / 16.0f));
+    half r = step(half(half(0.375f)), x) + smoothstep(half(half(0.125f)), half(half(0.875f)), x) + mix(x, half(half(1.0f)) - x, half(half(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 8.0f));
+}
+
+// 2704: comp_round_suite_half2
+kernel void cs_t2704_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 x = half2(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f));
+    half2 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 100.0f) * 8.0f));
+}
+
+// 2705: comp_fma_fmod_fdim_copysign_half2
+kernel void cs_t2705_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 a = half2(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f));
+    half2 b = half2(half(1.25f), half(-0.75f));
+    half2 c = half2(half(0.50f), half(-0.25f));
+    half2 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 100.0f) * 8.0f));
+}
+
+// 2706: comp_step_smooth_mix_sat_half2
+kernel void cs_t2706_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 x = half2(half(float(tid) / 16.0f));
+    half2 r = step(half2(half(0.375f)), x) + smoothstep(half2(half(0.125f)), half2(half(0.875f)), x) + mix(x, half2(half(1.0f)) - x, half2(half(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 8.0f));
+}
+
+// 2707: comp_round_suite_half3
+kernel void cs_t2707_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 x = half3(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f), half(float(tid)*0.500f - 2.50f));
+    half3 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 100.0f) * 8.0f));
+}
+
+// 2708: comp_fma_fmod_fdim_copysign_half3
+kernel void cs_t2708_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 a = half3(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f), half(float(tid)*0.500f - 2.50f));
+    half3 b = half3(half(1.25f), half(-0.75f), half(1.25f));
+    half3 c = half3(half(0.50f), half(-0.25f), half(0.50f));
+    half3 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 100.0f) * 8.0f));
+}
+
+// 2709: comp_step_smooth_mix_sat_half3
+kernel void cs_t2709_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 x = half3(half(float(tid) / 16.0f));
+    half3 r = step(half3(half(0.375f)), x) + smoothstep(half3(half(0.125f)), half3(half(0.875f)), x) + mix(x, half3(half(1.0f)) - x, half3(half(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 8.0f));
+}
+
+// 2710: comp_round_suite_half4
+kernel void cs_t2710_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 x = half4(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f), half(float(tid)*0.500f - 2.50f), half(float(tid)*0.625f - 3.00f));
+    half4 r = floor(x) + ceil(x) + trunc(x) + round(x) + rint(x) + fract(x) + sign(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 100.0f) * 8.0f));
+}
+
+// 2711: comp_fma_fmod_fdim_copysign_half4
+kernel void cs_t2711_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a = half4(half(float(tid)*0.250f - 1.50f), half(float(tid)*0.375f - 2.00f), half(float(tid)*0.500f - 2.50f), half(float(tid)*0.625f - 3.00f));
+    half4 b = half4(half(1.25f), half(-0.75f), half(1.25f), half(-0.75f));
+    half4 c = half4(half(0.50f), half(-0.25f), half(0.50f), half(-0.25f));
+    half4 r = fma(a, b, c) + fmod(a, b) + fdim(a, c) + copysign(b, a);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 100.0f) * 8.0f));
+}
+
+// 2712: comp_step_smooth_mix_sat_half4
+kernel void cs_t2712_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 x = half4(half(float(tid) / 16.0f));
+    half4 r = step(half4(half(0.375f)), x) + smoothstep(half4(half(0.125f)), half4(half(0.875f)), x) + mix(x, half4(half(1.0f)) - x, half4(half(0.25f))) + saturate(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 8.0f));
+}
+
+// 2713: comp_trig_sin_cos_tan_pi_float
+kernel void cs_t2713_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(tid)*0.0625f + 0.125f);
+    float c;
+    float s = sincos(x, c);
+    float r = s + c + tan(x * float(float(0.5f))) + sinpi(x * float(float(0.25f))) + cospi(x * float(float(0.25f)));
+    out[tid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2714: comp_invtrig_hyperbolic_float
+kernel void cs_t2714_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(float(tid)*0.03125f - 0.25f));
+    float r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2715: comp_exp_log_pow_sqrt_float
+kernel void cs_t2715_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(float(tid)*0.0625f + 0.5f));
+    float r = exp(x * float(float(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, float(float(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2716: comp_trig_sin_cos_tan_pi_float2
+kernel void cs_t2716_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(float(tid)*0.0625f + 0.1250f), float(float(tid)*0.0625f + 0.1875f));
+    float2 c;
+    float2 s = sincos(x, c);
+    float2 r = s + c + tan(x * float2(float(0.5f))) + sinpi(x * float2(float(0.25f))) + cospi(x * float2(float(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2717: comp_invtrig_hyperbolic_float2
+kernel void cs_t2717_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(float(tid)*0.03125f - 0.25f));
+    float2 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2718: comp_exp_log_pow_sqrt_float2
+kernel void cs_t2718_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(float(tid)*0.0625f + 0.5f));
+    float2 r = exp(x * float2(float(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, float2(float(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2719: comp_trig_sin_cos_tan_pi_float3
+kernel void cs_t2719_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(float(tid)*0.0625f + 0.1250f), float(float(tid)*0.0625f + 0.1875f), float(float(tid)*0.0625f + 0.2500f));
+    float3 c;
+    float3 s = sincos(x, c);
+    float3 r = s + c + tan(x * float3(float(0.5f))) + sinpi(x * float3(float(0.25f))) + cospi(x * float3(float(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2720: comp_invtrig_hyperbolic_float3
+kernel void cs_t2720_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(float(tid)*0.03125f - 0.25f));
+    float3 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2721: comp_exp_log_pow_sqrt_float3
+kernel void cs_t2721_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(float(tid)*0.0625f + 0.5f));
+    float3 r = exp(x * float3(float(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, float3(float(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2722: comp_trig_sin_cos_tan_pi_float4
+kernel void cs_t2722_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(float(tid)*0.0625f + 0.1250f), float(float(tid)*0.0625f + 0.1875f), float(float(tid)*0.0625f + 0.2500f), float(float(tid)*0.0625f + 0.3125f));
+    float4 c;
+    float4 s = sincos(x, c);
+    float4 r = s + c + tan(x * float4(float(0.5f))) + sinpi(x * float4(float(0.25f))) + cospi(x * float4(float(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2723: comp_invtrig_hyperbolic_float4
+kernel void cs_t2723_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(float(tid)*0.03125f - 0.25f));
+    float4 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 2.0f));
+}
+
+// 2724: comp_exp_log_pow_sqrt_float4
+kernel void cs_t2724_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(float(tid)*0.0625f + 0.5f));
+    float4 r = exp(x * float4(float(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, float4(float(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2725: comp_trig_sin_cos_tan_pi_half
+kernel void cs_t2725_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half x = half(float(tid)*0.0625f + 0.125f);
+    half c;
+    half s = sincos(x, c);
+    half r = s + c + tan(x * half(half(0.5f))) + sinpi(x * half(half(0.25f))) + cospi(x * half(half(0.25f)));
+    out[tid] = uint(round((float(r) + 50.0f) * 8.0f));
+}
+
+// 2726: comp_invtrig_hyperbolic_half
+kernel void cs_t2726_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half x = half(half(float(tid)*0.03125f - 0.25f));
+    half r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 8.0f));
+}
+
+// 2727: comp_exp_log_pow_sqrt_half
+kernel void cs_t2727_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half x = half(half(float(tid)*0.0625f + 0.5f));
+    half r = exp(x * half(half(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, half(half(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r) + 50.0f) * 2.0f));
+}
+
+// 2728: comp_trig_sin_cos_tan_pi_half2
+kernel void cs_t2728_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 x = half2(half(float(tid)*0.0625f + 0.1250f), half(float(tid)*0.0625f + 0.1875f));
+    half2 c;
+    half2 s = sincos(x, c);
+    half2 r = s + c + tan(x * half2(half(0.5f))) + sinpi(x * half2(half(0.25f))) + cospi(x * half2(half(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 1.0f));
+}
+
+// 2729: comp_invtrig_hyperbolic_half2
+kernel void cs_t2729_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 x = half2(half(float(tid)*0.03125f - 0.25f));
+    half2 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 8.0f));
+}
+
+// 2730: comp_exp_log_pow_sqrt_half2
+kernel void cs_t2730_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 x = half2(half(float(tid)*0.0625f + 0.5f));
+    half2 r = exp(x * half2(half(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, half2(half(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 2.0f));
+}
+
+// 2731: comp_trig_sin_cos_tan_pi_half3
+kernel void cs_t2731_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 x = half3(half(float(tid)*0.0625f + 0.1250f), half(float(tid)*0.0625f + 0.1875f), half(float(tid)*0.0625f + 0.2500f));
+    half3 c;
+    half3 s = sincos(x, c);
+    half3 r = s + c + tan(x * half3(half(0.5f))) + sinpi(x * half3(half(0.25f))) + cospi(x * half3(half(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 8.0f));
+}
+
+// 2732: comp_invtrig_hyperbolic_half3
+kernel void cs_t2732_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 x = half3(half(float(tid)*0.03125f - 0.25f));
+    half3 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 8.0f));
+}
+
+// 2733: comp_exp_log_pow_sqrt_half3
+kernel void cs_t2733_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 x = half3(half(float(tid)*0.0625f + 0.5f));
+    half3 r = exp(x * half3(half(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, half3(half(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 2.0f));
+}
+
+// 2734: comp_trig_sin_cos_tan_pi_half4
+kernel void cs_t2734_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 x = half4(half(float(tid)*0.0625f + 0.1250f), half(float(tid)*0.0625f + 0.1875f), half(float(tid)*0.0625f + 0.2500f), half(float(tid)*0.0625f + 0.3125f));
+    half4 c;
+    half4 s = sincos(x, c);
+    half4 r = s + c + tan(x * half4(half(0.5f))) + sinpi(x * half4(half(0.25f))) + cospi(x * half4(half(0.25f)));
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 2.0f));
+}
+
+// 2735: comp_invtrig_hyperbolic_half4
+kernel void cs_t2735_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 x = half4(half(float(tid)*0.03125f - 0.25f));
+    half4 r = asin(x) + acos(x) + atan(x) + sinh(x) + cosh(x) + tanh(x) + asinh(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 2.0f));
+}
+
+// 2736: comp_exp_log_pow_sqrt_half4
+kernel void cs_t2736_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 x = half4(half(float(tid)*0.0625f + 0.5f));
+    half4 r = exp(x * half4(half(0.5f))) + exp2(x) + log(x) + log2(x) + log10(x) + pow(x, half4(half(1.5f))) + sqrt(x) + rsqrt(x);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 1.0f));
+}
+
+// 2737: comp_frexp_ldexp_modf_float
+kernel void cs_t2737_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(float(tid + 1u) * 0.375f);
+    int e;
+    float m = frexp(x, e);
+    float ld = ldexp(m, e + int(1));
+    float ip;
+    float fp = modf(x, ip);
+    float r = ld + ip + fp;
+    out[tid] = uint(round((r + float(e) + 100.0f) * 16.0f));
+}
+
+// 2738: comp_minmax_median3_float
+kernel void cs_t2738_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a = float(float(tid)*0.25f - 2.0f), b = float(1.5f - float(tid)*0.125f), c = float(0.5f);
+    float r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((r + 100.0f) * 16.0f));
+}
+
+// 2739: comp_frexp_ldexp_modf_float2
+kernel void cs_t2739_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(tid + 1u) * 0.375f);
+    int2 e;
+    float2 m = frexp(x, e);
+    float2 ld = ldexp(m, e + int2(1));
+    float2 ip;
+    float2 fp = modf(x, ip);
+    float2 r = ld + ip + fp;
+    out[tid] = uint(round((r.x + r.y + float(e.x) + float(e.y) + 100.0f) * 16.0f));
+}
+
+// 2740: comp_minmax_median3_float2
+kernel void cs_t2740_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(tid)*0.25f - 2.0f), b = float2(1.5f - float(tid)*0.125f), c = float2(0.5f);
+    float2 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((r.x + r.y + 100.0f) * 16.0f));
+}
+
+// 2741: comp_frexp_ldexp_modf_float3
+kernel void cs_t2741_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 x = float3(float(tid + 1u) * 0.375f);
+    int3 e;
+    float3 m = frexp(x, e);
+    float3 ld = ldexp(m, e + int3(1));
+    float3 ip;
+    float3 fp = modf(x, ip);
+    float3 r = ld + ip + fp;
+    out[tid] = uint(round((r.x + r.y + r.z + float(e.x) + float(e.y) + float(e.z) + 100.0f) * 16.0f));
+}
+
+// 2742: comp_minmax_median3_float3
+kernel void cs_t2742_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 a = float3(float(tid)*0.25f - 2.0f), b = float3(1.5f - float(tid)*0.125f), c = float3(0.5f);
+    float3 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((r.x + r.y + r.z + 100.0f) * 16.0f));
+}
+
+// 2743: comp_frexp_ldexp_modf_float4
+kernel void cs_t2743_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 x = float4(float(tid + 1u) * 0.375f);
+    int4 e;
+    float4 m = frexp(x, e);
+    float4 ld = ldexp(m, e + int4(1));
+    float4 ip;
+    float4 fp = modf(x, ip);
+    float4 r = ld + ip + fp;
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + float(e.x) + float(e.y) + float(e.z) + float(e.w) + 100.0f) * 16.0f));
+}
+
+// 2744: comp_minmax_median3_float4
+kernel void cs_t2744_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(float(tid)*0.25f - 2.0f), b = float4(1.5f - float(tid)*0.125f), c = float4(0.5f);
+    float4 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + 100.0f) * 16.0f));
+}
+
+// 2745: comp_minmax_median3_half
+kernel void cs_t2745_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half a = half(half(float(tid)*0.25f - 2.0f)), b = half(half(1.5f - float(tid)*0.125f)), c = half(0.5h);
+    half r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((float(r) + 100.0f) * 8.0f));
+}
+
+// 2746: comp_classify_float_w1
+kernel void cs_t2746_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float f = (tid == 0u) ? 0.0f : ((tid == 1u) ? -0.0f : ((tid == 2u) ? (1.0f/0.0f) : ((tid == 3u) ? (0.0f/0.0f) : float(int(tid)-8)*0.25f)));
+    float v = f;
+    uint m = (any(isnan(v))?1u:0u) | (any(isinf(v))?2u:0u) | (all(isfinite(v))?4u:0u) | (any(signbit(v))?8u:0u) | (all(isnormal(v))?16u:0u);
+    out[tid] = m;
+}
+
+// 2747: comp_minmax_median3_half2
+kernel void cs_t2747_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 a = half2(half(float(tid)*0.25f - 2.0f)), b = half2(half(1.5f - float(tid)*0.125f)), c = half2(0.5h);
+    half2 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((float(r.x) + float(r.y) + 100.0f) * 8.0f));
+}
+
+// 2748: comp_classify_float_w2
+kernel void cs_t2748_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float f = (tid == 0u) ? 0.0f : ((tid == 1u) ? -0.0f : ((tid == 2u) ? (1.0f/0.0f) : ((tid == 3u) ? (0.0f/0.0f) : float(int(tid)-8)*0.25f)));
+    float2 v = float2(f);
+    uint m = (any(isnan(v))?1u:0u) | (any(isinf(v))?2u:0u) | (all(isfinite(v))?4u:0u) | (any(signbit(v))?8u:0u) | (all(isnormal(v))?16u:0u);
+    out[tid] = m;
+}
+
+// 2749: comp_minmax_median3_half3
+kernel void cs_t2749_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 a = half3(half(float(tid)*0.25f - 2.0f)), b = half3(half(1.5f - float(tid)*0.125f)), c = half3(0.5h);
+    half3 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 100.0f) * 8.0f));
+}
+
+// 2750: comp_classify_float_w3
+kernel void cs_t2750_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float f = (tid == 0u) ? 0.0f : ((tid == 1u) ? -0.0f : ((tid == 2u) ? (1.0f/0.0f) : ((tid == 3u) ? (0.0f/0.0f) : float(int(tid)-8)*0.25f)));
+    float3 v = float3(f);
+    uint m = (any(isnan(v))?1u:0u) | (any(isinf(v))?2u:0u) | (all(isfinite(v))?4u:0u) | (any(signbit(v))?8u:0u) | (all(isnormal(v))?16u:0u);
+    out[tid] = m;
+}
+
+// 2751: comp_minmax_median3_half4
+kernel void cs_t2751_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a = half4(half(float(tid)*0.25f - 2.0f)), b = half4(half(1.5f - float(tid)*0.125f)), c = half4(0.5h);
+    half4 r = min(a, b) + max(a, b) + min3(a, b, c) + max3(a, b, c) + median3(a, b, c);
+    out[tid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 100.0f) * 8.0f));
+}
+
+// 2752: comp_classify_float_w4
+kernel void cs_t2752_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float f = (tid == 0u) ? 0.0f : ((tid == 1u) ? -0.0f : ((tid == 2u) ? (1.0f/0.0f) : ((tid == 3u) ? (0.0f/0.0f) : float(int(tid)-8)*0.25f)));
+    float4 v = float4(f);
+    uint m = (any(isnan(v))?1u:0u) | (any(isinf(v))?2u:0u) | (all(isfinite(v))?4u:0u) | (any(signbit(v))?8u:0u) | (all(isnormal(v))?16u:0u);
+    out[tid] = m;
+}
+
+// 2753: comp_geom_dot_len_dist_norm_float2
+kernel void cs_t2753_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f));
+    float2 b = float2(float(0.25f), float(0.75f));
+    float2 na = normalize(a);
+    float s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 16.0f));
+}
+
+// 2754: comp_geom_reflect_refract_ff_float2
+kernel void cs_t2754_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 i = normalize(float2(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f)));
+    float2 n = normalize(float2(float(0.25f), float(0.75f)));
+    float2 rf = reflect(i, n);
+    float2 rr = refract(i, n, float(0.75f));
+    float2 ff = faceforward(n, i, i + float2(float(0.5f)));
+    float s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 16.0f));
+}
+
+// 2755: comp_geom_dot_len_dist_norm_float3
+kernel void cs_t2755_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 a = float3(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f), float(float(tid+1u)*0.25f + 1.00f));
+    float3 b = float3(float(0.25f), float(0.75f), float(1.25f));
+    float3 na = normalize(a);
+    float s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 16.0f));
+}
+
+// 2756: comp_geom_reflect_refract_ff_float3
+kernel void cs_t2756_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 i = normalize(float3(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f), float(float(tid+1u)*0.25f + 1.00f)));
+    float3 n = normalize(float3(float(0.25f), float(0.75f), float(1.25f)));
+    float3 rf = reflect(i, n);
+    float3 rr = refract(i, n, float(0.75f));
+    float3 ff = faceforward(n, i, i + float3(float(0.5f)));
+    float s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 16.0f));
+}
+
+// 2757: comp_geom_dot_len_dist_norm_float4
+kernel void cs_t2757_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f), float(float(tid+1u)*0.25f + 1.00f), float(float(tid+1u)*0.25f + 1.50f));
+    float4 b = float4(float(0.25f), float(0.75f), float(1.25f), float(1.75f));
+    float4 na = normalize(a);
+    float s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 16.0f));
+}
+
+// 2758: comp_geom_reflect_refract_ff_float4
+kernel void cs_t2758_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 i = normalize(float4(float(float(tid+1u)*0.25f + 0.00f), float(float(tid+1u)*0.25f + 0.50f), float(float(tid+1u)*0.25f + 1.00f), float(float(tid+1u)*0.25f + 1.50f)));
+    float4 n = normalize(float4(float(0.25f), float(0.75f), float(1.25f), float(1.75f)));
+    float4 rf = reflect(i, n);
+    float4 rr = refract(i, n, float(0.75f));
+    float4 ff = faceforward(n, i, i + float4(float(0.5f)));
+    float s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 16.0f));
+}
+
+// 2759: comp_geom_dot_len_dist_norm_half2
+kernel void cs_t2759_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 a = half2(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f));
+    half2 b = half2(half(0.25f), half(0.75f));
+    half2 na = normalize(a);
+    half s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 8.0f));
+}
+
+// 2760: comp_geom_reflect_refract_ff_half2
+kernel void cs_t2760_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 i = normalize(half2(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f)));
+    half2 n = normalize(half2(half(0.25f), half(0.75f)));
+    half2 rf = reflect(i, n);
+    half2 rr = refract(i, n, half(0.75f));
+    half2 ff = faceforward(n, i, i + half2(half(0.5f)));
+    half s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 2.0f));
+}
+
+// 2761: comp_geom_dot_len_dist_norm_half3
+kernel void cs_t2761_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 a = half3(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f), half(float(tid+1u)*0.25f + 1.00f));
+    half3 b = half3(half(0.25f), half(0.75f), half(1.25f));
+    half3 na = normalize(a);
+    half s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 1.0f));
+}
+
+// 2762: comp_geom_reflect_refract_ff_half3
+kernel void cs_t2762_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half3 i = normalize(half3(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f), half(float(tid+1u)*0.25f + 1.00f)));
+    half3 n = normalize(half3(half(0.25f), half(0.75f), half(1.25f)));
+    half3 rf = reflect(i, n);
+    half3 rr = refract(i, n, half(0.75f));
+    half3 ff = faceforward(n, i, i + half3(half(0.5f)));
+    half s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 2.0f));
+}
+
+// 2763: comp_geom_dot_len_dist_norm_half4
+kernel void cs_t2763_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a = half4(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f), half(float(tid+1u)*0.25f + 1.00f), half(float(tid+1u)*0.25f + 1.50f));
+    half4 b = half4(half(0.25f), half(0.75f), half(1.25f), half(1.75f));
+    half4 na = normalize(a);
+    half s = dot(a, b) + length(a) + length_squared(b) + distance(a, b) + distance_squared(a, b) + dot(na, normalize(b));
+    out[tid] = uint(round((float(s) + 100.0f) * 8.0f));
+}
+
+// 2764: comp_geom_reflect_refract_ff_half4
+kernel void cs_t2764_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 i = normalize(half4(half(float(tid+1u)*0.25f + 0.00f), half(float(tid+1u)*0.25f + 0.50f), half(float(tid+1u)*0.25f + 1.00f), half(float(tid+1u)*0.25f + 1.50f)));
+    half4 n = normalize(half4(half(0.25f), half(0.75f), half(1.25f), half(1.75f)));
+    half4 rf = reflect(i, n);
+    half4 rr = refract(i, n, half(0.75f));
+    half4 ff = faceforward(n, i, i + half4(half(0.5f)));
+    half s = dot(rf, rr) + dot(ff, rf) + length(rr);
+    out[tid] = uint(round((float(s) + 50.0f) * 2.0f));
+}
+
+// 2765: comp_geom_cross_float3_half3
+kernel void cs_t2765_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 a = float3(float(tid)*0.25f + 1.0f, 2.0f, -0.5f), b = float3(0.5f, -1.0f, 1.5f);
+    float3 c = cross(a, b);
+    half3 hc = cross(half3(a), half3(b));
+    out[tid] = uint(round((c.x + c.y + c.z + float(hc.x + hc.y + hc.z) + 100.0f) * 8.0f));
+}
+
+// 2766: comp_atan2_float2_float4
+kernel void cs_t2766_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 y2 = float2(float(tid)*0.1f - 0.77f, 0.5f), x2 = float2(1.0f, float(tid)*0.1f - 0.53f);
+    float2 r2 = atan2(y2, x2);
+    float4 r4 = atan2(float4(y2, -y2), float4(x2, x2 + 0.5f));
+    out[tid] = uint(round((r2.x + r2.y + r4.x + r4.y + r4.z + r4.w + 50.0f) * 16.0f));
+}
+
+// 2767: comp_powr_exp10_tanpi_f32
+kernel void cs_t2767_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float x = float(tid)*0.05f + 0.25f;
+    float r = powr(x, 1.5f) + exp10(x * 0.5f) + tanpi(x * 0.2f);
+    out[tid] = uint(round((r + 50.0f) * 16.0f));
+}
+
+// 2768: comp_acosh_atanh_f32_vec2
+kernel void cs_t2768_w67(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 x = float2(float(tid)*0.05f + 1.25f, float(tid)*0.04f + 1.5f);
+    float2 y = float2(float(tid)*0.04f - 0.3f, 0.25f);
+    float2 r = acosh(x) + atanh(y);
+    out[tid] = uint(round((r.x + r.y + 50.0f) * 16.0f));
+}
+
+// 2769: frag_math_pattern_00
+fragment float4 fs_t2769_w67(FSIn in [[stage_in]]) {
+    return float4(saturate(sin(in.uv.x*6.283f)*0.5f+0.5f), saturate(cos(in.uv.y*6.283f)*0.5f+0.5f), saturate(in.uv.x*in.uv.y), 1.0f);
+}
+
+// 2770: frag_math_pattern_01
+fragment float4 fs_t2770_w67(FSIn in [[stage_in]]) {
+    return float4(saturate(exp2(in.uv.x)-1.0f), saturate(log2(in.uv.y+1.0f)), saturate(sqrt(in.uv.x)), 1.0f);
+}
+
+// 2771: frag_math_pattern_02
+fragment float4 fs_t2771_w67(FSIn in [[stage_in]]) {
+    return float4(saturate(fract(in.uv.x*4.0f)), saturate(floor(in.uv.y*4.0f)/4.0f), saturate(ceil(in.uv.x*4.0f)/4.0f), 1.0f);
+}
+
+// 2772: frag_math_pattern_03
+fragment float4 fs_t2772_w67(FSIn in [[stage_in]]) {
+    return float4(saturate(smoothstep(0.2f,0.8f,in.uv.x)), saturate(step(0.5f,in.uv.y)), saturate(mix(in.uv.x,in.uv.y,0.5f)), 1.0f);
+}
+
+// 2773: frag_math_pattern_04
+fragment float4 fs_t2773_w67(FSIn in [[stage_in]]) {
+    float2 p = in.uv*2.0f-1.0f; float d = length(p); return float4(saturate(1.0f-d), saturate(d*0.7f), saturate(abs(p.x*p.y)), 1.0f);
+}
+
+// 2774: frag_math_pattern_05
+fragment float4 fs_t2774_w67(FSIn in [[stage_in]]) {
+    float3 n = normalize(float3(in.uv*2.0f-1.0f, 1.0f)); float3 r = reflect(float3(0,0,-1), n); return float4(r*0.5f+0.5f, 1.0f);
+}
+
+// 2775: frag_math_pattern_06
+fragment float4 fs_t2775_w67(FSIn in [[stage_in]]) {
+    float3 n = normalize(float3(in.uv*2.0f-1.0f, 1.0f)); float3 r = refract(float3(0,0,-1), n, 0.75f); return float4(saturate(r*0.5f+0.5f), 1.0f);
+}
+
+// 2776: frag_math_pattern_07
+fragment float4 fs_t2776_w67(FSIn in [[stage_in]]) {
+    float v = in.uv.x*in.uv.x + in.uv.y*in.uv.y; return float4(saturate(abs(dfdx(v))*32.0f), saturate(abs(dfdy(v))*32.0f), saturate(fwidth(v)*24.0f), 1.0f);
+}
+
+// 2777: frag_math_pattern_08
+fragment float4 fs_t2777_w67(FSIn in [[stage_in]]) {
+    float2 v = float2(in.uv.x*in.uv.y, in.uv.x-in.uv.y); return float4(saturate(length(dfdx(v))*32.0f), saturate(length(dfdy(v))*32.0f), saturate(length(fwidth(v))*24.0f), 1.0f);
+}
+
+// 2778: frag_math_pattern_09
+fragment float4 fs_t2778_w67(FSIn in [[stage_in]]) {
+    float3 v = float3(in.uv.x, in.uv.y, in.uv.x*in.uv.y); return float4(saturate(abs(dfdx(v))*32.0f), 1.0f);
+}
+
+// 2779: frag_math_pattern_10
+fragment float4 fs_t2779_w67(FSIn in [[stage_in]]) {
+    float4 v = float4(in.uv.x, in.uv.y, in.uv.x+in.uv.y, in.uv.x-in.uv.y); return float4(saturate(abs(dfdy(v).xyz)*32.0f), 1.0f);
+}
+
+// 2780: frag_math_pattern_11
+fragment float4 fs_t2780_w67(FSIn in [[stage_in]]) {
+    half2 h = half2(half(in.uv.x), half(in.uv.y)); return float4(float(sin(h.x*3.14h)*0.5h+0.5h), float(cos(h.y*3.14h)*0.5h+0.5h), float(sqrt(h.x)), 1.0f);
+}
+
+// 2781: frag_math_pattern_12
+fragment float4 fs_t2781_w67(FSIn in [[stage_in]]) {
+    float a = atan2(in.uv.y-0.5f, in.uv.x-0.5f); return float4(saturate(a/6.283f+0.5f), saturate(sinh(in.uv.x)*0.5f), saturate(tanh(in.uv.y)), 1.0f);
+}
+
+// 2782: frag_math_pattern_13
+fragment float4 fs_t2782_w67(FSIn in [[stage_in]]) {
+    float r = fmod(in.uv.x*3.5f, 1.0f); float g = fdim(in.uv.y, 0.25f); float b = copysign(0.5f, in.uv.x-0.5f)+0.5f; return float4(r, g, b, 1.0f);
+}
+
+// 2783: frag_math_pattern_14
+fragment float4 fs_t2783_w67(FSIn in [[stage_in]]) {
+    float r = rsqrt(in.uv.x + 1.0f); float g = pow(in.uv.y + 0.1f, 2.2f); float b = exp(-in.uv.x); return float4(saturate(r), saturate(g), saturate(b), 1.0f);
+}
+
+// 2784: frag_math_pattern_15
+fragment float4 fs_t2784_w67(FSIn in [[stage_in]]) {
+    float r = sinpi(in.uv.x); float g = cospi(in.uv.y)*0.5f+0.5f; float b = saturate(log10(in.uv.x*9.0f+1.0f)); return float4(saturate(r), saturate(g), b, 1.0f);
+}
+
+// 2785: frag_math_pattern_16
+fragment float4 fs_t2785_w67(FSIn in [[stage_in]]) {
+    float r = asin(in.uv.x*0.9f)/1.57f; float g = acos(in.uv.y*0.9f)/1.57f; float b = atan(in.uv.x*2.0f)/1.57f; return float4(saturate(r), saturate(g), saturate(b), 1.0f);
+}
+
+// 2786: frag_math_pattern_17
+fragment float4 fs_t2786_w67(FSIn in [[stage_in]]) {
+    float r = round(in.uv.x*5.0f)/5.0f; float g = rint(in.uv.y*5.0f)/5.0f; float b = trunc(in.uv.x*5.0f)/5.0f; return float4(saturate(r), saturate(g), saturate(b), 1.0f);
+}
+
+// 2787: frag_math_pattern_18
+fragment float4 fs_t2787_w67(FSIn in [[stage_in]]) {
+    float ip; float fp = modf(in.uv.x*4.0f, ip); int e; float m = frexp(in.uv.y+0.5f, e); return float4(fp, ip/4.0f, saturate(m), 1.0f);
+}
+
+// 2788: frag_math_pattern_19
+fragment float4 fs_t2788_w67(FSIn in [[stage_in]]) {
+    float3 a = float3(in.uv.x, in.uv.y, 0.5f), b = float3(0.5f, 1.0f-in.uv.x, in.uv.y); float3 c = cross(a, b); return float4(saturate(c*0.5f+0.5f), 1.0f);
+}
+
+// 2789: comp_mat_float_2x2_full
+kernel void cs_t2789_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float2x2 m = float2x2(float2(float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float2(float(0.50f + t*0.125f), float(0.50f + t*0.125f)));
+    float2x2 mt = transpose(m);
+    float2 mv = m * float2(float(0.5f), float(0.5f));
+    float2 vm = float2(float(0.25f), float(0.25f)) * m;
+    float2 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2790: comp_mat_float_2x3_full
+kernel void cs_t2790_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float2x3 m = float2x3(float3(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float3(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)));
+    float3x2 mt = transpose(m);
+    float3 mv = m * float2(float(0.5f), float(0.5f));
+    float2 vm = float3(float(0.25f), float(0.25f), float(0.25f)) * m;
+    float3 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2791: comp_mat_float_2x4_full
+kernel void cs_t2791_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float2x4 m = float2x4(float4(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float4(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)));
+    float4x2 mt = transpose(m);
+    float4 mv = m * float2(float(0.5f), float(0.5f));
+    float2 vm = float4(float(0.25f), float(0.25f), float(0.25f), float(0.25f)) * m;
+    float4 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2792: comp_mat_float_3x2_full
+kernel void cs_t2792_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float3x2 m = float3x2(float2(float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float2(float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float2(float(0.75f + t*0.125f), float(0.75f + t*0.125f)));
+    float2x3 mt = transpose(m);
+    float2 mv = m * float3(float(0.5f), float(0.5f), float(0.5f));
+    float3 vm = float2(float(0.25f), float(0.25f)) * m;
+    float2 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2793: comp_mat_float_3x3_full
+kernel void cs_t2793_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float3x3 m = float3x3(float3(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float3(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float3(float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f)));
+    float3x3 mt = transpose(m);
+    float3 mv = m * float3(float(0.5f), float(0.5f), float(0.5f));
+    float3 vm = float3(float(0.25f), float(0.25f), float(0.25f)) * m;
+    float3 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2794: comp_mat_float_3x4_full
+kernel void cs_t2794_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float3x4 m = float3x4(float4(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float4(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float4(float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f)));
+    float4x3 mt = transpose(m);
+    float4 mv = m * float3(float(0.5f), float(0.5f), float(0.5f));
+    float3 vm = float4(float(0.25f), float(0.25f), float(0.25f), float(0.25f)) * m;
+    float4 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2795: comp_mat_float_4x2_full
+kernel void cs_t2795_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float4x2 m = float4x2(float2(float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float2(float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float2(float(0.75f + t*0.125f), float(0.75f + t*0.125f)), float2(float(1.00f + t*0.125f), float(1.00f + t*0.125f)));
+    float2x4 mt = transpose(m);
+    float2 mv = m * float4(float(0.5f), float(0.5f), float(0.5f), float(0.5f));
+    float4 vm = float2(float(0.25f), float(0.25f)) * m;
+    float2 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2796: comp_mat_float_4x3_full
+kernel void cs_t2796_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float4x3 m = float4x3(float3(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float3(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float3(float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f)), float3(float(1.00f + t*0.125f), float(1.00f + t*0.125f), float(1.00f + t*0.125f)));
+    float3x4 mt = transpose(m);
+    float3 mv = m * float4(float(0.5f), float(0.5f), float(0.5f), float(0.5f));
+    float4 vm = float3(float(0.25f), float(0.25f), float(0.25f)) * m;
+    float3 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2797: comp_mat_float_4x4_full
+kernel void cs_t2797_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    float4x4 m = float4x4(float4(float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f), float(0.25f + t*0.125f)), float4(float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f), float(0.50f + t*0.125f)), float4(float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f), float(0.75f + t*0.125f)), float4(float(1.00f + t*0.125f), float(1.00f + t*0.125f), float(1.00f + t*0.125f), float(1.00f + t*0.125f)));
+    float4x4 mt = transpose(m);
+    float4 mv = m * float4(float(0.5f), float(0.5f), float(0.5f), float(0.5f));
+    float4 vm = float4(float(0.25f), float(0.25f), float(0.25f), float(0.25f)) * m;
+    float4 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 16.0f));
+}
+
+// 2798: comp_mat_half_2x2_full
+kernel void cs_t2798_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half2x2 m = half2x2(half2(half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half2(half(0.50f + t*0.125f), half(0.50f + t*0.125f)));
+    half2x2 mt = transpose(m);
+    half2 mv = m * half2(half(0.5f), half(0.5f));
+    half2 vm = half2(half(0.25f), half(0.25f)) * m;
+    half2 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2799: comp_mat_half_2x3_full
+kernel void cs_t2799_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half2x3 m = half2x3(half3(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half3(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)));
+    half3x2 mt = transpose(m);
+    half3 mv = m * half2(half(0.5f), half(0.5f));
+    half2 vm = half3(half(0.25f), half(0.25f), half(0.25f)) * m;
+    half3 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2800: comp_mat_half_2x4_full
+kernel void cs_t2800_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half2x4 m = half2x4(half4(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half4(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)));
+    half4x2 mt = transpose(m);
+    half4 mv = m * half2(half(0.5f), half(0.5f));
+    half2 vm = half4(half(0.25f), half(0.25f), half(0.25f), half(0.25f)) * m;
+    half4 col0 = m[tid % 2u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2801: comp_mat_half_3x2_full
+kernel void cs_t2801_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half3x2 m = half3x2(half2(half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half2(half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half2(half(0.75f + t*0.125f), half(0.75f + t*0.125f)));
+    half2x3 mt = transpose(m);
+    half2 mv = m * half3(half(0.5f), half(0.5f), half(0.5f));
+    half3 vm = half2(half(0.25f), half(0.25f)) * m;
+    half2 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2802: comp_mat_half_3x3_full
+kernel void cs_t2802_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half3x3 m = half3x3(half3(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half3(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half3(half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f)));
+    half3x3 mt = transpose(m);
+    half3 mv = m * half3(half(0.5f), half(0.5f), half(0.5f));
+    half3 vm = half3(half(0.25f), half(0.25f), half(0.25f)) * m;
+    half3 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2803: comp_mat_half_3x4_full
+kernel void cs_t2803_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half3x4 m = half3x4(half4(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half4(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half4(half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f)));
+    half4x3 mt = transpose(m);
+    half4 mv = m * half3(half(0.5f), half(0.5f), half(0.5f));
+    half3 vm = half4(half(0.25f), half(0.25f), half(0.25f), half(0.25f)) * m;
+    half4 col0 = m[tid % 3u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y) + float(vm.z)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2804: comp_mat_half_4x2_full
+kernel void cs_t2804_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half4x2 m = half4x2(half2(half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half2(half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half2(half(0.75f + t*0.125f), half(0.75f + t*0.125f)), half2(half(1.00f + t*0.125f), half(1.00f + t*0.125f)));
+    half2x4 mt = transpose(m);
+    half2 mv = m * half4(half(0.5f), half(0.5f), half(0.5f), half(0.5f));
+    half4 vm = half2(half(0.25f), half(0.25f)) * m;
+    half2 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2805: comp_mat_half_4x3_full
+kernel void cs_t2805_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half4x3 m = half4x3(half3(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half3(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half3(half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f)), half3(half(1.00f + t*0.125f), half(1.00f + t*0.125f), half(1.00f + t*0.125f)));
+    half3x4 mt = transpose(m);
+    half3 mv = m * half4(half(0.5f), half(0.5f), half(0.5f), half(0.5f));
+    half4 vm = half3(half(0.25f), half(0.25f), half(0.25f)) * m;
+    half3 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x);
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2806: comp_mat_half_4x4_full
+kernel void cs_t2806_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.25f;
+    half4x4 m = half4x4(half4(half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f), half(0.25f + t*0.125f)), half4(half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f), half(0.50f + t*0.125f)), half4(half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f), half(0.75f + t*0.125f)), half4(half(1.00f + t*0.125f), half(1.00f + t*0.125f), half(1.00f + t*0.125f), half(1.00f + t*0.125f)));
+    half4x4 mt = transpose(m);
+    half4 mv = m * half4(half(0.5f), half(0.5f), half(0.5f), half(0.5f));
+    half4 vm = half4(half(0.25f), half(0.25f), half(0.25f), half(0.25f)) * m;
+    half4 col0 = m[tid % 4u];
+    float s = (float(mv.x) + float(mv.y) + float(mv.z) + float(mv.w)) + (float(vm.x) + float(vm.y) + float(vm.z) + float(vm.w)) + float(col0.x) + float((mt * mv).x) + float(determinant(m));
+    out[tid] = uint(round((s + 100.0f) * 8.0f));
+}
+
+// 2807: comp_matchain_2x3_mul_2x2
+kernel void cs_t2807_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float2x3 A = float2x3(float3(0.25f + t, 0.25f + t, 0.25f + t), float3(0.50f + t, 0.50f + t, 0.50f + t));
+    float2x2 B = float2x2(float2(0.25f, 0.50f), float2(0.25f, 0.50f));
+    float2x3 C = A * B;
+    float3 r = C * float2(0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + 50.0f) * 16.0f));
+}
+
+// 2808: comp_matchain_2x3_mul_4x2
+kernel void cs_t2808_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float2x3 A = float2x3(float3(0.25f + t, 0.25f + t, 0.25f + t), float3(0.50f + t, 0.50f + t, 0.50f + t));
+    float4x2 B = float4x2(float2(0.25f, 0.50f), float2(0.25f, 0.50f), float2(0.25f, 0.50f), float2(0.25f, 0.50f));
+    float4x3 C = A * B;
+    float3 r = C * float4(0.5f, 0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + 50.0f) * 16.0f));
+}
+
+// 2809: comp_matchain_2x4_mul_2x2
+kernel void cs_t2809_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float2x4 A = float2x4(float4(0.25f + t, 0.25f + t, 0.25f + t, 0.25f + t), float4(0.50f + t, 0.50f + t, 0.50f + t, 0.50f + t));
+    float2x2 B = float2x2(float2(0.25f, 0.50f), float2(0.25f, 0.50f));
+    float2x4 C = A * B;
+    float4 r = C * float2(0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + 50.0f) * 16.0f));
+}
+
+// 2810: comp_matchain_2x4_mul_3x2
+kernel void cs_t2810_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float2x4 A = float2x4(float4(0.25f + t, 0.25f + t, 0.25f + t, 0.25f + t), float4(0.50f + t, 0.50f + t, 0.50f + t, 0.50f + t));
+    float3x2 B = float3x2(float2(0.25f, 0.50f), float2(0.25f, 0.50f), float2(0.25f, 0.50f));
+    float3x4 C = A * B;
+    float4 r = C * float3(0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + 50.0f) * 16.0f));
+}
+
+// 2811: comp_matchain_3x2_mul_3x3
+kernel void cs_t2811_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float3x2 A = float3x2(float2(0.25f + t, 0.25f + t), float2(0.50f + t, 0.50f + t), float2(0.75f + t, 0.75f + t));
+    float3x3 B = float3x3(float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f));
+    float3x2 C = A * B;
+    float2 r = C * float3(0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + 50.0f) * 16.0f));
+}
+
+// 2812: comp_matchain_3x2_mul_4x3
+kernel void cs_t2812_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float3x2 A = float3x2(float2(0.25f + t, 0.25f + t), float2(0.50f + t, 0.50f + t), float2(0.75f + t, 0.75f + t));
+    float4x3 B = float4x3(float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f));
+    float4x2 C = A * B;
+    float2 r = C * float4(0.5f, 0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + 50.0f) * 16.0f));
+}
+
+// 2813: comp_matchain_3x4_mul_2x3
+kernel void cs_t2813_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float3x4 A = float3x4(float4(0.25f + t, 0.25f + t, 0.25f + t, 0.25f + t), float4(0.50f + t, 0.50f + t, 0.50f + t, 0.50f + t), float4(0.75f + t, 0.75f + t, 0.75f + t, 0.75f + t));
+    float2x3 B = float2x3(float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f));
+    float2x4 C = A * B;
+    float4 r = C * float2(0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + 50.0f) * 16.0f));
+}
+
+// 2814: comp_matchain_3x4_mul_3x3
+kernel void cs_t2814_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float3x4 A = float3x4(float4(0.25f + t, 0.25f + t, 0.25f + t, 0.25f + t), float4(0.50f + t, 0.50f + t, 0.50f + t, 0.50f + t), float4(0.75f + t, 0.75f + t, 0.75f + t, 0.75f + t));
+    float3x3 B = float3x3(float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f), float3(0.25f, 0.50f, 0.75f));
+    float3x4 C = A * B;
+    float4 r = C * float3(0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + r.w + 50.0f) * 16.0f));
+}
+
+// 2815: comp_matchain_4x2_mul_3x4
+kernel void cs_t2815_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float4x2 A = float4x2(float2(0.25f + t, 0.25f + t), float2(0.50f + t, 0.50f + t), float2(0.75f + t, 0.75f + t), float2(1.00f + t, 1.00f + t));
+    float3x4 B = float3x4(float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f));
+    float3x2 C = A * B;
+    float2 r = C * float3(0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + 50.0f) * 16.0f));
+}
+
+// 2816: comp_matchain_4x2_mul_4x4
+kernel void cs_t2816_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float4x2 A = float4x2(float2(0.25f + t, 0.25f + t), float2(0.50f + t, 0.50f + t), float2(0.75f + t, 0.75f + t), float2(1.00f + t, 1.00f + t));
+    float4x4 B = float4x4(float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f));
+    float4x2 C = A * B;
+    float2 r = C * float4(0.5f, 0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + 50.0f) * 16.0f));
+}
+
+// 2817: comp_matchain_4x3_mul_2x4
+kernel void cs_t2817_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float4x3 A = float4x3(float3(0.25f + t, 0.25f + t, 0.25f + t), float3(0.50f + t, 0.50f + t, 0.50f + t), float3(0.75f + t, 0.75f + t, 0.75f + t), float3(1.00f + t, 1.00f + t, 1.00f + t));
+    float2x4 B = float2x4(float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f));
+    float2x3 C = A * B;
+    float3 r = C * float2(0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + 50.0f) * 16.0f));
+}
+
+// 2818: comp_matchain_4x3_mul_4x4
+kernel void cs_t2818_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t = float(tid & 3u) * 0.125f;
+    float4x3 A = float4x3(float3(0.25f + t, 0.25f + t, 0.25f + t), float3(0.50f + t, 0.50f + t, 0.50f + t), float3(0.75f + t, 0.75f + t, 0.75f + t), float3(1.00f + t, 1.00f + t, 1.00f + t));
+    float4x4 B = float4x4(float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f), float4(0.25f, 0.50f, 0.75f, 1.00f));
+    float4x3 C = A * B;
+    float3 r = C * float4(0.5f, 0.5f, 0.5f, 0.5f);
+    out[tid] = uint(round((r.x + r.y + r.z + 50.0f) * 16.0f));
+}
+
+// 2819: comp_cast_float4_to_half4
+kernel void cs_t2819_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 s = float4(float(float(tid)*0.5f + 1.0f), float(2.5f), float(3.0f), float(4.5f));
+    half4 d = half4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2820: comp_cast_half4_to_float4
+kernel void cs_t2820_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 s = half4(half(float(tid)*0.5f + 1.0f), half(2.5f), half(3.0f), half(4.5f));
+    float4 d = float4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2821: comp_cast_float4_to_int4
+kernel void cs_t2821_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 s = float4(float(float(tid)*0.5f + 1.0f), float(2.5f), float(3.0f), float(4.5f));
+    int4 d = int4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2822: comp_cast_float4_to_uint4
+kernel void cs_t2822_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 s = float4(float(float(tid)*0.5f + 1.0f), float(2.5f), float(3.0f), float(4.5f));
+    uint4 d = uint4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2823: comp_cast_int4_to_float4
+kernel void cs_t2823_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 s = int4(int(int(tid)*3 - 20), int(10), int(-5), int(15));
+    float4 d = float4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2824: comp_cast_uint4_to_float4
+kernel void cs_t2824_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 s = uint4(uint(tid*5u + 2u), uint(20u), uint(40u), uint(60u));
+    float4 d = float4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2825: comp_cast_half4_to_int4
+kernel void cs_t2825_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 s = half4(half(float(tid)*0.5f + 1.0f), half(2.5f), half(3.0f), half(4.5f));
+    int4 d = int4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2826: comp_cast_half4_to_uint4
+kernel void cs_t2826_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 s = half4(half(float(tid)*0.5f + 1.0f), half(2.5f), half(3.0f), half(4.5f));
+    uint4 d = uint4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2827: comp_cast_int4_to_half4
+kernel void cs_t2827_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 s = int4(int(int(tid)*3 - 20), int(10), int(-5), int(15));
+    half4 d = half4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2828: comp_cast_uint4_to_half4
+kernel void cs_t2828_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 s = uint4(uint(tid*5u + 2u), uint(20u), uint(40u), uint(60u));
+    half4 d = half4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2829: comp_cast_int4_to_short4
+kernel void cs_t2829_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 s = int4(int(int(tid)*3 - 20), int(10), int(-5), int(15));
+    short4 d = short4(s);
+    out[tid] = uint(ushort(d.x)) ^ (uint(ushort(d.y))<<8u) ^ (uint(ushort(d.z))<<16u) ^ (uint(ushort(d.w))<<24u);
+}
+
+// 2830: comp_cast_short4_to_int4
+kernel void cs_t2830_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 s = short4(short(int(tid)*3 - 20), short(10), short(-5), short(15));
+    int4 d = int4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2831: comp_cast_uint4_to_ushort4
+kernel void cs_t2831_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 s = uint4(uint(tid*5u + 2u), uint(20u), uint(40u), uint(60u));
+    ushort4 d = ushort4(s);
+    out[tid] = uint(ushort(d.x)) ^ (uint(ushort(d.y))<<8u) ^ (uint(ushort(d.z))<<16u) ^ (uint(ushort(d.w))<<24u);
+}
+
+// 2832: comp_cast_ushort4_to_uint4
+kernel void cs_t2832_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 s = ushort4(ushort(tid*5u + 2u), ushort(20u), ushort(40u), ushort(60u));
+    uint4 d = uint4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2833: comp_cast_int4_to_char4
+kernel void cs_t2833_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 s = int4(int(int(tid)*3 - 20), int(10), int(-5), int(15));
+    char4 d = char4(s);
+    out[tid] = uint(uchar(d.x)) ^ (uint(uchar(d.y))<<8u) ^ (uint(uchar(d.z))<<16u) ^ (uint(uchar(d.w))<<24u);
+}
+
+// 2834: comp_cast_char4_to_int4
+kernel void cs_t2834_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 s = char4(char(int(tid)*3 - 20), char(10), char(-5), char(15));
+    int4 d = int4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2835: comp_cast_uint4_to_uchar4
+kernel void cs_t2835_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 s = uint4(uint(tid*5u + 2u), uint(20u), uint(40u), uint(60u));
+    uchar4 d = uchar4(s);
+    out[tid] = uint(uchar(d.x)) ^ (uint(uchar(d.y))<<8u) ^ (uint(uchar(d.z))<<16u) ^ (uint(uchar(d.w))<<24u);
+}
+
+// 2836: comp_cast_uchar4_to_uint4
+kernel void cs_t2836_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 s = uchar4(uchar(tid*5u + 2u), uchar(20u), uchar(40u), uchar(60u));
+    uint4 d = uint4(s);
+    out[tid] = uint(uint(d.x)) ^ (uint(uint(d.y))<<8u) ^ (uint(uint(d.z))<<16u) ^ (uint(uint(d.w))<<24u);
+}
+
+// 2837: comp_cast_short4_to_char4
+kernel void cs_t2837_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 s = short4(short(int(tid)*3 - 20), short(10), short(-5), short(15));
+    char4 d = char4(s);
+    out[tid] = uint(uchar(d.x)) ^ (uint(uchar(d.y))<<8u) ^ (uint(uchar(d.z))<<16u) ^ (uint(uchar(d.w))<<24u);
+}
+
+// 2838: comp_cast_char4_to_short4
+kernel void cs_t2838_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char4 s = char4(char(int(tid)*3 - 20), char(10), char(-5), char(15));
+    short4 d = short4(s);
+    out[tid] = uint(ushort(d.x)) ^ (uint(ushort(d.y))<<8u) ^ (uint(ushort(d.z))<<16u) ^ (uint(ushort(d.w))<<24u);
+}
+
+// 2839: comp_cast_ushort4_to_uchar4
+kernel void cs_t2839_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort4 s = ushort4(ushort(tid*5u + 2u), ushort(20u), ushort(40u), ushort(60u));
+    uchar4 d = uchar4(s);
+    out[tid] = uint(uchar(d.x)) ^ (uint(uchar(d.y))<<8u) ^ (uint(uchar(d.z))<<16u) ^ (uint(uchar(d.w))<<24u);
+}
+
+// 2840: comp_cast_uchar4_to_ushort4
+kernel void cs_t2840_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 s = uchar4(uchar(tid*5u + 2u), uchar(20u), uchar(40u), uchar(60u));
+    ushort4 d = ushort4(s);
+    out[tid] = uint(ushort(d.x)) ^ (uint(ushort(d.y))<<8u) ^ (uint(ushort(d.z))<<16u) ^ (uint(ushort(d.w))<<24u);
+}
+
+// 2841: comp_cast_short4_to_float4
+kernel void cs_t2841_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short4 s = short4(short(int(tid)*3 - 20), short(10), short(-5), short(15));
+    float4 d = float4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2842: comp_cast_uchar4_to_half4
+kernel void cs_t2842_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar4 s = uchar4(uchar(tid*5u + 2u), uchar(20u), uchar(40u), uchar(60u));
+    half4 d = half4(s);
+    out[tid] = uint(round((float(d.x)+float(d.y)+float(d.z)+float(d.w)+200.0f)*8.0f));
+}
+
+// 2843: comp_astype_float_uint
+kernel void cs_t2843_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a = float(tid+1u)*0.375f; uint b = as_type<uint>(a); out[tid] = b ^ as_type<uint>(as_type<float>(b));
+}
+
+// 2844: comp_astype_float_int
+kernel void cs_t2844_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a = -float(tid+1u)*0.5f; int b = as_type<int>(a); out[tid] = uint(b) ^ as_type<uint>(as_type<float>(b));
+}
+
+// 2845: comp_astype_uint_half2
+kernel void cs_t2845_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = 0x3C003800u ^ (tid*0x01010101u); half2 h = as_type<half2>(a); out[tid] = as_type<uint>(h);
+}
+
+// 2846: comp_astype_uint_short2
+kernel void cs_t2846_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = 0x12345678u ^ (tid*0x11111111u); short2 s = as_type<short2>(a); out[tid] = uint(ushort(s.x)) | (uint(ushort(s.y))<<16u);
+}
+
+// 2847: comp_astype_uint_uchar4
+kernel void cs_t2847_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = 0xDEADBEEFu ^ (tid*0x01020304u); uchar4 b = as_type<uchar4>(a); out[tid] = uint(b.x)|(uint(b.y)<<8u)|(uint(b.z)<<16u)|(uint(b.w)<<24u);
+}
+
+// 2848: comp_astype_uint_char4
+kernel void cs_t2848_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a = 0x807F01FEu ^ (tid*0x03050709u); char4 b = as_type<char4>(a); out[tid] = uint(uchar(b.x))|(uint(uchar(b.y))<<8u)|(uint(uchar(b.z))<<16u)|(uint(uchar(b.w))<<24u);
+}
+
+// 2849: comp_astype_float2_uint2
+kernel void cs_t2849_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(tid)*0.5f, -1.25f); uint2 u = as_type<uint2>(a); float2 b = as_type<float2>(u); out[tid] = u.x ^ u.y ^ as_type<uint>(b.x);
+}
+
+// 2850: comp_astype_float2_int2
+kernel void cs_t2850_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(-float(tid)*0.25f, 3.5f); int2 i = as_type<int2>(a); out[tid] = uint(i.x ^ i.y);
+}
+
+// 2851: comp_astype_float2_half4
+kernel void cs_t2851_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(1.5f + float(tid)*0.25f, -2.5f); half4 h = as_type<half4>(a); float2 b = as_type<float2>(h); out[tid] = as_type<uint>(b.x) ^ as_type<uint>(b.y);
+}
+
+// 2852: comp_astype_float2_short4
+kernel void cs_t2852_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a = float2(float(tid+1u)*0.5f, 0.75f); short4 s = as_type<short4>(a); out[tid] = uint(ushort(s.x^s.z)) | (uint(ushort(s.y^s.w))<<16u);
+}
+
+// 2853: comp_astype_uint2_u64
+kernel void cs_t2853_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 a = uint2(tid*17u+1u, tid*31u+2u); uint64_t u = as_type<uint64_t>(a); uint2 b = as_type<uint2>(u); out[tid] = b.x ^ (b.y << 16u);
+}
+
+// 2854: comp_astype_u64_i64_f2
+kernel void cs_t2854_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint64_t u = 0x3F80000040000000ULL ^ (uint64_t(tid)*0x0001000100010001ULL); float2 f = as_type<float2>(u); out[tid] = as_type<uint>(f.x) ^ as_type<uint>(f.y);
+}
+
+// 2855: comp_astype_float4_uint4
+kernel void cs_t2855_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(float(tid), 0.5f, -1.5f, 2.25f); uint4 u = as_type<uint4>(a); float4 b = as_type<float4>(u); out[tid] = u.x^u.y^u.z^u.w^as_type<uint>(b.w);
+}
+
+// 2856: comp_astype_float4_int4
+kernel void cs_t2856_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a = float4(-float(tid), 1.5f, -2.5f, 0.25f); int4 i = as_type<int4>(a); out[tid] = uint(i.x^i.y^i.z^i.w);
+}
+
+// 2857: comp_astype_half_ushort
+kernel void cs_t2857_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half h = half(float(tid)*0.25f - 1.5f); ushort u = as_type<ushort>(h); half b = as_type<half>(ushort(u ^ 0x8000u)); out[tid] = uint(u) ^ uint(as_type<ushort>(b) << 16u);
+}
+
+// 2858: comp_astype_half4_uint2
+kernel void cs_t2858_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 h = half4(half(tid)*0.5h, 1.0h, -0.5h, 2.0h); uint2 u = as_type<uint2>(h); half4 b = as_type<half4>(u); out[tid] = u.x ^ u.y ^ uint(round(float(b.x+b.y+b.z+b.w)*16.0f));
+}
+
+// 2859: comp_pack_f_snorm4x8
+kernel void cs_t2859_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_float_to_snorm4x8(float4(t*2-1,0.5f-t,t-0.5f,-0.25f)); float4 u=unpack_snorm4x8_to_float(p); out[tid]=p^uint(round((u.x+u.y+u.z+u.w+10.0f)*32.0f));
+}
+
+// 2860: comp_pack_f_unorm4x8
+kernel void cs_t2860_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_float_to_unorm4x8(float4(t,1-t,0.5f,0.25f)); float4 u=unpack_unorm4x8_to_float(p); out[tid]=p^uint(round((u.x+u.y+u.z+u.w)*64.0f));
+}
+
+// 2861: comp_pack_f_snorm2x16
+kernel void cs_t2861_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_float_to_snorm2x16(float2(t*2-1,0.5f-t)); float2 u=unpack_snorm2x16_to_float(p); out[tid]=p^uint(round((u.x+u.y+10.0f)*64.0f));
+}
+
+// 2862: comp_pack_f_unorm2x16
+kernel void cs_t2862_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_float_to_unorm2x16(float2(t,1-t)); float2 u=unpack_unorm2x16_to_float(p); out[tid]=p^uint(round((u.x+u.y)*64.0f));
+}
+
+// 2863: comp_pack_h_snorm4x8
+kernel void cs_t2863_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_half_to_snorm4x8(half4(half(t*2-1),half(0.5f-t),half(t-0.5f),-0.25h)); half4 u=unpack_snorm4x8_to_half(p); out[tid]=p^uint(round((float(u.x+u.y+u.z+u.w)+10.0f)*32.0f));
+}
+
+// 2864: comp_pack_h_unorm4x8
+kernel void cs_t2864_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_half_to_unorm4x8(half4(half(t),half(1-t),0.5h,0.25h)); half4 u=unpack_unorm4x8_to_half(p); out[tid]=p^uint(round(float(u.x+u.y+u.z+u.w)*64.0f));
+}
+
+// 2865: comp_pack_h_snorm2x16
+kernel void cs_t2865_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_half_to_snorm2x16(half2(half(t*2-1),half(0.5f-t))); half2 u=unpack_snorm2x16_to_half(p); out[tid]=p^uint(round((float(u.x+u.y)+10.0f)*64.0f));
+}
+
+// 2866: comp_pack_h_unorm2x16
+kernel void cs_t2866_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_half_to_unorm2x16(half2(half(t),half(1-t))); half2 u=unpack_unorm2x16_to_half(p); out[tid]=p^uint(round(float(u.x+u.y)*64.0f));
+}
+
+// 2867: comp_pack_f_unorm10a2
+kernel void cs_t2867_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_float_to_unorm10a2(float4(t,1-t,0.5f,1.0f)); float4 u=unpack_unorm10a2_to_float(p); out[tid]=p^uint(round((u.x+u.y+u.z+u.w)*64.0f));
+}
+
+// 2868: comp_pack_h_unorm10a2
+kernel void cs_t2868_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float t=float(tid)/16.0f; uint p=pack_half_to_unorm10a2(half4(half(t),half(1-t),0.5h,1.0h)); half4 u=unpack_unorm10a2_to_half(p); out[tid]=p^uint(round(float(u.x+u.y+u.z+u.w)*64.0f));
+}
+
+// 2869: comp_pack_snorm_clamp
+kernel void cs_t2869_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint p=pack_float_to_snorm4x8(float4(-2.0f,2.0f,-1.0f,1.0f)); float4 u=unpack_snorm4x8_to_float(p); out[tid]=p^uint(round((u.x+u.y+u.z+u.w+10.0f)*32.0f));
+}
+
+// 2870: comp_pack_unorm_clamp
+kernel void cs_t2870_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint p=pack_float_to_unorm4x8(float4(-0.5f,1.5f,0.0f,1.0f)); float4 u=unpack_unorm4x8_to_float(p); out[tid]=p^uint(round((u.x+u.y+u.z+u.w)*64.0f));
+}
+
+// 2871: comp_dev_packed_float2
+kernel void cs_t2871_w68(const device packed_float2 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_float2 v = inb[tid];
+    out[tid] = uint(round((v.x + v.y + 50.0f) * 16.0f));
+}
+
+// 2872: comp_dev_packed_float3
+kernel void cs_t2872_w68(const device packed_float3 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_float3 v = inb[tid];
+    out[tid] = uint(round((v.x + v.y + v.z + 50.0f) * 16.0f));
+}
+
+// 2873: comp_dev_packed_float4
+kernel void cs_t2873_w68(const device packed_float4 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_float4 v = inb[tid];
+    out[tid] = uint(round((v.x + v.y + v.z + v.w + 50.0f) * 16.0f));
+}
+
+// 2874: comp_dev_packed_int3
+kernel void cs_t2874_w68(const device packed_int3 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_int3 v = inb[tid];
+    out[tid] = uint(int(v.x) + int(v.y) + int(v.z) + 10000);
+}
+
+// 2875: comp_dev_packed_uint3
+kernel void cs_t2875_w68(const device packed_uint3 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_uint3 v = inb[tid];
+    out[tid] = uint(int(v.x) + int(v.y) + int(v.z) + 10000);
+}
+
+// 2876: comp_dev_packed_short3
+kernel void cs_t2876_w68(const device packed_short3 *inb [[buffer(0)]], device uint *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    packed_short3 v = inb[tid];
+    out[tid] = uint(int(v.x) + int(v.y) + int(v.z) + 10000);
+}
+
+constant float kLut6W68[8] = { 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f };
+// 2877: comp_const_lut_float_8
+kernel void cs_t2877_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = kLut6W68[tid & 7u];
+    out[tid] = uint(round(v * 32.0f));
+}
+
+constant int kLut7W68[8] = { -100, 200, -300, 400, -500, 600, -700, 800 };
+// 2878: comp_const_lut_int_8
+kernel void cs_t2878_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = kLut7W68[tid & 7u];
+    out[tid] = uint(v + 1000);
+}
+
+constant uint kLut8W68[8] = { 10u, 200u, 3000u, 40000u, 0x80000000u, 0x12345678u, 7u, 99u };
+// 2879: comp_const_lut_uint_8
+kernel void cs_t2879_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = kLut8W68[tid & 7u];
+    out[tid] = v;
+}
+
+constant half kLut9W68[8] = { 0.25h, 0.5h, 0.75h, 1.0h, 1.5h, 2.0h, 2.5h, 3.0h };
+// 2880: comp_const_lut_half_8
+kernel void cs_t2880_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half v = kLut9W68[tid & 7u];
+    out[tid] = uint(round(float(v) * 32.0f));
+}
+
+constant short kLut10W68[8] = { -1000, 2000, -3000, 4000, -5000, 6000, -7000, 8000 };
+// 2881: comp_const_lut_short_8
+kernel void cs_t2881_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    short v = kLut10W68[tid & 7u];
+    out[tid] = uint(int(v) + 10000);
+}
+
+constant ushort kLut11W68[8] = { 100u, 2000u, 30000u, 60000u, 500u, 1500u, 25000u, 55000u };
+// 2882: comp_const_lut_ushort_8
+kernel void cs_t2882_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    ushort v = kLut11W68[tid & 7u];
+    out[tid] = uint(v);
+}
+
+constant char kLut12W68[8] = { -100, 50, -25, 120, -120, 75, -1, 0 };
+// 2883: comp_const_lut_char_8
+kernel void cs_t2883_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    char v = kLut12W68[tid & 7u];
+    out[tid] = uint(int(v) + 200);
+}
+
+constant uchar kLut13W68[8] = { 10u, 50u, 100u, 150u, 200u, 250u, 255u, 1u };
+// 2884: comp_const_lut_uchar_8
+kernel void cs_t2884_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uchar v = kLut13W68[tid & 7u];
+    out[tid] = uint(v);
+}
+
+constant float2 kLut14W68[8] = { float2(1,2), float2(3,4), float2(5,6), float2(7,8), float2(0.5f,1.5f), float2(2.5f,3.5f), float2(-1,1), float2(2,-2) };
+// 2885: comp_const_lut_float2_8
+kernel void cs_t2885_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = kLut14W68[tid & 7u];
+    out[tid] = uint(round((v.x+v.y+20.0f)*16.0f));
+}
+
+constant int2 kLut15W68[8] = { int2(-10,20), int2(30,-40), int2(50,60), int2(-70,-80), int2(1,2), int2(-3,4), int2(5,-6), int2(7,8) };
+// 2886: comp_const_lut_int2_8
+kernel void cs_t2886_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = kLut15W68[tid & 7u];
+    out[tid] = uint(v.x + v.y + 1000);
+}
+
+constant uint3 kLut16W68[8] = { uint3(1,2,3), uint3(4,5,6), uint3(7,8,9), uint3(10,11,12), uint3(0x10,0x20,0x30), uint3(0x40,0x50,0x60), uint3(100,200,300), uint3(9,8,7) };
+// 2887: comp_const_lut_uint3_8
+kernel void cs_t2887_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 v = kLut16W68[tid & 7u];
+    out[tid] = v.x ^ (v.y << 8u) ^ (v.z << 16u);
+}
+
+constant float3 kLut17W68[8] = { float3(1,2,3), float3(0.5f,1.5f,2.5f), float3(-1,0,1), float3(2,3,4), float3(1,0,0), float3(0,1,0), float3(0,0,1), float3(1,1,1) };
+// 2888: comp_const_lut_float3_8
+kernel void cs_t2888_w68(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 v = kLut17W68[tid & 7u];
+    out[tid] = uint(round((v.x+v.y+v.z+20.0f)*16.0f));
+}
+
+// 2889: comp_simd_sum_float
+kernel void cs_t2889_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(float(lid + 1u) * 0.5f);
+    float r = simd_sum(v);
+    out[lid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2890: comp_simd_sum_int
+kernel void cs_t2890_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*3 - 4;
+    int r = simd_sum(v);
+    out[lid] = uint(r + 1000);
+}
+
+// 2891: comp_simd_sum_uint
+kernel void cs_t2891_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid + 1u;
+    uint r = simd_sum(v);
+    out[lid] = r;
+}
+
+// 2892: comp_simd_sum_half
+kernel void cs_t2892_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half v = half(float(lid + 1u) * 0.5f);
+    half r = simd_sum(v);
+    out[lid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2893: comp_simd_sum_float2
+kernel void cs_t2893_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f));
+    float2 r = simd_sum(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2894: comp_simd_sum_int2
+kernel void cs_t2894_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = int2(int(lid)*2 - 3, int(lid)*3 - 4);
+    int2 r = simd_sum(v);
+    out[lid] = uint(r.x + r.y + 2000);
+}
+
+// 2895: comp_simd_sum_uint2
+kernel void cs_t2895_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 v = uint2(lid + 1u, lid + 2u);
+    uint2 r = simd_sum(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u);
+}
+
+// 2896: comp_simd_sum_half2
+kernel void cs_t2896_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half2 v = half2(half(float(lid+1u)*0.5f + 0.00f), half(float(lid+1u)*0.5f + 0.25f));
+    half2 r = simd_sum(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2897: comp_simd_sum_float3
+kernel void cs_t2897_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float3 v = float3(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f), float(float(lid+1u)*0.5f + 0.50f));
+    float3 r = simd_sum(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + float(r.z) + 50.0f) * 16.0f));
+}
+
+// 2898: comp_simd_sum_int3
+kernel void cs_t2898_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int3 v = int3(int(lid)*2 - 3, int(lid)*3 - 4, int(lid)*4 - 5);
+    int3 r = simd_sum(v);
+    out[lid] = uint(r.x + r.y + r.z + 2000);
+}
+
+// 2899: comp_simd_sum_uint3
+kernel void cs_t2899_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 v = uint3(lid + 1u, lid + 2u, lid + 3u);
+    uint3 r = simd_sum(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u) ^ (r.z << 14u);
+}
+
+// 2900: comp_simd_sum_float4
+kernel void cs_t2900_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 v = float4(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f), float(float(lid+1u)*0.5f + 0.50f), float(float(lid+1u)*0.5f + 0.75f));
+    float4 r = simd_sum(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2901: comp_simd_sum_int4
+kernel void cs_t2901_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 v = int4(int(lid)*2 - 3, int(lid)*3 - 4, int(lid)*4 - 5, int(lid)*5 - 6);
+    int4 r = simd_sum(v);
+    out[lid] = uint(r.x + r.y + r.z + r.w + 2000);
+}
+
+// 2902: comp_simd_sum_uint4
+kernel void cs_t2902_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4(lid + 1u, lid + 2u, lid + 3u, lid + 4u);
+    uint4 r = simd_sum(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u) ^ (r.z << 14u) ^ (r.w << 21u);
+}
+
+// 2903: comp_simd_sum_half4
+kernel void cs_t2903_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 v = half4(half(float(lid+1u)*0.5f + 0.00f), half(float(lid+1u)*0.5f + 0.25f), half(float(lid+1u)*0.5f + 0.50f), half(float(lid+1u)*0.5f + 0.75f));
+    half4 r = simd_sum(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2904: comp_simd_product_float
+kernel void cs_t2904_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(float(lid + 1u) * 0.5f);
+    float r = simd_product(v);
+    out[lid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2905: comp_simd_product_int
+kernel void cs_t2905_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*3 - 4;
+    int r = simd_product(v);
+    out[lid] = uint(r + 1000);
+}
+
+// 2906: comp_simd_product_uint
+kernel void cs_t2906_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid + 1u;
+    uint r = simd_product(v);
+    out[lid] = r;
+}
+
+// 2907: comp_simd_product_float2
+kernel void cs_t2907_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f));
+    float2 r = simd_product(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2908: comp_simd_product_uint2
+kernel void cs_t2908_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 v = uint2(lid + 1u, lid + 2u);
+    uint2 r = simd_product(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u);
+}
+
+// 2909: comp_simd_product_float4
+kernel void cs_t2909_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 v = float4(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f), float(float(lid+1u)*0.5f + 0.50f), float(float(lid+1u)*0.5f + 0.75f));
+    float4 r = simd_product(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + float(r.z) + float(r.w) + 50.0f) * 16.0f));
+}
+
+// 2910: comp_simd_product_uint4
+kernel void cs_t2910_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4(lid + 1u, lid + 2u, lid + 3u, lid + 4u);
+    uint4 r = simd_product(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u) ^ (r.z << 14u) ^ (r.w << 21u);
+}
+
+// 2911: comp_simd_min_float
+kernel void cs_t2911_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(float(lid + 1u) * 0.5f);
+    float r = simd_min(v);
+    out[lid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2912: comp_simd_min_int
+kernel void cs_t2912_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*3 - 4;
+    int r = simd_min(v);
+    out[lid] = uint(r + 1000);
+}
+
+// 2913: comp_simd_min_uint
+kernel void cs_t2913_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid + 1u;
+    uint r = simd_min(v);
+    out[lid] = r;
+}
+
+// 2914: comp_simd_min_float2
+kernel void cs_t2914_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f));
+    float2 r = simd_min(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2915: comp_simd_min_int2
+kernel void cs_t2915_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = int2(int(lid)*2 - 3, int(lid)*3 - 4);
+    int2 r = simd_min(v);
+    out[lid] = uint(r.x + r.y + 2000);
+}
+
+// 2916: comp_simd_min_uint2
+kernel void cs_t2916_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 v = uint2(lid + 1u, lid + 2u);
+    uint2 r = simd_min(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u);
+}
+
+// 2917: comp_simd_min_int4
+kernel void cs_t2917_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 v = int4(int(lid)*2 - 3, int(lid)*3 - 4, int(lid)*4 - 5, int(lid)*5 - 6);
+    int4 r = simd_min(v);
+    out[lid] = uint(r.x + r.y + r.z + r.w + 2000);
+}
+
+// 2918: comp_simd_min_uint4
+kernel void cs_t2918_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4(lid + 1u, lid + 2u, lid + 3u, lid + 4u);
+    uint4 r = simd_min(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u) ^ (r.z << 14u) ^ (r.w << 21u);
+}
+
+// 2919: comp_simd_max_float
+kernel void cs_t2919_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(float(lid + 1u) * 0.5f);
+    float r = simd_max(v);
+    out[lid] = uint(round((float(r) + 50.0f) * 16.0f));
+}
+
+// 2920: comp_simd_max_int
+kernel void cs_t2920_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*3 - 4;
+    int r = simd_max(v);
+    out[lid] = uint(r + 1000);
+}
+
+// 2921: comp_simd_max_uint
+kernel void cs_t2921_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid + 1u;
+    uint r = simd_max(v);
+    out[lid] = r;
+}
+
+// 2922: comp_simd_max_float2
+kernel void cs_t2922_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(float(lid+1u)*0.5f + 0.00f), float(float(lid+1u)*0.5f + 0.25f));
+    float2 r = simd_max(v);
+    out[lid] = uint(round((float(r.x) + float(r.y) + 50.0f) * 16.0f));
+}
+
+// 2923: comp_simd_max_int2
+kernel void cs_t2923_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = int2(int(lid)*2 - 3, int(lid)*3 - 4);
+    int2 r = simd_max(v);
+    out[lid] = uint(r.x + r.y + 2000);
+}
+
+// 2924: comp_simd_max_uint2
+kernel void cs_t2924_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 v = uint2(lid + 1u, lid + 2u);
+    uint2 r = simd_max(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u);
+}
+
+// 2925: comp_simd_max_int4
+kernel void cs_t2925_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 v = int4(int(lid)*2 - 3, int(lid)*3 - 4, int(lid)*4 - 5, int(lid)*5 - 6);
+    int4 r = simd_max(v);
+    out[lid] = uint(r.x + r.y + r.z + r.w + 2000);
+}
+
+// 2926: comp_simd_max_uint4
+kernel void cs_t2926_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4(lid + 1u, lid + 2u, lid + 3u, lid + 4u);
+    uint4 r = simd_max(v);
+    out[lid] = (r.x << 0u) ^ (r.y << 7u) ^ (r.z << 14u) ^ (r.w << 21u);
+}
+
+// 2927: comp_simd_and_uint
+kernel void cs_t2927_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = (lid + 1u) * 3u | 0xF0u;
+    uint r = simd_and(v);
+    out[lid] = r;
+}
+
+// 2928: comp_simd_or_uint
+kernel void cs_t2928_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = (lid + 1u) * 3u | 0xF0u;
+    uint r = simd_or(v);
+    out[lid] = r;
+}
+
+// 2929: comp_simd_prefix_inclusive_sum_float
+kernel void cs_t2929_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(lid+1u)*0.5f;
+    float r = simd_prefix_inclusive_sum(v);
+    out[lid] = uint(round((r+50.0f)*16.0f));
+}
+
+// 2930: comp_simd_prefix_exclusive_sum_float
+kernel void cs_t2930_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(lid+1u)*0.5f;
+    float r = simd_prefix_exclusive_sum(v);
+    out[lid] = uint(round((r+50.0f)*16.0f));
+}
+
+// 2931: comp_simd_prefix_inclusive_sum_int
+kernel void cs_t2931_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*2 - 2;
+    int r = simd_prefix_inclusive_sum(v);
+    out[lid] = uint(r+1000);
+}
+
+// 2932: comp_simd_prefix_exclusive_sum_int
+kernel void cs_t2932_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int v = int(lid)*2 - 2;
+    int r = simd_prefix_exclusive_sum(v);
+    out[lid] = uint(r+1000);
+}
+
+// 2933: comp_simd_prefix_inclusive_sum_uint
+kernel void cs_t2933_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid+1u;
+    uint r = simd_prefix_inclusive_sum(v);
+    out[lid] = r;
+}
+
+// 2934: comp_simd_prefix_exclusive_sum_uint
+kernel void cs_t2934_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid+1u;
+    uint r = simd_prefix_exclusive_sum(v);
+    out[lid] = r;
+}
+
+// 2935: comp_simd_prefix_inclusive_sum_float2
+kernel void cs_t2935_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(lid+1u)*0.5f+0.00f, float(lid+1u)*0.5f+0.25f);
+    float2 r = simd_prefix_inclusive_sum(v);
+    out[lid] = uint(round((r.x+r.y+50.0f)*16.0f));
+}
+
+// 2936: comp_simd_prefix_exclusive_sum_int2
+kernel void cs_t2936_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = int2(int(lid)*2-2, int(lid)*3-2);
+    int2 r = simd_prefix_exclusive_sum(v);
+    out[lid] = uint(r.x+r.y+1000);
+}
+
+// 2937: comp_simd_prefix_inclusive_sum_float4
+kernel void cs_t2937_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 v = float4(float(lid+1u)*0.5f+0.00f, float(lid+1u)*0.5f+0.25f, float(lid+1u)*0.5f+0.50f, float(lid+1u)*0.5f+0.75f);
+    float4 r = simd_prefix_inclusive_sum(v);
+    out[lid] = uint(round((r.x+r.y+r.z+r.w+50.0f)*16.0f));
+}
+
+// 2938: comp_simd_prefix_exclusive_sum_uint4
+kernel void cs_t2938_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4((lid+1u)|0x10u, (lid+2u)|0x10u, (lid+3u)|0x10u, (lid+4u)|0x10u);
+    uint4 r = simd_prefix_exclusive_sum(v);
+    out[lid] = (r.x<<0u) ^ (r.y<<7u) ^ (r.z<<14u) ^ (r.w<<21u);
+}
+
+// 2939: comp_simd_prefix_inclusive_product_float
+kernel void cs_t2939_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(lid+1u)*0.5f;
+    float r = simd_prefix_inclusive_product(v);
+    out[lid] = uint(round((r+50.0f)*16.0f));
+}
+
+// 2940: comp_simd_prefix_exclusive_product_uint
+kernel void cs_t2940_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint v = lid+1u;
+    uint r = simd_prefix_exclusive_product(v);
+    out[lid] = r;
+}
+
+// 2941: comp_quad_sum_float
+kernel void cs_t2941_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float v = float(lid+1u)*0.5f;
+    float r = quad_sum(v);
+    out[lid] = uint(round((r+50.0f)*16.0f));
+}
+
+// 2942: comp_quad_sum_int2
+kernel void cs_t2942_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int2 v = int2(int(lid)*2-2, int(lid)*3-2);
+    int2 r = quad_sum(v);
+    out[lid] = uint(r.x+r.y+1000);
+}
+
+// 2943: comp_quad_min_int4
+kernel void cs_t2943_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 v = int4(int(lid)*2-2, int(lid)*3-2, int(lid)*4-2, int(lid)*5-2);
+    int4 r = quad_min(v);
+    out[lid] = uint(r.x+r.y+r.z+r.w+1000);
+}
+
+// 2944: comp_quad_max_uint4
+kernel void cs_t2944_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4((lid+1u)|0x10u, (lid+2u)|0x10u, (lid+3u)|0x10u, (lid+4u)|0x10u);
+    uint4 r = quad_max(v);
+    out[lid] = (r.x<<0u) ^ (r.y<<7u) ^ (r.z<<14u) ^ (r.w<<21u);
+}
+
+// 2945: comp_quad_and_uint2
+kernel void cs_t2945_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint2 v = uint2((lid+1u)|0x10u, (lid+2u)|0x10u);
+    uint2 r = quad_and(v);
+    out[lid] = (r.x<<0u) ^ (r.y<<7u);
+}
+
+// 2946: comp_quad_or_uint4
+kernel void cs_t2946_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 v = uint4((lid+1u)|0x10u, (lid+2u)|0x10u, (lid+3u)|0x10u, (lid+4u)|0x10u);
+    uint4 r = quad_or(v);
+    out[lid] = (r.x<<0u) ^ (r.y<<7u) ^ (r.z<<14u) ^ (r.w<<21u);
+}
+
+// 2947: comp_quad_xor_uint3
+kernel void cs_t2947_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint3 v = uint3((lid+1u)|0x10u, (lid+2u)|0x10u, (lid+3u)|0x10u);
+    uint3 r = quad_xor(v);
+    out[lid] = (r.x<<0u) ^ (r.y<<7u) ^ (r.z<<14u);
+}
+
+// 2948: comp_quad_product_float2
+kernel void cs_t2948_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 v = float2(float(lid+1u)*0.5f+0.00f, float(lid+1u)*0.5f+0.25f);
+    float2 r = quad_product(v);
+    out[lid] = uint(round((r.x+r.y+50.0f)*16.0f));
+}
+
+// 2949: comp_atomic_dev_u32_add
+kernel void cs_t2949_w69(device atomic_uint *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    uint v = lid*3u + 1u;
+    atomic_fetch_add_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2950: comp_atomic_dev_u32_sub
+kernel void cs_t2950_w69(device atomic_uint *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    uint v = lid*3u + 1u;
+    atomic_fetch_sub_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2951: comp_atomic_dev_u32_min
+kernel void cs_t2951_w69(device atomic_uint *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    uint v = lid*3u + 1u;
+    atomic_fetch_min_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2952: comp_atomic_dev_u32_max
+kernel void cs_t2952_w69(device atomic_uint *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    uint v = lid*3u + 1u;
+    atomic_fetch_max_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2953: comp_atomic_dev_u32_or
+kernel void cs_t2953_w69(device atomic_uint *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    uint v = (1u << (lid & 15u));
+    atomic_fetch_or_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2954: comp_atomic_dev_i32_add
+kernel void cs_t2954_w69(device atomic_int *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    int v = int(lid)*5 - 35;
+    atomic_fetch_add_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2955: comp_atomic_dev_i32_sub
+kernel void cs_t2955_w69(device atomic_int *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    int v = int(lid)*5 - 35;
+    atomic_fetch_sub_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2956: comp_atomic_dev_i32_min
+kernel void cs_t2956_w69(device atomic_int *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    int v = int(lid)*5 - 35;
+    atomic_fetch_min_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2957: comp_atomic_dev_i32_max
+kernel void cs_t2957_w69(device atomic_int *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    int v = int(lid)*5 - 35;
+    atomic_fetch_max_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2958: comp_atomic_dev_i32_or
+kernel void cs_t2958_w69(device atomic_int *a [[buffer(0)]], uint lid [[thread_position_in_grid]]) {
+    int v = (1 << (lid & 15u));
+    atomic_fetch_or_explicit(&a[0], v, memory_order_relaxed);
+}
+
+// 2959: comp_atomic_tg_u32_add
+kernel void cs_t2959_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = lid*3u + 1u;
+    atomic_fetch_add_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2960: comp_atomic_tg_u32_sub
+kernel void cs_t2960_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 1000u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = lid*3u + 1u;
+    atomic_fetch_sub_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2961: comp_atomic_tg_u32_min
+kernel void cs_t2961_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 10000u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = lid*3u + 1u;
+    atomic_fetch_min_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2962: comp_atomic_tg_u32_max
+kernel void cs_t2962_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = lid*3u + 1u;
+    atomic_fetch_max_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2963: comp_atomic_tg_u32_or
+kernel void cs_t2963_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_uint a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = (1u << (lid & 15u));
+    atomic_fetch_or_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2964: comp_atomic_tg_i32_add
+kernel void cs_t2964_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_int a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int v = int(lid)*5 - 35;
+    atomic_fetch_add_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2965: comp_atomic_tg_i32_sub
+kernel void cs_t2965_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_int a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 1000, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int v = int(lid)*5 - 35;
+    atomic_fetch_sub_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2966: comp_atomic_tg_i32_min
+kernel void cs_t2966_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_int a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 10000, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int v = int(lid)*5 - 35;
+    atomic_fetch_min_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2967: comp_atomic_tg_i32_max
+kernel void cs_t2967_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_int a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], -10000, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int v = int(lid)*5 - 35;
+    atomic_fetch_max_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2968: comp_atomic_tg_i32_or
+kernel void cs_t2968_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup atomic_int a[1];
+    if (lid == 0u) atomic_store_explicit(&a[0], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int v = (1 << (lid & 15u));
+    atomic_fetch_or_explicit(&a[0], v, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[0] = uint(atomic_load_explicit(&a[0], memory_order_relaxed));
+}
+
+// 2969: comp_tg_reverse_shift_8_0
+kernel void cs_t2969_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[8];
+    s[lid] = (lid * 7u + 3u) ^ 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[lid] = s[7u - lid] + s[(lid + 1u) % 8u];
+}
+
+// 2970: comp_tg_reverse_shift_16_1
+kernel void cs_t2970_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[16];
+    s[lid] = (lid * 7u + 3u) ^ 2u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[lid] = s[15u - lid] + s[(lid + 1u) % 16u];
+}
+
+// 2971: comp_tg_reverse_shift_32_2
+kernel void cs_t2971_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[32];
+    s[lid] = (lid * 7u + 3u) ^ 3u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[lid] = s[31u - lid] + s[(lid + 1u) % 32u];
+}
+
+// 2972: comp_tg_1d_stencil3_8_3
+kernel void cs_t2972_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float s[8];
+    s[lid] = float(lid + 1u) * 0.25f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float a = s[(lid + 7u) % 8u] + 2.0f * s[lid] + s[(lid + 1u) % 8u];
+    out[lid] = uint(round(a * 16.0f));
+}
+
+// 2973: comp_tg_1d_stencil3_16_4
+kernel void cs_t2973_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float s[16];
+    s[lid] = float(lid + 1u) * 0.25f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float a = s[(lid + 15u) % 16u] + 2.0f * s[lid] + s[(lid + 1u) % 16u];
+    out[lid] = uint(round(a * 16.0f));
+}
+
+// 2974: comp_tg_1d_stencil3_32_5
+kernel void cs_t2974_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float s[32];
+    s[lid] = float(lid + 1u) * 0.25f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float a = s[(lid + 31u) % 32u] + 2.0f * s[lid] + s[(lid + 1u) % 32u];
+    out[lid] = uint(round(a * 16.0f));
+}
+
+// 2975: comp_tg_tree_reduce_i32_8_6
+kernel void cs_t2975_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup int s[8];
+    s[lid] = int(lid) * 5 - 16;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 4u; st > 0u; st >>= 1u) {
+        if (lid < st) s[lid] += s[lid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) out[0] = uint(s[0] + 10000);
+}
+
+// 2976: comp_tg_tree_reduce_i32_16_7
+kernel void cs_t2976_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup int s[16];
+    s[lid] = int(lid) * 5 - 32;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 8u; st > 0u; st >>= 1u) {
+        if (lid < st) s[lid] += s[lid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) out[0] = uint(s[0] + 10000);
+}
+
+// 2977: comp_tg_tree_reduce_i32_32_8
+kernel void cs_t2977_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup int s[32];
+    s[lid] = int(lid) * 5 - 64;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 16u; st > 0u; st >>= 1u) {
+        if (lid < st) s[lid] += s[lid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) out[0] = uint(s[0] + 10000);
+}
+
+// 2978: comp_tg_xor_prefix_scan_8_9
+kernel void cs_t2978_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[8];
+    s[lid] = lid + 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 1u; off < 8u; off <<= 1u) {
+        uint v = (lid >= off) ? s[lid - off] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s[lid] ^= v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[lid] = s[lid];
+}
+
+// 2979: comp_tg_xor_prefix_scan_16_10
+kernel void cs_t2979_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[16];
+    s[lid] = lid + 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 1u; off < 16u; off <<= 1u) {
+        uint v = (lid >= off) ? s[lid - off] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s[lid] ^= v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[lid] = s[lid];
+}
+
+// 2980: comp_tg_xor_prefix_scan_32_11
+kernel void cs_t2980_w69(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint s[32];
+    s[lid] = lid + 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 1u; off < 32u; off <<= 1u) {
+        uint v = (lid >= off) ? s[lid - off] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s[lid] ^= v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[lid] = s[lid];
+}
+
+// 2981: frag_quad_prefix_excl_sum_f32
+fragment float4 fs_t2981_w69(FSIn in [[stage_in]]) {
+    float v = 0.2f; return float4(saturate(quad_prefix_exclusive_sum(v)), saturate(quad_prefix_inclusive_sum(v)), in.uv.x, 1.0f);
+}
+
+// 2982: frag_quad_prefix_incl_prod_f32
+fragment float4 fs_t2982_w69(FSIn in [[stage_in]]) {
+    float v = 1.25f; return float4(saturate(quad_prefix_inclusive_product(v)*0.25f), saturate(quad_prefix_exclusive_product(v)*0.25f), in.uv.y, 1.0f);
+}
+
+// 2983: frag_quad_prefix_sum_f2
+fragment float4 fs_t2983_w69(FSIn in [[stage_in]]) {
+    float2 v = float2(0.2f, 0.15f); float2 p = quad_prefix_inclusive_sum(v); return float4(saturate(p), in.uv.x, 1.0f);
+}
+
+// 2984: frag_quad_prefix_sum_i32
+fragment float4 fs_t2984_w69(FSIn in [[stage_in]]) {
+    int v = 20; int p = quad_prefix_inclusive_sum(v); int e = quad_prefix_exclusive_sum(v); return float4(float(p)/100.0f, float(e)/100.0f, 0.5f, 1.0f);
+}
+
+// 2985: frag_quad_sum_vec3
+fragment float4 fs_t2985_w69(FSIn in [[stage_in]]) {
+    float3 v = float3(in.uv.x, in.uv.y, 0.5f); return float4(saturate(quad_sum(v)*0.25f), 1.0f);
+}
+
+// 2986: frag_quad_min_max_vec2
+fragment float4 fs_t2986_w69(FSIn in [[stage_in]]) {
+    float2 v = in.uv; return float4(quad_min(v).x, quad_max(v).y, 0.5f, 1.0f);
+}
+
+// 2987: frag_quad_bcast_lane1_lane2
+fragment float4 fs_t2987_w69(FSIn in [[stage_in]]) {
+    float v = in.uv.x*0.5f+in.uv.y*0.5f; return float4(quad_broadcast(v,1u), quad_broadcast(v,2u), v, 1.0f);
+}
+
+// 2988: frag_quad_xor_vec2
+fragment float4 fs_t2988_w69(FSIn in [[stage_in]]) {
+    float2 v = in.uv; float2 x = quad_shuffle_xor(v, 3u); return float4(x.x, x.y, 0.5f, 1.0f);
+}
+
+// 2989: comp_cfg_switch_6_cases
+kernel void cs_t2989_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 8u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2990: comp_cfg_switch_8_cases
+kernel void cs_t2990_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 10u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2991: comp_cfg_switch_10_cases
+kernel void cs_t2991_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 12u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2992: comp_cfg_switch_12_cases
+kernel void cs_t2992_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 14u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+        case 10u: acc += 9u; break;
+        case 11u: acc += 16u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2993: comp_cfg_switch_14_cases
+kernel void cs_t2993_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 16u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+        case 10u: acc += 9u; break;
+        case 11u: acc += 16u; break;
+        case 12u: acc += 23u; break;
+        case 13u: acc += 30u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2994: comp_cfg_switch_16_cases
+kernel void cs_t2994_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 18u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+        case 10u: acc += 9u; break;
+        case 11u: acc += 16u; break;
+        case 12u: acc += 23u; break;
+        case 13u: acc += 30u; break;
+        case 14u: acc += 37u; break;
+        case 15u: acc += 44u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2995: comp_cfg_switch_18_cases
+kernel void cs_t2995_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 20u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+        case 10u: acc += 9u; break;
+        case 11u: acc += 16u; break;
+        case 12u: acc += 23u; break;
+        case 13u: acc += 30u; break;
+        case 14u: acc += 37u; break;
+        case 15u: acc += 44u; break;
+        case 16u: acc += 51u; break;
+        case 17u: acc += 58u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2996: comp_cfg_switch_20_cases
+kernel void cs_t2996_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint acc = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        switch ((tid + i * 3u) % 22u) {
+        case 0u: acc += 3u; break;
+        case 1u: acc += 10u; break;
+        case 2u: acc += 17u; break;
+        case 3u: acc += 24u; break;
+        case 4u: acc += 31u; break;
+        case 5u: acc += 38u; break;
+        case 6u: acc += 45u; break;
+        case 7u: acc += 52u; break;
+        case 8u: acc += 59u; break;
+        case 9u: acc += 2u; break;
+        case 10u: acc += 9u; break;
+        case 11u: acc += 16u; break;
+        case 12u: acc += 23u; break;
+        case 13u: acc += 30u; break;
+        case 14u: acc += 37u; break;
+        case 15u: acc += 44u; break;
+        case 16u: acc += 51u; break;
+        case 17u: acc += 58u; break;
+        case 18u: acc += 1u; break;
+        case 19u: acc += 8u; break;
+            default: acc ^= 0x5Au; break;
+        }
+    }
+    out[tid] = acc;
+}
+
+// 2997: comp_cfg_nested_for_bc_3
+kernel void cs_t2997_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 3; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 2998: comp_cfg_nested_for_bc_4
+kernel void cs_t2998_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 4; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 2999: comp_cfg_nested_for_bc_5
+kernel void cs_t2999_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 5; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3000: comp_cfg_nested_for_bc_6
+kernel void cs_t3000_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 6; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3001: comp_cfg_nested_for_bc_7
+kernel void cs_t3001_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 7; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3002: comp_cfg_nested_for_bc_8
+kernel void cs_t3002_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 8; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3003: comp_cfg_nested_for_bc_9
+kernel void cs_t3003_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 9; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3004: comp_cfg_nested_for_bc_10
+kernel void cs_t3004_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int acc = 0;
+    for (int i = 0; i < 10; ++i) {
+        if ((i + int(tid)) % 3 == 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            acc += (i * 11 + j * 5 + int(tid));
+            if (j == 2 && ((tid & 1u) != 0u)) break;
+        }
+        if (acc > 200) break;
+    }
+    out[tid] = uint(acc + 5000);
+}
+
+// 3005: comp_cfg_while_phi_f4_i4_0
+kernel void cs_t3005_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 1, -2);
+    uint i = 0u;
+    while (i < 3u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3006: comp_cfg_while_phi_f4_i4_1
+kernel void cs_t3006_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 2, -3);
+    uint i = 0u;
+    while (i < 4u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3007: comp_cfg_while_phi_f4_i4_2
+kernel void cs_t3007_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 3, -4);
+    uint i = 0u;
+    while (i < 5u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3008: comp_cfg_while_phi_f4_i4_3
+kernel void cs_t3008_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 4, -5);
+    uint i = 0u;
+    while (i < 6u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3009: comp_cfg_while_phi_f4_i4_4
+kernel void cs_t3009_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 5, -6);
+    uint i = 0u;
+    while (i < 3u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3010: comp_cfg_while_phi_f4_i4_5
+kernel void cs_t3010_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 6, -7);
+    uint i = 0u;
+    while (i < 4u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3011: comp_cfg_while_phi_f4_i4_6
+kernel void cs_t3011_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 7, -8);
+    uint i = 0u;
+    while (i < 5u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3012: comp_cfg_while_phi_f4_i4_7
+kernel void cs_t3012_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 8, -9);
+    uint i = 0u;
+    while (i < 6u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3013: comp_cfg_while_phi_f4_i4_8
+kernel void cs_t3013_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 fv = float4(float(tid)*0.25f, 1.0f, 0.5f, 2.0f);
+    int4   iv = int4(int(tid), -int(tid), 9, -10);
+    uint i = 0u;
+    while (i < 3u) {
+        if (((tid + i) & 1u) == 0u) { fv = fv.yzwx + float4(0.125f); iv = iv + int4(1, -1, 2, -2); }
+        else { fv = fv * 0.5f + float4(0.5f); iv = iv ^ int4(3, 5, 7, 9); }
+        i++;
+    }
+    out[tid] = uint(round((fv.x+fv.y+fv.z+fv.w+50.0f)*16.0f)) ^ uint(iv.x^iv.y^iv.z^iv.w);
+}
+
+// 3014: comp_local_arr_int_4
+kernel void cs_t3014_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = int(i)*3 - 10;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += int(k) - 1;
+    }
+    int acc = a[tid & 3u];
+    out[tid] = uint(acc + 10000);
+}
+
+// 3015: comp_local_arr_int_8
+kernel void cs_t3015_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = int(i)*3 - 10;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += int(k) - 1;
+    }
+    int acc = a[tid & 7u];
+    out[tid] = uint(acc + 10000);
+}
+
+// 3016: comp_local_arr_uint_4
+kernel void cs_t3016_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = i*7u + 1u;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] ^= k * 5u;
+    }
+    uint acc = a[tid & 3u];
+    out[tid] = acc;
+}
+
+// 3017: comp_local_arr_uint_8
+kernel void cs_t3017_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = i*7u + 1u;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] ^= k * 5u;
+    }
+    uint acc = a[tid & 7u];
+    out[tid] = acc;
+}
+
+// 3018: comp_local_arr_float_4
+kernel void cs_t3018_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = float(i)*0.25f;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += 0.25f;
+    }
+    float acc = a[tid & 3u];
+    out[tid] = uint(round((acc + 50.0f)*16.0f));
+}
+
+// 3019: comp_local_arr_float_8
+kernel void cs_t3019_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = float(i)*0.25f;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += 0.25f;
+    }
+    float acc = a[tid & 7u];
+    out[tid] = uint(round((acc + 50.0f)*16.0f));
+}
+
+// 3020: comp_local_arr_float2_4
+kernel void cs_t3020_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = float2(float(i)*0.25f, 0.5f);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += float2(0.25f, -0.125f);
+    }
+    float2 acc = a[tid & 3u];
+    out[tid] = uint(round((acc.x+acc.y+50.0f)*16.0f));
+}
+
+// 3021: comp_local_arr_float2_8
+kernel void cs_t3021_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float2 a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = float2(float(i)*0.25f, 0.5f);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += float2(0.25f, -0.125f);
+    }
+    float2 acc = a[tid & 7u];
+    out[tid] = uint(round((acc.x+acc.y+50.0f)*16.0f));
+}
+
+// 3022: comp_local_arr_float4_4
+kernel void cs_t3022_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = float4(float(i)*0.25f, 0.5f, 1.0f, 0.25f);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += float4(0.125f);
+    }
+    float4 acc = a[tid & 3u];
+    out[tid] = uint(round((acc.x+acc.y+acc.z+acc.w+50.0f)*16.0f));
+}
+
+// 3023: comp_local_arr_float4_8
+kernel void cs_t3023_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    float4 a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = float4(float(i)*0.25f, 0.5f, 1.0f, 0.25f);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += float4(0.125f);
+    }
+    float4 acc = a[tid & 7u];
+    out[tid] = uint(round((acc.x+acc.y+acc.z+acc.w+50.0f)*16.0f));
+}
+
+// 3024: comp_local_arr_int4_4
+kernel void cs_t3024_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = int4(int(i), -int(i), 2, -3);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += int4(1,-1,2,-2);
+    }
+    int4 acc = a[tid & 3u];
+    out[tid] = uint(acc.x^acc.y^acc.z^acc.w);
+}
+
+// 3025: comp_local_arr_int4_8
+kernel void cs_t3025_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int4 a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = int4(int(i), -int(i), 2, -3);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += int4(1,-1,2,-2);
+    }
+    int4 acc = a[tid & 7u];
+    out[tid] = uint(acc.x^acc.y^acc.z^acc.w);
+}
+
+// 3026: comp_local_arr_uint4_4
+kernel void cs_t3026_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = uint4(i, i*2u, i*3u, 1u);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] ^= uint4(3u,5u,7u,9u);
+    }
+    uint4 acc = a[tid & 3u];
+    out[tid] = acc.x^acc.y^acc.z^acc.w;
+}
+
+// 3027: comp_local_arr_uint4_8
+kernel void cs_t3027_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    uint4 a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = uint4(i, i*2u, i*3u, 1u);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] ^= uint4(3u,5u,7u,9u);
+    }
+    uint4 acc = a[tid & 7u];
+    out[tid] = acc.x^acc.y^acc.z^acc.w;
+}
+
+// 3028: comp_local_arr_half4_4
+kernel void cs_t3028_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a[4];
+    for (uint i = 0u; i < 4u; ++i) a[i] = half4(half(i)*0.25h, 0.5h, 1.0h, 0.25h);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 3u;
+        a[idx] += half4(0.25h);
+    }
+    half4 acc = a[tid & 3u];
+    out[tid] = uint(round((float(acc.x+acc.y+acc.z+acc.w)+50.0f)*8.0f));
+}
+
+// 3029: comp_local_arr_half4_8
+kernel void cs_t3029_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    half4 a[8];
+    for (uint i = 0u; i < 8u; ++i) a[i] = half4(half(i)*0.25h, 0.5h, 1.0h, 0.25h);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (tid + k * 3u) & 7u;
+        a[idx] += half4(0.25h);
+    }
+    half4 acc = a[tid & 7u];
+    out[tid] = uint(round((float(acc.x+acc.y+acc.z+acc.w)+50.0f)*8.0f));
+}
+
+// 3030: comp_local_2d_arr_2x4
+kernel void cs_t3030_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[2][4];
+    for (uint r = 0u; r < 2u; ++r) for (uint c = 0u; c < 4u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 2u, cc = (tid * 3u) % 4u;
+    g[rr][cc] += g[(rr + 1u) % 2u][(cc + 1u) % 4u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 2u; ++r) s += g[r][(tid + r) % 4u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3031: comp_local_2d_arr_4x2
+kernel void cs_t3031_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[4][2];
+    for (uint r = 0u; r < 4u; ++r) for (uint c = 0u; c < 2u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 4u, cc = (tid * 3u) % 2u;
+    g[rr][cc] += g[(rr + 1u) % 4u][(cc + 1u) % 2u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 4u; ++r) s += g[r][(tid + r) % 2u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3032: comp_local_2d_arr_3x3
+kernel void cs_t3032_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[3][3];
+    for (uint r = 0u; r < 3u; ++r) for (uint c = 0u; c < 3u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 3u, cc = (tid * 3u) % 3u;
+    g[rr][cc] += g[(rr + 1u) % 3u][(cc + 1u) % 3u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 3u; ++r) s += g[r][(tid + r) % 3u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3033: comp_local_2d_arr_4x4
+kernel void cs_t3033_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[4][4];
+    for (uint r = 0u; r < 4u; ++r) for (uint c = 0u; c < 4u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 4u, cc = (tid * 3u) % 4u;
+    g[rr][cc] += g[(rr + 1u) % 4u][(cc + 1u) % 4u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 4u; ++r) s += g[r][(tid + r) % 4u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3034: comp_local_2d_arr_2x2
+kernel void cs_t3034_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[2][2];
+    for (uint r = 0u; r < 2u; ++r) for (uint c = 0u; c < 2u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 2u, cc = (tid * 3u) % 2u;
+    g[rr][cc] += g[(rr + 1u) % 2u][(cc + 1u) % 2u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 2u; ++r) s += g[r][(tid + r) % 2u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3035: comp_local_2d_arr_3x4
+kernel void cs_t3035_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[3][4];
+    for (uint r = 0u; r < 3u; ++r) for (uint c = 0u; c < 4u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 3u, cc = (tid * 3u) % 4u;
+    g[rr][cc] += g[(rr + 1u) % 3u][(cc + 1u) % 4u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 3u; ++r) s += g[r][(tid + r) % 4u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3036: comp_local_2d_arr_4x3
+kernel void cs_t3036_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[4][3];
+    for (uint r = 0u; r < 4u; ++r) for (uint c = 0u; c < 3u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 4u, cc = (tid * 3u) % 3u;
+    g[rr][cc] += g[(rr + 1u) % 4u][(cc + 1u) % 3u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 4u; ++r) s += g[r][(tid + r) % 3u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3037: comp_local_2d_arr_2x3
+kernel void cs_t3037_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[2][3];
+    for (uint r = 0u; r < 2u; ++r) for (uint c = 0u; c < 3u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 2u, cc = (tid * 3u) % 3u;
+    g[rr][cc] += g[(rr + 1u) % 2u][(cc + 1u) % 3u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 2u; ++r) s += g[r][(tid + r) % 3u];
+    out[tid] = uint(s + 10000);
+}
+
+// 3038: comp_local_2d_arr_3x2
+kernel void cs_t3038_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    int g[3][2];
+    for (uint r = 0u; r < 3u; ++r) for (uint c = 0u; c < 2u; ++c) g[r][c] = int(r*10u + c*3u + tid) - 15;
+    uint rr = tid % 3u, cc = (tid * 3u) % 2u;
+    g[rr][cc] += g[(rr + 1u) % 3u][(cc + 1u) % 2u] * 2;
+    int s = 0;
+    for (uint r = 0u; r < 3u; ++r) s += g[r][(tid + r) % 2u];
+    out[tid] = uint(s + 10000);
+}
+
+__attribute__((noinline)) static uint h0_l0_w70(uint x) { return (x * 3u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h0_l1_w70(uint x) { return h0_l0_w70(x + 11u) ^ (x * 5u); }
+// 3039: comp_noinline_u32_chain_0
+kernel void cs_t3039_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h0_l1_w70(tid + 0u);
+}
+
+__attribute__((noinline)) static uint h1_l0_w70(uint x) { return (x * 4u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h1_l1_w70(uint x) { return h1_l0_w70(x + 11u) ^ (x * 5u); }
+// 3040: comp_noinline_u32_chain_1
+kernel void cs_t3040_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h1_l1_w70(tid + 1u);
+}
+
+__attribute__((noinline)) static uint h2_l0_w70(uint x) { return (x * 5u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h2_l1_w70(uint x) { return h2_l0_w70(x + 11u) ^ (x * 5u); }
+__attribute__((noinline)) static uint h2_l2_w70(uint x) { return h2_l1_w70(x * 3u) + 19u; }
+// 3041: comp_noinline_u32_chain_2
+kernel void cs_t3041_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h2_l2_w70(tid + 2u);
+}
+
+__attribute__((noinline)) static uint h3_l0_w70(uint x) { return (x * 6u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h3_l1_w70(uint x) { return h3_l0_w70(x + 11u) ^ (x * 5u); }
+// 3042: comp_noinline_u32_chain_3
+kernel void cs_t3042_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h3_l1_w70(tid + 3u);
+}
+
+__attribute__((noinline)) static uint h4_l0_w70(uint x) { return (x * 7u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h4_l1_w70(uint x) { return h4_l0_w70(x + 11u) ^ (x * 5u); }
+// 3043: comp_noinline_u32_chain_4
+kernel void cs_t3043_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h4_l1_w70(tid + 4u);
+}
+
+__attribute__((noinline)) static uint h5_l0_w70(uint x) { return (x * 8u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h5_l1_w70(uint x) { return h5_l0_w70(x + 11u) ^ (x * 5u); }
+__attribute__((noinline)) static uint h5_l2_w70(uint x) { return h5_l1_w70(x * 3u) + 19u; }
+// 3044: comp_noinline_u32_chain_5
+kernel void cs_t3044_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h5_l2_w70(tid + 5u);
+}
+
+__attribute__((noinline)) static uint h6_l0_w70(uint x) { return (x * 9u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h6_l1_w70(uint x) { return h6_l0_w70(x + 11u) ^ (x * 5u); }
+// 3045: comp_noinline_u32_chain_6
+kernel void cs_t3045_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h6_l1_w70(tid + 6u);
+}
+
+__attribute__((noinline)) static uint h7_l0_w70(uint x) { return (x * 10u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h7_l1_w70(uint x) { return h7_l0_w70(x + 11u) ^ (x * 5u); }
+// 3046: comp_noinline_u32_chain_7
+kernel void cs_t3046_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h7_l1_w70(tid + 7u);
+}
+
+__attribute__((noinline)) static uint h8_l0_w70(uint x) { return (x * 11u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h8_l1_w70(uint x) { return h8_l0_w70(x + 11u) ^ (x * 5u); }
+__attribute__((noinline)) static uint h8_l2_w70(uint x) { return h8_l1_w70(x * 3u) + 19u; }
+// 3047: comp_noinline_u32_chain_8
+kernel void cs_t3047_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h8_l2_w70(tid + 8u);
+}
+
+__attribute__((noinline)) static uint h9_l0_w70(uint x) { return (x * 12u + 7u) ^ (x >> 2u); }
+__attribute__((noinline)) static uint h9_l1_w70(uint x) { return h9_l0_w70(x + 11u) ^ (x * 5u); }
+// 3048: comp_noinline_u32_chain_9
+kernel void cs_t3048_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    out[tid] = h9_l1_w70(tid + 9u);
+}
+
+struct HSt10W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt10W70 hst10_fn_w70(thread HSt10W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 10u;
+    return *p;
+}
+// 3049: comp_noinline_thread_ptr_struct_10
+kernel void cs_t3049_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt10W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt10W70 r = hst10_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt11W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt11W70 hst11_fn_w70(thread HSt11W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 11u;
+    return *p;
+}
+// 3050: comp_noinline_thread_ptr_struct_11
+kernel void cs_t3050_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt11W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt11W70 r = hst11_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt12W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt12W70 hst12_fn_w70(thread HSt12W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 12u;
+    return *p;
+}
+// 3051: comp_noinline_thread_ptr_struct_12
+kernel void cs_t3051_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt12W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt12W70 r = hst12_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt13W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt13W70 hst13_fn_w70(thread HSt13W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 13u;
+    return *p;
+}
+// 3052: comp_noinline_thread_ptr_struct_13
+kernel void cs_t3052_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt13W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt13W70 r = hst13_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt14W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt14W70 hst14_fn_w70(thread HSt14W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 14u;
+    return *p;
+}
+// 3053: comp_noinline_thread_ptr_struct_14
+kernel void cs_t3053_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt14W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt14W70 r = hst14_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt15W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt15W70 hst15_fn_w70(thread HSt15W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 15u;
+    return *p;
+}
+// 3054: comp_noinline_thread_ptr_struct_15
+kernel void cs_t3054_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt15W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt15W70 r = hst15_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt16W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt16W70 hst16_fn_w70(thread HSt16W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 16u;
+    return *p;
+}
+// 3055: comp_noinline_thread_ptr_struct_16
+kernel void cs_t3055_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt16W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt16W70 r = hst16_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+struct HSt17W70 { float2 v; int a; uint b; };
+__attribute__((noinline)) static HSt17W70 hst17_fn_w70(thread HSt17W70 *p, uint k) {
+    p->v += float2(0.25f * float(k), -0.125f);
+    p->a += int(k) * 3 - 5;
+    p->b ^= k * 13u + 17u;
+    return *p;
+}
+// 3056: comp_noinline_thread_ptr_struct_17
+kernel void cs_t3056_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
+    HSt17W70 s = { float2(float(tid)*0.5f, 1.0f), int(tid)*2 - 10, tid * 7u + 1u };
+    HSt17W70 r = hst17_fn_w70(&s, tid & 7u);
+    out[tid] = uint(round((r.v.x + r.v.y + 50.0f) * 16.0f)) ^ uint(r.a + 500) ^ r.b;
+}
+
+__attribute__((noinline)) static float4 fhp18_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3057: frag_noinline_helper_18
+fragment float4 fs_t3057_w70(FSIn in [[stage_in]]) {
+    return fhp18_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.30f);
+}
+
+__attribute__((noinline)) static float4 fhp19_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3058: frag_noinline_helper_19
+fragment float4 fs_t3058_w70(FSIn in [[stage_in]]) {
+    return fhp19_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.38f);
+}
+
+__attribute__((noinline)) static float4 fhp20_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3059: frag_noinline_helper_20
+fragment float4 fs_t3059_w70(FSIn in [[stage_in]]) {
+    return fhp20_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.46f);
+}
+
+__attribute__((noinline)) static float4 fhp21_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3060: frag_noinline_helper_21
+fragment float4 fs_t3060_w70(FSIn in [[stage_in]]) {
+    return fhp21_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.54f);
+}
+
+__attribute__((noinline)) static float4 fhp22_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3061: frag_noinline_helper_22
+fragment float4 fs_t3061_w70(FSIn in [[stage_in]]) {
+    return fhp22_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.62f);
+}
+
+__attribute__((noinline)) static float4 fhp23_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3062: frag_noinline_helper_23
+fragment float4 fs_t3062_w70(FSIn in [[stage_in]]) {
+    return fhp23_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.70f);
+}
+
+__attribute__((noinline)) static float4 fhp24_w70(float4 c, float k) {
+    return float4(saturate(c.x * k + 0.1f), saturate(c.y * (1.0f - k * 0.5f)), saturate(c.z + k * 0.2f), 1.0f);
+}
+// 3063: frag_noinline_helper_24
+fragment float4 fs_t3063_w70(FSIn in [[stage_in]]) {
+    return fhp24_w70(float4(in.uv.x, in.uv.y, 0.3f, 1.0f), 0.78f);
+}
+
+// 3064: comp_func_const_pair_0
+constant bool fc_b0_w70 [[function_constant(620)]];
+constant uint fc_u0_w70 [[function_constant(621)]];
+kernel void cs_t3064_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b0_w70 ? (tid * fc_u0_w70 + 1u) : (tid ^ fc_u0_w70);
+}
+
+// 3065: comp_func_const_pair_1
+constant bool fc_b1_w70 [[function_constant(622)]];
+constant uint fc_u1_w70 [[function_constant(623)]];
+kernel void cs_t3065_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b1_w70 ? (tid * fc_u1_w70 + 8u) : (tid ^ fc_u1_w70);
+}
+
+// 3066: comp_func_const_pair_2
+constant bool fc_b2_w70 [[function_constant(624)]];
+constant uint fc_u2_w70 [[function_constant(625)]];
+kernel void cs_t3066_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b2_w70 ? (tid * fc_u2_w70 + 15u) : (tid ^ fc_u2_w70);
+}
+
+// 3067: comp_func_const_pair_3
+constant bool fc_b3_w70 [[function_constant(626)]];
+constant uint fc_u3_w70 [[function_constant(627)]];
+kernel void cs_t3067_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b3_w70 ? (tid * fc_u3_w70 + 22u) : (tid ^ fc_u3_w70);
+}
+
+// 3068: comp_func_const_pair_4
+constant bool fc_b4_w70 [[function_constant(628)]];
+constant uint fc_u4_w70 [[function_constant(629)]];
+kernel void cs_t3068_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b4_w70 ? (tid * fc_u4_w70 + 29u) : (tid ^ fc_u4_w70);
+}
+
+// 3069: comp_func_const_pair_5
+constant bool fc_b5_w70 [[function_constant(630)]];
+constant uint fc_u5_w70 [[function_constant(631)]];
+kernel void cs_t3069_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b5_w70 ? (tid * fc_u5_w70 + 36u) : (tid ^ fc_u5_w70);
+}
+
+// 3070: comp_func_const_pair_6
+constant bool fc_b6_w70 [[function_constant(632)]];
+constant uint fc_u6_w70 [[function_constant(633)]];
+kernel void cs_t3070_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b6_w70 ? (tid * fc_u6_w70 + 43u) : (tid ^ fc_u6_w70);
+}
+
+// 3071: comp_func_const_pair_7
+constant bool fc_b7_w70 [[function_constant(634)]];
+constant uint fc_u7_w70 [[function_constant(635)]];
+kernel void cs_t3071_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b7_w70 ? (tid * fc_u7_w70 + 50u) : (tid ^ fc_u7_w70);
+}
+
+// 3072: comp_func_const_pair_8
+constant bool fc_b8_w70 [[function_constant(636)]];
+constant uint fc_u8_w70 [[function_constant(637)]];
+kernel void cs_t3072_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b8_w70 ? (tid * fc_u8_w70 + 57u) : (tid ^ fc_u8_w70);
+}
+
+// 3073: comp_func_const_pair_9
+constant bool fc_b9_w70 [[function_constant(638)]];
+constant uint fc_u9_w70 [[function_constant(639)]];
+kernel void cs_t3073_w70(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = fc_b9_w70 ? (tid * fc_u9_w70 + 64u) : (tid ^ fc_u9_w70);
+}
+
+// 3074: frag_func_const_pair_10
+constant bool fc_b10_w70 [[function_constant(640)]];
+constant float fc_f10_w70 [[function_constant(641)]];
+fragment float4 fs_t3074_w70(FSIn in [[stage_in]]) {
+    float s = fc_b10_w70 ? fc_f10_w70 : (1.0f - fc_f10_w70);
+    return float4(saturate(in.uv.x * s), saturate(in.uv.y), s, 1.0f);
+}
+
+// 3075: frag_func_const_pair_11
+constant bool fc_b11_w70 [[function_constant(642)]];
+constant float fc_f11_w70 [[function_constant(643)]];
+fragment float4 fs_t3075_w70(FSIn in [[stage_in]]) {
+    float s = fc_b11_w70 ? fc_f11_w70 : (1.0f - fc_f11_w70);
+    return float4(saturate(in.uv.x * s), saturate(in.uv.y), s, 1.0f);
+}
+
+// 3076: frag_func_const_pair_12
+constant bool fc_b12_w70 [[function_constant(644)]];
+constant float fc_f12_w70 [[function_constant(645)]];
+fragment float4 fs_t3076_w70(FSIn in [[stage_in]]) {
+    float s = fc_b12_w70 ? fc_f12_w70 : (1.0f - fc_f12_w70);
+    return float4(saturate(in.uv.x * s), saturate(in.uv.y), s, 1.0f);
+}
+
+// 3077: frag_func_const_pair_13
+constant bool fc_b13_w70 [[function_constant(646)]];
+constant float fc_f13_w70 [[function_constant(647)]];
+fragment float4 fs_t3077_w70(FSIn in [[stage_in]]) {
+    float s = fc_b13_w70 ? fc_f13_w70 : (1.0f - fc_f13_w70);
+    return float4(saturate(in.uv.x * s), saturate(in.uv.y), s, 1.0f);
+}
+
+// 3078: frag_func_const_pair_14
+constant bool fc_b14_w70 [[function_constant(648)]];
+constant float fc_f14_w70 [[function_constant(649)]];
+fragment float4 fs_t3078_w70(FSIn in [[stage_in]]) {
+    float s = fc_b14_w70 ? fc_f14_w70 : (1.0f - fc_f14_w70);
+    return float4(saturate(in.uv.x * s), saturate(in.uv.y), s, 1.0f);
+}
+
+// 3079: frag_discard_cfg_0
+fragment float4 fs_t3079_w70(FSIn in [[stage_in]]) {
+    if (in.uv.x < 0.25f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3080: frag_discard_cfg_1
+fragment float4 fs_t3080_w70(FSIn in [[stage_in]]) {
+    if (in.uv.x > 0.25f && in.uv.x < 0.75f && in.uv.y > 0.25f && in.uv.y < 0.75f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3081: frag_discard_cfg_2
+fragment float4 fs_t3081_w70(FSIn in [[stage_in]]) {
+    if (((uint(in.uv.x*8.0f) ^ uint(in.uv.y*8.0f)) & 1u) == 0u) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3082: frag_discard_cfg_3
+fragment float4 fs_t3082_w70(FSIn in [[stage_in]]) {
+    for (uint i=0u; i<4u; ++i) { if (i==2u && in.uv.x > 0.5f) discard_fragment(); }
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3083: frag_discard_cfg_4
+fragment float4 fs_t3083_w70(FSIn in [[stage_in]]) {
+    switch (uint(in.uv.x*4.0f)) { case 1u: case 2u: discard_fragment(); default: break; }
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3084: frag_discard_cfg_5
+fragment float4 fs_t3084_w70(FSIn in [[stage_in]]) {
+    if (in.uv.x < 0.3f) return float4(0.9f,0.2f,0.2f,1.0f); if (in.uv.y < 0.3f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3085: frag_discard_cfg_6
+fragment float4 fs_t3085_w70(FSIn in [[stage_in]]) {
+    if (length(in.uv - float2(0.5f)) < 0.3f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3086: frag_discard_cfg_7
+fragment float4 fs_t3086_w70(FSIn in [[stage_in]]) {
+    if (length(in.uv - float2(0.5f)) > 0.4f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3087: frag_discard_cfg_8
+fragment float4 fs_t3087_w70(FSIn in [[stage_in]]) {
+    if (in.uv.x < 0.5f) { if (in.uv.y < 0.5f) discard_fragment(); else return float4(0.2f,0.9f,0.3f,1.0f); }
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+// 3088: frag_discard_cfg_9
+fragment float4 fs_t3088_w70(FSIn in [[stage_in]]) {
+    uint gx = uint(in.uv.x*8.0f), gy = uint(in.uv.y*8.0f); if (gx == gy) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.6f, 1.0f);
+}
+
+fragment float4 fs_rd_rgba_w71(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c = t.sample(s, in.uv);
+    return float4(saturate(c.rgb), 1.0f);
+}
+fragment float4 fs_rd_r_w71(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float r = saturate(t.sample(s, in.uv).r);
+    return float4(r, 0.25f, 0.5f, 1.0f);
+}
+fragment float4 fs_rd_rg_w71(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 rg = saturate(t.sample(s, in.uv).rg);
+    return float4(rg, 0.4f, 1.0f);
+}
+
+// 3109: fmt_int_rt_r8uint
+fragment uint fs_wr_t3109_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint(ix*4+iy);
+}
+fragment float4 fs_rd_t3109_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(float(t.read(p).r)/255.0f,0.2f,0.3f,1.0f);
+}
+
+// 3110: fmt_int_rt_r8sint
+fragment int fs_wr_t3110_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return ix*4-64;
+}
+fragment float4 fs_rd_t3110_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+64)/128.0f),0.2f,0.4f,1.0f);
+}
+
+// 3111: fmt_int_rt_rg8uint
+fragment uint2 fs_wr_t3111_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint2(uint(ix*7),uint(iy*7));
+}
+fragment float4 fs_rd_t3111_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(float(t.read(p).r)/255.0f,float(t.read(p).g)/255.0f,0.3f,1.0f);
+}
+
+// 3112: fmt_int_rt_rg8sint
+fragment int2 fs_wr_t3112_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int2(ix*4-64,iy*4-64);
+}
+fragment float4 fs_rd_t3112_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+64)/128.0f),saturate(float(t.read(p).g+64)/128.0f),0.3f,1.0f);
+}
+
+// 3113: fmt_int_rt_rgba8uint
+fragment uint4 fs_wr_t3113_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint4(uint(ix*7),uint(iy*7),uint((ix+iy)*3),255u);
+}
+fragment float4 fs_rd_t3113_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(float(t.read(p).r)/255.0f,float(t.read(p).g)/255.0f,float(t.read(p).b)/255.0f,1.0f);
+}
+
+// 3114: fmt_int_rt_rgba8sint
+fragment int4 fs_wr_t3114_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int4(ix*4-64,iy*4-64,(ix-iy)*2,100);
+}
+fragment float4 fs_rd_t3114_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+64)/128.0f),saturate(float(t.read(p).g+64)/128.0f),saturate(float(t.read(p).b+64)/128.0f),1.0f);
+}
+
+// 3115: fmt_int_rt_r16uint
+fragment uint fs_wr_t3115_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint(ix*200+iy*10);
+}
+fragment float4 fs_rd_t3115_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/8000.0f),0.3f,0.4f,1.0f);
+}
+
+// 3116: fmt_int_rt_r16sint
+fragment int fs_wr_t3116_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return ix*200-3200;
+}
+fragment float4 fs_rd_t3116_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+4000)/8000.0f),0.3f,0.5f,1.0f);
+}
+
+// 3117: fmt_int_rt_rg16uint
+fragment uint2 fs_wr_t3117_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint2(uint(ix*200),uint(iy*200));
+}
+fragment float4 fs_rd_t3117_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/8000.0f),saturate(float(t.read(p).g)/8000.0f),0.4f,1.0f);
+}
+
+// 3118: fmt_int_rt_rg16sint
+fragment int2 fs_wr_t3118_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int2(ix*200-3200,iy*200-3200);
+}
+fragment float4 fs_rd_t3118_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+4000)/8000.0f),saturate(float(t.read(p).g+4000)/8000.0f),0.4f,1.0f);
+}
+
+// 3119: fmt_int_rt_rgba16uint
+fragment uint4 fs_wr_t3119_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint4(uint(ix*200),uint(iy*200),uint((ix+iy)*100),65535u);
+}
+fragment float4 fs_rd_t3119_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/8000.0f),saturate(float(t.read(p).g)/8000.0f),saturate(float(t.read(p).b)/8000.0f),1.0f);
+}
+
+// 3120: fmt_int_rt_rgba16sint
+fragment int4 fs_wr_t3120_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int4(ix*200-3200,iy*200-3200,(ix-iy)*100,1000);
+}
+fragment float4 fs_rd_t3120_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+4000)/8000.0f),saturate(float(t.read(p).g+4000)/8000.0f),saturate(float(t.read(p).b+4000)/8000.0f),1.0f);
+}
+
+// 3121: fmt_int_rt_r32uint
+fragment uint fs_wr_t3121_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint(ix*7+iy);
+}
+fragment float4 fs_rd_t3121_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/255.0f),0.4f,0.5f,1.0f);
+}
+
+// 3122: fmt_int_rt_r32sint
+fragment int fs_wr_t3122_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return ix*4-64+iy;
+}
+fragment float4 fs_rd_t3122_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+80)/160.0f),0.4f,0.6f,1.0f);
+}
+
+// 3123: fmt_int_rt_rg32uint
+fragment uint2 fs_wr_t3123_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint2(uint(ix*7),uint(iy*7));
+}
+fragment float4 fs_rd_t3123_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/255.0f),saturate(float(t.read(p).g)/255.0f),0.5f,1.0f);
+}
+
+// 3124: fmt_int_rt_rg32sint
+fragment int2 fs_wr_t3124_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int2(ix*4-64,iy*4-64);
+}
+fragment float4 fs_rd_t3124_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+64)/128.0f),saturate(float(t.read(p).g+64)/128.0f),0.5f,1.0f);
+}
+
+// 3125: fmt_int_rt_rgba32uint
+fragment uint4 fs_wr_t3125_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return uint4(uint(ix*7),uint(iy*7),uint((ix^iy)*6),255u);
+}
+fragment float4 fs_rd_t3125_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r)/255.0f),saturate(float(t.read(p).g)/255.0f),saturate(float(t.read(p).b)/255.0f),1.0f);
+}
+
+// 3126: fmt_int_rt_rgba32sint
+fragment int4 fs_wr_t3126_w71(FSIn in [[stage_in]]) {
+    int ix = int(in.uv.x * 32.0f), iy = int(in.uv.y * 32.0f);
+    (void)iy;
+    return int4(ix*4-64,iy*4-64,(ix-iy)*2,100);
+}
+fragment float4 fs_rd_t3126_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 32.0f), 31u), min(uint(in.uv.y * 32.0f), 31u));
+    return float4(saturate(float(t.read(p).r+64)/128.0f),saturate(float(t.read(p).g+64)/128.0f),saturate(float(t.read(p).b+64)/128.0f),1.0f);
+}
+
+// 3127: comp_stimg_rgba8unorm
+kernel void cs_t3127_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0.5f,1.0f), gid);
+}
+
+// 3128: comp_stimg_rgba16float
+kernel void cs_t3128_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,1.0f-float(gid.y)/31.0f,0.4f,1.0f), gid);
+}
+
+// 3129: comp_stimg_rgba32float
+kernel void cs_t3129_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0.8f,1.0f), gid);
+}
+
+// 3130: comp_stimg_r16float
+kernel void cs_t3130_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x+gid.y)/62.0f,0,0,1), gid);
+}
+
+// 3131: comp_stimg_rg16float
+kernel void cs_t3131_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0,1), gid);
+}
+
+// 3132: comp_stimg_r32float
+kernel void cs_t3132_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,0,0,1), gid);
+}
+
+// 3133: comp_stimg_rg32float
+kernel void cs_t3133_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0,1), gid);
+}
+
+// 3134: comp_stimg_r8unorm
+kernel void cs_t3134_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,0,0,1), gid);
+}
+
+// 3135: comp_stimg_rg8unorm
+kernel void cs_t3135_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0,1), gid);
+}
+
+// 3136: comp_stimg_r16unorm
+kernel void cs_t3136_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.y)/31.0f,0,0,1), gid);
+}
+
+// 3137: comp_stimg_rg16unorm
+kernel void cs_t3137_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.y)/31.0f,float(gid.x)/31.0f,0,1), gid);
+}
+
+// 3138: comp_stimg_rgba16unorm
+kernel void cs_t3138_w71(texture2d<float, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(float4(float(gid.x)/31.0f,float(gid.y)/31.0f,0.3f,1.0f), gid);
+}
+
+// 3139: comp_stimg_r8uint
+kernel void cs_t3139_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*7u+gid.y,0,0,0), gid);
+}
+fragment float4 fs_t3139_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/255.0f), 0.3f, 0.5f, 1.0f);
+}
+
+// 3140: comp_stimg_rgba8uint
+kernel void cs_t3140_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*7u,gid.y*7u,(gid.x+gid.y)*3u,255u), gid);
+}
+fragment float4 fs_t3140_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/255.0f), saturate(float(v.g)/255.0f), saturate(float(v.b)/255.0f), 1.0f);
+}
+
+// 3141: comp_stimg_rgba8sint
+kernel void cs_t3141_w71(texture2d<int, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(int4(int(gid.x)*4-64,int(gid.y)*4-64,20,100), gid);
+}
+fragment float4 fs_t3141_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    int4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r+64)/128.0f), saturate(float(v.g+64)/128.0f), saturate(float(v.b+64)/128.0f), 1.0f);
+}
+
+// 3142: comp_stimg_r16uint
+kernel void cs_t3142_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*200u,0,0,0), gid);
+}
+fragment float4 fs_t3142_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/8000.0f), 0.3f, 0.5f, 1.0f);
+}
+
+// 3143: comp_stimg_rgba16uint
+kernel void cs_t3143_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*200u,gid.y*200u,1000u,65535u), gid);
+}
+fragment float4 fs_t3143_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/8000.0f), saturate(float(v.g)/8000.0f), saturate(float(v.b)/8000.0f), 1.0f);
+}
+
+// 3144: comp_stimg_rgba16sint
+kernel void cs_t3144_w71(texture2d<int, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(int4(int(gid.x)*200-3200,int(gid.y)*200-3200,500,1000), gid);
+}
+fragment float4 fs_t3144_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    int4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r+4000)/8000.0f), saturate(float(v.g+4000)/8000.0f), saturate(float(v.b+4000)/8000.0f), 1.0f);
+}
+
+// 3145: comp_stimg_r32uint
+kernel void cs_t3145_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*7u+gid.y,0,0,0), gid);
+}
+fragment float4 fs_t3145_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/255.0f), 0.3f, 0.5f, 1.0f);
+}
+
+// 3146: comp_stimg_r32sint
+kernel void cs_t3146_w71(texture2d<int, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(int4(int(gid.x)*4-64,0,0,0), gid);
+}
+fragment float4 fs_t3146_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    int4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r+64)/128.0f), 0.3f, 0.5f, 1.0f);
+}
+
+// 3147: comp_stimg_rgba32uint
+kernel void cs_t3147_w71(texture2d<uint, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(uint4(gid.x*7u,gid.y*7u,(gid.x^gid.y)*5u,255u), gid);
+}
+fragment float4 fs_t3147_w71(FSIn in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r)/255.0f), saturate(float(v.g)/255.0f), saturate(float(v.b)/255.0f), 1.0f);
+}
+
+// 3148: comp_stimg_rgba32sint
+kernel void cs_t3148_w71(texture2d<int, access::write> dst [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) dst.write(int4(int(gid.x)*4-64,int(gid.y)*4-64,(int(gid.x)-int(gid.y))*2,100), gid);
+}
+fragment float4 fs_t3148_w71(FSIn in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    int4 v = t.read(uint2(min(uint(in.uv.x*32.0f),31u), min(uint(in.uv.y*32.0f),31u)));
+    return float4(saturate(float(v.r+64)/128.0f), saturate(float(v.g+64)/128.0f), saturate(float(v.b+64)/128.0f), 1.0f);
+}
+
+struct MRT2W71 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };
+struct MRT3W71 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; };
+struct MRT4W71 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]]; };
+fragment MRT2W71 fs_mrt2_w71(FSIn in [[stage_in]]) { return { float4(in.uv.x, 0.3f, 0.6f, 1.0f), float4(0.2f, in.uv.y, 0.8f, 1.0f) }; }
+fragment MRT3W71 fs_mrt3_w71(FSIn in [[stage_in]]) { return { float4(in.uv.x,0.2f,0.3f,1), float4(0.2f,in.uv.y,0.4f,1), float4(0.3f,0.4f,in.uv.x*0.5f+0.5f,1) }; }
+fragment MRT4W71 fs_mrt4_w71(FSIn in [[stage_in]]) { return { float4(in.uv.x,0.1f,0.2f,1), float4(0.1f,in.uv.y,0.3f,1), float4(0.2f,0.3f,in.uv.x,1), float4(0.5f,0.5f,in.uv.y,1) }; }
+fragment float4 fs_rd_mrt3_w71(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s,in.uv).r + t1.sample(s,in.uv).r)*0.5f), saturate((t1.sample(s,in.uv).g + t2.sample(s,in.uv).g)*0.5f), saturate((t0.sample(s,in.uv).r + t2.sample(s,in.uv).r)*0.5f), 1.0f);
+}
+fragment float4 fs_rd_mrt4_w71(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], sampler s [[sampler(0)]]) {
+    return float4(saturate(t0.sample(s,in.uv).r), saturate(t1.sample(s,in.uv).g), saturate((t2.sample(s,in.uv).r + t3.sample(s,in.uv).r)*0.5f), 1.0f);
+}
+
+// 3169: comp_rmw_r32f_1pass
+kernel void cs_t3169_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.25f,0,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3170: comp_rmw_rg32f_1pass
+kernel void cs_t3170_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.3f,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3171: comp_rmw_rgba32f_1pass
+kernel void cs_t3171_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.15f,0.25f,0.35f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3172: comp_rmw_rgba16f_1pass
+kernel void cs_t3172_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.1f,0.3f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3173: comp_rmw_rgba8_1pass
+kernel void cs_t3173_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.1f,0.2f,0.15f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3174: comp_rmw_r32f_2pass
+kernel void cs_t3174_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.25f,0,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3175: comp_rmw_rg32f_2pass
+kernel void cs_t3175_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.3f,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3176: comp_rmw_rgba32f_2pass
+kernel void cs_t3176_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.15f,0.25f,0.35f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3177: comp_rmw_rgba16f_2pass
+kernel void cs_t3177_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.1f,0.3f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3178: comp_rmw_rgba8_2pass
+kernel void cs_t3178_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.1f,0.2f,0.15f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3179: comp_rmw_r32f_3pass
+kernel void cs_t3179_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.25f,0,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3180: comp_rmw_rg32f_3pass
+kernel void cs_t3180_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.3f,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3181: comp_rmw_rgba32f_3pass
+kernel void cs_t3181_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.15f,0.25f,0.35f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3182: comp_rmw_rgba16f_3pass
+kernel void cs_t3182_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.1f,0.3f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3183: comp_rmw_rgba8_3pass
+kernel void cs_t3183_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.1f,0.2f,0.15f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3184: comp_rmw_r32f_4pass
+kernel void cs_t3184_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.25f,0,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3185: comp_rmw_rg32f_4pass
+kernel void cs_t3185_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.3f,0,0);
+        t.write(c, gid);
+    }
+}
+
+// 3186: comp_rmw_rgba32f_4pass
+kernel void cs_t3186_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.15f,0.25f,0.35f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3187: comp_rmw_rgba16f_4pass
+kernel void cs_t3187_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.2f,0.1f,0.3f,0);
+        t.write(c, gid);
+    }
+}
+
+// 3188: comp_rmw_rgba8_4pass
+kernel void cs_t3188_w71(texture2d<float, access::read_write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < 32u && gid.y < 32u) {
+        float4 c = t.read(gid) + float4(0.1f,0.2f,0.15f,0);
+        t.write(c, gid);
+    }
+}
+
+fragment float4 fs_smp_uv2_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv * 2.5f - 0.75f).rgb, 1.0f);
+}
+fragment float4 fs_smp_uv3_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv * 3.0f - 1.0f).rgb, 1.0f);
+}
+
+// 3213: tex2d_mip_lod_0
+fragment float4 fs_t3213_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(0.0f)).rgb, 1.0f);
+}
+
+// 3214: tex2d_mip_lod_1
+fragment float4 fs_t3214_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(1.0f)).rgb, 1.0f);
+}
+
+// 3215: tex2d_mip_lod_2
+fragment float4 fs_t3215_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(2.0f)).rgb, 1.0f);
+}
+
+// 3216: tex2d_mip_lod_3
+fragment float4 fs_t3216_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(3.0f)).rgb, 1.0f);
+}
+
+// 3217: tex2d_mip_lod_4
+fragment float4 fs_t3217_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(0.5f)).rgb, 1.0f);
+}
+
+// 3218: tex2d_mip_lod_5
+fragment float4 fs_t3218_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(1.4f)).rgb, 1.0f);
+}
+
+// 3219: tex2d_mip_lod_6
+fragment float4 fs_t3219_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(2.5f)).rgb, 1.0f);
+}
+
+// 3220: tex2d_mip_lod_7
+fragment float4 fs_t3220_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(0.0f)).rgb, 1.0f);
+}
+
+// 3221: tex2d_mip_lod_8
+fragment float4 fs_t3221_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(1.0f)).rgb, 1.0f);
+}
+
+// 3222: tex2d_mip_lod_9
+fragment float4 fs_t3222_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, level(2.0f)).rgb, 1.0f);
+}
+
+// 3223: tex2d_gather_x_0
+fragment float4 fs_t3223_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(0,0), component::x);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3224: tex2d_gather_y_1
+fragment float4 fs_t3224_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(0,0), component::y);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3225: tex2d_gather_z_2
+fragment float4 fs_t3225_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(0,0), component::z);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3226: tex2d_gather_w_3
+fragment float4 fs_t3226_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(0,0), component::w);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3227: tex2d_gather_x_4
+fragment float4 fs_t3227_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(1,0), component::x);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3228: tex2d_gather_y_5
+fragment float4 fs_t3228_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(0,1), component::y);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3229: tex2d_gather_z_6
+fragment float4 fs_t3229_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(-1,0), component::z);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3230: tex2d_gather_x_7
+fragment float4 fs_t3230_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(1,1), component::x);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3231: tex2d_gather_y_8
+fragment float4 fs_t3231_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(-1,-1), component::y);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3232: tex2d_gather_z_9
+fragment float4 fs_t3232_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 g = t.gather(s, in.uv, int2(1,-1), component::z);
+    return float4(g.x, g.y, 0.5f*(g.z+g.w), 1.0f);
+}
+
+// 3233: depth2d_cmp_gather_never
+fragment float4 fs_t3233_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3234: depth2d_cmp_gather_less
+fragment float4 fs_t3234_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3235: depth2d_cmp_gather_equal
+fragment float4 fs_t3235_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3236: depth2d_cmp_gather_lessequal
+fragment float4 fs_t3236_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3237: depth2d_cmp_gather_greater
+fragment float4 fs_t3237_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3238: depth2d_cmp_gather_notequal
+fragment float4 fs_t3238_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3239: depth2d_cmp_gather_greaterequal
+fragment float4 fs_t3239_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3240: depth2d_cmp_gather_always
+fragment float4 fs_t3240_w72(FSIn in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]]) {
+    float sc = d.sample_compare(s, in.uv, 0.5f);
+    float4 gc = d.gather_compare(s, in.uv, 0.5f);
+    return float4(sc, 0.25f*(gc.x+gc.y+gc.z+gc.w), 0.3f, 1.0f);
+}
+
+// 3241: constexpr_smp_normalized_clamp_to_edge_nearest_0
+fragment float4 fs_t3241_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return float4(t.sample(s, in.uv*2.0f-0.5f).rgb, 1.0f);
+}
+
+// 3242: constexpr_smp_normalized_clamp_to_edge_linear_1
+fragment float4 fs_t3242_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return float4(t.sample(s, in.uv*2.0f-0.5f).rgb, 1.0f);
+}
+
+// 3243: constexpr_smp_normalized_repeat_nearest_2
+fragment float4 fs_t3243_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::repeat, filter::nearest);
+    return float4(t.sample(s, in.uv*2.5f).rgb, 1.0f);
+}
+
+// 3244: constexpr_smp_normalized_repeat_linear_3
+fragment float4 fs_t3244_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::repeat, filter::linear);
+    return float4(t.sample(s, in.uv*2.5f).rgb, 1.0f);
+}
+
+// 3245: constexpr_smp_normalized_mirrored_repeat_nearest_4
+fragment float4 fs_t3245_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::mirrored_repeat, filter::nearest);
+    return float4(t.sample(s, in.uv*2.5f).rgb, 1.0f);
+}
+
+// 3246: constexpr_smp_normalized_mirrored_repeat_linear_5
+fragment float4 fs_t3246_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::mirrored_repeat, filter::linear);
+    return float4(t.sample(s, in.uv*2.5f).rgb, 1.0f);
+}
+
+// 3247: constexpr_smp_normalized_clamp_to_zero_nearest_6
+fragment float4 fs_t3247_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::nearest);
+    return float4(t.sample(s, in.uv*2.0f-0.5f).rgb, 1.0f);
+}
+
+// 3248: constexpr_smp_normalized_clamp_to_zero_linear_7
+fragment float4 fs_t3248_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);
+    return float4(t.sample(s, in.uv*2.0f-0.5f).rgb, 1.0f);
+}
+
+// 3249: constexpr_smp_pixel_clamp_to_edge_nearest_8
+fragment float4 fs_t3249_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);
+    return float4(t.sample(s, in.uv*16.0f).rgb, 1.0f);
+}
+
+// 3250: constexpr_smp_pixel_clamp_to_edge_linear_9
+fragment float4 fs_t3250_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    return float4(t.sample(s, in.uv*16.0f).rgb, 1.0f);
+}
+
+// 3251: constexpr_smp_normalized_repeat_nearest_10
+fragment float4 fs_t3251_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::repeat, filter::nearest);
+    return float4(t.sample(s, in.uv*3.0f-1.0f).rgb, 1.0f);
+}
+
+// 3252: constexpr_smp_normalized_mirrored_repeat_linear_11
+fragment float4 fs_t3252_w72(FSIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::mirrored_repeat, filter::linear);
+    return float4(t.sample(s, in.uv*3.0f-1.0f).rgb, 1.0f);
+}
+
+// 3253: texcube_face0_sample
+fragment float4 fs_t3253_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(1,in.uv.y-0.5f,in.uv.x-0.5f)).rgb, 1.0f);
+}
+
+// 3254: texcube_face1_sample
+fragment float4 fs_t3254_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(-1,in.uv.y-0.5f,in.uv.x-0.5f)).rgb, 1.0f);
+}
+
+// 3255: texcube_face2_sample
+fragment float4 fs_t3255_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(in.uv.x-0.5f,1,in.uv.y-0.5f)).rgb, 1.0f);
+}
+
+// 3256: texcube_face3_sample
+fragment float4 fs_t3256_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(in.uv.x-0.5f,-1,in.uv.y-0.5f)).rgb, 1.0f);
+}
+
+// 3257: texcube_face4_sample
+fragment float4 fs_t3257_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(in.uv.x-0.5f,in.uv.y-0.5f,1)).rgb, 1.0f);
+}
+
+// 3258: texcube_face5_sample
+fragment float4 fs_t3258_w72(FSIn in [[stage_in]], texturecube<float> c [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(c.sample(s, float3(in.uv.x-0.5f,in.uv.y-0.5f,-1)).rgb, 1.0f);
+}
+
+// 3259: tex3d_slice0_sample
+fragment float4 fs_t3259_w72(FSIn in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, float3(in.uv, 0.125f)).rgb, 1.0f);
+}
+
+// 3260: tex3d_slice1_sample
+fragment float4 fs_t3260_w72(FSIn in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, float3(in.uv, 0.375f)).rgb, 1.0f);
+}
+
+// 3261: tex3d_slice2_sample
+fragment float4 fs_t3261_w72(FSIn in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, float3(in.uv, 0.625f)).rgb, 1.0f);
+}
+
+// 3262: tex3d_slice3_sample
+fragment float4 fs_t3262_w72(FSIn in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, float3(in.uv, 0.875f)).rgb, 1.0f);
+}
+
+// 3263: tex2da_slice0_sample
+fragment float4 fs_t3263_w72(FSIn in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, 0u).rgb, 1.0f);
+}
+
+// 3264: tex2da_slice1_sample
+fragment float4 fs_t3264_w72(FSIn in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, 1u).rgb, 1.0f);
+}
+
+// 3265: tex2da_slice2_sample
+fragment float4 fs_t3265_w72(FSIn in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, 2u).rgb, 1.0f);
+}
+
+// 3266: tex2da_slice3_sample
+fragment float4 fs_t3266_w72(FSIn in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.uv, 3u).rgb, 1.0f);
+}
+
+// 3267: comp_tex_ops_0
+kernel void cs_t3267_w72(device uint *out [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float4 c = t.sample(s, float2((float(tid&3u)+0.5f)/4.0f, (float(tid>>2u)+0.5f)/4.0f), level(0.0f));
+    out[tid] = uint(round(c.r*255.0f)) | (uint(round(c.g*255.0f))<<8u) | (t.get_width()<<16u) | (t.get_height()<<24u);
+}
+
+// 3268: comp_tex_ops_1
+kernel void cs_t3268_w72(device uint *out [[buffer(0)]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float4 c = t.sample(s, float2(0.5f, 0.5f), tid & 3u, level(0.0f));
+    out[tid] = uint(round(c.r*255.0f)) | (uint(round(c.g*255.0f))<<8u) | (t.get_array_size()<<16u);
+}
+
+// 3269: comp_tex_ops_2
+kernel void cs_t3269_w72(device uint *out [[buffer(0)]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float4 c = t.sample(s, float3(0.5f, 0.5f, (float(tid&3u)+0.5f)/4.0f), level(0.0f));
+    out[tid] = uint(round(c.r*255.0f)) | (uint(round(c.b*255.0f))<<8u) | (t.get_depth()<<16u);
+}
+
+// 3270: comp_tex_ops_3
+kernel void cs_t3270_w72(device uint *out [[buffer(0)]], texturecube<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float3 d = (tid & 1u) ? float3(1,0,0) : float3(-1,0,0);
+    float4 c = t.sample(s, d, level(0.0f));
+    out[tid] = uint(round(c.r*255.0f)) | (uint(round(c.g*255.0f))<<8u) | (t.get_width()<<16u);
+}
+
+// 3271: comp_tex_ops_4
+kernel void cs_t3271_w72(device uint *out [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float4 c = t.read(uint2(tid & 3u, tid >> 2u), 0u);
+    out[tid] = uint(round(c.r*255.0f)) | (uint(round(c.g*255.0f))<<8u) | (t.get_num_mip_levels()<<16u);
+}
+
+// 3272: comp_tex_ops_5
+kernel void cs_t3272_w72(device uint *out [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint tid [[thread_position_in_grid]]) {
+    float4 g = t.gather(s, float2((float(tid&3u)+0.5f)/4.0f, (float(tid>>2u)+0.5f)/4.0f), int2(0,0), component::x);
+    out[tid] = uint(round((g.x+g.y+g.z+g.w)*64.0f));
+}
+
+// 3273: frag_multitex_2slots_0
+fragment float4 fs_t3273_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb) / 2.0f), 1.0f);
+}
+
+// 3274: frag_multitex_3slots_1
+fragment float4 fs_t3274_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb) / 3.0f), 1.0f);
+}
+
+// 3275: frag_multitex_4slots_2
+fragment float4 fs_t3275_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb + t3.sample(s, in.uv + float2(0.15f, 0.0f)).rgb) / 4.0f), 1.0f);
+}
+
+// 3276: frag_multitex_5slots_3
+fragment float4 fs_t3276_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], texture2d<float> t4 [[texture(4)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb + t3.sample(s, in.uv + float2(0.15f, 0.0f)).rgb + t4.sample(s, in.uv + float2(0.20f, 0.0f)).rgb) / 5.0f), 1.0f);
+}
+
+// 3277: frag_multitex_6slots_4
+fragment float4 fs_t3277_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], texture2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb + t3.sample(s, in.uv + float2(0.15f, 0.0f)).rgb + t4.sample(s, in.uv + float2(0.20f, 0.0f)).rgb + t5.sample(s, in.uv + float2(0.25f, 0.0f)).rgb) / 6.0f), 1.0f);
+}
+
+// 3278: frag_multitex_2slots_5
+fragment float4 fs_t3278_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb) / 2.0f), 1.0f);
+}
+
+// 3279: frag_multitex_3slots_6
+fragment float4 fs_t3279_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb) / 3.0f), 1.0f);
+}
+
+// 3280: frag_multitex_4slots_7
+fragment float4 fs_t3280_w72(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], sampler s [[sampler(0)]]) {
+    return float4(saturate((t0.sample(s, in.uv + float2(0.00f, 0.0f)).rgb + t1.sample(s, in.uv + float2(0.05f, 0.0f)).rgb + t2.sample(s, in.uv + float2(0.10f, 0.0f)).rgb + t3.sample(s, in.uv + float2(0.15f, 0.0f)).rgb) / 4.0f), 1.0f);
+}
+
+// 3281: vert_tex2d_lod0_0
+vertex ColVOutW48 vs_t3281_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(0.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3282: vert_tex2d_lod1_1
+vertex ColVOutW48 vs_t3282_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(1.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3283: vert_tex2d_lod2_2
+vertex ColVOutW48 vs_t3283_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(2.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3284: vert_tex2d_lod3_3
+vertex ColVOutW48 vs_t3284_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(3.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3285: vert_tex2d_lod0_4
+vertex ColVOutW48 vs_t3285_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(0.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3286: vert_tex2d_lod1_5
+vertex ColVOutW48 vs_t3286_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(1.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3287: vert_tex2d_lod2_6
+vertex ColVOutW48 vs_t3287_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(2.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3288: vert_tex2d_lod3_7
+vertex ColVOutW48 vs_t3288_w72(const device float2 *pts [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint vid [[vertex_id]]) {
+    float2 p = pts[vid];
+    ColVOutW48 o; o.pos = float4(p, 0.0f, 1.0f);
+    o.col = float4(t.sample(s, p*0.5f+0.5f, level(3.0f)).rgb, 1.0f);
+    return o;
+}
+
+// 3369: vert_fmt_float
+struct VFIn3369W73 { float2 pos [[attribute(0)]]; float a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3369_w73(VFIn3369W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a, 0.3f, 0.5f, 1.0f); return o;
+}
+
+// 3370: vert_fmt_float2
+struct VFIn3370W73 { float2 pos [[attribute(0)]]; float2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3370_w73(VFIn3370W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a, 0.4f, 1.0f); return o;
+}
+
+// 3371: vert_fmt_float3
+struct VFIn3371W73 { float2 pos [[attribute(0)]]; float3 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3371_w73(VFIn3371W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a, 1.0f); return o;
+}
+
+// 3372: vert_fmt_float4
+struct VFIn3372W73 { float2 pos [[attribute(0)]]; float4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3372_w73(VFIn3372W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a.rgb, 1.0f); return o;
+}
+
+// 3373: vert_fmt_half2
+struct VFIn3373W73 { float2 pos [[attribute(0)]]; half2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3373_w73(VFIn3373W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(float2(a), 0.5f, 1.0f); return o;
+}
+
+// 3374: vert_fmt_half4
+struct VFIn3374W73 { float2 pos [[attribute(0)]]; half4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3374_w73(VFIn3374W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(float3(a.rgb), 1.0f); return o;
+}
+
+// 3375: vert_fmt_uchar4norm
+struct VFIn3375W73 { float2 pos [[attribute(0)]]; float4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3375_w73(VFIn3375W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a.rgb, 1.0f); return o;
+}
+
+// 3376: vert_fmt_char4norm
+struct VFIn3376W73 { float2 pos [[attribute(0)]]; float4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3376_w73(VFIn3376W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a.rgb*0.5f+0.5f, 1.0f); return o;
+}
+
+// 3377: vert_fmt_ushort2norm
+struct VFIn3377W73 { float2 pos [[attribute(0)]]; float2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3377_w73(VFIn3377W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a, 0.5f, 1.0f); return o;
+}
+
+// 3378: vert_fmt_short2norm
+struct VFIn3378W73 { float2 pos [[attribute(0)]]; float2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3378_w73(VFIn3378W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a*0.5f+0.5f, 0.5f, 1.0f); return o;
+}
+
+// 3379: vert_fmt_ushort4norm
+struct VFIn3379W73 { float2 pos [[attribute(0)]]; float4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3379_w73(VFIn3379W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a.rgb, 1.0f); return o;
+}
+
+// 3380: vert_fmt_short4norm
+struct VFIn3380W73 { float2 pos [[attribute(0)]]; float4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3380_w73(VFIn3380W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(a.rgb*0.5f+0.5f, 1.0f); return o;
+}
+
+// 3381: vert_fmt_int
+struct VFIn3381W73 { float2 pos [[attribute(0)]]; int a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3381_w73(VFIn3381W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float(a+100)/200.0f), 0.4f, 0.6f, 1.0f); return o;
+}
+
+// 3382: vert_fmt_uint
+struct VFIn3382W73 { float2 pos [[attribute(0)]]; uint a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3382_w73(VFIn3382W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float(a)/255.0f), 0.5f, 0.3f, 1.0f); return o;
+}
+
+// 3383: vert_fmt_int2
+struct VFIn3383W73 { float2 pos [[attribute(0)]]; int2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3383_w73(VFIn3383W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float2(a+100)/200.0f), 0.5f, 1.0f); return o;
+}
+
+// 3384: vert_fmt_uint2
+struct VFIn3384W73 { float2 pos [[attribute(0)]]; uint2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3384_w73(VFIn3384W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float2(a)/255.0f), 0.4f, 1.0f); return o;
+}
+
+// 3385: vert_fmt_uchar4
+struct VFIn3385W73 { float2 pos [[attribute(0)]]; uint4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3385_w73(VFIn3385W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(float3(a.rgb)/255.0f, 1.0f); return o;
+}
+
+// 3386: vert_fmt_char4
+struct VFIn3386W73 { float2 pos [[attribute(0)]]; int4 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3386_w73(VFIn3386W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float3(a.rgb+128)/255.0f), 1.0f); return o;
+}
+
+// 3387: vert_fmt_ushort2
+struct VFIn3387W73 { float2 pos [[attribute(0)]]; uint2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3387_w73(VFIn3387W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float2(a)/1000.0f), 0.5f, 1.0f); return o;
+}
+
+// 3388: vert_fmt_short2
+struct VFIn3388W73 { float2 pos [[attribute(0)]]; int2 a [[attribute(1)]]; };
+vertex ColVOutW48 vs_t3388_w73(VFIn3388W73 in [[stage_in]]) {
+    float2 _p = in.pos; (void)_p;
+    auto a = in.a;
+    ColVOutW48 o; o.pos = float4(in.pos, 0.0f, 1.0f); o.col = float4(saturate(float2(a+500)/1000.0f), 0.5f, 1.0f); return o;
+}
+
+// 3449: comp_buf_offsets_0_32_128_0
+kernel void cs_t3449_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 3u + b[tid] * 5u + 0u;
+}
+
+// 3450: comp_buf_offsets_16_64_192_1
+kernel void cs_t3450_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 4u + b[tid] * 6u + 1u;
+}
+
+// 3451: comp_buf_offsets_32_96_0_2
+kernel void cs_t3451_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 5u + b[tid] * 7u + 2u;
+}
+
+// 3452: comp_buf_offsets_48_0_64_3
+kernel void cs_t3452_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 6u + b[tid] * 8u + 3u;
+}
+
+// 3453: comp_buf_offsets_0_32_128_4
+kernel void cs_t3453_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 7u + b[tid] * 9u + 4u;
+}
+
+// 3454: comp_buf_offsets_16_64_192_5
+kernel void cs_t3454_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 8u + b[tid] * 10u + 5u;
+}
+
+// 3455: comp_buf_offsets_32_96_0_6
+kernel void cs_t3455_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 9u + b[tid] * 11u + 6u;
+}
+
+// 3456: comp_buf_offsets_48_0_64_7
+kernel void cs_t3456_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 10u + b[tid] * 12u + 7u;
+}
+
+// 3457: comp_buf_offsets_0_32_128_8
+kernel void cs_t3457_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 11u + b[tid] * 13u + 8u;
+}
+
+// 3458: comp_buf_offsets_16_64_192_9
+kernel void cs_t3458_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 12u + b[tid] * 14u + 9u;
+}
+
+// 3459: comp_buf_offsets_32_96_0_10
+kernel void cs_t3459_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 13u + b[tid] * 15u + 10u;
+}
+
+// 3460: comp_buf_offsets_48_0_64_11
+kernel void cs_t3460_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 14u + b[tid] * 16u + 11u;
+}
+
+// 3461: comp_buf_offsets_0_32_128_12
+kernel void cs_t3461_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 15u + b[tid] * 17u + 12u;
+}
+
+// 3462: comp_buf_offsets_16_64_192_13
+kernel void cs_t3462_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 16u + b[tid] * 18u + 13u;
+}
+
+// 3463: comp_buf_offsets_32_96_0_14
+kernel void cs_t3463_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 17u + b[tid] * 19u + 14u;
+}
+
+// 3464: comp_buf_offsets_48_0_64_15
+kernel void cs_t3464_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 18u + b[tid] * 20u + 15u;
+}
+
+// 3465: comp_buf_offsets_0_32_128_16
+kernel void cs_t3465_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 19u + b[tid] * 21u + 16u;
+}
+
+// 3466: comp_buf_offsets_16_64_192_17
+kernel void cs_t3466_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 20u + b[tid] * 22u + 17u;
+}
+
+// 3467: comp_buf_offsets_32_96_0_18
+kernel void cs_t3467_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 21u + b[tid] * 23u + 18u;
+}
+
+// 3468: comp_buf_offsets_48_0_64_19
+kernel void cs_t3468_w74(const device uint *a [[buffer(0)]], const device uint *b [[buffer(1)]], device uint *c [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    c[tid] = a[tid] * 22u + b[tid] * 24u + 19u;
+}
+
+// 3469: e2e_pingpong_comp_filter_2pass_0
+kernel void cs_t3469_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3470: e2e_pingpong_comp_filter_3pass_1
+kernel void cs_t3470_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3471: e2e_pingpong_comp_filter_4pass_2
+kernel void cs_t3471_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3472: e2e_pingpong_comp_filter_5pass_3
+kernel void cs_t3472_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3473: e2e_pingpong_comp_filter_2pass_4
+kernel void cs_t3473_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3474: e2e_pingpong_comp_filter_3pass_5
+kernel void cs_t3474_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3475: e2e_pingpong_comp_filter_4pass_6
+kernel void cs_t3475_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3476: e2e_pingpong_comp_filter_5pass_7
+kernel void cs_t3476_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3477: e2e_pingpong_comp_filter_2pass_8
+kernel void cs_t3477_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3478: e2e_pingpong_comp_filter_3pass_9
+kernel void cs_t3478_w74(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float4 c0 = src.read(gid);
+    float4 c1 = src.read(uint2((gid.x + 1u) & 31u, gid.y));
+    float4 c2 = src.read(uint2(gid.x, (gid.y + 1u) & 31u));
+    dst.write(saturate(c0 * 0.5f + c1 * 0.25f + c2 * 0.25f + float4(0.02f, 0.01f, 0.03f, 0.0f)), gid);
+}
+
+// 3479: e2e_multipass_scene_00
+fragment float4 fs_t3479_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.30f, 0.70f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(0));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3480: e2e_multipass_scene_01
+fragment float4 fs_t3480_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.35f, 0.66f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(1));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3481: e2e_multipass_scene_02
+fragment float4 fs_t3481_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.40f, 0.62f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(2));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3482: e2e_multipass_scene_03
+fragment float4 fs_t3482_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.45f, 0.58f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(3));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3483: e2e_multipass_scene_04
+fragment float4 fs_t3483_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.50f, 0.54f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(4));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3484: e2e_multipass_scene_05
+fragment float4 fs_t3484_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.55f, 0.50f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(5));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3485: e2e_multipass_scene_06
+fragment float4 fs_t3485_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.60f, 0.46f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(6));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3486: e2e_multipass_scene_07
+fragment float4 fs_t3486_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.65f, 0.42f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(7));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3487: e2e_multipass_scene_08
+fragment float4 fs_t3487_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.70f, 0.38f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(8));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+
+// 3488: e2e_3500th_milestone_full_pbr_deferred
+fragment float4 fs_t3488_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {
+    float3 a = t0.sample(s, in.uv).rgb;
+    float3 b = t1.sample(s, in.uv).rgb;
+    float3 l = normalize(float3(0.75f, 0.34f, 0.6f));
+    float3 n = normalize(b * 2.0f - 1.0f);
+    float diff = max(dot(n, l), 0.0f);
+    float3 c = a * (0.2f + 0.8f * diff) + float3(0.05f * float(9));
+    return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
+}
+

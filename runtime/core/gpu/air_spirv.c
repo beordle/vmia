@@ -3215,6 +3215,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             } else if (ins->op == AIR_OP_CALL && ins->callee_func_idx < mod->func_count) {
                 const char *cn = mod->funcs[ins->callee_func_idx].name;
                 if (cn && strncmp(cn, "air.convert.f.v", 15) == 0) has_int_vec_ops = 1;
+            } else if (ins->op == AIR_OP_CAST && ins->subop == 11u) {
+                has_int_vec_ops = 1;
             }
         }
     }
@@ -4906,7 +4908,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t idx_id = id_c_u32_zero;
                     uint32_t inner = (k < mod->const_arr_count) ? mod->const_arr_inner[k] : 0u;
                     int has_byte_gep = 0;
-                    if (ins->subop == 1u && inner <= 1u && const_arr_ekind[k] == SPV_VAL_F32) {
+                    int has_subword_stride = 0;
+                    for (uint32_t j = 0; j + 1u < ins->op_count && j < 7u; ++j) {
+                        if (ins->gep_strides[j] > 0u && ins->gep_strides[j] < 4u) has_subword_stride = 1;
+                    }
+                    if (!has_subword_stride && ins->subop == 1u && inner <= 1u && const_arr_ekind[k] == SPV_VAL_F32) {
                         if (ins->gep_const_bytes != 0u || base_v->ptr_word_id != 0u) has_byte_gep = 1;
                         for (uint32_t j = 0; j + 1u < ins->op_count && j < 7u; ++j) {
                             if (ins->gep_strides[j] > 4u) has_byte_gep = 1;
@@ -10229,6 +10235,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (sv && sv->kind == SPV_VAL_SMP && sv->res_slot >= 0 && sv->res_slot < 8 && id_var_smp_slots[sv->res_slot]) {
                             smp_var = id_var_smp_slots[sv->res_slot];
                             is_host_smp_gcmp = 1;
+                            out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
                     uint32_t img_ty = is_arr ? id_img_2da_ty : (is_cube ? id_img_cube_ty : id_img_ty);
@@ -10364,6 +10371,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (sv && sv->kind == SPV_VAL_SMP && sv->res_slot >= 0 && sv->res_slot < 8 && id_var_smp_slots[sv->res_slot]) {
                             smp_var = id_var_smp_slots[sv->res_slot];
                             is_host_smp_cmp = 1;
+                            out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
                     uint32_t ity = is_cube ? id_img_cube_ty : (is_arr ? id_img_2da_ty : id_img_ty);
