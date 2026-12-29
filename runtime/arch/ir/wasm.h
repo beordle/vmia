@@ -57,7 +57,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 14,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 15,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)

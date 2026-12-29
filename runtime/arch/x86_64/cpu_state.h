@@ -88,14 +88,18 @@ typedef struct X86CpuState {
     uint32_t exit_kind;                 // X86ExitKind
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
-    const X86CpuEnv *env;
     // The selectors in ES, CS, SS, DS, FS and GS (the hardware's order), but CS, which `compat` says:
     // 1 in 32-bit code (0x23), 0 in 64-bit code (0x33). And the thread's TLS entries of the GDT,
     // which FS's and GS's name (abi/x86_64/user_desc.h).
     uint32_t selectors[6];
     uint32_t compat_tls[3][3];
     uint32_t compat;
+    // Last: the one field whose size is the host's. Code made ahead of time has the offsets of the
+    // machine that made it, which has 8-byte pointers where WebAssembly has 4.
+    const X86CpuEnv *env;
 } X86CpuState;
+_Static_assert(offsetof(X86CpuState, compat) == 2100, "the slots are where they are on every host");
+_Static_assert(offsetof(X86CpuState, env) > offsetof(X86CpuState, compat), "no slot after a host's pointer");
 
 static inline GuestCpuVendor x86_cpu_vendor(const X86CpuState *s) {
     return guest_cpu_vendor(s->env ? s->env->cpu : NULL);

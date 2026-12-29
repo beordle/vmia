@@ -784,7 +784,7 @@ static uint64_t hash_mod_code(void *ctx, const WasmAotLiftOps *ops, const uint64
 }
 
 static int cached_mod_matches(const WasmAotCachedMod *m, void *ctx, const WasmAotLiftOps *ops) {
-    if (!m->pcs || !m->nblocks) return 0;
+    if (!m->pcs || !m->nblocks || m->mode != ops->mode) return 0;
     if (ops->writable(ctx, m->first_pc, 4)) return 0;
     uint64_t first = 0;
     if (read_code_u64(ctx, ops, m->first_pc, &first) != 0 || first != m->first_bytes) return 0;
@@ -841,6 +841,7 @@ static void wasm_aot_global_record(WasmAotGlobalCache *gc, void *ctx, const Wasm
         .first_bytes = first_bytes,
         .full_hash = full_hash,
         .mt_gen = mod_gen,
+        .mode = ops->mode,
         .is_super = is_super,
     };
     live_unlock(gc);
@@ -881,7 +882,7 @@ static int wasm_aot_global_lookup_and_install(const WasmAotGlobalCache *gc, Wasm
     for (int pass = 1; pass >= 0; --pass) {
         for (uint32_t k = gc->count; k > 0; --k) {
             const WasmAotCachedMod *m = &gc->mods[k - 1u];
-            if ((int)m->is_super != pass || !m->pcs) continue;
+            if ((int)m->is_super != pass || !m->pcs || m->mode != ops->mode) continue;
             int has_seed = 0;
             for (uint32_t i = 0; i < m->nblocks; ++i) {
                 if (m->pcs[i] == seed_pc) {

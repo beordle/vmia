@@ -1943,7 +1943,12 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
                 l.compat = 1;
                 l.asz = d.has_67 ? 2 : 4;
                 l.osz = d.has_66 ? 2 : 4;
-                lift_compat_insn(&l, ck);
+                // VZEROUPPER and VZEROALL have no 64-bit form that leaves registers 8 to 15 alone:
+                // their lift clears the ones 32-bit code has.
+                GuestIsaRequirement req = x86_isa_requirement(&d);
+                if (ck != X86_COMPAT_VZERO) lift_compat_insn(&l, ck);
+                else if (guest_isa_action(l.policy, &req) == GUEST_ISA_FORBID) lift_illegal(&l);
+                else lift_vex(&l);
             }
         } else {
             begin(&l, cur, code, &d);

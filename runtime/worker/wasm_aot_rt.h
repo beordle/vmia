@@ -186,6 +186,7 @@ typedef struct WasmAotLiftOps {
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
     uint64_t pc_tags;    // as WasmAotJumps.pc_tags
+    uint8_t mode;        // the mode the guest runs the code in, where it has more than one (x86-64: 32-bit code is 1)
 } WasmAotLiftOps;
 
 typedef struct WasmAotCachedMod {
@@ -196,6 +197,7 @@ typedef struct WasmAotCachedMod {
     uint64_t first_bytes;
     uint64_t full_hash;
     uint32_t mt_gen;
+    uint8_t mode; // WasmAotLiftOps.mode: the same bytes are other instructions in another
     uint8_t is_super;
 } WasmAotCachedMod;
 

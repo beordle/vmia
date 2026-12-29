@@ -513,31 +513,58 @@ bounded "$guest_limit" 'the sound card' "$node" "$repo/tests/wasm/sound.mjs" --e
 bounded "$guest_limit" 'sound through a snapshot' "$node" "$repo/tests/wasm/sound.mjs" --snapshot 'sound: holding' \
     "$out/vmia.wasm" "$out/sound.pack" /sound held || failures=$((failures + 1))
 
-# 32-bit code (refactor/37-ir.md, section 6.1), as the CPU runs it: every case of tests/linux/compat.c,
-# and random code (compat_fuzz.c, "defined": the results the architecture says).
+# 32-bit code (refactor/37-ir.md, section 6.1), as the CPU runs it, in each of the tiers 64-bit code
+# has (refactor/39-aot.md, section 10): every case of tests/linux/compat.c, and random code
+# (compat_fuzz.c, "defined": the results the architecture says), which the interpreter runs as it is
+# written and code made while it runs with hot=N, read-only and N times over. The random code has the
+# instructions of x86-64-v3, which the guest's CPU must then have too.
 mkdir -p "$out/compat32"
 for program in compat compat_fuzz; do
     "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repo/tests/linux/$program.c" \
         -o "$out/compat32/$program"
 done
 python3 "$runtime/tools/pack_rootfs.py" "$out/compat32" "$out/compat32.pack" >/dev/null
-for program in compat 'compat_fuzz seed=1 count=400 isa=sse defined skip=int80,tf,xsave,smc' \
-    'compat_fuzz seed=2 count=400 isa=sse defined skip=int80,tf,xsave,smc'; do
-    # shellcheck disable=SC2086 # the program's arguments
-    if bounded "$native_limit" "$program, natively" "$out/compat32/"$program >"$out/want" 2>/dev/null; then
-        bounded "$guest_limit" "$program" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
-            --image "c=$out/compat32.pack" run c /$program >"$out/got" 2>&1 || :
-        if cmp -s "$out/want" "$out/got"; then
-            printf 'wasm: 32-bit code, %s: %s lines as the CPU gives them\n' "$program" "$(wc -l <"$out/want")"
-        else
-            printf 'wasm: 32-bit code, %s: differs from the CPU\n' "$program"
-            diff "$out/want" "$out/got" | head -n 10
-            failures=$((failures + 1))
-        fi
-    else
-        printf 'wasm: 32-bit code: %s does not run natively here, skipped\n' "$program"
+compat32() { # TIER EMBEDDER-OPTIONS RUN-OPTIONS PROGRAM ARGUMENT...: its lines are the CPU's
+    tier=$1 embedder=$2 options=$3 program=$4
+    shift 4
+    if ! bounded "$native_limit" "$program $*, natively" "$out/compat32/$program" "$@" >"$out/want" 2>/dev/null; then
+        printf 'wasm: 32-bit code, %s %s: does not run natively here, skipped\n' "$program" "$*"
+        return
     fi
+    # shellcheck disable=SC2086 # options
+    bounded "$guest_limit" "$program $*, $tier" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
+        --image "c=$out/compat32.pack" $embedder run $options c "/$program" "$@" >"$out/got" 2>"$out/compat32.err" || :
+    if cmp -s "$out/want" "$out/got"; then
+        printf 'wasm: 32-bit code, %s, %s: %s lines as the CPU gives them\n' "$program${*:+ $*}" "$tier" \
+            "$(wc -l <"$out/want")"
+    else
+        printf 'wasm: 32-bit code, %s, %s: differs from the CPU\n' "$program${*:+ $*}" "$tier"
+        diff "$out/want" "$out/got" | head -n 10
+        head -n 5 "$out/compat32.err"
+        failures=$((failures + 1))
+    fi
+}
+compat32 interpreted '' '' compat
+for seed in 1 2; do
+    compat32 interpreted '' '--cpu x86-64-v3-crypto' compat_fuzz "seed=$seed" count=400 isa=sse defined skip=int80,tf,xsave,smc
+    compat32 'made while it runs' '' '--cpu x86-64-v3-crypto --debug aot=stats' \
+        compat_fuzz "seed=$seed" count=200 isa=sse defined skip=int80,tf,xsave,smc hot=40
+    sed -n 's/^vmia: aot: \([0-9]* .* interpreter\).*/wasm: 32-bit code:   \1/p' "$out/compat32.err"
+    compat32 'made while it runs' '' '--cpu x86-64-v3-crypto' \
+        compat_fuzz "seed=$seed" count=200 isa=avx2 defined skip=int80,tf,xsave,smc hot=40
 done
+# Ahead of time: the image alone (aot-profile makes no code while it runs) must run the cases' loops.
+compat32 'a profile' "--aot-profile $out/aot/compat32.profile" '--debug aot-profile' compat
+build_image compat32 "$out/compat32"
+compat32 'ahead of time' "--aot $out/aot/compat32.idx" '--debug aot=stats --debug aot-profile' compat
+if grep -q ' compat$' "$out/aot/compat32.profile" &&
+    awk '/^vmia: aot: / { ok = $3 > 20 * $10 } END { exit !ok }' "$out/compat32.err"; then
+    sed -n 's/^vmia: aot: \([0-9]* .* interpreter\).*/wasm: 32-bit code:   \1/p' "$out/compat32.err"
+else
+    printf '%s\n' 'wasm: 32-bit code: the image made ahead of time did not run it'
+    grep '^vmia: aot' "$out/compat32.err" || :
+    failures=$((failures + 1))
+fi
 
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
 # pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;

@@ -560,6 +560,7 @@ static void consider(const char *path) {
         if (region_bytes[r]) continue;
         ShadowShareRegionKey mine = shadow_share_content_key(&content, key->start, key->end - key->start,
                                                              key->start - key->origin);
+        mine.identity[5] = key->identity[5]; // the mode its code runs in, which the file does not say
         if (same_region(&mine, key)) {
             // The region as the guest maps it: the file from start - origin, zeros past its end.
             uint64_t length = key->end - key->start, from = key->start - key->origin;
@@ -592,6 +593,7 @@ static void consider(const char *path) {
                     ShadowContentIdentity wcontent = {.size = sl};
                     sha256(bytes, (size_t)sl, wcontent.sha256);
                     ShadowShareRegionKey wmine = shadow_share_content_key(&wcontent, key->start, sl, 0);
+                    wmine.identity[5] = key->identity[5];
                     if (same_region(&wmine, key)) {
                         region_bytes[r] = bytes;
                         regions[r].bytes = bytes;

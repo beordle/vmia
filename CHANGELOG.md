@@ -18,7 +18,9 @@ The first public development line. Everything below is new to users of this repo
 
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
-  section 6.1). Tried with command-line programs and one that plays sound.
+  section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
+  times as fast as interpreting it (`runtime/refactor/39-aot.md`, section 10.15). Tried with
+  command-line programs and one that plays sound.
 - Sound for ALSA programs, and so for Windows programs under Wine: with `--audio` an instance has a sound
   card (`/dev/snd`, beside the `/dev/dsp` there was). The browser page has one by default (`?audio=off` for
   none) and plays 50 ms behind the guest, more only where that proves too little. A snapshot keeps
@@ -418,6 +420,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- WebAssembly code made ahead of time (`--aot`) reads and writes a program's segment registers where they
+  are; it was off by four bytes. Images made before must be made again.
 - 32-bit Windows programs that start threads under Wine: `arch_prctl(ARCH_SET_FS)`, `ARCH_SET_GS` and a
   thread's `CLONE_SETTLS` leave the null selector in the register, as on Linux, so a later
   `set_thread_area` no longer moves the base they set.

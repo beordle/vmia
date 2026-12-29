@@ -16,7 +16,11 @@
 //
 //   compat_fuzz [seed=N] [count=N] [first=N] [units=N] [trunc=N] [isa=sse|avx2|avx512]
 //               [only=CAT,...] [skip=CAT,...] [add=CAT,...] [slots=N] [xhigh=zero] [defined]
-//               [dump] [data]
+//               [hot=N] [dump] [data]
+//
+// hot=N, for an engine that translates only code that runs often and that nothing can write: a
+// case's code is made read-only once it is there and runs N times, each from the same state; the last
+// run is the one printed. A case that rewrites its own code faults then (skip=smc leaves them out).
 //
 // defined, for an engine that computes results itself rather than on the CPU: no result the
 // architecture leaves to the CPU. Each unit ends with an instruction that defines every arithmetic
@@ -1804,11 +1808,12 @@ static void fill(void *p, size_t n) {
 }
 
 static unsigned opt_units = 24, opt_trunc = ~0u, opt_slots = CODE_SLOTS;
+static unsigned opt_hot = 1;
 static int opt_dump, opt_data, opt_xhigh_zero; // data=1: the data window's words, for a byte-wise comparison
 
-static void run_case(uint64_t seed, unsigned index) {
-    // The data, the stack and the initial vector state from one stream, the code from another, so
-    // that cutting a case short (trunc=) changes no data.
+// What a case starts from. The data, the stack and the initial vector state are from one stream, the
+// code from another, so that cutting a case short (trunc=) changes no data.
+static void set_state(uint64_t seed, unsigned index) {
     rng = seed * 0x9e3779b97f4a7c15ull ^ (uint64_t)index * 0xd1b54a32d192ed03ull ^ 0x5bd1e995u;
     fill((void *)(uintptr_t)DATA_BASE, DATA_SIZE);
     fill((void *)(uintptr_t)STACK_BASE, STACK_SIZE);
@@ -1818,7 +1823,23 @@ static void run_case(uint64_t seed, unsigned index) {
     for (int i = 0; i < 8; ++i) fz_high[i] = 0x8000000000000000ull | (uint64_t)rnd() << 16 | (uint64_t)i;
     fill(fz_xhigh, sizeof fz_xhigh);
     if (opt_xhigh_zero) memset(fz_xhigh, 0, sizeof fz_xhigh);
+}
 
+static void enter_case(void) {
+    fz_fault.sig = 0;
+    if (!sigsetjmp(fz_jump, 1)) {
+        fz_running = 1;
+        fz_enter((uint32_t)(uintptr_t)slot);
+        fz_running = 0;
+    }
+    __asm__ volatile("fninit\n cld\n" ::: "memory");
+    uint32_t mxcsr = 0x1f80;
+    __asm__ volatile("ldmxcsr %0" ::"m"(mxcsr));
+    if (fz_avx) __asm__ volatile("vzeroupper");
+}
+
+static void run_case(uint64_t seed, unsigned index) {
+    set_state(seed, index);
     rng ^= 0x7f4a7c159e3779b9ull;
     slot = (uint8_t *)(uintptr_t)(CODE_BASE + (index % opt_slots) * CODE_SLOT);
     P = slot, code_end = slot + CODE_JIT - 64, overflow = 0, R = 0, stack_depth = 0, calls64 = 0;
@@ -1842,16 +1863,14 @@ static void run_case(uint64_t seed, unsigned index) {
         printf("\n");
     }
 
-    fz_fault.sig = 0;
-    if (!sigsetjmp(fz_jump, 1)) {
-        fz_running = 1;
-        fz_enter((uint32_t)(uintptr_t)slot);
-        fz_running = 0;
+    if (opt_hot > 1) mprotect(slot, CODE_JIT, PROT_READ | PROT_EXEC);
+    enter_case();
+    for (unsigned i = 1; i < opt_hot; ++i) {
+        set_state(seed, index);
+        memset(slot + CODE_JIT, 0, CODE_SLOT - CODE_JIT);
+        enter_case();
     }
-    __asm__ volatile("fninit\n cld\n" ::: "memory");
-    uint32_t mxcsr = 0x1f80;
-    __asm__ volatile("ldmxcsr %0" ::"m"(mxcsr));
-    if (fz_avx) __asm__ volatile("vzeroupper");
+    if (opt_hot > 1) mprotect(slot, CODE_JIT, PROT_READ | PROT_WRITE | PROT_EXEC);
 
     // The stack from ESP up; of a case that ran to its end without calling 64-bit code, the whole
     // stack. Below ESP is not the program's to write (a signal frame may land there), but the
@@ -1956,6 +1975,7 @@ int main(int argc, char **argv) {
         else if (!strncmp(a, "first=", 6)) first = (unsigned)strtoul(a + 6, NULL, 0);
         else if (!strncmp(a, "units=", 6)) opt_units = (unsigned)strtoul(a + 6, NULL, 0);
         else if (!strncmp(a, "trunc=", 6)) opt_trunc = (unsigned)strtoul(a + 6, NULL, 0);
+        else if (!strncmp(a, "hot=", 4)) opt_hot = (unsigned)strtoul(a + 4, NULL, 0);
         else if (!strncmp(a, "slots=", 6)) opt_slots = (unsigned)strtoul(a + 6, NULL, 0) % (CODE_SLOTS + 1);
         else if (!strncmp(a, "only=", 5)) enabled = parse_cats(a + 5) | 1u << CAT_GPR;
         else if (!strncmp(a, "skip=", 5)) enabled &= ~parse_cats(a + 5);

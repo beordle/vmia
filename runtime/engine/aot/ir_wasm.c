@@ -77,59 +77,56 @@ static const unsigned char probe_code[] = {
     0x48, 0xb8, 0x00,             // mov rax, imm64 cut short: a page fault after it
     0x8f, 0xe8,                   // 8F with an XOP map, at the end: POP r/m /5, #UD (the IR has no XOP)
 };
+// The same of 32-bit code: what it takes differently, and what only it has.
+static const unsigned char probe_code_32[] = {
+    0x55,                               // push ebp
+    0x89, 0xe5,                         // mov ebp, esp
+    0x8b, 0x45, 0x08,                   // mov eax, [ebp + 8]
+    0x03, 0x05, 0x00, 0x00, 0x50, 0x00, // add eax, [0x500000]: absolute, not from EIP
+    0x40, 0x4b,                         // inc eax; dec ebx: REX in 64-bit code
+    0x65, 0x8b, 0x0d, 0x18, 0, 0, 0,    // mov ecx, gs:[0x18]
+    0x1e, 0x07,                         // push ds; pop es
+    0x8e, 0xe0,                         // mov fs, eax
+    0x60, 0x61,                         // pusha; popa
+    0x27,                               // daa
+    0xc5, 0xf8, 0x77,                   // vzeroupper
+    0xc5, 0xfc, 0x10, 0x06,             // vmovups ymm0, [esi]
+    0x0f, 0xae, 0x06,                   // fxsave [esi]
+    0xe8, 0x00, 0x00, 0x00, 0x00,       // call +0
+    0xff, 0xd0,                         // call eax
+    0x9a, 0x00, 0x00, 0x40, 0x00, 0x33, 0x00, // call 0x33:0x400000
+    0xea, 0x00, 0x00, 0x40, 0x00, 0x33, 0x00, // jmp 0x33:0x400000: into 64-bit code
+    0xcb, 0xcf,                         // retf; iret
+    0xcd, 0x80,                         // int 0x80
+    0xc9, 0xc2, 0x04, 0x00,             // leave; ret 4
+};
 #define PROBE_PC UINT64_C(0x400000)
 
+typedef struct {
+    const unsigned char *code;
+    size_t size;
+} Probe;
+
 static size_t probe_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    (void)ctx;
-    if (pc < PROBE_PC || pc >= PROBE_PC + sizeof(probe_code)) return 0;
-    size_t n = (size_t)(PROBE_PC + sizeof(probe_code) - pc);
+    const Probe *probe = ctx;
+    if (pc < PROBE_PC || pc >= PROBE_PC + probe->size) return 0;
+    size_t n = (size_t)(PROBE_PC + probe->size - pc);
     if (n > max) n = max;
-    memcpy(out, probe_code + (pc - PROBE_PC), n);
+    memcpy(out, probe->code + (pc - PROBE_PC), n);
     return n;
 }
 
-static unsigned char translator_digest[32];
-static int translator_known; // the build tool and the worker each run one thread here
-
-void x86_64_wasm_translator(unsigned char digest[32]) {
-    if (translator_known) {
-        memcpy(digest, translator_digest, 32);
-        return;
-    }
-    Sha256 hash;
-    sha256_init(&hash);
-    static const char what[] = "vmia x86-64 IR wasm32";
-    sha256_update(&hash, what, sizeof(what));
-    uint32_t layout[6] = {IR_WASM_ABI, IR_WASM_MODULE_BLOCKS, x86_ir_guest.state_size, x86_ir_guest.pc_offset,
-                          x86_ir_guest.scratch_offset, x86_ir_guest.helper_count};
-    sha256_update(&hash, layout, sizeof(layout));
-    for (uint32_t h = 0; h < x86_ir_guest.helper_count; ++h) {
-        const IrHelper *helper = x86_ir_guest.helpers[h];
-        uint32_t record[3] = {h, helper ? helper->id : 0, helper ? helper->version : 0};
-        sha256_update(&hash, record, sizeof(record));
-        if (helper) sha256_update(&hash, helper->name, strlen(helper->name) + 1);
-    }
-    // The probe's blocks, from each of its bytes, for the default baseline's guest: what the front end
-    // made of each, in the order ir_canonical_order gives it, then optimized, and their module. Not
-    // in the order the front end made them in: that is its C compiler's (an operation's operands made
-    // in a call's arguments, in the order the compiler evaluates them), and the optimizer's results
-    // (its value numbering is a table that forgets) and so the module follow it; then vmia-aot-build
-    // built by GCC and vmia.wasm built by clang would name one translator with two digests, and the
-    // worker would refuse every image the tool made (refactor/39-aot.md, section 6, the translator's digest).
-    GuestCpuModel cpu;
-    GuestIsaPolicy isa;
-    guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
-    guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
-    X86LiftSource source = {NULL, probe_fetch};
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
-    IrBlock blocks[sizeof(probe_code)];
-    const IrBlock *list[sizeof(probe_code)];
+// The probe's blocks, from each of its bytes, what the front end made of each and their module.
+static void hash_probe(Sha256 *hash, const Probe *probe, const X86LiftOptions *options) {
+    X86LiftSource source = {(void *)(uintptr_t)probe, probe_fetch};
+    IrBlock *blocks = calloc(probe->size, sizeof(*blocks));
+    const IrBlock **list = calloc(probe->size, sizeof(*list));
     size_t count = 0;
-    for (size_t at = 0; at < sizeof(probe_code); ++at) {
+    for (size_t at = 0; blocks && list && at < probe->size; ++at) {
         ir_block_init(&blocks[count], &x86_ir_guest);
-        int failed = x86_lift_block(&blocks[count], PROBE_PC + at, &source, &options);
+        int failed = x86_lift_block(&blocks[count], PROBE_PC + at, &source, options);
         if (!failed && (ir_canonical_order(&blocks[count]) || blocks[count].oom)) failed = -2;
-        sha256_update(&hash, &failed, sizeof(failed));
+        sha256_update(hash, &failed, sizeof(failed));
         if (failed) {
             ir_block_destroy(&blocks[count]);
             continue;
@@ -148,21 +145,64 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
                 imm = helper ? helper->id : UINT64_MAX;
             }
             uint64_t record[9] = {op->op, op->ty, op->sty, op->aux, op->flags, op->a, op->b, op->c, imm};
-            sha256_update(&hash, record, sizeof(record));
+            sha256_update(hash, record, sizeof(record));
         }
         const IrTerm *t = &b->term;
         uint64_t term[9] = {t->kind, t->hint, t->trap, t->no_chain, t->cond, t->target, t->pc, t->pc_false, t->info};
-        sha256_update(&hash, term, sizeof(term));
+        sha256_update(hash, term, sizeof(term));
     }
     unsigned char *module = NULL;
     size_t size = 0;
     const char *why = NULL;
     int made = ir_wasm_module(list, count, &module, &size, &why);
     uint64_t record[2] = {(uint64_t)made, made ? 0 : (uint64_t)size};
-    sha256_update(&hash, record, sizeof(record));
-    if (!made) sha256_update(&hash, module, size);
+    sha256_update(hash, record, sizeof(record));
+    if (!made) sha256_update(hash, module, size);
     free(module);
     for (size_t i = 0; i < count; ++i) ir_block_destroy(&blocks[i]);
+    free(blocks);
+    free(list);
+}
+
+static unsigned char translator_digest[32];
+static int translator_known; // the build tool and the worker each run one thread here
+
+void x86_64_wasm_translator(unsigned char digest[32]) {
+    if (translator_known) {
+        memcpy(digest, translator_digest, 32);
+        return;
+    }
+    Sha256 hash;
+    sha256_init(&hash);
+    static const char what[] = "vmia x86-64 IR wasm32";
+    sha256_update(&hash, what, sizeof(what));
+    uint32_t layout[8] = {IR_WASM_ABI, IR_WASM_MODULE_BLOCKS, x86_ir_guest.state_size, x86_ir_guest.pc_offset,
+                          x86_ir_guest.scratch_offset, x86_ir_guest.helper_count,
+                          X86_SLOT_SELECTOR(0), X86_SLOT_COMPAT};
+    sha256_update(&hash, layout, sizeof(layout));
+    for (uint32_t h = 0; h < x86_ir_guest.helper_count; ++h) {
+        const IrHelper *helper = x86_ir_guest.helpers[h];
+        uint32_t record[3] = {h, helper ? helper->id : 0, helper ? helper->version : 0};
+        sha256_update(&hash, record, sizeof(record));
+        if (helper) sha256_update(&hash, helper->name, strlen(helper->name) + 1);
+    }
+    // The probes' blocks, for the default baseline's guest: what the front end made of each, in the
+    // order ir_canonical_order gives it, then optimized, and their module. Not in the order the front
+    // end made them in: that is its C compiler's (an operation's operands made in a call's arguments,
+    // in the order the compiler evaluates them), and the optimizer's results (its value numbering is
+    // a table that forgets) and so the module follow it; then vmia-aot-build built by GCC and vmia.wasm
+    // built by clang would name one translator with two digests, and the worker would refuse every
+    // image the tool made (refactor/39-aot.md, section 6, the translator's digest).
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
+    guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
+    hash_probe(&hash, &(Probe){probe_code, sizeof(probe_code)}, &options);
+    guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL);
+    guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
+    options.compat = 1;
+    hash_probe(&hash, &(Probe){probe_code_32, sizeof(probe_code_32)}, &options);
     sha256_final(&hash, translator_digest);
     translator_known = 1;
     memcpy(digest, translator_digest, 32);

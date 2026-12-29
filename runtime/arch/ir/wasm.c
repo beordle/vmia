@@ -2803,6 +2803,12 @@ static void terminator(Fn *f) {
     case IR_TERM_JUMP_IND: {
         uint32_t target = f->t64[1];
         value_as(f, t->target, IR_I64), set(f, target);
+        if (t->no_chain) { // perhaps into another mode, whose code this module and its jump table do not have
+            def_flush(f, 0);
+            hot_flush(f, f->hot_dirty);
+            exit_jump(f, target, t->hint, t->insn);
+            break;
+        }
         if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);
         jump_indirect(f, target, t->hint, t->insn);
         break;
@@ -3112,7 +3118,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             // caller's return continuation (guarded by target == ret_pc), eliminating return_call
             // and allowing loops calling a leaf helper to lift into a single OP_LOOP.
             if (aggressive && last->term.hint == IR_HINT_CALL && ntrace < TRACE_MAX &&
-                next->term.kind == IR_TERM_JUMP_IND && next->term.hint == IR_HINT_RETURN &&
+                next->term.kind == IR_TERM_JUMP_IND && next->term.hint == IR_HINT_RETURN && !next->term.no_chain &&
                 next->nops <= 48 && !has_side_exit(next)) {
                 int64_t ret_idx = block_at(&f, last->term.pc_false);
                 if (ret_idx >= 0) {

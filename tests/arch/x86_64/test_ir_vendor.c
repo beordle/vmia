@@ -435,13 +435,15 @@ static void check_push_selector(void) {
         state_for(&s, &env, &model);
         s.compat = 1;
         s.rip = PUSH_PC;
+        s.selectors[3] = 0x2b; // DS and GS as in Linux's 32-bit code
+        s.selectors[5] = 0x63;
         s.gpr[X86_RSP] = PUSH_STACK + sizeof(push_slots);
         for (unsigned i = 0; i < 4; ++i) push_slots[i] = 0xa5a5a5a5u;
         IrExit exit;
         ir_interp_run(&interp, &b, &s, &mem, &exit);
         CHECK(exit.kind == IR_EXIT_JUMP && exit.pc == PUSH_PC + sizeof(push_code));
         CHECK(s.gpr[X86_RSP] == PUSH_STACK + 8);
-        // DS is 0x2b, GS 0x63 (Linux's user segments, as the front end has them).
+        // DS and GS
         CHECK(push_slots[3] == (amd ? 0x2bu : 0xa5a5002bu));
         CHECK(push_slots[2] == (amd ? 0x63u : 0xa5a50063u));
         CHECK(push_slots[1] == 0xa5a5a5a5u && push_slots[0] == 0xa5a5a5a5u);

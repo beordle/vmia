@@ -514,7 +514,7 @@ void lift_vex(Lift *l) {
             lift_illegal(l);
             return;
         }
-        for (unsigned r = 0; r < 16; ++r) {
+        for (unsigned r = 0; r < (l->compat ? 8u : 16u); ++r) { // 32-bit code's own registers only
             lift_put(l, X86_SLOT_YMMH(r), zero128(l));
             if (wide) lift_put(l, X86_SLOT_XMM(r), zero128(l));
         }

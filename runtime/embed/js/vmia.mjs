@@ -220,9 +220,9 @@ function withoutShadowed(entries) {
     let count = 0;
     const before = seen.size;
     for (let at = 40; at < receipt.length; at += 16) {
-      if (!view.getUint32(at + 12, true)) continue;
+      if (!view.getUint8(at + 12)) continue;
       ++count;
-      seen.add(view.getBigUint64(at, true));
+      seen.add(view.getBigUint64(at, true) | BigInt(view.getUint8(at + 13)) << 64n); // JitRange.compat
     }
     if (count !== functions) return entries;
     if (seen.size !== before) keep.push(entries[i]);
