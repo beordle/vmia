@@ -1181,6 +1181,8 @@ typedef struct {
     VkFramebuffer mip_fbs[16];
     VkBuffer readback_buf;
     VkDeviceMemory readback_mem;
+    void *readback_mapped;
+    uint64_t readback_alloc_size;
     uint32_t width, height, depth, bytes_per_row, pixel_format;
     uint32_t mip_levels, array_layers, texture_type, sample_count;
     uint32_t vk_format;
@@ -3066,6 +3068,10 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
             if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
             if (t->img_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->img_mem, NULL);
         }
+        if (t->readback_mapped && t->readback_mem && c && c->device && c->unmap_mem) {
+            c->unmap_mem(c->device, t->readback_mem);
+            t->readback_mapped = NULL;
+        }
         if (t->readback_buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, t->readback_buf, NULL);
         if (t->readback_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->readback_mem, NULL);
         if (t->soft_tex) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, t->soft_tex);
@@ -3793,6 +3799,7 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                         .memoryTypeIndex = mt,
                     };
                     if (c->alloc_mem(c->device, &mai, NULL, &t->readback_mem) == VK_SUCCESS && t->readback_mem) {
+                        t->readback_alloc_size = req.size;
                         (void)c->bind_buf_mem(c->device, t->readback_buf, t->readback_mem, 0);
                     }
                 }
@@ -4755,25 +4762,43 @@ static void vk_ctx_unlock(VkGpuCtx *c) {
     atomic_store_explicit(&c->submit_lock, 0, memory_order_release);
 }
 
+static void *vk_tex_readback_ptr(const VkGpuCtx *c, VkGpuTexture *t) {
+    if (!c || !t || !t->readback_mem) return NULL;
+    if (t->readback_mapped) return t->readback_mapped;
+    if (!c->map_mem || !t->readback_alloc_size) return NULL;
+    void *mapped = NULL;
+    if (c->map_mem(c->device, t->readback_mem, 0, t->readback_alloc_size, 0, &mapped) != VK_SUCCESS || !mapped) {
+        return NULL;
+    }
+    t->readback_mapped = mapped;
+    return mapped;
+}
+
+static void vk_copy_rt_pixels_out(const VkGpuTexture *rbt, const uint8_t *src) {
+    uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
+    uint32_t row_bytes = rbt->width * bpp;
+    uint32_t dst_stride = rbt->bytes_per_row ? rbt->bytes_per_row : row_bytes;
+    uint32_t copy_bytes = dst_stride < row_bytes ? dst_stride : row_bytes;
+    uint64_t total_bytes = (uint64_t)row_bytes * (uint64_t)rbt->height;
+    if (dst_stride == row_bytes && (!rbt->host_pixels_size || total_bytes <= rbt->host_pixels_size)) {
+        memcpy(rbt->host_pixels, src, (size_t)total_bytes);
+        return;
+    }
+    for (uint32_t y = 0; y < rbt->height; ++y) {
+        uint64_t dst_off = (uint64_t)y * dst_stride;
+        if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
+        memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
+    }
+}
+
 #ifndef _WIN32
 static void vk_readback_rts(VkGpuCtx *c, void *const *rts, uint32_t n) {
-    for (uint32_t ri = 0; ri < n && c->map_mem && c->unmap_mem; ++ri) {
+    for (uint32_t ri = 0; ri < n; ++ri) {
         VkGpuTexture *rbt = (VkGpuTexture *)rts[ri];
         if (!rbt || !rbt->readback_mem || !rbt->host_pixels || rbt->skip_readback) continue;
-        void *mapped = NULL;
-        uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
-        uint64_t rb_size = (uint64_t)rbt->width * (uint64_t)rbt->height * (uint64_t)bpp;
-        if (c->map_mem(c->device, rbt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
-            const uint8_t *src = (const uint8_t *)mapped;
-            uint32_t row_bytes = rbt->width * bpp;
-            uint32_t copy_bytes = (rbt->bytes_per_row && rbt->bytes_per_row < row_bytes)
-                                      ? rbt->bytes_per_row : row_bytes;
-            for (uint32_t y = 0; y < rbt->height; ++y) {
-                uint64_t dst_off = (uint64_t)y * rbt->bytes_per_row;
-                if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
-                memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
-            }
-            c->unmap_mem(c->device, rbt->readback_mem);
+        void *mapped = vk_tex_readback_ptr(c, rbt);
+        if (mapped) {
+            vk_copy_rt_pixels_out(rbt, (const uint8_t *)mapped);
         }
     }
 }
@@ -5512,13 +5537,13 @@ static void vk_convert_planar_ycbcr_to_bgra8(const VkGpuTexture *tex, uint8_t *d
 static int vk_upload_single_iosurface_tex(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuTexture *tex,
                                           uint32_t target_layout) {
     if (!c || !cb || !tex || !tex->img || !tex->host_pixels || !tex->readback_buf || !tex->readback_mem ||
-        !tex->width || !tex->height || !c->map_mem || !c->unmap_mem || !c->cmd_barrier || !c->cmd_copy_buf_to_img) {
+        !tex->width || !tex->height || !c->cmd_barrier || !c->cmd_copy_buf_to_img) {
         return 0;
     }
     uint32_t bpp = tex->bpp ? tex->bpp : 4u;
     uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
-    void *mapped = NULL;
-    if (c->map_mem(c->device, tex->readback_mem, 0, up_bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
+    void *mapped = vk_tex_readback_ptr(c, tex);
+    if (!mapped) {
         return 0;
     }
     if (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u) {
@@ -5538,7 +5563,6 @@ static int vk_upload_single_iosurface_tex(const VkGpuCtx *c, VkCommandBuffer cb,
             }
         }
     }
-    c->unmap_mem(c->device, tex->readback_mem);
     vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = {
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -7866,14 +7890,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 vk_rendered = 1;
                 // Copy rendered Vulkan framebuffer pixels back into shared IOSurface host memory.
-                if (g_vk_trace >= 2 && c->map_mem && c->unmap_mem) {
+                if (g_vk_trace >= 2) {
                     for (uint32_t ti = 0; ti < trace_rt_n; ++ti) {
                         VkGpuTexture *tr = trace_rts[ti];
                         if (!tr || !tr->readback_mem) continue;
-                        void *tm = NULL;
                         uint32_t tbpp = tr->bpp ? tr->bpp : 4u;
-                        uint64_t tsz = (uint64_t)tr->width * (uint64_t)tr->height * (uint64_t)tbpp;
-                        if (c->map_mem(c->device, tr->readback_mem, 0, tsz, 0, &tm) == VK_SUCCESS && tm) {
+                        void *tm = vk_tex_readback_ptr(c, tr);
+                        if (tm) {
                             uint32_t total = tr->width * tr->height, nz = 0, nza = 0, srgb = 0;
                             if (tbpp == 4u) {
                                 const uint32_t *u = (const uint32_t *)tm;
@@ -7895,26 +7918,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                         (unsigned long long)u[(tr->height / 2u) * tr->width + (tr->width / 2u)],
                                         (unsigned long long)s64);
                             }
-                            c->unmap_mem(c->device, tr->readback_mem);
                         }
                     }
                 }
-                for (uint32_t ri = 0; ri < readback_rt_n && c->map_mem && c->unmap_mem; ++ri) {
+                for (uint32_t ri = 0; ri < readback_rt_n; ++ri) {
                     VkGpuTexture *rbt = readback_rts[ri];
                     if (!rbt || !rbt->readback_mem || !rbt->host_pixels || rbt->skip_readback) continue;
-                    void *mapped = NULL;
-                    uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
-                    uint64_t rb_size = (uint64_t)rbt->width * (uint64_t)rbt->height * (uint64_t)bpp;
-                    if (c->map_mem(c->device, rbt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
+                    void *mapped = vk_tex_readback_ptr(c, rbt);
+                    if (mapped) {
                         const uint8_t *src = (const uint8_t *)mapped;
-                        uint32_t row_bytes = rbt->width * bpp;
-                        uint32_t copy_bytes = (rbt->bytes_per_row && rbt->bytes_per_row < row_bytes)
-                                                  ? rbt->bytes_per_row : row_bytes;
-                        for (uint32_t y = 0; y < rbt->height; ++y) {
-                            uint64_t dst_off = (uint64_t)y * rbt->bytes_per_row;
-                            if (rbt->host_pixels_size && dst_off + copy_bytes > rbt->host_pixels_size) break;
-                            memcpy(rbt->host_pixels + dst_off, src + (uint64_t)y * row_bytes, copy_bytes);
-                        }
+                        uint32_t bpp = rbt->bpp ? rbt->bpp : 4u;
+                        vk_copy_rt_pixels_out(rbt, src);
                         if (g_vk_trace >= 2 && bpp == 4u) {
                             uint32_t nz = 0, sample_px = 0, mid_px = 0;
                             uint32_t total = rbt->width * rbt->height;
@@ -7926,7 +7940,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             fprintf(stderr, "[vk-rt-out] %ux%u nz=%u/%u mid=0x%08x sample_rgb=0x%08x\n",
                                     rbt->width, rbt->height, nz, total, mid_px, sample_px);
                         }
-                        c->unmap_mem(c->device, rbt->readback_mem);
                     }
                 }
                 for (uint32_t bi = 0; bi < readback_buf_n; ++bi) {
@@ -8049,20 +8062,23 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
             d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0) {
             if (t->upload_pending) vk_flush_pending_uploads(c);
             uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)ud * (uint64_t)bpp;
-            void *mapped = NULL;
-            if (c->map_mem(c->device, t->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+            void *mapped = vk_tex_readback_ptr(c, t);
+            if (mapped) {
                 uint32_t dst_stride = uw * bpp;
                 uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : dst_stride;
                 uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
                 uint64_t dst_slice = (uint64_t)dst_stride * uh;
                 uint64_t src_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)src_stride * uh);
-                for (uint32_t z = 0; z < ud; ++z) {
-                    for (uint32_t y = 0; y < uh; ++y) {
-                        memcpy((uint8_t *)mapped + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
-                               (const uint8_t *)px + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                if (src_stride == dst_stride && (ud == 1u || src_slice == dst_slice)) {
+                    memcpy(mapped, px, (size_t)up_bytes);
+                } else {
+                    for (uint32_t z = 0; z < ud; ++z) {
+                        for (uint32_t y = 0; y < uh; ++y) {
+                            memcpy((uint8_t *)mapped + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
+                                   (const uint8_t *)px + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                        }
                     }
                 }
-                c->unmap_mem(c->device, t->readback_mem);
 
                 VkBufferImageCopy bic = {
                     .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
@@ -8191,20 +8207,23 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
                 int ok = 0;
                 if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                     (void)c->queue_wait_idle(c->queue);
-                    void *mapped = NULL;
-                    if (c->map_mem(c->device, t->readback_mem, 0, rb_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                    void *mapped = vk_tex_readback_ptr(c, t);
+                    if (mapped) {
                         uint32_t src_stride = uw * bpp;
                         uint32_t dst_stride = d->bytes_per_row ? d->bytes_per_row : src_stride;
                         uint32_t copy_w = src_stride < dst_stride ? src_stride : dst_stride;
                         uint64_t src_slice = (uint64_t)src_stride * uh;
                         uint64_t dst_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)dst_stride * uh);
-                        for (uint32_t z = 0; z < ud; ++z) {
-                            for (uint32_t y = 0; y < uh; ++y) {
-                                memcpy((uint8_t *)out + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
-                                       (const uint8_t *)mapped + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                        if (src_stride == dst_stride && (ud == 1u || src_slice == dst_slice)) {
+                            memcpy(out, mapped, (size_t)rb_bytes);
+                        } else {
+                            for (uint32_t z = 0; z < ud; ++z) {
+                                for (uint32_t y = 0; y < uh; ++y) {
+                                    memcpy((uint8_t *)out + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
+                                           (const uint8_t *)mapped + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
+                                }
                             }
                         }
-                        c->unmap_mem(c->device, t->readback_mem);
                         ok = 1;
                     }
                 }
