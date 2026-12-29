@@ -48,6 +48,8 @@
 //     IR_WASM_F_CROSS_TAIL or where the context says that its host can (IR_WASM_CROSS_TAILS: an
 //     image is made once for every host); else (JavaScriptCore on iOS dies on a tail call into
 //     another instance) by a plain call, at most IR_WASM_CROSS_DEPTH_MAX deep, and then it leaves.
+//     A jump that may change the guest's mode (IrTerm.no_chain) goes on in the other mode's jump cache
+//     (IrWasmContext.other_jumps), which then is the context's, as the first one is the other's.
 //   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
 //     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
 //     matching the interpreter's alignment limitation.
@@ -59,7 +61,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 24,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 25,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -92,7 +94,7 @@ typedef struct IrWasmContext {
     uint32_t load;      // the paged window's load table's address (arch/window.h)
     uint32_t store;     // its store table's
     uint32_t window;    // the window's (a GuestWindow), for ir_wasm_access
-    uint32_t jumps;     // the jump cache's address: jump_mask + 1 IrWasmJump
+    uint32_t jumps;     // the jump cache's address: ir_wasm_jump_cells(jump_mask) IrWasmJump
     uint32_t jump_mask; // a power of two less one
     int32_t fuel;       // written as a block leaves: the fuel it had left (blocks not run)
     uint32_t page_gen;  // nonzero process+mapping generation; 0 forces cache invalidation on entry
@@ -122,9 +124,14 @@ typedef struct IrWasmContext {
     uint64_t pc_delta;
     // The last target an indirect jump had to search its module for, as the jump cache does not have
     // it: whoever runs the blocks enters it there (and clears this), so that the next jump finds it.
+    // Of the mode the blocks were begun in: none changes the mode while this is set.
     uint64_t unnamed;
+    // The jump cache of the guest's other mode (IrBlock.compat), as `jumps` and `jump_mask`; 0: none,
+    // and a jump into that mode leaves. Such a jump swaps the two.
+    uint32_t other_jumps;
+    uint32_t other_mask;
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4312, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4320, "the context's layout is the blocks'");
 
 // Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
 static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
@@ -133,10 +140,14 @@ static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 
-// The jump cache: where the block of guest address `pc` is in the table, at slot
-// ir_wasm_jump_slot(pc, mask). `function` 0 is none (no block goes to a table's slot 0). An empty
-// slot holds ir_wasm_jump_empty(slot): an address whose slot is another, which no lookup there
-// finds (the guest may go to any address, ~0 too).
+// The jump cache: where the block of guest address `pc` is in the table. It is in the first cell that
+// was free from ir_wasm_jump_slot(pc, mask) on, of IR_WASM_JUMP_REACH: the engine finds it in any of
+// them, a block in the first IR_WASM_JUMP_NEAR (and leaves for one further on, or that is not there).
+// So two addresses of one slot are both found; past the last slot there are cells for its neighbours,
+// and nothing wraps. `function` 0 is none (no block goes to a table's slot 0). An empty cell holds
+// ir_wasm_jump_empty(cell), which matches nothing a lookup there is for but address 0, whose
+// function then is none (the guest may go to any address, ~0 too).
+enum { IR_WASM_JUMP_NEAR = 2, IR_WASM_JUMP_REACH = 8 };
 typedef struct IrWasmJump {
     uint64_t pc;
     uint32_t function;
@@ -151,6 +162,16 @@ static inline uint32_t ir_wasm_jump_slot(uint64_t pc, uint32_t mask) {
 
 // For a mask of at least 1: address 0 is slot 0's, address 1 slot 1's.
 static inline uint64_t ir_wasm_jump_empty(uint32_t slot) { return slot ? 0 : 1; }
+
+static inline uint32_t ir_wasm_jump_cells(uint32_t mask) { return mask + IR_WASM_JUMP_REACH; }
+
+// The cell with `pc`, or NULL.
+static inline IrWasmJump *ir_wasm_jump_find(IrWasmJump *jumps, uint32_t mask, uint64_t pc) {
+    IrWasmJump *cell = &jumps[ir_wasm_jump_slot(pc, mask)];
+    for (unsigned i = 0; i < IR_WASM_JUMP_REACH; ++i, ++cell)
+        if (cell->pc == pc && cell->function) return cell;
+    return NULL;
+}
 
 // A block's function, as a C caller in the module's memory has it (a function pointer is an index
 // into the table there).

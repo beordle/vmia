@@ -59,6 +59,15 @@ __asm__(
     " ljmp $0x33, $compat_back\n"
     "2: mov 4(%esp), %edx\n rol $3, %eax\n adc %edx, %eax\n setc %dl\n movzbl %dl, %edx\n add %edx, %eax\n ret\n"
 
+    // What the modes case goes back and forth to: a loop with two ways through it, and nothing much.
+    "c32_step:\n"
+    " mov compat_arg, %eax\n mov $3, %ecx\n"
+    "1: lea 1(%eax,%eax,4), %eax\n test $0x10, %al\n jz 2f\n rol $5, %eax\n"
+    "2: loop 1b\n"
+    " ljmp $0x33, $compat_back\n"
+    "c32_turn:\n"
+    " mov compat_arg, %eax\n not %eax\n ljmp $0x33, $compat_back\n"
+
     // PUSHA and POPA, PUSHF and POPF, ENTER and LEAVE, RET imm16 (stdcall).
     "c32_stack:\n"
     " mov $0x11, %eax\n mov $0x22, %ecx\n mov $0x33, %edx\n mov $0x44, %ebx\n mov $0x55, %ebp\n"
@@ -222,7 +231,8 @@ __asm__(
 extern char c32_arith[], c32_stack[], c32_indirect[], c32_string[], c32_legacy[], c32_float[], c32_loop[],
     c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[], c32_far_mem[],
     c32_x87_selectors[], c32_bcd[], c32_daa[], c32_das[], c32_aaa[], c32_aas[], c32_aam[], c32_aad[],
-    c32_aam_c8[], c32_aad_12[], c32_push_selector[];
+    c32_aam_c8[], c32_aad_12[], c32_push_selector[],
+    c32_step[], c32_turn[];
 
 static uint32_t stack_top;
 
@@ -242,6 +252,18 @@ static uint32_t tls_selector(uint32_t base) {
     __asm__ volatile("int $0x80" : "=a"(result) : "a"(243), "b"((uint32_t)(uintptr_t)desc) : "memory");
     if (result) return 0;
     return desc->entry * 8 + 3;
+}
+
+// Into 32-bit code and back again and again, by two functions in turn: translated code goes on in the
+// other mode's (refactor/39-aot.md, section 10.17). `rounds=N`: how often.
+static unsigned mode_rounds = 20000;
+static void case_modes(void) {
+    uint32_t sum = 1;
+    for (unsigned i = 0; i < mode_rounds; ++i) {
+        compat_arg = sum ^ i;
+        sum += i % 3 ? run32(c32_step) : run32(c32_turn);
+    }
+    printf("modes: %u rounds, %#x\n", mode_rounds, sum);
 }
 
 static void case_fs(void) {
@@ -385,7 +407,7 @@ static const struct {
     {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
     {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
     {"x87_selectors", NULL, case_x87_selectors}, {"bcd", NULL, case_bcd},
-    {"push_selector", c32_push_selector, NULL}, {"tls_base", NULL, case_tls_base},
+    {"modes", NULL, case_modes},    {"push_selector", c32_push_selector, NULL}, {"tls_base", NULL, case_tls_base},
 };
 
 static void run_case(size_t i) {
@@ -407,6 +429,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     stack_top = (uint32_t)(uintptr_t)stack + (1 << 16) - 256;
+    if (argc > 1 && !strncmp(argv[argc - 1], "rounds=", 7)) mode_rounds = (unsigned)strtoul(argv[--argc] + 7, NULL, 0);
     if (argc > 1 && !strcmp(argv[1], "bcd-table")) {
         bcd_table();
         return 0;

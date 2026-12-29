@@ -212,9 +212,9 @@ typedef struct IrTerm {
     uint8_t kind;     // IrTermKind
     uint8_t hint;     // IrJumpHint
     uint8_t trap;     // IrTrapKind
-    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ)
+    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ): cond says into which
     uint32_t insn;
-    IrValue cond, target;
+    IrValue cond, target; // of a JUMP_IND with no_chain, cond (i32) is IrBlock.compat of where it goes
     uint64_t pc, pc_false, info;
     uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;

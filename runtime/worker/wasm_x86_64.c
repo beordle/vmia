@@ -228,9 +228,9 @@ enum { MAP_HINT_SLOTS = 256 }; // WasmProcess.aot_map_hint
 // What there is translated of a process's code in one mode. A translation is known by its address and
 // its mode: the same bytes are other instructions in the other mode, and Wine's 32-bit programs
 // change mode with every system call, so each mode has its tables and its own count of what is hot.
-// Translated code goes from block to block within its mode only; a transfer that may change it
-// (IrTerm.no_chain) goes by the dispatcher, which looks in the tables of the mode the thread is in
-// (thread_code).
+// Translated code goes on into the other mode's by itself, with that one's jump table
+// (IrWasmContext.other_jumps); the dispatcher looks in the tables of the mode the thread is in
+// (thread_mode).
 typedef struct WasmCode {
     IrWasmJump *jumps; // of the images made ahead of time (aot_function)
     IrWasmJump *retired_jumps;
@@ -302,7 +302,6 @@ static inline int is_cross(const WasmProcess *p) { return p && p->process.machin
 static inline int thread_mode(const WasmThread *t) {
     return !is_cross(t->process) && t->s.compat ? CODE_32 : CODE_64;
 }
-static inline WasmCode *thread_code(const WasmThread *t) { return &t->process->code[thread_mode(t)]; }
 static inline const CrossGuest *process_cross(const WasmProcess *p) { return cross_guest(p->process.abi->machine); }
 
 static struct {
@@ -1523,7 +1522,8 @@ static void code_forget_jumps(WasmCode *code) {
 #ifdef __wasm_atomics__
     atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
 #endif
-    for (uint32_t i = 0; i < code->jump_slots; ++i) code->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    for (uint32_t i = 0; code->jumps && i < ir_wasm_jump_cells(code->jump_slots - 1); ++i)
+        code->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
     code->jump_filled = 0;
 #ifdef __wasm_atomics__
     atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
@@ -2593,10 +2593,11 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
 
 static int aot_ensure_jumps(WasmCode *code, uint32_t want, int seq_held) {
     if (code->jumps && code->jump_slots >= want) return 0;
-    IrWasmJump *grown = malloc(want * sizeof(*grown));
+    const uint32_t cells = ir_wasm_jump_cells(want - 1); // an address is in its slot only, but blocks look further
+    IrWasmJump *grown = malloc(cells * sizeof(*grown));
     uint64_t *deltas = calloc(want, sizeof(*deltas));
     if (!grown || !deltas) { free(grown); free(deltas); return code->jumps ? 0 : -1; }
-    for (uint32_t i = 0; i < want; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    for (uint32_t i = 0; i < cells; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
     uint32_t copied = 0;
     if (code->jumps && code->jump_deltas) {
         for (uint32_t i = 0; i < code->jump_slots; ++i) {
@@ -2891,7 +2892,7 @@ static int aot_leaves_to_interpreter(WasmThread *t, const IrExit *exit) {
 
 // Both dispatch paths use the same guest thread and mappings. Keep their translation
 // state across a change of code source, but never across a mapping change or fault.
-static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps, uint32_t mask) {
+static void prepare_context(WasmThread *t, void *state) {
     WasmProcess *self = t->process;
     uint64_t gen = proc_ctx_gen(self);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
@@ -2907,32 +2908,59 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
         t->aot_ctx_valid = 1;
     }
     t->aot_ctx.state = (uint32_t)(uintptr_t)state;
-    t->aot_ctx.jumps = (uint32_t)(uintptr_t)jumps;
-    t->aot_ctx.jump_mask = mask;
     t->aot_ctx.cross_depth = worker.live_gcache.wasm_flags & IR_WASM_F_CROSS_TAIL ? (uint32_t)IR_WASM_CROSS_TAILS : 0;
 }
 
-// Where the thread's compiled code looks up its jumps (IrWasmContext.jumps), once the image's block
-// at `pc` is `function`: on worker 0 the process's one table, which then has the block, so that the
-// live JIT's code goes on in the image's and the image's in the live JIT's. A helper worker's image
-// code has the images' alone: what the live JIT made is not in every worker's table at once.
-static void aot_jump_table(WasmThread *t, WasmCode *code, uint64_t pc, uint32_t function, uint64_t pc_delta) {
-    const IrWasmJump *entries = code->jumps;
-    uint32_t mask = code->jump_slots - 1;
-    if (tls_worker_id == 0) {
-        wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, pc_delta);
-        if (code->live_jumps.entries) entries = code->live_jumps.entries, mask = code->live_jumps.mask;
+// Where compiled code of one mode looks up its jumps (IrWasmContext.jumps): on worker 0 the process's
+// one table of the mode, so that the live JIT's code goes on in the images' and the images' in the live
+// JIT's. A helper worker's has the images' alone, or for the live JIT's code (`live`) what of it every
+// worker's table has.
+static const IrWasmJump *code_table(const WasmCode *code, int live, uint32_t *mask) {
+#ifdef __wasm_atomics__
+    if (tls_worker_id != 0 && live) return *mask = code->live_jumps.mt_mask, code->live_jumps.mt_entries;
+#else
+    (void)live;
+#endif
+    if (tls_worker_id == 0 && code->live_jumps.entries) return *mask = code->live_jumps.mask, code->live_jumps.entries;
+    const IrWasmJump *jumps = code->jumps;
+    *mask = code->jump_slots - 1;
+#ifdef __wasm_atomics__
+    // The two of one table: another worker may be giving it more slots (aot_ensure_jumps).
+    for (uint32_t seq = 1; (seq & 1u) || seq != atomic_load_explicit(&code->jumps_seq, memory_order_relaxed);) {
+        seq = atomic_load_explicit(&code->jumps_seq, memory_order_acquire);
+        jumps = code->jumps, *mask = code->jump_slots - 1;
+        atomic_thread_fence(memory_order_acquire);
     }
-    t->aot_ctx.jumps = (uint32_t)(uintptr_t)entries;
-    t->aot_ctx.jump_mask = mask;
-    t->aot_ctx.pc_delta = pc_delta;
+#endif
+    return jumps;
 }
 
-// The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed).
-static void aot_name_jump(WasmProcess *self, WasmCode *code, IrWasmContext *context) {
-    uint64_t pc = context->unnamed, delta = 0;
-    context->unnamed = 0;
-    uint32_t function = aot_function(self, pc, code == &self->code[1], &delta); // a helper worker's table has it by this
+// The tables the thread's compiled code begins with: its mode's, and the other's for a jump into it,
+// unless that one still names images of before (aot_function looks it over when it is asked next).
+static void give_tables(WasmThread *t, int live) {
+    WasmProcess *self = t->process;
+    int mode = thread_mode(t);
+    const WasmCode *other = &self->code[!mode];
+    uint32_t mask = 0;
+    t->aot_ctx.jumps = (uint32_t)(uintptr_t)code_table(&self->code[mode], live, &mask);
+    t->aot_ctx.jump_mask = mask;
+    int current = other->jumps_gen == atomic_load_explicit(&aot.generation, memory_order_acquire);
+    const IrWasmJump *entries = current ? code_table(other, live, &mask) : NULL;
+    t->aot_ctx.other_jumps = (uint32_t)(uintptr_t)entries;
+    t->aot_ctx.other_mask = mask;
+}
+
+// The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed), of
+// the mode whose table the context has now: it began with `jumps`, of `mode`.
+static void aot_name_jump(WasmThread *t, int mode, uint32_t jumps) {
+    WasmProcess *self = t->process;
+    uint64_t pc = t->aot_ctx.unnamed, delta = 0;
+    if (!pc) return;
+    t->aot_ctx.unnamed = 0;
+    if (t->aot_ctx.jumps != jumps) mode = !mode;
+    WasmCode *code = &self->code[mode];
+    if (is_cross(self) || (tls_worker_id == 0 && wasm_aot_jumps_lookup(&code->live_jumps, pc))) return;
+    uint32_t function = aot_function(self, pc, mode, &delta); // a helper worker's table has it by this
     if (function && tls_worker_id == 0) wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, delta);
 }
 
@@ -2940,10 +2968,12 @@ static void aot_name_jump(WasmProcess *self, WasmCode *code, IrWasmContext *cont
 // (*ran: how many). The X86ExitKind, or AOT_INTERPRET.
 static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel, int *ran) {
     WasmProcess *self = t->process;
-    WasmCode *code = thread_code(t);
+    int mode = thread_mode(t);
     uint64_t entry_pc = t->s.rip;
-    prepare_context(t, &t->s, code->jumps, code->jump_slots - 1);
-    aot_jump_table(t, code, entry_pc, function, pc_delta);
+    if (tls_worker_id == 0) wasm_aot_jumps_name_ahead(&self->code[mode].live_jumps, entry_pc, function, pc_delta);
+    prepare_context(t, &t->s);
+    give_tables(t, 0);
+    t->aot_ctx.pc_delta = pc_delta;
     aot_running = self;
     aot_running_thread = t;
     if (tls_worker_id == 0) aot.last_process = self;
@@ -2956,17 +2986,19 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
     if (fuel > 16384) fuel = 16384;
     SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self)) {
-        prepare_context(t, &t->s, code->jumps, code->jump_slots - 1);
-        aot_jump_table(t, code, entry_pc, function, pc_delta);
+        prepare_context(t, &t->s);
+        give_tables(t, 0);
     }
+    const uint32_t jumps = t->aot_ctx.jumps;
     aot_call_import(function, &t->aot_ctx, fuel);
     space_mm_unlock(&t->task, mm_g);
 #else
+    const uint32_t jumps = t->aot_ctx.jumps;
     aot_call_import(function, &t->aot_ctx, fuel);
 #endif
     aot_running = NULL;
     aot_running_thread = NULL;
-    if (t->aot_ctx.unnamed) aot_name_jump(self, code, &t->aot_ctx);
+    aot_name_jump(t, mode, jumps);
     *ran = fuel - t->aot_ctx.fuel;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
     if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
@@ -2977,7 +3009,7 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
             int out_of_fuel = t->aot_ctx.fuel <= 0;
             if (!out_of_fuel) {
                 ++aot.cross_jumps;
-                aot_seed_record(self->serial, entry_pc, t->s.compat != 0, 2);
+                aot_seed_record(self->serial, entry_pc, mode, 2);
             }
             aot_seed_record(self->serial, t->s.rip, t->s.compat != 0, out_of_fuel ? 1 : 2);
         }
@@ -3808,14 +3840,8 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     WasmProcess *self = t->process;
     int a64 = is_cross(self), mode = thread_mode(t);
     WasmCode *code = &self->code[mode];
-#ifdef __wasm_atomics__
-    IrWasmJump *j_entries = tls_worker_id == 0 ? code->live_jumps.entries : code->live_jumps.mt_entries;
-    uint32_t j_mask = tls_worker_id == 0 ? code->live_jumps.mask : code->live_jumps.mt_mask;
-#else
-    IrWasmJump *j_entries = code->live_jumps.entries;
-    uint32_t j_mask = code->live_jumps.mask;
-#endif
-    prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s, j_entries, j_mask);
+    prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s);
+    give_tables(t, 1);
     t->aot_ctx.pc_delta = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
     if (fn < worker.jit_slots && self == worker.first && worker.jit_dispatch[fn] != UINT32_MAX)
@@ -3824,12 +3850,16 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     aot_running_thread = t;
 #ifdef __wasm_atomics__
     SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-    if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self))
-        prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s, j_entries, j_mask);
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self)) {
+        prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s);
+        give_tables(t, 1);
+    }
+    const uint32_t jumps = t->aot_ctx.jumps;
     t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
     space_mm_unlock(&t->task, mm_g);
 #else
+    const uint32_t jumps = t->aot_ctx.jumps;
     t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
 #endif
@@ -3838,6 +3868,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     int used = fuel - t->aot_ctx.fuel;
     *ran = used > 0 ? used : 1;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
+    aot_name_jump(t, mode, jumps);
     IrExit exit;
     uint64_t cur_pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
     ir_wasm_exit(&t->aot_ctx, cur_pc, &exit);

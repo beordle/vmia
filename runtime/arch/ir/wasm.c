@@ -813,7 +813,20 @@ static void lookup(Fn *f, uint32_t pc) {
     i32c(f, (int32_t)sizeof(IrWasmJump));
     op(f, OP_I32_MUL);
     op(f, OP_I32_ADD);
-    tee(f, slot);
+    set(f, slot);
+    for (unsigned i = 1; i < IR_WASM_JUMP_NEAR; ++i) { // another address of the slot was first
+        get(f, slot);
+        mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmJump, pc));
+        get(f, pc);
+        op(f, OP_I64_NE);
+        if_unlikely(f, T_EMPTY);
+        get(f, slot);
+        i32c(f, (int32_t)sizeof(IrWasmJump));
+        op(f, OP_I32_ADD);
+        set(f, slot);
+    }
+    for (unsigned i = 1; i < IR_WASM_JUMP_NEAR; ++i) op(f, OP_END);
+    get(f, slot);
     mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmJump, pc));
     get(f, pc);
     op(f, OP_I64_EQ);
@@ -1092,6 +1105,43 @@ static void ras_return(Fn *f, uint32_t pc) {
 }
 
 // Goes on at the guest address in i64 local `target`.
+// On at `target` in the mode the terminator says (IrTerm.cond), perhaps not this module's: then the
+// context's two jump caches change places. Out where there is no other one, or a name is to be put
+// into this one first (IrWasmContext.unnamed).
+static void jump_far(Fn *f, uint32_t target, const IrTerm *t) {
+    uint32_t kept = f->t32[0];
+    const struct { uint32_t here, there; } swapped[] = {
+        {(uint32_t)offsetof(IrWasmContext, jumps), (uint32_t)offsetof(IrWasmContext, other_jumps)},
+        {(uint32_t)offsetof(IrWasmContext, jump_mask), (uint32_t)offsetof(IrWasmContext, other_mask)},
+    };
+    value_as(f, t->cond, IR_I32), set(f, kept);
+    def_flush(f, 0);
+    hot_flush(f, f->hot_dirty);
+    get(f, kept);
+    i32c(f, f->block->compat);
+    op(f, OP_I32_NE);
+    if_(f, T_EMPTY);
+    get(f, L_CONTEXT), mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, other_jumps));
+    op(f, OP_I32_EQZ);
+    get(f, L_CONTEXT), mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, unnamed));
+    i64c(f, 0);
+    op(f, OP_I64_NE);
+    op(f, OP_I32_OR);
+    if_unlikely(f, T_EMPTY);
+    exit_jump(f, target, t->hint, t->insn);
+    op(f, OP_END);
+    for (unsigned i = 0; i < 2; ++i) {
+        get(f, L_CONTEXT), mem(f, OP_I32_LOAD, swapped[i].here), set(f, kept);
+        get(f, L_CONTEXT);
+        get(f, L_CONTEXT), mem(f, OP_I32_LOAD, swapped[i].there);
+        mem(f, OP_I32_STORE, swapped[i].here);
+        get(f, L_CONTEXT), get(f, kept), mem(f, OP_I32_STORE, swapped[i].there);
+    }
+    op(f, OP_END);
+    lookup(f, target);
+    exit_jump(f, target, t->hint, t->insn);
+}
+
 static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     def_flush(f, 0);
     hot_flush_loop(f);
@@ -2879,10 +2929,8 @@ static void terminator(Fn *f) {
     case IR_TERM_JUMP_IND: {
         uint32_t target = f->t64[1];
         value_as(f, t->target, IR_I64), set(f, target);
-        if (t->no_chain) { // perhaps into another mode, whose code this module and its jump table do not have
-            def_flush(f, 0);
-            hot_flush(f, f->hot_dirty);
-            exit_jump(f, target, t->hint, t->insn);
+        if (t->no_chain) {
+            jump_far(f, target, t);
             break;
         }
         if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);

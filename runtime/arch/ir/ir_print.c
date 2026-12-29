@@ -83,8 +83,10 @@ void ir_print(const IrBlock *b, FILE *out) {
         fprintf(out, "-> BRANCH v%u %#" PRIx64 " %#" PRIx64 "\n", t->cond, t->pc, t->pc_false);
         break;
     case IR_TERM_JUMP_IND:
-        fprintf(out, "-> JUMP_IND v%u%s\n", t->target,
+        fprintf(out, "-> JUMP_IND v%u%s", t->target,
                 t->hint == IR_HINT_CALL ? " call" : t->hint == IR_HINT_RETURN ? " return" : "");
+        if (t->no_chain) fprintf(out, " mode v%u", t->cond);
+        fputc('\n', out);
         break;
     case IR_TERM_SYSCALL: fprintf(out, "-> SYSCALL %#" PRIx64 "\n", t->pc); break;
     case IR_TERM_TRAP:

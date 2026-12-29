@@ -36,12 +36,6 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 
 static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 0, NULL};
 
-static int can_write(void *ctx, uint64_t pc, size_t len) {
-    (void)ctx;
-    (void)len;
-    return pc == BASE + STRIDE;
-}
-
 static uint64_t block(unsigned i) { return BASE + (uint64_t)i * STRIDE; }
 
 int main(void) {

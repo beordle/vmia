@@ -29,12 +29,17 @@ static void live_unlock(WasmAotGlobalCache *gc) {
 
 // ---- A jump table's entries and who reads them (refactor/39-aot.md, section 10.14) ---------------
 
-// An entries array of `count`, with one entry more in front that no reader sees: the link of the
+static void entries_clear(IrWasmJump *entries, uint32_t mask) {
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(mask); ++i) entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+}
+
+// An entries array of `mask`, empty, with one entry more in front that no reader sees: the link of the
 // arrays retired while worker 0 may still read them (jumps_retire), which needs no memory then.
-static IrWasmJump *entries_new(uint32_t count, int zeroed) {
-    size_t n = (size_t)count + 1u;
-    IrWasmJump *block = zeroed ? calloc(n, sizeof *block) : malloc(n * sizeof *block);
-    return block ? block + 1 : NULL;
+static IrWasmJump *entries_new(uint32_t mask) {
+    IrWasmJump *block = malloc(((size_t)ir_wasm_jump_cells(mask) + 1u) * sizeof *block);
+    if (!block) return NULL;
+    entries_clear(block + 1, mask);
+    return block + 1;
 }
 
 static void entries_free(IrWasmJump *entries) {
@@ -103,10 +108,10 @@ void wasm_aot_live_leave(WasmAotGlobalCache *gc) {
 
 static void jumps_clear(WasmAotJumps *j) {
     if (!j->entries) return;
-    for (uint32_t i = 0; i <= j->mask; ++i) j->entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    entries_clear(j->entries, j->mask);
 #ifdef __wasm_atomics__
     if (j->mt_entries) {
-        for (uint32_t i = 0; i <= j->mt_mask; ++i) j->mt_entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+        entries_clear(j->mt_entries, j->mt_mask);
         j->mt_synced_gen = 0;
         j->mt_synced_count = 0;
         j->mt_synced_alloc = 0;
@@ -141,7 +146,7 @@ static void jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t siz
     }
     uint64_t lo = start > 4096u ? start - 4096u : 0;
     if (j->max_pc < lo || j->min_pc >= end) return;
-    for (uint32_t i = 0; i <= j->mask; ++i) {
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(j->mask); ++i) {
         if (!j->entries[i].function) continue;
         uint64_t pc = j->entries[i].pc & ~j->pc_tags;
         if (pc >= lo && pc < end) {
@@ -159,8 +164,7 @@ void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t s
 
 static void jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
     if (!src->entries || !src->count) return;
-    size_t cap = (size_t)src->mask + 1u;
-    IrWasmJump *nj = entries_new((uint32_t)cap, 0);
+    IrWasmJump *nj = entries_new(src->mask);
     if (!nj) return;
     WasmJitDeps *deps = NULL;
     if (src->deps && src->deps->count) {
@@ -173,7 +177,7 @@ static void jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
     }
     free(dst->deps);
     dst->deps = deps;
-    memcpy(nj, src->entries, cap * sizeof(*nj));
+    memcpy(nj, src->entries, ir_wasm_jump_cells(src->mask) * sizeof *nj);
     IrWasmJump *old = dst->entries;
     dst->entries = nj;
     dst->mask = src->mask;
@@ -230,10 +234,9 @@ void wasm_aot_jumps_destroy(WasmAotJumps *j) {
 
 static int jumps_ensure(WasmAotJumps *j) {
     if (j->entries) return 0;
-    j->entries = entries_new(WASM_AOT_JUMP_INIT, 1);
+    j->entries = entries_new(WASM_AOT_JUMP_INIT - 1u);
     if (!j->entries) return -1;
     j->mask = WASM_AOT_JUMP_INIT - 1u;
-    for (uint32_t i = 0; i <= j->mask; ++i) j->entries[i].pc = ir_wasm_jump_empty(i);
     j->count = 0;
     j->min_pc = UINT64_MAX;
     j->max_pc = 0;
@@ -241,23 +244,41 @@ static int jumps_ensure(WasmAotJumps *j) {
     return 0;
 }
 
-static void jumps_grow(WasmAotJumps *j) {
-    uint32_t old_cap = j->mask + 1u;
-    uint32_t new_cap = old_cap * 2u;
-    IrWasmJump *nj = entries_new(new_cap, 1);
-    if (!nj) return;
-    uint32_t new_mask = new_cap - 1u;
-    for (uint32_t i = 0; i < new_cap; ++i) nj[i].pc = ir_wasm_jump_empty(i);
-    for (uint32_t i = 0; i < old_cap; ++i) {
-        if (!j->entries[i].function) continue;
-        uint32_t s = ir_wasm_jump_slot(j->entries[i].pc, new_mask);
-        nj[s] = j->entries[i];
+// The cell of `pc`: the one that has it, or the first free one it may be in, or NULL.
+static IrWasmJump *entries_cell(IrWasmJump *entries, uint32_t mask, uint64_t pc) {
+    IrWasmJump *cell = ir_wasm_jump_find(entries, mask, pc);
+    if (cell) return cell;
+    cell = &entries[ir_wasm_jump_slot(pc, mask)];
+    for (unsigned i = 0; i < IR_WASM_JUMP_REACH; ++i, ++cell)
+        if (!cell->function) return cell;
+    return NULL;
+}
+
+// Twice the slots, or as many times as it takes for every entry to have its cell. 0, or -1: it is as
+// it was (no memory, or as large as a table gets).
+static int jumps_grow(WasmAotJumps *j) {
+    for (uint32_t mask = 2u * j->mask + 1u; mask < WASM_AOT_JUMP_MAX; mask = 2u * mask + 1u) {
+        IrWasmJump *grown = entries_new(mask);
+        if (!grown) return -1;
+        int fits = 1;
+        for (uint32_t i = 0; fits && i < ir_wasm_jump_cells(j->mask); ++i) {
+            if (!j->entries[i].function) continue;
+            IrWasmJump *cell = entries_cell(grown, mask, j->entries[i].pc);
+            if (cell) *cell = j->entries[i];
+            else fits = 0;
+        }
+        if (!fits) {
+            entries_free(grown);
+            continue;
+        }
+        IrWasmJump *old = j->entries;
+        j->entries = grown;
+        j->mask = mask;
+        ++j->alloc_gen;
+        jumps_retire(j->owner, old);
+        return 0;
     }
-    IrWasmJump *old = j->entries;
-    j->entries = nj;
-    j->mask = new_mask;
-    ++j->alloc_gen;
-    jumps_retire(j->owner, old);
+    return -1;
 }
 
 // Under the lock of the table's owner (live_lock(j->owner)): a helper worker's thread of the same
@@ -265,16 +286,19 @@ static void jumps_grow(WasmAotJumps *j) {
 // live_reclaim reads every attached table (refactor/39-aot.md, section 10.14).
 static void jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn, uint32_t kind, uint64_t pc_delta) {
     if (jumps_ensure(j) < 0) return;
-    if (j->count * 2u >= j->mask && (j->mask + 1u) < WASM_AOT_JUMP_MAX) jumps_grow(j);
-    uint32_t s = ir_wasm_jump_slot(pc, j->mask);
-    if (j->entries[s].function && j->entries[s].pc != pc && (j->mask + 1u) < WASM_AOT_JUMP_MAX) {
-        jumps_grow(j);
-        s = ir_wasm_jump_slot(pc, j->mask);
+    if (j->count * 2u >= j->mask) jumps_grow(j);
+    IrWasmJump *cell = entries_cell(j->entries, j->mask, pc);
+    if (!cell && jumps_grow(j) == 0) cell = entries_cell(j->entries, j->mask, pc);
+    if (!cell) {
+        // Full there, and as large as it gets: one goes, which is found or compiled again once it is
+        // hot again (a new serial for the hotness of its blocks, wasm_aot_visit).
+        cell = &j->entries[ir_wasm_jump_slot(pc, j->mask)];
+        ++j->alloc_gen;
     }
-    if (!j->entries[s].function) ++j->count;
-    else j->ahead -= (j->entries[s].reserved & (uint32_t)WASM_JUMP_AHEAD) != 0;
+    if (!cell->function) ++j->count;
+    else j->ahead -= (cell->reserved & (uint32_t)WASM_JUMP_AHEAD) != 0;
     j->ahead += (kind & (uint32_t)WASM_JUMP_AHEAD) != 0;
-    j->entries[s] = (IrWasmJump){.pc = pc, .function = fn, .reserved = kind, .pc_delta = pc_delta};
+    *cell = (IrWasmJump){.pc = pc, .function = fn, .reserved = kind, .pc_delta = pc_delta};
     uint64_t at = pc & ~j->pc_tags;
     if (at < j->min_pc) j->min_pc = at;
     if (at > j->max_pc) j->max_pc = at;
@@ -404,10 +428,10 @@ void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, 
 
 void wasm_aot_jumps_forget_ahead(WasmAotJumps *j) {
     live_lock(j->owner);
-    for (uint32_t i = 0; j->ahead && i <= j->mask; ++i)
+    for (uint32_t i = 0; j->ahead && i < ir_wasm_jump_cells(j->mask); ++i)
         if (j->entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD) j->entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
 #ifdef __wasm_atomics__
-    for (uint32_t i = 0; j->ahead && j->mt_entries && i <= j->mt_mask; ++i)
+    for (uint32_t i = 0; j->ahead && j->mt_entries && i < ir_wasm_jump_cells(j->mt_mask); ++i)
         if (j->mt_entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD)
             j->mt_entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
 #endif
@@ -485,7 +509,7 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
     }
     qsort(sorted, n, sizeof *sorted, by_base);
     for (WasmAotJumps *t = live->tables; t; t = t->owner_next) {
-        for (uint32_t i = 0; t->entries && i <= t->mask; ++i) {
+        for (uint32_t i = 0; t->entries && i < ir_wasm_jump_cells(t->mask); ++i) {
             WasmAotLiveMod *m = t->entries[i].function ? live_owner(sorted, n, t->entries[i].function) : NULL;
             if (m) m->mark = LIVE_NAMED;
         }
@@ -503,7 +527,7 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
     if (evicted) {
         for (WasmAotJumps *t = live->tables; t; t = t->owner_next) {
             int changed = 0;
-            for (uint32_t i = 0; t->entries && i <= t->mask; ++i) {
+            for (uint32_t i = 0; t->entries && i < ir_wasm_jump_cells(t->mask); ++i) {
                 IrWasmJump *e = &t->entries[i];
                 WasmAotLiveMod *m = e->function ? live_owner(sorted, n, e->function) : NULL;
                 if (!m || m->mark != LIVE_EVICTED) continue;
@@ -512,7 +536,7 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
                 changed = 1;
             }
 #ifdef __wasm_atomics__
-            for (uint32_t i = 0; t->mt_entries && i <= t->mt_mask; ++i) {
+            for (uint32_t i = 0; t->mt_entries && i < ir_wasm_jump_cells(t->mt_mask); ++i) {
                 IrWasmJump *e = &t->mt_entries[i];
                 WasmAotLiveMod *m = e->function ? live_owner(sorted, n, e->function) : NULL;
                 if (!m || m->mark != LIVE_EVICTED) continue;
@@ -581,16 +605,15 @@ void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack) {
         if (t->mt_entries && t->mt_synced_gen == min_ack &&
             t->mt_synced_count == t->count && t->mt_synced_alloc == t->alloc_gen)
             continue;
-        uint32_t cap = t->mask + 1u;
         if (!t->mt_entries || t->mt_mask != t->mask) {
-            IrWasmJump *nj = entries_new(cap, 1);
+            IrWasmJump *nj = entries_new(t->mask);
             if (!nj) continue;
             IrWasmJump *old = t->mt_entries;
             t->mt_entries = nj;
             t->mt_mask = t->mask;
             jumps_retire(gc, old);
         }
-        for (uint32_t i = 0; i <= t->mask; ++i) {
+        for (uint32_t i = 0; i < ir_wasm_jump_cells(t->mask); ++i) {
             IrWasmJump e = t->entries[i];
             int known = e.function && (e.reserved & ~(uint32_t)WASM_JUMP_AHEAD) <= min_ack;
             t->mt_entries[i] = known ? e : (IrWasmJump){.pc = ir_wasm_jump_empty(i)};

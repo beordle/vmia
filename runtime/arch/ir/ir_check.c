@@ -221,6 +221,7 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
         return 0;
     case IR_TERM_JUMP_IND:
         if (t->target >= end || b->ops[t->target].ty != IR_I64) return fail(why, why_size, end, "a jump to an i64");
+        if (t->no_chain && (t->cond >= end || b->ops[t->cond].ty != IR_I32)) return fail(why, why_size, end, "a mode that is an i32");
         return 0;
     case IR_TERM_TRAP:
         if (t->trap == IR_TRAP_NONE || t->trap >= IR_TRAP_COUNT) return fail(why, why_size, end, "a trap kind");

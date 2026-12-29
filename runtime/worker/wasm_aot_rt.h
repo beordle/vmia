@@ -258,16 +258,14 @@ typedef struct WasmAotGlobalCache {
 static inline uint32_t wasm_aot_jumps_live(const WasmAotJumps *j) { return j->count - j->ahead; }
 
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
-    if (!j->entries) return 0;
-    uint32_t s = ir_wasm_jump_slot(pc, j->mask);
-    return j->entries[s].pc == pc ? j->entries[s].function : 0;
+    const IrWasmJump *e = j->entries ? ir_wasm_jump_find(j->entries, j->mask, pc) : NULL;
+    return e ? e->function : 0;
 }
 
 #ifdef __wasm_atomics__
 static inline uint32_t wasm_aot_jumps_lookup_mt(const WasmAotJumps *j, uint64_t pc) {
-    if (!j->mt_entries) return 0;
-    uint32_t s = ir_wasm_jump_slot(pc, j->mt_mask);
-    return j->mt_entries[s].pc == pc ? j->mt_entries[s].function : 0;
+    const IrWasmJump *e = j->mt_entries ? ir_wasm_jump_find(j->mt_entries, j->mt_mask, pc) : NULL;
+    return e ? e->function : 0;
 }
 void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
 #endif

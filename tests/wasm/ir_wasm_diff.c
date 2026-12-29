@@ -441,7 +441,7 @@ static GuestWindow paged_window(unsigned char *window) {
     return (GuestWindow){.size = UINT64_C(1) << 32, .shift = IR_WASM_CHUNK_SHIFT, .slot = slot, .load = load,
                          .store = store, .pages = pages};
 }
-static IrWasmJump *jumps;
+static IrWasmJump *jumps[2]; // by IrBlock.compat
 static IrWasmContext *context;
 
 typedef struct {
@@ -491,20 +491,37 @@ static uint32_t apart_depth; // begun this deep in calls of one from another
 static int apart_tails;      // every one of them goes into another by a tail call: none leaves while there is fuel
 static unsigned left_early;
 
+static uint32_t apart_mask;  // of their jump caches: a few slots at times, that are not enough
+static int modes;            // the blocks are of both modes (mode_cases)
+
+static void give_jumps(unsigned mode, uint32_t mask) {
+    context->jumps = (uint32_t)(uintptr_t)jumps[mode];
+    context->other_jumps = modes && apart_depth != 1 ? (uint32_t)(uintptr_t)jumps[!mode] : 0;
+    context->jump_mask = context->other_mask = mask;
+    context->unnamed = 0;
+}
+
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
     context->load = (uint32_t)(uintptr_t)paged_b.load;
     context->store = (uint32_t)(uintptr_t)paged_b.store;
     context->window = (uint32_t)(uintptr_t)&paged_b;
-    context->jumps = (uint32_t)(uintptr_t)jumps;
-    context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
+    uint32_t mask = apart ? apart_mask : JUMP_SLOTS - 1;
+    for (unsigned mode = 0; mode < 2; ++mode)
+        for (unsigned i = 0; i < ir_wasm_jump_cells(mask); ++i)
+            jumps[mode][i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    for (unsigned i = 0; i < count; ++i) {
+        IrWasmJump *cell = &jumps[blocks[i]->compat][ir_wasm_jump_slot(blocks[i]->pc, mask)];
+        for (unsigned k = 0; k < IR_WASM_JUMP_REACH; ++k, ++cell) { // where there is no room, the blocks leave for it
+            if (cell->function) continue;
+            *cell = (IrWasmJump){.pc = blocks[i]->pc, .function = table_base + i, .pc_delta = moved[i]};
+            break;
+        }
+    }
+    give_jumps(blocks[first]->compat, mask);
     context->pc_delta = moved[first];
-    for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
-    for (unsigned i = 0; i < count; ++i)
-        jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)] =
-            (IrWasmJump){.pc = blocks[i]->pc, .function = table_base + i, .pc_delta = moved[i]};
     IrWasmBlockFn fn = (IrWasmBlockFn)(uintptr_t)(table_base + first);
     context->cross_depth = apart ? apart_depth : 0;
     uint32_t kind = fn(context, fuel);
@@ -513,12 +530,13 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     // Modules that call one another do so only so deep (IR_WASM_CROSS_DEPTH_MAX), then leave with
     // for a block that is there: the engine goes on with it, or finds it has no fuel.
     for (int left = 1; apart && kind == IR_EXIT_JUMP && left;) {
-        const IrWasmJump *j = &jumps[ir_wasm_jump_slot(pc, JUMP_SLOTS - 1)];
-        if (j->pc != pc) break;
+        int next = block_of(blocks, count, pc);
+        if (next < 0) break;
         left = context->fuel != 0;
-        left_early += left && apart_tails;
-        context->cross_depth = 0, context->pc_delta = j->pc_delta;
-        kind = ((IrWasmBlockFn)(uintptr_t)j->function)(context, (int)context->fuel);
+        left_early += left && apart_tails && !context->unnamed && mask == JUMP_SLOTS - 1;
+        give_jumps(blocks[next]->compat, mask);
+        context->cross_depth = 0, context->pc_delta = moved[next];
+        kind = ((IrWasmBlockFn)(uintptr_t)(table_base + (unsigned)next))(context, (int)context->fuel);
         memcpy(&pc, state + blocks[0]->guest->pc_offset, 8);
     }
     ir_wasm_exit(context, pc, &out->exit);
@@ -667,6 +685,7 @@ static int compare_apart(const IrBlock *const *interp_blocks, IrBlock *const *wa
     for (unsigned at = 0, n; at < count && !refused && !differs; at += n) {
         n = 1 + rn(3);
         if (n > count - at) n = count - at;
+        while (wasm_blocks[at + n - 1]->compat != wasm_blocks[at]->compat) --n; // a module is of one mode
         uint64_t by = same ? wasm_blocks[0]->pc + 0x1000 - wasm_blocks[at]->pc : rn(2) ? (uint64_t)(1 + rn(200)) << 12 : 0;
         uint32_t flags = (by ? IR_WASM_F_PIC | (rn(2) ? IR_WASM_F_AGGRESSIVE : 0) : rn(2) ? IR_WASM_F_DETACHED : 0) |
                          (tail_only || rn(2) ? IR_WASM_F_CROSS_TAIL : 0);
@@ -685,6 +704,7 @@ static int compare_apart(const IrBlock *const *interp_blocks, IrBlock *const *wa
     else if (!differs) {
         apart = 1, apart_depth = rn(3) ? rn(2) ? (uint32_t)IR_WASM_CROSS_TAILS : rn(IR_WASM_CROSS_DEPTH_MAX + 1) : 0;
         apart_tails = tails && apart_depth == (uint32_t)IR_WASM_CROSS_TAILS;
+        apart_mask = rn(3) ? JUMP_SLOTS - 1 : (2u << rn(3)) - 1u;
         left_early = 0;
         differs = compare_run(interp_blocks, (const IrBlock *const *)wasm_blocks, count, state0, state_size, compared,
                               interp, first, (int)(1 + rn(4 * IR_WASM_CROSS_DEPTH_MAX)));
@@ -1453,6 +1473,42 @@ static int check_scratch_forwarding(IrBlock *orig, IrBlock *opt, IrInterp *inter
     return 0;
 }
 
+// Blocks of both modes, in modules of one each, that jump into the other mode (IrTerm.no_chain) as well
+// as into their own.
+static int mode_case(IrBlock *orig, IrBlock *opt, const IrBlock *const *orig_list, const uint64_t *pcs, IrInterp *interp) {
+    unsigned n = 2 + rn(MAX_BLOCKS - 1), split = 1 + rn(n - 1);
+    uint64_t saved_rng = rng;
+    for (unsigned copy = 0; copy < 2; ++copy) {
+        rng = saved_rng;
+        for (unsigned i = 0; i < n; ++i) {
+            IrBlock *b = copy ? &opt[i] : &orig[i];
+            unsigned base = i < split ? 0 : split;
+            cfg_block(b, pcs + base, base ? n - split : split, i - base, base != 0);
+            if (rn(3)) continue;
+            unsigned to = rn(n), or_to = rn(n);
+            IrValue taken = ir_bin(b, IR_AND, ir_get(b, IR_I32, 8), ir_const(b, IR_I32, 1));
+            b->term = (IrTerm){0};
+            ir_term_jump_ind(b, ir_select(b, taken, ir_const(b, IR_I64, pcs[to]), ir_const(b, IR_I64, pcs[or_to])),
+                             (IrJumpHint)rn(3));
+            b->term.cond = ir_select(b, taken, ir_const(b, IR_I32, to >= split), ir_const(b, IR_I32, or_to >= split));
+            b->term.no_chain = 1;
+            char why[200];
+            if (ir_check(b, why, sizeof why)) return fprintf(stderr, "a block of two modes: %s\n", why), 1;
+        }
+    }
+    if (rn(2) == 0)
+        for (unsigned i = 0; i < n; ++i) ir_optimize(&opt[i]);
+    unsigned char state[STATE];
+    for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
+    random_window();
+    IrBlock *each[MAX_BLOCKS];
+    for (unsigned i = 0; i < n; ++i) each[i] = &opt[i];
+    modes = 1;
+    int differs = compare_apart(orig_list, each, n, state, STATE, STATE, interp, rn(n));
+    modes = 0;
+    return differs;
+}
+
 static int run_cfg_cases(unsigned count) {
     guest = &small_guest;
     IrBlock orig[MAX_BLOCKS], opt[MAX_BLOCKS];
@@ -1478,7 +1534,7 @@ static int run_cfg_cases(unsigned count) {
     for (unsigned c = 0; c < count; ++c) {
         unsigned n = 2 + rn(MAX_BLOCKS - 1);
         uint64_t pcs[MAX_BLOCKS];
-        for (unsigned i = 0; i < n; ++i) pcs[i] = 0x1000 + 0x20 * i;
+        for (unsigned i = 0; i < MAX_BLOCKS; ++i) pcs[i] = 0x1000 + 0x20 * i;
         uint8_t compat = rn(3) == 0 ? 1 : 0;
         uint64_t saved_rng = rng;
         for (unsigned i = 0; i < n; ++i) {
@@ -1502,6 +1558,7 @@ static int run_cfg_cases(unsigned count) {
         IrBlock *each[MAX_BLOCKS];
         for (unsigned i = 0; i < n; ++i) each[i] = &opt[i];
         if (compare_apart(orig_list, each, n, state, STATE, STATE, &interp, rn(n))) return 1;
+        if (c % 2 == 0 && mode_case(orig, opt, orig_list, pcs, &interp)) return 1;
     }
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&orig[i]), ir_block_destroy(&opt[i]);
     ir_interp_destroy(&interp);
@@ -1986,9 +2043,9 @@ int main(int argc, char **argv) {
     unsigned count = (unsigned)strtoul(argv[3], NULL, 0);
     window_a = aligned_alloc(16, WINDOW);
     window_b = aligned_alloc(16, WINDOW);
-    jumps = aligned_alloc(16, JUMP_SLOTS * sizeof *jumps);
+    for (unsigned i = 0; i < 2; ++i) jumps[i] = malloc(ir_wasm_jump_cells(JUMP_SLOTS - 1) * sizeof *jumps[i]);
     context = aligned_alloc(16, (sizeof(*context) + 15u) & ~15u);
-    if (!window_a || !window_b || !jumps || !context) return 2;
+    if (!window_a || !window_b || !jumps[0] || !jumps[1] || !context) return 2;
     memset(context, 0, sizeof(*context));
     paged_a = paged_window(window_a);
     paged_b = paged_window(window_b);

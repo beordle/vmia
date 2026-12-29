@@ -1545,6 +1545,7 @@ static void far_transfer(Lift *l, IrValue cs, IrValue offset, IrValue rsp, unsig
     lift_put(l, gpr(X86_RSP), sel(l, compat, bin(l, IR_AND, rsp, low), rsp));
     jump_ind(l, sel(l, compat, bin(l, IR_AND, offset, low), offset), hint);
     l->b->term.no_chain = 1;
+    l->b->term.cond = compat;
 }
 
 // CALL and JMP to selector:offset, `width` bytes of offset: a call pushes CS and the return address.
