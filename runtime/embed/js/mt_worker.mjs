@@ -5,6 +5,11 @@
 // machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
+import {endGuest, reasonOf} from './guest_exit.mjs';
+import {httpHostfsImports} from './hostfs_http.mjs';
+import {refreshed} from './shared_memory.mjs';
+import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
+
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 let mainTimeOrigin = performance.timeOrigin;
 const monotonicNs = () => BigInt(Math.max(0, Math.round((performance.timeOrigin - mainTimeOrigin + performance.now()) * 1e6)));
@@ -83,129 +88,9 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
   };
 }
 
-function makeSyncHostFS(config, memory) {
-  if (!config || !config.baseUrl || typeof XMLHttpRequest === 'undefined') {
-    return {
-      hostfs_available: () => 0,
-      hostfs_stat: () => -1,
-      hostfs_open: () => -1,
-      hostfs_pread: () => -1,
-      hostfs_pwrite: () => -1,
-      hostfs_ftruncate: () => -1,
-      hostfs_unlink: () => -1,
-      hostfs_mkdir: () => -1,
-      hostfs_readdir: () => -1,
-      hostfs_symlink: () => -1,
-      hostfs_readlink: () => -1,
-      hostfs_rename: () => -1,
-      hostfs_chmod: () => -1,
-    };
-  }
-  const baseUrl = String(config.baseUrl).replace(/\/+$/, '');
-  const token = config.token ? String(config.token) : '';
-  const dec = new TextDecoder();
-  const enc = new TextEncoder();
-  const readStr = (ptr, len) => {
-    const p = ptr >>> 0, n = len >>> 0;
-    if (!n) return '';
-    // Copy out of SharedArrayBuffer before TextDecoder.decode (V8/JSC reject shared views).
-    return dec.decode(new Uint8Array(memory.buffer, p, n).slice());
-  };
-  const syncReq = (op, queryObj, bodyBytes) => {
-    const params = token ? {token, ...queryObj} : queryObj;
-    const qs = new URLSearchParams(params).toString();
-    const xhr = new XMLHttpRequest();
-    xhr.open(bodyBytes ? 'POST' : 'GET', `${baseUrl}/${op}?${qs}`, false);
-    if (op === 'pread') xhr.responseType = 'arraybuffer';
-    xhr.send(bodyBytes || null);
-    return xhr;
-  };
-  return {
-    hostfs_available: () => 1,
-    hostfs_stat: (pathPtr, pathLen, sizeOut, isDirOut, mtimeOut) => {
-      const x = syncReq('fstat', {path: readStr(pathPtr, pathLen)});
-      if (x.status !== 200) return -1;
-      const info = JSON.parse(x.responseText);
-      const dv = new DataView(memory.buffer);
-      if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
-      if (isDirOut) {
-        const kind = info.isSymlink ? 2 : (info.isDir ? 1 : 0);
-        const mode = info.mode ? (info.mode & 0o7777) : 0;
-        dv.setInt32(isDirOut >>> 0, kind | (mode << 8), true);
-      }
-      if (mtimeOut) dv.setBigInt64(mtimeOut >>> 0, BigInt(info.mtime || 0), true);
-      return 0;
-    },
-    hostfs_open: (pathPtr, pathLen, create, truncate) =>
-      syncReq('open', {
-        path: readStr(pathPtr, pathLen),
-        create: create ? '1' : '0',
-        truncate: truncate ? '1' : '0',
-      }).status === 200 ? 0 : -1,
-    hostfs_pread: (pathPtr, pathLen, offset, dstPtr, len) => {
-      const x = syncReq('pread', {
-        path: readStr(pathPtr, pathLen),
-        offset: String(Number(offset)),
-        length: String(len >>> 0),
-      });
-      if (x.status !== 200) return -1;
-      const src = new Uint8Array(x.response);
-      const n = Math.min(src.byteLength, len >>> 0);
-      if (n > 0) new Uint8Array(memory.buffer, dstPtr >>> 0, n).set(src.subarray(0, n));
-      return n;
-    },
-    hostfs_pwrite: (pathPtr, pathLen, offset, srcPtr, len) => {
-      const n = len >>> 0;
-      const slice = new Uint8Array(memory.buffer, srcPtr >>> 0, n).slice();
-      const x = syncReq('pwrite', {
-        path: readStr(pathPtr, pathLen),
-        offset: String(Number(offset)),
-      }, slice);
-      return x.status === 200 ? n : -1;
-    },
-    hostfs_ftruncate: (pathPtr, pathLen, size) =>
-      syncReq('ftruncate', {path: readStr(pathPtr, pathLen), size: String(Number(size))}).status === 200 ? 0 : -1,
-    hostfs_unlink: (pathPtr, pathLen) =>
-      syncReq('unlink', {path: readStr(pathPtr, pathLen)}).status === 200 ? 0 : -1,
-    hostfs_mkdir: (pathPtr, pathLen) =>
-      syncReq('mkdir', {path: readStr(pathPtr, pathLen)}).status === 200 ? 0 : -1,
-    hostfs_readdir: (pathPtr, pathLen, dstPtr, cap) => {
-      const x = syncReq('readdir', {path: readStr(pathPtr, pathLen)});
-      if (x.status !== 200) return -1;
-      const entries = (JSON.parse(x.responseText).entries) || [];
-      const out = new Uint8Array(memory.buffer, dstPtr >>> 0, cap >>> 0);
-      let pos = 0;
-      for (const e of entries) {
-        const nb = enc.encode(String(e.name || ''));
-        if (pos + nb.length + 2 > out.length) break;
-        out.set(nb, pos);
-        pos += nb.length;
-        out[pos++] = 0;
-        out[pos++] = e.isDir ? 1 : 0;
-      }
-      return pos;
-    },
-    hostfs_symlink: (tPtr, tLen, pPtr, pLen) =>
-      syncReq('symlink', {target: readStr(tPtr, tLen), path: readStr(pPtr, pLen)}).status === 200 ? 0 : -1,
-    hostfs_readlink: (pPtr, pLen, outPtr, cap) => {
-      const x = syncReq('readlink', {path: readStr(pPtr, pLen)});
-      if (x.status !== 200) return -1;
-      const target = JSON.parse(x.responseText).target ?? '';
-      const tb = enc.encode(String(target));
-      const n = Math.min(tb.length, cap >>> 0);
-      if (n > 0) new Uint8Array(memory.buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
-      return n;
-    },
-    hostfs_rename: (fPtr, fLen, tPtr, tLen) =>
-      syncReq('rename', {from: readStr(fPtr, fLen), to: readStr(tPtr, tLen)}).status === 200 ? 0 : -1,
-    hostfs_chmod: (pPtr, pLen, mode) =>
-      syncReq('chmod', {path: readStr(pPtr, pLen), mode: String(mode >>> 0)}).status === 200 ? 0 : -1,
-  };
-}
-
-function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks) {
-  const bytes = () => new Uint8Array(memory.buffer);
-  const view = () => new DataView(memory.buffer);
+function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, swap, nativeWasmHooks) {
+  const bytes = () => new Uint8Array(refreshed(memory).buffer);
+  const view = () => new DataView(refreshed(memory).buffer);
   const wasi = {
     fd_write: (fd, iovs, count, written) => {
       if (fd !== 1 && fd !== 2) return EBADF;
@@ -245,7 +130,8 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
-    ...makeSyncHostFS(hostfsConfig, memory),
+    ...httpHostfsImports(hostfsConfig, memory),
+    ...swapImports(swap, () => refreshed(memory)),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();
       if (!reader) return -5;
@@ -266,7 +152,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, swap: swapSpec, wakeBuffer, timeOrigin}, postMsg, onMsg) {
   if (typeof timeOrigin === 'number') mainTimeOrigin = timeOrigin;
   const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
   const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
@@ -346,7 +232,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       try {
         threadEntry(cur.fn, cur.arg, cur.tp || 0);
       } catch (e) {
-        if (e instanceof MtThreadExit) cur.exited = e.code & 0xff;
+        const reason = reasonOf(e);
+        if (reason instanceof MtThreadExit) cur.exited = reason.code & 0xff;
         else return 125;
       } finally {
         if (spGlobal) cur.sp = spGlobal.value;
@@ -382,7 +269,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     const nrN = Number(nr);
     const b0 = BigInt(a0 ?? 0), b1 = BigInt(a1 ?? 0), b2 = BigInt(a2 ?? 0);
     const b3 = BigInt(a3 ?? 0), b4 = BigInt(a4 ?? 0), b5 = BigInt(a5 ?? 0);
-    if (nrN === 93) throw new MtThreadExit(Number(b0) & 0xff); // NR_EXIT
+    if (nrN === 93) endGuest(new MtThreadExit(Number(b0) & 0xff)); // NR_EXIT
     if (nrN === 220 && (Number(b0) & 0x00010000) !== 0 && exports.vmia_native_wasm_spawn_thread_mt) {
       const stackTop = Number(b1) >>> 0, fnPtr = Number(b2) >>> 0, argPtr = Number(b3) >>> 0;
       const tAsyncBase = Number(b4) >>> 0, newTls = Number(b5) >>> 0;
@@ -390,6 +277,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       const ctid = tAsyncBase + 24 <= gdv.byteLength ? gdv.getUint32(tAsyncBase + 20, true) : 0;
       return BigInt(exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase));
     }
+    const swapped = nativeWasmSwapSyscall(exports, swap, proc, entry.memory, nrN, b0, b1, b2, b3);
+    if (swapped !== null) return swapped;
     if (nrN === 64) syncGuestRange(proc, entry.memory, Number(b1), Number(b2), true); // write
     else if (nrN === 98) syncGuestRange(proc, entry.memory, Number(b0), 4, true);     // futex
     else if (nrN === 115) syncGuestRange(proc, entry.memory, Number(b0), 16, true);   // clock_nanosleep
@@ -457,9 +346,10 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     }
   };
 
+  const swap = await openSwapBackend(swapSpec);
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, nativeWasmHooks),
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, swap, nativeWasmHooks),
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;

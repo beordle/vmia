@@ -126,6 +126,9 @@ struct Instance {
     // The second instruction set its processes may run code of (/dev/vmia-isa, core/fs/isa_dev.h): NULL
     // where it was not asked for (vmia run --isa), and then there is no such device.
     const struct KernelIsa *isa;
+    // Where the host keeps what guests move out of their memory (/dev/vmia-swap, core/fs/swap_dev.h):
+    // NULL where it has nowhere, and then there is no such device.
+    const struct HostSwap *swap;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
     // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.

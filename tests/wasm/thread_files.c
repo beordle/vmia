@@ -1,0 +1,83 @@
+// Threads of a native wasm32 program that work on files beside each other while its memory grows
+// (tests/wasm/native_wasm_thread_files.mjs): thread_files THREADS ROUNDS.
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+static int rounds;
+
+#define CHECK(what)                                                                                   \
+    do {                                                                                              \
+        if (!(what)) {                                                                                \
+            fprintf(stderr, "thread %d, round %d: %s (%s)\n", me, round, #what, strerror(errno));     \
+            exit(1);                                                                                  \
+        }                                                                                             \
+    } while (0)
+
+static void *work(void *argument) {
+    int me = (int)(size_t)argument, round = -1;
+    char dir[64], one[96], two[96], text[64], back[64];
+    snprintf(dir, sizeof(dir), "/tmp/thread-%d", me);
+    CHECK(mkdir(dir, 0755) == 0);
+    for (round = 0; round < rounds; ++round) {
+        // New memory each round: the kernel sees these pages for the first time in the calls below.
+        size_t size = 200000 + 4096 * (size_t)(me * 7 + round % 5);
+        char *data = malloc(size), *copy = calloc(1, size);
+        CHECK(data && copy);
+        memset(data, 'a' + (me + round) % 26, size);
+        snprintf(one, sizeof(one), "%s/one-%d", dir, round);
+        snprintf(two, sizeof(two), "%s/two-%d", dir, round);
+        int fd = open(one, O_CREAT | O_EXCL | O_RDWR, 0644);
+        CHECK(fd >= 0);
+        CHECK(write(fd, data, size) == (ssize_t)size);
+        struct iovec parts[2] = {{copy, 1000}, {copy + 1000, size - 1000}};
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(readv(fd, parts, 2) == (ssize_t)size);
+        CHECK(!memcmp(data, copy, size));
+        CHECK(close(fd) == 0);
+        CHECK(rename(one, two) == 0);
+        struct stat status;
+        CHECK(stat(two, &status) == 0 && status.st_size == (off_t)size);
+        CHECK(stat(one, &status) == -1 && errno == ENOENT);
+        CHECK(symlink(two, one) == 0);
+        int length = (int)readlink(one, back, sizeof(back));
+        CHECK(length == (int)strlen(two) && !memcmp(back, two, (size_t)length));
+        CHECK(unlink(one) == 0);
+        DIR *listing = opendir(dir);
+        CHECK(listing);
+        int names = 0;
+        for (struct dirent *entry; (entry = readdir(listing));) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            snprintf(text, sizeof(text), "two-%d", round);
+            CHECK(!strcmp(entry->d_name, text));
+            ++names;
+        }
+        CHECK(names == 1);
+        CHECK(closedir(listing) == 0);
+        CHECK(unlink(two) == 0);
+        free(copy);
+        if (round % 8) free(data);
+    }
+    CHECK(rmdir(dir) == 0);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    int threads = argc > 2 ? atoi(argv[1]) : 0;
+    if (threads < 1 || threads > 16) return 2;
+    rounds = atoi(argv[2]);
+    pthread_t thread[16];
+    for (int i = 1; i < threads; ++i)
+        if (pthread_create(&thread[i], NULL, work, (void *)(size_t)i)) return 1;
+    work(NULL);
+    for (int i = 1; i < threads; ++i) pthread_join(thread[i], NULL);
+    puts("files right");
+    return 0;
+}

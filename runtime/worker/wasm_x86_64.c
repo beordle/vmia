@@ -95,6 +95,8 @@
 #include "host/gles/host_gles.h"
 #include "host/virgl/host_gpu_virgl.h"
 #include "host/wasm/audio.h"
+#include "host/wasm/swap.h"
+#include "core/fs/swap_dev.h"
 #include "host/wasm/gl.h"
 #include "host/wasm/vk.h"
 #include "engine/aot/ir_wasm.h"
@@ -264,7 +266,7 @@ struct WasmProcess {
     SnapshotLazyOps fork_lazy_ops;
     int native_wasm;
     int native_wasm_shared;
-    uint64_t native_wasm_mem_bytes;
+    _Atomic uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
     NativeWasmSignal native_wasm_sigs[32];
     uint8_t native_wasm_sig_top;
@@ -3611,6 +3613,18 @@ static int park_on_async_io(WasmThread *t) {
     return KERNEL_SLICE_PARKED;
 }
 
+// A thread's exit_group: its process's other threads end as they reach the kernel.
+static void end_process(KernelTask *task, int status) {
+    if (!kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
+        finish(status);
+        return;
+    }
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    kernel_process_end_request(task->process, status << 8);
+    kernel_process_end_apply(task->process);
+    kernel_lock_release(task);
+}
+
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
@@ -3630,17 +3644,7 @@ static int system_call(WasmThread *t) {
         atomic_store(&t->host.kicked, 1); // a stop or a freeze: asked at the next safe point
     if (!result.exited && task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS && kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
-        // exit_group of a process that ends alone: its other threads end as they reach the kernel.
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        kernel_process_end_request(task->process, ((int32_t)result.value & 0xff) << 8);
-        kernel_process_end_apply(task->process);
-        kernel_lock_release(task);
-    }
-    if (result.exited == GUEST_EXIT_PROCESS && !kernel_inprocess_ends_alone(&worker.inprocess, task->process)) {
-        finish((int)result.value & 0xff);
-        return end_thread(t, (int)result.value);
-    }
+    if (result.exited == GUEST_EXIT_PROCESS) end_process(task, (int)result.value & 0xff);
     if (result.exited) return end_thread(t, (int)result.value);
     if (t->process->native_wasm) return KERNEL_SLICE_YIELD;
     load_regs(t);
@@ -4371,16 +4375,32 @@ static int native_wasm_ensure_mapped(WasmProcess *self, uint64_t need_bytes) {
     return 0;
 }
 
+// The guest's threads look their mirror up beside each other and beside the system calls that change
+// the address space. Under the locks the caller holds already (an execve loads its program), or
+// else those of `cls`; returns whether it took them.
+static int native_wasm_lock_space(WasmProcess *self, KernelTask *holder, KernelLockClass cls) {
+    const KernelTask *current = kernel_current;
+    if (current && current->process == &self->process && current->locks_held) return 0;
+    *holder = (KernelTask){.process = &self->process};
+    kernel_lock_acquire(holder, cls);
+    return 1;
+}
+
+static int native_wasm_grow(WasmProcess *self, uint64_t need) {
+    KernelTask holder;
+    int locked = native_wasm_lock_space(self, &holder, KSYS_LOCK_MM_WRITE);
+    int error = native_wasm_ensure_mapped(self, need);
+    if (locked) kernel_lock_release(&holder);
+    return error;
+}
+
 WASM_EXPORT("vmia_native_wasm_map")
 uint32_t vmia_native_wasm_map(uint32_t proc, uint32_t bytes) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm || bytes == 0) return 0;
     uint64_t need = ((uint64_t)bytes + WASM_CHUNK_BYTES - 1u) & ~((uint64_t)WASM_CHUNK_BYTES - 1u);
     if (need > WASM_SPACE_BYTES) need = WASM_SPACE_BYTES;
-    if (need > self->native_wasm_mem_bytes) {
-        if (native_wasm_ensure_mapped(self, need) < 0) return 0;
-    }
-    return 1;
+    return native_wasm_grow(self, need) == 0;
 }
 
 WASM_EXPORT("vmia_native_wasm_chunk")
@@ -4389,14 +4409,16 @@ uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
     if (!self || !self->native_wasm || chunk == 0 || chunk >= (uint32_t)(WASM_SPACE_BYTES >> WASM_CHUNK_SHIFT))
         return 0;
     uint64_t need = ((uint64_t)chunk + 1u) << WASM_CHUNK_SHIFT;
-    if (need > self->native_wasm_mem_bytes) {
-        if (native_wasm_ensure_mapped(self, need) < 0) return 0;
-    }
+    if (need > atomic_load_explicit(&self->native_wasm_mem_bytes, memory_order_acquire) && native_wasm_grow(self, need) < 0) return 0;
     uint64_t addr = (uint64_t)chunk << WASM_CHUNK_SHIFT;
-    if (guest_memory_prefix(&self->space.memory, (GuestAddress){addr}, WASM_CHUNK_BYTES, GUEST_WRITE) != WASM_CHUNK_BYTES)
-        return 0;
-    if (guest_memory_ready(&self->space.memory, addr, WASM_CHUNK_BYTES) < 0) return 0;
-    return (uint32_t)(uintptr_t)guest_memory_data(&self->space.memory, addr);
+    void *data = NULL;
+    KernelTask holder;
+    int locked = native_wasm_lock_space(self, &holder, KSYS_LOCK_MM_READ);
+    if (guest_memory_prefix(&self->space.memory, (GuestAddress){addr}, WASM_CHUNK_BYTES, GUEST_WRITE) == WASM_CHUNK_BYTES &&
+        guest_memory_ready(&self->space.memory, addr, WASM_CHUNK_BYTES) >= 0)
+        data = guest_memory_data(&self->space.memory, addr);
+    if (locked) kernel_lock_release(&holder);
+    return (uint32_t)(uintptr_t)data;
 }
 
 static GuestAbi native_wasm_abi_storage;
@@ -4743,12 +4765,26 @@ int64_t vmia_native_wasm_syscall_on(uint32_t proc, uint32_t thread_ptr, uint64_t
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
     task->regs = NULL;
     kernel_lock_release(task);
+    if (result.exited == GUEST_EXIT_PROCESS) end_process(task, (int)result.value & 0xff);
     kernel_current = prev_cur;
     if (result.exited || task->exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
         if (action_out) *action_out = 1;
         if (!result.exited) return atomic_load_explicit(&worker.finished, memory_order_acquire) ? (worker.status & 0xff) : 128;
     }
     return result.value;
+}
+
+// The area of /dev/vmia-swap that descriptor `fd` is open on (kernel_swap_area), for JavaScript to move
+// the bytes between the guest's memory and it (embed/js/swap.mjs).
+WASM_EXPORT("vmia_native_wasm_swap_area")
+int64_t vmia_native_wasm_swap_area(uint32_t proc, int32_t fd, int32_t writing) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm) return 0;
+    KernelTask holder = {.process = &self->process};
+    kernel_lock_acquire(&holder, KSYS_LOCK_FILE);
+    int64_t area = kernel_swap_area(&self->kernel_files, fd, writing);
+    kernel_lock_release(&holder);
+    return area;
 }
 
 WASM_EXPORT("vmia_native_wasm_thread_exit")
@@ -6606,6 +6642,7 @@ int instance_start(const RunSpec *spec) {
             }
         }
     }
+    worker.instance.instance.swap = wasm_swap_host();
     if (spec->audio) {
         worker.instance.instance.audio = kernel_audio_new(wasm_audio_host());
         if (!worker.instance.instance.audio) {
