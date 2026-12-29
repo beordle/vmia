@@ -149,6 +149,11 @@ typedef struct KernelSchedThread {
     // native wasm guest's thread lives in the instance of the worker that first ran it.
     uint32_t pinned;
     KernelSchedTimer timer;
+    // Its place in the run queue (refactor/36-scheduler.md section 3): the CPU time it is charged
+    // with, never far behind the others', and what it has run of its turn, charged when the turn ends.
+    uint64_t virtual_ns, turn_ns;
+    uint64_t cpu_ns;  // the time its slices took, but for what it waited having lent its worker
+    unsigned gave_up; // it gave the rest of its turn up (kernel_sched_give_up)
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
     struct KernelSchedThread *passive_next, **passive_link;
@@ -177,7 +182,8 @@ typedef struct KernelSched {
     void *run_context;
     KernelMutex lock;
     KernelCond wakeup;
-    KernelSchedThread *runnable, *runnable_tail; // the run queue
+    KernelSchedThread *runnable, *runnable_tail; // the run queue, the least virtual_ns first
+    uint64_t virtual_ns;                         // the most any thread had as it was picked to run
     KernelSchedThread *running_list;             // threads currently executing on workers
     KernelSchedThread *waiting[64]; // process hash, matched against signal_events
     _Atomic uint64_t signals_pending;
@@ -227,6 +233,10 @@ void kernel_sched_run(KernelSched *sched);
 // Uses a single-poller model: at most one idle worker calls host->idle(); other idle workers sleep
 // on sched->wakeup until work arrives or all threads exit.
 void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id);
+// The running thread has nothing to do until another has run: its sched_yield, or a loop that waits
+// for a word to change (PAUSE, YIELD). Its turn ends with its slice, and every thread that can run
+// now runs before it. Only the thread's own host thread calls it.
+void kernel_sched_give_up(KernelSchedThread *thread);
 // Lock-free hint: nonzero if other runnable threads are waiting.
 int kernel_sched_has_runnable(const KernelSched *sched);
 // Whether a running worker must return to the scheduler so queued threads or events can advance.

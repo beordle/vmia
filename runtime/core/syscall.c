@@ -20,6 +20,7 @@
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
 #include "core/task/sys_sched.h"
+#include "core/sched/sched.h"
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
@@ -318,7 +319,10 @@ static int64_t execve_parking(KernelTask *task, const uint64_t args[6]) {
 // (the worker ends the slice at the return, kernel_task_take_yield); with a host thread of its
 // own, that thread yields the CPU.
 static int64_t sched_yield_guest(KernelTask *task) {
-    if (task->sched) task->yield_slice = 1;
+    if (task->sched) {
+        task->yield_slice = 1;
+        kernel_sched_give_up(task->sched);
+    }
     else host_thread_yield();
     return 0;
 }
