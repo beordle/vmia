@@ -4,6 +4,7 @@
 #include "ir_interp.h"
 #include "ir_flags.h"
 #include "ir_region.h"
+#include "ir_loop.h"
 #include "ir_ops.h"
 
 #include <assert.h>
@@ -260,6 +261,12 @@ typedef struct {
     struct RegionFrame *frame;
     uint32_t leave_label, leave_pc, leave_info, leave_word; // what its one way out of the module takes
     uint32_t region_at; // the position of `block`
+    // In a loop with a plan (ir_loop.h), locals: the fuel its copy that looks at no address stops
+    // below, for each stream host less guest address there, and a temporary.
+    uint32_t loop_floor, loop_delta[IR_LOOP_STREAMS], loop_t;
+    const uint8_t *streams; // in that copy: of each operation of the region, the stream + 1
+    uint32_t first_op;      // `block`'s first among them
+    int loop_check;         // IR_WASM_F_LOOP_CHECK
     int flags_joined;      // between two blocks of this function: 1 written, 2 pending (0: in a block)
     uint32_t flags_id, flags_leaf[IR_FLAGS_LEAVES]; // locals: what is pending inside this function (0: none are)
     const char *why;
@@ -717,10 +724,11 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
 }
 
 // Private helpers follow the public entries, then internal block bodies and PC lookup.
-enum { COMMON_HELPERS = 3, HOT_HELPERS = COMMON_HELPERS + 3, STORE_DELTA = 4 };
+enum { COMMON_HELPERS = 4, HOT_HELPERS = COMMON_HELPERS + 3, STORE_DELTA = 4 };
 static uint32_t fn_leave(const Fn *f) { return imported_functions(f->detached) + (uint32_t)f->count; }
 static uint32_t fn_mem_slow(const Fn *f) { return fn_leave(f) + 1; }
 static uint32_t fn_chunk(const Fn *f) { return fn_leave(f) + 2; }
+static uint32_t fn_extent(const Fn *f) { return fn_leave(f) + 3; }
 static uint32_t fn_stack_slow(const Fn *f) { return fn_leave(f) + COMMON_HELPERS; }
 static uint32_t fn_flush(const Fn *f) { return fn_stack_slow(f) + 1; }
 static uint32_t fn_flags(const Fn *f) { return fn_flush(f) + 1; }
@@ -1323,6 +1331,44 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
     }
 }
 
+// IR_WASM_F_LOOP_CHECK: once more `what`.
+static void loop_count(Fn *f, IrWasmLoopCount what) {
+    uint32_t at = (uint32_t)offsetof(IrWasmContext, loop_count) + 4u * (uint32_t)what;
+    if (!f->loop_check) return;
+    get(f, L_CONTEXT);
+    get(f, L_CONTEXT), mem(f, OP_I32_LOAD, at), i32c(f, 1), op(f, OP_I32_ADD);
+    mem(f, OP_I32_STORE, at);
+}
+
+// The host address of an access in the copy of a loop whose streams were looked at before it.
+static void loop_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, int store) {
+    uint32_t stream = f->streams[f->first_op + (size_t)(o - f->block->ops)];
+    assert(stream && stream <= IR_LOOP_STREAMS);
+    get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->loop_delta[stream - 1]), op(f, OP_I32_ADD);
+    if (!f->loop_check) return;
+    set(f, f->slot);
+    get(f, L_CONTEXT), get(f, address), i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+    op(f, OP_CALL), uleb(f->b, FN_ACCESS), set(f, f->off);
+    // An access of two chunks has no address of its own: its ends have.
+    get(f, f->off), op(f, OP_I32_EQZ);
+    if_(f, T_EMPTY);
+    for (int end = 0; end < 2; ++end) {
+        get(f, L_CONTEXT), get(f, address);
+        if (end) i64c(f, size - 1), op(f, OP_I64_ADD);
+        i32c(f, (int32_t)(1 | (store ? IR_WASM_ACCESS_STORE : 0)));
+        op(f, OP_CALL), uleb(f->b, FN_ACCESS);
+        get(f, f->slot);
+        if (end) i32c(f, size - 1), op(f, OP_I32_ADD);
+        op(f, OP_I32_NE);
+        if_(f, T_EMPTY), op(f, OP_UNREACHABLE), op(f, OP_END);
+    }
+    op(f, OP_ELSE);
+    get(f, f->off), get(f, f->slot), op(f, OP_I32_NE);
+    if_(f, T_EMPTY), op(f, OP_UNREACHABLE), op(f, OP_END);
+    op(f, OP_END);
+    get(f, f->slot);
+}
+
 // The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
 // read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
 // intra-block Software-TLB CSE reuse if the same base was already resolved in this block, else
@@ -1339,6 +1385,11 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         if_unlikely(f, T_EMPTY);
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
+    }
+
+    if (f->streams) {
+        loop_address(f, o, address, size, store);
+        return;
     }
 
     int record_slot = -1;
@@ -4022,6 +4073,16 @@ typedef struct RegionFrame {
     SymAddr *sym;
     uint16_t *root_uses;
     int failed;
+    // Which block opens the label of each that has one: its dominator; but the header of a loop with
+    // a plan, which is there twice, opens those of the blocks the loop leaves to.
+    uint8_t home[IR_REGION_BLOCKS], labelled[IR_REGION_BLOCKS];
+    struct {
+        IrLoop *plan;        // NULL: none
+        uint8_t *streams;    // by operation of the region
+        // Locals: the fuel not to look at the addresses again above, how much less the next time, and
+        // the fuel as the loop was last entered.
+        uint32_t again, wait, last;
+    } loop[IR_REGION_BLOCKS];
 } RegionFrame;
 
 static int region_block(Fn *f, uint32_t at);
@@ -4038,42 +4099,49 @@ static void region_jump(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     }
     def_flush(&arm, 1);
     flags_within(&arm, f->blocks[to], NULL);
-    if (edge == IR_REGION_ON && f->region->in[at] == 1) {
+    if (edge == IR_REGION_ON && !f->frame->labelled[at]) {
         if (region_block(&arm, at)) f->frame->failed = 1;
         return;
     }
     op(&arm, OP_BR), uleb(f->b, arm.depth - f->frame->label[at]);
 }
 
-// Block `at` of the region, and after it those that it alone is on every way to.
-static int region_block(Fn *f, uint32_t at) {
-    const IrRegion *r = f->region;
+// What emits block `at` of the region, from its start.
+static Fn region_enter(const Fn *f, uint32_t at) {
     RegionFrame *frame = f->frame;
-    if (r->loop[at]) op(f, OP_LOOP), put(f->b, T_EMPTY), frame->label[at] = f->depth;
-    uint32_t after[IR_REGION_BLOCKS], n = 0;
-    for (uint32_t i = r->count; i-- > at + 1;)
-        if (r->idom[i] == at && r->in[i] > 1) after[n++] = i;
-    for (uint32_t i = 0; i < n; ++i) op(f, OP_BLOCK), put(f->b, T_EMPTY), frame->label[after[i]] = f->depth;
-
     uint32_t first = 0;
-    for (uint32_t i = 0; i < at; ++i) first += f->blocks[r->block[i]]->nops;
+    for (uint32_t i = 0; i < at; ++i) first += f->blocks[f->region->block[i]]->nops;
     Fn own = *f;
-    own.block = f->blocks[r->block[at]], own.region_at = at;
+    own.block = f->blocks[f->region->block[at]], own.region_at = at, own.first_op = first;
     own.local = frame->local + first;
     own.sym = f->sym ? frame->sym + first : NULL, own.root_uses = f->sym ? frame->root_uses + first : NULL;
     own.state_n = 0, own.ndef = 0, own.hot_dirty = frame->dirty, own.loop_ld_seen = 0;
     prepare_block(&own, frame->cold + first);
-    if (!at || r->loop[at]) {
-        get(&own, L_FUEL), i32c(&own, r->need[at]), op(&own, OP_I32_LT_S);
-        if_unlikely(&own, T_EMPTY);
-        Fn low = own;
-        flags_to(&low, r->block[at]);
-        hot_flush_loop(&low);
-        get(&low, L_CONTEXT), get(&low, L_FUEL);
-        for (uint32_t k = 0; k < f->mod_nhot; ++k) get(&low, 2u + k);
-        op(&low, OP_RETURN_CALL), uleb(f->b, own_function(f, r->block[at]));
-        op(&own, OP_END);
-    }
+    return own;
+}
+
+// Fuel for less than the region runs at once from `at` on: the blocks' own functions look at it each.
+static void region_low(Fn *own, uint32_t at) {
+    uint32_t block = own->region->block[at];
+    get(own, L_FUEL), i32c(own, own->region->need[at]), op(own, OP_I32_LT_S);
+    if_unlikely(own, T_EMPTY);
+    Fn low = *own;
+    flags_to(&low, block);
+    hot_flush_loop(&low);
+    get(&low, L_CONTEXT), get(&low, L_FUEL);
+    for (uint32_t k = 0; k < own->mod_nhot; ++k) get(&low, 2u + k);
+    op(&low, OP_RETURN_CALL), uleb(own->b, own_function(own, block));
+    op(own, OP_END);
+}
+
+// Block `at`, and after it those with a label that it opens: of a loop with a plan, the loop's.
+static int region_body(Fn *f, uint32_t at, const IrLoop *loop) {
+    RegionFrame *frame = f->frame;
+    uint32_t after[IR_REGION_BLOCKS], n = 0;
+    for (uint32_t i = f->region->count; i-- > at + 1;)
+        if (frame->home[i] == at && frame->labelled[i] && (!loop || loop->blocks >> i & 1)) after[n++] = i;
+    for (uint32_t i = 0; i < n; ++i) op(f, OP_BLOCK), put(f->b, T_EMPTY), frame->label[after[i]] = f->depth;
+    Fn own = region_enter(f, at);
     get(&own, L_FUEL), i32c(&own, 1), op(&own, OP_I32_SUB), set(&own, L_FUEL);
     for (uint32_t i = 0; i < own.block->nops; ++i)
         if (operation(&own, i)) {
@@ -4086,8 +4154,180 @@ static int region_block(Fn *f, uint32_t at) {
         op(f, OP_END);
         if (region_block(f, after[n])) return -1;
     }
+    return 0;
+}
+
+// ---- Loops that look at no address (61-regions.md, section 10.7) -----------------------------------
+//
+// A loop with a plan (ir_loop.h) is there twice in its region's function. Before the second copy it is
+// found for each stream how much memory around it may be used in place, and so for how many rounds
+// all of them stay there; L_FUEL, which each round takes at least `least` of, says when those may be
+// over: below loop_floor the header goes back to the first copy, which looks at every address, and
+// may look for more memory. Nothing there says anything of how the loop ends, what it writes over or
+// where an address wraps.
+
+enum {
+    LOOP_WARM = 16,       // the fuel a loop uses before its addresses are looked at: many end before;
+    LOOP_LONG = 64,       // but none where so much went by since it was entered last: the row before, of an image
+    LOOP_ROUNDS = 16,     // for fewer it is not worth it
+    LOOP_WAIT = 64,       // the fuel until the next look after one without success, twice that after the next,
+    LOOP_WAIT_MOST = 4096, // and so on up to here
+    LOOP_ROUNDS_MOST = 65535,
+};
+
+// Local `to` becomes the lesser (unsigned: `less` OP_I32_LT_U), or the greater, of it and local `other`.
+static void take(Fn *f, uint32_t to, uint32_t other, uint8_t less) {
+    get(f, other), get(f, to), get(f, other), get(f, to), op(f, less), op(f, OP_SELECT), set(f, to);
+}
+
+// The floor is never below what one round needs.
+static void loop_floor_need(Fn *f, uint32_t at) {
+    i32c(f, f->region->need[at]), set(f, f->loop_t);
+    take(f, f->loop_floor, f->loop_t, OP_I32_GT_S);
+}
+
+// How the header is entered but from the loop itself.
+static void loop_start(Fn *f, uint32_t at) {
+    uint32_t last = f->frame->loop[at].last;
+    get(f, L_FUEL);
+    i32c(f, LOOP_WARM), i32c(f, 0);
+    i32c(f, LOOP_LONG), get(f, last), get(f, L_FUEL), op(f, OP_I32_SUB), op(f, OP_I32_GT_S), op(f, OP_SELECT);
+    op(f, OP_I32_SUB), set(f, f->loop_floor);
+    get(f, L_FUEL), set(f, last);
+    take(f, f->loop_floor, f->frame->loop[at].again, OP_I32_LT_S);
+    loop_floor_need(f, at);
+}
+
+// Stream `s` is at its first round's address: host less guest address into its local, and local
+// `rounds` no more than it can go. To label `no` when there is no memory to use in place.
+static void loop_stream(Fn *f, const IrStream *t, uint32_t s, uint32_t rounds, uint32_t no) {
+    uint32_t a = f->t64[0], host = f->t32[1], fits = f->loop_t;
+    if (t->pc) emit_pc(f, t->base);
+    else i64c(f, (int64_t)t->base);
+    for (unsigned j = 0; j < t->terms; ++j) {
+        load_state_i64(f, t->off[j]);
+        if (t->times[j] != 1) i64c(f, t->times[j]), op(f, OP_I64_MUL);
+        op(f, OP_I64_ADD);
+    }
+    set(f, a);
+    get(f, L_CONTEXT), get(f, a), i32c(f, (int32_t)(t->bytes | (t->store ? IR_WASM_ACCESS_STORE : 0)));
+    op(f, OP_CALL), uleb(f->b, fn_extent(f)), tee(f, host);
+    op(f, OP_I32_EQZ), op(f, OP_BR_IF), uleb(f->b, f->depth - no);
+    get(f, host), get(f, a), op(f, OP_I32_WRAP_I64), op(f, OP_I32_SUB), set(f, f->loop_delta[s]);
+    if (t->ahead) {
+        get(f, L_CONTEXT), mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, extent_ahead));
+        i32c(f, t->bytes), op(f, OP_I32_SUB), i32c(f, t->ahead), op(f, OP_I32_DIV_U), set(f, fits);
+        take(f, rounds, fits, OP_I32_LT_U);
+    }
+    if (t->back) {
+        get(f, L_CONTEXT), mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, extent_behind));
+        i32c(f, -t->back), op(f, OP_I32_DIV_U), set(f, fits);
+        take(f, rounds, fits, OP_I32_LT_U);
+    }
+}
+
+// The copy, for as long as every stream stays in the memory found for it; what goes past that goes to
+// `slow`, the label of the header.
+static int loop_unchecked(Fn *own, uint32_t at, uint32_t slow) {
+    RegionFrame *frame = own->frame;
+    const IrLoop *loop = frame->loop[at].plan;
+    uint32_t rounds = own->t32[2];
+    op(own, OP_BLOCK), put(own->b, T_EMPTY);
+    uint32_t no = own->depth;
+    i32c(own, LOOP_ROUNDS_MOST), set(own, rounds);
+    for (uint32_t s = 0; s < loop->count; ++s) loop_stream(own, &loop->stream[s], s, rounds, no);
+    get(own, rounds), i32c(own, LOOP_ROUNDS), op(own, OP_I32_LT_U), op(own, OP_BR_IF), uleb(own->b, own->depth - no);
+    get(own, L_FUEL), get(own, rounds), i32c(own, loop->least), op(own, OP_I32_MUL), op(own, OP_I32_SUB), set(own, own->loop_floor);
+    loop_floor_need(own, at);
+    i32c(own, INT32_MAX), set(own, frame->loop[at].again);
+    i32c(own, LOOP_WAIT), set(own, frame->loop[at].wait);
+    loop_count(own, IR_WASM_LOOP_ENTERED);
+
+    Fn copy = *own;
+    copy.streams = frame->loop[at].streams;
+    op(&copy, OP_LOOP), put(own->b, T_EMPTY), frame->label[at] = copy.depth;
+    get(&copy, L_FUEL), get(&copy, own->loop_floor), op(&copy, OP_I32_LT_S);
+    if (own->loop_check) {
+        if_(&copy, T_EMPTY);
+        loop_count(&copy, IR_WASM_LOOP_SPENT);
+        op(&copy, OP_BR), uleb(own->b, copy.depth - slow);
+        op(&copy, OP_END);
+    } else {
+        op(&copy, OP_BR_IF), uleb(own->b, copy.depth - slow);
+    }
+    if (region_body(&copy, at, loop)) {
+        own->why = copy.why;
+        return -1;
+    }
+    op(&copy, OP_UNREACHABLE), op(&copy, OP_END); // left by its branches alone
+    frame->label[at] = slow;
+    op(own, OP_END);
+    loop_count(own, IR_WASM_LOOP_REFUSED);
+
+    // None: not again until so much more fuel is used, also when the loop is left and entered again.
+    uint32_t again = frame->loop[at].again, wait = frame->loop[at].wait;
+    get(own, L_FUEL), get(own, wait), op(own, OP_I32_SUB), tee(own, again), set(own, own->loop_floor);
+    loop_floor_need(own, at);
+    get(own, wait), i32c(own, 1), op(own, OP_I32_SHL), set(own, wait);
+    i32c(own, LOOP_WAIT_MOST), set(own, own->loop_t);
+    take(own, wait, own->loop_t, OP_I32_LT_U);
+    return 0;
+}
+
+// Block `at` of the region, and after it those that it alone is on every way to.
+static int region_block(Fn *f, uint32_t at) {
+    const IrRegion *r = f->region;
+    RegionFrame *frame = f->frame;
+    const IrLoop *loop = frame->loop[at].plan;
+    if (f->streams) return region_body(f, at, NULL); // in the copy, that has looked at the fuel
+    if (loop) loop_start(f, at);
+    if (r->loop[at]) op(f, OP_LOOP), put(f->b, T_EMPTY), frame->label[at] = f->depth;
+    uint32_t after[IR_REGION_BLOCKS], n = 0; // where both copies of a loop leave to
+    for (uint32_t i = r->count; loop && i-- > at + 1;)
+        if (frame->home[i] == at && frame->labelled[i] && !(loop->blocks >> i & 1)) after[n++] = i;
+    for (uint32_t i = 0; i < n; ++i) op(f, OP_BLOCK), put(f->b, T_EMPTY), frame->label[after[i]] = f->depth;
+    if (!at || r->loop[at]) {
+        Fn own = region_enter(f, at);
+        if (loop) {
+            get(&own, L_FUEL), get(&own, f->loop_floor), op(&own, OP_I32_LT_S);
+            if_(&own, T_EMPTY);
+        }
+        region_low(&own, at);
+        if (loop) {
+            if (loop_unchecked(&own, at, frame->label[at])) {
+                f->why = own.why;
+                return -1;
+            }
+            op(&own, OP_END);
+        }
+    }
+    if (region_body(f, at, loop)) return -1;
+    while (n-- > 0) {
+        op(f, OP_END);
+        if (region_block(f, after[n])) return -1;
+    }
     if (r->loop[at]) op(f, OP_UNREACHABLE), op(f, OP_END); // left by its branches alone
     return 0;
+}
+
+// The plans of the region's loops, whose operations are `ops`, and where the labels are then: how many.
+static uint32_t region_loops(RegionFrame *frame, const Fn *f, uint32_t ops) {
+    const IrRegion *r = f->region;
+    uint32_t planned = 0;
+    for (uint32_t i = 0; i < r->count; ++i) frame->home[i] = r->idom[i], frame->labelled[i] = r->in[i] > 1;
+    for (uint32_t h = 0; h < r->count; ++h) {
+        if (!r->loop[h]) continue;
+        IrLoop *loop = malloc(sizeof *loop);
+        uint8_t *streams = malloc(ops + 1);
+        if (!loop || !streams || !ir_loop_plan(f->blocks, f->order, f->count, r, h, loop, streams)) {
+            free(loop), free(streams);
+            continue;
+        }
+        frame->loop[h].plan = loop, frame->loop[h].streams = streams, ++planned;
+        for (uint32_t i = h + 1; i < r->count; ++i)
+            if (!(loop->blocks >> i & 1) && loop->blocks >> r->idom[i] & 1) frame->home[i] = (uint8_t)h, frame->labelled[i] = 1;
+    }
+    return planned;
 }
 
 static int region_function(const IrBlock *const *blocks, const uint32_t *order, size_t count, const IrRegionPlan *regions,
@@ -4102,6 +4342,7 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
             .detached = (flags & IR_WASM_F_DETACHED) != 0,
             .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0,
             .pic = (flags & IR_WASM_F_PIC) != 0,
+            .loop_check = (flags & IR_WASM_F_LOOP_CHECK) != 0,
             .regions = regions, .region = r, .frame = &frame, .flags = plan, .depth = 1};
     for (uint32_t k = 0; k < nhot; ++k) f.hot[k] = hot[k], f.hot_is32[k] = hot_is32[k], f.hot_loc[k] = 2u + k;
     f.block = blocks[r->block[0]];
@@ -4152,10 +4393,12 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
         if (slot[best].written) frame.dirty |= 1u << k;
     }
 
+    uint32_t planned = region_loops(&frame, &f, ops);
     int tlb = r->loops && loads + stores, arena = loads + stores > 0;
     f.has_loop_tlb = tlb, f.loop_ld_slots = tlb ? (loads > 1 ? 2 : 1) : 0, f.has_arena = arena;
     f.addr_slots = loads + stores > 1 ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 1u : 0u) + 2 * f.addr_slots + TEMP32 + (pending ? 1u : 0u);
+    uint32_t n32 = 5 + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 1u : 0u) + 2 * f.addr_slots + TEMP32 + (pending ? 1u : 0u) +
+                   (planned ? 2 + IR_LOOP_STREAMS + 3 * planned : 0u);
     uint32_t n64 = f.nhot - nhot + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 2u : 0u) + TEMP64 + 3 +
                    (pending ? IR_FLAGS_LEAVES : 0u);
     uint32_t next32 = 2 + nhot, next64 = next32 + n32 + max32, next128 = next64 + n64 + max64;
@@ -4168,6 +4411,12 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
     if (arena) f.arena_delta = next32++, f.arena_va = next64++, f.arena_limit = next64++;
     for (uint32_t s = 0; s < f.addr_slots; ++s) f.addr_base[s] = next32++, f.addr_off[s] = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
+    if (planned) {
+        f.loop_floor = next32++, f.loop_t = next32++;
+        for (uint32_t s = 0; s < IR_LOOP_STREAMS; ++s) f.loop_delta[s] = next32++;
+        for (uint32_t h = 0; h < r->count; ++h)
+            if (frame.loop[h].plan) frame.loop[h].again = next32++, frame.loop[h].wait = next32++, frame.loop[h].last = next32++;
+    }
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
     f.leave_pc = next64++, f.leave_info = next64++, f.leave_word = next64++;
@@ -4218,6 +4467,11 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
         for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k)
             op(&f, OP_GLOBAL_GET), uleb(out, G_FLAGS_LEAF + k), set(&f, f.flags_leaf[k]);
     }
+    for (uint32_t h = 0; h < r->count; ++h) {
+        if (!frame.loop[h].plan) continue;
+        i32c(&f, INT32_MAX), set(&f, frame.loop[h].again);
+        i32c(&f, LOOP_WAIT), set(&f, frame.loop[h].wait);
+    }
     hot_reload(&f, f.loop_hot_mask);
     op(&f, OP_BLOCK), put(out, T_EMPTY);
     f.leave_label = f.depth;
@@ -4233,6 +4487,7 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
     op(&f, OP_RETURN_CALL), uleb(out, fn_leave(&f));
     op(&f, OP_END);
 done:
+    for (uint32_t h = 0; h < r->count; ++h) free(frame.loop[h].plan), free(frame.loop[h].streams);
     free(frame.local), free(frame.cold), free(frame.sym), free(frame.root_uses);
     return failed ? -1 : 0;
 }
@@ -4517,6 +4772,45 @@ static void chunk_base(size_t count, int access_template, int detached, Buffer *
     op(&f, OP_END);
 }
 
+// extent, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr: where a round of a
+// loop's stream is, or 0, with how much around it may be used in place in the context's extent_behind
+// and extent_ahead (as of ir_wasm_extent): of its chunk when that is all of one kind, else what the
+// import says. A page that had none is not asked for again in this run (IrWasmContext.refused).
+static void extent(size_t count, int detached, int loop_check, Buffer *out) {
+    Fn f = {.b = out, .count = count, .detached = detached, .loop_check = loop_check};
+    enum { CONTEXT = L_CONTEXT, ADDR = 1, SIZE = 2, KEY = 3, AT = 4, HOST = 5, CHUNK = 1 << IR_WASM_CHUNK_SHIFT };
+    _Static_assert(sizeof ((IrWasmContext *)0)->refused == 16 * sizeof(uint32_t), "sixteen of them");
+    uleb(out, 1), uleb(out, 3), put(out, T_I32);
+    get(&f, SIZE), i32c(&f, IR_WASM_ACCESS_STORE), op(&f, OP_I32_AND), i32c(&f, 0), op(&f, OP_I32_NE), set(&f, KEY);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, CHUNK - 1), op(&f, OP_I32_AND), tee(&f, AT);
+    get(&f, SIZE), i32c(&f, CHUNK - 1), op(&f, OP_I32_AND), op(&f, OP_I32_ADD);
+    i32c(&f, CHUNK), op(&f, OP_I32_LE_U);
+    if_(&f, T_EMPTY);
+    get(&f, CONTEXT), get(&f, ADDR), get(&f, KEY), i32c(&f, STORE_DELTA), op(&f, OP_I32_MUL);
+    op(&f, OP_CALL), uleb(out, fn_chunk(&f)), tee(&f, HOST);
+    if_(&f, T_EMPTY);
+    get(&f, CONTEXT), get(&f, AT), mem(&f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, extent_behind));
+    get(&f, CONTEXT), i32c(&f, CHUNK), get(&f, AT), op(&f, OP_I32_SUB);
+    mem(&f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, extent_ahead));
+    get(&f, HOST), get(&f, AT), op(&f, OP_I32_ADD), op(&f, OP_RETURN);
+    op(&f, OP_END);
+    op(&f, OP_END);
+    get(&f, ADDR), i64c(&f, 12), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64), tee(&f, HOST);
+    i32c(&f, 15), op(&f, OP_I32_AND), i32c(&f, 2), op(&f, OP_I32_SHL), get(&f, CONTEXT), op(&f, OP_I32_ADD), set(&f, AT);
+    get(&f, HOST), i32c(&f, 1), op(&f, OP_I32_SHL), get(&f, KEY), op(&f, OP_I32_OR), set(&f, KEY);
+    get(&f, AT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, refused)), get(&f, KEY), op(&f, OP_I32_EQ);
+    if_(&f, T_EMPTY), i32c(&f, 0), op(&f, OP_RETURN), op(&f, OP_END);
+    get(&f, CONTEXT), get(&f, ADDR), get(&f, SIZE), i32c(&f, IR_WASM_ACCESS_EXTENT), op(&f, OP_I32_OR);
+    op(&f, OP_CALL), uleb(out, FN_ACCESS), tee(&f, HOST);
+    if_(&f, T_EMPTY);
+    loop_count(&f, IR_WASM_LOOP_EXTENT);
+    op(&f, OP_ELSE);
+    get(&f, AT), get(&f, KEY), mem(&f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, refused));
+    op(&f, OP_END);
+    get(&f, HOST);
+    op(&f, OP_END);
+}
+
 // stack_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr:
 // Looks up `addr` in the writable `store` chunk table (< 4 GiB flat table or 64 MiB bands[]).
 // On hit, caches (chunk, slot) into module-private globals G_STK_CHUNK / G_STK_BASE so all
@@ -4766,6 +5060,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     uleb(&body, TYPE_LEAVE);
     uleb(&body, TYPE_ACCESS); // mem_slow
     uleb(&body, TYPE_ACCESS); // chunk_base
+    uleb(&body, TYPE_ACCESS); // extent
     if (nhot) {
         uleb(&body, TYPE_ACCESS); // stack_slow
         uleb(&body, TYPE_FLUSH);
@@ -4872,6 +5167,10 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         chunk_base(count, (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0, detached, &code.fn);
         if (code_end(&code)) failed = 1;
     }
+    if (!failed) {
+        extent(count, detached, (flags & IR_WASM_F_LOOP_CHECK) != 0, &code.fn);
+        if (code_end(&code)) failed = 1;
+    }
     if (nhot && !failed) {
         stack_slow(count, detached, &code.fn);
         if (code_end(&code)) failed = 1;
@@ -4950,6 +5249,27 @@ uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t
     const GuestWindow *window = (const GuestWindow *)(uintptr_t)context->window;
     unsigned need = GUEST_WINDOW_PAGE_READ | (size & IR_WASM_ACCESS_STORE ? GUEST_WINDOW_PAGE_WRITE : 0);
     return (uint32_t)guest_window_paged_access(window, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need);
+}
+
+uint32_t ir_wasm_extent(IrWasmContext *context, uint64_t address, uint32_t size) {
+    enum { REACH = 1 << IR_WASM_CHUNK_SHIFT, KEPT = sizeof context->extent / sizeof context->extent[0] };
+    uint32_t bytes = size & (IR_WASM_ACCESS_EXTENT - 1), store = (size & IR_WASM_ACCESS_STORE) != 0;
+    const IrWasmExtent *found = NULL;
+    for (uint32_t i = 0; i < KEPT && !found; ++i) {
+        const IrWasmExtent *e = &context->extent[i];
+        if (e->store >= store && address - e->low < e->bytes && e->bytes - (uint32_t)(address - e->low) >= bytes) found = e;
+    }
+    if (!found) {
+        GuestWindowExtent made;
+        unsigned need = GUEST_WINDOW_PAGE_READ | (store ? GUEST_WINDOW_PAGE_WRITE : 0);
+        if (!guest_window_paged_extent((const GuestWindow *)(uintptr_t)context->window, address, bytes, need, REACH, &made)) return 0;
+        IrWasmExtent *e = &context->extent[context->extent_next++ % KEPT];
+        *e = (IrWasmExtent){.low = made.low, .bytes = (uint32_t)made.bytes, .host = (uint32_t)made.host, .store = store};
+        found = e;
+    }
+    context->extent_behind = (uint32_t)(address - found->low);
+    context->extent_ahead = found->bytes - context->extent_behind;
+    return found->host + context->extent_behind;
 }
 
 uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {

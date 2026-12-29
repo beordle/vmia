@@ -264,6 +264,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, a loop that goes over memory in steady steps looks once at how much of it may be used,
+  and no longer at each address: a colour-keyed blit takes a fifth of the time in Node 22 and about a
+  third in Chromium, a sum of an array less than a third, a histogram of bytes a fourteenth; programs
+  without such loops change little, their code is 5 to 9 % larger. Images of code made ahead of time
+  have to be made again (`runtime/refactor/61-regions.md`, section 10.7).
 - In WebAssembly, a loop is translated as a loop, with its branches and joins inside, and no longer as
   one function for each piece of straight code: a colour-keyed blit takes half the time or less in
   Chromium and Node 22; programs that spend their time in calls change little. Images of code made

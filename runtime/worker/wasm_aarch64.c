@@ -202,7 +202,7 @@ static const DebugOptionInfo aarch64_debug_options[] = {
     {"core-layout", NULL, "use 47-bit core address layout"},
     {"wayland", NULL, "with --gui: trace Wayland protocol messages"},
     {"unimpl", NULL, "print unimplemented/illegal AArch64 instruction words on SIGILL"},
-    {"aot", "off|stats", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts"},
+    {"aot", "off|stats|check-loops", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts; check-loops: look at each address of the loops made to look at none, and trap where one is wrong"},
     {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {NULL, NULL, NULL},
 };
@@ -383,6 +383,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
     t->aot_ctx.jump_mask = self->jumps.mask;
     t->aot_ctx.fuel = fuel;
     t->aot_ctx.cross_depth = 0;
+    wasm_aot_ctx_enter(&t->aot_ctx);
     ++worker.aot_calls;
     aot_running = self;
     aot_running_thread = t;
@@ -1594,6 +1595,7 @@ int instance_start(const RunSpec *spec) {
     if (aot_opt && !strcmp(aot_opt, "stats")) worker.aot_stats = 1;
     if (wasm_aot_live_start(&worker.gcache, NULL, "vmia-aarch64")) return 2; // a command line not understood
     worker.gcache.wasm_flags |= IR_WASM_F_DETACHED;
+    if (aot_opt && !strcmp(aot_opt, "check-loops")) worker.gcache.wasm_flags |= IR_WASM_F_LOOP_CHECK;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
 

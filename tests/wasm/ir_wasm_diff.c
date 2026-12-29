@@ -19,6 +19,7 @@
 #include "arch/ir/ir.h"
 #include "arch/ir/ir_flags.h"
 #include "arch/ir/ir_interp.h"
+#include "arch/ir/ir_loop.h"
 #include "arch/ir/ir_ops.h"
 #include "arch/ir/ir_region.h"
 #include "arch/ir/wasm.h"
@@ -44,6 +45,29 @@ enum { MAX_BLOCKS = 12, WINDOW = 65536, JUMP_SLOTS = 1024 };
 static const IrGuest *guest;
 static unsigned sse_calls;
 
+// The memory of the cases with loops (run_loop_cases): chunks here and there on the host. An access
+// of two chunks that follow each other there is made, by the interpreter too: a loop that looks at
+// no address makes it, and what makes it otherwise is not this program's to test.
+static int spread;
+static uint32_t spread_access(const GuestWindow *w, uint64_t address, uint32_t size) {
+    GuestWindowExtent e;
+    unsigned need = GUEST_WINDOW_PAGE_READ | (size & IR_WASM_ACCESS_STORE ? GUEST_WINDOW_PAGE_WRITE : 0);
+    if (!guest_window_paged_extent(w, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need, 1, &e)) return 0;
+    return (uint32_t)(e.host + (uintptr_t)(address - e.low));
+}
+static int spread_read(void *w, uint64_t address, void *out, size_t size) {
+    uint32_t host = spread_access(w, address, (uint32_t)size);
+    if (!host) return IR_FAULT_MAPERR;
+    memcpy(out, (const void *)(uintptr_t)host, size);
+    return 0;
+}
+static int spread_write(void *w, uint64_t address, const void *in, size_t size) {
+    uint32_t host = spread_access(w, address, (uint32_t)size | IR_WASM_ACCESS_STORE);
+    if (!host) return IR_FAULT_MAPERR;
+    memcpy((void *)(uintptr_t)host, in, size);
+    return 0;
+}
+
 // The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
@@ -56,7 +80,10 @@ __attribute__((export_name("ir_wasm_diff_op"))) uint64_t op_import(uint32_t opco
 }
 __attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint32_t context, uint64_t address,
                                                                             uint32_t size) {
-    return ir_wasm_access((const IrWasmContext *)(uintptr_t)context, address, size);
+    IrWasmContext *c = (IrWasmContext *)(uintptr_t)context;
+    if (size & IR_WASM_ACCESS_EXTENT) return ir_wasm_extent(c, address, size);
+    uint32_t host = ir_wasm_access(c, address, size);
+    return host || !spread ? host : spread_access((const GuestWindow *)(uintptr_t)c->window, address, size);
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
 static uint32_t table_base;
@@ -413,6 +440,7 @@ static void random_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigne
 // ---- Running ---------------------------------------------------------------------------------------
 
 static unsigned char *window_a, *window_b; // the interpreter's and the back end's
+static size_t window_bytes = WINDOW;       // each; more only where `spread`
 // Each a paged window (arch/window.h) of 2^32 bytes whose chunk 0 is the window, readable and writable.
 static GuestWindow paged_a, paged_b;
 
@@ -445,7 +473,7 @@ static int block_of(const IrBlock *const *blocks, unsigned count, uint64_t pc) {
 // The interpreter as the back end's module goes: from block to block of the module while fuel lasts.
 static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                        IrInterp *interp, Outcome *out) {
-    IrMemory mem = {NULL, 0, 0, NULL, NULL, &paged_a};
+    IrMemory mem = {&paged_a, 0, 0, spread ? spread_read : NULL, spread ? spread_write : NULL, &paged_a};
     int at = (int)first;
     out->blocks = 0;
     for (;;) {
@@ -479,6 +507,8 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
+    // As a worker does before each run (worker/wasm_aot_rt.h); its extents last, as the mappings do.
+    memset(context->refused, 0, sizeof context->refused);
     for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ir_wasm_jump_empty(i), jumps[i].function = 0;
     for (unsigned i = 0; i < count; ++i) {
         IrWasmJump *j = &jumps[ir_wasm_jump_slot(blocks[i]->pc, JUMP_SLOTS - 1)];
@@ -543,17 +573,18 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
     static unsigned char state_a[4096] __attribute__((aligned(16))), state_b[4096] __attribute__((aligned(16)));
     memcpy(state_a, state0, state_size);
     memcpy(state_b, state0, state_size);
-    static unsigned char initial[WINDOW], state0_again[4096];
-    memcpy(initial, window_a, WINDOW);
-    memcpy(window_b, window_a, WINDOW);
+    static unsigned char state0_again[4096], *initial;
+    if (!initial && !(initial = malloc(window_bytes))) exit(2);
+    memcpy(initial, window_a, window_bytes);
+    memcpy(window_b, window_a, window_bytes);
     Outcome a, b;
     run_interp(interp_blocks, count, first, fuel, state_a, interp, &a);
     run_wasm(wasm_blocks, count, first, fuel, state_b, &b);
     for (unsigned n = 0; n < reentries; ++n) {
         if (exit_differs(&a.exit, &b.exit) || a.fuel != b.fuel || memcmp(state_a, state_b, compared) ||
-            memcmp(window_a, window_b, WINDOW)) break;
+            memcmp(window_a, window_b, window_bytes)) break;
         memcpy(state0_again, state_a, state_size);
-        memcpy(initial, window_a, WINDOW);
+        memcpy(initial, window_a, window_bytes);
         state0 = state0_again;
         first = rn(count), fuel = (int)(1 + rn(12));
         run_interp(interp_blocks, count, first, fuel, state_a, interp, &a);
@@ -571,7 +602,7 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
         while (state_a[at] == state_b[at]) ++at;
         what = "state";
     }
-    if (!what && memcmp(window_a, window_b, WINDOW)) {
+    if (!what && memcmp(window_a, window_b, window_bytes)) {
         while (window_a[at] == window_b[at]) ++at;
         what = "memory";
     }
@@ -591,8 +622,8 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
     for (int f = 1; f < fuel; ++f) {
         memcpy(state_a, state0, state_size);
         memcpy(state_b, state0, state_size);
-        memcpy(window_a, initial, WINDOW);
-        memcpy(window_b, initial, WINDOW);
+        memcpy(window_a, initial, window_bytes);
+        memcpy(window_b, initial, window_bytes);
         Outcome da, db;
         run_interp(interp_blocks, count, first, f, state_a, interp, &da);
         run_wasm(wasm_blocks, count, first, f, state_b, &db);
@@ -603,7 +634,7 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
             while (state_a[dat] == state_b[dat]) ++dat;
             dw = "state";
         }
-        if (!dw && memcmp(window_a, window_b, WINDOW)) {
+        if (!dw && memcmp(window_a, window_b, window_bytes)) {
             while (window_a[dat] == window_b[dat]) ++dat;
             dw = "memory";
         }
@@ -635,7 +666,7 @@ static int check_regions(const IrBlock *const *blocks, unsigned count) {
         const IrRegion *r = &plan.regions[n];
         unsigned in[IR_REGION_BLOCKS] = {0}, back[IR_REGION_BLOCKS] = {0};
         ++stats_regions, stats_region_loops += r->loops;
-        if (r->count < 2 || r->count > IR_REGION_BLOCKS) what = "a region's size";
+        if (r->count < 1 || (r->count < 2 && !r->loops) || r->count > IR_REGION_BLOCKS) what = "a region's size";
         else if (plan.rooted[r->block[0]] != (int32_t)n) what = "a region not at its root";
         for (uint32_t i = 0; !what && i < r->count; ++i) {
             const IrBlock *b = blocks[r->block[i]];
@@ -1491,6 +1522,320 @@ static int run_cfg_cases(unsigned count) {
     return 0;
 }
 
+// ---- Loops that look at no address (arch/ir/ir_loop.h) -------------------------------------------
+// Loops of a few blocks over pointers that step through memory of every kind the back end tells apart.
+
+enum {
+    SPREAD_CHUNKS = 22, // on the host; those no guest chunk has are looked at for writes past an end
+    SPREAD_BAND_CHUNKS = 1 << (IR_WASM_BAND_SHIFT - IR_WASM_CHUNK_SHIFT),
+    READ_WRITE = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE,
+    READ_ONLY = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ,
+};
+static const uint64_t spread_band = UINT64_C(0x7f0000000000);
+static GuestWindow band_a, band_b;
+static const GuestWindow *high_window(const GuestWindow *w, uint64_t at, uint64_t *base) {
+    if (at - spread_band >= UINT64_C(1) << IR_WASM_BAND_SHIFT) return NULL;
+    *base = spread_band;
+    return w == &paged_a ? &band_a : &band_b;
+}
+
+// Which guest chunk is which of the host's.
+static const struct { uint8_t high, bits; uint16_t chunk, host; } spread_map[] = {
+    {0, READ_WRITE, 1, 3}, {0, READ_WRITE, 2, 1},   // next to each other for the guest alone
+    {0, READ_ONLY, 4, 5},
+    {0, READ_WRITE | GUEST_WINDOW_PAGE_COPY, 6, 7}, // to be copied before a write
+    {0, 0, 7, 9},                                   // pages of each kind: below
+    {0, READ_WRITE, 8, 11}, {0, READ_WRITE, 9, 12}, // on the host too
+    {0, READ_ONLY, 10, 13},                         // there, but to be read alone
+    {0, READ_WRITE, 0xffff, 15},
+    {1, READ_WRITE, 0, 17}, {1, READ_WRITE, SPREAD_BAND_CHUNKS - 1, 19},
+};
+
+static void spread_chunk(GuestWindow *w, uint32_t chunk, unsigned char *host, uint8_t bits) {
+    enum { PAGES = WINDOW >> GUEST_WINDOW_PAGE_SHIFT };
+    uint8_t *pages = (uint8_t *)(uintptr_t)w->pages + (size_t)chunk * PAGES;
+    ((uintptr_t *)(uintptr_t)w->slot)[chunk] = (uintptr_t)host;
+    memset(pages, bits, PAGES);
+    if (bits) ((uintptr_t *)(uintptr_t)w->load)[chunk] = (uintptr_t)host;
+    if (bits == READ_WRITE) ((uintptr_t *)(uintptr_t)w->store)[chunk] = (uintptr_t)host;
+    if (bits) return;
+    memset(pages, READ_WRITE, 8);                                      // [0, 8): written
+    memset(pages + 9, READ_ONLY, 4), memset(pages + 13, READ_WRITE, 3); // 8: nothing; [9, 13): read
+}
+
+static GuestWindow spread_window(uint64_t size) {
+    size_t chunks = (size_t)(size >> IR_WASM_CHUNK_SHIFT);
+    uintptr_t *slot = calloc(3 * chunks, sizeof *slot);
+    uint8_t *pages = calloc((size_t)(size >> GUEST_WINDOW_PAGE_SHIFT), 1);
+    if (!slot || !pages) exit(2);
+    return (GuestWindow){.size = size, .shift = IR_WASM_CHUNK_SHIFT, .slot = slot, .load = slot + chunks,
+                         .store = slot + 2 * chunks, .pages = pages};
+}
+
+static void spread_start(void) {
+    spread = 1, window_bytes = (size_t)SPREAD_CHUNKS * WINDOW;
+    window_a = aligned_alloc(16, window_bytes), window_b = aligned_alloc(16, window_bytes);
+    if (!window_a || !window_b) exit(2);
+    paged_a = spread_window(UINT64_C(1) << 32), paged_b = spread_window(UINT64_C(1) << 32);
+    band_a = spread_window(UINT64_C(1) << IR_WASM_BAND_SHIFT), band_b = spread_window(UINT64_C(1) << IR_WASM_BAND_SHIFT);
+    paged_a.high_window = paged_b.high_window = high_window;
+    for (size_t i = 0; i < sizeof spread_map / sizeof spread_map[0]; ++i) {
+        size_t at = (size_t)spread_map[i].host * WINDOW;
+        spread_chunk(spread_map[i].high ? &band_a : &paged_a, spread_map[i].chunk, window_a + at, spread_map[i].bits);
+        spread_chunk(spread_map[i].high ? &band_b : &paged_b, spread_map[i].chunk, window_b + at, spread_map[i].bits);
+    }
+    for (size_t i = 0; i < window_bytes; i += 8) {
+        uint64_t v = rn(4) ? rnd() : rn(4) ? 0 : rn(WINDOW);
+        memcpy(window_a + i, &v, 8);
+    }
+}
+
+// The state's: pointers, how far some go, data, what is counted down, and how often the loop is entered.
+enum { POINTERS = 8, STEPS = 32, DATA = 56, ROUNDS = 48, OUTER = 88, OUTSIDE = 0x9000 };
+
+static uint64_t spread_pointer(void) {
+    static const uint64_t at[] = {0x10000, 0x20000, 0x30000, 0x40000, 0x50000, 0x60000, 0x70000, 0x78000, 0x79000,
+                                  0x7d000, 0x80000, 0x90000, 0xa0000, 0xb0000, 0xffff0000, UINT64_C(0x100000000),
+                                  UINT64_C(0x7f0000000000), UINT64_C(0x7f0000010000), UINT64_C(0x7f0003ff0000),
+                                  UINT64_C(0x7f0004000000), 0};
+    if (rn(4)) return (rn(2) ? 0x11000 : 0x81000) + rn(2 * WINDOW - 0x2000); // mostly memory of some length
+    return at[rn(sizeof at / sizeof at[0])] + (rn(3) ? rn(WINDOW) : rn(2) ? rn(600) : (uint64_t)-(int64_t)rn(600));
+}
+
+static IrValue loop_number(IrBlock *b, IrValue data, unsigned depth) {
+    if (!depth || rn(5) == 0) switch (rn(4)) {
+        case 0: return ir_const(b, IR_I64, rn(2) ? rn(300) : -(uint64_t)rn(300));
+        case 1: return ir_get(b, IR_I64, STEPS + 8 * rn(2));
+        case 2: return ir_conv(b, IR_ZEXT, IR_I64, ir_get(b, rn(2) ? IR_I8 : IR_I16, DATA + 8 * rn(4)));
+        default: return ir_bin(b, IR_AND, data, ir_const(b, IR_I64, rn(2) ? 1 : rn(300)));
+    }
+    IrValue x = loop_number(b, data, depth - 1);
+    switch (rn(9)) {
+    case 0: case 1: return ir_bin(b, IR_ADD, x, loop_number(b, data, depth - 1));
+    case 2: case 3: return ir_bin(b, IR_SUB, rn(3) ? x : ir_const(b, IR_I64, 0), loop_number(b, data, depth - 1));
+    case 4: return ir_bin(b, IR_AND, x, loop_number(b, data, depth - 1));
+    case 5: return ir_bin(b, IR_SHL, x, ir_const(b, IR_I64, rn(4)));
+    case 6: return ir_bin(b, IR_MUL, x, ir_const(b, IR_I64, (uint64_t)((int64_t)rn(9) - 4)));
+    case 7: {
+        IrValue y = loop_number(b, data, depth - 1);
+        return ir_select(b, ir_cmp(b, IR_LTU, x, y), y, x);
+    }
+    default: {
+        IrType ty = rn(3) ? IR_I32 : rn(2) ? IR_I16 : IR_I8;
+        IrValue v = ir_conv(b, IR_TRUNC, ty, x);
+        if (rn(2)) v = ir_bin(b, rn(2) ? IR_ADD : IR_SUB, v, ir_const(b, ty, rn(100)));
+        return ir_conv(b, rn(4) ? IR_ZEXT : IR_SEXT, IR_I64, v);
+    }
+    }
+}
+
+typedef enum {
+    LOOP_ANY,
+    LOOP_MASKED,  // an AND with 0 or -1: at most the other operand it is not
+    LOOP_DOUBLED, // a register taken 2^32 times, which moves by less than one of an int
+    LOOP_SHAPES,
+} LoopShape;
+
+static IrValue loop_pointer(IrBlock *b, IrValue data, LoopShape shape) {
+    IrValue p = ir_get(b, IR_I64, POINTERS + 8 * rn(rn(4) ? 2 : 3));
+    if (shape == LOOP_MASKED) {
+        IrValue mask = ir_bin(b, IR_SUB, ir_const(b, IR_I64, 0), ir_bin(b, IR_AND, data, ir_const(b, IR_I64, 1)));
+        return ir_bin(b, IR_ADD, p, ir_bin(b, IR_AND, ir_get(b, IR_I64, STEPS), mask));
+    }
+    if (shape == LOOP_DOUBLED) {
+        IrValue x = ir_get(b, IR_I64, STEPS);
+        for (int i = 0; i < 32; ++i) x = ir_bin(b, IR_ADD, x, x);
+        return ir_bin(b, IR_ADD, p, x);
+    }
+    if (rn(40) == 0) return ir_const_pc(b, IR_I64, b->pc + 0x10000 + rn(4096));
+    if (rn(4) == 0) p = ir_bin(b, rn(4) ? IR_ADD : IR_SUB, p, loop_number(b, data, rn(4)));
+    return ir_bin(b, IR_ADD, p, ir_const(b, IR_I64, (uint64_t)((int64_t)rn(64) - 32)));
+}
+
+// Block `i` of `n`: [head, last] are the loop's, those before and after it go on to the next; an
+// `outer` loop goes round all of them.
+static void loop_block(IrBlock *b, unsigned n, unsigned i, unsigned head, unsigned last, LoopShape shape) {
+    uint64_t pc = 0x1000 + 0x20 * i, next = i + 1 < n ? pc + 0x20 : OUTSIDE;
+    ir_block_reset(b, pc);
+    for (unsigned k = 0, insns = 1 + rn(last - head > 1 ? 2 : 3); k < insns; ++k) {
+        ir_begin_insn(b, pc + 4 * k);
+        IrValue data = ir_get(b, IR_I64, DATA + 8 * rn(4)), p = loop_pointer(b, data, shape);
+        IrType ty = types[rn(16) ? rn(4) : 4];
+        unsigned flags = rn(12) ? 0 : IR_MEM_ALIGNED;
+        if (rn(24) == 0) {
+            uint64_t span = IR_STATE_SPAN(SCRATCH, 1 + rn(STATE - SCRATCH));
+            if (rn(2)) ir_emit(b, &(IrOp){.op = IR_LOAD_STATE, .ty = IR_VOID, .a = p, .b = IR_NONE, .c = IR_NONE, .imm = span});
+            else ir_emit(b, &(IrOp){.op = IR_STORE_STATE, .ty = IR_VOID, .a = p, .b = IR_NONE, .c = IR_NONE, .imm = span});
+        } else if (ty == IR_V128) {
+            if (rn(2)) ir_put(b, 128, ir_load(b, ty, p, flags));
+            else ir_store(b, p, ir_get(b, ty, 128), flags);
+        } else if (rn(5) < 3) {
+            IrValue v = ir_load(b, ty, p, flags);
+            if (ty != IR_I64) v = ir_conv(b, IR_ZEXT, IR_I64, v);
+            ir_put(b, DATA + 8 * rn(4), rn(2) ? v : ir_bin(b, IR_ADD, v, data));
+        } else {
+            ir_store(b, p, ty == IR_I64 ? data : ir_conv(b, IR_TRUNC, ty, data), flags);
+        }
+        ir_begin_insn(b, pc + 4 * k + 2);
+        if (rn(3) == 0) {
+            uint32_t slot = POINTERS + 8 * rn(5);
+            IrValue v = ir_bin(b, rn(3) ? IR_ADD : IR_SUB, ir_get(b, IR_I64, slot), ir_const(b, IR_I64, UINT64_C(1) << rn(rn(4) ? 5 : 13)));
+            if (rn(4) == 0) v = ir_select(b, ir_cmp(b, IR_LTU, data, ir_const(b, IR_I64, rnd())), v, ir_get(b, IR_I64, slot));
+            if (rn(10) == 0) v = ir_conv(b, IR_ZEXT, IR_I64, ir_conv(b, IR_TRUNC, IR_I32, v));
+            if (rn(24)) ir_put(b, slot, v);
+            else ir_put(b, slot + 2 * rn(4), ir_conv(b, IR_TRUNC, IR_I16, v)); // a part of it
+            if (rn(24) == 0) { // the part above its lowest 16 bits, on by one: the address moves, though no whole register is written
+                IrValue high = ir_bin(b, IR_SHR, ir_get(b, IR_I64, slot), ir_const(b, IR_I64, 16));
+                ir_put(b, slot + 2, ir_conv(b, IR_TRUNC, IR_I16, ir_bin(b, IR_ADD, high, ir_const(b, IR_I64, 1))));
+            }
+        }
+        if (rn(30) == 0) ir_put(b, DATA, ir_call(b, rn(4) ? &mix_helper : rn(2) ? &bump_helper : &scratch_helper, IR_I64, data, data, data));
+        if (rn(8) == 0) {
+            IrValue left = ir_bin(b, IR_AND, ir_get(b, IR_I64, ROUNDS), ir_const(b, IR_I64, 127));
+            ir_exit_if(b, ir_cmp(b, IR_EQ, left, ir_const(b, IR_I64, 3)), IR_TRAP_NONE, rn(2) ? OUTSIDE : 0x1000 + 0x20 * rn(n));
+        }
+    }
+    ir_begin_insn(b, pc + 0x18);
+    if (shape == LOOP_DOUBLED) {
+        IrValue now = ir_cmp(b, IR_EQ, ir_get(b, IR_I64, ROUNDS), ir_const(b, IR_I64, 30));
+        now = ir_select(b, now, ir_const(b, IR_I64, 1), ir_const(b, IR_I64, 0));
+        ir_put(b, STEPS, ir_bin(b, IR_ADD, ir_get(b, IR_I64, STEPS), now));
+    }
+    if (i == last) {
+        IrValue left = ir_bin(b, IR_SUB, ir_get(b, IR_I64, ROUNDS), ir_const(b, IR_I64, 1));
+        ir_put(b, ROUNDS, left);
+        if (rn(2)) ir_put(b, POINTERS, ir_bin(b, IR_ADD, ir_get(b, IR_I64, POINTERS), ir_const(b, IR_I64, rn(3) ? 4 : (uint64_t)-4)));
+        ir_term_branch(b, ir_cmp(b, IR_NE, left, ir_const(b, IR_I64, 0)), 0x1000 + 0x20 * head, next);
+    } else if (i >= head && i < last) {
+        IrValue odd = ir_bin(b, IR_AND, ir_get(b, IR_I64, DATA), ir_const(b, IR_I64, 1));
+        ir_term_branch(b, ir_cmp(b, IR_EQ, odd, ir_const(b, IR_I64, 0)), next, 0x1000 + 0x20 * (i + 1 + rn(last - i)));
+    } else if (i + 1 == n) {
+        IrValue left = ir_bin(b, IR_SUB, ir_get(b, IR_I64, OUTER), ir_const(b, IR_I64, 1));
+        ir_put(b, OUTER, left), ir_put(b, ROUNDS, ir_const(b, IR_I64, 1 + rn(60)));
+        ir_term_branch(b, ir_cmp(b, IR_NE, left, ir_const(b, IR_I64, 0)), 0x1000, OUTSIDE);
+    } else {
+        ir_term_jump(b, next);
+    }
+}
+
+// What ir_loop_plan finds in loops of one block, by hand: `make` makes the block's body.
+static IrValue sum_of(IrBlock *b, IrValue x, uint64_t y) { return ir_bin(b, IR_ADD, x, ir_const(b, IR_I64, y)); }
+static void step(IrBlock *b, uint32_t slot, uint64_t by) { ir_put(b, slot, sum_of(b, ir_get(b, IR_I64, slot), by)); }
+static int check_loop_plans(IrBlock *b) {
+    enum { COPY, DOWN, INDEXED, TABLE, STANDS, CHASES, NARROW, WRITES, SCRATCHES, HELPS, SWAPS, FAR_STEP, CASES };
+    static const struct { uint8_t streams; int32_t back, ahead; uint32_t bytes; } want[CASES] = {
+        [COPY] = {2, 0, 8, 8}, [DOWN] = {1, -4, 0, 12}, [INDEXED] = {1, 0, 32, 1}, [TABLE] = {2, 0, 0, 1028},
+        [HELPS] = {1, 0, 1, 1}, // the rest: no plan
+    };
+    for (int c = 0; c < CASES; ++c) {
+        ir_block_reset(b, 0x1000);
+        ir_begin_insn(b, 0x1000);
+        IrValue p = ir_get(b, IR_I64, 8), q = ir_get(b, IR_I64, 16);
+        switch (c) {
+        case COPY: ir_store(b, q, ir_load(b, IR_I64, p, 0), 0), step(b, 8, 8), step(b, 16, 8); break;
+        case DOWN: ir_load(b, IR_I32, sum_of(b, p, (uint64_t)-8), 0), ir_load(b, IR_I32, p, 0), step(b, 8, (uint64_t)-4); break;
+        case INDEXED: ir_load(b, IR_I8, ir_bin(b, IR_ADD, p, ir_bin(b, IR_SHL, q, ir_const(b, IR_I64, 3))), 0), step(b, 16, 4); break;
+        case TABLE: {
+            IrValue index = ir_conv(b, IR_ZEXT, IR_I64, ir_load(b, IR_I8, q, 0));
+            ir_load(b, IR_I32, sum_of(b, ir_bin(b, IR_ADD, p, ir_bin(b, IR_SHL, index, ir_const(b, IR_I64, 2))), 4), 0);
+            ir_load(b, IR_I32, p, 0), step(b, 16, 1);
+            break;
+        }
+        case STANDS: ir_load(b, IR_I32, p, 0); break;
+        case CHASES: ir_put(b, 8, ir_load(b, IR_I64, p, 0)), step(b, 16, 1); break;
+        case NARROW: ir_load(b, IR_I32, p, 0), ir_put(b, 8, ir_conv(b, IR_ZEXT, IR_I64, ir_conv(b, IR_TRUNC, IR_I32, sum_of(b, p, 4)))); break;
+        case WRITES: case SCRATCHES: case HELPS:
+            ir_load(b, IR_I8, p, 0), step(b, 8, 1);
+            ir_put(b, 56, ir_call(b, c == WRITES ? &bump_helper : c == HELPS ? &mix_helper : &scratch_helper, IR_I64, p, p, p));
+            break;
+        case SWAPS: ir_load(b, IR_I8, p, 0), ir_put(b, 8, sum_of(b, q, 1)), ir_put(b, 16, p); break;
+        default: ir_load(b, IR_I8, p, 0), step(b, 8, 1 << 17); break;
+        }
+        ir_term_branch(b, ir_cmp(b, IR_NE, ir_get(b, IR_I64, 48), ir_const(b, IR_I64, 0)), 0x1000, OUTSIDE);
+        const IrBlock *list[] = {b};
+        uint32_t order[] = {0};
+        IrRegionPlan plan;
+        if (ir_region_plan(&plan, list, order, 1)) return 1;
+        IrLoop loop = {0};
+        int planned = plan.count == 1 && ir_loop_plan(list, order, 1, &plan.regions[0], 0, &loop, NULL);
+        const IrStream *t = &loop.stream[c == TABLE ? 1 : 0];
+        int same = !want[c].streams ? !planned && !plan.count
+                                    : planned && loop.least == 1 && loop.count == want[c].streams && t->back == want[c].back &&
+                                          t->ahead == want[c].ahead && t->bytes == want[c].bytes;
+        ir_region_plan_destroy(&plan);
+        if (same) continue;
+        fprintf(stderr, "loop plan %d: %d, %u streams, back %d ahead %d bytes %u\n", c, planned, loop.count, t->back, t->ahead, t->bytes);
+        ir_print(b, stderr);
+        return 1;
+    }
+    return 0;
+}
+
+static int run_loop_cases(unsigned count) {
+    guest = &small_guest;
+    spread_start();
+    IrBlock orig[MAX_BLOCKS], opt[MAX_BLOCKS];
+    const IrBlock *orig_list[MAX_BLOCKS], *opt_list[MAX_BLOCKS];
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) {
+        ir_block_init(&orig[i], &small_guest), orig_list[i] = &orig[i];
+        ir_block_init(&opt[i], &small_guest), opt_list[i] = &opt[i];
+    }
+    IrInterp interp;
+    ir_interp_init(&interp);
+    if (check_loop_plans(opt)) return 1;
+    for (unsigned c = 0; c < count; ++c) {
+        LoopShape shape = rn(12) ? LOOP_ANY : (LoopShape)rn(LOOP_SHAPES);
+        unsigned loops = shape == LOOP_ANY ? 1 + rn(5) : 1, outer = rn(4) == 0, n = loops + 2 * outer;
+        uint64_t saved_rng = rng;
+        for (unsigned i = 0; i < n; ++i) loop_block(&orig[i], n, i, outer, outer + loops - 1, shape);
+        rng = saved_rng;
+        for (unsigned i = 0; i < n; ++i) loop_block(&opt[i], n, i, outer, outer + loops - 1, shape);
+        char why[200];
+        for (unsigned i = 0; i < n; ++i)
+            if (ir_check(&orig[i], why, sizeof why)) {
+                fprintf(stderr, "loop block malformed: %s\n", why);
+                ir_print(&orig[i], stderr);
+                return 1;
+            }
+        if (rn(2))
+            for (unsigned i = 0; i < n; ++i) ir_optimize(&opt[i]);
+        if (check_regions(opt_list, n)) return 1;
+        unsigned char state[STATE];
+        for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
+        for (unsigned i = 0; i < 5; ++i) {
+            uint64_t v = i < 3 ? spread_pointer() : rn(3) ? rn(200) : rn(3) ? rn(5000) : -(uint64_t)rn(600);
+            if (shape != LOOP_ANY) v = i < 3 ? 0x82000 + rn(256) : shape == LOOP_MASKED ? 0x2f000 : 0;
+            memcpy(state + POINTERS + 8 * i, &v, 8);
+        }
+        uint64_t rounds = 1 + rn(400), entries = 1 + rn(20);
+        memcpy(state + ROUNDS, &rounds, 8), memcpy(state + OUTER, &entries, 8);
+        // A band known to the context, or found by the import alone.
+        IrWasmBand *band = &context->bands[spread_band >> IR_WASM_BAND_SHIFT & 7];
+        *band = rn(2) ? (IrWasmBand){.base = spread_band, .load = (uint32_t)(uintptr_t)band_b.load, .store = (uint32_t)(uintptr_t)band_b.store}
+                      : (IrWasmBand){0};
+        uint32_t flags = (rn(2) ? IR_WASM_F_LOOP_CHECK : 0) | (rn(4) ? 0 : IR_WASM_F_PIC) |
+                         (rn(3) ? 0 : IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE);
+        reentries = rn(4);
+        // Now and then each fuel, so that it runs out everywhere.
+        for (int fuel = c % 64 ? (int)(1 + rn(3000)) : 1; fuel; fuel = c % 64 || fuel == 64 ? 0 : fuel + 1)
+            if (compare_at(orig_list, opt_list, n, state, STATE, STATE, &interp, 0, fuel, flags, NULL)) {
+                fprintf(stderr, "loop case %u\n", c);
+                return 1;
+            }
+    }
+    const uint32_t *counted = context->loop_count;
+    printf("  loops that look at no address: entered %u times, %u by an extent, %u at the end of the memory, %u not for want of it\n",
+           counted[IR_WASM_LOOP_ENTERED], counted[IR_WASM_LOOP_EXTENT], counted[IR_WASM_LOOP_SPENT], counted[IR_WASM_LOOP_REFUSED]);
+    for (int i = 0; count >= 1000 && i < 4; ++i)
+        if (!counted[i]) {
+            fprintf(stderr, "none of one kind: the cases do not test it\n");
+            return 1;
+        }
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&orig[i]), ir_block_destroy(&opt[i]);
+    ir_interp_destroy(&interp);
+    return 0;
+}
+
 // ---- Flags between blocks (arch/ir/ir_flags.h) ---------------------------------------------------
 // Blocks that set every flag as an instruction set's arithmetic does, with what may leave early on
 // either side of it: a load or a trap before the next block sets them, a side exit, a block that
@@ -2172,9 +2517,9 @@ static int run_x86_cases(unsigned count, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "flags") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
+    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "loops") && strcmp(argv[1], "flags") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
         (!strcmp(argv[1], "x86") && argc < 5)) {
-        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|flags|vex SEED COUNT | x86 SEED COUNT FILE\n");
+        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|loops|flags|vex SEED COUNT | x86 SEED COUNT FILE\n");
         return 2;
     }
     rng = strtoull(argv[2], NULL, 0) * 0x9e3779b97f4a7c15u + 1;
@@ -2189,6 +2534,7 @@ int main(int argc, char **argv) {
     paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
+               : !strcmp(argv[1], "loops") ? run_loop_cases(count)
                : !strcmp(argv[1], "flags") ? run_flags_cases(count)
                : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL)
                                          : run_x86_cases(count, argv[4]);

@@ -309,6 +309,10 @@ mkdir -p "$out/written"
 # What a system call, or the program through another pointer, writes into memory a fork shares is what
 # is read next (tests/linux/fork_copy_out.c; core/mm/guest_paged.h, GuestPaged.moves).
 "$zig" cc -target x86_64-linux-musl -O2 -static "$repo/tests/linux/fork_copy_out.c" -o "$out/written/fork_copy_out"
+# Loops whose addresses are proved once and not checked round by round (tests/linux/loop_memory.c;
+# refactor/61-regions.md, section 10.7): what they read and write, and what stops them, is Linux's.
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
+    -o "$out/written/loop_memory"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 # Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
@@ -400,6 +404,7 @@ written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
 written_native "$out/want-fork-write" "$out/written/fork_after_write"
 written_native "$out/want-fork-copy-out" "$out/written/fork_copy_out"
+written_native "$out/want-loops" "$out/written/loop_memory"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -417,9 +422,14 @@ written_others() { # the rest, in this $mode
     written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks
     written_check 'what the parent writes after a fork' "$out/want-fork-write" /fork_after_write
     written_check 'what the kernel writes after a fork' "$out/want-fork-copy-out" /fork_copy_out
+    written_check 'loops over memory' "$out/want-loops" /loop_memory
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others
+# Again with each address a loop does not check checked all the same: a proof that is wrong is a trap.
+if [ -e "$out/want-loops.ran" ]; then
+    check 'loops over memory, each proof checked' 0 "$out/want-loops" /dev/null -- run --debug aot=check-loops written /loop_memory
+fi
 if ls "$out/aot/written."* >/dev/null 2>&1; then
     build_image written "$out/written"
 fi

@@ -126,6 +126,33 @@ static int copy_bits(const GuestPaged *paged, uint64_t chunk) {
     return (paged->pages[chunk * (CHUNK / PAGE)] & GUEST_WINDOW_PAGE_COPY) != 0;
 }
 
+// An extent (guest_window_paged_extent) of each page of the window, asked for each kind of access: all of it
+// may be accessed so at the host address it says, and the page beyond each end that is within reach
+// may not, or is somewhere else.
+static void check_extents(const GuestWindow *w, uint32_t reach) {
+    unsigned kinds[] = {GUEST_WINDOW_PAGE_READ, GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE};
+    for (uint64_t at = 100; at < SPACE; at += PAGE)
+        for (int k = 0; k < 2; ++k) {
+            GuestWindowExtent e = {0};
+            uint64_t page = at & ~(uint64_t)(PAGE - 1);
+            uintptr_t host = guest_window_paged_page(w, page >> GUEST_WINDOW_PAGE_SHIFT, kinds[k]);
+            int apart = w->pages[page >> GUEST_WINDOW_PAGE_SHIFT] & GUEST_WINDOW_PAGE_APART;
+            CHECK_EQ(host, apart ? 0 : guest_window_paged_access(w, page, PAGE, kinds[k]));
+            CHECK_EQ(guest_window_paged_extent(w, at, 8, kinds[k], reach, &e), host != 0);
+            if (!host) continue;
+            CHECK(e.low <= page && e.low + e.bytes >= page + PAGE && e.low + e.bytes <= SPACE);
+            for (uint64_t p = e.low; p < e.low + e.bytes; p += PAGE)
+                CHECK_EQ(guest_window_paged_access(w, p, PAGE, kinds[k]), e.host + (uintptr_t)(p - e.low));
+            uint64_t end = e.low + e.bytes;
+            if (end < SPACE && end - at < reach)
+                CHECK(guest_window_paged_page(w, end >> GUEST_WINDOW_PAGE_SHIFT, kinds[k]) != e.host + (uintptr_t)e.bytes);
+            if (e.low && at - e.low < reach)
+                CHECK(guest_window_paged_page(w, (e.low >> GUEST_WINDOW_PAGE_SHIFT) - 1, kinds[k]) != e.host - PAGE);
+            // As much as is asked for has to be in it.
+            if (end - at < 1u << 20) CHECK_EQ(guest_window_paged_extent(w, at, (uint32_t)(end - at) + (end - at >= reach ? PAGE * 64 : 1), kinds[k], reach, &e), 0);
+        }
+}
+
 int main(void) {
     pool = aligned_alloc(CHUNK, (size_t)POOL * CHUNK);
     zero = aligned_alloc(CHUNK, CHUNK);
@@ -288,6 +315,7 @@ int main(void) {
     limit = POOL;
 
     // Everything gone: every chunk back, the tables zero again.
+    check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
     CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
@@ -332,6 +360,7 @@ int main(void) {
     const GuestWindow *bw = &b.paged.view;
     CHECK_EQ(guest_window_paged_host(bw, 8 * CHUNK + PAGE + 1), three + PAGE + 1);
     CHECK_EQ(guest_window_paged_access(bw, 8 * CHUNK + 2 * PAGE - 4, 8, RW), 0); // across two pages apart
+    check_extents(bw, CHUNK);
     CHECK_EQ(guest_window_paged_access(bw, 8 * CHUNK + 2 * PAGE, 8, RW), three + 2 * PAGE);
     CHECK_EQ(guest_window_piece(bw, 8 * CHUNK + PAGE, 3 * PAGE), 3 * PAGE); // together on the host
     CHECK_EQ(guest_window_piece(bw, 8 * CHUNK + PAGE - 8, 3 * PAGE), 8);
@@ -368,6 +397,7 @@ int main(void) {
     CHECK(all_zero(c.tables, guest_paged_table_bytes(SHIFT, SPACE)));
     guest_paged_destroy(&c.paged);
     free(c.tables);
+    check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);
     CHECK(holders[number(three)] > 0); // the pages apart of b hold it
     guest_paged_clear(&b.paged);
@@ -398,6 +428,7 @@ int main(void) {
     guest_paged_unmap(paged, 8 * CHUNK, 2 * CHUNK);
     CHECK_EQ(guest_copy_in(&a.memory, 13 * CHUNK + PAGE - 150, in, sizeof in), 0);
     CHECK(!memcmp(in, out, sizeof in));
+    check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
 
@@ -429,6 +460,7 @@ int main(void) {
     given = gives;
     guest_paged_clear(&b.paged);
     CHECK_EQ(gives, given);
+    check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
     CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
@@ -469,6 +501,7 @@ int main(void) {
     CHECK_EQ(((unsigned char *)b.paged.slot[4])[64], pat[0]);
     CHECK_EQ(((unsigned char *)paged->slot[2])[64], mod);
     guest_paged_clear(&b.paged);
+    check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
     guest_paged_destroy(&b.paged);
