@@ -313,6 +313,57 @@ def ensure_pkd_and_clear_lsd(
                 f"printf \"nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n\" > {REMOTE_ROOTFS_REL}/private/etc/resolv.conf; fi'"
             ),
         )
+        # Strip unserved Accessibility MachServices from /vmia-ui-daemons/com.apple.backboardd.plist
+        # when BackBoard.axbundle is absent, preventing 20 x 1s AXBackBoardServer RPC timeouts.
+        bb_path = f"{REMOTE_ROOTFS_REL}/vmia-ui-daemons/com.apple.backboardd.plist"
+        bb_check = run_adb(
+            adb,
+            serial,
+            "shell",
+            (
+                f"run-as {PACKAGE_NAME} sh -c '"
+                f"if [ -f {bb_path} ] && [ ! -f {REMOTE_ROOTFS_REL}/System/Library/AccessibilityBundles/BackBoard.axbundle/BackBoard ]; then "
+                f"cat {bb_path}; fi'"
+            ),
+            check=False,
+            capture=True,
+        )
+        if bb_check.returncode == 0 and bb_check.stdout:
+            import plistlib
+
+            try:
+                bb_dict = plistlib.loads(bb_check.stdout.encode("utf-8"))
+                ms = bb_dict.get("MachServices")
+                changed = False
+                if isinstance(ms, dict):
+                    for k in (
+                        "com.apple.accessibility.AXBackBoardServer",
+                        "com.apple.accessibility.gax.backboard",
+                        "com.apple.iphone.axserver-systemwide",
+                    ):
+                        if k in ms:
+                            ms.pop(k, None)
+                            changed = True
+                if changed:
+                    print("  Stripping unserved AXBackBoardServer MachServices from /vmia-ui-daemons/com.apple.backboardd.plist...")
+                    with tempfile.NamedTemporaryFile(suffix=".plist", delete=False) as tf_out:
+                        plistlib.dump(bb_dict, tf_out, fmt=plistlib.FMT_XML)
+                        tmp_plist = tf_out.name
+                    try:
+                        run_adb(adb, serial, "push", tmp_plist, "/data/local/tmp/vmia_bb.plist")
+                        run_adb(
+                            adb,
+                            serial,
+                            "shell",
+                            f"run-as {PACKAGE_NAME} cp /data/local/tmp/vmia_bb.plist {bb_path} && rm -f /data/local/tmp/vmia_bb.plist",
+                        )
+                    finally:
+                        try:
+                            os.unlink(tmp_plist)
+                        except OSError:
+                            pass
+            except Exception as exc:
+                print(f"  [WARN] Could not sanitize {bb_path}: {exc}")
     if clear_lsd:
         print("  Clearing stale LaunchServices (.csstore) and IconsCache so lsd re-indexes extensions...")
         if not dry_run:

@@ -332,6 +332,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             } catch (Exception ignored) {}
         }
+        // When BackBoard.axbundle is omitted (--slim rootfs), backboardd never checks in its
+        // Accessibility MachServices, leaving launchd_sim holding zombie ports that stall
+        // SpringBoard/Preferences for 20 x 1,000ms timeouts. Strip those unserved keys cleanly.
+        File bbPlist = new File(rootfs, "vmia-ui-daemons/com.apple.backboardd.plist");
+        File bbAxBundle = new File(rootfs, "System/Library/AccessibilityBundles/BackBoard.axbundle/BackBoard");
+        if (bbPlist.exists() && !bbAxBundle.exists()) {
+            try {
+                byte[] raw = java.nio.file.Files.readAllBytes(bbPlist.toPath());
+                String xml = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+                if (xml.startsWith("<?xml") && xml.contains("com.apple.accessibility.AXBackBoardServer")) {
+                    String cleaned = xml
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.accessibility\\.AXBackBoardServer</key>\\s*<true\\s*/>", "")
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.accessibility\\.gax\\.backboard</key>\\s*<true\\s*/>", "")
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.iphone\\.axserver-systemwide</key>\\s*<true\\s*/>", "");
+                    if (!cleaned.equals(xml)) {
+                        java.nio.file.Files.write(bbPlist.toPath(), cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
         File snapFile = new File(baseDir, "ios_home.snap");
         boolean useRestore = snapFile.exists() && snapFile.length() > 0;
         File displayRgba = new File(vmiaHome, "display.rgba");
