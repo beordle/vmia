@@ -779,9 +779,24 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
                 if (m->tg_global_ssas[k] == base_sid) {
                     uint32_t esz = 4u;
                     uint32_t etidx = m->tg_global_elem_tys[k];
-                    if (etidx < m->type_count && m->types[etidx].kind == AIR_TY_VEC) {
-                        uint32_t vc = m->types[etidx].count;
-                        if (vc >= 2u && vc <= 4u) esz = vc * 4u;
+                    if (etidx < m->type_count) {
+                        const AirType *et = &m->types[etidx];
+                        if (et->kind == AIR_TY_HALF) {
+                            esz = 2u;
+                        } else if (et->kind == AIR_TY_INT) {
+                            esz = (et->bits <= 8u) ? 1u : ((et->bits <= 16u) ? 2u : ((et->bits >= 64u) ? 8u : 4u));
+                        } else if (et->kind == AIR_TY_VEC) {
+                            uint32_t vc = et->count;
+                            uint32_t eb = 4u;
+                            if (et->elem_type < m->type_count) {
+                                const AirType *ee = &m->types[et->elem_type];
+                                if (ee->kind == AIR_TY_HALF) eb = 2u;
+                                else if (ee->kind == AIR_TY_INT && ee->bits <= 8u) eb = 1u;
+                                else if (ee->kind == AIR_TY_INT && ee->bits <= 16u) eb = 2u;
+                            }
+                            if (vc == 3u) vc = 4u;
+                            if (vc >= 2u && vc <= 4u) esz = vc * eb;
+                        }
                     }
                     c->is_tg_gep = 1u;
                     c->tg_idx = (uint8_t)k;
