@@ -10,7 +10,8 @@ debugger on the runner. The processes are STOPPED for the stacks and left so: th
 
 The stack is a scan, not an unwind: the words above the stack pointer that point just after a call
 instruction in a mapped file, named from the file's symbol table. A frame that has returned may be
-among them; the first few are what counts. Linux only (elsewhere it says so).
+among them; the first few are what counts. On AArch64 the caller of a function that calls nothing (libc's
+syscall()) is in a register /proc does not show, and is missing. Linux only (elsewhere it says so).
 """
 
 import bisect
@@ -198,6 +199,15 @@ def _call(line, memory):
     return f'{name}({", ".join(f"{argument:#x}" for argument in arguments[:4])})'
 
 
+def _same_call(before, stopped):
+    """Whether a thread that slept in the call `before` was in it until the stop, which made its line
+    `stopped`, of no call: its stack is the same, and its place too, or the call's instruction again,
+    where the kernel puts a thread that is to restart the call."""
+    if stopped[:1] != ['-1'] or len(stopped) < 3 or len(before) < 9 or not before[0].isdigit():
+        return False
+    return before[-2] == stopped[-2] and int(before[-1], 16) - int(stopped[-1], 16) in (0, 4)
+
+
 def _sample(pids):
     return {(pid, thread): _stat(f'/proc/{pid}/task/{thread}/stat') for pid in pids for thread in _threads(pid)}
 
@@ -233,6 +243,8 @@ def report(pids):
     pressure = _read('/proc/pressure/cpu').splitlines()
     if pressure:
         lines.append(f'state: CPU pressure {pressure[0]}')
+    # AArch64 forgets the call a thread sleeps in as the stop interrupts it: asked before, too.
+    asleep = {(pid, thread): _read(f'/proc/{pid}/task/{thread}/syscall').strip() for pid, thread in second}
     _stop(pids)
     shown = pids if len(pids) <= MAX_PROCESSES else pids[:MAX_PROCESSES // 2] + pids[-MAX_PROCESSES // 2:]
     if len(shown) < len(pids):
@@ -256,6 +268,8 @@ def report(pids):
             # Read once every thread is stopped: a futex's word and its waiter's are of one moment.
             line = _read(f'/proc/{pid}/task/{key[1]}/syscall').strip()
             stopped = line.split()
+            if _same_call(asleep[key].split(), stopped):
+                line = asleep[key]
             lines.append(f'  thread {key[1]} {name}: {state}, CPU {total / ticks:.2f} s (+{(total - before) / ticks:.2f}); '
                          f'{_call(line, memory)}')
             if len(stopped) >= 3 and re.fullmatch('0x[0-9a-f]+', stopped[-2]):

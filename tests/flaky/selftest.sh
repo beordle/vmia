@@ -181,7 +181,7 @@ for word, says in (('stuck', 'none ran: it is stuck'), ('spins', 'some ran: it i
     state = fields['state']
     print(state)
     assert fields['timed_out'] and says in state, word
-    assert re.search(r'futex wait on 0x[0-9a-f]+ for a change from 0x7: it is 0x7, no timeout\n    at .*waits_here\+', state)
+    assert re.search(r'futex wait on 0x[0-9a-f]+ for a change from 0x7: it is 0x7, no timeout\n    at .*waiter\+', state)
     assert word != 'spins' or re.search(r'in no system call\n    at spins_here\+', state)
 assert not backends.execute(backends.Launch(['/bin/true'], {}, None), '/', 30)['state']
 EOF
