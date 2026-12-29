@@ -61,12 +61,14 @@ typedef struct {
     // [at, at + size), whole pages of a chunk one window holds alone, is zero from now on.
     void (*clear)(void *context, uintptr_t at, size_t size);
     // [at, at + size), whole pages of a chunk one window holds alone, may hold other than zeroes from
-    // now on: the guest may write them, or the window wrote them.
+    // now on: the guest may write them, or the window wrote them (`size` 0: it is about to). After it no other window comes to
+    // hold the chunk through `dedup_ro`: whether it is the window's alone is asked again then.
     void (*dirty)(void *context, uintptr_t at, size_t size);
     void *context;
     // Optional: deduplicate a private read-only chunk against an identical read-only chunk held by
     // another window. Returns a held peer chunk (refcount already incremented; caller drops `chunk`
-    // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers).
+    // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers). The
+    // peer's window does not hear of it: its pages' COPY bits may be missing while `shared` is true.
     uintptr_t (*dedup_ro)(void *context, uintptr_t chunk);
 } GuestPagedHost;
 

@@ -81,8 +81,6 @@ static void settle(GuestPaged *window, uint64_t chunk) {
         window->slot[chunk] = slot = any ? window->host->zero : 0;
     }
     int copy = slot && (slot == window->host->zero || (!(held & SHARED) && shared(window, slot)));
-    for (uint64_t i = 0; i < count; ++i)
-        if (page[i]) page[i] = (uint8_t)((page[i] & KEEP) | (copy && !(page[i] & APART) ? GUEST_WINDOW_PAGE_COPY : 0));
     for (uint64_t i = 0; slot && !copy && i < count; ++i) { // runs of writable pages in the slot
         if ((page[i] & (GUEST_WINDOW_PAGE_WRITE | APART)) != GUEST_WINDOW_PAGE_WRITE) continue;
         uint64_t run = i + 1;
@@ -90,6 +88,10 @@ static void settle(GuestPaged *window, uint64_t chunk) {
         window->host->dirty(window->host->context, slot + (uintptr_t)(i * PAGE), (size_t)((run - i) * PAGE));
         i = run;
     }
+    // Another window may have come to hold it (dedup_ro) until the host heard that it is written.
+    if (slot && !copy && !(held & SHARED)) copy = shared(window, slot);
+    for (uint64_t i = 0; i < count; ++i)
+        if (page[i]) page[i] = (uint8_t)((page[i] & KEEP) | (copy && !(page[i] & APART) ? GUEST_WINDOW_PAGE_COPY : 0));
     for (uint64_t i = 0; (any & APART) && i < count; ++i) // writable pages apart: shared memory, written in place
         if ((page[i] & (GUEST_WINDOW_PAGE_WRITE | APART)) == (GUEST_WINDOW_PAGE_WRITE | APART))
             window->host->dirty(window->host->context, guest_paged_apart_bytes(window, chunk * count + i), PAGE);
@@ -102,8 +104,9 @@ static void settle(GuestPaged *window, uint64_t chunk) {
 static int own(GuestPaged *window, uint64_t chunk) {
     uintptr_t slot = window->slot[chunk];
     if (!shared(window, slot)) { // the last one to hold it: the window's again, as it is
+        window->host->dirty(window->host->context, slot, 0); // it is to be written
         settle(window, chunk);
-        return 0;
+        if (!shared(window, slot)) return 0;
     }
     uintptr_t copy = window->host->copy(window->host->context, slot);
     if (!copy) return -LINUX_ENOMEM;
@@ -115,13 +118,13 @@ static int own(GuestPaged *window, uint64_t chunk) {
 
 // Whether chunk `chunk` is to be made the window's own before it is written: its pages say it is not
 // (GUEST_WINDOW_PAGE_COPY), which holds also once the others that held it let go of it, until it is
-// settled again (own).
+// settled again (own); or another window came to hold it since it was settled (dedup_ro).
 static int needs_own(const GuestPaged *window, uint64_t chunk) {
     if (!window->slot[chunk] || window->store[chunk]) return 0;
     uint64_t per = pages_per_chunk(window);
     unsigned bits = 0;
     for (uint64_t page = chunk * per; page < (chunk + 1) * per; ++page) bits |= window->pages[page];
-    return (bits & GUEST_WINDOW_PAGE_COPY) != 0;
+    return (bits & GUEST_WINDOW_PAGE_COPY) || (!(bits & SHARED) && shared(window, window->slot[chunk]));
 }
 
 uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {

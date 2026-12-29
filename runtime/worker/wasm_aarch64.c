@@ -278,7 +278,7 @@ static const WasmAotLiftOps a64_lift_ops = {
 // without exiting the Wasm module; x0 is at offset 0 so wasm.c reloads it in-place.
 static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     if (!t || wasm_host_kicked(&t->host) || t->task.exiting) return 0;
-    if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen) return 0;
+    if (wasm_places_version(&t->process->generation) != t->aot_ctx_gen) return 0;
     uint64_t nr = t->s.x[8];
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
     // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
@@ -358,7 +358,7 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
 
 static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *exit_out) {
     WasmA64Process *self = t->process;
-    uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+    uint64_t gen = wasm_places_version(&self->generation);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
         uint32_t pg = (uint32_t)((gen + 1u) ^ (self->serial << 16));
         wasm_aot_ctx_prepare(&t->aot_ctx, &self->space, pg ? pg : 1u);
@@ -607,9 +607,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 abort();
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-            if (t->interp.tlb_gen != gen) {
+            uint64_t places = wasm_places_version(&self->generation);
+            if (t->interp.tlb_gen != places) {
                 ir_interp_invalidate(&t->interp);
-                t->interp.tlb_gen = gen;
+                t->interp.tlb_gen = places;
             }
             // The links lead into blocks of the cache that gave `code`: not into another worker's,
             // whose blocks that worker may have let go of since this thread ran there.

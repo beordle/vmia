@@ -2905,6 +2905,10 @@ export class Vmia {
     const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {
+      if (msg && msg.type === 'output') { // what vmia's C wrote on that worker
+        (msg.fd === 1 ? this.#output.stdout : this.#output.stderr)?.(msg.bytes);
+        return;
+      }
       if (msg && msg.type === 'aot_ack') {
         const key = msg.batchId !== undefined ? `b:${msg.batchId}` : msg.number;
         const entry = this.#workerAotAcks.get(key);

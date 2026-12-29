@@ -432,6 +432,13 @@ void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
+// What a thread's cached guest addresses (the translated code's table, the interpreter's) were made
+// at: the changes of its process's mappings, and the read-only chunks exchanged for equal ones
+// (dedup_ro). Both only grow, so their sum tells every change; one of each may come at once.
+static inline uint64_t wasm_places_version(const _Atomic uint64_t *generation) {
+    return atomic_load_explicit(generation, memory_order_acquire) + wasm_memory_dedup_gen();
+}
+
 // Where the first and the last byte of a guest range are on the host. A chunk's first write may move it
 // (core/mm/guest_paged.h): who writes for the guest compares this before and after, and advances the
 // process's generation where it changed, so that its threads drop what they keep of where pages are.

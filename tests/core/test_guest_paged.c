@@ -91,9 +91,13 @@ static void clear(void *context, uintptr_t at, size_t size) {
     memset((void *)at, 0, size);
 }
 
+static uintptr_t held_before_dirty; // a chunk another window comes to hold just before the host hears of a write
+
 static void dirty(void *context, uintptr_t at, size_t size) {
-    (void)context, (void)size;
-    ro_evict(at & ~(uintptr_t)(CHUNK - 1));
+    (void)size;
+    uintptr_t chunk = at & ~(uintptr_t)(CHUNK - 1);
+    if (chunk == held_before_dirty) hold(context, chunk), held_before_dirty = 0;
+    ro_evict(chunk);
 }
 
 static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL, NULL};
@@ -461,6 +465,29 @@ int main(void) {
     CHECK_EQ(b.paged.slot[4], first_chunk);
     CHECK_EQ(((unsigned char *)b.paged.slot[4])[64], pat[0]);
     CHECK_EQ(((unsigned char *)paged->slot[2])[64], mod);
+    // The other way round: a comes to hold b's chunk, which b does not hear of. A page of it that b
+    // clears is b's alone.
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 64, pat, 1), 0);
+    guest_paged_protect(&b.paged, 4 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
+    guest_paged_protect(paged, 2 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
+    CHECK_EQ(paged->slot[2], b.paged.slot[4]);
+    CHECK_EQ(guest_paged_zero(&b.paged, 4 * CHUNK, PAGE), 0);
+    CHECK(paged->slot[2] != b.paged.slot[4]);
+    CHECK_EQ(((unsigned char *)b.paged.slot[4])[64], 0);
+    CHECK_EQ(((unsigned char *)paged->slot[2])[64], pat[0]);
+    // On another thread, between b's question whether its chunk is its alone and the news that b
+    // writes it: b writes a copy.
+    uintptr_t raced = b.paged.slot[4];
+    held_before_dirty = raced;
+    guest_paged_protect(&b.paged, 4 * CHUNK, CHUNK, RW);
+    CHECK_EQ(held_before_dirty, 0);
+    CHECK_EQ(b.paged.store[4], 0);
+    CHECK(copy_bits(&b.paged, 4));
+    CHECK_EQ(guest_paged_own(&b.paged, 4 * CHUNK, CHUNK), CHUNK);
+    CHECK(b.paged.slot[4] != raced);
+    CHECK_EQ(b.paged.store[4], b.paged.slot[4]);
+    ++takes; // the other window's hold of it
+    give(NULL, raced);
     guest_paged_clear(&b.paged);
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);

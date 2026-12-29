@@ -937,7 +937,7 @@ static _Thread_local WasmThread *aot_running_thread; // the thread whose code ru
 // In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
 // Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
 static inline uint64_t proc_ctx_gen(const WasmProcess *p) {
-    return atomic_load_explicit(&p->generation, memory_order_acquire) ^ wasm_memory_dedup_gen();
+    return wasm_places_version(&p->generation);
 }
 
 // without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
@@ -4119,9 +4119,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 abort();
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-            if (t->interp.tlb_gen != gen) {
+            uint64_t places = proc_ctx_gen(self);
+            if (t->interp.tlb_gen != places) {
                 ir_interp_invalidate(&t->interp);
-                t->interp.tlb_gen = gen;
+                t->interp.tlb_gen = places;
             }
             // The links lead into blocks of the cache that gave `code` (not another worker's), made
             // for this process, ISA and mode, as the AOT images were (aot.generation).
@@ -4185,7 +4186,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             SpaceMmGuard interp_mm = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-            uint64_t cur_gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+            uint64_t cur_gen = proc_ctx_gen(self);
             if (t->interp.tlb_gen != cur_gen) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = cur_gen;
