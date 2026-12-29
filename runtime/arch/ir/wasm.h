@@ -72,7 +72,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 18,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 25,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -139,7 +139,9 @@ typedef struct IrWasmContext {
     IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
     IrWasmRun run[2][IR_WASM_RUNS]; // of reads, of writes; the run of an address at ir_wasm_run_slot
     uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
-    uint32_t cross_pad;
+    // Set by code that burnt its fuel as it waits for another thread (a loop with PAUSE, or one that
+    // only reads memory): whoever runs it lets the others run first (kernel_sched_give_up), and clears it.
+    uint32_t spun;
     uint64_t pc_delta;    // runtime region_start - compiled region_start (for IR_WASM_F_PIC modules)
     uint32_t extent_behind, extent_ahead; // the last answer's (ir_wasm_extent): bytes before and from its address on
     // Page and kind of access of a loop's addresses that had no extent, so that a loop entered over
