@@ -226,5 +226,23 @@ Khronos 的 `gl.xml` 里有每个函数的签名和部分 `len` 属性。它没�
 - **WebGPU**：转发协议不变，换一个宿主后端：GLES → WebGPU 的翻译（ANGLE 的 WebGPU 后端正在上游开发，或者我们
   自己的 GLSL → WGSL）。这样 WebGL2 和 WebGPU 用同一个 guest 驱动。之前口头说过"WebGPU 走 Venus"，不对：
   Venus 是 Vulkan 序列化，WebGPU 吃不了，Venus 只对原生宿主有意义。
-- **桌面 GL**：在 guest 驱动里加一层 GL → GLES 的翻译（gl4es 的思路），或者在原生宿主上用 virgl/Venus + Zink。
+- **桌面 GL**：在 guest 驱动里加一层 GL → GLES 的翻译（gl4es 的思路），或者在原生宿主上用 virgl/Venus + Zink。第 8 节是 Wine 的 Direct3D 实际要多大一个子集。
 - **Vulkan**：Venus，原生宿主（Linux 的 Vulkan、macOS 的 MoltenVK）。
+
+## 8. Wine 的 Direct3D 用到多少桌面 GL（只有测量，没有实现）
+
+冒险岛客户端（Direct3D 8，经 Wine 的 wined3d），从启动到第一张地图，用 Wine 自带的 `WINEDEBUG=+opengl` 逐调用记录，着色器用
+Mesa 的 `MESA_SHADER_CAPTURE_PATH`。**在原生 Linux 上、Mesa 的 llvmpipe 上录的**：wined3d 按驱动报告的能力选路径，网页里的 virgl
+报告的能力不同，那里的调用没有核对过。
+
+- 整段用到 107 个 GL 函数，`guest/gles` 已有 90 个。缺的 17 个里，每帧要用的只有 `glScissorArrayv`；其余只在启动时出现，多半是探测能力。
+- 地图里每帧 2502 次调用、375 次绘制（300 帧的平均）：`glBindBuffer` 750，`glFlushMappedBufferRange` 375，`glDrawArrays` 375，
+  `glBindTexture`、`glActiveTexture`、`glBindSampler` 各约 321，其余合计约 40。`glActiveTexture` 和 `glBindSampler` 几乎每次都设成
+  原来的值；`glBindBuffer` 在顶点缓冲和 0 之间来回。驱动记着状态的话，要送到宿主的约为 1100 条。
+- 一共链接 3 个着色器程序，画面用的是固定管线生成的 `#version 440`。改成 `#version 300 es` 要做的是：换版本行、加精度、把
+  `layout(binding = N)` 换成设 uniform。
+- WebGL2 没有、要在驱动里做的：一直映射着的 64 MiB 顶点缓冲（影子内存，写到哪里由 `glFlushMappedBufferRange` 说明）；
+  BGRA 的顶点颜色（在顶点着色器里换通道）；`GL_BGRA` 配 `4_4_4_4_REV` 和 `8_8_8_8_REV` 的纹理上传（681 张纹理里 468 张是
+  RGBA4）；`glGetTexImage`（经 FBO 读回）。
+
+**它省不掉的。** 每次 GL 调用先经过 32 位的 `opengl32.dll`，再换到 64 位的 Unix 一侧，这些都在驱动之前，换驱动不减少次数。
