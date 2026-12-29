@@ -154,6 +154,8 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave52.m"
 #include "wave53.m"
 #include "wave54.m"
+#include "wave55.m"
+#include "wave56.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -2341,6 +2343,8 @@ int main(int argc, char **argv) {
         if (!only_wave || only_wave == 52) run_wave52_tests(dev, queue, lib, out_dir, w_filter);
         if (!only_wave || only_wave == 53) run_wave53_tests(dev, queue, lib, out_dir, w_filter);
         if (!only_wave || only_wave == 54) run_wave54_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave || only_wave == 55) run_wave55_tests(dev, queue, lib, out_dir, w_filter);
+        if (!only_wave || only_wave == 56) run_wave56_tests(dev, queue, lib, out_dir, w_filter);
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }
