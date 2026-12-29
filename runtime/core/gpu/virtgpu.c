@@ -39,8 +39,10 @@ enum {
     DRM_CAP_DUMB_BUFFER = 1, DRM_CAP_PRIME = 5, DRM_CAP_TIMESTAMP_MONOTONIC = 6, DRM_PRIME_CAP_IMPORT = 1,
     DRM_PRIME_CAP_EXPORT = 2,
     PARAM_3D_FEATURES = 1, PARAM_CAPSET_QUERY_FIX = 2, PARAM_RESOURCE_BLOB = 3,
+    PARAM_HOST_VISIBLE = 4, PARAM_CROSS_DEVICE = 5,
     PARAM_CONTEXT_INIT = 6, PARAM_CAPSET_IDS = 7,
-    BLOB_MEM_GUEST = 1,
+    BLOB_MEM_GUEST = 1, BLOB_MEM_HOST3D = 2,
+    BLOB_COMMANDS_MAX = 4096, // what makes one resource
     CONTEXT_PARAM_CAPSET_ID = 1, CONTEXT_PARAM_NUM_RINGS = 2,
     BLOB_SIZE_MAX = 256u << 20,
     CONTEXT_PARAMS_MAX = 16,
@@ -61,6 +63,7 @@ enum {
 
 typedef struct {
     uint32_t id, refs; // handles of every file, and exported buffers
+    uint32_t blob_mem; // of a blob: BLOB_MEM_*
     HostGpuResource info;
     uint64_t size; // of the backing
     int64_t handle;
@@ -195,7 +198,14 @@ static Resource *resource_of(KernelGpu *gpu, uint32_t id) {
     return id && id <= gpu->resource_count ? gpu->resources[id - 1] : NULL;
 }
 
-static int resource_new(KernelGpu *gpu, const HostGpuResource *info, uint64_t size, Resource **out) {
+// What makes a blob of the host's (HostGpu.blob_create); NULL for any other resource.
+typedef struct {
+    const void *commands;
+    uint64_t id;
+    uint32_t context, commands_size;
+} HostBlob;
+
+static int resource_new(KernelGpu *gpu, const HostGpuResource *info, uint64_t size, const HostBlob *blob, Resource **out) {
     uint32_t slot = 0;
     while (slot < gpu->resource_count && gpu->resources[slot]) ++slot;
     if (slot == gpu->resource_count) {
@@ -214,7 +224,10 @@ static int resource_new(KernelGpu *gpu, const HostGpuResource *info, uint64_t si
     int error = host_memory_create(size, &resource->handle);
     if (!error && !(resource->view = host_memory_map(resource->handle, size))) error = -LINUX_ENOMEM;
     if (!error) error = host_memory_grow(resource->handle, resource->view, 0, size);
-    if (!error) error = gpu->host.resource_create(gpu->host.ctx, resource->id, info, resource->view, size);
+    if (!error && blob)
+        error = gpu->host.blob_create(gpu->host.ctx, blob->context, resource->id, blob->commands, blob->commands_size,
+                                      blob->id, resource->view, size);
+    else if (!error) error = gpu->host.resource_create(gpu->host.ctx, resource->id, info, resource->view, size);
     if (error) {
         if (resource->view) host_memory_unmap(resource->view, size);
         if (resource->handle) host_memory_close(resource->handle);
@@ -671,7 +684,8 @@ static int get_param(KernelGpu *gpu, const GuestMemory *memory, const unsigned c
             if (id < 64) value |= UINT64_C(1) << id;
         break;
     }
-    case 4: case 5: value = 0; break; // host visible, cross device
+    case PARAM_HOST_VISIBLE: value = gpu->host.blob_create != NULL; break;
+    case PARAM_CROSS_DEVICE: value = 0; break;
     default: return -LINUX_EINVAL;
     }
     return guest_copy_out(memory, u64(arg, 8), &value, sizeof(value)) ? -LINUX_EFAULT : 0;
@@ -711,16 +725,29 @@ static int context_init(GpuFile *file, const GuestMemory *memory, const unsigned
     return context_of(file);
 }
 
-static int resource_create_blob(GpuFile *file, unsigned char *arg) {
-    uint32_t blob_mem = u32(arg, 0), blob_flags = u32(arg, 4);
+static int resource_create_blob(GpuFile *file, const GuestMemory *memory, unsigned char *arg) {
+    uint32_t blob_mem = u32(arg, 0), blob_flags = u32(arg, 4), commands_size = u32(arg, 28);
     uint64_t size = u64(arg, 16);
-    if (blob_mem != BLOB_MEM_GUEST) return -LINUX_EINVAL;
+    int of_host = blob_mem == BLOB_MEM_HOST3D && file->gpu->host.blob_create;
+    if (blob_mem != BLOB_MEM_GUEST && !of_host) return -LINUX_EINVAL;
     if (!size || size > BLOB_SIZE_MAX) return -LINUX_EINVAL;
     size = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
     HostGpuResource info = {.width = (uint32_t)size, .height = 1, .depth = 1, .array_size = 1, .flags = blob_flags};
+    uint32_t commands[BLOB_COMMANDS_MAX / 4];
+    HostBlob blob = {.commands = commands, .commands_size = commands_size, .id = u64(arg, 40)};
+    int error = 0;
+    if (of_host) {
+        if (commands_size % 4 || commands_size > BLOB_COMMANDS_MAX) return -LINUX_EINVAL;
+        if ((error = context_of(file))) return error;
+        blob.context = file->context;
+        if (guest_copy_in(memory, u64(arg, 32), commands, commands_size)) return -LINUX_EFAULT;
+    } else if (commands_size) {
+        return -LINUX_EINVAL; // commands are the host's blobs'
+    }
     Resource *resource;
-    int error = resource_new(file->gpu, &info, size, &resource);
+    error = resource_new(file->gpu, &info, size, of_host ? &blob : NULL, &resource);
     if (error) return error;
+    resource->blob_mem = blob_mem;
     int64_t handle = handle_new(file, resource);
     if (handle < 0) {
         resource_put(file->gpu, resource);
@@ -753,10 +780,10 @@ static int resource_create(GpuFile *file, unsigned char *arg) {
     HostGpuResource info = {u32(arg, 0), u32(arg, 4), u32(arg, 8), u32(arg, 12), u32(arg, 16), u32(arg, 20),
                             u32(arg, 24), u32(arg, 28), u32(arg, 32), u32(arg, 36)};
     uint64_t size = u32(arg, 48);
-    size = size ? (size + PAGE - 1) & ~(uint64_t)(PAGE - 1) : PAGE; // as Linux's virtio_gpu_resource_create_ioctl
-    if (!info.width || !info.height || !info.depth || !info.array_size) return -LINUX_EINVAL;
+    size = size ? (size + PAGE - 1) & ~(uint64_t)(PAGE - 1) : PAGE; // as Linux's virtio_gpu_resource_create_ioctl,
+    // which leaves it to the renderer what sizes make a resource (Mesa's fences are buffers of 0 layers)
     Resource *resource;
-    int error = resource_new(file->gpu, &info, size, &resource);
+    int error = resource_new(file->gpu, &info, size, NULL, &resource);
     if (error) return error;
     int64_t handle = handle_new(file, resource);
     if (handle < 0) {
@@ -926,12 +953,12 @@ static int64_t file_ioctl(GpuFile *file, const GuestMemory *memory, GuestFdTable
     switch (nr) {
     case NR_GEM_CLOSE: result = handle_close(file, u32(arg, 0)); break;
     case NR_RESOURCE_CREATE: result = resource_create(file, arg); break;
-    case NR_RESOURCE_CREATE_BLOB: result = resource_create_blob(file, arg); break;
+    case NR_RESOURCE_CREATE_BLOB: result = resource_create_blob(file, memory, arg); break;
     case NR_CONTEXT_INIT: result = context_init(file, memory, arg); break;
     case NR_RESOURCE_INFO: {
         Resource *resource = handle_resource(file, u32(arg, 0));
         result = resource ? 0 : -LINUX_ENOENT;
-        if (resource) put32(arg, 4, resource->id), put32(arg, 8, (uint32_t)resource->size), put32(arg, 12, 0);
+        if (resource) put32(arg, 4, resource->id), put32(arg, 8, (uint32_t)resource->size), put32(arg, 12, resource->blob_mem);
         break;
     }
     case NR_MAP: {

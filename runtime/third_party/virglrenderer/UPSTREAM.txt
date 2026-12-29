@@ -15,7 +15,8 @@
 #   port.h              the first thing every unit includes: config.h, and what a host's C
 #                       library lacks (WASI: getuid, dup, ETIME, the ioctl macros)
 #   units/*.c           one unit per upstream unit: port.h, then that file (sources.txt, section
-#                       [virglrenderer])
+#                       [virglrenderer]); vrend_decode.c asks GL for its error once in many
+#                       commands on WebAssembly, where the answer waits for another process
 #   generated/u_format_table.c
 #                       upstream's src/gallium/auxiliary/util/u_format_table.py run on its
 #                       u_format.yaml, as upstream's meson runs it:

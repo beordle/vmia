@@ -45,6 +45,7 @@ GL_IMPORT(glDrawElementsInstanced) void gl_draw_elements_instanced(GLenum mode, 
 GL_IMPORT(vmia_string) int gl_string(GLenum name, int index, char *out, int capacity);
 // WebGL2's getBufferSubData, which GLES has not: `size` bytes of the buffer bound to `target`
 // from `offset`.
+GL_IMPORT(vmia_buffer_memory) void gl_buffer_memory(GLuint buffer, void *bytes, uint32_t size);
 GL_IMPORT(glGetBufferSubData) void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
 
 static uintptr_t context_create(void *ctx, int major, int minor, int shared) {
@@ -67,12 +68,18 @@ static void show_texture(void *ctx, uint32_t texture, uint32_t resource) {
     gl_export_texture(texture, resource);
 }
 
+static void buffer_memory(void *ctx, uint32_t buffer, void *bytes, uint64_t size) {
+    (void)ctx;
+    gl_buffer_memory(buffer, bytes, (uint32_t)size);
+}
+
 const HostGlContexts *wasm_gl_contexts(void) {
     static const HostGlContexts contexts = {
         .create = context_create,
         .destroy = context_destroy,
         .make_current = make_current,
         .show_texture = show_texture,
+        .buffer_memory = buffer_memory,
     };
     return &contexts;
 }
@@ -181,7 +188,26 @@ GLboolean glUnmapBuffer(GLenum target) {
 
 // ---- HostGlesApi adapter over the "gl" wasm imports (WebGL2 or WebGPU) --------------------------
 
-static const char *gles_get_string(void *ctx, uint32_t name) { (void)ctx; return (const char *)glGetString(name); }
+// GL_EXT_buffer_storage is virglrenderer's (HostGlContexts.buffer_memory): the guests whose GLES
+// commands are forwarded have no command that makes such a buffer, so theirs has it not.
+static const char *without_buffer_storage(const char *extensions) {
+    static char *text;
+    static const char name[] = "GL_EXT_buffer_storage";
+    if (text || !extensions || !(text = strdup(extensions))) return text;
+    char *at = strstr(text, name);
+    if (at) {
+        const char *rest = at + strlen(name);
+        rest += *rest == ' ';
+        memmove(at, rest, strlen(rest) + 1);
+    }
+    return text;
+}
+
+static const char *gles_get_string(void *ctx, uint32_t name) {
+    (void)ctx;
+    const char *text = (const char *)glGetString(name);
+    return name == GL_EXTENSIONS ? without_buffer_storage(text) : text;
+}
 static uint32_t gles_get_error(void *ctx) { (void)ctx; return glGetError(); }
 static void gles_get_integerv(void *ctx, uint32_t pname, int32_t *out) { (void)ctx; glGetIntegerv(pname, out); }
 static void gles_flush(void *ctx) { (void)ctx; glFlush(); }
