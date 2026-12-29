@@ -102,6 +102,7 @@ fi
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/kick_wait.c" -o "$out/kick_wait"
 # SSE floating point (sse_float.c), whose native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
 limited sse_float-native "$out/sse_float" >"$out/sse_float.want"
@@ -799,6 +800,14 @@ expect_line shadow-interp-smoke stdout PASSED
 # translated code and ended the worker with SIGSEGV (refactor/05-engine.md, "附着之后的踢").
 expect shadow-attach-kick-smoke 0 $run --debug attach-kick -e SMOKE_ENV=yes --root / "$out/smoke"
 expect_line shadow-attach-kick-smoke stdout PASSED
+# A kick whose signal comes after the thread has answered it (host/linux/shadow_x86_64.c, shadow_kick):
+# --debug kick-gap holds each signal back, so that a waiting thread always has. It once left the
+# thread marked for good, and its wait started again for ever (refactor/05-engine.md, "迟到的踢").
+expect kick-wait-host 0 "$out/kick_wait"
+expect shadow-kick-wait 0 $run --root / "$out/kick_wait"
+for engine in kick-gap=500 interp; do
+    expect "shadow-kick-wait-$engine" 0 $run --debug "$engine" --cpu x86-64-v2 --root / "$out/kick_wait"
+done
 # The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
 # helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
 expect x87-host 0 "$out/x87"

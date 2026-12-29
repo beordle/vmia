@@ -631,7 +631,6 @@ static void jit_forget(LinuxGuestThread *thread) {
 }
 
 static void jit_kick(LinuxGuestThread *thread) {
-    atomic_store(&thread->interrupted, 1);
     linux_thread_kick(thread);
 }
 
