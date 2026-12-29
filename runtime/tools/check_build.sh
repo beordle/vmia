@@ -393,6 +393,7 @@ runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
 runtime/engine/wasm_jit/*           AX
 runtime/host/nommu/paged_space.*    V
+runtime/host/nommu/chunk_runs.*     JV
 runtime/engine/*                    CJLR
 runtime/host/linux/leak_check.*     AJLK
 runtime/host/common/offline_net.*   ABEGJLRVH

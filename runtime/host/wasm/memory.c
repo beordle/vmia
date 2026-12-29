@@ -2,13 +2,15 @@
 //
 // One pool for the whole module, and in vmia-mt.wasm several workers reach it at once (each runs
 // other guest processes; after a fork two of them hold the same chunks). pool_lock owns the free
-// stack and the recycled tables; holders and chunk_bits change by atomics, as a chunk's count is
-// two processes' and eight chunks share a byte of bits. dirty[] needs neither: a chunk is written
-// only while one process holds it alone (a shared one is copied first).
+// stack, the runs that memory objects left and the recycled tables; holders and chunk_bits change
+// by atomics, as a chunk's count is two processes' and eight chunks share a byte of bits. dirty[]
+// needs neither: a chunk is written only while one process holds it alone (a shared one is copied
+// first).
 
 #include "host/wasm/memory.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
+#include "host/nommu/chunk_runs.h"
 #include "host/nommu/memory_object.h"
 
 #include <stddef.h>
@@ -54,6 +56,8 @@ static size_t quarantine_capacity;
 #endif
 static KernelMutex pool_lock; // free_chunks, quarantine_chunks and pooled_tables
 
+static ChunkRuns object_runs = {.shift = WASM_CHUNK_SHIFT}; // free, and of no chunk of the pool's
+
 static size_t number(uintptr_t chunk) { return chunk >> WASM_CHUNK_SHIFT; }
 
 static int lent(uintptr_t slot) {
@@ -89,8 +93,10 @@ static int pool_chunk(uintptr_t chunk) {
 
 static uintptr_t fresh_chunk_locked(void) {
     if (!free_count) {
-        int count = GROW_CHUNKS;
-        unsigned char *fresh = wasm_memory_fresh((size_t)count * WASM_CHUNK_BYTES);
+        int count = 1;
+        unsigned char *fresh = (unsigned char *)chunk_runs_take(&object_runs, 1); // what an object left first
+        if (fresh) dirty[number((uintptr_t)fresh)] = (uint16_t)((1u << PAGES) - 1);
+        else fresh = wasm_memory_fresh((size_t)GROW_CHUNKS * WASM_CHUNK_BYTES), count = GROW_CHUNKS;
         if (!fresh) fresh = wasm_memory_fresh(WASM_CHUNK_BYTES), count = 1;
         if (!fresh) return 0;
         stat_total_chunks += (uint64_t)count;
@@ -110,6 +116,20 @@ static uintptr_t fresh_chunk(void) {
     uintptr_t chunk = fresh_chunk_locked();
     kernel_mutex_unlock(&pool_lock);
     return chunk;
+}
+
+void *wasm_object_bytes(size_t size) {
+    kernel_mutex_lock(&pool_lock);
+    void *bytes = (void *)chunk_runs_take(&object_runs, size >> WASM_CHUNK_SHIFT);
+    kernel_mutex_unlock(&pool_lock);
+    if (bytes) return memset(bytes, 0, size);
+    return wasm_memory_fresh(size); // zeroes, which nothing has touched
+}
+
+void wasm_object_bytes_free(void *bytes, size_t size) {
+    kernel_mutex_lock(&pool_lock);
+    chunk_runs_put(&object_runs, (uintptr_t)bytes, size >> WASM_CHUNK_SHIFT);
+    kernel_mutex_unlock(&pool_lock);
 }
 
 static void clear_pages(uintptr_t chunk, unsigned mask) {

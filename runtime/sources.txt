@@ -395,6 +395,7 @@ host/nommu/paged_space.c
 [host-wasm]
 include host/wasm
 host/wasm/memory.c
+host/nommu/chunk_runs.c
 host/wasm/host_net.c
 host/wasm/hostfs.c
 host/common/offline_net.c
