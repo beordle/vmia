@@ -3419,7 +3419,8 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         t->vk_format = vk_fmt;
         t->texture_type = d->texture_type;
         uint32_t sc = d->sample_count;
-        if (sc != 2u && sc != 4u && sc != 8u) sc = 1u;
+        if (sc == 2u) sc = 4u; // Vulkan 1.1 only mandates 1 & 4 samples (SwiftShader SIGFPEs on 2)
+        if (sc != 4u && sc != 8u) sc = 1u;
         t->sample_count = sc;
         t->mip_levels = (sc == 1u && d->mipmap_level_count > 1u && d->mipmap_level_count <= 16u) ? d->mipmap_level_count : 1u;
         uint32_t max_dim = t->width > t->height ? t->width : t->height;
@@ -3977,7 +3978,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .depthBiasEnable = 1u,
                 .lineWidth = 1.0f,
             };
-            uint32_t pso_samples = (d->sample_count == 2u || d->sample_count == 4u || d->sample_count == 8u) ? d->sample_count : 1u;
+            uint32_t pso_samples = (d->sample_count == 2u) ? 4u : ((d->sample_count == 4u || d->sample_count == 8u) ? d->sample_count : 1u);
             pso->sample_count = pso_samples;
             pso->alpha_to_coverage = d->alpha_to_coverage ? 1u : 0u;
             pso->alpha_to_one = (d->alpha_to_one && c->has_alpha_to_one) ? 1u : 0u;
