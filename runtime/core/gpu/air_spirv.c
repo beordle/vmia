@@ -5937,7 +5937,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_push(&body, ssa_vals[ptr_ssa].spv_id);
                     spv_push(&body, val_id);
                     out->translated_insts++;
-                } else if (has_buf && (stage == AIR_FUNC_KERNEL || stage == AIR_FUNC_FRAGMENT)) {
+                } else if (has_buf && (stage == AIR_FUNC_KERNEL || stage == AIR_FUNC_FRAGMENT || stage == AIR_FUNC_VERTEX)) {
                     // Only emit OpStore to a verified writable device (addr_space == 1) SSBO pointer.
                     // Never fall back to cur_ptr or buffer(0) for threadgroup/alloca/constant pointers,
                     // which would corrupt read-only constant/vertex ring buffers shared with graphics passes.
