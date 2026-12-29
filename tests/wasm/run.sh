@@ -223,7 +223,7 @@ loader=$root/lib/ld-musl-x86_64.so.1
 if [ -f "$loader" ]; then
     mkdir -p "$out/musl/lib"
     cp "$loader" "$out/musl/lib/ld-musl-x86_64.so.1"
-    for guest in decimal libc simd; do
+    for guest in decimal libc simd libc_patched; do
         "$zig" cc -target x86_64-linux-musl -O1 -dynamic -fno-builtin -Wall -Wextra -Werror \
             "$repo/tests/wasm/$guest.c" -o "$out/musl/$guest"
     done
@@ -279,6 +279,14 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
         done
         echo "wasm: musl $guest interpreter, live JIT and offline AOT ok"
     done
+    # The library's code changed while it runs, among mappings that come and go.
+    guest=libc_patched
+    musl_run run --debug aot=off >"$out/$guest.off"
+    musl_run run >"$out/$guest.jit"
+    diff -u "$out/$guest.off" "$out/$guest.jit"
+    printf '%s\n' 'as it was: 10000' 'changed: 42 20000' 'changed: 42' 'back: 0' | sed 'p;p' | sort >"$out/$guest.want"
+    sort "$out/$guest.jit" | diff -u "$out/$guest.want" -
+    echo "wasm: musl $guest ok"
 else
     echo 'wasm: no x86-64 musl loader, skipped libc intrinsics'
 fi

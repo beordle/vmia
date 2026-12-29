@@ -28,6 +28,7 @@
 #define guest_paged_bands_count once_count
 #define guest_paged_bands_at once_at
 #define guest_paged_bands_clear once_clear
+#define guest_paged_bands_unmap once_unmap
 #define GUEST_PAGED_BANDS_FIND_ONCE
 #include "core/mm/guest_paged_bands.c" // NOLINT(bugprone-suspicious-include): the second build, renamed
 #undef GUEST_PAGED_BANDS_FIND_ONCE
@@ -39,6 +40,7 @@
 #undef guest_paged_bands_count
 #undef guest_paged_bands_at
 #undef guest_paged_bands_clear
+#undef guest_paged_bands_unmap
 
 enum { SHIFT = 16, CHUNK = 1 << SHIFT, PAGE = 4096, BAND_SHIFT = 20, BAND = 1 << BAND_SHIFT, POOL = 8 };
 
@@ -268,6 +270,66 @@ static void concurrent(void) {
     grow_under_readers();
 }
 
+// The bands of `bands` with something mapped, by their place (base_of), as bits.
+static unsigned mapped_bands(const GuestPagedBands *bands, unsigned count) {
+    unsigned bits = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const GuestPagedBand *band = guest_paged_bands_find(bands, base_of(i));
+        if (band && !guest_paged_empty(&band->paged)) bits |= 1u << i;
+    }
+    return bits;
+}
+
+// Ranges unmapped across bands: all of an address space, more places than there are bands (which are
+// gone through from the last as they go), fewer, and ranges that end inside a band at either end.
+static void unmap_ranges(void) {
+    enum { N = 6 };
+    const unsigned RW = GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+    const uint64_t last_page = BAND - PAGE, top = UINT64_C(1) << 47;
+    struct {
+        uint64_t start, end;
+        unsigned left;    // the bands with something left
+        size_t pages;     // and how many pages
+    } cases[] = {
+        {0, top, 0, 0},
+        {base_of(0), top, 0, 0},
+        {base_of(2), base_of(4), 0x33, 8},                   // whole bands, a gap between
+        {base_of(1) + PAGE, base_of(4) + PAGE, 0x33, 6},     // each end inside a band
+        {base_of(3), base_of(3) + BAND, 0x37, 10},           // one band, all of it
+        {base_of(3) + PAGE, base_of(3) + BAND, 0x3f, 11},    // one band, not its first page
+        {base_of(3) + BAND, base_of(4), 0x3f, 12},           // no band at all
+        {base_of(5) + last_page, top, 0x3f, 11},
+        {base_of(2), base_of(2), 0x3f, 12},                  // nothing
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; ++c) {
+        GuestPagedBands bands;
+        guest_paged_bands_init(&bands, &host, SHIFT, BAND_SHIFT);
+        for (unsigned i = 0; i < N; ++i) { // its first page and its last
+            GuestPagedBand *band = guest_paged_bands_make(&bands, base_of(i * 5 % N));
+            CHECK(band != NULL);
+            if (!band) return;
+            CHECK_EQ(band->paged.used, 0);
+            CHECK_EQ(guest_paged_map(&band->paged, 0, PAGE, RW), 0);
+            CHECK_EQ(band->paged.used, 1);
+            CHECK_EQ(guest_paged_map(&band->paged, last_page, PAGE, RW), 0);
+            CHECK_EQ(band->paged.used, BAND / CHUNK);
+        }
+        guest_paged_bands_unmap(&bands, cases[c].start, cases[c].end - cases[c].start);
+        CHECK_EQ(mapped_bands(&bands, N), cases[c].left);
+        size_t pages = 0, dense = 1;
+        for (size_t n = 0; n < guest_paged_bands_count(&bands); ++n) {
+            const GuestPagedBand *band = guest_paged_bands_at(&bands, n);
+            dense &= band->number == n;
+            for (size_t p = 0; p < BAND / PAGE; ++p) pages += band->paged.pages[p] != 0;
+        }
+        CHECK(dense);
+        CHECK_EQ(pages, cases[c].pages);
+        CHECK_EQ(guest_paged_bands_count(&bands), (size_t)__builtin_popcount(cases[c].left)); // an empty one went
+        guest_paged_bands_clear(&bands);
+    }
+    CHECK_EQ(in_use(), 0);
+}
+
 int main(void) {
     pool = aligned_alloc(CHUNK, (size_t)POOL * CHUNK);
     zero = aligned_alloc(CHUNK, CHUNK);
@@ -381,6 +443,7 @@ int main(void) {
 
     guest_paged_bands_clear(&bands);
     CHECK_EQ(in_use(), 0);
+    unmap_ranges();
     concurrent();
 
     guest_paged_bands_clear(&bands);

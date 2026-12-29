@@ -264,6 +264,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
+  a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
+  all the time are faster too (`awk` with an array by about 14%).
 - In WebAssembly, a loop that goes over memory in steady steps looks once at how much of it may be used,
   and no longer at each address: a colour-keyed blit takes a fifth of the time in Node 22 and about a
   third in Chromium, a sum of an array less than a third, a histogram of bytes a fourteenth; programs

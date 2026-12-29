@@ -669,7 +669,7 @@ void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t p
     uint32_t best_chunks = 0, best_host = 0;
     uint64_t best_va = 0;
     if (window->shift == IR_WASM_CHUNK_SHIFT) {
-        uint64_t chunks = window->size >> IR_WASM_CHUNK_SHIFT;
+        uint64_t chunks = space->paged.used; // of up to 65536: most of a 64-bit guest's are in the bands
         scan_arena_run(window->load, window->store, chunks < 65536 ? (size_t)chunks : 65536, 0,
                        &best_chunks, &best_va, &best_host);
     }
