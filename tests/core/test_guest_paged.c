@@ -155,8 +155,12 @@ int main(void) {
 
     // The first write: chunk 2 its own (one copy), chunk 3 still zeroes.
     unsigned char seven = 7;
+    CHECK_EQ(paged->moves, 0);
     CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 5, &seven, 1), 0);
     CHECK_EQ(takes, 1);
+    CHECK_EQ(paged->moves, 1); // who read of the chunk of zeroes must look again
+    CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 5, &seven, 1), 0);
+    CHECK_EQ(paged->moves, 1);
     CHECK(paged->slot[2] != (uintptr_t)zero);
     CHECK_EQ(paged->store[2], paged->slot[2]);
     CHECK(!copy_bits(paged, 2));
@@ -220,8 +224,10 @@ int main(void) {
     CHECK_EQ(guest_copy_in(&a.memory, 4 * CHUNK - 150, out, 300), 0);
     CHECK(!memcmp(in, out, 300));
     unsigned char nine = 9;
+    uint64_t moves = paged->moves;
     CHECK_EQ(guest_copy_out(&b.memory, 2 * CHUNK + 5, &nine, 1), 0); // the child's write
     CHECK_EQ(takes, 4);
+    CHECK_EQ(b.paged.moves, 1);
     CHECK(b.paged.slot[2] != paged->slot[2]);
     CHECK_EQ(((unsigned char *)paged->slot[2])[5], 7);
     CHECK_EQ(((unsigned char *)b.paged.slot[2])[5], 9);
@@ -229,6 +235,7 @@ int main(void) {
     CHECK_EQ(paged->store[2], 0); // until something writes
     CHECK_EQ(guest_copy_out(&a.memory, 2 * CHUNK + 6, &nine, 1), 0);
     CHECK_EQ(takes, 4);
+    CHECK_EQ(paged->moves, moves);
     CHECK_EQ(paged->store[2], paged->slot[2]);
     // A mapping of zeroes over part of a shared chunk: the child's own copy, cleared there; the
     // parent's bytes as they were.

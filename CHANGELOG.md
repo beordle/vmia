@@ -264,6 +264,18 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, a loop is translated as a loop, with its branches and joins inside, and no longer as
+  one function for each piece of straight code: a colour-keyed blit takes half the time or less in
+  Chromium and Node 22; programs that spend their time in calls change little. Images of code made
+  ahead of time have to be made again (`runtime/refactor/61-regions.md`, section 10).
+- In WebAssembly, translated code tells the engine which branches are almost never taken, where the
+  engine takes such hints (Chromium does; Node 22 with `--experimental-wasm-branch-hinting`): in
+  Chromium a byte-by-byte copy takes 26 % less time, recursive calls 15 % less, a sort 8 % less
+  (`runtime/refactor/39-aot.md`, section 10.16).
+- In WebAssembly, translated code no longer works out the CPU's condition flags between blocks that do
+  not read them: a colour-keyed blit takes 17 % less time and a byte-by-byte copy 16 % less (Node 22);
+  other loads change little. Images of code made ahead of time have to be made again
+  (`runtime/refactor/39-aot.md`, section 10.15).
 - `epoll_ctl` on an epoll that watches many descriptors no longer looks at each of them (8 times as
   fast with 400), nor does looking for a process that does not exist look at every one that ever
   ran. `sendmsg`, `recvmsg` and `socketpair` on AF_UNIX sockets take 10 to 15 % less time.
@@ -409,6 +421,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- In WebAssembly, a process that shares memory with another after a fork could read bytes from before a
+  system call wrote them (the status of `wait4`, what `read` returned), or from before its own write
+  through another pointer; a script run by `apk` could die of signal 11 by it
+  (`runtime/refactor/34-wasm.md`, section 4.0).
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
   Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).

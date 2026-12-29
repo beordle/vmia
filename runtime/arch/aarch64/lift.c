@@ -1261,7 +1261,7 @@ int aarch64_lift_simd(IrBlock *b, uint64_t pc, uint32_t insn, const IrHelper *he
     return aarch64_lift_helper(b, pc, insn, helper, arg);
 }
 
-static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int stop_at_call,
+static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int stop_at_call, const IrCuts *cuts,
                      int darwin, uint64_t *next_pc, FlagHint *fh, uint64_t *inline_lr) {
     unsigned rd = insn & 31u;
     unsigned rn = (insn >> 5) & 31u;
@@ -1498,7 +1498,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             int64_t off = sext(insn & 0x3ffffffu, 26) * 4;
             uint64_t target = pc + (uint64_t)off;
             if (sf) put_reg(b, 30, 1, 0, ir_const_pc(b, IR_I64, pc + 4u));
-            if (superblock && (!sf || !stop_at_call)) {
+            if (superblock && (!sf || (!stop_at_call && !ir_cut_at(cuts, target)))) {
                 if (sf && inline_lr) *inline_lr = (*inline_lr == 0) ? (pc + 4u) : 0;
                 *next_pc = target;
                 return 2;
@@ -2565,6 +2565,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
     unsigned max_insns = (options && options->max_insns) ? options->max_insns : AARCH64_LIFT_MAX_INSNS;
     int superblock = options ? options->superblock : 0;
     int stop_at_call = options ? options->stop_at_call : 0;
+    const IrCuts *cuts = options ? options->cuts : NULL;
     int no_opt = options ? options->no_optimize : 0;
     int darwin = options ? options->darwin : 0;
 
@@ -2616,7 +2617,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
         uint64_t next_pc = cur + 4u;
         uint32_t op_start = b->nops;
         uint64_t prev_lr = inline_lr;
-        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, stop_at_call,
+        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, stop_at_call, cuts,
                             darwin, &next_pc, &fh, &inline_lr);
         // Invalidate inline_lr if any non-BL instruction wrote X30 or called a state-writing helper.
         if (prev_lr && inline_lr == prev_lr) {
@@ -2640,7 +2641,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
                     break;
                 }
             }
-            if (seen || b->nranges >= IR_BLOCK_RANGES) {
+            if (seen || b->nranges >= IR_BLOCK_RANGES || ir_cut_at(cuts, next_pc)) {
                 ir_term_jump(b, next_pc);
                 break;
             }
@@ -2648,7 +2649,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
             continue;
         }
         cur = next_pc;
-        if (!superblock && (cur & (AARCH64_LIFT_PAGE - 1u)) == 0) {
+        if ((!superblock && (cur & (AARCH64_LIFT_PAGE - 1u)) == 0) || ir_cut_at(cuts, cur)) {
             ir_term_jump(b, cur);
             break;
         }

@@ -833,12 +833,14 @@ static inline void space_mm_unlock(KernelTask *task, SpaceMmGuard g) {
 static _Thread_local WasmProcess *aot_running; // the process whose code runs now (aot_run)
 static _Thread_local WasmThread *aot_running_thread; // the thread whose code runs now (aot_run)
 
-// In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
-// Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
+// What a thread's host addresses of the process's memory were read under: the changes of its mappings
+// and the moves of its memory. Neither goes down, so that no two states have one sum.
 static inline uint64_t proc_ctx_gen(const WasmProcess *p) {
-    return atomic_load_explicit(&p->generation, memory_order_acquire) ^ wasm_memory_dedup_gen();
+    return atomic_load_explicit(&p->generation, memory_order_acquire) + wasm_space_moves(&p->space);
 }
 
+// In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
+// Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
 // without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
 // Returns 1 on in-place completion (rax + rip updated), or 0 to fall back to IR_EXIT_SYSCALL.
 static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
@@ -1022,17 +1024,29 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
     return done;
 }
 
+// After what may have written the guest's memory for code that goes on.
+static void forget_moved(WasmThread *t) {
+    if (t && proc_ctx_gen(t->process) != t->aot_ctx_gen) wasm_aot_ctx_forget_pages(&t->aot_ctx);
+}
+
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
-    if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
+    if (id == 0x2000) {
+        uint64_t done = aot_fast_syscall(aot_running_thread, a);
+        forget_moved(aot_running_thread);
+        return done;
+    }
     if (aot_running && is_cross(aot_running)) {
         const IrGuest *g = process_cross(aot_running)->ir;
         const IrHelper *helper = id < g->helper_count ? g->helpers[id] : NULL;
         return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
     }
-    if (id >= 0x1000 && id < 0x1010)
-        return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
+    if (id >= 0x1000 && id < 0x1010) {
+        uint64_t done = aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
+        forget_moved(aot_running_thread);
+        return done;
+    }
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
@@ -1044,8 +1058,7 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
     if (aot.stats) ++aot.accesses;
     void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
     uint32_t access = wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
-                                             aot_running ? &aot_running->space : NULL,
-                                             aot_running ? &aot_running->generation : NULL, address, size);
+                                             aot_running ? &aot_running->space : NULL, address, size);
     wasm_memory_release(held);
     return access;
 }
@@ -3280,17 +3293,18 @@ static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = invalidate, .host_block = no_op,
                                      .host_unblock = no_op};
 
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_held(ctx, b, pc);
+    int rc = lift_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift(void *ctx, IrBlock *b, uint64_t pc) { return lift_cut(ctx, b, pc, NULL); }
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
     X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .cuts = cuts};
     if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
     // Keep verified entries visible to the dispatcher even when reached in the
     // middle of an interpreter chain. The live compiler uses this same lift.
@@ -3328,15 +3342,16 @@ static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cross_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_cross_held(ctx, b, pc);
+    int rc = lift_cross_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc) {
-    const CrossLift from = {.ctx = ctx, .fetch = fetch};
+static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) { return lift_cross_cut(ctx, b, pc, NULL); }
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    const CrossLift from = {.ctx = ctx, .fetch = fetch, .cuts = cuts};
     if (process_cross(ctx)->lift(b, pc, &from) || tls_lazy_pending) return -1;
     return 0;
 }
@@ -3410,8 +3425,6 @@ static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
             fault = IR_FAULT_BUS;
         } else {
             guest_memory_write(memory, addr, in, size);
-            // Slow-path writes may have promoted a COW/zero chunk: notify AOT TLBs and sibling threads.
-            atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
         }
     }
     wasm_memory_release(held);
@@ -3666,8 +3679,9 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
 
 // A hot seed was usually just interpreted. The JIT optimizes its own
 // mutable copy, never the prepared block or a pointer into its arrays.
-static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmProcess *self = ctx;
+    if (cuts) return lift_cut(ctx, b, pc, cuts);
     const IrCacheHost host = {.guest = &x86_ir_guest, .generation = &self->generation, .owner = self->serial};
     const IrBlock *src = ir_cache_readonly(&worker.cache, &host, pc);
     if (!src || src->compat || !src->nops || !src->ninsns) return lift(ctx, b, pc);
@@ -3689,15 +3703,15 @@ static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
 
 // Train offline code on the live compiler's selected paths. A superblock
 // can include several discontinuous runs; the offline lifter needs them all.
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_live(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_live(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_live_held(ctx, b, pc);
+    int rc = lift_live_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc) {
-    int rc = lift_live_block(ctx, b, pc);
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    int rc = lift_live_block(ctx, b, pc, cuts);
     if (!rc && aot.live_profile) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
@@ -3721,7 +3735,7 @@ static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
     return (WasmAotLiftOps){
         .guest = guest->ir,
         .process = live_process,
-        .lift = lift_cross,
+        .lift = lift_cross_cut,
         .writable = writable,
         .align_mask = (1u << guest->align_shift) - 1u,
         .pc_tags = guest->pc_tags,
@@ -4018,10 +4032,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 if (tls_lazy_pending) break;
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-            if (t->interp.tlb_gen != gen) {
-                ir_interp_invalidate(&t->interp);
-                t->interp.tlb_gen = gen;
-            }
             // The links lead into blocks of the cache that gave `code` (not another worker's), made
             // for this process, ISA and mode, as the AOT images were (aot.generation).
             ir_cache_links(&t->interp, cache, self->serial, gen,
@@ -4084,7 +4094,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             SpaceMmGuard interp_mm = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-            uint64_t cur_gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+            uint64_t cur_gen = proc_ctx_gen(self);
             if (t->interp.tlb_gen != cur_gen) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = cur_gen;

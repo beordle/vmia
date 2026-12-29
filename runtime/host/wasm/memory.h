@@ -43,6 +43,12 @@ size_t wasm_memory_quarantine_count(void);
 void wasm_memory_drain_quarantine(void);
 
 int wasm_space_init(WasmSpace *space, size_t page_size);
+// How often memory of `space` has moved without a change of its mappings: a chunk made its own
+// (GuestPaged.moves), or two of the same bytes made one. A thread that keeps host addresses of the
+// space keeps this with them, and drops them when it is another: it only goes up.
+static inline uint64_t wasm_space_moves(const WasmSpace *space) {
+    return atomic_load_explicit(&space->paged.moves, memory_order_acquire) + wasm_memory_dedup_gen();
+}
 static inline void wasm_space_enable_64bit(WasmSpace *space) { nommu_space_enable_64bit(space); }
 static inline void wasm_space_reset(WasmSpace *space) { nommu_space_reset(space); }
 static inline void wasm_space_destroy(WasmSpace *space) { nommu_space_destroy(space); }
