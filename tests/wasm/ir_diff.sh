@@ -68,6 +68,7 @@ run() { # mode seed cases [file]
 seed=1
 while [ "$seed" -le "$seeds" ]; do
     run cfg "$seed" "$cases"
+    run flags "$seed" "$cases"
     run ir "$seed" "$cases"
     run vex "$seed" "$cases"
     seed=$((seed + 1))

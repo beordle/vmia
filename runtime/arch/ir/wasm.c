@@ -2,6 +2,7 @@
 
 #include "wasm.h"
 #include "ir_interp.h"
+#include "ir_flags.h"
 #include "ir_ops.h"
 
 #include <assert.h>
@@ -148,7 +149,7 @@ static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 enum {
     FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, FN_JUMP = 3, IMPORTED_FUNCTIONS = 3,
     TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3, TYPE_LEAVE = 4, TYPE_INTERNAL = 5,
-    TYPE_PC_LOOKUP = 6, TYPE_FLUSH = 7,
+    TYPE_PC_LOOKUP = 6, TYPE_FLUSH = 7, TYPE_FLAGS = 8,
 };
 
 static uint32_t imported_functions(int detached) { return IMPORTED_FUNCTIONS + (detached ? 1u : 0u); }
@@ -237,6 +238,13 @@ typedef struct {
     uint32_t arena_va, arena_limit, arena_delta;
     SymAddr *sym;
     uint16_t *root_uses;
+    // The guest's flags between blocks (ir_flags.h). NULL plan: every block writes its flags.
+    const IrFlagsPlan *flags;
+    uint32_t flags_index;  // the block's place in the plan
+    uint32_t flags_op;     // the operation being emitted; the block's nops at its end
+    int flags_settled;     // the block's deferred flags are already where the next block looks
+    int flags_joined;      // between two blocks of this function: 1 written, 2 pending (0: in a block)
+    uint32_t flags_id, flags_leaf[IR_FLAGS_LEAVES]; // locals: what is pending inside this function (0: none are)
     const char *why;
 } Fn;
 
@@ -675,12 +683,13 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
 }
 
 // Private helpers follow the public entries, then internal block bodies and PC lookup.
-enum { COMMON_HELPERS = 3, HOT_HELPERS = COMMON_HELPERS + 2, STORE_DELTA = 4 };
+enum { COMMON_HELPERS = 3, HOT_HELPERS = COMMON_HELPERS + 3, STORE_DELTA = 4 };
 static uint32_t fn_leave(const Fn *f) { return imported_functions(f->detached) + (uint32_t)f->count; }
 static uint32_t fn_mem_slow(const Fn *f) { return fn_leave(f) + 1; }
 static uint32_t fn_chunk(const Fn *f) { return fn_leave(f) + 2; }
 static uint32_t fn_stack_slow(const Fn *f) { return fn_leave(f) + COMMON_HELPERS; }
 static uint32_t fn_flush(const Fn *f) { return fn_stack_slow(f) + 1; }
+static uint32_t fn_flags(const Fn *f) { return fn_flush(f) + 1; }
 static uint32_t internal_base(size_t count, int detached) {
     return imported_functions(detached) + (uint32_t)count + HOT_HELPERS;
 }
@@ -696,6 +705,9 @@ static void exit_jump(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     i32c(f, IR_EXIT_JUMP);
     op(f, OP_RETURN);
 }
+
+static void flags_commit(Fn *f);
+static void flags_to(Fn *f, int64_t to);
 
 // Leaving begins: the arguments of the module's `leave` up to the program counter, which is `pc`, or
 // the i64 local `local` when `from_local` is set. Then the exit's info (an i64), then exit_end.
@@ -721,6 +733,7 @@ static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
 // ... and ends: the block tail-calls `leave` (a function of its own module), which writes the exit
 // and returns its kind.
 static void exit_end(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
+    flags_commit(f); // last: it uses the temporaries, one of which may have held the exit's info
     i64c(f, exit_word(kind, code, hint, flags, insn));
     op(f, OP_RETURN_CALL);
     uleb(f->b, fn_leave(f));
@@ -898,6 +911,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     if (to >= 0) {
         if (f->paths) count_edge(f, f->blocks[to]);
         def_flush(f, 0);
+        flags_to(f, to);
         hot_flush_loop(f);
         get(f, L_CONTEXT);
         get(f, L_FUEL);
@@ -915,6 +929,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     emit_pc(f, pc);
     set(f, target);
     def_flush(f, 0);
+    flags_to(f, -1);
     hot_flush_loop(f);
     lookup(f, target);
     hot_flush(f, f->hot_dirty & ~f->loop_hot_mask);
@@ -936,6 +951,8 @@ enum {
     G_TLS_CHUNK = 11,
     G_TLS_BASE = 12,
     G_PAGE_GEN = 13,
+    G_FLAGS_ID = 14, // the flags pending between blocks: a recipe (ir_flags.h), or 0, and its leaves
+    G_FLAGS_LEAF = 15,
     STACK_SLOW_TLS = 1 << 17,
     PC_LOOKUP_LEAF = 64,
 };
@@ -1006,6 +1023,7 @@ static void ras_return(Fn *f, uint32_t pc) {
 // Goes on at the guest address in i64 local `target`.
 static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     def_flush(f, 0);
+    flags_to(f, -1);
     hot_flush_loop(f);
     if (hint == IR_HINT_RETURN) {
         ras_return(f, target);
@@ -1108,6 +1126,8 @@ static void schedule_cold(Fn *f, uint16_t *at) {
 }
 
 static void recover_cold(Fn *f, const IrOp *exit);
+static int flags_deferred(const Fn *f, uint32_t i);
+static void flags_within(Fn *f, const IrBlock *to, const IrBlock *other);
 
 // A memory access of operation `o` failed: `fault` at the address in i64 local `address`.
 static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t address) {
@@ -1123,6 +1143,8 @@ static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t addres
 // IR_ADD/IR_SUB with constants, and IR_ZEXT(i32->i64), and counts how many memory ops share each root.
 static void prepare_block(Fn *f, uint16_t *cold_at) {
     schedule_cold(f, cold_at);
+    f->flags_op = 0, f->flags_settled = 0, f->flags_joined = 0;
+    if (f->flags) f->flags_index = (uint32_t)block_at(f, f->block->pc);
     f->addr_n = 0;
     if (!f->addr_slots || !f->sym || !f->root_uses) return;
     const IrBlock *b = f->block;
@@ -2718,8 +2740,212 @@ static int emit_operation(Fn *f, uint32_t i) {
 }
 
 static int operation(Fn *f, uint32_t i) {
-    if (f->cold && f->cold[i] && (f->block->ops[i].flags & IR_OP_COLD)) return 0;
-    return emit_operation(f, i);
+    int failed = 0;
+    f->flags_op = i;
+    if (!(f->cold && f->cold[i] && (f->block->ops[i].flags & IR_OP_COLD)) && !flags_deferred(f, i))
+        failed = emit_operation(f, i);
+    f->flags_op = i + 1;
+    return failed;
+}
+
+// ---- The flags between blocks (ir_flags.h; refactor/39-aot.md, section 10.15) -------------------------
+
+static const IrFlagsBlock *flags_of(const Fn *f) { return &f->flags->blocks[f->flags_index]; }
+
+static int flags_deferred(const Fn *f, uint32_t i) {
+    if (!f->flags || !flags_of(f)->recipe) return 0;
+    return (flags_of(f)->mark[i] & (IR_FLAGS_PUT | IR_FLAGS_ONLY)) != 0;
+}
+
+// Whether the flags the block was entered with are pending where it is now.
+static int flags_from_entry(const Fn *f) {
+    if (f->flags_joined) return f->flags_joined == 2;
+    const IrFlagsBlock *b = flags_of(f);
+    return b->pending_in && f->flags_op <= b->first_write;
+}
+
+// Computes and writes the flags the block has set and deferred up to where it is.
+static void flags_write(Fn *f) {
+    const IrFlagsBlock *b = flags_of(f);
+    if (!b->recipe || f->flags_settled || f->flags_joined) return;
+    uint32_t last = f->flags_op;
+    while (last > 0 && !(b->mark[last - 1] & IR_FLAGS_PUT)) --last;
+    for (uint32_t i = 0; i < last; ++i) {
+        const IrOp *o = &f->block->ops[i];
+        if (b->mark[i] & IR_FLAGS_ONLY) {
+            if (emit_operation(f, i)) f->b->failed = 1;
+        } else if (b->mark[i] & IR_FLAGS_PUT) {
+            get(f, f->state);
+            value_as(f, o->a, o->sty);
+            store_at(f, (IrType)o->sty, (uint32_t)o->imm);
+        }
+    }
+}
+
+// Whether the block's recipe gives the flags as they are where the block is: all of them are set,
+// and the state holds what the recipe reads there, which is known of the block's end.
+static int flags_whole(const Fn *f) {
+    const IrFlagsBlock *b = flags_of(f);
+    if (!b->recipe || f->flags_settled || f->flags_joined) return 0;
+    if (b->held && f->flags_op < f->block->nops) return 0;
+    for (uint32_t i = f->flags_op; i < f->block->nops; ++i)
+        if (b->mark[i] & IR_FLAGS_PUT) return 0;
+    return 1;
+}
+
+static void flags_call(Fn *f) { op(f, OP_CALL), uleb(f->b, fn_flags(f)); }
+
+static void flags_leaf(Fn *f, uint32_t k) {
+    const IrFlagsBlock *b = flags_of(f);
+    if (k < b->leaves) value_as(f, b->leaf[k], IR_I64);
+    else i64c(f, 0);
+}
+
+// What was pending at the block's entry, on the stack: in this function's locals when it came from
+// another block of it, else in the module's globals.
+static void flags_entry_args(Fn *f) {
+    if (f->flags_id) {
+        get(f, f->flags_id);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k) get(f, f->flags_leaf[k]);
+    } else {
+        op(f, OP_GLOBAL_GET), uleb(f->b, G_FLAGS_ID);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k) op(f, OP_GLOBAL_GET), uleb(f->b, G_FLAGS_LEAF + k);
+    }
+}
+
+// The module is being left: the flags are written as they are here.
+static void flags_commit(Fn *f) {
+    if (!f->flags) return;
+    if (flags_from_entry(f)) {
+        get(f, f->state);
+        flags_entry_args(f);
+        flags_call(f);
+    } else if (flags_whole(f)) {
+        get(f, f->state);
+        i32c(f, flags_of(f)->recipe);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k) flags_leaf(f, k);
+        flags_call(f);
+    } else {
+        flags_write(f);
+    }
+}
+
+// The block goes on to the module's block `to`, by its public or internal function, or (-1) to an
+// address that may be any block's: writes the flags, or says which are pending.
+static void flags_to(Fn *f, int64_t to) {
+    if (!f->flags) return;
+    int pending = to >= 0 && f->flags->blocks[to].pending_in;
+    if (flags_from_entry(f)) {
+        assert(pending); // what pending_in means
+        if (!f->flags_id) return; // still in the globals
+        flags_entry_args(f);
+        for (uint32_t k = IR_FLAGS_LEAVES; k-- > 0;) op(f, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_LEAF + k);
+        op(f, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_ID);
+        return;
+    }
+    if (pending && flags_whole(f)) {
+        const IrFlagsBlock *b = flags_of(f);
+        i32c(f, b->recipe), op(f, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_ID);
+        for (uint32_t k = 0; k < b->leaves; ++k)
+            flags_leaf(f, k), op(f, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_LEAF + k);
+        return;
+    }
+    flags_write(f);
+    if (pending || (to < 0 && f->flags->any_pending)) i32c(f, 0), op(f, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_ID);
+}
+
+// The block goes on inside this function, to `to` or (when not NULL) `other`.
+static void flags_within(Fn *f, const IrBlock *to, const IrBlock *other) {
+    if (!f->flags) return;
+    int64_t a = block_at(f, to->pc), b = other ? block_at(f, other->pc) : a;
+    assert(a >= 0 && b >= 0);
+    int any = f->flags->blocks[a].pending_in || f->flags->blocks[b].pending_in;
+    int all = f->flags->blocks[a].pending_in && f->flags->blocks[b].pending_in;
+    if (flags_from_entry(f)) {
+        assert(all);
+        return; // where they are, the function's locals
+    }
+    if (all && flags_whole(f)) {
+        i32c(f, flags_of(f)->recipe), set(f, f->flags_id);
+        for (uint32_t k = 0; k < flags_of(f)->leaves; ++k) flags_leaf(f, k), set(f, f->flags_leaf[k]);
+        return;
+    }
+    flags_write(f);
+    f->flags_settled = 1;
+    if (any) i32c(f, 0), set(f, f->flags_id);
+}
+
+// Between blocks of this function, at the start of `next`, which more than one of them leads to.
+static void flags_join(Fn *f, const IrBlock *next) {
+    if (f->flags) f->flags_joined = f->flags->blocks[block_at(f, next->pc)].pending_in ? 2 : 1;
+}
+
+// The module's function (state, recipe, leaves) that writes the flags of a recipe; none for 0. The
+// registers are in the state by then (exit_begin).
+static int flags_function(const IrBlock *const *blocks, const IrFlagsPlan *plan, Buffer *out) {
+    enum { STATE_PTR = 0, ID = 1, LEAF = 2 };
+    Fn f = {.b = out, .state = STATE_PTR};
+    uint32_t max32 = 0, max64 = 0, recipes = plan ? plan->recipes : 0;
+    for (uint32_t r = 0; r < recipes; ++r) {
+        const IrBlock *b = blocks[plan->recipe_block[r]];
+        const uint8_t *mark = plan->blocks[plan->recipe_block[r]].mark;
+        uint32_t n32 = IR_FLAGS_LEAVES + IR_FLAGS_HELD, n64 = IR_FLAGS_HELD;
+        for (uint32_t i = 0; i < b->nops; ++i)
+            if (mark[i] & IR_FLAGS_RECIPE) ++*(b->ops[i].ty == IR_I64 ? &n64 : &n32);
+        if (n32 > max32) max32 = n32;
+        if (n64 > max64) max64 = n64;
+    }
+    uint32_t next = 2 + IR_FLAGS_LEAVES;
+    for (int t = 0; t < TEMP32; ++t) f.t32[t] = next++;
+    uint32_t first32 = next;
+    next += max32;
+    for (int t = 0; t < TEMP64; ++t) f.t64[t] = next++;
+    uint32_t first64 = next;
+    uleb(out, 2);
+    uleb(out, TEMP32 + max32), put(out, T_I32);
+    uleb(out, TEMP64 + max64), put(out, T_I64);
+    for (uint32_t r = 0; r < recipes; ++r) {
+        const IrBlock *b = blocks[plan->recipe_block[r]];
+        const IrFlagsBlock *at = &plan->blocks[plan->recipe_block[r]];
+        uint32_t *local = calloc(b->nops, sizeof *local);
+        if (!local) return -1;
+        uint32_t n32 = first32, n64 = first64;
+        f.block = b, f.local = local;
+        get(&f, ID), i32c(&f, r + 1), op(&f, OP_I32_EQ);
+        if_(&f, T_EMPTY);
+        for (uint32_t k = 0; k < at->leaves; ++k) {
+            if (b->ops[at->leaf[k]].ty == IR_I64) {
+                local[at->leaf[k]] = LEAF + k;
+            } else {
+                local[at->leaf[k]] = n32++;
+                get(&f, LEAF + k), op(&f, OP_I32_WRAP_I64), set(&f, local[at->leaf[k]]);
+            }
+        }
+        for (uint32_t k = 0; k < at->held; ++k) {
+            IrType ty = (IrType)b->ops[at->held_value[k]].ty;
+            local[at->held_value[k]] = ty == IR_I64 ? n64++ : n32++;
+            get(&f, f.state);
+            mem(&f, ty == IR_I64 ? OP_I64_LOAD : ty == IR_I32 ? OP_I32_LOAD : ty == IR_I16 ? OP_I32_LOAD16_U : OP_I32_LOAD8_U,
+                at->held_at[k]);
+            set(&f, local[at->held_value[k]]);
+        }
+        for (uint32_t i = 0; i < b->nops; ++i) {
+            const IrOp *o = &b->ops[i];
+            if (at->mark[i] & IR_FLAGS_RECIPE) {
+                local[i] = o->ty == IR_I64 ? n64++ : n32++;
+                if (emit_operation(&f, i)) out->failed = 1;
+            } else if (at->mark[i] & IR_FLAGS_PUT) {
+                get(&f, f.state);
+                value_as(&f, o->a, o->sty);
+                store_at(&f, (IrType)o->sty, (uint32_t)o->imm);
+            }
+        }
+        op(&f, OP_RETURN);
+        op(&f, OP_END);
+        free(local);
+    }
+    op(&f, OP_END);
+    return 0;
 }
 
 // exit_begin has committed older dirty slots. Replay pure SSA definitions
@@ -2751,6 +2977,7 @@ static void terminator(Fn *f) {
             uint64_t back_pc = f->self_loop_inv ? t->pc_false : t->pc;
             uint64_t exit_pc = f->self_loop_inv ? t->pc : t->pc_false;
             def_flush(f, 1);
+            flags_within(f, f->blocks[block_at(f, back_pc)], NULL);
             if (f->charge_at_latch) {
                 // Single back-edge branch: continue while (loop_cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
@@ -3071,14 +3298,15 @@ static const IrBlock *path_successor(Fn *f) {
 // a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot, uint32_t flags,
-                    IrWasmPaths *paths, Buffer *out, const char **why) {
+                    const IrFlagsPlan *plan, IrWasmPaths *paths, Buffer *out, const char **why) {
     Fn f = {.b = out, .paths = paths, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
             .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
             .detached = (flags & IR_WASM_F_DETACHED) != 0,
             .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0,
-            .pic = (flags & IR_WASM_F_PIC) != 0};
+            .pic = (flags & IR_WASM_F_PIC) != 0,
+            .flags = plan, .flags_index = (uint32_t)index};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
         f.hot_is32[k] = hot_is32[k];
@@ -3233,6 +3461,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             ++nloop_hot;
         }
     }
+    int flags_locals = 0; // flags pending from one block of this function to another
+    for (size_t t = 0; plan && (ntrace > 1 || self_loop) && t < ntrace; ++t)
+        flags_locals |= plan->blocks[block_at(&f, trace[t]->pc)].pending_in;
     int has_loop_tlb = (self_loop || nested_loop || dl.kind) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
     uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
@@ -3240,8 +3471,10 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || dl.kind || aggressive || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
-    uint32_t n64 = nloop_hot_i64 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 2u : 0u) + TEMP64;
+    uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32 +
+                   (flags_locals ? 1u : 0u);
+    uint32_t n64 = nloop_hot_i64 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 2u : 0u) + TEMP64 +
+                   (flags_locals ? IR_FLAGS_LEAVES : 0u);
     uint32_t n128 = nloop_hot_v128 + TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -3286,6 +3519,10 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
+    if (flags_locals) {
+        f.flags_id = next32++;
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k) f.flags_leaf[k] = next64++;
+    }
     for (size_t i = 0, off_l = 0; i < ntrace; ++i) {
         for (uint32_t j = 0; j < trace[i]->nops; ++j, ++off_l) {
             IrType ty = (IrType)trace[i]->ops[j].ty;
@@ -3310,6 +3547,12 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_limit)),
             op(&f, OP_I64_EXTEND_I32_U), set(&f, f.arena_limit);
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_delta)), set(&f, f.arena_delta);
+    }
+
+    if (flags_locals && plan->blocks[index].pending_in) {
+        op(&f, OP_GLOBAL_GET), uleb(out, G_FLAGS_ID), set(&f, f.flags_id);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k)
+            op(&f, OP_GLOBAL_GET), uleb(out, G_FLAGS_LEAF + k), set(&f, f.flags_leaf[k]);
     }
 
     if (f.loop_hot_mask) {
@@ -3337,6 +3580,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             def_flush(&f, 1);
             // Charge B0 even on the path that skips the inner loop.
             get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+            flags_within(&f, trace[1], nested_loop == 2 ? trace[2] : NULL);
             uint32_t header_dirty = f.hot_dirty;
             if (nested_loop == 2) {
                 value_as(&f, trace[0]->term.cond, IR_I32);
@@ -3356,6 +3600,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             for (uint32_t i = 0; i < trace[1]->nops && !failed; ++i) failed = operation(&f, i) != 0;
             if (!failed) {
                 def_flush(&f, 1);
+                flags_within(&f, trace[1], trace[2]);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
                 value_as(&f, trace[1]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
@@ -3377,6 +3622,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         }
         // Emit B2 (outer latch)
         if (!failed) {
+            flags_join(&f, trace[2]);
             get(&f, L_FUEL), op(&f, OP_I32_EQZ);
             if_(&f, T_EMPTY);
             exit_begin(&f, trace[2]->pc, 0, 0);
@@ -3388,6 +3634,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             for (uint32_t i = 0; i < trace[2]->nops && !failed; ++i) failed = operation(&f, i) != 0;
             if (!failed) {
                 def_flush(&f, 1);
+                flags_within(&f, trace[0], NULL);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
                 value_as(&f, trace[2]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
@@ -3423,6 +3670,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         size_t off_latch = trace[0]->nops;
         if (!failed) {
             def_flush(&f, 1);
+            flags_within(&f, dl.kind == 3 ? trace[0] : trace[1], dl.kind == 3 ? trace[1] : trace[2]);
             get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
             uint32_t header_dirty = f.hot_dirty;
             if (dl.kind == 1) {
@@ -3441,6 +3689,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 for (uint32_t i = 0; i < trace[1]->nops && !failed; ++i) failed = operation(&f, i) != 0;
                 if (!failed) {
                     def_flush(&f, 1);
+                    flags_within(&f, trace[2], NULL);
                     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                 }
                 op(&f, OP_END);
@@ -3462,11 +3711,13 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 uint32_t then_dirty = f.hot_dirty;
                 if (!failed) {
                     def_flush(&f, 1);
+                    flags_within(&f, trace[3], NULL);
                     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                     then_dirty = f.hot_dirty;
                 }
                 op(&f, OP_ELSE);
                 f.hot_dirty = header_dirty;
+                flags_join(&f, trace[2]);
                 get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                 if_(&f, T_EMPTY);
                 exit_begin(&f, trace[2]->pc, 0, 0);
@@ -3479,6 +3730,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 uint32_t else_dirty = f.hot_dirty;
                 if (!failed) {
                     def_flush(&f, 1);
+                    flags_within(&f, trace[3], NULL);
                     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                     else_dirty = f.hot_dirty;
                 }
@@ -3502,6 +3754,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         // Emit latch block (trace[ntrace - 1])
         if (!failed) {
             const IrBlock *latch = trace[ntrace - 1];
+            flags_join(&f, latch);
             get(&f, L_FUEL), op(&f, OP_I32_EQZ);
             if_(&f, T_EMPTY);
             exit_begin(&f, latch->pc, 0, 0);
@@ -3513,6 +3766,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             for (uint32_t i = 0; i < latch->nops && !failed; ++i) failed = operation(&f, i) != 0;
             if (!failed) {
                 def_flush(&f, 1);
+                flags_within(&f, trace[0], NULL);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
                 value_as(&f, latch->term.cond, IR_I32);
@@ -3649,6 +3903,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                                    trace[t + 2]->pc == trace[t]->term.pc_false);
                 if (!inlined_ret) ras_push(&f, trace[t]->term.pc_false);
             }
+            if (!failed && t + 1 < ntrace) flags_within(&f, trace[t + 1], NULL);
         }
         if (!failed) {
             terminator(&f);
@@ -3666,7 +3921,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 // Entry stub for block `index` when `nhot > 0`: loads the hot guest slots into parameters and
 // tail-calls the internal block function (`internal_base(count) + index`).
 static void stub_function(size_t count, size_t index, const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
-                          int detached, Buffer *out) {
+                          int detached, int pending_in, Buffer *out) {
     Fn f = {.b = out, .detached = detached};
     uleb(out, 1);
     uleb(out, 2), put(out, T_I32); // local 2: state, local 3: page_gen
@@ -3686,6 +3941,8 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, const
     i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN3);
     get(&f, 3), op(&f, OP_GLOBAL_SET), uleb(out, G_PAGE_GEN);
     op(&f, OP_END);
+    // Who enters a module has the flags in the state.
+    if (pending_in) i32c(&f, 0), op(&f, OP_GLOBAL_SET), uleb(out, G_FLAGS_ID);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, 2);
     get(&f, L_CONTEXT);
     get(&f, L_FUEL);
@@ -4098,8 +4355,8 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     size_t nfunctions = nhot ? 2 * count + HOT_HELPERS + nlookup : count + COMMON_HELPERS;
 
     // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup,
-    // flush][, jump's].
-    uint32_t type_jump = nhot ? 8 : 5;
+    // flush, flags][, jump's].
+    uint32_t type_jump = nhot ? 9 : 5;
     uleb(&body, type_jump + (detached ? 1u : 0u));
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
@@ -4117,6 +4374,9 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, 0x60), uleb(&body, 1), put(&body, T_I64), uleb(&body, 1), put(&body, T_I32);
         put(&body, 0x60), uleb(&body, 1 + nhot), put(&body, T_I32);
         for (uint32_t k = 0; k < nhot; ++k) put(&body, hot_is32[k] ? T_I32 : T_I64);
+        uleb(&body, 0);
+        put(&body, 0x60), uleb(&body, 2 + IR_FLAGS_LEAVES), put(&body, T_I32), put(&body, T_I32);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k) put(&body, T_I64);
         uleb(&body, 0);
     }
     if (detached)
@@ -4152,6 +4412,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     if (nhot) {
         uleb(&body, TYPE_ACCESS); // stack_slow
         uleb(&body, TYPE_FLUSH);
+        uleb(&body, TYPE_FLAGS);
         for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_INTERNAL);
         for (size_t i = 0; i < nlookup; ++i) uleb(&body, TYPE_PC_LOOKUP);
     }
@@ -4169,11 +4430,11 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     }
     if (nhot) {
 
-        // Section 6: 13 module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
+        // Section 6: the module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
         // cross-function stack chunk cache (stk_chunk, stk_base) + TLS chunk cache (tls_chunk, tls_base)
-        // + page_gen guard (page_gen).
+        // + page_gen guard (page_gen) + the pending flags (recipe, leaves).
         body.size = 0;
-        uleb(&body, 13);
+        uleb(&body, 14 + IR_FLAGS_LEAVES);
         for (int r = 0; r < 4; ++r) {
             put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
             put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
@@ -4183,6 +4444,9 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        for (uint32_t k = 0; k < IR_FLAGS_LEAVES; ++k)
+            put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, 0), put(&body, OP_END);
         section(&module, 6, &body);
     }
     if (detached) {
@@ -4215,10 +4479,18 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     uleb(&body, nfunctions);
     Buffer fn = {0};
     int failed = 0;
+    // Without memory for it, or where the module's registers hold a flag, every block writes its flags.
+    IrFlagsPlan flags_plan = {0};
+    const IrFlagsPlan *plan = NULL;
+    if (nhot && !ir_flags_plan(&flags_plan, blocks, order, count) && flags_plan.any_pending) plan = &flags_plan;
+    const IrGuest *guest = blocks[0]->guest;
+    for (uint32_t k = 0; k < nhot; ++k)
+        if (hot[k] < guest->flags_offset + guest->flags_size && guest->flags_offset < hot[k] + (hot_is32[k] ? 4u : 8u))
+            plan = NULL;
     if (nhot) {
         for (size_t i = 0; i < count; ++i) {
             fn.size = 0;
-            stub_function(count, i, hot, hot_is32, nhot, detached, &fn);
+            stub_function(count, i, hot, hot_is32, nhot, detached, plan && plan->blocks[i].pending_in, &fn);
             uleb(&body, fn.size);
             put_bytes(&body, fn.bytes, fn.size);
             if (fn.failed) failed = 1;
@@ -4226,7 +4498,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     } else {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, NULL, NULL, 0, flags, paths, &fn, why)) {
+            if (function(blocks, order, count, i, NULL, NULL, 0, flags, NULL, paths, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -4271,9 +4543,16 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         if (fn.failed) failed = 1;
     }
     if (nhot && !failed) {
+        fn.size = 0;
+        if (flags_function(blocks, plan, &fn)) failed = 1;
+        uleb(&body, fn.size);
+        put_bytes(&body, fn.bytes, fn.size);
+        if (fn.failed) failed = 1;
+    }
+    if (nhot && !failed) {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, hot, hot_is32, nhot, flags, paths, &fn, why)) {
+            if (function(blocks, order, count, i, hot, hot_is32, nhot, flags, plan, paths, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -4307,6 +4586,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         }
     }
     section(&module, 10, &body);
+    ir_flags_plan_destroy(&flags_plan);
     free(fn.bytes);
     free(body.bytes);
     if (failed || module.failed || body.failed) {

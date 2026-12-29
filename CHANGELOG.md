@@ -264,6 +264,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, translated code no longer works out the CPU's condition flags between blocks that do
+  not read them: a colour-keyed blit takes 17 % less time and a byte-by-byte copy 16 % less (Node 22);
+  other loads change little. Images of code made ahead of time have to be made again
+  (`runtime/refactor/39-aot.md`, section 10.15).
 - `epoll_ctl` on an epoll that watches many descriptors no longer looks at each of them (8 times as
   fast with 400), nor does looking for a process that does not exist look at every one that ever
   ran. `sendmsg`, `recvmsg` and `socketpair` on AF_UNIX sockets take 10 to 15 % less time.
