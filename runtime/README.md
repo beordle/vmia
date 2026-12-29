@@ -304,7 +304,7 @@ The launcher opens the replacement device before releasing the current one. It k
 
 To verify selection under CrossOver, run the audio regression below with `--select-output` and `--select-input` set to two available non-default endpoints. IDs and exact display names are accepted by the test.
 
-Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it, or use VMIA's built-in `/dev/dsp` PCM audio (`--audio`, backed by CoreAudio/ALSA/WASAPI/WebAudio). For legacy PulseAudio bridge scripts, see the `legacy-archive` git tag.
+Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it, or use VMIA's own sound card (`--audio`: `/dev/snd` for ALSA programs and `/dev/dsp`, played by the host's CoreAudio, ALSA, WinMM or WebAudio; `refactor/62-audio.md`). For legacy PulseAudio bridge scripts, see the `legacy-archive` git tag.
 
 ```sh
 mkdir -m 700 -p /tmp/.vmia-audio

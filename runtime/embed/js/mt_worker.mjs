@@ -5,6 +5,8 @@
 // machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
+import {audioImports} from './audio.mjs';
+
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 let mainTimeOrigin = performance.timeOrigin;
 const monotonicNs = () => BigInt(Math.max(0, Math.round((performance.timeOrigin - mainTimeOrigin + performance.now()) * 1e6)));
@@ -203,7 +205,7 @@ function makeSyncHostFS(config, memory) {
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks) {
+function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks, audio) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -239,6 +241,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
   };
   const vmia = {
     aot_call: aotCall,
+    ...audioImports(audio, bytes),
     image_read: (offset, length, dstPtr) => {
       const reader = getImageRead();
       if (!reader) return -5;
@@ -266,7 +269,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin, audio}, postMsg, onMsg) {
   if (typeof timeOrigin === 'number') mainTimeOrigin = timeOrigin;
   const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
   const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
@@ -459,7 +462,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
 
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, nativeWasmHooks),
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, nativeWasmHooks, audio),
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;

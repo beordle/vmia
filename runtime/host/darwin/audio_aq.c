@@ -13,8 +13,9 @@
 #include <unistd.h>
 
 enum {
-    AQ_BUFFERS = 8,
+    AQ_BUFFERS = 32, // a bit each in free_mask; twice HOST_AUDIO_AHEAD, as a small write takes a whole one
     AQ_BUF_BYTES = 4096,
+    AQ_INPUT_BUFFERS = 8,
     AQ_MAX_STREAMS = 8,
     AQ_INPUT_RING_BYTES = 65536,
     AUDIO_FORMAT_LINEAR_PCM = 0x6C70636Du, // 'lpcm'
@@ -56,13 +57,14 @@ typedef int32_t (*AqEnqueueBufFn)(AqRef, AqBuffer *, uint32_t, const void *);
 typedef int32_t (*AqStartFn)(AqRef, const void *);
 typedef int32_t (*AqStopFn)(AqRef, uint8_t);
 typedef int32_t (*AqDisposeFn)(AqRef, uint8_t);
+typedef int32_t (*AqResetFn)(AqRef);
 
 typedef struct {
     int in_use;
     int null_mode;
     AqRef queue;
     AqBuffer *bufs[AQ_BUFFERS];
-    int free_mask;
+    uint32_t free_mask;
     int inflight;
     int started;
     pthread_mutex_t lock;
@@ -74,7 +76,7 @@ typedef struct {
     int null_mode;
     int closing;
     AqRef queue;
-    AqBuffer *bufs[AQ_BUFFERS];
+    AqBuffer *bufs[AQ_INPUT_BUFFERS];
     unsigned char ring[AQ_INPUT_RING_BYTES];
     size_t read_pos;
     size_t write_pos;
@@ -94,6 +96,7 @@ struct DarwinAudio {
     AqStartFn start;
     AqStopFn stop;
     AqDisposeFn dispose;
+    AqResetFn reset;
     AqStream streams[AQ_MAX_STREAMS];
     AqInputStream inputs[AQ_MAX_STREAMS];
     HostAudio host;
@@ -105,7 +108,7 @@ static void aq_callback(void *user, AqRef aq, AqBuffer *buf) {
     pthread_mutex_lock(&s->lock);
     for (int i = 0; i < AQ_BUFFERS; ++i) {
         if (s->bufs[i] == buf) {
-            s->free_mask |= (1 << i);
+            s->free_mask |= UINT32_C(1) << i;
             if (s->inflight > 0) --s->inflight;
             break;
         }
@@ -155,7 +158,7 @@ static int64_t aq_open(void *ctx, uint32_t sample_rate, uint32_t channels, uint3
             pthread_mutex_destroy(&s->lock);
             return -LINUX_ENOMEM;
         }
-        s->free_mask |= (1 << i);
+        s->free_mask |= UINT32_C(1) << i;
     }
     s->in_use = 1;
     return (int64_t)(slot + 1);
@@ -191,8 +194,8 @@ static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
             }
         }
         int idx = 0;
-        while (!(s->free_mask & (1 << idx))) ++idx;
-        s->free_mask &= ~(1 << idx);
+        while (!(s->free_mask & (UINT32_C(1) << idx))) ++idx;
+        s->free_mask &= ~(UINT32_C(1) << idx);
         ++s->inflight;
         pthread_mutex_unlock(&s->lock);
 
@@ -203,7 +206,7 @@ static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
         b->mAudioDataByteSize = (uint32_t)chunk;
         if (a->enqueue_buf(s->queue, b, 0, NULL) != 0) {
             pthread_mutex_lock(&s->lock);
-            s->free_mask |= (1 << idx);
+            s->free_mask |= UINT32_C(1) << idx;
             if (s->inflight > 0) --s->inflight;
             pthread_mutex_unlock(&s->lock);
             return done ? (int64_t)done : -LINUX_EIO;
@@ -215,6 +218,14 @@ static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
         done += chunk;
     }
     return (int64_t)done;
+}
+
+// The queue gives every buffer back through its callback, and plays on.
+static void aq_drop(void *ctx, uint32_t stream) {
+    DarwinAudio *a = ctx;
+    if (stream == 0 || stream > AQ_MAX_STREAMS) return;
+    AqStream *s = &a->streams[stream - 1];
+    if (s->in_use && s->started && !s->null_mode && a->reset) a->reset(s->queue);
 }
 
 static void aq_drain(void *ctx, uint32_t stream) {
@@ -311,7 +322,7 @@ static int64_t aq_open_input(void *ctx, uint32_t sample_rate, uint32_t channels,
         pthread_mutex_destroy(&s->lock);
         return -LINUX_EIO;
     }
-    for (int i = 0; i < AQ_BUFFERS; ++i) {
+    for (int i = 0; i < AQ_INPUT_BUFFERS; ++i) {
         if (a->alloc_buf(s->queue, AQ_BUF_BYTES, &s->bufs[i]) != 0 || !s->bufs[i] ||
             a->enqueue_buf(s->queue, s->bufs[i], 0, NULL) != 0) {
             s->closing = 1;
@@ -391,6 +402,7 @@ DarwinAudio *darwin_audio_start(char *why, size_t why_cap) {
     SYM(start, "AudioQueueStart");
     SYM(stop, "AudioQueueStop");
     SYM(dispose, "AudioQueueDispose");
+    SYM(reset, "AudioQueueReset");
 #undef SYM
     if (!a->new_output || !a->alloc_buf || !a->enqueue_buf || !a->start || !a->stop || !a->dispose) {
         if (why && why_cap) snprintf(why, why_cap, "AudioQueue symbols missing");
@@ -401,6 +413,7 @@ DarwinAudio *darwin_audio_start(char *why, size_t why_cap) {
         .ctx = a,
         .open = aq_open,
         .write = aq_write,
+        .drop = aq_drop,
         .drain = aq_drain,
         .close = aq_close,
         .open_input = a->new_input ? aq_open_input : NULL,

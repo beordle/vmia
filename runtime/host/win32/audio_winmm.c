@@ -11,7 +11,7 @@
 #include <string.h>
 
 enum {
-    WM_BUFFERS = 8,
+    WM_BUFFERS = 32, // twice HOST_AUDIO_AHEAD, as a small write takes a whole one
     WM_BUF_BYTES = 4096,
     WM_MAX_STREAMS = 8,
 };
@@ -103,6 +103,14 @@ static int64_t wm_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
     return (int64_t)done;
 }
 
+// Every buffer is done at once, and the device plays on.
+static void wm_drop(void *ctx, uint32_t stream) {
+    Win32Audio *a = ctx;
+    if (stream == 0 || stream > WM_MAX_STREAMS) return;
+    Win32AudioStream *s = &a->streams[stream - 1];
+    if (s->in_use && s->handle && a->wave_reset) a->wave_reset(s->handle);
+}
+
 static void wm_drain(void *ctx, uint32_t stream) {
     Win32Audio *a = ctx;
     if (stream == 0 || stream > WM_MAX_STREAMS) return;
@@ -149,7 +157,7 @@ Win32Audio *win32_audio_start(char *why, size_t why_cap) {
         win32_audio_stop(a);
         return NULL;
     }
-    a->host = (HostAudio){.ctx = a, .open = wm_open, .write = wm_write, .drain = wm_drain, .close = wm_close};
+    a->host = (HostAudio){.ctx = a, .open = wm_open, .write = wm_write, .drop = wm_drop, .drain = wm_drain, .close = wm_close};
     return a;
 }
 

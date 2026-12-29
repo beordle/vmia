@@ -3801,6 +3801,19 @@ int kernel_tmpfs_segment_object(Instance *instance, uint32_t mount, uint64_t ino
     return error;
 }
 
+int kernel_tmpfs_segment_read(Instance *instance, uint32_t mount, uint64_t ino, void *bytes, uint64_t size,
+                              uint64_t offset) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
+    if (!fs) return error;
+    uint32_t index = node_of_ino(fs, ino);
+    error = !index ? -LINUX_ENOENT : offset > UINT64_MAX - size || offset + size > node_at(fs, index)->size
+                                         ? -LINUX_EINVAL : read_bytes(fs, index, offset, bytes, size);
+    unlock(&view);
+    return error;
+}
+
 int kernel_tmpfs_segment_write(Instance *instance, uint32_t mount, uint64_t ino, const void *bytes, uint64_t size,
                                uint64_t offset) {
     KernelTmpFs view;

@@ -9,6 +9,7 @@
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
 #include "core/host_sync.h"
+#include "core/audio/card.h"
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
 #include "core/instance/camera.h"
@@ -177,7 +178,7 @@ static int devfs_hides(void *instance, const char *path) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || isa_path(name) || dri_path(name) || screen_path(name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || isa_path(name) || dri_path(name) || screen_path(name) || kernel_sound_node(current_instance(), name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -457,7 +458,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         bool camera = kernel_camera_generation(current_instance()) != 0, dri = dri_path("dri") != 0,
              dsp = dsp_path(KERNEL_AUDIO_NODE) != 0, screen = screen_path("fb0") != 0, isa = isa_path("vmia-isa") != 0;
         KernelDirEntry *entries =
-            malloc((count + serial_count + (unsigned)camera + (unsigned)dri + (unsigned)dsp + (unsigned)pts +
+            malloc((count + serial_count + (unsigned)camera + (unsigned)dri + 2 * (unsigned)dsp + (unsigned)pts +
                     2 * (unsigned)screen + (unsigned)isa +
                     (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
@@ -493,6 +494,8 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             KernelStat info;
             kernel_audio_stat(&info);
             entries[count++] = (KernelDirEntry){KERNEL_AUDIO_NODE, info.ino, KERNEL_DT_CHR};
+            kernel_sound_stat(KERNEL_SOUND_FOLDER, &info);
+            entries[count++] = (KernelDirEntry){KERNEL_SOUND_DIRECTORY, info.ino, KERNEL_DT_DIR};
         }
         int list_error = fs->storage ? kernel_tmpfs_list_root(fs->storage, &entries, &count) : 0;
         if (list_error) {
@@ -554,12 +557,31 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         return screen_path(name) == 1 ? kernel_fb_open(current_instance(), (unsigned)kflags, &out->resource)
                                       : kernel_evdev_open(current_instance(), (unsigned)kflags, &out->resource);
     }
-    if (dsp_path(name)) {
+    KernelSoundNode sound = kernel_sound_node(current_instance(), name);
+    if (sound == KERNEL_SOUND_FOLDER) {
+        KernelDirEntry *entries = malloc((KERNEL_SOUND_NODES + 1) * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        KernelStat info;
+        size_t count = 0;
+        kernel_sound_stat(sound, &info);
+        uint64_t folder = info.ino;
+        entries[count++] = (KernelDirEntry){".", folder, KERNEL_DT_DIR};
+        entries[count++] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        for (int node = KERNEL_SOUND_FOLDER + 1; node < KERNEL_SOUND_NODES; ++node) {
+            kernel_sound_stat((KernelSoundNode)node, &info);
+            entries[count] = (KernelDirEntry){.ino = info.ino, .type = KERNEL_DT_CHR};
+            snprintf(entries[count].name, sizeof(entries[count].name), "%s", kernel_sound_name((KernelSoundNode)node));
+            ++count;
+        }
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, count, folder, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    if (sound || dsp_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         *out = (KernelOpened){0};
-        return kernel_audio_open(current_instance(), (unsigned)kflags, &out->resource);
+        return sound ? kernel_sound_open(current_instance(), sound, (unsigned)kflags, &out->resource)
+                     : kernel_audio_open(current_instance(), (unsigned)kflags, &out->resource);
     }
     if (tty_path(fs, name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -728,6 +750,11 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->nlink = 2;
         return 0;
     case 3: kernel_evdev_stat(out); return 0;
+    }
+    KernelSoundNode sound = kernel_sound_node(current_instance(), name);
+    if (sound) {
+        kernel_sound_stat(sound, out);
+        return 0;
     }
     if (dsp_path(name)) {
         kernel_audio_stat(out);

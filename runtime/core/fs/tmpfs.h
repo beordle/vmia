@@ -332,6 +332,9 @@ int kernel_tmpfs_segment_adopt(struct Instance *instance, const char *name, uint
 // mappings name: what a restore maps an attach of an older snapshot with.
 int kernel_tmpfs_segment_object(struct Instance *instance, uint32_t mount, uint64_t ino, uint64_t end,
                                 int64_t *handle, uint64_t *capacity, uint64_t *identity);
+// Copies `size` bytes at `offset` of a segment's node out, as the processes that map it see them.
+int kernel_tmpfs_segment_read(struct Instance *instance, uint32_t mount, uint64_t ino, void *bytes, uint64_t size,
+                              uint64_t offset);
 // Writes `size` bytes at `offset` of a segment's node: an older snapshot's bytes.
 int kernel_tmpfs_segment_write(struct Instance *instance, uint32_t mount, uint64_t ino, const void *bytes,
                                uint64_t size, uint64_t offset);

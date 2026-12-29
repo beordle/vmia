@@ -277,6 +277,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 -Wl,-z,lazy "$here/xsave.c" -o "$out/xsave_dynamic"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/sound.c" -o "$out/sound"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
@@ -3082,6 +3083,20 @@ snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root "$confined" /counter
 expect "$test_name" 0 $restore --root "$confined" "$out/$test_name.snap"
 expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
+# The sound card (refactor/62-audio.md; tests/linux/sound.c): its calls as Linux's, by its own checks (no
+# host here has a card to compare with), and what it plays, into a file: the ramp the program wrote,
+# in one stream each time, whole. Over a snapshot the device plays on, at its place by the guest's clock.
+python3 -c 'import struct, sys
+sys.stdout.buffer.write(struct.pack("<88200H", *(i & 0xffff for i in range(88200))))' >"$out/ramp.raw"
+expect sound 0 $run --audio --debug "audio-file=$out/sound.snd" --root / "$out/sound"
+expect sound-samples 0 python3 "$here/audio_file.py" "$out/sound.snd" --expect "$out/ramp.raw"
+expect sound-none 1 $run --root / "$out/sound"
+snapshot_run sound-held 'sound: holding' --audio --debug "audio-file=$out/sound-held-1.snd" --cpu x86-64-v2 --root / \
+    "$out/sound" held
+expect sound-held 0 $restore --audio --debug "audio-file=$out/sound-held-2.snd" --root / "$out/sound-held.snap"
+expect_line sound-held stdout 'sound: held: ok'
+expect sound-held-silent 0 $restore --root / "$out/sound-held.snap"
+expect_line sound-held-silent stdout 'sound: no card'
 # The guest machine of a program in a root, and of a snapshot, as macOS's AArch64 vmia reads them
 # to hand an x86-64 guest to its x86-64 vmia (refactor/06-hosts.md section 6.4.7): x86-64 here.
 # It reads the snapshot of shadow-snapshot-confined: in that family's shard.

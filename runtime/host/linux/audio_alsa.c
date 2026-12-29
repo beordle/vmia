@@ -22,6 +22,7 @@ enum {
     VMIA_ALSA_ACCESS_RW_INTERLEAVED = 3,
     PA_STREAM_PLAYBACK = 1,
     PA_SAMPLE_S16LE = 3,
+    ALSA_BUFFER_US = 400000, // HOST_AUDIO_AHEAD at 44100 Hz stereo; start_playing makes it heard at once
 };
 
 typedef struct {
@@ -58,10 +59,13 @@ struct LinuxAudio {
     SndPcmWriteiFn alsa_writei;
     SndPcmPrepareFn alsa_prepare;
     SndPcmDrainFn alsa_drain;
+    SndPcmDrainFn alsa_drop;
+    SndPcmDrainFn alsa_start;
     SndPcmCloseFn alsa_close;
     PaSimpleNewFn pa_new;
     PaSimpleWriteFn pa_write;
     PaSimpleDrainFn pa_drain;
+    PaSimpleDrainFn pa_flush;
     PaSimpleFreeFn pa_free;
     LinuxAudioStream streams[LINUX_AUDIO_MAX_STREAMS];
     HostAudio host;
@@ -124,7 +128,7 @@ static int kernel_pcm_open(uint32_t sample_rate, uint32_t channels) {
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1;
     sw.avail_min = period_size;
-    sw.start_threshold = period_size;
+    sw.start_threshold = 1;
     sw.stop_threshold = buffer_size;
     sw.boundary = buffer_size;
     while (sw.boundary * 2 <= (unsigned long)(LONG_MAX / 2)) sw.boundary *= 2;
@@ -158,7 +162,7 @@ static int64_t la_open(void *ctx, uint32_t sample_rate, uint32_t channels, uint3
         if (a->alsa_open(&s->handle, "default", VMIA_ALSA_STREAM_PLAYBACK, 0) < 0 || !s->handle)
             return -LINUX_EIO;
         if (a->alsa_set_params(s->handle, VMIA_ALSA_FORMAT_S16_LE, VMIA_ALSA_ACCESS_RW_INTERLEAVED,
-                               channels, sample_rate, 1, 50000) < 0) {
+                               channels, sample_rate, 1, ALSA_BUFFER_US) < 0) {
             a->alsa_close(s->handle);
             s->handle = NULL;
             return -LINUX_EIO;
@@ -199,7 +203,25 @@ static int64_t la_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
         a->alsa_prepare(s->handle);
         wr = a->alsa_writei(s->handle, pcm, frames);
     }
+    // alsa-lib would start with the buffer full; refused where it already plays.
+    if (wr > 0 && a->alsa_start) (void)a->alsa_start(s->handle);
     return wr < 0 ? -LINUX_EIO : (int64_t)((size_t)wr * s->frame_bytes);
+}
+
+static void la_drop(void *ctx, uint32_t stream) {
+    LinuxAudio *a = ctx;
+    if (stream == 0 || stream > LINUX_AUDIO_MAX_STREAMS) return;
+    LinuxAudioStream *s = &a->streams[stream - 1];
+    if (!s->in_use) return;
+    int err = 0;
+    if (a->mode == 2 && s->fd >= 0) {
+        if (ioctl(s->fd, SNDRV_PCM_IOCTL_DROP) == 0) (void)ioctl(s->fd, SNDRV_PCM_IOCTL_PREPARE);
+    } else if (a->mode == 1 && s->handle && a->pa_flush) {
+        a->pa_flush(s->handle, &err);
+    } else if (a->mode == 0 && s->handle && a->alsa_drop && a->alsa_prepare) {
+        a->alsa_drop(s->handle);
+        a->alsa_prepare(s->handle);
+    }
 }
 
 static void la_drain(void *ctx, uint32_t stream) {
@@ -241,11 +263,11 @@ LinuxAudio *linux_audio_start(char *why, size_t why_cap) {
 #define SYM(f, n) do { void *_p = dlsym(lib, n); memcpy(&a->f, &_p, sizeof(_p)); } while (0)
         SYM(alsa_open, "snd_pcm_open"); SYM(alsa_set_params, "snd_pcm_set_params");
         SYM(alsa_writei, "snd_pcm_writei"); SYM(alsa_prepare, "snd_pcm_prepare");
-        SYM(alsa_drain, "snd_pcm_drain"); SYM(alsa_close, "snd_pcm_close");
+        SYM(alsa_drain, "snd_pcm_drain"); SYM(alsa_drop, "snd_pcm_drop"); SYM(alsa_start, "snd_pcm_start"); SYM(alsa_close, "snd_pcm_close");
 #undef SYM
         if (a->alsa_open && a->alsa_set_params && a->alsa_writei && a->alsa_close) {
             a->mode = 0;
-            a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drain = la_drain, .close = la_close};
+            a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drop = la_drop, .drain = la_drain, .close = la_close};
             return a;
         }
         dlclose(lib);
@@ -257,10 +279,10 @@ LinuxAudio *linux_audio_start(char *why, size_t why_cap) {
         a->mode = 1;
 #define SYM(f, n) do { void *_p = dlsym(lib, n); memcpy(&a->f, &_p, sizeof(_p)); } while (0)
         SYM(pa_new, "pa_simple_new"); SYM(pa_write, "pa_simple_write");
-        SYM(pa_drain, "pa_simple_drain"); SYM(pa_free, "pa_simple_free");
+        SYM(pa_drain, "pa_simple_drain"); SYM(pa_flush, "pa_simple_flush"); SYM(pa_free, "pa_simple_free");
 #undef SYM
         if (a->pa_new && a->pa_write && a->pa_free) {
-            a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drain = la_drain, .close = la_close};
+            a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drop = la_drop, .drain = la_drain, .close = la_close};
             return a;
         }
         dlclose(lib);
@@ -268,7 +290,7 @@ LinuxAudio *linux_audio_start(char *why, size_t why_cap) {
     }
     if (access("/dev/snd/pcmC0D0p", R_OK | W_OK) == 0) {
         a->mode = 2;
-        a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drain = la_drain, .close = la_close};
+        a->host = (HostAudio){.ctx = a, .open = la_open, .write = la_write, .drop = la_drop, .drain = la_drain, .close = la_close};
         return a;
     }
     free(a);

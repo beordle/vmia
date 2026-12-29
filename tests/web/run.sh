@@ -76,6 +76,8 @@ root=${VMIA_TEST_ROOTFS:-}
 "$node" "$repo/tests/web/snapshots_unit.mjs" || exit 1
 # The page's Worker (runtime/embed/web/cloudflare/site.mjs) with stand-ins for R2 and its bindings.
 "$node" "$repo/tests/web/site_unit.mjs" || exit 1
+# The page's mixer of the guest's sound (runtime/embed/web/mixer.mjs), on a clock of its own.
+"$node" "$repo/tests/web/mixer_unit.mjs" || exit 1
 # What the deploy's sync sends, deletes, and keeps for the shared sessions (sync_r2.py).
 python3 "$repo/tests/web/sync_r2_unit.py" || exit 1
 
@@ -88,9 +90,15 @@ mkdir -p "$out/root/usr/local/bin"
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/matrix/counter.c" -o "$out/root/usr/local/bin/counter"
 # The instance's screen's program (tests/android/screen.c): it paints /dev/fb0 and reads the touchscreen.
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/android/screen.c" -o "$out/root/usr/local/bin/android-screen"
+# A tone, for what the page plays (tests/web/sound.mjs).
+"$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/linux/sound.c" -o "$out/root/usr/local/bin/sound"
 ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
 # The native vmia that restores what the page pushes back.
 ZIG=$zig sh "$repo/runtime/tools/build_linux.sh" "$out/native" >"$out/native.log" 2>&1 ||
     { cat "$out/native.log" >&2; exit 1; }
 rm -rf "$out/site/cos" "$out/save"
+case ",$browsers," in
+    *,chromium,*) "$node" "$repo/tests/web/sound.mjs" "$playwright" "$out/site" 'sound tone' 2 440 chromium || exit 1 ;;
+    *) printf '%s\n' 'web: sound: skipped: chromium not installed' ;;
+esac
 "$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out" "$out/native/vmia"

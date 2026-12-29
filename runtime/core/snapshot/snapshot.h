@@ -326,6 +326,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_UNIX = 16,      // an AF_UNIX socket endpoint (core/net/unix_socket.c)
     KERNEL_SNAPSHOT_FILE_GPU = 17,       // a retired GPU render-node descriptor (core/gpu/virtgpu.c)
     KERNEL_SNAPSHOT_FILE_IMAGE = 18, // pinned root image record and open description state
+    KERNEL_SNAPSHOT_FILE_SOUND = 19, // a device of the sound card (core/audio/card.h)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds

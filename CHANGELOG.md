@@ -16,6 +16,12 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- Sound for ALSA programs, and so for Windows programs under Wine: with `--audio` an instance has a sound
+  card (`/dev/snd`, beside the `/dev/dsp` there was). The browser page has one by default (`?audio=off` for
+  none) and plays 50 ms behind the guest, more only where that proves too little. A snapshot keeps
+  the sound at its place against the picture; a moment of it may be lost
+  (`runtime/refactor/62-audio.md`). Playback only; it has been heard on Linux through a recording and
+  in Chromium, while macOS and Windows hosts are compiled only.
 - arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
   AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
   hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of

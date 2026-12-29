@@ -107,6 +107,9 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/audio_file.c host host  --debug audio-file: the recorder's callback table
+host/posix/audio_file.c output host  --debug audio-file: the file this host process records the sound in
+host/posix/audio_file.c streams host  --debug audio-file: numbers this host process's streams
 host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
 host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
 host/posix/control.c held_once host  starts held_commands' fork handlers

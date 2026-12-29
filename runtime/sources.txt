@@ -166,7 +166,11 @@ core/fs/binder.c
 core/fs/camera.c
 core/fs/fbdev.c
 core/fs/evdev.c
+core/audio/audio.c
 core/audio/dsp.c
+core/audio/card.c
+core/audio/pcm.c
+core/audio/pcm_params.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
 core/fs/power.c
@@ -1026,6 +1030,7 @@ host/darwin/audio_aq.c
 [gpu-linux]
 host/linux/gles_egl.c
 host/linux/audio_alsa.c
+host/posix/audio_file.c
 
 [gpu-win32]
 host/win32/gles_wgl.c

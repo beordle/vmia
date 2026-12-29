@@ -1,5 +1,6 @@
 // Snapshots of a guest process, and restoring one (core/snapshot/snapshot.h, refactor/11-snapshot.md).
 
+#include "core/audio/card.h"
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/format.h"
@@ -3202,6 +3203,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
         &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind, &kernel_gpu_snapshot_kind,
+        &kernel_sound_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];

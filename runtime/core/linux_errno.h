@@ -50,6 +50,7 @@
     X(ENODATA,         61)  \
     X(ETIME,           62)  \
     X(EREMOTE,         66)  \
+    X(EBADFD,          77)  \
     X(ENOLINK,         67)  \
     X(ELIBBAD,         80)  \
     X(EPROTO,          71)  \

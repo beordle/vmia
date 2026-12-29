@@ -201,7 +201,7 @@ static int64_t pty_read(void *object, void *buffer, size_t count, unsigned flags
 }
 
 static int64_t pty_next_deadline(void *object, uint32_t interest) {
-    (void)interest;
+    if (!(interest & GUEST_EVENT_IN)) return -1; // VTIME is a read's
     PtyFile *file = object;
     if (file->master) return -1;
     lock(file->instance);

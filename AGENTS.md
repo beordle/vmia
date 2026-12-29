@@ -96,6 +96,7 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 | `--isa aarch64` | x86-64 processes may run AArch64 code on their own threads through `/dev/vmia-isa` (x86-64 Linux hosts; `runtime/refactor/60-native-bridge.md`); without it the device is not there |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct; on WebAssembly `wss://RELAY/`, a Wisp relay (`runtime/refactor/40-wisp.md`) |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
+| `--audio` | a sound card in the guest (`/dev/snd`, `/dev/dsp`), played by the host; the browser page has one unless `?audio=off`. `--debug audio-file=FILE` records it instead (`runtime/refactor/62-audio.md`) |
 | `--serial HOST GUEST` | a host serial port (Linux `/dev/tty*`, macOS `/dev/cu.*`, Windows `COMn`) as the guest's `/dev/ttyUSBn` or `/dev/ttyACMn` |
 | `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
 | `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |

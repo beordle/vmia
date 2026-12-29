@@ -168,6 +168,7 @@
 #include "core/gpu/virtgpu.h"
 #include "../core/host.h"
 #include "host/linux/audio_alsa.h"
+#include "host/posix/audio_file.h"
 #include "display/gui_linux.h"
 #include "host/linux/gles_egl.h"
 #include "core/instance/instance.h"
@@ -4483,6 +4484,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
     {"darwin-gpu-trace", "0|1|2|3", "trace Vulkan render passes, pipelines, draw calls (3 enables shadow cache check)"},
     {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
+    {"audio-file", "FILE", "with --audio: write the sound to FILE instead of playing it (host/posix/audio_file.h)"},
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {"syscall-stats", "SECONDS",
      "each guest thread counts its system calls and their time, and says which every SECONDS (0: as it ends; as strace -c)"},
@@ -4659,6 +4661,14 @@ static void start_darwin_gpu(const RunSpec *spec) {
     (void)linux_darwin_host();
 }
 
+static const HostAudio *start_host_audio(void) {
+    char why[160] = "cannot initialize audio";
+    const char *file = debug_option("audio-file");
+    const HostAudio *host = file ? posix_audio_file(file) : linux_audio_host(linux_audio_start(why, sizeof(why)));
+    if (!host) fail(file ? "cannot write the file of --debug audio-file" : why);
+    return host;
+}
+
 static void enter_linux_sandbox(const RunSpec *spec) {
     if (spec->unsafe) return;
     const char *read_paths[64];
@@ -4694,6 +4704,13 @@ static void enter_linux_sandbox(const RunSpec *spec) {
         // The one directory of the state directory the worker may write: compiled shaders, which it
         // alone makes and reads. No translation, socket or image is in it.
         if (!vulkan_cache(spec, vk_cache, sizeof(vk_cache)) && wcount < 64) write_paths[wcount++] = vk_cache;
+    }
+    if (spec->audio && !debug_option("audio-file")) {
+        // The sound devices, which are opened as the guest plays, and what alsa-lib reads then.
+        static const char *const configuration[] = {"/usr/share/alsa", "/etc/alsa", "/etc/asound.conf"};
+        for (size_t i = 0; i < sizeof(configuration) / sizeof(configuration[0]); ++i)
+            if (rcount < 64 && access(configuration[i], R_OK) == 0) read_paths[rcount++] = configuration[i];
+        if (wcount < 64 && access("/dev/snd", R_OK) == 0) write_paths[wcount++] = "/dev/snd";
     }
     const HostSandboxPolicy policy = {
         .read_paths = read_paths,
@@ -4814,6 +4831,7 @@ int instance_run(const RunSpec *spec) {
     // The file --debug gui-dump-png names, opened before the sandbox, which grants no such path.
     FILE *gui_dump = spec->gui && debug_option("gui-dump-png") ? fopen(debug_option("gui-dump-png"), "wb") : NULL;
     if (spec->gui && debug_option("gui-dump-png") && !gui_dump) fail("cannot open the file of --debug gui-dump-png");
+    const HostAudio *host_audio = spec->audio ? start_host_audio() : NULL; // its libraries and file, before the sandbox
     RunGui gui = {0};
     if (spec->gui) {
         char why[160] = "cannot initialize display";
@@ -4868,11 +4886,8 @@ int instance_run(const RunSpec *spec) {
         if (!worker.instance.instance.gpu) fail("cannot initialize virtio-gpu");
     }
     if (spec->audio) {
-        char why[160] = "cannot initialize audio";
-        LinuxAudio *audio = linux_audio_start(why, sizeof(why));
-        if (!audio) fail(why);
-        worker.instance.instance.audio = kernel_audio_new(linux_audio_host(audio));
-        if (!worker.instance.instance.audio) fail("cannot initialize /dev/dsp");
+        worker.instance.instance.audio = kernel_audio_new(host_audio);
+        if (!worker.instance.instance.audio) fail("cannot initialize the sound devices");
     }
     int darwin_gui_compositor_staged = linux_stage_darwin_gui_plugins(spec);
     if (spec->gui) {

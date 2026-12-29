@@ -84,8 +84,8 @@ const gui = query.has('gui')
 // ?gpu=webgpu or ?gpu=webgl2 pins the backend.
 const gpuParam = query.get('gpu');
 const gpu = (gpuParam === '0' || gpuParam === 'off' || gpuParam === 'false') ? null : (gpuParam || 'auto');
-const audio = query.has('audio');
-const audioPlayer = audio ? new WebAudioPlayer() : null;
+// The guest has a sound card (audio.mjs); ?audio=off: none.
+const audioPlayer = ['0', 'off', 'false'].includes(query.get('audio')) ? null : new WebAudioPlayer();
 globalThis.vmiaAudio = audioPlayer;
 // ?restore=URL: a shared session (or any snapshot an http(s) URL serves), loaded as Load loads a
 // file; with &lazy=1 restored lazily over range requests instead (worker.mjs).
@@ -117,6 +117,10 @@ function newWorker() {
   worker?.terminate();
   worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
   worker.onmessage = fromWorker;
+  if (audioPlayer) {
+    const port = audioPlayer.connect();
+    worker.postMessage({type: 'audio', port}, [port]);
+  }
   workerStarted = false;
   worker.onerror = event => {
     if (workerStarted) say(`vmia: ${event.message || 'an error in the worker'}`, true);
@@ -443,7 +447,7 @@ async function load(file, {ask = true, label = file?.name} = {}) {
   // The same GPU and audio as a shell started here: a session saved with a driver file open
   // reopens it by path, which only an instance with the GPU's drivers has.
   worker.postMessage({type: 'start', load: file, loadName: label, size: {cols: terminal.cols, rows: terminal.rows},
-                      gpu, audio, ...settings, restore: undefined, postcopy: undefined});
+                      gpu, ...settings, restore: undefined, postcopy: undefined});
 }
 saveBtn?.addEventListener('click', () => save(false));
 shareBtn?.addEventListener('click', share);
@@ -661,9 +665,6 @@ function fromWorker({data}) {
   case 'install_progress':
     handleInstallProgress(data);
     break;
-  case 'audio-open': audioPlayer?.open(data.id, data.rate, data.channels, data.bits); break;
-  case 'audio-write': audioPlayer?.write(data.id, data.pcm); break;
-  case 'audio-close': audioPlayer?.close(data.id); break;
   }
 }
 
@@ -715,7 +716,7 @@ const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, 
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};
 if (gui) startDesktop();
 else if (restoreLink) openShared(restoreLink);
-else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
+else worker.postMessage({type: 'start', gpu, cols: terminal.cols, rows: terminal.rows, ...settings});
 
 // ?restore=URL (a Share link): the snapshot fetched whole, then loaded as a file is. What fails says
 // why on the terminal: never a blank one.
@@ -950,7 +951,7 @@ function startDesktop() {
   // ?gui-settings=SETTINGS: --gui=SETTINGS (run_spec.h's run_gui_parse), as screen=480x800,wayland=off
   // for a guest that draws on the instance's screen (/dev/fb0) and reads its touchscreen.
   const guiSettings = query.get('gui-settings') || undefined;
-  worker.postMessage({type: 'start', gui, guiSettings, gpu, audio, canvas, width, height, ratio, prefer, ...settings},
+  worker.postMessage({type: 'start', gui, guiSettings, gpu, canvas, width, height, ratio, prefer, ...settings},
                      [canvas]);
   let resizeTimer = 0;
   new ResizeObserver(() => {

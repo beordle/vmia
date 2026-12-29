@@ -452,10 +452,16 @@ async function loadSnapshot(data, wasm, output, settings) {
   if (!stopped) postMessage({type: 'exit', status: result.status});
 }
 
+let audioPort; // without one the guest has no sound card
+
 onmessage = async ({data}) => {
   if (data.type === 'canvas') { // the page's new canvas, for follow
     canvasWanted?.(data.canvas);
     canvasWanted = null;
+    return;
+  }
+  if (data.type === 'audio') { // where this session's sound goes (audio.mjs), before 'start'
+    audioPort = data.port;
     return;
   }
   if (data.type !== 'start') {
@@ -485,7 +491,6 @@ onmessage = async ({data}) => {
           : fetchJson('rootfs.aot.json').catch(() => null))
       : null;
     trail(isMt ? 'vmia-mt.wasm compiled' : 'vmia.wasm compiled');
-    let nextAudioId = 1;
     const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       // vmia's own messages: the guest's go through its terminal, which ends lines as a terminal
@@ -495,24 +500,12 @@ onmessage = async ({data}) => {
         postMessage({type: 'output', bytes: lines}, [lines.buffer]);
       },
       network: data.wisp ? new WispNetwork({ticket: data.ticket}) : undefined,
-      audio: data.audio ? {
-        open: (rate, channels, bits) => {
-          const id = nextAudioId++;
-          postMessage({type: 'audio-open', id, rate, channels, bits});
-          return id;
-        },
-        write: (id, pcm) => {
-          const len = pcm.byteLength;
-          postMessage({type: 'audio-write', id, pcm}, [pcm.buffer]);
-          return len;
-        },
-        close: id => postMessage({type: 'audio-close', id}),
-      } : undefined,
+      audio: audioPort,
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
       ioActivity: info => postMessage({type: 'io', ...info}),
     };
-    const audio = data.audio ? ['--audio'] : [];
+    const audio = audioPort ? ['--audio'] : [];
     const isDesktop = Array.isArray(data.gui) && data.gui.length > 0;
     let gpuBackend = '';
     let overlayScreen = null;
@@ -763,7 +756,7 @@ onmessage = async ({data}) => {
     // time) for whoever opens the console.
     console.info(`vmia: ${data.isolated ? 'cross-origin isolated (vmia-mt.wasm)' : 'not cross-origin isolated (vmia.wasm)'}` +
                  `${aot.enabled ? '' : ', every block in the interpreter'}`);
-    postMessage({type: 'ready', text: `Ready: an Alpine Linux shell, running in this tab${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}`});
+    postMessage({type: 'ready', text: `Ready: an Alpine Linux shell, running in this tab${gpuBackend}${networkOf(data)}`});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     console.error('vmia worker error:', error?.stack || error);

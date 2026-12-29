@@ -67,6 +67,7 @@
 // A GPU (refactor/41-gpu.md): with `output.gl`, an object whose imports(memory) is the module "gl"
 // the GPU's GL calls import (embed/web/gl.mjs makes one on WebGL2; `memory()` is the module's
 // memory), `vmia run --gpu ...` gives the guest /dev/dri/renderD128. Without one, --gpu fails.
+import {audioImports} from './audio.mjs';
 import {netImports} from './net.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
 import {
@@ -410,6 +411,7 @@ export class Vmia {
       native_wasm_resume: (proc, tid, ret) => vmia.#nativeWasmResume(proc >>> 0, tid >>> 0, ret),
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
+      ...audioImports(output.audio, () => new Uint8Array(getMemory().buffer)),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
       ...hostfsImports(output.hostfs, () => getMemory()),
     }};
@@ -2919,14 +2921,21 @@ export class Vmia {
         module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase,
         hostfsConfig, wakeBuffer, timeOrigin: performance.timeOrigin,
       };
+      const transfer = [];
+      if (this.#output.audio) { // its own way to the player (audio.mjs)
+        const {port1, port2} = new MessageChannel();
+        this.#output.audio.postMessage({what: 'port', port: port1}, [port1]);
+        payload.audio = port2;
+        transfer.push(port2);
+      }
       if (isNode) {
-        const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
+        const w = new NodeWorker(workerUrl, {workerData: payload, transferList: transfer, execArgv: []});
         w.on('message', onWorkerMsg);
         this.#workers.push(w);
       } else if (typeof Worker === 'function') {
         const w = new Worker(workerUrl, {type: 'module'});
         w.onmessage = ev => onWorkerMsg(ev.data);
-        w.postMessage(payload);
+        w.postMessage(payload, transfer);
         this.#workers.push(w);
       }
     }
@@ -4378,13 +4387,6 @@ export class Vmia {
       },
       display_present_gpu: (id, resource, width, height, scale, alpha) =>
         to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
-      audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
-      audio_write: (stream, ptr, bytes) => {
-        if (!this.#output.audio?.write) return -1;
-        const copy = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + bytes);
-        return this.#output.audio.write(stream, copy);
-      },
-      audio_close: stream => this.#output.audio?.close?.(stream),
     };
   }
 

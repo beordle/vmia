@@ -782,9 +782,11 @@ static int64_t blocking_transfer(GuestFdResource resource, KernelFileTransfer ho
     if (!wq) return -LINUX_EAGAIN;
     uint32_t interest = writing ? GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP
                                 : GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR;
-    // A timer file's read ends at its next expiry, which the wait then counts as a wake-up.
-    int timer = how == KERNEL_FILE_READ && resource.ops->next_deadline_ns;
-    int64_t deadline = timer ? resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN) : -1;
+    // A file that time changes (a timer's expiry, room in a sound device) says when it next does,
+    // which the wait then counts as a wake-up.
+    int timer = (how == KERNEL_FILE_READ || how == KERNEL_FILE_WRITE) && resource.ops->next_deadline_ns;
+    uint32_t direction = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
+    int64_t deadline = timer ? resource.ops->next_deadline_ns(resource.metadata, direction) : -1;
 
     KernelTask *task = kernel_current;
     if (kernel_park_may(task)) {
@@ -813,7 +815,7 @@ static int64_t blocking_transfer(GuestFdResource resource, KernelFileTransfer ho
             break;
         }
         if (timer)
-            deadline = resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN);
+            deadline = resource.ops->next_deadline_ns(resource.metadata, direction);
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
         int wait_rc = kernel_blocker_wait_interruptible(&blocker, deadline);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);

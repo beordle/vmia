@@ -501,6 +501,18 @@ else
     printf '%s\n' 'wasm: SCM_RIGHTS of each kind of file: does not run natively here, skipped'
 fi
 
+# The sound card (tests/linux/sound.c), what it plays (its ramp, whole), and a snapshot while it plays:
+# both as the browser page's mixer hears them (refactor/62-audio.md, section 4).
+mkdir -p "$out/sound"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/sound.c" -o "$out/sound/sound"
+python3 "$runtime/tools/pack_rootfs.py" "$out/sound" "$out/sound.pack" >/dev/null
+python3 -c 'import struct, sys
+sys.stdout.buffer.write(struct.pack("<88200H", *(i & 0xffff for i in range(88200))))' >"$out/ramp.raw"
+bounded "$guest_limit" 'the sound card' "$node" "$repo/tests/wasm/sound.mjs" --expect "$out/ramp.raw" \
+    "$out/vmia.wasm" "$out/sound.pack" /sound || failures=$((failures + 1))
+bounded "$guest_limit" 'sound through a snapshot' "$node" "$repo/tests/wasm/sound.mjs" --snapshot 'sound: holding' \
+    "$out/vmia.wasm" "$out/sound.pack" /sound held || failures=$((failures + 1))
+
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
 # pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;
 # what the embedder hands over is typed at it. Its output modes end lines with CR LF, as Linux's;

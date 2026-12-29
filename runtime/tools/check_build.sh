@@ -87,6 +87,8 @@
 #    tests/linux/isa_call.c, refactor/60-native-bridge.md), its functions' values against
 #    qemu-aarch64's when it is there; and the native bridge over it (runtime/guest/bridge/) under a
 #    program that plays Android's runtime (tests/linux/isa_bridge.c; with VMIA_TEST_ROOTFS).
+#    The sound card (--audio) plays what a guest wrote, sample for sample, and at its place over a
+#    snapshot (tests/linux/sound.c, tests/linux/audio_file.py; refactor/62-audio.md).
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
 #    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
@@ -107,6 +109,7 @@
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
 #    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs), the interpreter's links between
 #    blocks with two processes' other code at one address (tests/linux/chain_owner.c),
+#    the sound card as the browser page would hear it (tests/wasm/sound.mjs),
 #    each command again recording a profile and again with the image of code made ahead
 #    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
 #    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
@@ -131,7 +134,9 @@
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
 #    context and natively (section 6.7); the instance's screen (?gui-settings=screen=WxH,wayland=off,
 #    refactor/40-display.md section 8) shows tests/android/screen.c's framebuffer, a click and two
-#    touches reach its touchscreen (OUT_DIR/H/screen.png). First, the wisp.me homepage (website/, through its Worker)
+#    touches reach its touchscreen (OUT_DIR/H/screen.png); a guest's tone is recorded where Chromium
+#    plays it, unbroken and of its pitch and length (tests/web/sound.mjs; the mixer alone first,
+#    tests/web/mixer_unit.mjs). First, the wisp.me homepage (website/, through its Worker)
 #    in Chromium at 390 and 1280 px, both languages, with no console error and nothing off its own
 #    origin (tests/website/home.mjs; it needs no VMIA_TEST_ROOTFS). Skipped without Node,
 #    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
@@ -368,6 +373,7 @@ runtime/tools/static_analysis_known.txt J
 .clang-tidy                         J
 runtime/tools/layout_*              A
 runtime/core/snapshot/*             *JMF
+runtime/core/audio/*                *JVH
 runtime/core/fetch/*                *JF
 runtime/core/fs/imagefs*            *JF
 runtime/core/util/archive*          *JF
@@ -515,6 +521,8 @@ tests/linux/share.c                 LS
 tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
+tests/linux/sound.c                 LKVH
+tests/linux/audio_file.py           L
 tests/linux/fork_after_write.c      V
 tests/linux/isa_*                   LK
 tests/linux/*                       LK
