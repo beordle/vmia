@@ -194,7 +194,14 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
     return host;
 }
 
+static void notify_lifecycle(void *context) {
+    LinuxProcessHost *host = context;
+    if (host && host->instance && host->instance->wake && host->instance->events)
+        kernel_wake_notify(host->instance->wake, &host->instance->events->host_requests, GUEST_EVENT_IN);
+}
+
 const KernelProcessTableHost linux_process_table_host = {
     .child_signal_mailbox = 1, .yield = yield_host, .alive = linux_host_alive,
     .wait = wait_children,
-    .collect = reap_host_children, .notify = notify_parent, .receive = receive_children};
+    .collect = reap_host_children, .notify = notify_parent, .lifecycle = notify_lifecycle,
+    .receive = receive_children};

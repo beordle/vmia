@@ -390,6 +390,28 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         if (wq->events[idx].event.filter == -8) { // EVFILT_MACHPORT: resync pending with restored queue
             const DarwinPort *port = kernel_darwin_receive_port(st, (uint32_t)wq->events[idx].event.ident);
             wq->events[idx].pending = (port && port->message_count) ? 1u : 0u;
+        } else if (wq->events[idx].event.filter == DARWIN_EVFILT_PROC && wq->events[idx].process_watch) {
+            // Re-register EVFILT_PROC watches in the restored KernelPidTable; saved slot indices
+            // would otherwise alias newly allocated watches for post-restore processes and steal
+            // their NOTE_EXEC/NOTE_EXIT notifications.
+            enum {
+                DARWIN_NOTE_EXIT = 0x80000000u,
+                DARWIN_NOTE_FORK = 0x40000000u,
+                DARWIN_NOTE_EXEC = 0x20000000u,
+                DARWIN_NOTE_EXITSTATUS = 0x04000000u,
+            };
+            uint32_t notes = wq->events[idx].event.fflags;
+            uint32_t interest = (notes & DARWIN_NOTE_FORK ? KERNEL_PROC_FORK : 0) |
+                                (notes & DARWIN_NOTE_EXEC ? KERNEL_PROC_EXEC : 0) |
+                                (notes & (DARWIN_NOTE_EXIT | DARWIN_NOTE_EXITSTATUS) ? KERNEL_PROC_EXIT : 0);
+            KernelProcessTable *ptable = kernel_process_table(process);
+            int watch = (ptable && wq->events[idx].event.ident > 0 && wq->events[idx].event.ident <= INT32_MAX)
+                            ? kernel_ptable_watch(ptable, process->pid, (int32_t)wq->events[idx].event.ident,
+                                                  interest, NULL, 0)
+                            : -LINUX_ESRCH;
+            wq->events[idx].process_watch = watch > 0 ? (unsigned)watch : 0u;
+            wq->events[idx].pending = 0;
+            wq->events[idx].lifecycle = (KernelProcessLifecycle){0};
         }
     }
     kernel_darwin_workqueue_rebuild_index(wq);
