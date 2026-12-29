@@ -66,7 +66,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 28,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 30,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_TLB = 512,           // IrWasmContext.tlb's entries, a power of two
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -130,7 +130,7 @@ typedef struct IrWasmContext {
     uint64_t pc_delta;
     // The last target an indirect jump had to search its module for, as the jump cache does not have
     // it: whoever runs the blocks enters it there (and clears this), so that the next jump finds it.
-    // Of the mode the blocks were begun in: none changes the mode while this is set.
+    // It is an address of the mode whose IrBlock.compat is `unnamed_compat`.
     uint64_t unnamed;
     // The jump cache of the guest's other mode (IrBlock.compat), as `jumps` and `jump_mask`; 0: none,
     // and a jump into that mode leaves. Such a jump swaps the two.
@@ -142,7 +142,8 @@ typedef struct IrWasmContext {
     // and over asks once. It holds nothing back but speed, and is cleared before each run.
     uint32_t refused[16];
     IrWasmExtent extent[8]; // the last answers; as long as `tlb` holds
-    uint32_t extent_next, extent_pad;
+    uint32_t extent_next;
+    uint32_t unnamed_compat;
     uint32_t loop_count[4]; // IR_WASM_F_LOOP_CHECK: how often each IrWasmLoopCount
 } IrWasmContext;
 _Static_assert(offsetof(IrWasmContext, tlb) == 72 && sizeof(IrWasmContext) == 72 + 32 * IR_WASM_TLB + 288,
@@ -163,8 +164,8 @@ enum {
 };
 
 // The jump cache: where the block of guest address `pc` is in the table. It is in the first cell that
-// was free from ir_wasm_jump_slot(pc, mask) on, of IR_WASM_JUMP_REACH: the engine finds it in any of
-// them, a block in the first IR_WASM_JUMP_NEAR (and leaves for one further on, or that is not there).
+// was free from ir_wasm_jump_slot(pc, mask) on, of IR_WASM_JUMP_REACH: the engine and a block find it
+// in any of them, a block with a call of its module's jump_find past the first IR_WASM_JUMP_NEAR.
 // So two addresses of one slot are both found; past the last slot there are cells for its neighbours,
 // and nothing wraps. `function` 0 is none (no block goes to a table's slot 0). An empty cell holds
 // ir_wasm_jump_empty(cell), which matches nothing a lookup there is for but address 0, whose

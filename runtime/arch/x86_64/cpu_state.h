@@ -87,6 +87,10 @@ typedef struct X86CpuState {
     // FOP and FDP are of the last non-control x87 instruction (AMD's), not only of the last with an
     // unmasked exception (Intel's): x87.c. Of env's CPU model, for the IR to read.
     uint32_t x87_operands;
+    // Not the guest's: how many more blocks of x87 code are to run without assuming anything of the
+    // state (X86LiftOptions.versions), as one that did met what it does not do (x86_cpu_misfit).
+    // After x87_operands, for the IR to look at both at once.
+    uint32_t x87_hold;
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
@@ -139,6 +143,7 @@ enum {
 #define X86_SLOT_CF ((uint32_t)offsetof(X86CpuState, cf))
 #define X86_SLOT_DF ((uint32_t)offsetof(X86CpuState, df))
 #define X86_SLOT_X87_OPERANDS ((uint32_t)offsetof(X86CpuState, x87_operands))
+#define X86_SLOT_X87_HOLD ((uint32_t)offsetof(X86CpuState, x87_hold))
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
@@ -253,6 +258,15 @@ int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMe
 // The same for a block that left by `exit` (ir_interp_run's, or ir_interp_abandon's when the
 // direct path faulted on the host).
 int x86_cpu_exit(X86CpuState *s, const IrExit *exit);
+// How often a thread's compiled code met what it assumes not to be so (x86_cpu_misfit).
+typedef struct X86Misfits {
+    uint64_t last; // when, in blocks the thread had run
+    uint32_t held; // for how many blocks of x87 code not to assume, the last time
+} X86Misfits;
+// Compiled code left an instruction to the interpreter (IR_TRAP_RETRY) after the thread's `blocks`th
+// block. That costs as much as assuming saves in some dozens of blocks: where it was so again soon
+// after, blocks go on in their full versions (x87_hold), each time for longer.
+void x86_cpu_misfit(X86CpuState *s, X86Misfits *m, uint64_t blocks);
 
 // An instruction that cannot be fetched whole (IR_TRAP_FETCH) is a page fault at the first byte
 // that cannot be executed, exit_info[2], which x86_cpu_exit reports as though nothing were mapped

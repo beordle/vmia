@@ -143,6 +143,8 @@ typedef enum {
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
     IR_TRAP_RETRY,         // no trap: the state is as before the instruction, which this block's translation does not
                            // do as it now stands (a rare case); another translation of it does
+    IR_TRAP_ASSUMED,       // no trap, before anything the block does: what it assumes (IrBlock.full) does not hold.
+                           // A back end goes on in `full`; to who runs a block without one it is a RETRY
     IR_TRAP_COUNT,
 } IrTrapKind;
 
@@ -384,6 +386,7 @@ enum {
 typedef struct IrBulkRep {
     uint8_t kind;       // IR_BULK_*
     uint8_t size;       // element size in bytes (1, 2, 4, 8)
+    uint8_t half;       // addresses and count are their slots' low 32 bits, and are written zero-extended
     uint16_t df_off;    // i32 direction flag offset in guest state (0 = forward)
     uint16_t count_off; // i64 iteration count offset in guest state
     uint16_t dst_off;   // i64 destination address offset in guest state
@@ -427,6 +430,10 @@ typedef struct IrBlock {
     // The first of the link slots the block's code uses on a host whose code links blocks through
     // data (arch/ir/ir_jit_fast.h, IrJitLink); whoever has the code made sets it.
     uint32_t link_base;
+    // The same guest instructions from the same pc without what this block assumes of the state, which
+    // it looks at first (IR_TRAP_ASSUMED); NULL: it assumes nothing (refactor/37-ir.md, section 11.8).
+    // It is this block's own, as its arrays are: `full_room` is where, kept from one lift to the next.
+    struct IrBlock *full, *full_room;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -434,6 +441,8 @@ void ir_block_init(IrBlock *b, const IrGuest *guest);
 void ir_block_destroy(IrBlock *b);
 // Empties the block for a new one at `pc`, keeping its memory.
 void ir_block_reset(IrBlock *b, uint64_t pc);
+// The room for b's `full`, for the front end to lift into (b->full stays as it is). NULL without memory.
+IrBlock *ir_block_full_room(IrBlock *b);
 // Gives back the room the block's operations and instructions do not fill (what lifting grew by
 // doubling): for a block that is kept rather than lifted into again.
 void ir_block_fit(IrBlock *b);

@@ -821,6 +821,19 @@ static void check_child_mailbox(void) {
     free(records);
 }
 
+// An engine that made the call from compiled code gives no registers: with nothing to deliver the
+// return has nothing to do, and with work waiting it says so.
+static void check_exit_without_registers(void) {
+    KernelProcess quiet = {.machine = GUEST_X86_64, .memory = &memory, .abi = &guest_abi_x86_64, .host = &fake_host};
+    KernelTask task = {.process = &quiet};
+    CHECK_EQ(kernel_syscall_exit(&task, READ_, 7), 0);
+    CHECK_EQ(kernel_syscall_exit(&task, READ_, -LINUX_EINTR), 1);
+    CHECK_EQ(kernel_syscall_exit(&task, READ_, 7), 0);
+    atomic_store(&task.exit_work, 1);
+    CHECK_EQ(kernel_syscall_exit(&task, READ_, 7), 1);
+    CHECK_EQ(kernel_syscall_exit(&task, READ_, 7), 0);
+}
+
 int main(void) {
     check_queue();
     check_queue_concurrency();
@@ -837,6 +850,7 @@ int main(void) {
     check_delivery(&task);
     check_frames(&task);
     check_arrival_and_sending(&task);
+    check_exit_without_registers();
     check_ignored_routes();
     check_child_mailbox();
     return check_result();

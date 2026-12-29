@@ -76,7 +76,9 @@ static void flush(Lift *l) {
 void lift_sync(Lift *l) {
     flush(l);
     l->nknown = 0;
+    lift_x87_learnt(l);
     l->x87.on = 0;
+    l->synced = 1;
 }
 
 void lift_flush(Lift *l) { flush(l); }
@@ -837,10 +839,11 @@ static void string_op(Lift *l, uint8_t op) {
         go = bin(l, IR_AND, go, l->rep == 0xf3 ? zf : not1(l, zf));
     }
     flush(l); // the instruction's writes, then where it goes
-    if (l->asz == 8 && ((op & ~1u) == 0xaa || ((op & ~1u) == 0xa4 && !l->d.has_fs && !l->d.has_gs))) {
+    if (l->asz >= 4 && ((op & ~1u) == 0xaa || ((op & ~1u) == 0xa4 && !l->d.has_fs && !l->d.has_gs))) {
         l->b->bulk = (IrBulkRep){
             .kind = (op & ~1u) == 0xaa ? IR_BULK_FILL : IR_BULK_COPY,
             .size = (uint8_t)size,
+            .half = l->asz == 4,
             .df_off = (uint16_t)X86_SLOT_DF,
             .count_off = (uint16_t)gpr(X86_RCX),
             .dst_off = (uint16_t)gpr(X86_RDI),
@@ -1962,9 +1965,9 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     }
 }
 
-int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options) {
-    static const X86LiftOptions defaults = {0};
-    if (!options) options = &defaults;
+// One version of a block: `learns` is told what it needs, `assumes` is what it looks at first (NULL: neither).
+static int lift_version(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options,
+                        LiftX87Needs *learns, const LiftX87Needs *assumes) {
     ir_block_reset(b, pc);
     b->compat = options->compat ? 1 : 0;
     Lift l;
@@ -1973,6 +1976,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
     l.policy = options->policy;
     l.inline_float = options->inline_float != 0;
     l.inline_x87 = l.inline_float && options->may_retry;
+    l.needs = learns;
     unsigned max = options->max_insns ? options->max_insns : X86_LIFT_MAX_INSNS;
     uint64_t cur = pc, start = pc; // the run of code (IrBlock.ranges) goes on from `start`
     int joined = 0;                // the instruction at cur is where a jump or branch went on
@@ -1999,6 +2003,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         }
         joined = 0;
         ir_begin_insn(b, cur);
+        if (!n && assumes) lift_x87_assume(&l, assumes);
         if (bad) {
             l.pc = cur;
             // The length first, as the CPU: longer than 15 bytes is #GP(0) at the instruction,
@@ -2071,10 +2076,29 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
             break;
         }
     }
+    lift_x87_learnt(&l);
     b->len = b->ranges[0].len;
     if (b->oom) return -1;
     if (!options->no_optimize) ir_optimize(b);
     return b->oom ? -1 : 0;
+}
+
+int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options) {
+    static const X86LiftOptions defaults = {0};
+    if (!options) options = &defaults;
+    if (!options->versions || !options->inline_float || !options->may_retry) return lift_version(b, pc, src, options, NULL, NULL);
+    LiftX87Needs needs = {0};
+    if (lift_version(b, pc, src, options, &needs, NULL)) return -1;
+    if (!needs.known) return 0;
+    IrBlock *full = ir_block_full_room(b);
+    if (!full) return -1;
+    // The version there is becomes the full one, and b has the other's room.
+    IrBlock learnt = *b;
+    *b = *full, *full = learnt;
+    b->full_room = full, full->full_room = NULL;
+    if (lift_version(b, pc, src, options, NULL, &needs)) return -1;
+    b->full = full;
+    return 0;
 }
 
 // ---- Undefined flags -------------------------------------------------------------------------

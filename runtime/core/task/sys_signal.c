@@ -1006,14 +1006,14 @@ int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     KernelProcess *process = task->process;
     // Nothing to do but return its value (core/task/observe.h): no signal wants the thread, no
     // state of its own waits, and the call was not interrupted (EINTR, ERESTARTNOINTR), which a
-    // restart may take back.
+    // restart may take back. An engine that gave no registers puts the value into its own.
     if (__builtin_expect(!(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
                            atomic_load_explicit(&process->exit_work, memory_order_acquire) |
                            queued_work(task)),
                          1) &&
-        quiet && result != -LINUX_EINTR && result != -LINUX_ERESTARTNOINTR && delivers(process)) {
+        result != -LINUX_EINTR && result != -LINUX_ERESTARTNOINTR && delivers(process)) {
         task->regs = NULL;
-        kernel_syscall_return(task, quiet, result);
+        if (quiet) kernel_syscall_return(task, quiet, result);
         return 0;
     }
     // Taken before what the bits stand for is looked at: one added meanwhile stays for the next.

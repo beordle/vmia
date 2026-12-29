@@ -286,7 +286,7 @@ static void forget_moved(WasmA64Thread *t) {
 // Dispatches strictly non-blocking syscalls directly through core/'s linux_aarch64_syscall()
 // without exiting the Wasm module; x0 is at offset 0 so wasm.c reloads it in-place.
 static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
-    if (!t || wasm_host_kicked(&t->host) || t->task.exiting) return 0;
+    if (!t || wasm_host_kick_waits(&t->host) || t->task.exiting) return 0;
     if (proc_ctx_gen(t->process) != t->aot_ctx_gen) return 0;
     uint64_t nr = t->s.x[8];
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;

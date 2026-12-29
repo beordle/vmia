@@ -420,6 +420,15 @@ int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMe
     return x86_cpu_exit(s, &exit);
 }
 
+void x86_cpu_misfit(X86CpuState *s, X86Misfits *m, uint64_t blocks) {
+    enum { SOON = 48, FIRST = 64, LONGEST = 1 << 16 };
+    uint64_t since = blocks - m->last;
+    m->last = blocks;
+    if (since > (uint64_t)m->held + SOON) m->held = 0;
+    else if (m->held < LONGEST) m->held = m->held ? 2 * m->held : FIRST;
+    s->x87_hold = m->held;
+}
+
 int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
     IrExit exit = *e;
     memset(s->exit_info, 0, sizeof s->exit_info);
@@ -463,7 +472,7 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
                 trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
             else trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR);
             break;
-        case IR_TRAP_RETRY: s->exit_kind = X86_EXIT_RETRY; break;
+        case IR_TRAP_RETRY: case IR_TRAP_ASSUMED: s->exit_kind = X86_EXIT_RETRY; break;
         case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }

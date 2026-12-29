@@ -307,9 +307,32 @@ static inline uint32_t wasm_aot_batch_limit(const WasmAotLiveState *st) {
     return st->compiled_blocks >= WASM_AOT_SUPER_MAX_BLOCKS ? WASM_AOT_BFS_LARGE : WASM_AOT_BFS_MAX;
 }
 
+static inline uint64_t wasm_aot_hit_key(uint64_t serial, uint64_t pc) {
+    return pc ^ (serial * UINT64_C(0x9e3779b97f4a7c15));
+}
+
+// Where the block at `pc` is counted: its place, or the one of its four with the lowest count, which
+// it takes over with that count ("space saving"). So however many blocks want the four, one that is
+// run over and over gets its count: were each to begin at nothing, two that take turns would put one
+// another out for ever, and be interpreted for ever.
+static inline uint32_t wasm_aot_hit(const WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
+    uint64_t key = wasm_aot_hit_key(serial, pc);
+    uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
+    uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
+    uint32_t lowest = base;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint32_t s = (base + k) & mask;
+        if (ht->pc[s] == key) return s;
+        if (ht->cnt[s] < ht->cnt[lowest]) lowest = s;
+    }
+    return lowest;
+}
+
 // Let a tight loop start quickly. Once the process has paid for two full BFS batches,
 // require stronger evidence of reuse until enough interpreted work has accumulated.
 // Test crossings, not equality: a change of weight must never strand a pending fragment.
+// A block that is still interpreted after that is asked for again each time its count has doubled: what
+// it was asked for may not have been made then, or have been let go of since (its mapping changed).
 enum { WASM_JIT_WAIT, WASM_JIT_COMPILE, WASM_JIT_FLUSH };
 static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint64_t serial,
                                  uint64_t pc, uint32_t shift, int ran) {
@@ -319,27 +342,19 @@ static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint
         if (st->compiled_blocks >= WASM_AOT_JIT_INITIAL_BLOCKS && st->interpreted < WASM_AOT_JIT_STEADY)
             weight = st->interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
     }
-    uint64_t key = pc ^ (serial * UINT64_C(0x9e3779b97f4a7c15));
-    uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
-    uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
-    uint32_t victim = base, min_cnt = UINT32_MAX;
-    for (uint32_t k = 0; k < 4u; ++k) {
-        uint32_t s = (base + k) & mask;
-        if (ht->pc[s] == key) {
-            uint32_t old = ht->cnt[s];
-            if (old >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_WAIT;
-            uint32_t score = ht->cnt[s] = old + weight;
-            if (score >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_FLUSH;
-            return old < WASM_AOT_JIT_SCORE && score >= WASM_AOT_JIT_SCORE ? WASM_JIT_COMPILE : WASM_JIT_WAIT;
-        }
-        if (ht->cnt[s] < min_cnt) {
-            min_cnt = ht->cnt[s];
-            victim = s;
-        }
-    }
-    ht->pc[victim] = key;
-    ht->cnt[victim] = weight;
-    return WASM_JIT_WAIT;
+    uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
+    ht->pc[at] = wasm_aot_hit_key(serial, pc);
+    uint32_t old = ht->cnt[at], score = old > UINT32_MAX - weight ? old : old + weight;
+    ht->cnt[at] = score;
+    _Static_assert(!(WASM_AOT_JIT_SCORE & (WASM_AOT_JIT_SCORE - 1)), "a doubling of the count");
+    if (score < WASM_AOT_JIT_SCORE || __builtin_clz(score) == __builtin_clz(old | 1u)) return WASM_JIT_WAIT;
+    return score < WASM_AOT_JIT_FLUSH_SCORE ? WASM_JIT_COMPILE : WASM_JIT_FLUSH;
+}
+
+// The block at `pc` is compiled: its place in the table is for one that is not.
+static inline void wasm_aot_hit_done(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
+    uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
+    if (ht->pc[at] == wasm_aot_hit_key(serial, pc)) ht->pc[at] = 0, ht->cnt[at] = 0;
 }
 
 // Before any jump table: the live code's budget in bytes (0: WASM_AOT_LIVE_BUDGET), and what the
@@ -460,7 +475,7 @@ static inline void wasm_aot_ctx_enter(IrWasmContext *ctx) { memset(ctx->refused,
 // When `force == 0` and fewer than WASM_AOT_BATCH_MIN_BLOCKS new blocks are found, queues `seed_pc`
 // until WASM_AOT_BATCH_SEEDS accumulate (or `force != 0` on a hot tight loop) to avoid tiny module storms.
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, const WasmAotHitTable *hits, uint64_t serial,
+                               const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
                                uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled);
 

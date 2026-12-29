@@ -13,7 +13,7 @@
 #include <stdio.h>
 
 static const char *const trap_names[IR_TRAP_COUNT] = {"none", "illegal", "unimplemented", "divide",
-                                                     "breakpoint", "general", "fetch", "float", "retry"};
+                                                     "breakpoint", "general", "fetch", "float", "retry", "assumed"};
 
 static void print_slot(const IrBlock *b, FILE *out, uint64_t offset) {
     const char *name = b->guest->slot_name ? b->guest->slot_name((uint32_t)offset) : NULL;

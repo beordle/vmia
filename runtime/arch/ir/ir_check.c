@@ -27,7 +27,7 @@ static int in_scratch(const IrBlock *b, uint64_t offset, uint64_t bytes) {
            offset + bytes <= (uint64_t)b->guest->scratch_offset + b->guest->scratch_size;
 }
 
-int ir_check(const IrBlock *b, char *why, size_t why_size) {
+static int check_one(const IrBlock *b, char *why, size_t why_size) {
     if (b->oom) return fail(why, why_size, 0, "the block ran out of memory");
     if (!b->guest) return fail(why, why_size, 0, "no guest layout");
     if (!b->ninsns) return fail(why, why_size, 0, "no guest instruction");
@@ -228,4 +228,11 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
         return 0;
     default: return fail(why, why_size, end, "no terminator");
     }
+}
+
+int ir_check(const IrBlock *b, char *why, size_t why_size) {
+    if (check_one(b, why, why_size)) return -1;
+    if (!b->full) return 0;
+    if (b->full->pc != b->pc || b->full->full) return fail(why, why_size, 0, "the full version is another block's");
+    return check_one(b->full, why, why_size);
 }

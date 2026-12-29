@@ -50,6 +50,12 @@ typedef struct X86LiftOptions {
     // The engine runs an instruction that a block leaves with IR_TRAP_RETRY from a block lifted
     // without this. With inline_float, x87 instructions are IR operations too (lift_x87_inline.c).
     int may_retry;
+    // With may_retry, a block with x87 instructions in two versions (lift_x87_inline.c): one that
+    // assumes the usual control word and usual values in the registers, looks at the start whether
+    // that holds (IR_TRAP_ASSUMED) and does no more than that case takes, whose IrBlock.full does
+    // everything. For a back end that goes from the one to the other. The one that assumes may leave
+    // the x87's empty registers with other contents than the instructions do.
+    int versions;
     // End a superblock at a direct CALL instead of inlining into the callee, preserving
     // IR_HINT_CALL / pc_false for Return Address Stack prediction and shared callee compilation.
     int stop_at_call;

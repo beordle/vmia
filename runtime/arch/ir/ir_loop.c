@@ -15,10 +15,11 @@ enum {
     AGAIN = IR_REGION_BLOCKS, // in Walk.in: where the back edges lead, the header once more
 };
 
-// base + sum(times * slot at the header) + t for some 0 <= t <= width, modulo 2^64; the terms by
-// slot, none of them 0 times. Not known: any value.
+// base + sum(times * slot at the header) + t for some 0 <= t <= width, modulo 2^64, or with `half`
+// modulo 2^32; the terms by slot, none of them 0 times. `low`: the value is below 2^32 itself, so that
+// with `half` it is that sum's low half and nothing else. Not known: any value.
 typedef struct {
-    uint8_t known, pc, n;
+    uint8_t known, pc, n, half, low;
     uint8_t slot[IR_LOOP_TERMS];
     int32_t times[IR_LOOP_TERMS];
     uint32_t width;
@@ -51,12 +52,19 @@ static const Value unknown;
 static Value interval(uint64_t base, uint32_t width) { return (Value){.known = 1, .base = base, .width = width}; }
 
 // Whether `v` is a number by itself, neither a register's nor the code's place.
-static int plain(const Value *v) { return v->known && !v->n && !v->pc; }
+static int plain(const Value *v) { return v->known && !v->n && !v->pc && !v->half; }
+
+// How far `b`'s base is from `a`'s.
+static int64_t apart(const Value *a, const Value *b, int half) {
+    uint64_t by = b->base - a->base;
+    return half ? (int32_t)(uint32_t)by : (int64_t)by;
+}
 
 static Value sum(Value a, Value b) {
     if (!a.known || !b.known || a.pc + b.pc > 1 || (uint64_t)a.width + b.width > WIDEST) return unknown;
     assert(a.n <= IR_LOOP_TERMS && b.n <= IR_LOOP_TERMS);
     a.base += b.base, a.width += b.width, a.pc += b.pc;
+    a.half |= b.half, a.low = 0;
     for (unsigned i = 0; i < b.n; ++i) {
         unsigned j = 0;
         while (j < a.n && a.slot[j] < b.slot[i]) ++j;
@@ -82,7 +90,7 @@ static Value scale(Value a, int64_t by) {
     if (a.pc || width > WIDEST) return unknown;
     a.base *= (uint64_t)by;
     if (by < 0) a.base -= width;
-    a.width = (uint32_t)width;
+    a.width = (uint32_t)width, a.low = 0;
     assert(a.n <= IR_LOOP_TERMS);
     for (unsigned i = 0; i < a.n; ++i) {
         int64_t times = a.times[i] * by;
@@ -93,13 +101,18 @@ static Value scale(Value a, int64_t by) {
 }
 
 // `a` as a value of type `ty`, whose bits above are gone: the same number when it is one of them for
-// certain. So nothing that wraps at fewer than 64 bits is ever a sum of registers.
+// certain; else of 32 bits still the sum it was, modulo 2^32, and of fewer nothing but a number.
 static Value narrow(Value a, IrType ty) {
     if (ty == IR_I64) return a;
     if (ty != IR_I8 && ty != IR_I16 && ty != IR_I32) return unknown;
     uint64_t mask = ir_mask(ty);
     if (plain(&a) && a.base <= mask && a.base + a.width <= mask) return a;
-    return ty == IR_I32 ? unknown : interval(0, (uint32_t)mask);
+    if (ty != IR_I32) return interval(0, (uint32_t)mask);
+    if (!a.known) return unknown;
+    a.base &= mask;
+    if (!a.n && !a.pc && a.base + a.width <= mask) return interval(a.base, a.width);
+    a.half = a.low = 1;
+    return a;
 }
 
 // An AND is at most each of its operands.
@@ -109,17 +122,19 @@ static int at_most(const Value *v, uint32_t *most) {
     return 1;
 }
 
-// *a becomes what holds both it and `b`: 0 when there is none.
+// *a becomes what holds both it and `b`: 0 when there is none. Of a half and a whole one, a half one.
 static int cover(Value *a, const Value *b) {
     if (!a->known || !b->known || a->pc != b->pc || a->n != b->n) return 0;
     assert(a->n <= IR_LOOP_TERMS);
     for (unsigned i = 0; i < a->n; ++i)
         if (a->slot[i] != b->slot[i] || a->times[i] != b->times[i]) return 0;
-    int64_t apart = (int64_t)(b->base - a->base);
-    if (apart > WIDEST || apart < -WIDEST) return 0;
-    int64_t low = apart < 0 ? apart : 0, high = apart + b->width > a->width ? apart + b->width : a->width;
+    int half = a->half | b->half;
+    int64_t by = apart(a, b, half);
+    if (by > WIDEST || by < -WIDEST) return 0;
+    int64_t low = by < 0 ? by : 0, high = by + b->width > a->width ? by + b->width : a->width;
     if (high - low > WIDEST) return 0;
     a->base += (uint64_t)low, a->width = (uint32_t)(high - low);
+    a->half = (uint8_t)half, a->low &= b->low;
     return 1;
 }
 
@@ -172,7 +187,7 @@ static int members(Walk *w, IrLoop *loop, uint32_t *accesses, uint32_t *most) {
         }
         if (!least[i]) continue;
         ops += b->nops;
-        if ((i != w->header && r->loop[i]) || b->compat || ops > IR_LOOP_OPS) return 0;
+        if ((i != w->header && r->loop[i]) || ops > IR_LOOP_OPS) return 0;
         w->members |= UINT64_C(1) << i;
         if (b->nops > *most) *most = b->nops;
         for (uint32_t k = 0; k < b->nops; ++k) {
@@ -185,8 +200,8 @@ static int members(Walk *w, IrLoop *loop, uint32_t *accesses, uint32_t *most) {
                 continue;
             }
             case IR_LOAD: case IR_STORE: case IR_LOAD_STATE: case IR_STORE_STATE: ++*accesses; continue;
-            case IR_GET: if (o->ty != IR_I64) continue; break;
-            case IR_PUT: if (o->sty != IR_I64) continue; break;
+            case IR_GET: if (o->ty != IR_I64 && !(b->compat && o->ty == IR_I32)) continue; break;
+            case IR_PUT: if (o->sty != IR_I64 && !(b->compat && o->sty == IR_I32)) continue; break;
             default: continue;
             }
             uint32_t s = 0;
@@ -198,11 +213,17 @@ static int members(Walk *w, IrLoop *loop, uint32_t *accesses, uint32_t *most) {
     return loop->least && *accesses;
 }
 
-// The state's bytes [off, off + bytes) are written, with `v` when that is a 64-bit register.
+// The state's bytes [off, off + bytes) are written, with `v` when that is a register or its low half.
 static void write_state(const Walk *w, Slots now, uint32_t off, uint32_t bytes, const Value *v) {
     for (uint32_t s = 0; s < w->slots; ++s)
-        if (w->off[s] < off + bytes && off < w->off[s] + 8) now[s] = v && w->off[s] == off ? *v : unknown;
+        if (w->off[s] < off + bytes && off < w->off[s] + 8) {
+            now[s] = v && w->off[s] == off ? *v : unknown;
+            if (bytes < 8) now[s].half = 1, now[s].low = 0;
+        }
 }
+
+// The number `v` as a factor of a product of type `ty`.
+static int64_t factor(const Value *v, IrType ty) { return ty == IR_I32 ? (int32_t)(uint32_t)v->base : (int64_t)v->base; }
 
 // Follows the registers through block `i`; `value` has room for its operations, `first` is its first
 // one's number in the region. 0 at an access whose address is not known.
@@ -220,18 +241,19 @@ static int follow(Walk *w, uint32_t i, uint32_t first, Value *value, Access *acc
             for (uint32_t s = 0; s < w->slots; ++s)
                 if (w->off[s] == o->imm) x = now[s];
             break;
-        case IR_PUT: write_state(w, now, (uint32_t)o->imm, ir_type_bytes((IrType)o->sty), o->sty == IR_I64 ? &a : NULL); break;
+        case IR_PUT: write_state(w, now, (uint32_t)o->imm, ir_type_bytes((IrType)o->sty), o->sty == IR_I64 || o->sty == IR_I32 ? &a : NULL); break;
         case IR_ADD: x = sum(a, c); break;
         case IR_SUB: x = sum(a, scale(c, -1)); break;
         case IR_MUL:
-            if (plain(&c) && !c.width) x = scale(a, (int64_t)c.base);
-            else if (plain(&a) && !a.width) x = scale(c, (int64_t)a.base);
+            if (plain(&c) && !c.width) x = scale(a, factor(&c, (IrType)o->ty));
+            else if (plain(&a) && !a.width) x = scale(c, factor(&a, (IrType)o->ty));
             break;
         case IR_SHL:
             if (plain(&c) && !c.width && c.base <= 12) x = scale(a, INT64_C(1) << c.base);
             break;
         case IR_AND:
             if (at_most(&c, &most) || at_most(&a, &most)) x = interval(0, most);
+            else if (plain(&c) && !c.width && c.base == UINT32_MAX) x = narrow(a, IR_I32);
             break;
         case IR_ZEXT: case IR_TRUNC: x = a; break;
         case IR_SELECT: {
@@ -249,7 +271,7 @@ static int follow(Walk *w, uint32_t i, uint32_t first, Value *value, Access *acc
         default: break;
         }
         if (bytes) {
-            if (!a.known) return 0;
+            if (!a.known || (a.half && !a.low)) return 0;
             access[(*accesses)++] = (Access){a, bytes, first + k, o->op == IR_STORE || o->op == IR_STORE_STATE};
         }
         value[k] = o->ty == IR_VOID ? unknown : narrow(x, (IrType)o->ty);
@@ -265,8 +287,8 @@ static int moves(const Walk *w, const Value *v, IrStream *t) {
     int64_t back = 0, ahead = 0;
     for (unsigned j = 0; j < v->n; ++j) {
         const Value *end = &w->in[AGAIN][v->slot[j]]; // the register plus its step
-        int64_t low = (int64_t)end->base;
-        if (!end->known || end->pc || end->n != 1 || end->slot[0] != v->slot[j] || end->times[0] != 1) return 0;
+        int64_t low = v->half ? (int32_t)(uint32_t)end->base : (int64_t)end->base;
+        if (!end->known || end->pc || end->n != 1 || end->half > v->half || end->slot[0] != v->slot[j] || end->times[0] != 1) return 0;
         if (low < -FAR || low > FAR || low + end->width > FAR) return 0;
         int64_t high = low + end->width, times = v->times[j];
         back += times * (times > 0 ? low : high), ahead += times * (times > 0 ? high : low);
@@ -288,7 +310,7 @@ static int streams(const Walk *w, const Access *access, uint32_t accesses, IrLoo
         uint32_t s = 0;
         for (; s < loop->count; ++s) {
             Value both = cover_of[s];
-            if (!cover(&both, &v) || both.width > IR_LOOP_BYTES) continue;
+            if (both.half != v.half || !cover(&both, &v) || both.width > IR_LOOP_BYTES) continue;
             cover_of[s] = both;
             break;
         }
@@ -301,7 +323,7 @@ static int streams(const Walk *w, const Access *access, uint32_t accesses, IrLoo
     for (uint32_t s = 0; s < loop->count; ++s) {
         IrStream *t = &loop->stream[s];
         const Value *v = &cover_of[s];
-        t->terms = v->n, t->pc = v->pc, t->base = v->base, t->bytes = v->width;
+        t->terms = v->n, t->pc = v->pc, t->half = v->half, t->base = v->base, t->bytes = v->width;
         if (!moves(w, v, t)) return 0;
         moving |= t->back || t->ahead;
     }

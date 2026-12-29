@@ -120,6 +120,23 @@ static size_t probe_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max
     return n;
 }
 
+static void hash_block(Sha256 *hash, const IrBlock *b) {
+    for (uint32_t o = 0; o < b->nops; ++o) {
+        const IrOp *op = &b->ops[o];
+        uint64_t imm = op->imm;
+        if (op->op == IR_CALL || op->op == IR_CALL_IF) { // the helper's address: its id instead
+            const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+            imm = helper ? helper->id : UINT64_MAX;
+        }
+        uint64_t record[9] = {op->op, op->ty, op->sty, op->aux, op->flags, op->a, op->b, op->c, imm};
+        sha256_update(hash, record, sizeof(record));
+    }
+    const IrTerm *t = &b->term;
+    uint64_t term[9] = {t->kind, t->hint, t->trap, t->no_chain, t->cond, t->target, t->pc, t->pc_false, t->info};
+    sha256_update(hash, term, sizeof(term));
+    if (b->full) hash_block(hash, b->full);
+}
+
 // The probe's blocks, from each of its bytes, what the front end made of each and their module.
 static void hash_probe(Sha256 *hash, const Probe *probe, const X86LiftOptions *options) {
     X86LiftSource source = {(void *)(uintptr_t)probe, probe_fetch};
@@ -129,32 +146,20 @@ static void hash_probe(Sha256 *hash, const Probe *probe, const X86LiftOptions *o
     for (size_t at = 0; blocks && list && at < probe->size; ++at) {
         ir_block_init(&blocks[count], &x86_ir_guest);
         int failed = x86_lift_block(&blocks[count], PROBE_PC + at, &source, options);
+        IrBlock *full = blocks[count].full;
         if (!failed && (ir_canonical_order(&blocks[count]) || blocks[count].oom)) failed = -2;
+        if (!failed && full && (ir_canonical_order(full) || full->oom)) failed = -2;
         sha256_update(hash, &failed, sizeof(failed));
         if (failed) {
             ir_block_destroy(&blocks[count]);
             continue;
         }
         ir_optimize(&blocks[count]);
+        if (full) ir_optimize(full);
         list[count] = &blocks[count];
         ++count;
     }
-    for (size_t i = 0; i < count; ++i) {
-        const IrBlock *b = &blocks[i];
-        for (uint32_t o = 0; o < b->nops; ++o) {
-            const IrOp *op = &b->ops[o];
-            uint64_t imm = op->imm;
-            if (op->op == IR_CALL || op->op == IR_CALL_IF) { // the helper's address: its id instead
-                const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
-                imm = helper ? helper->id : UINT64_MAX;
-            }
-            uint64_t record[9] = {op->op, op->ty, op->sty, op->aux, op->flags, op->a, op->b, op->c, imm};
-            sha256_update(hash, record, sizeof(record));
-        }
-        const IrTerm *t = &b->term;
-        uint64_t term[9] = {t->kind, t->hint, t->trap, t->no_chain, t->cond, t->target, t->pc, t->pc_false, t->info};
-        sha256_update(hash, term, sizeof(term));
-    }
+    for (size_t i = 0; i < count; ++i) hash_block(hash, &blocks[i]);
     unsigned char *module = NULL;
     size_t size = 0;
     const char *why = NULL;
@@ -201,7 +206,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     GuestIsaPolicy isa;
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .may_retry = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .may_retry = 1, .versions = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
     hash_probe(&hash, &(Probe){probe_code, sizeof(probe_code)}, &options);
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
@@ -292,6 +297,7 @@ static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t regio
         }
     }
     if (folded) ir_optimize(block);
+    if (block->full) fold_ro_loads(block->full, regions, region_count, compat, ro_used);
 }
 
 typedef struct {
@@ -340,7 +346,7 @@ static int whole(const IrBlock *block, const AotRegion *region) {
     if (block->term.kind == IR_TERM_TRAP && block->term.trap == IR_TRAP_FETCH) return 0;
     for (uint32_t i = 0; i < block->nops; ++i)
         if (block->ops[i].op == IR_EXIT_IF && block->ops[i].aux == IR_TRAP_FETCH) return 0;
-    return 1;
+    return !block->full || whole(block->full, region);
 }
 
 // Recursively filters `blocks[l..r)` into `kept` (and `kept_regions`), refusing only blocks the backend rejects.
@@ -503,7 +509,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     x86_64_wasm_fingerprint(&isa, &fingerprint);
     uint32_t wasm_flags = IR_WASM_F_PIC | (options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
-    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .may_retry = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
+    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .may_retry = 1, .versions = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));

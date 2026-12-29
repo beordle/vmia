@@ -23,9 +23,10 @@ enum {
 typedef struct IrStream {
     uint8_t terms, pc, store;     // pc: `base` is an address that moves with the code (IR_CONST_PC);
                                   // store: one of the accesses writes
+    uint8_t half;                 // the addresses are the low 32 bits of the sum, zero-extended
     uint32_t off[IR_LOOP_TERMS];  // the registers, by their offset in the state,
     int32_t times[IR_LOOP_TERMS]; // each taken this many times
-    uint64_t base;                // base + the terms, modulo 2^64: the lowest address of a round
+    uint64_t base;                // base + the terms, modulo 2^64 (`half`: 2^32): the lowest address of a round
     uint32_t bytes;               // the round's accesses are within so many bytes from there
     int32_t back, ahead;          // how far that moves in one round: back <= 0 <= ahead
 } IrStream;

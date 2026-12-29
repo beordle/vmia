@@ -29,7 +29,18 @@ The first public development line. Everything below is new to users of this repo
   (`?gpu=webgl2`; `runtime/refactor/41-gpu.md`, section 6).
 - Floating point on WebAssembly is compiled with the code around it: x87 arithmetic, which 32-bit programs
   do most of theirs with, takes a sixth to a tenth of the time it took, and code compiled while it runs has
-  SSE arithmetic in place too (`runtime/refactor/37-ir.md`, sections 11.3 and 11.7).
+  SSE arithmetic in place too (`runtime/refactor/37-ir.md`, sections 11.3 and 11.7). Code that sets the
+  x87's precision to 53 or 24 bits, as Windows and Direct3D do, takes about a third less to two thirds
+  less again.
+- On WebAssembly, 32-bit code that goes over memory in loops is as fast as 64-bit code: a loop over
+  64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
+  move whole pages at once, wherever source and destination are
+  (`runtime/refactor/61-regions.md`, section 10.7).
+- On WebAssembly, programs leave compiled code far less often: for system calls made one after another,
+  for changes between 64-bit and 32-bit code, and for blocks that took turns and were never compiled
+  (`runtime/refactor/39-aot.md`, section 10.20).
+- On WebAssembly, an access of x86-64 code that runs into a page it may not use reports that page's address
+  (`si_addr`), as Linux does, and not where the access began.
 - Threads of a WebAssembly instance share its one host thread as Linux's scheduler shares a CPU: each works
   3 ms at a time instead of about 20 µs, one that was waited for runs at once, and one that only waits for
   another in a loop lets it run first (`runtime/refactor/36-scheduler.md`, section 3).

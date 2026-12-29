@@ -191,6 +191,8 @@ typedef struct WasmThread {
     WasmHostThread host; // interrupted (a safe point before it runs on), and its CPU time
     uint64_t clear_child_tid;
     IrWasmContext aot_ctx;
+    uint64_t compiled_blocks; // run in compiled code
+    X86Misfits misfits;
     uint64_t aot_ctx_gen;
     int aot_ctx_valid;
     int quiescing; // its fork keeps the process's other threads out of guest code (fork_quiesce)
@@ -956,7 +958,7 @@ static inline uint64_t proc_ctx_gen(const WasmProcess *p) {
 // without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
 // Returns 1 on in-place completion (rax + rip updated), or 0 to fall back to IR_EXIT_SYSCALL.
 static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
-    if (!t || tls_lazy_pending || wasm_host_kicked(&t->host) || t->task.exiting)
+    if (!t || tls_lazy_pending || wasm_host_kick_waits(&t->host) || t->task.exiting)
         return 0;
     // Multi-thread soft-TLB shootdown: if another core ran munmap/mprotect/dedup_ro, exit so
     // stub_function refreshes page_gen and invalidates G_STK / G_TLS / G_RAS.
@@ -2861,7 +2863,10 @@ enum { AOT_INTERPRET = -2 };
 // the interpreter finds out for itself), or the code does not do what it needs (IR_TRAP_RETRY).
 static int aot_leaves_to_interpreter(WasmThread *t, const IrExit *exit) {
     if (exit->kind == IR_EXIT_FAULT) t->aot_ctx_valid = 0;
-    return exit->kind == IR_EXIT_FAULT || (exit->kind == IR_EXIT_TRAP && exit->trap == IR_TRAP_RETRY);
+    if (exit->kind == IR_EXIT_FAULT) return 1;
+    if (exit->kind != IR_EXIT_TRAP || exit->trap != IR_TRAP_RETRY) return 0;
+    if (!is_cross(t->process)) x86_cpu_misfit(&t->s, &t->misfits, t->compiled_blocks);
+    return 1;
 }
 
 // Both dispatch paths use the same guest thread and mappings. Keep their translation
@@ -2917,14 +2922,13 @@ static void give_tables(WasmThread *t, int live) {
     t->aot_ctx.other_mask = mask;
 }
 
-// The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed), of
-// the mode whose table the context has now: it began with `jumps`, of `mode`.
-static void aot_name_jump(WasmThread *t, int mode, uint32_t jumps) {
+// The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed).
+static void aot_name_jump(WasmThread *t) {
     WasmProcess *self = t->process;
     uint64_t pc = t->aot_ctx.unnamed, delta = 0;
     if (!pc) return;
     t->aot_ctx.unnamed = 0;
-    if (t->aot_ctx.jumps != jumps) mode = !mode;
+    int mode = is_cross(self) ? 0 : (int)t->aot_ctx.unnamed_compat;
     WasmCode *code = &self->code[mode];
     if (is_cross(self) || (tls_worker_id == 0 && wasm_aot_jumps_lookup(&code->live_jumps, pc))) return;
     uint32_t function = aot_function(self, pc, mode, &delta); // a helper worker's table has it by this
@@ -2956,17 +2960,16 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
         prepare_context(t, &t->s);
         give_tables(t, 0);
     }
-    const uint32_t jumps = t->aot_ctx.jumps;
     aot_call_import(function, &t->aot_ctx, fuel);
     space_mm_unlock(&t->task, mm_g);
 #else
-    const uint32_t jumps = t->aot_ctx.jumps;
     aot_call_import(function, &t->aot_ctx, fuel);
 #endif
     aot_running = NULL;
     aot_running_thread = NULL;
-    aot_name_jump(t, mode, jumps);
+    aot_name_jump(t);
     *ran = fuel - t->aot_ctx.fuel;
+    t->compiled_blocks += (uint64_t)*ran;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
     if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
     IrExit exit;
@@ -3437,7 +3440,7 @@ static int lift_code(void *ctx, IrBlock *b, uint64_t pc, int compat, LiftTier ti
     WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
     X86LiftSource source = {&window, wasm_decode_fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = compat,
-                              .inline_float = compiled, .may_retry = compiled, .cuts = cuts};
+                              .inline_float = compiled, .may_retry = compiled, .versions = compiled, .cuts = cuts};
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
     int rc = x86_lift_block(b, pc, &source, &options) || tls_lazy_pending ? -1 : 0;
     // Keep verified entries visible to the dispatcher even when reached in the
@@ -3826,12 +3829,10 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
         prepare_context(t, a64 ? wasm_cross_cpu_state(t->cross) : (void *)&t->s);
         give_tables(t, 1);
     }
-    const uint32_t jumps = t->aot_ctx.jumps;
     t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
     space_mm_unlock(&t->task, mm_g);
 #else
-    const uint32_t jumps = t->aot_ctx.jumps;
     t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
 #endif
@@ -3839,8 +3840,9 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     aot_running_thread = NULL;
     int used = fuel - t->aot_ctx.fuel;
     *ran = used > 0 ? used : 1;
+    t->compiled_blocks += (uint64_t)*ran;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
-    aot_name_jump(t, mode, jumps);
+    aot_name_jump(t);
     IrExit exit;
     uint64_t cur_pc = a64 ? wasm_cross_pc(t->cross) : t->s.rip;
     ir_wasm_exit(&t->aot_ctx, cur_pc, &exit);
@@ -4199,6 +4201,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             }
             atomic_fetch_add_explicit(&aot.misses, (uint64_t)(ran > 0 ? ran : 1), memory_order_relaxed);
             blocks += ran > 0 ? ran - 1 : 0;
+            if (kind == 0 && !a64 && exit.kind == IR_EXIT_FAULT && exit.fault != IR_FAULT_GENERAL) {
+                exit.info = nommu_x86_fault_address(&self->space.memory, exit.info, exit.write ? GUEST_WRITE : GUEST_READ);
+                if (compat) exit.info = (uint32_t)exit.info; // 32-bit code's go on at 0
+            }
             if (kind == 0) {
                 kind = a64 ? wasm_cross_exit(t->cross, &exit, a64_fault, &a64_fault_addr)
                            : (exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit));

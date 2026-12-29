@@ -529,6 +529,8 @@ tests/linux/compat_fuzz.c           LV
 tests/linux/audio_file.py           L
 tests/linux/fork_after_write.c      V
 tests/linux/loop_memory.c           V
+tests/linux/rep_strings.c           V
+tests/linux/fast_calls.c            V
 tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K

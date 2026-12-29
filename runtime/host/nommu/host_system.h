@@ -30,5 +30,9 @@ const Host *wasm_host_system(const WasmHostWorker *worker, const HostMem *mem, c
 
 // Whether the thread was interrupted since it was last asked, which it is no longer then.
 int wasm_host_kicked(WasmHostThread *thread);
+// Whether it was, which stays for who acts on it.
+static inline int wasm_host_kick_waits(WasmHostThread *thread) {
+    return atomic_load_explicit(&thread->kicked, memory_order_relaxed) != 0;
+}
 
 #endif

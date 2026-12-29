@@ -854,7 +854,7 @@ static int install_blocks(WasmAotJumps *jumps, const IrBlock *blocks, size_t nbl
 static int read_only(void *ctx, const WasmAotLiftOps *ops, const IrBlock *b) {
     for (uint32_t r = 0; r < b->nranges; ++r)
         if (ops->writable(ctx, b->ranges[r].pc, b->ranges[r].len)) return 0;
-    return 1;
+    return !b->full || read_only(ctx, ops, b->full);
 }
 
 // Lifts a module's blocks again, cut where more than one of them ran through the same code
@@ -979,15 +979,21 @@ static void queue_successor(uint64_t *queue, size_t *tail, const WasmAotLiveStat
 }
 
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, const WasmAotHitTable *hits, uint64_t serial,
+                               const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
                                uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled) {
     if ((seed_pc & ~ops->pc_tags & ops->align_mask) != 0) return;
     // Read, made and put in with what the address space maps held as it is (section 10.14).
     WasmAotReading reading;
     if (wasm_aot_reading_begin(&reading, jumps, ops->process ? ops->process(ctx) : NULL, NULL)) return;
-    if (ops->writable(ctx, seed_pc & ~ops->pc_tags, 4) || wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) {
+    if (ops->writable(ctx, seed_pc & ~ops->pc_tags, 4)) {
         wasm_aot_reading_end(&reading);
+        return;
+    }
+    const uint32_t shift = (uint32_t)__builtin_popcount(ops->align_mask); // as wasm_aot_visit is given it
+    if (wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) {
+        wasm_aot_reading_end(&reading);
+        wasm_aot_hit_done(hits, serial, seed_pc, shift);
         return;
     }
     uint64_t queue[WASM_AOT_BFS_MAX];
@@ -1084,6 +1090,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
             free(wasm_bytes);
             if (base != 0 && install_blocks(jumps, blocks, nblocks, base)) {
                 wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 0);
+                for (size_t i = 0; i < nblocks; ++i) wasm_aot_hit_done(hits, serial, blocks[i].pc, shift);
                 ++st->modules;
                 st->compiled_blocks += nblocks;
                 if (total_modules) ++(*total_modules);

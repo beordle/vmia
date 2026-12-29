@@ -52,6 +52,13 @@ static inline int nommu_x86_access_fault(const GuestMemory *memory, uint64_t add
     return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
 }
 
+// The address of a page fault that an access from `addr` on met: its first byte in a page that does
+// not allow it. No access spans more than two pages, so where the first allows it, that is the second's.
+static inline uint64_t nommu_x86_fault_address(const GuestMemory *memory, uint64_t addr, unsigned need) {
+    uint64_t rest = 4096 - (addr & 4095);
+    return guest_memory_prefix(memory, (GuestAddress){addr}, rest, need) == rest ? addr + rest : addr;
+}
+
 static inline int nommu_x86_memory_read(const GuestMemory *memory, uint64_t addr, void *out, size_t size) {
     int fault = nommu_x86_access_fault(memory, addr, size, GUEST_READ);
     if (!fault) guest_memory_read(memory, addr, out, size);

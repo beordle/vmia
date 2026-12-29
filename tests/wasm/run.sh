@@ -313,6 +313,14 @@ mkdir -p "$out/written"
 # refactor/61-regions.md, section 10.7): what they read and write, and what stops them, is Linux's.
 "$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
     -o "$out/written/loop_memory"
+# REP MOVS and REP STOS, which are done many elements at a time, in 64-bit and 32-bit code
+# (tests/linux/rep_strings.c; refactor/61-regions.md, section 10.7).
+"$zig" cc -target x86_64-linux-musl -O2 -static -fno-PIE -no-pie -Wall -Wextra -Werror "$repo/tests/linux/rep_strings.c" \
+    -o "$out/written/rep_strings"
+# Calls made without leaving compiled code, with signals arriving between them
+# (tests/linux/fast_calls.c; refactor/39-aot.md, section 10.20).
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/fast_calls.c" \
+    -o "$out/written/fast_calls"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 # Threads in one translation at three places (tests/wasm/aot_threads.c).
@@ -411,6 +419,8 @@ written_native "$out/want-mixed" "$out/written/mixed_chunks"
 written_native "$out/want-fork-write" "$out/written/fork_after_write"
 written_native "$out/want-fork-copy-out" "$out/written/fork_copy_out"
 written_native "$out/want-loops" "$out/written/loop_memory"
+written_native "$out/want-rep" "$out/written/rep_strings"
+written_native "$out/want-calls" "$out/written/fast_calls"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -429,6 +439,8 @@ written_others() { # the rest, in this $mode
     written_check 'what the parent writes after a fork' "$out/want-fork-write" /fork_after_write
     written_check 'what the kernel writes after a fork' "$out/want-fork-copy-out" /fork_copy_out
     written_check 'loops over memory' "$out/want-loops" /loop_memory
+    written_check 'repeated string instructions' "$out/want-rep" /rep_strings
+    written_check 'calls from compiled code' "$out/want-calls" /fast_calls
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others
