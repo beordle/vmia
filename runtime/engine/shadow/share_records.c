@@ -390,13 +390,16 @@ size_t shadow_share_prefill_region(ShadowShare *share, uint64_t rip, ShadowShare
     uint32_t fp = share->fingerprint_number;
     uint64_t start = record->key.start, span = record->key.end - start;
     size_t visited = 0;
+    uint32_t loaded = area->loaded_entries, loaded_hits = 0;
     for (uint32_t at = shadow_share_region_head(area, region); at; at = shadow_share_region_next(area, at)) {
         const ShadowShareEntry *e = &area->entries[at - 1];
         if (e->fingerprint != fp || (uint64_t)e->offset + e->guest_bytes > span) continue;
+        if (at - 1 < loaded) ++loaded_hits;
         ShadowShareHit hit = {.entry = e, .code = share->base + e->code, .rip = start + e->offset};
         fn(context, region, &hit);
         ++visited;
     }
+    if (loaded_hits) __atomic_add_fetch(&share->area->adopted_loaded, loaded_hits, __ATOMIC_RELAXED);
     return visited;
 }
 
@@ -423,6 +426,9 @@ int shadow_share_adopt(const ShadowShare *share, uint32_t region, uint64_t rip, 
     }
     entry = shadow_share_find(share->area, region, rip, share->fingerprint_number, head);
     if (!entry) return 0;
+    uint32_t loaded = share->area->loaded_entries;
+    if (loaded && (uint32_t)(entry - share->area->entries) < loaded)
+        __atomic_add_fetch(&share->area->adopted_loaded, 1, __ATOMIC_RELAXED);
     *hit = (ShadowShareHit){.entry = entry, .code = share->base + entry->code, .rip = rip};
     return 1;
 }

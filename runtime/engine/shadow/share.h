@@ -264,6 +264,11 @@ typedef struct {
     // Set once the shared banks or the index have no room left: from then on the instance's processes
     // translate for themselves.
     uint32_t full;
+    // Entries loaded from a persistent cache file before the instance ran (shadow_cache_load), and
+    // how many times processes of this instance adopted one of those loaded entries (relaxed atomic).
+    // Used by shadow_cache_save to distinguish high-hit deterministic caches from low-hit ASLR ones.
+    uint32_t loaded_entries;
+    uint32_t adopted_loaded;
     // What of each bank is handed out: code from its start (its header included), cells from its end.
     struct {
         uint32_t code, cells;

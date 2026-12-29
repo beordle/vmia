@@ -109,6 +109,8 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
         memset(area, 0, sizeof(*area));
         return -1;
     }
+    area->loaded_entries = (uint32_t)entries;
+    area->adopted_loaded = 0;
     fill_cells(banks, area);
     return entries;
 }
@@ -133,13 +135,24 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
         code += cb;
         padded_code += page_up(cb);
     }
-    // A file the next instance loads takes that much of its banks before it runs: more than half of
-    // them would leave it less room for what it translates anew than the file takes (code of a region
-    // at other addresses next time, refactor/30-persistent-translations.md section 4.5), and a full
-    // area sends every process back to translating for itself.
-    uint64_t capacity = (uint64_t)area->bank_count * bank_code_bytes(banks->layout.code_end);
-    if (code > limit || code > capacity / 2) {
+    // Explicit byte budget (limit) is always enforced.
+    if (code > limit) {
         result = SHADOW_CACHE_TOO_LARGE;
+        goto done;
+    }
+    // Bank-capacity watermark (refactor/30-persistent-translations.md section 4.5):
+    // - On a warm run whose loaded translations saw low reuse (e.g. ASLR changing library load
+    //   addresses), enforce the strict capacity/2 cap and drop the stale file so it cannot crowd
+    //   out fresh translations in later runs.
+    // - On a cold run or a high-hit deterministic run (e.g. fixed-address dyld_shared_cache),
+    //   allow up to 3/4 of bank capacity; if a high-hit session grows beyond that watermark,
+    //   keep the existing warm cache file intact (SHADOW_CACHE_UNCHANGED) instead of deleting it.
+    uint64_t capacity = (uint64_t)area->bank_count * bank_code_bytes(banks->layout.code_end);
+    uint32_t adopted = __atomic_load_n(&area->adopted_loaded, __ATOMIC_RELAXED);
+    int high_hit = loaded > 0 && adopted >= (uint32_t)(loaded / 16) + 1u;
+    uint64_t watermark = (loaded == 0 || high_hit) ? (capacity * 3) / 4 : capacity / 2;
+    if (code > watermark) {
+        result = high_hit ? SHADOW_CACHE_UNCHANGED : SHADOW_CACHE_TOO_LARGE;
         goto done;
     }
     header.index_bytes = shadow_share_export(area, NULL, 0);
