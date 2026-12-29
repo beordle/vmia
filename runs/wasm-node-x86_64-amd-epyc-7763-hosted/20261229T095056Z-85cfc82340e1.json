@@ -1,0 +1,867 @@
+{
+ "schema": "vmia-perf/1",
+ "backend": "linux",
+ "host": {
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1020-azure",
+  "arch": "x86_64",
+  "virtualization": "microsoft",
+  "hypervisor_bit": true,
+  "cpu": "AMD EPYC 7763 64-Core Processor",
+  "x86_64_level": "v3",
+  "cpus": 4,
+  "memory_kib": 16367500,
+  "pmu": false,
+  "cpufreq": false
+ },
+ "build": {
+  "commit": "85cfc82340e1ffa6bd9fa0f1ca30580b2492c02a",
+  "dirty": false,
+  "worker_sha256": "6c233f7e539def3870fb0f14f5de24a6786b072af42ef9ca3d2ac5968a1f1ef7",
+  "zig": "0.15.2",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "python": "3.12.3"
+ },
+ "comparators": {
+  "node": "v22.23.5"
+ },
+ "tools": {},
+ "options": {
+  "matrix": "ci",
+  "rootless": true,
+  "repeat": 5,
+  "warmup": 1,
+  "budget_ms": 200,
+  "lock": null,
+  "pin": {
+   "single": [
+    2
+   ],
+   "pair": [
+    2,
+    3
+   ],
+   "all": [
+    0,
+    1,
+    2,
+    3
+   ]
+  }
+ },
+ "started": "2026-12-29T09:45:10Z",
+ "finished": "2026-12-29T09:50:56Z",
+ "noise": {
+  "probes": [
+   {
+    "at": "before",
+    "time": 1798537790.0362706,
+    "probe.spin": 1.865,
+    "sys.getpid": 213.853,
+    "loadavg": [
+     2.84,
+     1.71,
+     0.75
+    ],
+    "runnable": 1,
+    "tasks": 255
+   },
+   {
+    "at": "after proc.fork-exit-wait",
+    "time": 1798537802.614373,
+    "probe.spin": 1.867,
+    "sys.getpid": 214.886,
+    "loadavg": [
+     2.85,
+     1.75,
+     0.78
+    ],
+    "runnable": 1,
+    "tasks": 257
+   },
+   {
+    "at": "after cpu.dispatch",
+    "time": 1798537823.772701,
+    "probe.spin": 1.865,
+    "sys.getpid": 214.901,
+    "loadavg": [
+     2.33,
+     1.7,
+     0.78
+    ],
+    "runnable": 1,
+    "tasks": 256
+   },
+   {
+    "at": "after net.tcp-latency",
+    "time": 1798537856.362602,
+    "probe.spin": 1.864,
+    "sys.getpid": 214.598,
+    "loadavg": [
+     2.31,
+     1.75,
+     0.83
+    ],
+    "runnable": 1,
+    "tasks": 256
+   }
+  ],
+  "before": {
+   "at": "before",
+   "time": 1798537790.0362706,
+   "probe.spin": 1.865,
+   "sys.getpid": 213.853,
+   "loadavg": [
+    2.84,
+    1.71,
+    0.75
+   ],
+   "runnable": 1,
+   "tasks": 255
+  },
+  "after": {
+   "at": "after net.tcp-latency",
+   "time": 1798537856.362602,
+   "probe.spin": 1.864,
+   "sys.getpid": 214.598,
+   "loadavg": [
+    2.31,
+    1.75,
+    0.83
+   ],
+   "runnable": 1,
+   "tasks": 256
+  }
+ },
+ "results": [
+  {
+   "case": "start.static",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2.4655,
+    2.4667,
+    2.5091,
+    2.4601,
+    2.6077
+   ],
+   "median": 2.4667,
+   "p95": 2.6077,
+   "min": 2.4601,
+   "max": 2.6077,
+   "cv": 0.0223,
+   "noisy": false,
+   "native_median": 2.4667,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0571613897109498,
+   "extra": {
+    "exit_ms": 2.596
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "start.static",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    236.6887,
+    231.7312,
+    229.8757,
+    229.3673,
+    234.0539
+   ],
+   "median": 231.7312,
+   "p95": 236.6887,
+   "min": 229.3673,
+   "max": 236.6887,
+   "cv": 0.0117,
+   "noisy": false,
+   "native_median": 2.4667,
+   "ratio_to_native": 93.94381157011392,
+   "ratio_p95": 95.9535817083553,
+   "extra": {
+    "exit_ms": 261.588
+   },
+   "exit_ratio_to_native": 100.7657935285054,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "sys.getpid",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    215.373,
+    216.771,
+    217.056,
+    207.482,
+    217.031
+   ],
+   "median": 216.771,
+   "p95": 217.056,
+   "min": 207.482,
+   "max": 217.056,
+   "cv": 0.0172,
+   "noisy": false,
+   "native_median": 216.771,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0013147515119643,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "sys.getpid",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    41162.01,
+    31340.211,
+    10040.577,
+    26850.092,
+    32614.779
+   ],
+   "median": 31340.211,
+   "p95": 41162.01,
+   "min": 10040.577,
+   "max": 41162.01,
+   "cv": 0.3621,
+   "noisy": true,
+   "native_median": 216.771,
+   "ratio_to_native": 144.5775080615027,
+   "ratio_p95": 189.8870697648671,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "sys.pipe-rw",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    936.231,
+    936.879,
+    945.52,
+    934.22,
+    935.711
+   ],
+   "median": 936.231,
+   "p95": 945.52,
+   "min": 934.22,
+   "max": 945.52,
+   "cv": 0.0043,
+   "noisy": false,
+   "native_median": 936.231,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0099216966752864,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "sys.pipe-rw",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    11464.984,
+    55804.738,
+    11570.639,
+    13744.536,
+    78803.479
+   ],
+   "median": 13744.536,
+   "p95": 78803.479,
+   "min": 11464.984,
+   "max": 78803.479,
+   "cv": 0.8151,
+   "noisy": true,
+   "native_median": 936.231,
+   "ratio_to_native": 14.680710209339361,
+   "ratio_p95": 84.17097810262639,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "proc.fork-exit-wait",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    77401.98,
+    76014.349,
+    73635.803,
+    74500.156,
+    74884.665
+   ],
+   "median": 74884.665,
+   "p95": 77401.98,
+   "min": 73635.803,
+   "max": 77401.98,
+   "cv": 0.0173,
+   "noisy": false,
+   "native_median": 74884.665,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0336158945225968,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "proc.fork-exit-wait",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    7303039.333,
+    7300458.0,
+    7260767.0,
+    7267943.667,
+    7271106.25
+   ],
+   "median": 7271106.25,
+   "p95": 7303039.333,
+   "min": 7260767.0,
+   "max": 7303039.333,
+   "cv": 0.0024,
+   "noisy": false,
+   "native_median": 74884.665,
+   "ratio_to_native": 97.09739971461448,
+   "ratio_p95": 97.52382991898274,
+   "probe_drift": 0.0048
+  },
+  {
+   "case": "proc.fork-exec",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    163881.909,
+    162919.516,
+    160797.089,
+    160889.173,
+    162622.67
+   ],
+   "median": 162622.67,
+   "p95": 163881.909,
+   "min": 160797.089,
+   "max": 163881.909,
+   "cv": 0.0074,
+   "noisy": false,
+   "native_median": 162622.67,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.007743317705951,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "proc.fork-exec",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    14671486.667,
+    14690822.667,
+    14728476.333,
+    14839002.333,
+    14758088.0
+   ],
+   "median": 14728476.333,
+   "p95": 14839002.333,
+   "min": 14671486.667,
+   "max": 14839002.333,
+   "cv": 0.004,
+   "noisy": false,
+   "native_median": 162622.67,
+   "ratio_to_native": 90.56840803929735,
+   "ratio_p95": 91.24805497905058,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "mem.page-fault",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1940.45,
+    1930.746,
+    1935.455,
+    1925.23,
+    1949.198
+   ],
+   "median": 1935.455,
+   "p95": 1949.198,
+   "min": 1925.23,
+   "max": 1949.198,
+   "cv": 0.0042,
+   "noisy": false,
+   "native_median": 1935.455,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0071006559181175,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "mem.page-fault",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    3076.517,
+    11075.988,
+    8534.015,
+    6592.075,
+    3077.58
+   ],
+   "median": 6592.075,
+   "p95": 11075.988,
+   "min": 3076.517,
+   "max": 11075.988,
+   "cv": 0.4814,
+   "noisy": true,
+   "native_median": 1935.455,
+   "ratio_to_native": 3.4059562221803144,
+   "ratio_p95": 5.722679163297519,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "cpu.fib",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    26.7,
+    26.6,
+    26.5,
+    26.6,
+    26.4
+   ],
+   "median": 26.6,
+   "p95": 26.7,
+   "min": 26.4,
+   "max": 26.7,
+   "cv": 0.0038,
+   "noisy": false,
+   "native_median": 26.6,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0037593984962405,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "cpu.fib",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    440.2,
+    440.2,
+    450.1,
+    448.0,
+    445.4
+   ],
+   "median": 445.4,
+   "p95": 450.1,
+   "min": 440.2,
+   "max": 450.1,
+   "cv": 0.009,
+   "noisy": false,
+   "native_median": 26.6,
+   "ratio_to_native": 16.744360902255636,
+   "ratio_p95": 16.92105263157895,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "cpu.dispatch",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    153.8,
+    153.8,
+    154.0,
+    153.9,
+    154.1
+   ],
+   "median": 153.9,
+   "p95": 154.1,
+   "min": 153.8,
+   "max": 154.1,
+   "cv": 0.0008,
+   "noisy": false,
+   "native_median": 153.9,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0012995451591942,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "cpu.dispatch",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1122.0,
+    1127.8,
+    1205.3,
+    1141.9,
+    1149.0
+   ],
+   "median": 1141.9,
+   "p95": 1205.3,
+   "min": 1122.0,
+   "max": 1205.3,
+   "cv": 0.0258,
+   "noisy": false,
+   "native_median": 153.9,
+   "ratio_to_native": 7.419753086419753,
+   "ratio_p95": 7.8317089018843395,
+   "probe_drift": 0.0011
+  },
+  {
+   "case": "cpu.interp",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    187.4,
+    184.4,
+    184.4,
+    186.0,
+    184.8
+   ],
+   "median": 184.8,
+   "p95": 187.4,
+   "min": 184.4,
+   "max": 187.4,
+   "cv": 0.0063,
+   "noisy": false,
+   "native_median": 184.8,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0140692640692641,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "cpu.interp",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2027.8,
+    2104.8,
+    1988.6,
+    2064.3,
+    1992.2
+   ],
+   "median": 2027.8,
+   "p95": 2104.8,
+   "min": 1988.6,
+   "max": 2104.8,
+   "cv": 0.0217,
+   "noisy": false,
+   "native_median": 184.8,
+   "ratio_to_native": 10.972943722943722,
+   "ratio_p95": 11.38961038961039,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "cpu.jcc",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    161.4,
+    164.7,
+    155.5,
+    155.9,
+    158.8
+   ],
+   "median": 158.8,
+   "p95": 164.7,
+   "min": 155.5,
+   "max": 164.7,
+   "cv": 0.0217,
+   "noisy": false,
+   "native_median": 158.8,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.037153652392947,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "cpu.jcc",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1202.5,
+    1207.9,
+    1215.3,
+    1208.4,
+    1199.4
+   ],
+   "median": 1207.9,
+   "p95": 1215.3,
+   "min": 1199.4,
+   "max": 1215.3,
+   "cv": 0.0045,
+   "noisy": false,
+   "native_median": 158.8,
+   "ratio_to_native": 7.606423173803527,
+   "ratio_p95": 7.653022670025188,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "io.small-files",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/file",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    31056.981,
+    30881.67,
+    31143.295,
+    31073.855,
+    30537.33
+   ],
+   "median": 31056.981,
+   "p95": 31143.295,
+   "min": 30537.33,
+   "max": 31143.295,
+   "cv": 0.0071,
+   "noisy": false,
+   "native_median": 31056.981,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0027792141161433,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "io.small-files",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/file",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    4771475.25,
+    4494298.458,
+    2322021.429,
+    2404992.333,
+    4687729.542
+   ],
+   "median": 4494298.458,
+   "p95": 4771475.25,
+   "min": 2322021.429,
+   "max": 4771475.25,
+   "cv": 0.301,
+   "noisy": true,
+   "native_median": 31056.981,
+   "ratio_to_native": 144.71137609930597,
+   "ratio_p95": 153.63615832459698,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "net.tcp-latency",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    35689.796,
+    35222.047,
+    35465.538,
+    35714.687,
+    35175.449
+   ],
+   "median": 35465.538,
+   "p95": 35714.687,
+   "min": 35175.449,
+   "max": 35714.687,
+   "cv": 0.0064,
+   "noisy": false,
+   "native_median": 35465.538,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0070251013815157,
+   "probe_drift": 0.0014
+  },
+  {
+   "case": "net.tcp-latency",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    24977.922,
+    36916.25,
+    77604.625,
+    89448.5,
+    24746.678
+   ],
+   "median": 36916.25,
+   "p95": 89448.5,
+   "min": 24746.678,
+   "max": 89448.5,
+   "cv": 0.5398,
+   "noisy": true,
+   "native_median": 35465.538,
+   "ratio_to_native": 1.0409048355617783,
+   "ratio_p95": 2.5221244352757317,
+   "probe_drift": 0.0014
+  }
+ ],
+ "configurations": {
+  "native": {
+   "config": {
+    "comparator": "native"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "",
+   "indicative": false
+  },
+  "vmia-wasm": {
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "includes starting Node and compiling vmia.wasm",
+   "indicative": false
+  }
+ },
+ "matrix": {
+  "schema": "vmia-perf-matrix/1",
+  "series": "wasm-node-x86_64-amd-epyc-7763-hosted",
+  "platform": "wasm-node",
+  "arch": "x86_64",
+  "cpu": "AMD EPYC 7763 64-Core Processor",
+  "kind": "hosted",
+  "runner": "ubuntu-24.04",
+  "label": "vmia-wasm",
+  "commit": "85cfc82340e1ffa6bd9fa0f1ca30580b2492c02a",
+  "dirty": false,
+  "date": "2026-12-29T09:50:56Z",
+  "run_url": "https://github.com/beordle/vmia/actions/runs/52493971818"
+ }
+}
