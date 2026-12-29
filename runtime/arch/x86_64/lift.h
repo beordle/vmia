@@ -50,6 +50,7 @@ typedef struct X86LiftOptions {
     // End a superblock at a direct CALL instead of inlining into the callee, preserving
     // IR_HINT_CALL / pc_false for Return Address Stack prediction and shared callee compilation.
     int stop_at_call;
+    const IrCuts *cuts; // where blocks end; NULL: nowhere in particular
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

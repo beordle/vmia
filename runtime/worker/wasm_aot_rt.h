@@ -181,7 +181,7 @@ typedef struct WasmAotLiftOps {
     // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
     // the code as it is while it is read (wasm_aot_reading_begin).
     struct KernelProcess *(*process)(void *ctx);
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
+    int (*lift)(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts); // cuts: NULL, or where blocks end
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
@@ -421,10 +421,17 @@ void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
-// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging, COW split,
-// 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching.
-uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
-                                uint64_t address, uint32_t size);
+// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging,
+// 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching. It never moves the
+// guest's memory: a write that needs a chunk made the process's own first is left to the interpreter
+// (0, as a fault), since the code that asks keeps addresses it read before in its locals and globals,
+// which only its end drops.
+uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size);
+
+// The kernel wrote guest memory for code that goes on after it (a system call or a library function
+// made without leaving the module): the context's page addresses may be of memory that has moved. What
+// the code itself keeps across such a call is only of chunks it may write in place, which do not move.
+static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) { memset(ctx->tlb, 0, sizeof ctx->tlb); }
 
 // Compiles hot seeds and their path-selected successors. Discovery still requires
 // read-only code and the current guest bytes, independently of the branch history.

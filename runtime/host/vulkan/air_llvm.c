@@ -552,6 +552,8 @@ static uint32_t lower_find_fn(const LlvmLowerCtx *lc, LLVMValueRef fn) {
     return UINT32_MAX;
 }
 
+static void llvm_type_size_align(LLVMTypeRef ty, uint32_t *out_sz, uint32_t *out_align, int depth);
+
 static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
     uint32_t existing = lower_find_val(lc, v);
     if (existing != UINT32_MAX) return existing;
@@ -617,20 +619,36 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
             } else {
                 // air_spirv represents <2..4 x int> vectors as float vec2/3/4 (SPV_VAL_VEC2/3/4).
                 // Sign-extend integer lanes so negative offsets (e.g. <-1, 0> in sdf_gen_gradients) stay exact.
+                // For 32-bit int vectors with lanes outside exact f32 integer range (±2^24, e.g. 0x7FFFFFFF /
+                // 0x80000000 bitmasks), store raw 32-bit words with is_raw_bits=1 to avoid float rounding/overflow.
                 c->is_float = 1;
+                int64_t svs[4] = {0, 0, 0, 0};
+                uint32_t uvs[4] = {0, 0, 0, 0};
+                int needs_raw = 0;
                 for (unsigned k = 0; k < vn; ++k) {
                     LLVMValueRef ev = g_llvm.get_agg_elem(v, k);
                     int64_t sv = 0;
+                    uint64_t uv = 0;
                     if (ev && !g_llvm.is_undef(ev) && !g_llvm.is_null(ev)) {
-                        uint64_t uv = g_llvm.const_int_zext(ev);
+                        uv = g_llvm.const_int_zext(ev);
                         if (eb < 64u && (uv & (1ULL << (eb - 1u)))) {
                             sv = (int64_t)(uv | (~0ULL << eb));
                         } else {
                             sv = (int64_t)uv;
                         }
                     }
-                    float fv = (float)sv;
-                    memcpy(&c->vec_bits[k], &fv, sizeof(fv));
+                    svs[k] = sv;
+                    uvs[k] = (uint32_t)uv;
+                    if (eb == 32u && (sv < -16777216LL || sv > 16777216LL)) needs_raw = 1;
+                }
+                if (needs_raw) {
+                    c->is_raw_bits = 1;
+                    for (unsigned k = 0; k < vn; ++k) c->vec_bits[k] = uvs[k];
+                } else {
+                    for (unsigned k = 0; k < vn; ++k) {
+                        float fv = (float)svs[k];
+                        memcpy(&c->vec_bits[k], &fv, sizeof(fv));
+                    }
                 }
             }
             c->bits = c->vec_bits[0];
@@ -690,15 +708,62 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
                     LLVMTypeRef bpt = g_llvm.type_of(base_op);
                     if (bpt && g_llvm.type_kind(bpt) == LLVM_TK_PTR) src_ty = g_llvm.elem_type(bpt);
                 }
-                int idx_op = (src_ty && g_llvm.type_kind(src_ty) == LLVM_TK_ARRAY && cnop >= 3) ? 2 : (cnop - 1);
-                LLVMValueRef last = g_llvm.get_operand(cur, idx_op);
-                if (last && g_llvm.is_const_int(last)) {
-                    uint32_t idx_v = (uint32_t)g_llvm.const_int_zext(last);
-                    if (src_ty && g_llvm.type_kind(src_ty) == LLVM_TK_INT && g_llvm.int_width(src_ty) == 8u) {
-                        byte_off += idx_v;
-                        has_byte_off = 1;
-                    } else {
-                        elem_off += idx_v;
+                if (src_ty) {
+                    LLVMTypeRef step_ty = src_ty;
+                    for (int oi = 1; oi < cnop; ++oi) {
+                        LLVMValueRef idx_val = g_llvm.get_operand(cur, oi);
+                        uint32_t idx_v = (idx_val && g_llvm.is_const_int(idx_val))
+                                             ? (uint32_t)g_llvm.const_int_zext(idx_val) : 0u;
+                        if (oi == 1) {
+                            uint32_t sz = 0, al = 4;
+                            llvm_type_size_align(step_ty, &sz, &al, 0);
+                            if (sz == 0) sz = 1;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_ARRAY) {
+                            LLVMTypeRef et = g_llvm.elem_type(step_ty);
+                            uint32_t sz = 0, al = 4;
+                            if (et) llvm_type_size_align(et, &sz, &al, 0);
+                            if (sz == 0) sz = 4;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                            step_ty = et;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_STRUCT &&
+                                   g_llvm.count_struct_elems && g_llvm.struct_elem_at) {
+                            unsigned nf = g_llvm.count_struct_elems(step_ty);
+                            uint32_t off = 0;
+                            for (unsigned fi = 0; fi < nf && fi < idx_v; ++fi) {
+                                LLVMTypeRef ft = g_llvm.struct_elem_at(step_ty, fi);
+                                uint32_t fsz = 0, fal = 1;
+                                if (ft) llvm_type_size_align(ft, &fsz, &fal, 0);
+                                if (fal > 1u) off = (off + fal - 1u) & ~(fal - 1u);
+                                off += fsz;
+                            }
+                            if (idx_v < nf) {
+                                LLVMTypeRef ft = g_llvm.struct_elem_at(step_ty, idx_v);
+                                uint32_t fsz = 0, fal = 1;
+                                if (ft) llvm_type_size_align(ft, &fsz, &fal, 0);
+                                if (fal > 1u) off = (off + fal - 1u) & ~(fal - 1u);
+                                step_ty = ft;
+                            } else {
+                                step_ty = NULL;
+                            }
+                            byte_off += off;
+                            has_byte_off = 1;
+                        } else if (step_ty && g_llvm.type_kind(step_ty) == LLVM_TK_VEC) {
+                            LLVMTypeRef et = g_llvm.elem_type(step_ty);
+                            uint32_t sz = 0, al = 4;
+                            if (et) llvm_type_size_align(et, &sz, &al, 0);
+                            if (sz == 0) sz = 4;
+                            byte_off += idx_v * sz;
+                            has_byte_off = 1;
+                            step_ty = et;
+                        }
+                    }
+                } else {
+                    LLVMValueRef last = g_llvm.get_operand(cur, cnop - 1);
+                    if (last && g_llvm.is_const_int(last)) {
+                        elem_off += (uint32_t)g_llvm.const_int_zext(last);
                     }
                 }
                 cur = base_op;
@@ -714,9 +779,24 @@ static uint32_t lower_intern_const(LlvmLowerCtx *lc, LLVMValueRef v) {
                 if (m->tg_global_ssas[k] == base_sid) {
                     uint32_t esz = 4u;
                     uint32_t etidx = m->tg_global_elem_tys[k];
-                    if (etidx < m->type_count && m->types[etidx].kind == AIR_TY_VEC) {
-                        uint32_t vc = m->types[etidx].count;
-                        if (vc >= 2u && vc <= 4u) esz = vc * 4u;
+                    if (etidx < m->type_count) {
+                        const AirType *et = &m->types[etidx];
+                        if (et->kind == AIR_TY_HALF) {
+                            esz = 2u;
+                        } else if (et->kind == AIR_TY_INT) {
+                            esz = (et->bits <= 8u) ? 1u : ((et->bits <= 16u) ? 2u : ((et->bits >= 64u) ? 8u : 4u));
+                        } else if (et->kind == AIR_TY_VEC) {
+                            uint32_t vc = et->count;
+                            uint32_t eb = 4u;
+                            if (et->elem_type < m->type_count) {
+                                const AirType *ee = &m->types[et->elem_type];
+                                if (ee->kind == AIR_TY_HALF) eb = 2u;
+                                else if (ee->kind == AIR_TY_INT && ee->bits <= 8u) eb = 1u;
+                                else if (ee->kind == AIR_TY_INT && ee->bits <= 16u) eb = 2u;
+                            }
+                            if (vc == 3u) vc = 4u;
+                            if (vc >= 2u && vc <= 4u) esz = vc * eb;
+                        }
                     }
                     c->is_tg_gep = 1u;
                     c->tg_idx = (uint8_t)k;
@@ -814,10 +894,20 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.is_flat = 1;
         } else if (slen == 18 && memcmp(s, "air.no_perspective", 18) == 0) {
             desc.is_noperspective = 1;
+        } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && i + 1 < n) {
+            unsigned tlen = 0;
+            const char *tn = ops[i + 1] ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;
+            if (tn && ((tlen >= 3 && memcmp(tn, "int", 3) == 0) ||
+                       (tlen >= 5 && memcmp(tn, "short", 5) == 0) ||
+                       (tlen >= 4 && memcmp(tn, "char", 4) == 0))) {
+                desc.is_signed_int = 1;
+            }
         } else if (slen == 13 && memcmp(s, "air.sample_id", 13) == 0 && !is_output) {
             desc.kind = AIR_BIND_SAMPLE_ID; has_kind = 1;
-        } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0 && is_output) {
-            desc.kind = AIR_BIND_SAMPLE_MASK_OUT; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0) {
+            desc.kind = is_output ? AIR_BIND_SAMPLE_MASK_OUT : AIR_BIND_SAMPLE_MASK_IN; has_kind = 1;
+        } else if (slen == 18 && memcmp(s, "air.sample_mask_in", 18) == 0 && !is_output) {
+            desc.kind = AIR_BIND_SAMPLE_MASK_IN; has_kind = 1;
         } else if (slen == 12 && memcmp(s, "air.position", 12) == 0) {
             desc.kind = AIR_BIND_POSITION_OUT; has_kind = 1;
         } else if (slen == 14 && memcmp(s, "air.point_size", 14) == 0) {
@@ -848,6 +938,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_INSTANCE_ID; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.base_instance", 17) == 0) {
             desc.kind = AIR_BIND_BASE_INSTANCE; has_kind = 1;
+        } else if (slen == 15 && memcmp(s, "air.base_vertex", 15) == 0) {
+            desc.kind = AIR_BIND_BASE_VERTEX; has_kind = 1;
         } else if (slen == 27 && memcmp(s, "air.thread_position_in_grid", 27) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 34 && memcmp(s, "air.thread_position_in_threadgroup", 34) == 0) {
@@ -891,6 +983,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
         } else if (slen == 14 && memcmp(s, "air.read_write", 14) == 0) {
             if (desc.kind == AIR_BIND_TEXTURE_2D) desc.kind = AIR_BIND_STORAGE_IMAGE_2D;
             else if (desc.kind == AIR_BIND_BUFFER && desc.addr_space != 3u) desc.addr_space = 1u;
+        } else if (slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
+            m->early_fragment_tests = 1;
         }
     }
     if (!has_kind && is_output && is_frag) {
@@ -925,6 +1019,30 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
                 LLVMValueRef ins[64];
                 g_llvm.md_node_ops(eops[2], ins);
                 for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag, UINT32_MAX);
+            }
+        }
+        if (is_frag && g_llvm.md_string) {
+            for (unsigned k = 3; k < en; ++k) {
+                if (!eops[k] || g_llvm.is_const(eops[k])) continue;
+                unsigned slen = 0;
+                const char *s = g_llvm.md_string(eops[k], &slen);
+                if (s && slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
+                    m->early_fragment_tests = 1;
+                } else if (!s) {
+                    unsigned sn = g_llvm.md_node_num(eops[k]);
+                    if (sn > 0 && sn <= 16) {
+                        LLVMValueRef sops[16];
+                        g_llvm.md_node_ops(eops[k], sops);
+                        for (unsigned j = 0; j < sn; ++j) {
+                            if (!sops[j] || g_llvm.is_const(sops[j])) continue;
+                            unsigned sslen = 0;
+                            const char *ss = g_llvm.md_string(sops[j], &sslen);
+                            if (ss && sslen == 20 && memcmp(ss, "early_fragment_tests", 20) == 0) {
+                                m->early_fragment_tests = 1;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1023,6 +1141,49 @@ static uint32_t llvm_struct_field_offset(LLVMTypeRef st, unsigned field_idx) {
         off = align_up_u32(off, fal);
     }
     return off;
+}
+
+static void llvm_flatten_const_to_words(LLVMValueRef v, uint32_t *words, uint32_t max_words, uint32_t byte_off, int depth) {
+    if (!v || depth > 8 || g_llvm.is_undef(v) || g_llvm.is_null(v)) return;
+    LLVMTypeRef ty = g_llvm.type_of(v);
+    if (!ty) return;
+    unsigned tk = g_llvm.type_kind(ty);
+    if (tk == LLVM_TK_FLOAT || tk == LLVM_TK_HALF || tk == LLVM_TK_DOUBLE || tk == LLVM_TK_BFLOAT) {
+        int loses = 0;
+        float fv = (float)g_llvm.const_real_dbl(v, &loses);
+        uint32_t wi = byte_off >> 2;
+        if (wi < max_words) memcpy(&words[wi], &fv, 4);
+    } else if (tk == LLVM_TK_INT) {
+        uint64_t uv = g_llvm.const_int_zext(v);
+        uint32_t wi = byte_off >> 2;
+        if (wi < max_words) words[wi] = (uint32_t)uv;
+        if (g_llvm.int_width && g_llvm.int_width(ty) == 64u && wi + 1u < max_words) {
+            words[wi + 1u] = (uint32_t)(uv >> 32);
+        }
+    } else if (tk == LLVM_TK_VEC && g_llvm.get_agg_elem) {
+        unsigned vn = g_llvm.vec_size(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(et, &esz, &eal, 0);
+        for (unsigned k = 0; k < vn; ++k) {
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + k * esz, depth + 1);
+        }
+    } else if (tk == LLVM_TK_ARRAY && g_llvm.get_agg_elem) {
+        unsigned n = g_llvm.array_len(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(et, &esz, &eal, 0);
+        uint32_t stride = align_up_u32(esz, eal);
+        for (unsigned k = 0; k < n; ++k) {
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + k * stride, depth + 1);
+        }
+    } else if (tk == LLVM_TK_STRUCT && g_llvm.get_agg_elem) {
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        for (unsigned k = 0; k < nf && k < 256u; ++k) {
+            uint32_t foff = llvm_struct_field_offset(ty, k);
+            llvm_flatten_const_to_words(g_llvm.get_agg_elem(v, k), words, max_words, byte_off + foff, depth + 1);
+        }
+    }
 }
 
 static void lower_compute_gep_layout(AirInst *ai, LLVMValueRef ins) {
@@ -1519,6 +1680,13 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     unsigned alen = g_llvm.array_len(gvty);
                     unsigned inner_len = 0u;
                     LLVMTypeRef ety = g_llvm.elem_type(gvty);
+                    if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
+                        g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
+                        g_llvm.count_struct_elems(ety) == 1u) {
+                        // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
+                        // or metal::matrix<T, C, R> { [C x <R x T>] } BEFORE inner-array check.
+                        ety = g_llvm.struct_elem_at(ety, 0u);
+                    }
                     if (ety && g_llvm.type_kind(ety) == LLVM_TK_ARRAY) {
                         inner_len = g_llvm.array_len(ety);
                         if (inner_len >= 1u && inner_len <= 1024u) {
@@ -1527,10 +1695,20 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         }
                     }
                     if (ety && g_llvm.type_kind(ety) == LLVM_TK_STRUCT &&
-                        g_llvm.count_struct_elems && g_llvm.struct_elem_at &&
-                        g_llvm.count_struct_elems(ety) == 1u) {
-                        // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
-                        ety = g_llvm.struct_elem_at(ety, 0u);
+                        g_llvm.count_struct_elems && g_llvm.struct_elem_at) {
+                        unsigned nse = g_llvm.count_struct_elems(ety);
+                        if (nse == 1u) {
+                            // Unwrap single-field wrapper structs such as metal::_atomic { i32 }
+                            ety = g_llvm.struct_elem_at(ety, 0u);
+                        } else if (nse > 1u) {
+                            // Flatten multi-field threadgroup struct arrays into 32-bit word slots.
+                            uint32_t ssz = 0, sal = 4;
+                            llvm_type_size_align(ety, &ssz, &sal, 0);
+                            uint32_t words = (ssz + 3u) / 4u;
+                            if (words >= 1u && alen <= 4096u / words) {
+                                alen *= words;
+                            }
+                        }
                     }
                     if (alen >= 1u && alen <= 4096u && ety) {
                         uint32_t sid = global_ssa++;
@@ -1565,14 +1743,23 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                 LLVMValueRef init = g_llvm.get_initializer(g);
                 LLVMTypeRef gvty = init ? g_llvm.type_of(init) : NULL;
                 if (init && !g_llvm.is_undef(init) && gvty && g_llvm.type_kind(gvty) == LLVM_TK_ARRAY) {
-                    unsigned alen = g_llvm.array_len(gvty);
+                    unsigned outer_len = g_llvm.array_len(gvty);
                     LLVMTypeRef ety = g_llvm.elem_type(gvty);
                     unsigned etk = ety ? g_llvm.type_kind(ety) : LLVM_TK_VOID;
+                    unsigned inner_len = 0u;
+                    if (etk == LLVM_TK_ARRAY) {
+                        inner_len = g_llvm.array_len(ety);
+                        ety = g_llvm.elem_type(ety);
+                        etk = ety ? g_llvm.type_kind(ety) : LLVM_TK_VOID;
+                    }
+                    unsigned alen = inner_len ? (outer_len * inner_len) : outer_len;
                     uint8_t comps = 0, is_int = 0;
                     if (etk == LLVM_TK_FLOAT || etk == LLVM_TK_HALF || etk == LLVM_TK_DOUBLE || etk == LLVM_TK_BFLOAT) {
                         comps = 1;
                     } else if (etk == LLVM_TK_INT) {
-                        comps = 1; is_int = 1;
+                        unsigned eb = g_llvm.int_width ? g_llvm.int_width(ety) : 32u;
+                        comps = 1;
+                        is_int = (eb == 64u) ? 2 : 1;
                     } else if (etk == LLVM_TK_VEC) {
                         unsigned vn = g_llvm.vec_size(ety);
                         LLVMTypeRef vet = g_llvm.elem_type(ety);
@@ -1581,16 +1768,52 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             (vetk == LLVM_TK_FLOAT || vetk == LLVM_TK_HALF || vetk == LLVM_TK_DOUBLE ||
                              vetk == LLVM_TK_BFLOAT || vetk == LLVM_TK_INT)) {
                             comps = (uint8_t)vn;
+                            if (vetk == LLVM_TK_INT) is_int = 1;
+                        }
+                    } else if (etk == LLVM_TK_STRUCT && !inner_len) {
+                        uint32_t ssz = 0u, sal = 4u;
+                        llvm_type_size_align(ety, &ssz, &sal, 0);
+                        uint32_t sstride = align_up_u32(ssz, sal);
+                        uint32_t total_words = (sstride >= 4u && (sstride & 3u) == 0u) ? (outer_len * (sstride >> 2)) : 0u;
+                        if (total_words >= 1u && total_words <= 256u) {
+                            uint32_t *words = calloc(total_words, sizeof(uint32_t));
+                            if (words) {
+                                for (unsigned ei = 0; ei < outer_len; ++ei) {
+                                    LLVMValueRef ev = g_llvm.get_agg_elem(init, ei);
+                                    llvm_flatten_const_to_words(ev, words, total_words, ei * sstride, 0);
+                                }
+                                uint32_t sid = global_ssa++;
+                                uint32_t idx = out->const_arr_count++;
+                                out->const_arr_ssas[idx] = sid;
+                                out->const_arr_lens[idx] = total_words;
+                                out->const_arr_inner[idx] = 0u;
+                                out->const_arr_comps[idx] = 1u;
+                                out->const_arr_is_int[idx] = 0u;
+                                out->const_arr_data[idx] = words;
+                                lower_put_val(&lc, g, sid);
+                            }
                         }
                     }
-                    if (alen >= 1u && alen <= 256u && comps >= 1u) {
-                        uint32_t *words = calloc((size_t)alen * comps, sizeof(uint32_t));
+                    if (alen >= 1u && alen <= 256u && comps >= 1u && (is_int != 2u || alen <= 128u)) {
+                        size_t nwords = (is_int == 2u) ? ((size_t)alen * 2u) : ((size_t)alen * comps);
+                        uint32_t *words = calloc(nwords, sizeof(uint32_t));
                         if (words) {
                             for (unsigned ei = 0; ei < alen; ++ei) {
-                                LLVMValueRef ev = g_llvm.get_agg_elem(init, ei);
+                                LLVMValueRef ev;
+                                if (inner_len) {
+                                    LLVMValueRef row = g_llvm.get_agg_elem(init, ei / inner_len);
+                                    ev = (row && !g_llvm.is_undef(row) && !g_llvm.is_null(row))
+                                             ? g_llvm.get_agg_elem(row, ei % inner_len) : NULL;
+                                } else {
+                                    ev = g_llvm.get_agg_elem(init, ei);
+                                }
                                 if (!ev || g_llvm.is_undef(ev) || g_llvm.is_null(ev)) continue;
                                 if (comps == 1u) {
-                                    if (is_int) {
+                                    if (is_int == 2u) {
+                                        uint64_t uv = g_llvm.const_int_zext(ev);
+                                        words[ei * 2u + 0u] = (uint32_t)(uv & 0xFFFFFFFFULL);
+                                        words[ei * 2u + 1u] = (uint32_t)(uv >> 32u);
+                                    } else if (is_int) {
                                         words[ei] = (uint32_t)g_llvm.const_int_zext(ev);
                                     } else {
                                         int loses = 0;
@@ -1623,7 +1846,8 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             uint32_t sid = global_ssa++;
                             uint32_t idx = out->const_arr_count++;
                             out->const_arr_ssas[idx] = sid;
-                            out->const_arr_lens[idx] = alen;
+                            out->const_arr_lens[idx] = (is_int == 2u) ? (alen * 2u) : alen;
+                            out->const_arr_inner[idx] = inner_len;
                             out->const_arr_comps[idx] = comps;
                             out->const_arr_is_int[idx] = is_int;
                             out->const_arr_data[idx] = words;
@@ -1769,12 +1993,34 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                             LLVMTypeRef pty = g_llvm.type_of(ins);
                             if (pty && g_llvm.type_kind(pty) == LLVM_TK_PTR) aty = g_llvm.elem_type(pty);
                         }
-                        if (aty && g_llvm.type_kind(aty) == LLVM_TK_ARRAY) {
-                            unsigned alen = g_llvm.array_len(aty);
-                            LLVMTypeRef ety = g_llvm.elem_type(aty);
-                            if (alen >= 2u && alen <= 64u && ety) {
+                        LLVMTypeRef uaty = aty;
+                        if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_STRUCT && g_llvm.count_struct_elems &&
+                            g_llvm.struct_elem_at && g_llvm.count_struct_elems(uaty) == 1u) {
+                            LLVMTypeRef f0 = g_llvm.struct_elem_at(uaty, 0);
+                            if (f0 && g_llvm.type_kind(f0) == LLVM_TK_ARRAY) uaty = f0;
+                        }
+                        if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_ARRAY) {
+                            unsigned alen = g_llvm.array_len(uaty);
+                            LLVMTypeRef ety = g_llvm.elem_type(uaty);
+                            if (ety && (g_llvm.type_kind(ety) == LLVM_TK_STRUCT || g_llvm.type_kind(ety) == LLVM_TK_ARRAY)) {
+                                uint32_t sz = 0, al = 4;
+                                llvm_type_size_align(uaty, &sz, &al, 0);
+                                uint32_t nwords = (sz + 3u) >> 2;
+                                if (nwords >= 2u && nwords <= 255u) {
+                                    ai->subop = (uint8_t)nwords;
+                                    ai->type_idx = UINT32_MAX; // flat f32 word array
+                                }
+                            } else if (alen >= 2u && alen <= 64u && ety) {
                                 ai->subop = (uint8_t)alen;
                                 ai->type_idx = lower_add_type(&lc, ety);
+                            }
+                        } else if (uaty && g_llvm.type_kind(uaty) == LLVM_TK_STRUCT) {
+                            uint32_t sz = 0, al = 4;
+                            llvm_type_size_align(uaty, &sz, &al, 0);
+                            uint32_t nwords = (sz + 3u) >> 2;
+                            if (nwords >= 2u && nwords <= 255u) {
+                                ai->subop = (uint8_t)nwords;
+                                ai->type_idx = UINT32_MAX; // flat f32 word array
                             }
                         }
                     }
@@ -1806,14 +2052,48 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     }
                     break;
                 case LLVM_OP_INSERTVAL:
-                    ai = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
-                    if (ai && g_llvm.num_operands(ins) >= 2) {
+                    if (g_llvm.num_operands(ins) >= 2) {
                         const unsigned *idxs = g_llvm.get_indices(ins);
                         unsigned ni = g_llvm.get_num_indices(ins);
-                        ai->ops[0] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 0));
-                        ai->ops[1] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 1));
-                        ai->ops[2] = (idxs && ni >= 1) ? idxs[0] : 0u;
-                        ai->op_count = 3;
+                        uint32_t dst_fi = (idxs && ni >= 1) ? idxs[0] : 0u;
+                        LLVMValueRef op0 = g_llvm.get_operand(ins, 0);
+                        LLVMTypeRef ty0 = op0 ? g_llvm.type_of(op0) : NULL;
+                        uint32_t base_ssa = UINT32_MAX;
+                        if (op0 && ty0 && g_llvm.is_const(op0) && !g_llvm.is_undef(op0) &&
+                            g_llvm.type_kind(ty0) == LLVM_TK_STRUCT &&
+                            g_llvm.count_struct_elems && g_llvm.get_agg_elem) {
+                            unsigned nf = g_llvm.count_struct_elems(ty0);
+                            if (nf > 0 && nf <= 16) {
+                                uint32_t st_ty_idx = lower_add_type(&lc, ty0);
+                                uint32_t agg_ssa = UINT32_MAX;
+                                for (unsigned fi = 0; fi < nf; ++fi) {
+                                    if (fi == dst_fi) continue;
+                                    LLVMValueRef fv = g_llvm.get_agg_elem(op0, fi);
+                                    if (!fv || g_llvm.is_undef(fv)) continue;
+                                    uint32_t f_ssa = lower_resolve_op(&lc, fv);
+                                    AirInst *iv = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
+                                    if (!iv) break;
+                                    uint32_t new_ssa = ssa_next++;
+                                    iv->ssa_id = new_ssa;
+                                    iv->type_idx = st_ty_idx;
+                                    iv->ops[0] = agg_ssa;
+                                    iv->ops[1] = f_ssa;
+                                    iv->ops[2] = fi;
+                                    iv->op_count = 3;
+                                    agg_ssa = new_ssa;
+                                }
+                                base_ssa = agg_ssa;
+                            }
+                        }
+                        if (base_ssa == UINT32_MAX) base_ssa = lower_resolve_op(&lc, op0);
+                        uint32_t val_ssa = lower_resolve_op(&lc, g_llvm.get_operand(ins, 1));
+                        ai = lower_add_inst(&lc, AIR_OP_INSERTVAL, 0, bi);
+                        if (ai) {
+                            ai->ops[0] = base_ssa;
+                            ai->ops[1] = val_ssa;
+                            ai->ops[2] = dst_fi;
+                            ai->op_count = 3;
+                        }
                     }
                     break;
                 case LLVM_OP_PHI:
@@ -1938,7 +2218,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                         LLVMValueRef callee = g_llvm.get_called_val(ins);
                         ai->callee_func_idx = lower_find_fn(&lc, callee);
                         unsigned na = g_llvm.get_num_arg_ops(ins);
-                        if (na > 8) na = 8;
+                        if (na > 12) na = 12;
                         for (unsigned k = 0; k < na; ++k) {
                             ai->ops[k] = lower_resolve_op(&lc, g_llvm.get_operand(ins, k));
                         }

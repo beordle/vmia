@@ -828,7 +828,8 @@ int aarch32_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
         if (res == A32_ENDED) break;
         addr += size;
         it = L.next_it; // an IT instruction set it
-        if (count + 1 == max_insns || (addr & (AARCH64_LIFT_PAGE - 1u)) == 0) {
+        if (count + 1 == max_insns || (addr & (AARCH64_LIFT_PAGE - 1u)) == 0 ||
+            ir_cut_at(options ? options->cuts : NULL, aarch32_key(addr, thumb, it))) {
             ir_term_jump(b, aarch32_key(addr, thumb, it));
             break;
         }

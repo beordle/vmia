@@ -1293,6 +1293,28 @@ static void darwin_syscall_stats_note(KernelTask *task, int64_t number, int64_t 
     s.since = now;
 }
 
+static int64_t darwin_identitysvc(const DarwinHost *darwin, const uint64_t args[8]) {
+    enum {
+        KAUTH_EXTLOOKUP_REGISTER = 0,
+        KAUTH_EXTLOOKUP_RESULT = 1,
+        KAUTH_EXTLOOKUP_WORKER = 2,
+        KAUTH_EXTLOOKUP_DEREGISTER = 4,
+    };
+    int opcode = (int)args[0];
+    if (opcode == KAUTH_EXTLOOKUP_REGISTER || opcode == KAUTH_EXTLOOKUP_DEREGISTER) return 0;
+    if (opcode & (KAUTH_EXTLOOKUP_WORKER | KAUTH_EXTLOOKUP_RESULT)) {
+        if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
+        KernelThreadBlocker blocker;
+        kernel_blocker_init(&blocker);
+        kernel_darwin_wait_unlock(kernel_current, darwin);
+        int status = kernel_blocker_wait_interruptible(&blocker, -1);
+        kernel_darwin_wait_lock(kernel_current, darwin);
+        kernel_blocker_destroy(&blocker);
+        return status < 0 ? status : -LINUX_EINTR;
+    }
+    return -LINUX_EINVAL;
+}
+
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,

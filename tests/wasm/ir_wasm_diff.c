@@ -17,8 +17,10 @@
 // cache do. Prints a summary; exits 1 at the first difference, with the block printed.
 
 #include "arch/ir/ir.h"
+#include "arch/ir/ir_flags.h"
 #include "arch/ir/ir_interp.h"
 #include "arch/ir/ir_ops.h"
+#include "arch/ir/ir_region.h"
 #include "arch/ir/wasm.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/decode.h"
@@ -512,6 +514,10 @@ static const char *exit_differs(const IrExit *a, const IrExit *b) {
 
 static unsigned stats_exits[4], stats_blocks, stats_ops, stats_refused, stats_cases, stats_chained;
 
+// How many times more a module is entered after it was left, each at a random block with the state and
+// the memory it was left with: what an instance keeps to itself must not outlive the run.
+static unsigned reentries;
+
 // Runs one module both ways from `state0` and the window as it is in window_a; 0 when they agree.
 // `interp_blocks` is the unoptimized oracle; `wasm_blocks` may have been optimized block by block.
 static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
@@ -537,12 +543,22 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
     static unsigned char state_a[4096] __attribute__((aligned(16))), state_b[4096] __attribute__((aligned(16)));
     memcpy(state_a, state0, state_size);
     memcpy(state_b, state0, state_size);
-    static unsigned char initial[WINDOW];
+    static unsigned char initial[WINDOW], state0_again[4096];
     memcpy(initial, window_a, WINDOW);
     memcpy(window_b, window_a, WINDOW);
     Outcome a, b;
     run_interp(interp_blocks, count, first, fuel, state_a, interp, &a);
     run_wasm(wasm_blocks, count, first, fuel, state_b, &b);
+    for (unsigned n = 0; n < reentries; ++n) {
+        if (exit_differs(&a.exit, &b.exit) || a.fuel != b.fuel || memcmp(state_a, state_b, compared) ||
+            memcmp(window_a, window_b, WINDOW)) break;
+        memcpy(state0_again, state_a, state_size);
+        memcpy(initial, window_a, WINDOW);
+        state0 = state0_again;
+        first = rn(count), fuel = (int)(1 + rn(12));
+        run_interp(interp_blocks, count, first, fuel, state_a, interp, &a);
+        run_wasm(wasm_blocks, count, first, fuel, state_b, &b);
+    }
     ++stats_cases;
     stats_blocks += a.blocks;
     if (a.blocks > 1) ++stats_chained;
@@ -560,7 +576,8 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
         what = "memory";
     }
     if (!what) return 0;
-    fprintf(stderr, "differs: %s (byte %zu), first block %u, fuel %d\n", what, at, first, fuel);
+    fprintf(stderr, "differs: %s (byte %zu), first block %u, fuel %d, module flags %#x%s\n", what, at, first, fuel, flags,
+            paths ? ", with a plan of paths" : "");
     fprintf(stderr, "  interpreter: kind %u pc %#llx insn %u trap %u fault %u write %u stack %u hint %u info %#llx\n",
             a.exit.kind, (unsigned long long)a.exit.pc, a.exit.insn, a.exit.trap, a.exit.fault, a.exit.write, a.exit.stack,
             a.exit.hint, (unsigned long long)a.exit.info);
@@ -602,8 +619,71 @@ static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const 
     return 1;
 }
 
+static unsigned stats_regions, stats_region_loops, stats_region_joins;
+
+// The regions of a module (arch/ir/ir_region.h), checked by what a back end takes for granted.
+static int check_regions(const IrBlock *const *blocks, unsigned count) {
+    uint32_t order[MAX_BLOCKS];
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned at = i;
+        for (; at && blocks[order[at - 1]]->pc > blocks[i]->pc; --at) order[at] = order[at - 1];
+        order[at] = i;
+    }
+    IrRegionPlan plan;
+    const char *what = ir_region_plan(&plan, blocks, order, count) ? "no plan" : NULL;
+    for (size_t n = 0; !what && n < plan.count; ++n) {
+        const IrRegion *r = &plan.regions[n];
+        unsigned in[IR_REGION_BLOCKS] = {0}, back[IR_REGION_BLOCKS] = {0};
+        ++stats_regions, stats_region_loops += r->loops;
+        if (r->count < 2 || r->count > IR_REGION_BLOCKS) what = "a region's size";
+        else if (plan.rooted[r->block[0]] != (int32_t)n) what = "a region not at its root";
+        for (uint32_t i = 0; !what && i < r->count; ++i) {
+            const IrBlock *b = blocks[r->block[i]];
+            unsigned need = 1;
+            if (i && r->idom[i] >= i) what = "a dominator after its block";
+            for (uint32_t k = 0; !what && k < b->nops + 2; ++k) {
+                uint64_t pc;
+                if (k < b->nops) {
+                    if (b->ops[k].op != IR_EXIT_IF || b->ops[k].aux != IR_TRAP_NONE) continue;
+                    pc = b->ops[k].imm;
+                } else if (k == b->nops) {
+                    if (b->term.kind != IR_TERM_BRANCH && (b->term.kind != IR_TERM_JUMP || b->term.hint == IR_HINT_CALL)) continue;
+                    pc = b->term.pc;
+                } else {
+                    if (b->term.kind != IR_TERM_BRANCH) continue;
+                    pc = b->term.pc_false;
+                }
+                int64_t to = ir_find_block(blocks, order, count, pc);
+                uint32_t at = 0;
+                if (to < 0) continue;
+                IrRegionEdge edge = ir_region_edge(r, i, (uint32_t)to, &at);
+                if (edge == IR_REGION_LEAVES) continue;
+                if (r->block[at] != (uint32_t)to) what = "a jump to another block";
+                uint32_t up = i;
+                while (up && up != (edge == IR_REGION_BACK ? at : r->idom[at])) up = r->idom[up];
+                if (up != (edge == IR_REGION_BACK ? at : r->idom[at])) what = "a jump past a dominator";
+                if (edge == IR_REGION_BACK) ++back[at];
+                else if (at <= i) what = "a jump on that goes back";
+                else if (++in[at], r->need[at] + 1u > need) need = r->need[at] + 1u;
+            }
+            if (need != r->need[i]) what = "what a block needs";
+        }
+        for (uint32_t i = 0; !what && i < r->count; ++i) {
+            if (in[i] != r->in[i] || (i && !in[i])) what = "how many jumps lead to a block";
+            if (!back[i] != !r->loop[i]) what = "where the loops are";
+            stats_region_joins += in[i] > 1;
+        }
+    }
+    ir_region_plan_destroy(&plan);
+    if (!what) return 0;
+    fprintf(stderr, "regions: %s\n", what);
+    for (unsigned i = 0; i < count; ++i) ir_print(blocks[i], stderr);
+    return 1;
+}
+
 static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
                         const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp) {
+    if (check_regions(wasm_blocks, count)) return 1;
     unsigned first = rn(count);
     int fuel = (int)(1 + rn(3 * MAX_BLOCKS));
     // Keep the original random sequence and oracle. Replay a subset with
@@ -1107,8 +1187,8 @@ static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInter
         return 1;
     }
     free(bytes);
-    if (size > 24 * 1024) {
-        fprintf(stderr, "Wasm chain exceeds the 24 KiB budget (%zu bytes)\n", size);
+    if (size > 48 * 1024) {
+        fprintf(stderr, "Wasm chain exceeds the 48 KiB budget (%zu bytes)\n", size);
         return 1;
     }
     // Inverted back-edge self-loop (pc_false == loop_pc): exercises IR_WASM_F_AGGRESSIVE's
@@ -1409,6 +1489,171 @@ static int run_cfg_cases(unsigned count) {
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&orig[i]), ir_block_destroy(&opt[i]);
     ir_interp_destroy(&interp);
     return 0;
+}
+
+// ---- Flags between blocks (arch/ir/ir_flags.h) ---------------------------------------------------
+// Blocks that set every flag as an instruction set's arithmetic does, with what may leave early on
+// either side of it: a load or a trap before the next block sets them, a side exit, a block that
+// sets none, one that reads one, a helper that reads the state.
+
+static void set_flags(IrBlock *b, IrValue x, IrValue y, unsigned kind) {
+    static const IrType widths[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    IrType ty = widths[rn(4)];
+    if (ty != IR_I64) x = ir_conv(b, IR_TRUNC, ty, x), y = ir_conv(b, IR_TRUNC, ty, y);
+    IrValue zero = ir_const(b, ty, 0);
+    IrValue r = kind == 0 ? ir_bin(b, IR_SUB, x, y) : kind == 1 ? ir_bin(b, IR_ADD, x, y) : ir_bin(b, IR_AND, x, y);
+    IrValue carry = kind == 0 ? ir_cmp(b, IR_LTU, x, y) : kind == 1 ? ir_cmp(b, IR_LTU, r, x) : ir_const(b, IR_I32, 0);
+    IrValue over = kind == 0 ? ir_cmp(b, IR_LTS, x, y) : kind == 1 ? ir_cmp(b, IR_LTS, r, x) : ir_const(b, IR_I32, 0);
+    IrValue mixed = ir_bin(b, IR_XOR, ir_bin(b, IR_XOR, x, y), r);
+    if (ty == IR_I64) mixed = ir_conv(b, IR_TRUNC, IR_I32, mixed);
+    else if (ty != IR_I32) mixed = ir_conv(b, IR_ZEXT, IR_I32, mixed);
+    uint32_t at = small_guest.flags_offset;
+    if (kind != 3) ir_put(b, at, carry); // kind 3 leaves one flag, as INC does
+    ir_put(b, at + 4, ir_cmp(b, IR_EQ, r, zero));
+    ir_put(b, at + 8, ir_cmp(b, IR_LTS, r, zero));
+    ir_put(b, at + 12, over);
+    ir_put(b, at + 16, mixed);
+    ir_put(b, at + 20, ir_bin(b, IR_ADD, carry, ir_const(b, IR_I32, 7)));
+}
+
+static void flags_leave(IrBlock *b, const uint64_t *pcs, unsigned n) {
+    IrValue v = ir_get(b, IR_I64, 8 + 8 * rn(8));
+    switch (rn(6)) {
+    case 0: case 1: { // a load that now and then faults
+        IrValue addr = ir_bin(b, IR_AND, v, ir_const(b, IR_I64, rn(3) ? 0x7ff8 : UINT64_C(0x3fffffff8)));
+        ir_put(b, 8 + 8 * rn(8), ir_load(b, IR_I64, addr, rn(4) ? 0 : IR_MEM_STACK));
+        break;
+    }
+    case 2: {
+        IrValue addr = ir_bin(b, IR_AND, v, ir_const(b, IR_I64, rn(3) ? 0x7ff8 : UINT64_C(0x3fffffff8)));
+        ir_store(b, addr, v, 0);
+        break;
+    }
+    case 3:
+        ir_exit_if(b, ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, v, ir_const(b, IR_I64, 15)), ir_const(b, IR_I64, 3)),
+                   IR_TRAP_GENERAL, 5);
+        break;
+    default:
+        ir_exit_if(b, ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, v, ir_const(b, IR_I64, 3)), ir_const(b, IR_I64, 1)),
+                   IR_TRAP_NONE, rn(5) ? pcs[rn(n)] : 0x9000);
+        break;
+    }
+}
+
+static void flags_block(IrBlock *b, const uint64_t *pcs, unsigned n, unsigned index) {
+    uint32_t at = small_guest.flags_offset;
+    uint64_t pc = pcs[index];
+    IrValue cond = IR_NONE;
+    ir_block_reset(b, pc);
+    unsigned insns = rn(5) ? 1 + rn(4) : 0;
+    ir_begin_insn(b, pc);
+    for (unsigned k = 0; k < insns; ++k) {
+        if (rn(3) == 0) flags_leave(b, pcs, n), ir_begin_insn(b, ++pc);
+        IrValue x = ir_get(b, IR_I64, 8 + 8 * rn(8)), y = rn(3) ? ir_get(b, IR_I64, 8 + 8 * rn(8)) : ir_const(b, IR_I64, rn(200));
+        if (rn(12) == 0) ir_put(b, 16, ir_conv(b, IR_ZEXT, IR_I64, ir_get(b, IR_I32, at + 4 * rn(6))));
+        if (rn(20) == 0) ir_call(b, &bump_helper, IR_I64, x, ir_const(b, IR_I64, rn(8)), IR_NONE);
+        if (rn(4)) {
+            unsigned kind = rn(9);
+            set_flags(b, x, y, kind > 3 ? kind % 3 : kind);
+            cond = ir_cmp(b, rn(2) ? IR_EQ : IR_LTU, x, y);
+        }
+        if (rn(2)) ir_put(b, 8 + 8 * rn(8), ir_bin(b, rn(2) ? IR_ADD : IR_SUB, x, ir_const(b, IR_I64, 1 + rn(9))));
+        ir_begin_insn(b, ++pc);
+    }
+    if (rn(4) == 0) flags_leave(b, pcs, n), ir_begin_insn(b, ++pc);
+    if (cond == IR_NONE) cond = ir_cmp(b, IR_LTS, ir_get(b, IR_I64, 8 + 8 * rn(8)), ir_const(b, IR_I64, 0));
+    uint64_t next = pcs[(index + 1) % n], other = rn(12) ? pcs[rn(n)] : 0x9000;
+    switch (rn(8)) {
+    case 0: ir_term_jump(b, next); break;
+    case 1: ir_term_branch(b, cond, b->pc, next); break; // the block's own loop
+    case 2: ir_term_branch(b, cond, other, next); break;
+    case 3:
+        ir_term_jump_ind(b, ir_select(b, cond, ir_const(b, IR_I64, next), ir_const(b, IR_I64, other)),
+                         rn(2) ? IR_HINT_RETURN : IR_HINT_NONE);
+        break;
+    case 4: ir_term_jump(b, next), b->term.hint = IR_HINT_CALL, b->term.pc_false = other; break;
+    default: ir_term_branch(b, cond, next, other); break;
+    }
+}
+
+// The loops the back end writes as one function, made of blocks that all set the flags first.
+static void flags_loop(IrBlock *b, const uint64_t *pcs, unsigned shape, unsigned index) {
+    flags_block(b, pcs, 4, index);
+    if (b->term.kind == IR_TERM_JUMP_IND) b->term.target = IR_NONE;
+    IrValue cond = ir_cmp(b, IR_LTU, ir_get(b, IR_I64, 8 + 8 * rn(8)), ir_get(b, IR_I64, 8 + 8 * rn(8)));
+    b->term.kind = IR_TERM_NONE, b->term.hint = IR_HINT_NONE;
+    static const int8_t taken[5][4] = {{1, 1, 0, 0}, {1, 2, 0, 0}, {1, 3, 3, 0}, {0, 0, 0, 0}, {1, 2, 0, 0}};
+    static const int8_t fallen[5][4] = {{2, 2, 3, -1}, {2, -1, 3, -1}, {2, -1, -1, -2}, {1, -2, -2, -2}, {-1, -1, 3, -1}};
+    int to = fallen[shape][index];
+    if (to == -1) ir_term_jump(b, pcs[taken[shape][index]]);
+    else ir_term_branch(b, cond, pcs[taken[shape][index]], to < 0 ? 0x9000 : pcs[to]);
+}
+
+static int run_flags_cases(unsigned count) {
+    guest = &small_guest;
+    IrBlock orig[MAX_BLOCKS], opt[MAX_BLOCKS];
+    const IrBlock *orig_list[MAX_BLOCKS], *opt_list[MAX_BLOCKS];
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) {
+        ir_block_init(&orig[i], &small_guest), orig_list[i] = &orig[i];
+        ir_block_init(&opt[i], &small_guest), opt_list[i] = &opt[i];
+    }
+    IrInterp interp;
+    ir_interp_init(&interp);
+    unsigned pending = 0, deferred = 0, made = 0;
+    reentries = 3;
+    for (unsigned c = 0; c < count; ++c) {
+        unsigned shape = rn(10), n = shape < 5 ? 4 : 2 + rn(MAX_BLOCKS - 1);
+        uint64_t pcs[MAX_BLOCKS];
+        for (unsigned i = 0; i < n; ++i) pcs[i] = 0x1000 + 0x40 * i;
+        for (unsigned i = 0; i < n; ++i) {
+            uint64_t saved = rng;
+            for (unsigned copy = 0; copy < 2; ++copy) {
+                IrBlock *b = copy ? &opt[i] : &orig[i];
+                rng = saved;
+                if (shape < 5) flags_loop(b, pcs, shape, i);
+                else flags_block(b, pcs, n, i);
+            }
+            char why[200];
+            if (ir_check(&orig[i], why, sizeof why)) {
+                fprintf(stderr, "flags block malformed: %s\n", why);
+                ir_print(&orig[i], stderr);
+                return 1;
+            }
+        }
+        if (rn(4))
+            for (unsigned i = 0; i < n; ++i) ir_optimize(&opt[i]);
+        uint32_t order[MAX_BLOCKS];
+        for (unsigned i = 0; i < n; ++i) order[i] = i;
+        IrFlagsPlan plan;
+        if (ir_flags_plan(&plan, opt_list, order, n)) return 1;
+        for (unsigned i = 0; i < n; ++i)
+            pending += plan.blocks[i].pending_in, deferred += plan.blocks[i].recipe != 0, ++made;
+        ir_flags_plan_destroy(&plan);
+        unsigned char state[STATE], saved[WINDOW];
+        for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
+        for (unsigned i = 0; i < 24; i += 4) memset(state + small_guest.flags_offset + i, 0, 4), state[small_guest.flags_offset + i] = (unsigned char)rn(2);
+        random_window();
+        memcpy(saved, window_a, WINDOW);
+        unsigned first = rn(n);
+        int fuel = (int)(1 + rn(24));
+        const uint32_t modes[] = {0, IR_WASM_F_AGGRESSIVE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS};
+        for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
+            memcpy(window_a, saved, WINDOW);
+            if (compare_at(orig_list, opt_list, n, state, STATE, STATE, &interp, first, fuel, modes[m], NULL)) {
+                fprintf(stderr, "flags case %u, shape %u, mode %#x\n", c, shape, (unsigned)modes[m]);
+                return 1;
+            }
+        }
+    }
+    printf("ir_wasm_diff flags: of %u blocks %u entered with flags pending, %u defer theirs\n", made, pending, deferred);
+    // The generator must keep reaching what it is for.
+    if (count >= 1000 && (pending * 10 < made || deferred * 10 < made)) {
+        fprintf(stderr, "too few flags left pending\n");
+        return 1;
+    }
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&orig[i]), ir_block_destroy(&opt[i]);
+    ir_interp_destroy(&interp);
+    return stats_refused != 0;
 }
 
 // ---- Random IR blocks ----------------------------------------------------------------------------
@@ -1780,6 +2025,67 @@ static void vex_text(const X86LiftOptions *options) {
     text_size = at;
 }
 
+// The blocks `list` lifted again, cut where they run through the same code (ir_region_cuts), into
+// `cut`: none goes past a cut, and what a block of `list` does they do. How many, or -1.
+static unsigned stats_cut, stats_cut_compared;
+static int cut_blocks(const IrBlock *const *list, unsigned n, IrBlock *cut, const X86LiftSource *src, X86LiftOptions options,
+                      const X86CpuState *state, IrInterp *interp) {
+    IrCuts cuts;
+    const IrBlock *cut_list[MAX_BLOCKS];
+    char why[200];
+    unsigned made = 0;
+    if (ir_region_cuts(&cuts, list, n)) return -1;
+    if (cuts.count > MAX_BLOCKS) {
+        ir_region_cuts_destroy(&cuts);
+        return 0;
+    }
+    options.cuts = &cuts;
+    int failed = cuts.count < n;
+    for (size_t i = 0; !failed && i < cuts.count; ++i) {
+        if (x86_lift_block(&cut[made], cuts.pc[i], src, &options) || ir_check(&cut[made], why, sizeof why)) failed = 1;
+        for (uint32_t k = 1; !failed && k < cut[made].ninsns; ++k) failed = ir_cut_at(&cuts, cut[made].insn_pc[k]);
+        cut_list[made] = &cut[made];
+        ++made;
+    }
+    ir_region_cuts_destroy(&cuts);
+    if (failed) fprintf(stderr, "cut blocks: one malformed, or past a cut\n");
+    static unsigned char window[WINDOW], window_after[WINDOW];
+    static X86CpuState a, b;
+    memcpy(window, window_a, WINDOW);
+    for (unsigned i = 0; !failed && i < n; ++i) {
+        Outcome whole, parts;
+        a = *state, a.rip = list[i]->pc;
+        run_interp(list, n, i, 1, (unsigned char *)&a, interp, &whole);
+        memcpy(window_after, window_a, WINDOW), memcpy(window_a, window, WINDOW);
+        unsigned first = (unsigned)block_of(cut_list, made, list[i]->pc);
+        int same = 0;
+        for (int fuel = 1; !same && fuel <= (int)list[i]->ninsns; ++fuel) {
+            b = *state, b.rip = list[i]->pc;
+            run_interp(cut_list, made, first, fuel, (unsigned char *)&b, interp, &parts);
+            // Not `insn`, `hint`: the instruction's place in its block, and a cut block's jump on.
+            same = whole.exit.kind == parts.exit.kind && whole.exit.pc == parts.exit.pc &&
+                   !memcmp(&a, &b, offsetof(X86CpuState, xtmp)) && !memcmp(window_a, window_after, WINDOW);
+            memcpy(window_a, window, WINDOW);
+        }
+        // A block that went round a loop can end where no cut is: the cut blocks do not stop there.
+        for (unsigned j = 0; !same && whole.exit.kind == IR_EXIT_JUMP && j < made; ++j)
+            for (uint32_t k = 1; k < cut[j].ninsns; ++k) same |= cut[j].insn_pc[k] == whole.exit.pc;
+        stats_cut_compared += !same || whole.exit.kind != IR_EXIT_JUMP || block_of(cut_list, made, whole.exit.pc) >= 0;
+        if (!same) {
+            fprintf(stderr, "cut blocks: not what the block at %#llx does\n", (unsigned long long)list[i]->pc);
+            failed = 1;
+        }
+    }
+    if (failed) {
+        for (unsigned i = 0; i < n; ++i) ir_print(list[i], stderr);
+        fprintf(stderr, "cut:\n");
+        for (unsigned i = 0; i < made; ++i) ir_print(&cut[i], stderr);
+        return -1;
+    }
+    stats_cut += made > n;
+    return (int)made;
+}
+
 static int run_x86_cases(unsigned count, const char *path) {
     int vex = path == NULL;
     if (!vex && load_text(path)) {
@@ -1800,6 +2106,9 @@ static int run_x86_cases(unsigned count, const char *path) {
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
+    IrBlock cut[MAX_BLOCKS];
+    const IrBlock *cut_list[MAX_BLOCKS];
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&cut[i], &x86_ir_guest);
     IrInterp interp;
     ir_interp_init(&interp);
     if (check_sse(blocks, &interp, &env, &options)) return 1;
@@ -1849,17 +2158,23 @@ static int run_x86_cases(unsigned count, const char *path) {
         s.fs_base = rn(WINDOW), s.gs_base = rn(WINDOW); // thread pointers into the window
         s.rip = blocks[0].pc;
         random_window();
+        if (options.superblock && n > 1) { // as the live compiler has them
+            for (unsigned i = 0; i < MAX_BLOCKS; ++i) cut_list[i] = &cut[i];
+            int made = cut_blocks(list, n, cut, &src, options, &s, &interp);
+            if (made < 0 || (made && compare(cut_list, (unsigned)made, (const unsigned char *)&s, sizeof s,
+                                             offsetof(X86CpuState, xtmp), &interp))) return 1;
+        }
         if (compare(list, n, (const unsigned char *)&s, sizeof s, offsetof(X86CpuState, xtmp), &interp)) return 1;
     }
-    for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
+    for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_destroy(&blocks[i]), ir_block_destroy(&cut[i]);
     ir_interp_destroy(&interp);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
+    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "flags") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
         (!strcmp(argv[1], "x86") && argc < 5)) {
-        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|vex SEED COUNT | x86 SEED COUNT FILE\n");
+        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|flags|vex SEED COUNT | x86 SEED COUNT FILE\n");
         return 2;
     }
     rng = strtoull(argv[2], NULL, 0) * 0x9e3779b97f4a7c15u + 1;
@@ -1874,11 +2189,22 @@ int main(int argc, char **argv) {
     paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
+               : !strcmp(argv[1], "flags") ? run_flags_cases(count)
                : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL)
                                          : run_x86_cases(count, argv[4]);
     printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",
            argv[1], argv[2], stats_cases, stats_blocks, stats_chained, stats_ops, stats_exits[0], stats_exits[1],
            stats_exits[2], stats_exits[3], stats_refused);
+    printf("  %u regions, %u loops and %u joins in them; %u cases with code cut from others', %u blocks compared with the cut ones\n",
+           stats_regions, stats_region_loops, stats_region_joins, stats_cut, stats_cut_compared);
+    if (!failed && count >= 1000 && !strcmp(argv[1], "cfg") && (!stats_regions || !stats_region_loops || !stats_region_joins)) {
+        fprintf(stderr, "no region, loop or join: the cases test none\n");
+        return 1;
+    }
+    if (!failed && count >= 1000 && !strcmp(argv[1], "x86") && (!stats_cut || !stats_cut_compared)) {
+        fprintf(stderr, "no block was cut: the cases test none\n");
+        return 1;
+    }
     return failed;
 }

@@ -110,6 +110,7 @@ static int own(GuestPaged *window, uint64_t chunk) {
     let_go(window, slot);
     window->slot[chunk] = copy;
     settle(window, chunk);
+    atomic_fetch_add_explicit(&window->moves, 1, memory_order_release);
     return 0;
 }
 
@@ -135,7 +136,10 @@ uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
             if (!sub) break;
             uint64_t in_band = base + sub->view.size - (start + done);
             uint64_t piece = size - done < in_band ? size - done : in_band;
+            uint64_t moves = atomic_load_explicit(&sub->moves, memory_order_relaxed);
             uint64_t owned = guest_paged_own(sub, start + done - base, piece);
+            if (atomic_load_explicit(&sub->moves, memory_order_relaxed) != moves)
+                atomic_fetch_add_explicit(&window->moves, 1, memory_order_release);
             done += owned;
             if (owned < piece) break;
         }
