@@ -115,7 +115,8 @@
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
 #    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access templates, edge registers, measured branch
-#    specialization, profile isolation, scratch-only helper writes, cold SSA recovery and code size
+#    specialization, profile isolation, scratch-only helper writes, cold SSA recovery, flags left pending
+#    between blocks and code size
 #    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
 #    and run a Linux ELF under its single-threaded and threaded modules.
@@ -516,6 +517,7 @@ tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/fork_after_write.c      V
+tests/linux/loop_memory.c           V
 tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K

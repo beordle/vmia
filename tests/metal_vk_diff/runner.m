@@ -111,6 +111,69 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave9.m"
 #include "wave10.m"
 #include "wave11.m"
+#include "wave12.m"
+#include "wave13.m"
+#include "wave14.m"
+#include "wave15.m"
+#include "wave16.m"
+#include "wave17.m"
+#include "wave18.m"
+#include "wave19.m"
+#include "wave20.m"
+#include "wave21.m"
+#include "wave22.m"
+#include "wave23.m"
+#include "wave24.m"
+#include "wave25.m"
+#include "wave26.m"
+#include "wave27.m"
+#include "wave28.m"
+#include "wave29.m"
+#include "wave30.m"
+#include "wave31.m"
+#include "wave32.m"
+#include "wave33.m"
+#include "wave34.m"
+#include "wave35.m"
+#include "wave36.m"
+#include "wave37.m"
+#include "wave38.m"
+#include "wave39.m"
+#include "wave40.m"
+#include "wave41.m"
+#include "wave42.m"
+#include "wave43.m"
+#include "wave44.m"
+#include "wave45.m"
+#include "wave46.m"
+#include "wave47.m"
+#include "wave48.m"
+#include "wave49.m"
+#include "wave50.m"
+#include "wave51.m"
+#include "wave52.m"
+#include "wave53.m"
+#include "wave54.m"
+#include "wave55.m"
+#include "wave56.m"
+#include "wave57.m"
+#include "wave58.m"
+#include "wave59.m"
+#include "wave60.m"
+#include "wave61.m"
+#include "wave62.m"
+#include "wave63.m"
+#include "wave64.m"
+#include "wave65.m"
+#include "wave66.m"
+#include "wave67.m"
+#include "wave68.m"
+#include "wave69.m"
+#include "wave70.m"
+#include "wave71.m"
+#include "wave72.m"
+#include "wave73.m"
+#include "wave74.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -121,15 +184,14 @@ int main(int argc, char **argv) {
         const char *lib_path = argv[1];
         const char *out_dir = argv[2];
         const char *w_filter = (argc >= 4) ? argv[3] : NULL;
-        int only_wave5 = (w_filter && strcmp(w_filter, "--wave5") == 0);
-        int only_wave6 = (w_filter && strcmp(w_filter, "--wave6") == 0);
-        int only_wave7 = (w_filter && strcmp(w_filter, "--wave7") == 0);
-        int only_wave8 = (w_filter && strcmp(w_filter, "--wave8") == 0);
-        int only_wave9 = (w_filter && strcmp(w_filter, "--wave9") == 0);
-        int only_wave10 = (w_filter && strcmp(w_filter, "--wave10") == 0);
-        int only_wave11 = (w_filter && strcmp(w_filter, "--wave11") == 0);
+        int only_wave = 0, only_wave_end = 0;
+        if (w_filter && strncmp(w_filter, "--wave", 6) == 0) {
+            only_wave = atoi(w_filter + 6);
+            const char *dash = strchr(w_filter + 6, '-');
+            only_wave_end = dash ? atoi(dash + 1) : only_wave;
+        }
         int only_filtered = (w_filter != NULL);
-        if (only_wave5 || only_wave6 || only_wave7 || only_wave8 || only_wave9 || only_wave10 || only_wave11) w_filter = NULL;
+        if (only_wave > 0) w_filter = NULL;
         [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         char mpath[512];
@@ -2251,13 +2313,20 @@ int main(int argc, char **argv) {
         }
         } // end if (!only_filtered)
 
-        if (!only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11) run_wave5_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11) run_wave6_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave8 && !only_wave9 && !only_wave10 && !only_wave11) run_wave7_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave9 && !only_wave10 && !only_wave11) run_wave8_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave10 && !only_wave11) run_wave9_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave11) run_wave10_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave5 && !only_wave6 && !only_wave7 && !only_wave8 && !only_wave9 && !only_wave10) run_wave11_tests(dev, queue, lib, out_dir, w_filter);
+        #define RUN_WAVE(N) do { if (!only_wave || ((N) >= only_wave && (N) <= only_wave_end)) run_wave##N##_tests(dev, queue, lib, out_dir, w_filter); } while (0)
+        RUN_WAVE(5);  RUN_WAVE(6);  RUN_WAVE(7);  RUN_WAVE(8);  RUN_WAVE(9);  RUN_WAVE(10);
+        RUN_WAVE(11); RUN_WAVE(12); RUN_WAVE(13); RUN_WAVE(14); RUN_WAVE(15); RUN_WAVE(16);
+        RUN_WAVE(17); RUN_WAVE(18); RUN_WAVE(19); RUN_WAVE(20); RUN_WAVE(21); RUN_WAVE(22);
+        RUN_WAVE(23); RUN_WAVE(24); RUN_WAVE(25); RUN_WAVE(26); RUN_WAVE(27); RUN_WAVE(28);
+        RUN_WAVE(29); RUN_WAVE(30); RUN_WAVE(31); RUN_WAVE(32); RUN_WAVE(33); RUN_WAVE(34);
+        RUN_WAVE(35); RUN_WAVE(36); RUN_WAVE(37); RUN_WAVE(38); RUN_WAVE(39); RUN_WAVE(40);
+        RUN_WAVE(41); RUN_WAVE(42); RUN_WAVE(43); RUN_WAVE(44); RUN_WAVE(45); RUN_WAVE(46);
+        RUN_WAVE(47); RUN_WAVE(48); RUN_WAVE(49); RUN_WAVE(50); RUN_WAVE(51); RUN_WAVE(52);
+        RUN_WAVE(53); RUN_WAVE(54); RUN_WAVE(55); RUN_WAVE(56); RUN_WAVE(57); RUN_WAVE(58);
+        RUN_WAVE(59); RUN_WAVE(60); RUN_WAVE(61); RUN_WAVE(62); RUN_WAVE(63); RUN_WAVE(64);
+        RUN_WAVE(65); RUN_WAVE(66); RUN_WAVE(67); RUN_WAVE(68); RUN_WAVE(69); RUN_WAVE(70);
+        RUN_WAVE(71); RUN_WAVE(72); RUN_WAVE(73); RUN_WAVE(74);
+        #undef RUN_WAVE
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }

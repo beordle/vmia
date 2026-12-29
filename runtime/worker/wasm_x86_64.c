@@ -835,12 +835,14 @@ static inline void space_mm_unlock(KernelTask *task, SpaceMmGuard g) {
 static _Thread_local WasmProcess *aot_running; // the process whose code runs now (aot_run)
 static _Thread_local WasmThread *aot_running_thread; // the thread whose code runs now (aot_run)
 
-// In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
-// Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
+// What a thread's host addresses of the process's memory were read under: the changes of its mappings
+// and the moves of its memory. Neither goes down, so that no two states have one sum.
 static inline uint64_t proc_ctx_gen(const WasmProcess *p) {
-    return atomic_load_explicit(&p->generation, memory_order_acquire) ^ wasm_memory_dedup_gen();
+    return atomic_load_explicit(&p->generation, memory_order_acquire) + wasm_space_moves(&p->space);
 }
 
+// In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
+// Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
 // without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
 // Returns 1 on in-place completion (rax + rip updated), or 0 to fall back to IR_EXIT_SYSCALL.
 static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
@@ -1024,17 +1026,29 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
     return done;
 }
 
+// After what may have written the guest's memory for code that goes on.
+static void forget_moved(WasmThread *t) {
+    if (t && proc_ctx_gen(t->process) != t->aot_ctx_gen) wasm_aot_ctx_forget_pages(&t->aot_ctx);
+}
+
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
-    if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
+    if (id == 0x2000) {
+        uint64_t done = aot_fast_syscall(aot_running_thread, a);
+        forget_moved(aot_running_thread);
+        return done;
+    }
     if (aot_running && is_cross(aot_running)) {
         const IrGuest *g = process_cross(aot_running)->ir;
         const IrHelper *helper = id < g->helper_count ? g->helpers[id] : NULL;
         return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
     }
-    if (id >= 0x1000 && id < 0x1010)
-        return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
+    if (id >= 0x1000 && id < 0x1010) {
+        uint64_t done = aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
+        forget_moved(aot_running_thread);
+        return done;
+    }
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
@@ -1046,8 +1060,7 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
     if (aot.stats) ++aot.accesses;
     void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
     uint32_t access = wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
-                                             aot_running ? &aot_running->space : NULL,
-                                             aot_running ? &aot_running->generation : NULL, address, size);
+                                             aot_running ? &aot_running->space : NULL, address, size);
     wasm_memory_release(held);
     return access;
 }
@@ -2688,6 +2701,7 @@ static int aot_start(void) {
     const char *setting = debug_option("aot");
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
+    if (setting && !strcmp(setting, "check-loops")) worker.live_gcache.wasm_flags |= IR_WASM_F_LOOP_CHECK;
     aot.profiling |= debug_option("aot-profile") != NULL;
     aot.live_profile = debug_option("aot-profile-hot") != NULL;
     const char *jit = debug_option("aot-jit");
@@ -2788,6 +2802,7 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
     t->aot_ctx.jumps = (uint32_t)(uintptr_t)jumps;
     t->aot_ctx.jump_mask = mask;
     t->aot_ctx.cross_depth = 0;
+    wasm_aot_ctx_enter(&t->aot_ctx);
 }
 
 // Run compiled code at t->s.rip (`function`) with the given scheduling budget.
@@ -3147,14 +3162,20 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     return 1;
 }
 
-// Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
-// compared with their code again before they run (arch/ir/ir_cache.h).
+// The tables of the address space may have changed: what was read from them is read again (the
+// translated code's context, the interpreter's), and the kept blocks are compared with their code
+// again before they run (arch/ir/ir_cache.h). What was derived from the bytes of a range stays:
+// core names the range when they change (invalidate).
+static void mappings_changed(WasmProcess *self) {
+    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+}
+
+// Core changed what is mapped, or its permissions (core/task/exec_hooks.h).
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmProcess *self = (WasmProcess *)backend;
-    if ((!start && !size) || (start < self->musl_text + worker.musl.size && start + size > self->musl_text))
-        self->musl_text = 0;
-    if (start || size) wasm_aot_jumps_invalidate_range(&self->live_jumps, start, size);
-    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+    if (start < self->musl_text + worker.musl.size && start + size > self->musl_text) self->musl_text = 0;
+    wasm_aot_jumps_invalidate_range(&self->live_jumps, start, size);
+    mappings_changed(self);
 }
 
 // Compare the whole text, not just the symbol's name or entry stub. Only
@@ -3282,17 +3303,18 @@ static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = invalidate, .host_block = no_op,
                                      .host_unblock = no_op};
 
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_held(ctx, b, pc);
+    int rc = lift_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_held(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift(void *ctx, IrBlock *b, uint64_t pc) { return lift_cut(ctx, b, pc, NULL); }
+static int lift_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
     X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .cuts = cuts};
     if (x86_lift_block(b, pc, &source, &options) || tls_lazy_pending) return -1;
     // Keep verified entries visible to the dispatcher even when reached in the
     // middle of an interpreter chain. The live compiler uses this same lift.
@@ -3330,15 +3352,16 @@ static int lift_compat_held(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_cross_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_cross_held(ctx, b, pc);
+    int rc = lift_cross_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc) {
-    const CrossLift from = {.ctx = ctx, .fetch = fetch};
+static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) { return lift_cross_cut(ctx, b, pc, NULL); }
+static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    const CrossLift from = {.ctx = ctx, .fetch = fetch, .cuts = cuts};
     if (process_cross(ctx)->lift(b, pc, &from) || tls_lazy_pending) return -1;
     return 0;
 }
@@ -3412,8 +3435,6 @@ static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
             fault = IR_FAULT_BUS;
         } else {
             guest_memory_write(memory, addr, in, size);
-            // Slow-path writes may have promoted a COW/zero chunk: notify AOT TLBs and sibling threads.
-            atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
         }
     }
     wasm_memory_release(held);
@@ -3670,8 +3691,9 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
 
 // A hot seed was usually just interpreted. The JIT optimizes its own
 // mutable copy, never the prepared block or a pointer into its arrays.
-static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     WasmProcess *self = ctx;
+    if (cuts) return lift_cut(ctx, b, pc, cuts);
     const IrCacheHost host = {.guest = &x86_ir_guest, .generation = &self->generation, .owner = self->serial};
     const IrBlock *src = ir_cache_readonly(&worker.cache, &host, pc);
     if (!src || src->compat || !src->nops || !src->ninsns) return lift(ctx, b, pc);
@@ -3693,15 +3715,15 @@ static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
 
 // Train offline code on the live compiler's selected paths. A superblock
 // can include several discontinuous runs; the offline lifter needs them all.
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc);
-static int lift_live(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_live(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_live_held(ctx, b, pc);
+    int rc = lift_live_held(ctx, b, pc, cuts);
     wasm_memory_release(held);
     return rc;
 }
-static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc) {
-    int rc = lift_live_block(ctx, b, pc);
+static int lift_live_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    int rc = lift_live_block(ctx, b, pc, cuts);
     if (!rc && aot.live_profile) {
         aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
@@ -3725,7 +3747,7 @@ static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
     return (WasmAotLiftOps){
         .guest = guest->ir,
         .process = live_process,
-        .lift = lift_cross,
+        .lift = lift_cross_cut,
         .writable = writable,
         .align_mask = (1u << guest->align_shift) - 1u,
         .pc_tags = guest->pc_tags,
@@ -4022,10 +4044,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 if (tls_lazy_pending) break;
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-            if (t->interp.tlb_gen != gen) {
-                ir_interp_invalidate(&t->interp);
-                t->interp.tlb_gen = gen;
-            }
             // The links lead into blocks of the cache that gave `code` (not another worker's), made
             // for this process, ISA and mode, as the AOT images were (aot.generation).
             ir_cache_links(&t->interp, cache, self->serial, gen,
@@ -4088,7 +4106,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             SpaceMmGuard interp_mm = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
-            uint64_t cur_gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+            uint64_t cur_gen = proc_ctx_gen(self);
             if (t->interp.tlb_gen != cur_gen) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = cur_gen;
@@ -4156,7 +4174,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 end = system_call(t);
                 if (compat) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
                 if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                    invalidate(self, 0, 0);
+                    mappings_changed(self);
             } else if (kind == WASM_CROSS_TRAP) {
                 end = safe_point(t, a64_fault, a64_fault_addr);
             } else if (kind < 0) {
@@ -4209,7 +4227,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                     if (nr == 42 && wasm_net_has_relayed()) kernel_sched_pin(&t->sched, 0);
                     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
                         nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
-                        invalidate(self, 0, 0);
+                        mappings_changed(self);
                 }
             }
         } else if (kind == X86_EXIT_TRAP) {
@@ -7004,7 +7022,7 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
                                .gui = true, .gui_screen = true, .gpu = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
-    {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
+    {"aot", "off|stats|check-loops", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each; check-loops: look at each address of the loops made to look at none, and trap where one is wrong"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
     {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
     {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},

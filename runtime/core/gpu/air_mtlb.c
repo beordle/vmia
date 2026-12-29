@@ -726,8 +726,11 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.sample_id") == 0 && !is_output) {
             b.kind = AIR_BIND_SAMPLE_ID;
             matched = 1;
-        } else if (strcmp(s, "air.sample_mask") == 0 && is_output) {
-            b.kind = AIR_BIND_SAMPLE_MASK_OUT;
+        } else if (strcmp(s, "air.sample_mask") == 0) {
+            b.kind = is_output ? AIR_BIND_SAMPLE_MASK_OUT : AIR_BIND_SAMPLE_MASK_IN;
+            matched = 1;
+        } else if (strcmp(s, "air.sample_mask_in") == 0 && !is_output) {
+            b.kind = AIR_BIND_SAMPLE_MASK_IN;
             matched = 1;
         } else if (strcmp(s, "air.depth") == 0 && is_output) {
             b.kind = AIR_BIND_FRAG_DEPTH_OUT;
@@ -763,6 +766,9 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             b.kind = AIR_BIND_INSTANCE_ID;
         } else if (strcmp(s, "air.base_instance") == 0) {
             b.kind = AIR_BIND_BASE_INSTANCE;
+            matched = 1;
+        } else if (strcmp(s, "air.base_vertex") == 0) {
+            b.kind = AIR_BIND_BASE_VERTEX;
             matched = 1;
         } else if (strcmp(s, "air.thread_position_in_grid") == 0) {
             b.kind = AIR_BIND_GLOBAL_INVOCATION_ID;
@@ -897,6 +903,21 @@ static void bc_handle_metadata_record(BcParser *p, uint32_t code, const uint64_t
                     if (ins && ins->kind == MD_NODE) {
                         for (uint32_t j = 0; j < ins->count; ++j) {
                             bc_parse_air_binding_node(p, bc_md_get(p, ins->elems[j]), 0, is_frag);
+                        }
+                    }
+                }
+                if (is_frag) {
+                    for (uint32_t k = 0; k < entry->count; ++k) {
+                        const BcMdSlot *es = bc_md_get(p, entry->elems[k]);
+                        if (es && es->kind == MD_STR && es->str && strcmp(es->str, "early_fragment_tests") == 0) {
+                            p->mod->early_fragment_tests = 1;
+                        } else if (es && es->kind == MD_NODE) {
+                            for (uint32_t j = 0; j < es->count; ++j) {
+                                const BcMdSlot *sub = bc_md_get(p, es->elems[j]);
+                                if (sub && sub->kind == MD_STR && sub->str && strcmp(sub->str, "early_fragment_tests") == 0) {
+                                    p->mod->early_fragment_tests = 1;
+                                }
+                            }
                         }
                     }
                 }

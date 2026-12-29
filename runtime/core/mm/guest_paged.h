@@ -41,6 +41,7 @@
 #include "arch/window.h"
 #include "core/host_sync.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -85,6 +86,14 @@ typedef struct GuestPaged {
     uintptr_t *slot, *load, *store;
     uint8_t *pages;
     uint64_t chunks;         // the tables' entries
+    // No chunk from this one on has ever had a slot: where whoever goes through the tables (theirs to
+    // find what is mapped, a translator's to find the longest run) may stop.
+    uint64_t used;
+    // How often guest_paged_own has moved a chunk of the window, or of one behind high_paged, to a
+    // copy of its own: host addresses read from the tables before are not where the guest's memory
+    // is any more. Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this
+    // number with them. What else moves a chunk comes with a change of the mappings.
+    _Atomic uint64_t moves;
     GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
     // Optional fallback for 47-bit high addresses >= view.size (e.g. WasmSpace 64 MiB bands).
     struct GuestPaged *(*high_paged)(struct GuestPaged *window, uint64_t guest, uint64_t *base);

@@ -46,6 +46,12 @@
 //     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
 //     a block of the same module (its function is within base and the module's count), or leaves:
 //     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
+//   - Branch hints: the custom section "metadata.code.branch_hint" (the WebAssembly branch hinting
+//     proposal) says which way the branches to a way out, a slow access or a cached page almost
+//     always go. They change no result; an engine that does not know them ignores them.
+//   - Regions (ir_region.h): blocks one of them dominates are one function too, their edges plain
+//     branches, entered at that block. Fuel, state and faults are as if each block were its own
+//     function, which the others also have; nothing outside the module can tell which one ran.
 //   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
 //     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
 //     matching the interpreter's alignment limitation.
@@ -57,10 +63,11 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 14,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 17,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
+    IR_WASM_ACCESS_EXTENT = 1 << 29, // there too: how far around it may be accessed as well (ir_wasm_extent)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
     IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
 };
@@ -80,6 +87,16 @@ typedef struct IrWasmTlb {
     uint32_t write; // host chunk base for write, or 0
 } IrWasmTlb;
 _Static_assert(sizeof(IrWasmTlb) == 16, "IrWasmTlb layout is the blocks'");
+
+// Pages next to each other for the guest and on the host, each of which may be read, or written too
+// (ir_wasm_extent).
+typedef struct IrWasmExtent {
+    uint64_t low;   // the first one's guest address
+    uint32_t bytes; // 0: none
+    uint32_t host;  // where `low` is
+    uint32_t store; // whether they may be written
+    uint32_t pad;
+} IrWasmExtent;
 
 // What a block's context pointer points at, in the module's memory (the layout is wasm32's: an
 // address is 4 bytes). Written by who calls a block, but for `exit`, which the block writes as it
@@ -111,8 +128,15 @@ typedef struct IrWasmContext {
     uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
     uint32_t cross_pad;
     uint64_t pc_delta;    // runtime region_start - compiled region_start (for IR_WASM_F_PIC modules)
+    uint32_t extent_behind, extent_ahead; // the last answer's (ir_wasm_extent): bytes before and from its address on
+    // Page and kind of access of a loop's addresses that had no extent, so that a loop entered over
+    // and over asks once. It holds nothing back but speed, and is cleared before each run.
+    uint32_t refused[16];
+    IrWasmExtent extent[8]; // the last answers; as long as `tlb` holds
+    uint32_t extent_next, extent_pad;
+    uint32_t loop_count[4]; // IR_WASM_F_LOOP_CHECK: how often each IrWasmLoopCount
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4304, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4592, "the context's layout is the blocks'");
 
 // Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
 static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
@@ -152,6 +176,17 @@ uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c);
 // allow (guest_window_paged_access), or 0. In the module's memory: a context is wasm32's.
 uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t size);
 
+// The same import with IR_WASM_ACCESS_EXTENT (and IR_WASM_ACCESS_STORE): the host address of [address,
+// address + size) when all of it may be accessed so in one piece, with how much around it may too in
+// the context's extent_behind and extent_ahead; or 0. It changes nothing but what the context keeps
+// of its answers, which whoever changes the window's mappings, or moves its memory, makes it forget.
+uint32_t ir_wasm_extent(IrWasmContext *context, uint64_t address, uint32_t size);
+
+// What IR_WASM_F_LOOP_CHECK counts of the loops that look at no address: entered, left because the
+// memory looked at was used up, not entered because an address had none or it lasts too few rounds;
+// and the answers the import gave (of one stream each, whatever came of the loop).
+typedef enum { IR_WASM_LOOP_ENTERED, IR_WASM_LOOP_SPENT, IR_WASM_LOOP_REFUSED, IR_WASM_LOOP_EXTENT } IrWasmLoopCount;
+
 // The exit a block wrote into `context` as an IrExit, the state's program counter `pc`.
 void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 
@@ -162,6 +197,9 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
 enum {
+    // For tests and --debug aot=check-loops: every address of a loop that looks at none (refactor/61-regions.md,
+    // section 10.7) is looked at all the same, and the module traps where that says otherwise.
+    IR_WASM_F_LOOP_CHECK = 1u << 7,
     IR_WASM_F_PIC = 1u << 6, // position-independent module: add IrWasmContext.pc_delta to PC-relative values
     // A module of the live JIT that does not import table 0 (refactor/39-aot.md, section 10.14): its
     // blocks are in a table of its own, exported as "t", which the embedder copies into table 0 at

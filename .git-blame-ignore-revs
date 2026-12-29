@@ -22,3 +22,27 @@ d01a8689a9c0e38cf6041d5b8d785ae24a615fb2
 ad0f6dd1559c5f10ac757812ddc4584293c492e6
 # personality/darwin: the Darwin personality leaves core/
 12788bc4724dd7b48cef446a6f0cf9a345fdebbb
+# personality/darwin: the Mach port name space moves to mach_port.c
+ba2782593acd3ad38f3917e1f44c88f8247e4c32
+# personality/darwin: the operations on Mach rights move to mach_right.c
+f0232f0cb2e3abd2de9839a636e2783eee316fe9
+# personality/darwin: Mach messages in one process move to mach_message.c
+62236d7a04de28308bcf7f130ba2d45f3a19671a
+# personality/darwin: Mach messages between processes move to mach_channel.c
+e939a6afb251352995b8b7ae2f0d796b2acdd486
+# personality/darwin: Mach port notifications move to mach_notify.c
+82f52f0afe975a7c2c6d9abe11b236c74e553df1
+# personality/darwin: Mach timers move to mach_timer.c
+bb89e888a352ca417bb8b07944b767e3ef337e53
+# personality/darwin: Mach semaphores move to mach_semaphore.c
+81e9c3e6eb098ee818fa7ca44c921269b4c718fa
+# personality/darwin: the Mach host port moves to mach_host.c
+85afc5aa5c76f0fc82ffb7db5173d6efc769270c
+# personality/darwin: the Mach task and thread ports move to mach_task.c
+820783c32a5db4d2d6c3a1ad21d87f4ee8bd3187
+# personality/darwin: Mach's memory calls move to mach_vm.c
+8d600bbcd80f10f288ab5f58f7a39f61fc442c63
+# personality/darwin: ulock joins psynch.c
+ba42c91d2d8d0aa4a2b77500fd4b200f32c72bfb
+# personality/darwin: identitysvc moves to its one caller, syscall.c
+fba5f811d7982edb90ba83b20d432222c52c13fc

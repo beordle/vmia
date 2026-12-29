@@ -104,7 +104,7 @@ typedef struct {
     uint32_t bb_idx;
     uint32_t ssa_id;          // exact LLVM SSA value ID (UINT32_MAX for void instructions)
     uint32_t callee_func_idx; // for AIR_OP_CALL (index into mod->funcs, UINT32_MAX if indirect)
-    uint32_t ops[8];
+    uint32_t ops[12];
     uint32_t op_count;
     uint32_t gep_const_bytes; // for AIR_OP_GEP (subop=1): constant byte offset folded from struct/const indices
     uint32_t gep_strides[7];  // for AIR_OP_GEP (subop=1): byte stride for each dynamic index ops[1..7] (0 if folded)
@@ -120,6 +120,7 @@ typedef struct {
 typedef struct {
     uint32_t type_idx;
     uint8_t is_float;
+    uint8_t is_raw_bits;      // 1 = vec_bits[0..vec_len-1] hold raw 32-bit int bit patterns (not f32)
     uint8_t is_null;
     uint8_t is_undef;
     uint8_t vec_len;          // 0 = scalar, 2..4 = float vector constant (lanes in vec_bits[0..vec_len-1])
@@ -169,6 +170,8 @@ typedef enum {
     AIR_BIND_SAMPLE_ID = 29,
     AIR_BIND_SAMPLE_MASK_OUT = 30,
     AIR_BIND_BASE_INSTANCE = 31,
+    AIR_BIND_SAMPLE_MASK_IN = 32,
+    AIR_BIND_BASE_VERTEX = 33,
 } AirBindingKind;
 
 typedef struct {
@@ -227,6 +230,7 @@ typedef struct {
     uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
     uint32_t air_intrinsic_count;
     uint32_t llvm_intrinsic_count;
+    uint8_t early_fragment_tests;
 } AirBcModule;
 
 // Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
@@ -275,7 +279,8 @@ typedef struct {
     uint32_t flags;                //  4B: reserved bitflags
     uint32_t c_grid_size[3];       // 12B: CS [[threads_per_grid]] (words 26..28)
     uint32_t v_base_instance;      //  4B: VS [[base_instance]] (word 29)
-    uint32_t reserved[2];          //  8B: pad to 128B
+    uint32_t v_base_vertex;        //  4B: VS [[base_vertex]] (word 30)
+    uint32_t reserved[1];          //  4B: pad to 128B
 } VmiaVkPushConst;
 
 // SPIR-V binary output + reflection metadata for Vulkan / WebGPU pipeline creation.
@@ -330,6 +335,9 @@ typedef struct {
     uint8_t fallback_name_count;
     uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 4..7
     uint8_t inline_sampler_mask;       // bit k (0..3) => slot (4 + k) is a constexpr inline sampler
+    uint16_t cube_read_mask;           // bit s => texture slot s is a cube read via 2D_ARRAY view
+    uint8_t frag_color_out_mask;       // bit c (0..3) => fragment shader declares color output Location c
+    uint8_t dref_sampler_mask;         // bit s (0..7) => sampler slot s is used with OpImage*Dref* depth compare
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.

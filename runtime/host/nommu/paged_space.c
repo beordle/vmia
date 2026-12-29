@@ -107,14 +107,9 @@ static int paged_map_bytes(NommuSpace *space, uint64_t start, uint64_t size, uns
 }
 
 static void paged_unmap(NommuSpace *space, uint64_t start, uint64_t size) {
-    for (uint64_t done = 0; done < size;) {
-        uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
-        GuestPagedBand *band;
-        GuestPaged *window = window_for(space, at, 0, &base, &band);
-        if (window) guest_paged_unmap(window, at - base, piece);
-        settle(space, band);
-        done += piece;
-    }
+    uint64_t low = start < space->config->low_bytes ? band_piece(space, start, size) : 0;
+    if (low) guest_paged_unmap(&space->paged, start, low);
+    guest_paged_bands_unmap(&space->bands, start + low, size - low);
 }
 
 // An inaccessible reservation: private anonymous memory that allows nothing. Its pages are left

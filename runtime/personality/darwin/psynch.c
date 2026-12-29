@@ -1,8 +1,9 @@
-// Darwin psynch_mutex, psynch_cv, psynch_rwlock, and ulock owner validation.
+// Darwin psynch_mutex, psynch_cv, psynch_rwlock, and ulock (__ulock_wait, __ulock_wake).
 // Split from personality/darwin/syscall.c (shared internal helpers in personality/darwin/internal.h).
 
 #include "personality/darwin/internal.h"
 #include "core/linux_errno.h"
+#include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/waiter.h"
 #include "core/task/clock.h"
@@ -522,4 +523,46 @@ int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expect
     int dead = !port || port->kind != DARWIN_PORT_THREAD;
     if (lock_abi) kernel_darwin_abi_unlock(task->process);
     return dead ? -LINUX_EOWNERDEAD : 0;
+}
+
+// __ulock_wait, __ulock_wake and __ulock_wait2, over the process's private futexes (core/event/futex.h):
+// every waiter, with a timeout or without, waits on the word's one queue, where one wake finds it.
+int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
+    enum { COMPARE_AND_WAIT = 1, UNFAIR_LOCK = 2, WAKE_ALL = 0x100, WAKE_THREAD = 0x200 };
+    const int64_t second = 1000000000;
+    const unsigned operation = (uint32_t)args[0], opcode = operation & 255u;
+    const uint64_t address = args[1];
+    if (opcode != COMPARE_AND_WAIT && opcode != UNFAIR_LOCK) return -LINUX_EOPNOTSUPP;
+    if (number == 516) {
+        // ulock_wait always returns 0 (no remaining-waiter count), so waking only one waiter of an
+        // unfair lock can strand the others without the contended bit.
+        const int all = opcode == UNFAIR_LOCK || (operation & (WAKE_ALL | WAKE_THREAD));
+        const GuestSyscall wake = {.number = 98, .args = {address, KERNEL_FUTEX_WAKE | KERNEL_FUTEX_PRIVATE_FLAG,
+                                                          all ? INT32_MAX : 1}};
+        int64_t woken = kernel_darwin_linux_syscall(task, &wake).value;
+        return woken < 0 ? woken : woken ? 0 : -LINUX_ENOENT;
+    }
+    const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
+    if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
+    const uint32_t expected = (uint32_t)args[2];
+    int64_t until = INT64_MAX;
+    if (args[3]) {
+        uint64_t timeout = number == 515 ? (uint64_t)(uint32_t)args[3] * 1000 : args[3];
+        int64_t now = kernel_clock_monotonic_ns();
+        if (timeout < (uint64_t)(INT64_MAX - now)) until = now + (int64_t)timeout;
+    }
+    for (;;) {
+        int64_t end = until;
+        if (opcode == UNFAIR_LOCK) {
+            int error = darwin_ulock_owner_error(task, address, expected);
+            if (error) return error;
+            // A dead owner makes no ulock_wake: an untimed waiter that already slept when its owner's
+            // thread ended looks again now and then.
+            if (!args[3]) end = kernel_clock_monotonic_ns() + second;
+        }
+        const KernelTimespec deadline = {.sec = end / second, .nsec = end % second};
+        int64_t result = tasks->futex_wait_until(task, address, expected, end == INT64_MAX ? NULL : &deadline);
+        if (result == -LINUX_ETIMEDOUT && !args[3]) continue;
+        return result == -LINUX_EAGAIN ? 0 : result;
+    }
 }

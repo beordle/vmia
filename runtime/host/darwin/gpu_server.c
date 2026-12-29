@@ -104,11 +104,27 @@ static int recv_all_fd(int sock, void *buf, size_t len, int *out_fd) {
     return 0;
 }
 
+static int server_ensure_backings(ServerBacking **backings, uint32_t *cap, uint32_t needed) {
+    if (!backings || !cap) return -1;
+    if (*backings && needed <= *cap) return 0;
+    uint32_t new_cap = *cap ? *cap : VMIA_GPU_INIT_HANDLES;
+    while (new_cap < needed && new_cap < VMIA_GPU_MAX_HANDLES) {
+        new_cap = (new_cap <= VMIA_GPU_MAX_HANDLES / 2u) ? (new_cap * 2u) : VMIA_GPU_MAX_HANDLES;
+    }
+    if (new_cap < needed || new_cap > VMIA_GPU_MAX_HANDLES) return -1;
+    ServerBacking *grown = realloc(*backings, (size_t)new_cap * sizeof(ServerBacking));
+    if (!grown) return -1;
+    memset(grown + *cap, 0, (size_t)(new_cap - *cap) * sizeof(ServerBacking));
+    *backings = grown;
+    *cap = new_cap;
+    return 0;
+}
+
 static uint32_t server_alloc_handle(KernelGpuContext *gctx, uint32_t kind, uint64_t size, void *bobj) {
     if (!gctx->objects) {
-        gctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
+        gctx->objects = calloc(VMIA_GPU_INIT_HANDLES, sizeof(KernelGpuObject));
         if (!gctx->objects) return 0;
-        gctx->capacity = VMIA_GPU_MAX_HANDLES;
+        gctx->capacity = VMIA_GPU_INIT_HANDLES;
         gctx->next_handle = 1;
     }
     uint32_t start = gctx->next_handle;
@@ -124,6 +140,23 @@ static uint32_t server_alloc_handle(KernelGpuContext *gctx, uint32_t kind, uint6
             };
             gctx->next_handle = (i + 1 < gctx->capacity) ? (i + 1) : 1;
             return i;
+        }
+    }
+    if (gctx->capacity < VMIA_GPU_MAX_HANDLES) {
+        uint32_t old_cap = gctx->capacity;
+        uint32_t new_cap = (old_cap <= VMIA_GPU_MAX_HANDLES / 2u) ? (old_cap * 2u) : VMIA_GPU_MAX_HANDLES;
+        KernelGpuObject *grown = realloc(gctx->objects, (size_t)new_cap * sizeof(KernelGpuObject));
+        if (grown) {
+            memset(grown + old_cap, 0, (size_t)(new_cap - old_cap) * sizeof(KernelGpuObject));
+            gctx->objects = grown;
+            gctx->capacity = new_cap;
+            gctx->objects[old_cap] = (KernelGpuObject){
+                .kind = kind,
+                .size = size,
+                .backend_obj = bobj,
+            };
+            gctx->next_handle = (old_cap + 1 < gctx->capacity) ? (old_cap + 1) : 1;
+            return old_cap;
         }
     }
     return 0;
@@ -176,7 +209,9 @@ static void *gpu_server_thread(void *arg) {
     int sock = (int)(intptr_t)arg;
     KernelGpuContext gctx;
     kernel_gpu_context_init(&gctx, &darwin_host_metal_backend);
-    ServerBacking *backings = gctx.backend_ctx ? calloc(VMIA_GPU_MAX_HANDLES, sizeof(ServerBacking)) : NULL;
+    uint32_t backings_cap = 0;
+    ServerBacking *backings = NULL;
+    if (gctx.backend_ctx) (void)server_ensure_backings(&backings, &backings_cap, VMIA_GPU_INIT_HANDLES);
     if (!backings) {
         // Never advertise default capabilities without a usable device and queue.
         kernel_gpu_context_destroy(&gctx);
@@ -297,7 +332,7 @@ static void *gpu_server_thread(void *arg) {
                 create_shared_backing(length, &fd, &ptr, &mapped) == 0) {
                 void *bobj = be->buffer_create(bctx, ptr, length, options);
                 uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_BUFFER, length, bobj) : 0;
-                if (h) {
+                if (h && server_ensure_backings(&backings, &backings_cap, h + 1u) == 0) {
                     backings[h] = (ServerBacking){.ptr = ptr, .size = mapped};
                     resp.status = 0;
                     resp.res0 = h;
@@ -338,7 +373,7 @@ static void *gpu_server_thread(void *arg) {
                     if (ptr != MAP_FAILED) {
                         void *bobj = be->texture_create(bctx, &gctx, &desc, (uint8_t *)ptr + fd_offset);
                         uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_TEXTURE, desc.pixels_size, bobj) : 0;
-                        if (h) {
+                        if (h && server_ensure_backings(&backings, &backings_cap, h + 1u) == 0) {
                             backings[h] = (ServerBacking){.ptr = ptr, .size = (size_t)fd_total};
                             resp.status = 0;
                             resp.res0 = h;
@@ -500,7 +535,7 @@ static void *gpu_server_thread(void *arg) {
                         be->object_destroy(bctx, obj->kind, obj->backend_obj);
                     *obj = (KernelGpuObject){0};
                 }
-                if (backings && backings[h].ptr) {
+                if (backings && h < backings_cap && backings[h].ptr) {
                     munmap(backings[h].ptr, backings[h].size);
                     backings[h] = (ServerBacking){0};
                 }
@@ -748,7 +783,7 @@ static void *gpu_server_thread(void *arg) {
     if (fence_notify_rfd >= 0) close(fence_notify_rfd);
     kernel_gpu_context_destroy(&gctx);
     if (backings) {
-        for (uint32_t i = 1; i < VMIA_GPU_MAX_HANDLES; ++i) {
+        for (uint32_t i = 1; i < backings_cap; ++i) {
             if (backings[i].ptr) munmap(backings[i].ptr, backings[i].size);
         }
         free(backings);
