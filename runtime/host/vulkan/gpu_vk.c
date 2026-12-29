@@ -7824,7 +7824,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             int has_sync_post = (readback_rt_n > 0u || blit_out_n > 0u || occ_bool_fixup_n > 0u ||
                                  tmp_view_count > 0u || tmp_img_count > 0u || readback_buf_n > 0u);
             for (uint32_t bi = 0; !has_sync_post && bi < VMIA_VK_MAX_BUFFERS; ++bi)
-                if (cur_cbs[bi] || cur_fbs[bi]) has_sync_post = 1;
+                if (cur_cbs[bi]) has_sync_post = 1;
             if (c->async_ready && g_vk_trace < 2 && !has_sync_post) {
                 if (c->async_ready == 1) {
                     if (pthread_create(&c->async_thread, NULL, vk_async_worker, c) == 0) {
@@ -8007,7 +8007,13 @@ static int vk_wait_fence(void *ctx, uint64_t fence) {
         while (c->async_busy && c->async_done_fence < fence) {
             (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
         }
+        int need_drain = c->async_gpu_unsynced;
         (void)pthread_mutex_unlock(&c->async_mu);
+        if (need_drain) {
+            vk_ctx_lock(c);
+            vk_async_drain(c);
+            vk_ctx_unlock(c);
+        }
         return 0;
     }
 #endif
@@ -8617,7 +8623,30 @@ int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_
             .flags = 1u, // ONE_TIME_SUBMIT
         };
         if (c->begin_cmd(cb, &bi) == VK_SUCCESS) {
-            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            // Ensure any deferred async render submission into tex->img finishes its
+            // color-attachment/transfer writes before vkCmdBlitImage reads from it.
+            if (c->cmd_barrier) {
+                VkImageMemoryBarrier rbar = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                     VK_ACCESS_SHADER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                    .oldLayout = tex->cur_layout,
+                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    .srcQueueFamilyIndex = ~0u,
+                    .dstQueueFamilyIndex = ~0u,
+                    .image = tex->img,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                         tex->mip_levels ? tex->mip_levels : 1u, 0,
+                                         tex->array_layers ? tex->array_layers : 1u},
+                };
+                c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | 0x800u,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &rbar);
+                tex->cur_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            } else {
+                vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            }
             vk_ahb_transition(c, cb, c->ahb_img[slot], &c->ahb_layout[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkImageBlit region = {
                 .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
