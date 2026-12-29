@@ -164,6 +164,16 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave62.m"
 #include "wave63.m"
 #include "wave64.m"
+#include "wave65.m"
+#include "wave66.m"
+#include "wave67.m"
+#include "wave68.m"
+#include "wave69.m"
+#include "wave70.m"
+#include "wave71.m"
+#include "wave72.m"
+#include "wave73.m"
+#include "wave74.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -174,9 +184,11 @@ int main(int argc, char **argv) {
         const char *lib_path = argv[1];
         const char *out_dir = argv[2];
         const char *w_filter = (argc >= 4) ? argv[3] : NULL;
-        int only_wave = 0;
+        int only_wave = 0, only_wave_end = 0;
         if (w_filter && strncmp(w_filter, "--wave", 6) == 0) {
             only_wave = atoi(w_filter + 6);
+            const char *dash = strchr(w_filter + 6, '-');
+            only_wave_end = dash ? atoi(dash + 1) : only_wave;
         }
         int only_filtered = (w_filter != NULL);
         if (only_wave > 0) w_filter = NULL;
@@ -2301,7 +2313,7 @@ int main(int argc, char **argv) {
         }
         } // end if (!only_filtered)
 
-        #define RUN_WAVE(N) do { if (!only_wave || only_wave == N) run_wave##N##_tests(dev, queue, lib, out_dir, w_filter); } while (0)
+        #define RUN_WAVE(N) do { if (!only_wave || ((N) >= only_wave && (N) <= only_wave_end)) run_wave##N##_tests(dev, queue, lib, out_dir, w_filter); } while (0)
         RUN_WAVE(5);  RUN_WAVE(6);  RUN_WAVE(7);  RUN_WAVE(8);  RUN_WAVE(9);  RUN_WAVE(10);
         RUN_WAVE(11); RUN_WAVE(12); RUN_WAVE(13); RUN_WAVE(14); RUN_WAVE(15); RUN_WAVE(16);
         RUN_WAVE(17); RUN_WAVE(18); RUN_WAVE(19); RUN_WAVE(20); RUN_WAVE(21); RUN_WAVE(22);
@@ -2312,6 +2324,8 @@ int main(int argc, char **argv) {
         RUN_WAVE(47); RUN_WAVE(48); RUN_WAVE(49); RUN_WAVE(50); RUN_WAVE(51); RUN_WAVE(52);
         RUN_WAVE(53); RUN_WAVE(54); RUN_WAVE(55); RUN_WAVE(56); RUN_WAVE(57); RUN_WAVE(58);
         RUN_WAVE(59); RUN_WAVE(60); RUN_WAVE(61); RUN_WAVE(62); RUN_WAVE(63); RUN_WAVE(64);
+        RUN_WAVE(65); RUN_WAVE(66); RUN_WAVE(67); RUN_WAVE(68); RUN_WAVE(69); RUN_WAVE(70);
+        RUN_WAVE(71); RUN_WAVE(72); RUN_WAVE(73); RUN_WAVE(74);
         #undef RUN_WAVE
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
