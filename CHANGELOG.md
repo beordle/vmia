@@ -21,6 +21,23 @@ The first public development line. Everything below is new to users of this repo
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
   times as fast as interpreting it (`runtime/refactor/39-aot.md`, section 10.15). Tried with
   command-line programs and one that plays sound.
+- In the browser page, hot code is compiled while it runs, also while the page records what to compile
+  for the next visit: the recording used to turn the live compiler off
+  (`runtime/refactor/39-aot.md`, section 10.13). `--debug jit=off` turns it off; `--debug aot-jit` is gone.
+- In the browser page, programs that draw with desktop OpenGL through the distribution's own Mesa (its
+  virgl driver), and Direct3D programs under Wine's Wayland driver, are drawn by the browser's WebGL2
+  (`?gpu=webgl2`; `runtime/refactor/41-gpu.md`, section 6).
+- x87 arithmetic, which 32-bit programs do most of theirs with, takes less than half the time on
+  WebAssembly (`runtime/refactor/37-ir.md`, section 11.3).
+- The browser page gives back the memory of code it has replaced with a newer translation. It kept every
+  version before: a Windows game's page took 6.2 GB, and takes 2.8 GB (`runtime/refactor/39-aot.md`,
+  section 10.16).
+- In the browser page's desktop, a window that says it has one size keeps it, where the page used to
+  stretch it over the screen and its program then took the pointer to be elsewhere
+  (`runtime/refactor/40-display.md`, section 4).
+- The number of files, sockets, pipes and locks an instance can have open is the same on every host: a
+  Windows program with a thousand files open ended without a word in the browser page and on
+  Windows hosts (`runtime/refactor/03-files.md`; Windows is compiled only).
 - Sound for ALSA programs, and so for Windows programs under Wine: with `--audio` an instance has a sound
   card (`/dev/snd`, beside the `/dev/dsp` there was). The browser page has one by default (`?audio=off` for
   none) and plays 50 ms behind the guest, more only where that proves too little. A snapshot keeps
