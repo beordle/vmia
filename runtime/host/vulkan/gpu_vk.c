@@ -3642,26 +3642,28 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
 static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     switch (mtl_fmt) {
     case 1:  return 20u;                             // MTLVertexFormatUChar2 -> R8G8_UINT
-    case 2:  return 27u;                             // MTLVertexFormatUChar3 -> R8G8B8_UINT
+    case 2:  return 41u;                             // MTLVertexFormatUChar3 -> R8G8B8A8_UINT (R8G8B8_UINT not mandatory for VB; shader reads .xyz)
     case 3:  return 41u;                             // MTLVertexFormatUChar4 -> R8G8B8A8_UINT
     case 4:  return 21u;                             // MTLVertexFormatChar2 -> R8G8_SINT
-    case 5:  return 28u;                             // MTLVertexFormatChar3 -> R8G8B8_SINT
+    case 5:  return 42u;                             // MTLVertexFormatChar3 -> R8G8B8A8_SINT (R8G8B8_SINT not mandatory for VB; shader reads .xyz)
     case 6:  return 42u;                             // MTLVertexFormatChar4 -> R8G8B8A8_SINT
     case 7:  return 16u;                             // MTLVertexFormatUChar2Normalized -> R8G8_UNORM
+    case 8:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar3Normalized (R8G8B8_UNORM not mandatory for VB; shader reads .xyz)
     case 9:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
     case 10: return 17u;                             // MTLVertexFormatChar2Normalized -> R8G8_SNORM
+    case 11: return 38u;                             // MTLVertexFormatChar3Normalized -> R8G8B8A8_SNORM (R8G8B8_SNORM not mandatory for VB)
     case 12: return 38u;                             // MTLVertexFormatChar4Normalized -> R8G8B8A8_SNORM
     case 13: return 81u;                             // MTLVertexFormatUShort2 -> R16G16_UINT
-    case 14: return 88u;                             // MTLVertexFormatUShort3 -> R16G16B16_UINT
+    case 14: return 95u;                             // MTLVertexFormatUShort3 -> R16G16B16A16_UINT (R16G16B16_UINT not mandatory for VB)
     case 15: return 95u;                             // MTLVertexFormatUShort4 -> R16G16B16A16_UINT
     case 16: return 82u;                             // MTLVertexFormatShort2 -> R16G16_SINT
-    case 17: return 89u;                             // MTLVertexFormatShort3 -> R16G16B16_SINT
+    case 17: return 96u;                             // MTLVertexFormatShort3 -> R16G16B16A16_SINT (R16G16B16_SINT not mandatory for VB)
     case 18: return 96u;                             // MTLVertexFormatShort4 -> R16G16B16A16_SINT
     case 19: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
-    case 20: return 84u;                             // MTLVertexFormatUShort3Normalized -> R16G16B16_UNORM
+    case 20: return 91u;                             // MTLVertexFormatUShort3Normalized -> R16G16B16A16_UNORM (R16G16B16_UNORM not mandatory for VB)
     case 21: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
     case 22: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
-    case 23: return 85u;                             // MTLVertexFormatShort3Normalized -> R16G16B16_SNORM
+    case 23: return 92u;                             // MTLVertexFormatShort3Normalized -> R16G16B16A16_SNORM (R16G16B16_SNORM not mandatory for VB)
     case 24: return 92u;                             // MTLVertexFormatShort4Normalized -> R16G16B16A16_SNORM
     case 25: return VK_FORMAT_R16G16_SFLOAT;         // MTLVertexFormatHalf2
     case 26: return VK_FORMAT_R16G16B16A16_SFLOAT;   // MTLVertexFormatHalf3 (R16G16B16_SFLOAT unsupported as VB on SwiftShader; shader reads .xyz)
