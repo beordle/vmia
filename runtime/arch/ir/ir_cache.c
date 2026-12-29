@@ -149,17 +149,6 @@ static IrCacheEntry *cache_set(const IrCache *cache, uint64_t pc) {
     return &cache->entries[index];
 }
 
-const IrBlock *ir_cache_readonly(const IrCache *cache, const IrCacheHost *host, uint64_t pc) {
-    if (!cache->entries || !host->generation) return NULL;
-    const IrCacheEntry *set = cache_set(cache, pc);
-    for (unsigned way = 0; way < 2; ++way) {
-        const IrCacheEntry *e = &set[way];
-        if (e->kept && e->pc == pc && !e->writable && e->owner == host->owner &&
-            e->generation == generation(host) && e->held->block.guest == host->guest)
-            return &e->held->block;
-    }
-    return NULL;
-}
 
 const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint64_t pc) {
     // Two ways a set: two hot blocks whose addresses hash alike (it happens, in a loop of a few

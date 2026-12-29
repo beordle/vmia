@@ -41,6 +41,7 @@
 #include "arch/window.h"
 #include "core/host_sync.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -61,12 +62,14 @@ typedef struct {
     // [at, at + size), whole pages of a chunk one window holds alone, is zero from now on.
     void (*clear)(void *context, uintptr_t at, size_t size);
     // [at, at + size), whole pages of a chunk one window holds alone, may hold other than zeroes from
-    // now on: the guest may write them, or the window wrote them.
+    // now on: the guest may write them, or the window wrote them (`size` 0: it is about to). After it no other window comes to
+    // hold the chunk through `dedup_ro`: whether it is the window's alone is asked again then.
     void (*dirty)(void *context, uintptr_t at, size_t size);
     void *context;
     // Optional: deduplicate a private read-only chunk against an identical read-only chunk held by
     // another window. Returns a held peer chunk (refcount already incremented; caller drops `chunk`
-    // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers).
+    // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers). The
+    // peer's window does not hear of it: its pages' COPY bits may be missing while `shared` is true.
     uintptr_t (*dedup_ro)(void *context, uintptr_t chunk);
 } GuestPagedHost;
 
@@ -85,6 +88,11 @@ typedef struct GuestPaged {
     uintptr_t *slot, *load, *store;
     uint8_t *pages;
     uint64_t chunks;         // the tables' entries
+    // How often guest_paged_own has moved a chunk of the window, or of one behind high_paged, to a
+    // copy of its own: host addresses read from the tables before are not where the guest's memory
+    // is any more. Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this
+    // number with them. What else moves a chunk comes with a change of the mappings.
+    _Atomic uint64_t moves;
     GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
     // Optional fallback for 47-bit high addresses >= view.size (e.g. WasmSpace 64 MiB bands).
     struct GuestPaged *(*high_paged)(struct GuestPaged *window, uint64_t guest, uint64_t *base);

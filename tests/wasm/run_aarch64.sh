@@ -6,6 +6,8 @@
 #      that map, protect and unmap memory beside others, and beside forks (tests/matrix/mm_churn.c;
 #      refactor/34-wasm.md section 4.0.1), and a process with 1800 MiB written that forks beside a
 #      second thread (tests/matrix/spawn_big.c)
+#   Both: loops whose addresses are proved once (tests/linux/loop_memory.c), against the same program
+#   built for this host, which prints the same.
 #
 # Usage:
 #   sh tests/wasm/run_aarch64.sh [WASM_FILE] [--mt]
@@ -176,8 +178,23 @@ EOF
     -o "$tmp/root/bin/mm_churn"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/matrix/spawn_big.c" \
     -o "$tmp/root/bin/spawn_big"
+"$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
+    -o "$tmp/root/bin/loop_memory"
+"$zig" cc -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" -o "$tmp/loop_memory"
 
 python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$repo/runtime/tools'); import pack_rootfs; pack_rootfs.pack_rootfs(Path('$tmp/root'), Path('$tmp/test.pack'), ['bin'])"
+
+echo "=== AArch64-on-Wasm: loops over memory ==="
+if "$tmp/loop_memory" >"$tmp/want-loops"; then
+    for debug in aot=stats aot=check-loops; do
+        node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" \
+            run --root test --debug $debug /bin/loop_memory >"$tmp/got-loops" 2>/dev/null
+        diff "$tmp/want-loops" "$tmp/got-loops"
+    done
+    echo "loops over memory ok"
+else
+    echo "loops over memory: skipped (the program does not run natively here)"
+fi
 
 if [ "$mt" -eq 1 ]; then
     echo "=== [1/3] AArch64-on-Wasm-MT smoke ==="

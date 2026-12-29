@@ -66,8 +66,6 @@ static IrValue call(Lift *l, const IrHelper *h, uint64_t desc, IrValue x, IrValu
     return r;
 }
 
-static void flag(Lift *l, uint32_t slot, IrValue v) { lift_put(l, slot, lift_zext(l, v, IR_I32)); }
-
 // ---- BMI1, BMI2 -----------------------------------------------------------------------------------
 
 static void bmi(Lift *l) {
@@ -90,10 +88,7 @@ static void bmi(Lift *l) {
         LiftOperand src = lift_rm(l, size);
         IrValue r = bin(l, IR_ANDN, lift_read_reg(l, vvvv(l), size), lift_read(l, &src));
         lift_write_reg(l, reg_of(l), size, r);
-        flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, r, zero));
-        flag(l, X86_SLOT_SF, cmp(l, IR_LTS, r, zero));
-        flag(l, X86_SLOT_CF, K32(l, 0));
-        flag(l, X86_SLOT_OF, K32(l, 0));
+        lift_flags_logic(l, r, K32(l, 0));
         return;
     }
     case 0xf3: { // BLSR, BLSMSK, BLSI
@@ -108,10 +103,7 @@ static void bmi(Lift *l) {
         else if (group == 2) r = bin(l, IR_XOR, x, m1);
         else r = bin(l, IR_AND, x, ir_un(l->b, IR_NEG, x));
         lift_write_reg(l, vvvv(l), size, r);
-        flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, r, zero));
-        flag(l, X86_SLOT_SF, cmp(l, IR_LTS, r, zero));
-        flag(l, X86_SLOT_CF, group == 3 ? cmp(l, IR_EQ, z, K32(l, 0)) : z);
-        flag(l, X86_SLOT_OF, K32(l, 0));
+        lift_flags_logic(l, r, group == 3 ? cmp(l, IR_EQ, z, K32(l, 0)) : z);
         return;
     }
     case 0xf5:
@@ -122,10 +114,7 @@ static void bmi(Lift *l) {
             IrValue inside = cmp(l, IR_LTU, n, K(l, t, bits));
             IrValue r = sel(l, inside, bin(l, IR_AND, x, bin(l, IR_SUB, bin(l, IR_SHL, K(l, t, 1), n), K(l, t, 1))), x);
             lift_write_reg(l, reg_of(l), size, r);
-            flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, r, zero));
-            flag(l, X86_SLOT_SF, cmp(l, IR_LTS, r, zero));
-            flag(l, X86_SLOT_CF, cmp(l, IR_EQ, inside, K32(l, 0)));
-            flag(l, X86_SLOT_OF, K32(l, 0));
+            lift_flags_logic(l, r, cmp(l, IR_EQ, inside, K32(l, 0)));
             return;
         }
         if (pp == S || pp == D) { // PEXT, PDEP
@@ -161,9 +150,7 @@ static void bmi(Lift *l) {
             r = sel(l, cmp(l, IR_LTU, start, K(l, t, bits)), bin(l, IR_SHR, x, start), zero);
             r = sel(l, cmp(l, IR_LTU, len, K(l, t, bits)), bin(l, IR_AND, r, bin(l, IR_SUB, bin(l, IR_SHL, K(l, t, 1), len), K(l, t, 1))), r);
             lift_write_reg(l, reg_of(l), size, r);
-            flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, r, zero));
-            flag(l, X86_SLOT_CF, K32(l, 0));
-            flag(l, X86_SLOT_OF, K32(l, 0));
+            lift_flags_logic(l, r, K32(l, 0));
             return;
         }
         IrValue n = bin(l, IR_AND, c, K(l, t, bits - 1)); // SHLX, SARX, SHRX: no flags

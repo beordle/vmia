@@ -9,20 +9,6 @@
 
 static IrValue C64(Lift *l, uint64_t v) { return lift_const(l, IR_I64, v); }
 
-// The arithmetic flags as RFLAGS bits.
-static IrValue packed_flags(Lift *l) {
-    static const struct {
-        uint32_t slot;
-        unsigned bit;
-    } bits[] = {{X86_SLOT_CF, 0}, {X86_SLOT_PF, 2}, {X86_SLOT_AF, 4}, {X86_SLOT_ZF, 6}, {X86_SLOT_SF, 7}, {X86_SLOT_OF, 11}};
-    IrValue v = C64(l, 0);
-    for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i) {
-        IrValue f = lift_zext(l, lift_get(l, IR_I32, bits[i].slot), IR_I64);
-        v = ir_bin(l->b, IR_OR, v, ir_bin(l->b, IR_SHL, f, C64(l, bits[i].bit)));
-    }
-    return v;
-}
-
 void lift_x87_pending(Lift *l) {
     IrValue fsw = lift_get(l, IR_I16, X86_SLOT_FSW), fcw = lift_get(l, IR_I16, X86_SLOT_FCW);
     IrValue pending = ir_bin(l->b, IR_AND, ir_bin(l->b, IR_ANDN, fcw, fsw), lift_const(l, IR_I16, 0x3f));
@@ -31,15 +17,8 @@ void lift_x87_pending(Lift *l) {
 
 // FCMOVcc's condition (DA: B, E, BE, U; DB: their negations).
 static IrValue fcmov_condition(Lift *l, unsigned op, unsigned reg) {
-    IrValue c;
-    switch (reg & 3) {
-    case 0: c = lift_get(l, IR_I32, X86_SLOT_CF); break;
-    case 1: c = lift_get(l, IR_I32, X86_SLOT_ZF); break;
-    case 2: c = ir_bin(l->b, IR_OR, lift_get(l, IR_I32, X86_SLOT_CF), lift_get(l, IR_I32, X86_SLOT_ZF)); break;
-    default: c = lift_get(l, IR_I32, X86_SLOT_PF); break;
-    }
-    if (op == 3) c = ir_bin(l->b, IR_XOR, c, lift_const(l, IR_I32, 1));
-    return lift_zext(l, c, IR_I64);
+    static const unsigned char cc[4] = {2, 4, 6, 10}; // Jcc's B, E, BE and P
+    return lift_zext(l, lift_condition(l, cc[reg & 3] | (op == 3)), IR_I64);
 }
 
 // The helper's call, its store before it, and FIP after it.
@@ -71,7 +50,13 @@ int lift_x87(Lift *l) {
         lift_illegal(l);
         return 0;
     }
-    if (x86_x87_waits(fop, mem)) lift_x87_pending(l);
+    int waits = x86_x87_waits(fop, mem);
+    if (l->inline_x87 && !(op == 7 && modrm == 0xe0) && !(mem && reg == 7 && (op == 1 || op == 5))) { // FNSTSW, FNSTCW
+        int moves = !mem && (op == 2 || op == 3) && reg < 4;
+        if (!lift_x87_inline(l, op, modrm, waits, moves ? lift_zext(l, fcmov_condition(l, op, reg), IR_I32) : IR_NONE)) return 0;
+        waits = 0;
+    }
+    if (waits) lift_x87_pending(l);
     int control = x86_x87_is_control(fop, mem);
     uint64_t a = fop | (mem ? X86_X87_MEM : 0) | (o16 ? X86_X87_O16 : 0);
     if (!mem) {
@@ -81,7 +66,7 @@ int lift_x87(Lift *l) {
         }
         IrValue value = IR_NONE;
         if ((op == 2 || op == 3) && reg < 4) value = fcmov_condition(l, op, reg);
-        if ((op == 3 || op == 7) && (reg == 5 || reg == 6)) value = packed_flags(l);
+        if ((op == 3 || op == 7) && (reg == 5 || reg == 6)) value = lift_flags_bits(l);
         IrValue av = C64(l, a), zero = C64(l, 0);
         if (value == IR_NONE) value = zero;
         IrValue r = ir_call(l->b, &x86_x87_helper, IR_I64, av, zero, value);

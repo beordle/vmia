@@ -64,8 +64,16 @@ case ",$browsers," in
     *,chromium,*)
         python3 "$repo/website/build.py" "$out/website" || exit 1
         "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
+        # What the page keeps of a WebGL2 context's state (runtime/embed/web/gl_state.mjs) is what the
+        # context has: random commands on both, three sequences.
+        for seed in 1 2 3; do
+            SEED=$seed "$node" "$repo/tests/web/gl_state.mjs" "$playwright" || exit 1
+            # Buffers whose bytes are in the module's memory (runtime/embed/web/gl_buffers.mjs) paint what
+            # buffers filled by hand do.
+            SEED=$seed "$node" "$repo/tests/web/gl_buffers.mjs" "$playwright" || exit 1
+        done
         ;;
-    *) printf '%s\n' 'web: home: skipped: chromium not installed' ;;
+    *) printf '%s\n' 'web: home, gl_state, gl_buffers: skipped: chromium not installed' ;;
 esac
 
 root=${VMIA_TEST_ROOTFS:-}

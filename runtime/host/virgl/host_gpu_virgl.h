@@ -24,6 +24,11 @@ typedef struct {
     // first row the top one: the display presents the resource from it, with no copy through the
     // guest. 0: the resource is gone. NULL when the host's display shows no GPU resources.
     void (*show_texture)(void *ctx, uint32_t texture, uint32_t resource);
+    // Buffer `buffer`'s bytes (GL's name; made by glBufferStorage, `size` zeroed bytes) are those at
+    // `bytes`, which the guest writes and reads while GL uses the buffer: a command reads what
+    // they hold when it is given, and finds what GL wrote there. NULL `bytes`: no more. NULL when the
+    // host cannot, and the guest's driver is told so.
+    void (*buffer_memory)(void *ctx, uint32_t buffer, void *bytes, uint64_t size);
 } HostGlContexts;
 
 // Starts virglrenderer on `gl`, which must stay valid until host_gpu_virgl_stop. Returns the GPU,

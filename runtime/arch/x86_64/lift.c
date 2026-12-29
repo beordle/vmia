@@ -57,8 +57,16 @@ void lift_put(Lift *l, uint32_t slot, IrValue v) {
     l->pending[l->npending++].v = v;
 }
 
+// Whether the slot has v already.
+static int is_known(const Lift *l, uint32_t slot, IrValue v) {
+    for (unsigned i = 0; i < l->nknown; ++i)
+        if (l->known[i].slot == slot) return l->known[i].v == v;
+    return 0;
+}
+
 static void flush(Lift *l) {
     for (unsigned i = 0; i < l->npending; ++i) {
+        if (is_known(l, l->pending[i].slot, l->pending[i].v)) continue;
         ir_put(l->b, l->pending[i].slot, l->pending[i].v);
         remember(l, l->pending[i].slot, l->pending[i].v);
     }
@@ -68,6 +76,9 @@ static void flush(Lift *l) {
 void lift_sync(Lift *l) {
     flush(l);
     l->nknown = 0;
+    lift_x87_learnt(l);
+    l->x87.on = 0;
+    l->synced = 1;
 }
 
 void lift_flush(Lift *l) { flush(l); }
@@ -286,78 +297,157 @@ static IrValue bit(Lift *l, IrValue v, unsigned n) {
 }
 static IrValue msb(Lift *l, IrValue v) { return bit(l, v, bits_of(l, v) - 1); }
 
-static void flags_szp(Lift *l, IrValue r) {
-    set_flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, r, C(l, T(l, r), 0)));
-    set_flag(l, X86_SLOT_SF, msb(l, r));
-    set_flag(l, X86_SLOT_PF, ir_un(l->b, IR_PARITY8, r));
+// FLAG_R, FLAG_A, FLAG_B or FLAG_Z.
+static IrValue flag_value(Lift *l, uint32_t slot) { return lift_get(l, IR_I64, slot); }
+static IrValue extended(Lift *l, IrValue v) { return lift_sext(l, v, IR_I64); }
+enum { FLAG_VALUES = 4 };
+static const uint32_t flag_slots[FLAG_VALUES] = {X86_SLOT_FLAG_Z, X86_SLOT_FLAG_R, X86_SLOT_FLAG_A, X86_SLOT_FLAG_B};
+
+static uint64_t sign(IrType ty) { return UINT64_C(1) << (8 * ir_type_bytes(ty) - 1); }
+
+// ZF, SF and PF of r.
+static IrValue flags_szp(Lift *l, IrValue r) {
+    IrValue v = extended(l, r);
+    lift_put(l, X86_SLOT_FLAG_Z, v);
+    lift_put(l, X86_SLOT_FLAG_R, v);
+    return v;
 }
 
-static void flags_af(Lift *l, IrValue a, IrValue b, IrValue r) {
-    set_flag(l, X86_SLOT_AF, bit(l, bin(l, IR_XOR, bin(l, IR_XOR, a, b), r), 4));
+// OF where a and FLAG_R differ in sign, with AF undefined: OF's rule with b = r.
+static void flags_overflow(Lift *l, IrValue a) {
+    lift_put(l, X86_SLOT_FLAG_A, a);
+    lift_put(l, X86_SLOT_FLAG_B, flag_value(l, X86_SLOT_FLAG_R));
 }
 
-// r = a + b (+ carry, an i32, or IR_NONE).
-static void flags_add(Lift *l, IrValue a, IrValue b, IrValue r, IrValue carry) {
-    IrValue cf = cmp(l, IR_LTU, r, a);
-    if (carry != IR_NONE) cf = sel(l, carry, cmp(l, IR_LEU, r, a), cf);
+// OF from an i32 0 or 1, and no other flag.
+static void flags_only_overflow(Lift *l, IrValue of) {
+    IrValue r = flag_value(l, X86_SLOT_FLAG_R);
+    IrValue carries = bin(l, IR_XOR, bin(l, IR_XOR, flag_value(l, X86_SLOT_FLAG_A), flag_value(l, X86_SLOT_FLAG_B)), r);
+    lift_put(l, X86_SLOT_FLAG_A, bin(l, IR_XOR, r, bin(l, IR_SHL, lift_zext(l, of, IR_I64), C64(l, 63))));
+    lift_put(l, X86_SLOT_FLAG_B, bin(l, IR_OR, bin(l, IR_AND, r, C64(l, sign(IR_I64))),
+                                     bin(l, IR_AND, carries, C64(l, X86_FLAG_AF))));
+}
+
+// r = a + b (+ carry, an i32, or IR_NONE); CF is `cf`, or the sum's when it is IR_NONE.
+static void flags_add(Lift *l, IrValue a, IrValue b, IrValue r, IrValue carry, IrValue cf) {
+    if (cf == IR_NONE) {
+        cf = cmp(l, IR_LTU, r, a);
+        if (carry != IR_NONE) cf = sel(l, carry, cmp(l, IR_LEU, r, a), cf);
+    }
+    IrType t = T(l, b);
     set_flag(l, X86_SLOT_CF, cf);
-    set_flag(l, X86_SLOT_OF, msb(l, bin(l, IR_AND, bin(l, IR_XOR, a, r), bin(l, IR_XOR, b, r))));
-    flags_af(l, a, b, r);
+    lift_put(l, X86_SLOT_FLAG_A, extended(l, a));
+    lift_put(l, X86_SLOT_FLAG_B, extended(l, bin(l, IR_XOR, b, C(l, t, sign(t)))));
     flags_szp(l, r);
 }
 
-// r = a - b (- borrow).
-static void flags_sub(Lift *l, IrValue a, IrValue b, IrValue r, IrValue borrow) {
-    IrValue cf = cmp(l, IR_LTU, a, b);
-    if (borrow != IR_NONE) cf = sel(l, borrow, cmp(l, IR_LEU, a, b), cf);
+static void remember_compared(Lift *l, IrValue p, IrValue q, IrValue r, IrValue a, IrValue b, IrValue cf) {
+    l->compared.p = p, l->compared.q = q;
+    l->compared.r = r, l->compared.a = a, l->compared.b = b, l->compared.cf = cf;
+    l->compared.set = 1;
+}
+
+// r = a - b (- borrow); CF as flags_add's.
+static void flags_sub(Lift *l, IrValue a, IrValue b, IrValue r, IrValue borrow, IrValue cf) {
+    if (cf == IR_NONE) {
+        cf = cmp(l, IR_LTU, a, b);
+        if (borrow != IR_NONE) cf = sel(l, borrow, cmp(l, IR_LEU, a, b), cf);
+    }
+    IrValue ra = extended(l, a), rb = extended(l, b);
     set_flag(l, X86_SLOT_CF, cf);
-    set_flag(l, X86_SLOT_OF, msb(l, bin(l, IR_AND, bin(l, IR_XOR, a, b), bin(l, IR_XOR, a, r))));
-    flags_af(l, a, b, r);
-    flags_szp(l, r);
+    lift_put(l, X86_SLOT_FLAG_A, ra);
+    lift_put(l, X86_SLOT_FLAG_B, rb);
+    IrValue rr = flags_szp(l, r);
+    if (borrow == IR_NONE) remember_compared(l, a, b, rr, ra, rb, cf);
 }
 
-// AND, OR, XOR, TEST: AF is undefined, and left 0.
-static void flags_logic(Lift *l, IrValue r) {
-    set_flag(l, X86_SLOT_CF, C32(l, 0));
-    set_flag(l, X86_SLOT_OF, C32(l, 0));
-    set_flag(l, X86_SLOT_AF, C32(l, 0));
-    flags_szp(l, r);
+// AND, OR, XOR, TEST: the flags of r - 0, but AF, which is undefined and left 0.
+void lift_flags_logic(Lift *l, IrValue r, IrValue cf) {
+    IrValue rr = flags_szp(l, r), zero = C64(l, 0);
+    set_flag(l, X86_SLOT_CF, cf);
+    lift_put(l, X86_SLOT_FLAG_A, rr);
+    lift_put(l, X86_SLOT_FLAG_B, zero);
+    remember_compared(l, r, C(l, T(l, r), 0), rr, rr, zero, cf);
+}
+static void flags_logic(Lift *l, IrValue r) { lift_flags_logic(l, r, C32(l, 0)); }
+
+void lift_flag_z(Lift *l, IrValue zf) { lift_put(l, X86_SLOT_FLAG_Z, lift_zext(l, not1(l, zf), IR_I64)); }
+
+// The value a flag's slot was extended from, whose zero, sign and low byte are its own.
+static IrValue narrowed(const Lift *l, IrValue v) {
+    const IrOp *o = &l->b->ops[v];
+    return o->op == IR_SEXT ? o->a : v;
 }
 
-static IrValue cond(Lift *l, unsigned cc) {
+static IrValue zero_of(Lift *l, IrValue v) { return C(l, T(l, v), 0); }
+static IrValue flag_zf(Lift *l) {
+    IrValue v = narrowed(l, flag_value(l, X86_SLOT_FLAG_Z));
+    return cmp(l, IR_EQ, v, zero_of(l, v));
+}
+static IrValue flag_sf(Lift *l) {
+    IrValue v = narrowed(l, flag_value(l, X86_SLOT_FLAG_R));
+    return cmp(l, IR_LTS, v, zero_of(l, v));
+}
+static IrValue flag_pf(Lift *l) { return ir_un(l->b, IR_PARITY8, narrowed(l, flag_value(l, X86_SLOT_FLAG_R))); }
+// OF in bit 63.
+static IrValue overflow_value(Lift *l) {
+    IrValue a = flag_value(l, X86_SLOT_FLAG_A);
+    return bin(l, IR_AND, bin(l, IR_XOR, a, flag_value(l, X86_SLOT_FLAG_R)), bin(l, IR_XOR, a, flag_value(l, X86_SLOT_FLAG_B)));
+}
+
+IrValue lift_condition(Lift *l, unsigned cc) {
     IrValue v;
-    switch (cc >> 1) {
-    case 0: v = flag(l, X86_SLOT_OF); break;
+    unsigned kind = cc >> 1;
+    IrValue p = l->compared.p, q = l->compared.q;
+    int compared = l->compared.set && (kind == 3 || kind >= 6) && flag_value(l, X86_SLOT_FLAG_R) == l->compared.r &&
+                   (kind == 3 ? flag(l, X86_SLOT_CF) == l->compared.cf && flag_value(l, X86_SLOT_FLAG_Z) == l->compared.r
+                              : flag_value(l, X86_SLOT_FLAG_A) == l->compared.a &&
+                                    flag_value(l, X86_SLOT_FLAG_B) == l->compared.b &&
+                                    (kind == 6 || flag_value(l, X86_SLOT_FLAG_Z) == l->compared.r));
+    switch (kind) {
+    case 0: v = msb(l, overflow_value(l)); break;
     case 1: v = flag(l, X86_SLOT_CF); break;
-    case 2: v = flag(l, X86_SLOT_ZF); break;
-    case 3: v = bin(l, IR_OR, flag(l, X86_SLOT_CF), flag(l, X86_SLOT_ZF)); break;
-    case 4: v = flag(l, X86_SLOT_SF); break;
-    case 5: v = flag(l, X86_SLOT_PF); break;
-    case 6: v = bin(l, IR_XOR, flag(l, X86_SLOT_SF), flag(l, X86_SLOT_OF)); break;
-    default:
-        v = bin(l, IR_OR, flag(l, X86_SLOT_ZF), bin(l, IR_XOR, flag(l, X86_SLOT_SF), flag(l, X86_SLOT_OF)));
+    case 2: v = flag_zf(l); break;
+    case 3: v = compared ? cmp(l, IR_LEU, p, q) : bin(l, IR_OR, flag(l, X86_SLOT_CF), flag_zf(l)); break;
+    case 4: v = flag_sf(l); break;
+    case 5: v = flag_pf(l); break;
+    default: // SF and OF differ: the difference without its overflow is negative
+        v = compared ? cmp(l, kind == 6 ? IR_LTS : IR_LES, p, q)
+                     : msb(l, bin(l, IR_XOR, flag_value(l, X86_SLOT_FLAG_R), overflow_value(l)));
+        if (kind == 7 && !compared) v = bin(l, IR_OR, flag_zf(l), v);
         break;
     }
     return cc & 1 ? not1(l, v) : v;
 }
 
-static const struct {
-    uint32_t slot;
-    unsigned bit;
-} flag_bits[] = {
-    {X86_SLOT_CF, 0}, {X86_SLOT_PF, 2}, {X86_SLOT_AF, 4}, {X86_SLOT_ZF, 6}, {X86_SLOT_SF, 7}, {X86_SLOT_OF, 11},
-};
+// CF, PF, AF, ZF, SF and OF as RFLAGS' bits.
+IrValue lift_flags_bits(Lift *l) {
+    IrValue r = flag_value(l, X86_SLOT_FLAG_R), a = flag_value(l, X86_SLOT_FLAG_A), b = flag_value(l, X86_SLOT_FLAG_B);
+    IrValue v = bin(l, IR_AND, bin(l, IR_XOR, bin(l, IR_XOR, a, b), r), C64(l, X86_FLAG_AF));
+    const struct {
+        IrValue f;
+        unsigned bit;
+    } bits[] = {{flag(l, X86_SLOT_CF), 0}, {flag_pf(l), 2}, {flag_zf(l), 6}, {flag_sf(l), 7}, {msb(l, overflow_value(l)), 11}};
+    for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i)
+        v = bin(l, IR_OR, v, bin(l, IR_SHL, lift_zext(l, bits[i].f, IR_I64), C64(l, bits[i].bit)));
+    return v;
+}
 
 // RFLAGS as the guest sees it.
 static IrValue rflags(Lift *l) {
-    IrValue v = lift_get(l, IR_I64, X86_SLOT_RFLAGS_REST);
-    for (unsigned i = 0; i < sizeof flag_bits / sizeof flag_bits[0]; ++i)
-        v = bin(l, IR_OR, v, bin(l, IR_SHL, lift_zext(l, flag(l, flag_bits[i].slot), IR_I64), C64(l, flag_bits[i].bit)));
+    IrValue v = bin(l, IR_OR, lift_get(l, IR_I64, X86_SLOT_RFLAGS_REST), lift_flags_bits(l));
     return bin(l, IR_OR, v, bin(l, IR_SHL, lift_zext(l, flag(l, X86_SLOT_DF), IR_I64), C64(l, 10)));
 }
 
 void lift_set_flags_bits(Lift *l, IrValue packed) {
-    for (unsigned i = 0; i < sizeof flag_bits / sizeof flag_bits[0]; ++i) set_flag(l, flag_bits[i].slot, bit(l, packed, flag_bits[i].bit));
+    IrValue only[] = {bin(l, IR_AND, packed, C64(l, X86_FLAG_SF)), bin(l, IR_AND, packed, C64(l, X86_FLAG_OF)),
+                      bin(l, IR_AND, packed, C64(l, X86_FLAG_AF))};
+    IrValue r = bin(l, IR_OR, bin(l, IR_SHL, only[0], C64(l, 56)), bin(l, IR_ANDN, packed, C64(l, X86_FLAG_PF)));
+    set_flag(l, X86_SLOT_CF, bit(l, packed, 0));
+    lift_put(l, X86_SLOT_FLAG_Z, bin(l, IR_ANDN, packed, C64(l, X86_FLAG_ZF)));
+    lift_put(l, X86_SLOT_FLAG_R, r);
+    lift_put(l, X86_SLOT_FLAG_A, bin(l, IR_XOR, r, bin(l, IR_SHL, only[1], C64(l, 52))));
+    lift_put(l, X86_SLOT_FLAG_B, bin(l, IR_OR, bin(l, IR_AND, r, C64(l, sign(IR_I64))), only[2]));
 }
 
 // ---- Stack ---------------------------------------------------------------------------------
@@ -395,22 +485,22 @@ static void rmw_write(Lift *l, const LiftOperand *dst, IrValue a, IrValue r) {
 static void alu(Lift *l, unsigned op, const LiftOperand *dst, IrValue b) {
     IrValue a = lift_read(l, dst), r;
     switch (op) {
-    case 0: r = bin(l, IR_ADD, a, b); flags_add(l, a, b, r, IR_NONE); break;
+    case 0: r = bin(l, IR_ADD, a, b); flags_add(l, a, b, r, IR_NONE, IR_NONE); break;
     case 1: r = bin(l, IR_OR, a, b); flags_logic(l, r); break;
     case 2: {
         IrValue c = flag(l, X86_SLOT_CF);
         r = bin(l, IR_ADD, bin(l, IR_ADD, a, b), lift_zext(l, c, T(l, a)));
-        flags_add(l, a, b, r, c);
+        flags_add(l, a, b, r, c, IR_NONE);
         break;
     }
     case 3: {
         IrValue c = flag(l, X86_SLOT_CF);
         r = bin(l, IR_SUB, bin(l, IR_SUB, a, b), lift_zext(l, c, T(l, a)));
-        flags_sub(l, a, b, r, c);
+        flags_sub(l, a, b, r, c, IR_NONE);
         break;
     }
     case 4: r = bin(l, IR_AND, a, b); flags_logic(l, r); break;
-    case 5: case 7: r = bin(l, IR_SUB, a, b); flags_sub(l, a, b, r, IR_NONE); break;
+    case 5: case 7: r = bin(l, IR_SUB, a, b); flags_sub(l, a, b, r, IR_NONE, IR_NONE); break;
     default: r = bin(l, IR_XOR, a, b); flags_logic(l, r); break;
     }
     if (op != 7) rmw_write(l, dst, a, r);
@@ -419,10 +509,21 @@ static void alu(Lift *l, unsigned op, const LiftOperand *dst, IrValue b) {
 static void inc_dec(Lift *l, const LiftOperand *dst, int dec) {
     IrValue a = lift_read(l, dst), one = C(l, T(l, a), 1), cf = flag(l, X86_SLOT_CF);
     IrValue r = bin(l, dec ? IR_SUB : IR_ADD, a, one);
-    if (dec) flags_sub(l, a, one, r, IR_NONE);
-    else flags_add(l, a, one, r, IR_NONE);
-    set_flag(l, X86_SLOT_CF, cf);
+    if (dec) flags_sub(l, a, one, r, IR_NONE, cf);
+    else flags_add(l, a, one, r, IR_NONE, cf);
     rmw_write(l, dst, a, r);
+}
+
+// The values of the flags but CF, and what puts them back where `kept` (an i32 0 or 1) holds: a
+// shift by a count only known when it runs may change no flag.
+static void flags_before(Lift *l, IrValue old[FLAG_VALUES]) {
+    for (unsigned i = 0; i < FLAG_VALUES; ++i) old[i] = flag_value(l, flag_slots[i]);
+}
+static void flags_unless(Lift *l, IrValue kept, const IrValue old[FLAG_VALUES]) {
+    for (unsigned i = 0; i < FLAG_VALUES; ++i) {
+        IrValue v = flag_value(l, flag_slots[i]);
+        if (v != old[i]) lift_put(l, flag_slots[i], sel(l, kept, old[i], v));
+    }
 }
 
 // Shifts and rotates of group 2 (`op` is ModRM's reg) by `count` (an i8, not yet masked).
@@ -435,7 +536,7 @@ static void shift(Lift *l, unsigned op, const LiftOperand *dst, IrValue count) {
     IrValue c = lift_zext(l, bin(l, IR_AND, count, C(l, IR_I8, bits == 64 ? 63 : 31)), IR_I64);
     IrValue zero = cmp(l, IR_EQ, c, C64(l, 0));
     IrValue r, cf = IR_NONE, of = IR_NONE;
-    int szp = 0;
+    IrValue before = IR_NONE; // a shift's OF: this value and the result differ in sign
     if (op == 2 || op == 3) {
         IrValue info = bin(l, IR_OR, bin(l, IR_OR, c, C64(l, (uint64_t)dst->size << 16)),
                            bin(l, IR_SHL, lift_zext(l, flag(l, X86_SLOT_CF), IR_I64), C64(l, 8)));
@@ -457,7 +558,6 @@ static void shift(Lift *l, unsigned op, const LiftOperand *dst, IrValue count) {
             of = bin(l, IR_XOR, msb(l, r), bit(l, r, bits - 2));
         }
     } else {
-        szp = 1;
         int arith = op == 7, left = op == 4 || op == 6;
         IrValue w = arith ? lift_sext(l, a, IR_I64) : lift_zext(l, a, IR_I64);
         IrValue cm1 = bin(l, IR_SUB, c, C64(l, 1));
@@ -466,23 +566,24 @@ static void shift(Lift *l, unsigned op, const LiftOperand *dst, IrValue count) {
             r = lift_zext(l, r64, t);
             if (bits == 64) cf = bit(l, bin(l, IR_SHR, w, bin(l, IR_SUB, C64(l, 64), c)), 0);
             else cf = bit(l, r64, bits);
-            of = bin(l, IR_XOR, msb(l, r), cf);
+            before = extended(l, lift_zext(l, bin(l, IR_SHL, w, cm1), t)); // CF is its sign
         } else {
             r = lift_zext(l, bin(l, arith ? IR_SAR : IR_SHR, w, c), t);
             cf = bit(l, bin(l, arith ? IR_SAR : IR_SHR, w, cm1), 0);
-            of = arith ? C32(l, 0) : msb(l, a);
+            before = extended(l, arith ? r : a);
         }
     }
     // A masked count of 0 changes no flag.
+    IrValue old[FLAG_VALUES];
+    flags_before(l, old);
     set_flag(l, X86_SLOT_CF, sel(l, zero, flag(l, X86_SLOT_CF), cf));
-    set_flag(l, X86_SLOT_OF, sel(l, zero, flag(l, X86_SLOT_OF), of));
-    if (szp) {
-        IrValue zf = flag(l, X86_SLOT_ZF), sf = flag(l, X86_SLOT_SF), pf = flag(l, X86_SLOT_PF);
+    if (of != IR_NONE) { // a rotation: CF and OF alone
+        flags_only_overflow(l, of);
+    } else {
         flags_szp(l, r);
-        set_flag(l, X86_SLOT_ZF, sel(l, zero, zf, lift_get(l, IR_I32, X86_SLOT_ZF)));
-        set_flag(l, X86_SLOT_SF, sel(l, zero, sf, lift_get(l, IR_I32, X86_SLOT_SF)));
-        set_flag(l, X86_SLOT_PF, sel(l, zero, pf, lift_get(l, IR_I32, X86_SLOT_PF)));
+        flags_overflow(l, before);
     }
+    flags_unless(l, zero, old);
     rmw_write(l, dst, a, r);
 }
 
@@ -546,16 +647,21 @@ static void double_shift(Lift *l, int left, IrValue count) {
     }
     if (bits == 64) r = sel(l, zero, a64, r); // the IR's shifts take the count modulo 64
     r = lift_zext(l, r, t);
-    IrValue of = bin(l, IR_XOR, msb(l, r), msb(l, a));
-    IrValue old_cf = flag(l, X86_SLOT_CF), old_of = flag(l, X86_SLOT_OF), zf = flag(l, X86_SLOT_ZF),
-            sf = flag(l, X86_SLOT_SF), pf = flag(l, X86_SLOT_PF);
+    IrValue old[FLAG_VALUES];
+    flags_before(l, old);
+    set_flag(l, X86_SLOT_CF, sel(l, zero, flag(l, X86_SLOT_CF), cf));
     flags_szp(l, r);
-    set_flag(l, X86_SLOT_CF, sel(l, zero, old_cf, cf));
-    set_flag(l, X86_SLOT_OF, sel(l, zero, old_of, of));
-    set_flag(l, X86_SLOT_ZF, sel(l, zero, zf, lift_get(l, IR_I32, X86_SLOT_ZF)));
-    set_flag(l, X86_SLOT_SF, sel(l, zero, sf, lift_get(l, IR_I32, X86_SLOT_SF)));
-    set_flag(l, X86_SLOT_PF, sel(l, zero, pf, lift_get(l, IR_I32, X86_SLOT_PF)));
+    flags_overflow(l, extended(l, a)); // OF: the sign changed
+    flags_unless(l, zero, old);
     rmw_write(l, &dst, a, r);
+}
+
+// CF and OF as `over` (an i32 0 or 1). SF, ZF, AF and PF are undefined: SF, ZF and PF as a CPU of
+// this family leaves them, from the product's low half.
+static void flags_multiply(Lift *l, IrValue lo, IrValue over) {
+    IrValue r = flags_szp(l, lo);
+    set_flag(l, X86_SLOT_CF, over);
+    flags_overflow(l, bin(l, IR_XOR, r, bin(l, IR_SHL, lift_zext(l, over, IR_I64), C64(l, 63))));
 }
 
 // MUL and IMUL of group 3: rDX:rAX (AX for bytes) = rAX * src.
@@ -582,11 +688,7 @@ static void widening_multiply(Lift *l, int is_signed, IrValue src) {
         lift_write_reg(l, X86_RAX, size, lo);
         lift_write_reg(l, X86_RDX, size, hi);
     }
-    set_flag(l, X86_SLOT_CF, over);
-    set_flag(l, X86_SLOT_OF, over);
-    // SF, ZF, AF and PF are undefined: as a CPU of this family leaves them, from the low half.
-    flags_szp(l, lo);
-    set_flag(l, X86_SLOT_AF, C32(l, 0));
+    flags_multiply(l, lo, over);
 }
 
 // IMUL with a truncated result: dst = a * b.
@@ -602,10 +704,7 @@ static void truncating_multiply(Lift *l, unsigned reg, IrValue a, IrValue b) {
         over = cmp(l, IR_NE, p, lift_sext(l, r, IR_I64));
     }
     lift_write_reg(l, reg, size, r);
-    set_flag(l, X86_SLOT_CF, over);
-    set_flag(l, X86_SLOT_OF, over);
-    flags_szp(l, r);
-    set_flag(l, X86_SLOT_AF, C32(l, 0));
+    flags_multiply(l, r, over);
 }
 
 static void divide(Lift *l, int is_signed, IrValue d) {
@@ -711,7 +810,7 @@ static void string_op(Lift *l, uint8_t op) {
     case 0xa6: { // CMPS
         IrValue a = lift_load(l, t, segment(l, string_reg(l, X86_RSI)), 0);
         IrValue b = lift_load(l, t, string_reg(l, X86_RDI), 0);
-        flags_sub(l, a, b, bin(l, IR_SUB, a, b), IR_NONE);
+        flags_sub(l, a, b, bin(l, IR_SUB, a, b), IR_NONE, IR_NONE);
         string_advance(l, X86_RSI, step);
         string_advance(l, X86_RDI, step);
         break;
@@ -726,7 +825,7 @@ static void string_op(Lift *l, uint8_t op) {
         break;
     default: { // SCAS
         IrValue a = lift_read_reg(l, X86_RAX, size), b = lift_load(l, t, string_reg(l, X86_RDI), 0);
-        flags_sub(l, a, b, bin(l, IR_SUB, a, b), IR_NONE);
+        flags_sub(l, a, b, bin(l, IR_SUB, a, b), IR_NONE, IR_NONE);
         string_advance(l, X86_RDI, step);
         break;
     }
@@ -736,14 +835,15 @@ static void string_op(Lift *l, uint8_t op) {
     lift_write_reg(l, X86_RCX, l->asz, lift_zext(l, left, l->asz == 4 ? IR_I32 : IR_I64));
     IrValue go = cmp(l, IR_NE, left, C64(l, 0));
     if ((op & ~1u) == 0xa6 || (op & ~1u) == 0xae) {
-        IrValue zf = lift_get(l, IR_I32, X86_SLOT_ZF);
+        IrValue zf = flag_zf(l);
         go = bin(l, IR_AND, go, l->rep == 0xf3 ? zf : not1(l, zf));
     }
     flush(l); // the instruction's writes, then where it goes
-    if (l->asz == 8 && ((op & ~1u) == 0xaa || ((op & ~1u) == 0xa4 && !l->d.has_fs && !l->d.has_gs))) {
+    if (l->asz >= 4 && ((op & ~1u) == 0xaa || ((op & ~1u) == 0xa4 && !l->d.has_fs && !l->d.has_gs))) {
         l->b->bulk = (IrBulkRep){
             .kind = (op & ~1u) == 0xaa ? IR_BULK_FILL : IR_BULK_COPY,
             .size = (uint8_t)size,
+            .half = l->asz == 4,
             .df_off = (uint16_t)X86_SLOT_DF,
             .count_off = (uint16_t)gpr(X86_RCX),
             .dst_off = (uint16_t)gpr(X86_RDI),
@@ -799,7 +899,7 @@ const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
     [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
     [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper, [X86_HELPER_SEGMENT] = &segment_helper,
-    [X86_HELPER_BCD] = &bcd_helper,
+    [X86_HELPER_BCD] = &bcd_helper,         [X86_HELPER_X87_VALUE] = &x86_x87_value_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -894,7 +994,7 @@ static void lift_insn(Lift *l) {
         return;
     }
     if (op >= 0x70 && op <= 0x7f) {
-        branch(l, cond(l, op & 15u), l->next + imm(l));
+        branch(l, lift_condition(l, op & 15u), l->next + imm(l));
         return;
     }
     if (op >= 0x91 && op <= 0x97) {
@@ -1025,11 +1125,8 @@ static void lift_insn(Lift *l) {
     }
     case 0x9e: { // SAHF
         IrValue ah = lift_zext(l, lift_read_reg(l, 16, 1), IR_I64);
-        set_flag(l, X86_SLOT_CF, bit(l, ah, 0));
-        set_flag(l, X86_SLOT_PF, bit(l, ah, 2));
-        set_flag(l, X86_SLOT_AF, bit(l, ah, 4));
-        set_flag(l, X86_SLOT_ZF, bit(l, ah, 6));
-        set_flag(l, X86_SLOT_SF, bit(l, ah, 7));
+        IrValue of = bin(l, IR_SHL, lift_zext(l, lift_condition(l, 0), IR_I64), C64(l, 11));
+        lift_set_flags_bits(l, bin(l, IR_OR, ah, of));
         return;
     }
     case 0x9f: // LAHF
@@ -1110,7 +1207,7 @@ static void lift_insn(Lift *l) {
             IrValue left = bin(l, IR_SUB, count, C64(l, 1));
             lift_write_reg(l, X86_RCX, l->asz, lift_zext(l, left, l->asz == 4 ? IR_I32 : IR_I64));
             c = cmp(l, IR_NE, address_size(l, left), C64(l, 0));
-            if (op != 0xe2) c = bin(l, IR_AND, c, op == 0xe1 ? flag(l, X86_SLOT_ZF) : not1(l, flag(l, X86_SLOT_ZF)));
+            if (op != 0xe2) c = bin(l, IR_AND, c, op == 0xe1 ? flag_zf(l) : not1(l, flag_zf(l)));
         }
         branch(l, c, l->next + imm(l));
         return;
@@ -1143,7 +1240,7 @@ static void lift_insn(Lift *l) {
         case 2: rmw_write(l, &dst, a, ir_un(l->b, IR_NOT, a)); break;
         case 3: {
             IrValue zero = C(l, lift_type(size), 0), r = bin(l, IR_SUB, zero, a);
-            flags_sub(l, zero, a, r, IR_NONE);
+            flags_sub(l, zero, a, r, IR_NONE, IR_NONE);
             rmw_write(l, &dst, a, r);
             break;
         }
@@ -1200,16 +1297,16 @@ static void lift_map1(Lift *l) {
         LiftOperand src = lift_rm(l, v);
         IrValue x = lift_read(l, &src);
         unsigned r = lift_modrm_reg(l);
-        lift_write_reg(l, r, v, sel(l, cond(l, op & 15u), x, lift_read_reg(l, r, v)));
+        lift_write_reg(l, r, v, sel(l, lift_condition(l, op & 15u), x, lift_read_reg(l, r, v)));
         return;
     }
     if (op >= 0x80 && op <= 0x8f) {
-        branch(l, cond(l, op & 15u), l->next + imm(l));
+        branch(l, lift_condition(l, op & 15u), l->next + imm(l));
         return;
     }
     if (op >= 0x90 && op <= 0x9f) {
         LiftOperand dst = lift_rm(l, 1);
-        lift_write(l, &dst, lift_zext(l, cond(l, op & 15u), IR_I8));
+        lift_write(l, &dst, lift_zext(l, lift_condition(l, op & 15u), IR_I8));
         return;
     }
     if (op >= 0xc8 && op <= 0xcf) {
@@ -1272,7 +1369,7 @@ static void lift_map1(Lift *l) {
             old = lift_read(l, &dst);
         }
         IrValue eq = cmp(l, IR_EQ, acc, old);
-        flags_sub(l, acc, old, bin(l, IR_SUB, acc, old), IR_NONE);
+        flags_sub(l, acc, old, bin(l, IR_SUB, acc, old), IR_NONE, IR_NONE);
         // Equal: the destination is written, the accumulator not (RAX keeps its upper half);
         // different: the accumulator is loaded, and a register destination is not written (keeps
         // its upper half). The accumulator first: when it is the destination, they are equal.
@@ -1306,12 +1403,8 @@ static void lift_map1(Lift *l) {
         LiftOperand src = lift_rm(l, v);
         IrValue x = lift_read(l, &src);
         lift_write_reg(l, lift_modrm_reg(l), v, ir_un(l->b, IR_POPCNT, x));
-        set_flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, x, C(l, lift_type(v), 0)));
-        set_flag(l, X86_SLOT_CF, C32(l, 0));
-        set_flag(l, X86_SLOT_OF, C32(l, 0));
-        set_flag(l, X86_SLOT_SF, C32(l, 0));
-        set_flag(l, X86_SLOT_AF, C32(l, 0));
-        set_flag(l, X86_SLOT_PF, C32(l, 0));
+        lift_flags_logic(l, C64(l, 1), C32(l, 0)); // every flag clear, but ZF
+        lift_put(l, X86_SLOT_FLAG_Z, lift_zext(l, x, IR_I64));
         return;
     }
     case 0xbc: case 0xbd: {
@@ -1324,7 +1417,7 @@ static void lift_map1(Lift *l) {
             IrValue n = ir_un(l->b, op == 0xbc ? IR_CTZ : IR_CLZ, x);
             lift_write_reg(l, r, v, n);
             set_flag(l, X86_SLOT_CF, z);
-            set_flag(l, X86_SLOT_ZF, cmp(l, IR_EQ, n, C(l, t, 0)));
+            lift_put(l, X86_SLOT_FLAG_Z, lift_zext(l, n, IR_I64));
             return;
         }
         IrValue n = op == 0xbc ? ir_un(l->b, IR_CTZ, x) : bin(l, IR_SUB, C(l, t, 8 * v - 1), ir_un(l->b, IR_CLZ, x));
@@ -1334,7 +1427,7 @@ static void lift_map1(Lift *l) {
         } else {
             lift_write_reg(l, r, v, sel(l, z, lift_read_reg(l, r, v), n));
         }
-        set_flag(l, X86_SLOT_ZF, z);
+        lift_flag_z(l, z);
         return;
     }
     case 0xc0: case 0xc1: { // XADD
@@ -1348,7 +1441,7 @@ static void lift_map1(Lift *l) {
             a = lift_read(l, &dst);
         }
         IrValue sum = bin(l, IR_ADD, a, b);
-        flags_add(l, a, b, sum, IR_NONE);
+        flags_add(l, a, b, sum, IR_NONE, IR_NONE);
         lift_write_reg(l, r, size, a);
         if (!(dst.mem && l->lock)) lift_write(l, &dst, sum);
         return;
@@ -1369,7 +1462,7 @@ static void lift_map1(Lift *l) {
             ir_store(l->b, addr, sel(l, eq, repl, m), lift_stack_segment(l));
             lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lo));
             lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, hi));
-            set_flag(l, X86_SLOT_ZF, eq);
+            lift_flag_z(l, eq);
             return;
         }
         IrValue rax = lift_get(l, IR_I64, gpr(X86_RAX)), rdx = lift_get(l, IR_I64, gpr(X86_RDX));
@@ -1380,7 +1473,7 @@ static void lift_map1(Lift *l) {
         IrValue eq = cmp(l, IR_EQ, old, expected);
         lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lift_zext(l, lift_zext(l, old, IR_I32), IR_I64)));
         lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, bin(l, IR_SHR, old, C64(l, 32))));
-        set_flag(l, X86_SLOT_ZF, eq);
+        lift_flag_z(l, eq);
         return;
     }
     case 0xae:
@@ -1460,13 +1553,14 @@ static int lifted(const IrBlock *b, uint64_t pc) {
 // A superblock goes on after a direct jump or conditional branch that ended the instruction just
 // lifted: at the jump's target, or at a branch's fall-through, with an EXIT_IF to its target in
 // place of the terminator, but for a branch back. 1 when it does (`*cur` is where), 0 when the block ends there. It
-// does not go where it has been (a block has no loops) and keeps to IR_BLOCK_RANGES runs of code.
-static int go_on(Lift *l, uint64_t *cur) {
+// does not go where it has been (a block has no loops) nor where one is cut (`cuts`), and keeps to
+// IR_BLOCK_RANGES runs of code.
+static int go_on(Lift *l, const IrCuts *cuts, uint64_t *cur) {
     IrBlock *b = l->b;
     IrTerm t = b->term;
     uint64_t next = t.kind == IR_TERM_JUMP ? t.pc : t.pc_false;
     if (!l->direct || (t.kind != IR_TERM_JUMP && t.kind != IR_TERM_BRANCH) || b->nranges == IR_BLOCK_RANGES ||
-        lifted(b, next))
+        lifted(b, next) || ir_cut_at(cuts, next))
         return 0;
     // A branch back is a loop's, taken more often than not: the block ends there.
     if (t.kind == IR_TERM_BRANCH && t.pc <= l->pc) return 0;
@@ -1536,6 +1630,7 @@ static void far_transfer(Lift *l, IrValue cs, IrValue offset, IrValue rsp, unsig
     lift_put(l, gpr(X86_RSP), sel(l, compat, bin(l, IR_AND, rsp, low), rsp));
     jump_ind(l, sel(l, compat, bin(l, IR_AND, offset, low), offset), hint);
     l->b->term.no_chain = 1;
+    l->b->term.cond = compat;
 }
 
 // CALL and JMP to selector:offset, `width` bytes of offset: a call pushes CS and the return address.
@@ -1703,7 +1798,7 @@ static void lift_compat_only(Lift *l) {
         lift_write_reg(l, X86_RAX, 1, lift_zext(l, bin(l, IR_SUB, C32(l, 0), flag(l, X86_SLOT_CF)), IR_I8));
         return;
     case 0xce: // INTO
-        ir_exit_if(l->b, not1(l, flag(l, X86_SLOT_OF)), IR_TRAP_NONE, l->next);
+        ir_exit_if(l->b, lift_condition(l, 1), IR_TRAP_NONE, l->next);
         trap(l, IR_TRAP_BREAKPOINT, l->next, 4);
         return;
     case 0x62: { // BOUND r, m&m: #BR at the instruction
@@ -1725,7 +1820,7 @@ static void lift_compat_only(Lift *l) {
         IrValue less = cmp(l, IR_LTU, bin(l, IR_AND, x, three), want);
         IrValue adjusted = bin(l, IR_OR, bin(l, IR_AND, x, C(l, IR_I16, 0xfffc)), want);
         lift_write(l, &dst, sel(l, less, adjusted, x));
-        set_flag(l, X86_SLOT_ZF, less);
+        lift_flag_z(l, less);
         return;
     }
     default:
@@ -1820,7 +1915,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
         jump(l, (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_JCC:
-        branch(l, cond(l, d->opcode & 15u), (uint32_t)(l->next + imm(l)));
+        branch(l, lift_condition(l, d->opcode & 15u), (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_LOOP: {
         IrValue count = lift_read_reg(l, X86_RCX, 4), c;
@@ -1831,7 +1926,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             lift_write_reg(l, X86_RCX, 4, left);
             c = cmp(l, IR_NE, left, C32(l, 0));
             if (d->opcode != 0xe2)
-                c = bin(l, IR_AND, c, d->opcode == 0xe1 ? flag(l, X86_SLOT_ZF) : not1(l, flag(l, X86_SLOT_ZF)));
+                c = bin(l, IR_AND, c, d->opcode == 0xe1 ? flag_zf(l) : not1(l, flag_zf(l)));
         }
         branch(l, c, (uint32_t)(l->next + imm(l)));
         return;
@@ -1870,9 +1965,9 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     }
 }
 
-int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options) {
-    static const X86LiftOptions defaults = {0};
-    if (!options) options = &defaults;
+// One version of a block: `learns` is told what it needs, `assumes` is what it looks at first (NULL: neither).
+static int lift_version(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options,
+                        LiftX87Needs *learns, const LiftX87Needs *assumes) {
     ir_block_reset(b, pc);
     b->compat = options->compat ? 1 : 0;
     Lift l;
@@ -1880,6 +1975,8 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
     l.b = b;
     l.policy = options->policy;
     l.inline_float = options->inline_float != 0;
+    l.inline_x87 = l.inline_float && options->may_retry;
+    l.needs = learns;
     unsigned max = options->max_insns ? options->max_insns : X86_LIFT_MAX_INSNS;
     uint64_t cur = pc, start = pc; // the run of code (IrBlock.ranges) goes on from `start`
     int joined = 0;                // the instruction at cur is where a jump or branch went on
@@ -1906,6 +2003,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         }
         joined = 0;
         ir_begin_insn(b, cur);
+        if (!n && assumes) lift_x87_assume(&l, assumes);
         if (bad) {
             l.pc = cur;
             // The length first, as the CPU: longer than 15 bytes is #GP(0) at the instruction,
@@ -1968,20 +2066,39 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         if (b->oom) break;
         if (l.ended) {
             if (!options->superblock || (options->stop_at_call && b->term.hint == IR_HINT_CALL) ||
-                n + 1 >= max || !go_on(&l, &cur))
+                n + 1 >= max || !go_on(&l, options->cuts, &cur))
                 break;
             joined = 1;
             continue;
         }
-        if (n + 1 >= max) {
+        if (n + 1 >= max || ir_cut_at(options->cuts, cur)) {
             ir_term_jump(b, cur);
             break;
         }
     }
+    lift_x87_learnt(&l);
     b->len = b->ranges[0].len;
     if (b->oom) return -1;
     if (!options->no_optimize) ir_optimize(b);
     return b->oom ? -1 : 0;
+}
+
+int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86LiftOptions *options) {
+    static const X86LiftOptions defaults = {0};
+    if (!options) options = &defaults;
+    if (!options->versions || !options->inline_float || !options->may_retry) return lift_version(b, pc, src, options, NULL, NULL);
+    LiftX87Needs needs = {0};
+    if (lift_version(b, pc, src, options, &needs, NULL)) return -1;
+    if (!needs.known) return 0;
+    IrBlock *full = ir_block_full_room(b);
+    if (!full) return -1;
+    // The version there is becomes the full one, and b has the other's room.
+    IrBlock learnt = *b;
+    *b = *full, *full = learnt;
+    b->full_room = full, full->full_room = NULL;
+    if (lift_version(b, pc, src, options, NULL, &needs)) return -1;
+    b->full = full;
+    return 0;
 }
 
 // ---- Undefined flags -------------------------------------------------------------------------

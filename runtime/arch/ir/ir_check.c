@@ -27,7 +27,7 @@ static int in_scratch(const IrBlock *b, uint64_t offset, uint64_t bytes) {
            offset + bytes <= (uint64_t)b->guest->scratch_offset + b->guest->scratch_size;
 }
 
-int ir_check(const IrBlock *b, char *why, size_t why_size) {
+static int check_one(const IrBlock *b, char *why, size_t why_size) {
     if (b->oom) return fail(why, why_size, 0, "the block ran out of memory");
     if (!b->guest) return fail(why, why_size, 0, "no guest layout");
     if (!b->ninsns) return fail(why, why_size, 0, "no guest instruction");
@@ -190,8 +190,8 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             break;
         case IR_CALL_IF:
             if (!op->imm) bad = "no helper";
-            else if (ta != IR_I32 || (tb != IR_VOID && tb != IR_I64) || (tc != IR_VOID && tc != IR_I64))
-                bad = "an i32 condition and i64 arguments";
+            else if ((ta != IR_I32 && ta != IR_I64) || (tb != IR_VOID && tb != IR_I64) || (tc != IR_VOID && tc != IR_I64))
+                bad = "an i32 or i64 condition and i64 arguments";
             else if (ty != IR_VOID && !is_int(ty)) bad = "an integer result";
             if (op->imm && (((const IrHelper *)(uintptr_t)op->imm)->effects & IR_HELPER_WRITES_STATE)) put = 1;
             break;
@@ -221,10 +221,18 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
         return 0;
     case IR_TERM_JUMP_IND:
         if (t->target >= end || b->ops[t->target].ty != IR_I64) return fail(why, why_size, end, "a jump to an i64");
+        if (t->no_chain && (t->cond >= end || b->ops[t->cond].ty != IR_I32)) return fail(why, why_size, end, "a mode that is an i32");
         return 0;
     case IR_TERM_TRAP:
         if (t->trap == IR_TRAP_NONE || t->trap >= IR_TRAP_COUNT) return fail(why, why_size, end, "a trap kind");
         return 0;
     default: return fail(why, why_size, end, "no terminator");
     }
+}
+
+int ir_check(const IrBlock *b, char *why, size_t why_size) {
+    if (check_one(b, why, why_size)) return -1;
+    if (!b->full) return 0;
+    if (b->full->pc != b->pc || b->full->full) return fail(why, why_size, 0, "the full version is another block's");
+    return check_one(b->full, why, why_size);
 }

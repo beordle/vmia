@@ -28,7 +28,13 @@ void ir_block_init(IrBlock *b, const IrGuest *guest) {
 void ir_block_destroy(IrBlock *b) {
     free(b->ops);
     free(b->insn_pc);
+    if (b->full_room) ir_block_destroy(b->full_room), free(b->full_room);
     memset(b, 0, sizeof *b);
+}
+
+IrBlock *ir_block_full_room(IrBlock *b) {
+    if (!b->full_room && (b->full_room = malloc(sizeof *b->full_room))) ir_block_init(b->full_room, b->guest);
+    return b->full_room;
 }
 
 // An array of `*cap` elements down to `need` of them. A smaller realloc may move it, or fail and
@@ -42,10 +48,13 @@ static void fit(void **p, uint32_t *cap, uint32_t need, size_t size) {
 void ir_block_fit(IrBlock *b) {
     fit((void **)&b->ops, &b->op_cap, b->nops, sizeof *b->ops);
     fit((void **)&b->insn_pc, &b->insn_cap, b->ninsns, sizeof *b->insn_pc);
+    if (b->full) ir_block_fit(b->full);
+    else if (b->full_room) ir_block_destroy(b->full_room), free(b->full_room), b->full_room = NULL;
 }
 
 size_t ir_block_bytes(const IrBlock *b) {
-    return (size_t)b->op_cap * sizeof *b->ops + (size_t)b->insn_cap * sizeof *b->insn_pc;
+    size_t bytes = (size_t)b->op_cap * sizeof *b->ops + (size_t)b->insn_cap * sizeof *b->insn_pc;
+    return b->full_room ? bytes + sizeof *b->full_room + ir_block_bytes(b->full_room) : bytes;
 }
 
 void ir_block_reset(IrBlock *b, uint64_t pc) {
@@ -62,6 +71,7 @@ void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->relocatable = 0;
     b->direct = 0;
     b->link_base = 0;
+    b->full = NULL;
     b->oom = 0;
     memset(&b->term, 0, sizeof b->term);
 }
@@ -127,6 +137,26 @@ static int near_target(const IrBlock *b, uint64_t pc) {
     if (!b->compat) return near_pc(b, pc);
     int64_t d = (int64_t)(uint32_t)pc - (int64_t)(uint32_t)b->pc;
     return d >= INT32_MIN && d <= INT32_MAX;
+}
+
+int64_t ir_find_block(const IrBlock *const *blocks, const uint32_t *order, size_t count, uint64_t pc) {
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (blocks[order[middle]]->pc < pc) low = middle + 1;
+        else high = middle;
+    }
+    return low < count && blocks[order[low]]->pc == pc ? (int64_t)order[low] : -1;
+}
+
+int ir_cut_at(const IrCuts *cuts, uint64_t pc) {
+    size_t low = 0, high = cuts ? cuts->count : 0;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (cuts->pc[middle] < pc) low = middle + 1;
+        else high = middle;
+    }
+    return cuts && low < cuts->count && cuts->pc[low] == pc;
 }
 
 int ir_block_movable(const IrBlock *b) {

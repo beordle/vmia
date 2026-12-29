@@ -82,11 +82,35 @@ int main(void) {
     state.interpreted = WASM_AOT_JIT_STEADY - 1;
     assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH);
     assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    // Still interpreted: asked for again each time the count has doubled, and not in between.
+    unsigned asked = 0, visits = 0;
+    for (uint32_t score = 512; score < (1u << 20); score += 16, ++visits)
+        asked += wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH;
+    assert(asked == 11 && visits > 60000);
 
     // A new mapping at the same PC starts afresh even if only the allocation generation changed.
     uint64_t serial = 1 ^ (UINT64_C(1) << 24);
     for (unsigned i = 0; i < 15; ++i)
         assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_WAIT);
     assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+
+    // Two blocks that take turns, where all four places they may have are of blocks run before: both
+    // are asked for, in as many visits as their counts take. A compiled block gives its place back.
+    static WasmAotHitTable crowded;
+    WasmAotLiveState steady = {.interpreted = WASM_AOT_JIT_STEADY};
+    const uint64_t a = 0x40, b = 0x41; // neighbours: of their five places, a's four hold others' counts
+    for (uint32_t k = 0; k < 5; ++k)
+        crowded.pc[(0x40 ^ 9) + k] = k + 1, crowded.cnt[(0x40 ^ 9) + k] = 600 + k;
+    unsigned asked_a = 0, asked_b = 0;
+    for (unsigned i = 0; i < 80; ++i) {
+        asked_a += wasm_aot_visit(&steady, &crowded, 9, a, 0, 1) != WASM_JIT_WAIT;
+        asked_b += wasm_aot_visit(&steady, &crowded, 9, b, 0, 1) != WASM_JIT_WAIT;
+    }
+    assert(asked_a && asked_b);
+    uint32_t place = wasm_aot_hit(&crowded, 9, a, 0);
+    assert(crowded.pc[place] == wasm_aot_hit_key(9, a));
+    wasm_aot_hit_done(&crowded, 9, a, 0);
+    assert(!crowded.pc[place] && !crowded.cnt[place]);
+    wasm_aot_hit_done(&crowded, 9, 0x123456, 0); // of a block that is not counted: nothing
     return 0;
 }

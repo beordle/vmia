@@ -29,6 +29,7 @@ typedef struct {
     size_t (*fetch)(void *ctx, uint64_t address, unsigned char *out, size_t max);
     unsigned max_insns; // 0: the front end's own
     int stop_at_call;
+    const IrCuts *cuts; // where blocks end; NULL: nowhere in particular
 } CrossLift;
 
 typedef struct CrossGuest {

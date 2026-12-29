@@ -19,7 +19,7 @@ The first public development line. Everything below is new to users of this repo
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
-  times as fast as interpreting it (`runtime/refactor/39-aot.md`, section 10.15). Tried with
+  times as fast as interpreting it (`runtime/refactor/39-aot.md`, section 10.17). Tried with
   command-line programs and one that plays sound.
 - In the browser page, hot code is compiled while it runs, also while the page records what to compile
   for the next visit: the recording used to turn the live compiler off
@@ -27,11 +27,36 @@ The first public development line. Everything below is new to users of this repo
 - In the browser page, programs that draw with desktop OpenGL through the distribution's own Mesa (its
   virgl driver), and Direct3D programs under Wine's Wayland driver, are drawn by the browser's WebGL2
   (`?gpu=webgl2`; `runtime/refactor/41-gpu.md`, section 6).
-- x87 arithmetic, which 32-bit programs do most of theirs with, takes less than half the time on
-  WebAssembly (`runtime/refactor/37-ir.md`, section 11.3).
+- Floating point on WebAssembly is compiled with the code around it: x87 arithmetic, which 32-bit programs
+  do most of theirs with, takes a sixth to a tenth of the time it took, and code compiled while it runs has
+  SSE arithmetic in place too (`runtime/refactor/37-ir.md`, sections 11.3 and 11.7). Code that sets the
+  x87's precision to 53 or 24 bits, as Windows and Direct3D do, takes about a third less to two thirds
+  less again.
+- On WebAssembly, 32-bit code that goes over memory in loops is as fast as 64-bit code: a loop over
+  64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
+  move whole pages at once, wherever source and destination are
+  (`runtime/refactor/61-regions.md`, section 10.7).
+- On WebAssembly, programs leave compiled code far less often: for system calls made one after another,
+  for changes between 64-bit and 32-bit code, and for blocks that took turns and were never compiled
+  (`runtime/refactor/39-aot.md`, section 10.20).
+- On WebAssembly, an access of x86-64 code that runs into a page it may not use reports that page's address
+  (`si_addr`), as Linux does, and not where the access began.
+- Threads of a WebAssembly instance share its one host thread as Linux's scheduler shares a CPU: each works
+  3 ms at a time instead of about 20 µs, one that was waited for runs at once, and one that only waits for
+  another in a loop lets it run first (`runtime/refactor/36-scheduler.md`, section 3).
+- Shared memory on WebAssembly (`MAP_SHARED` files and memfds, the GPU's buffers) is read and written as
+  fast as private memory again (`runtime/refactor/34-wasm.md`, section 4).
+- OpenGL buffers that stay mapped while they are drawn from (`GL_ARB_buffer_storage`) work through the
+  browser's WebGL2 (`runtime/refactor/41-gpu.md`, section 6).
+- Programs that upload many textures through the browser's WebGL2 no longer stop drawing for good: the
+  virtio-gpu device refused the buffer Mesa makes for a fence.
+- Programs that draw through the browser's WebGL2 no longer wait for the GPU process at every change of
+  context (`runtime/refactor/41-gpu.md`, section 6).
+- The browser page starts in a browser without WebGL2 again, and a cross-origin isolated page no longer
+  fetches code made ahead of time that its build cannot use.
 - The browser page gives back the memory of code it has replaced with a newer translation. It kept every
   version before: a Windows game's page took 6.2 GB, and takes 2.8 GB (`runtime/refactor/39-aot.md`,
-  section 10.16).
+  section 10.18).
 - In the browser page's desktop, a window that says it has one size keeps it, where the page used to
   stretch it over the screen and its program then took the pointer to be elsewhere
   (`runtime/refactor/40-display.md`, section 4).
@@ -292,6 +317,23 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, a loop that goes over memory in steady steps looks once at how much of it may be used,
+  and no longer at each address: a colour-keyed blit takes a fifth of the time in Node 22 and about a
+  third in Chromium, a sum of an array less than a third, a histogram of bytes a fourteenth; programs
+  without such loops change little, their code is 5 to 9 % larger. Images of code made ahead of time
+  have to be made again (`runtime/refactor/61-regions.md`, section 10.7).
+- In WebAssembly, a loop is translated as a loop, with its branches and joins inside, and no longer as
+  one function for each piece of straight code: a colour-keyed blit takes half the time or less in
+  Chromium and Node 22; programs that spend their time in calls change little. Images of code made
+  ahead of time have to be made again (`runtime/refactor/61-regions.md`, section 10).
+- In WebAssembly, translated code tells the engine which branches are almost never taken, where the
+  engine takes such hints (Chromium does; Node 22 with `--experimental-wasm-branch-hinting`): in
+  Chromium a byte-by-byte copy takes 26 % less time, recursive calls 15 % less, a sort 8 % less
+  (`runtime/refactor/39-aot.md`, section 10.16).
+- In WebAssembly, translated code no longer works out the CPU's condition flags between blocks that do
+  not read them: a colour-keyed blit takes 17 % less time and a byte-by-byte copy 16 % less (Node 22);
+  other loads change little. Images of code made ahead of time have to be made again
+  (`runtime/refactor/39-aot.md`, section 10.15).
 - `epoll_ctl` on an epoll that watches many descriptors no longer looks at each of them (8 times as
   fast with 400), nor does looking for a process that does not exist look at every one that ever
   ran. `sendmsg`, `recvmsg` and `socketpair` on AF_UNIX sockets take 10 to 15 % less time.
@@ -446,6 +488,10 @@ The first public development line. Everything below is new to users of this repo
   ends with a segmentation fault at random when another of its threads maps or unmaps memory. A selector
   byte that is neither ALLOW nor BLOCK now ends the program with SIGSYS, as on Linux, and `prctl` takes and
   refuses the same ranges and selector addresses as Linux.
+- In WebAssembly, a process that shares memory with another after a fork could read bytes from before a
+  system call wrote them (the status of `wait4`, what `read` returned), or from before its own write
+  through another pointer; a script run by `apk` could die of signal 11 by it
+  (`runtime/refactor/34-wasm.md`, section 4.0).
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
   Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).

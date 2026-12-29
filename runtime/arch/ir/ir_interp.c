@@ -487,7 +487,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
     }
     case IR_CALL_IF: {
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
-        set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, va.lo ? helper->fn(st, vb.lo, vc.lo, 0) : 0));
+        set_value(code, r, k, to_v128(ty == IR_VOID ? IR_I64 : ty, va.lo ? helper->fn(st, vb.lo, vc.lo, va.lo) : 0));
         return 0;
     }
     case IR_EXIT_IF:

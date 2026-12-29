@@ -127,11 +127,18 @@ typedef struct WasmJitDeps {
 
 struct WasmAotGlobalCache;
 
+// Where a process's compiled code of one mode is, whoever made it: the live JIT's blocks
+// (wasm_aot_jumps_install), and those of images made ahead of time as the dispatcher finds them
+// (wasm_aot_jumps_name_ahead). Code of either kind looks its jumps up here (IrWasmContext.jumps) and
+// so goes on in the other without its caller. IrWasmJump.reserved says which kind an entry is
+// (WASM_JUMP_AHEAD) and, of a live one, the generation its module came with (mt_gen).
+enum { WASM_JUMP_AHEAD = INT32_MIN };
 typedef struct WasmAotJumps {
     WasmJitDeps *deps; // only allocated for cross-instance replay
     IrWasmJump *entries;
     uint32_t mask;
     uint32_t count;
+    uint32_t ahead; // of those, images' (WASM_JUMP_AHEAD)
     uint32_t alloc_gen;
     uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
@@ -181,7 +188,7 @@ typedef struct WasmAotLiftOps {
     // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
     // the code as it is while it is read (wasm_aot_reading_begin).
     struct KernelProcess *(*process)(void *ctx);
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
+    int (*lift)(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts); // cuts: NULL, or where blocks end
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
@@ -247,17 +254,18 @@ typedef struct WasmAotGlobalCache {
     WasmAotLiveCode live;
 } WasmAotGlobalCache;
 
+// The blocks of the live JIT among them.
+static inline uint32_t wasm_aot_jumps_live(const WasmAotJumps *j) { return j->count - j->ahead; }
+
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
-    if (!j->entries) return 0;
-    uint32_t s = ir_wasm_jump_slot(pc, j->mask);
-    return j->entries[s].pc == pc ? j->entries[s].function : 0;
+    const IrWasmJump *e = j->entries ? ir_wasm_jump_find(j->entries, j->mask, pc) : NULL;
+    return e ? e->function : 0;
 }
 
 #ifdef __wasm_atomics__
 static inline uint32_t wasm_aot_jumps_lookup_mt(const WasmAotJumps *j, uint64_t pc) {
-    if (!j->mt_entries) return 0;
-    uint32_t s = ir_wasm_jump_slot(pc, j->mt_mask);
-    return j->mt_entries[s].pc == pc ? j->mt_entries[s].function : 0;
+    const IrWasmJump *e = j->mt_entries ? ir_wasm_jump_find(j->mt_entries, j->mt_mask, pc) : NULL;
+    return e ? e->function : 0;
 }
 void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
 #endif
@@ -299,9 +307,32 @@ static inline uint32_t wasm_aot_batch_limit(const WasmAotLiveState *st) {
     return st->compiled_blocks >= WASM_AOT_SUPER_MAX_BLOCKS ? WASM_AOT_BFS_LARGE : WASM_AOT_BFS_MAX;
 }
 
+static inline uint64_t wasm_aot_hit_key(uint64_t serial, uint64_t pc) {
+    return pc ^ (serial * UINT64_C(0x9e3779b97f4a7c15));
+}
+
+// Where the block at `pc` is counted: its place, or the one of its four with the lowest count, which
+// it takes over with that count ("space saving"). So however many blocks want the four, one that is
+// run over and over gets its count: were each to begin at nothing, two that take turns would put one
+// another out for ever, and be interpreted for ever.
+static inline uint32_t wasm_aot_hit(const WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
+    uint64_t key = wasm_aot_hit_key(serial, pc);
+    uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
+    uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
+    uint32_t lowest = base;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint32_t s = (base + k) & mask;
+        if (ht->pc[s] == key) return s;
+        if (ht->cnt[s] < ht->cnt[lowest]) lowest = s;
+    }
+    return lowest;
+}
+
 // Let a tight loop start quickly. Once the process has paid for two full BFS batches,
 // require stronger evidence of reuse until enough interpreted work has accumulated.
 // Test crossings, not equality: a change of weight must never strand a pending fragment.
+// A block that is still interpreted after that is asked for again each time its count has doubled: what
+// it was asked for may not have been made then, or have been let go of since (its mapping changed).
 enum { WASM_JIT_WAIT, WASM_JIT_COMPILE, WASM_JIT_FLUSH };
 static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint64_t serial,
                                  uint64_t pc, uint32_t shift, int ran) {
@@ -311,27 +342,19 @@ static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint
         if (st->compiled_blocks >= WASM_AOT_JIT_INITIAL_BLOCKS && st->interpreted < WASM_AOT_JIT_STEADY)
             weight = st->interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
     }
-    uint64_t key = pc ^ (serial * UINT64_C(0x9e3779b97f4a7c15));
-    uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
-    uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
-    uint32_t victim = base, min_cnt = UINT32_MAX;
-    for (uint32_t k = 0; k < 4u; ++k) {
-        uint32_t s = (base + k) & mask;
-        if (ht->pc[s] == key) {
-            uint32_t old = ht->cnt[s];
-            if (old >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_WAIT;
-            uint32_t score = ht->cnt[s] = old + weight;
-            if (score >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_FLUSH;
-            return old < WASM_AOT_JIT_SCORE && score >= WASM_AOT_JIT_SCORE ? WASM_JIT_COMPILE : WASM_JIT_WAIT;
-        }
-        if (ht->cnt[s] < min_cnt) {
-            min_cnt = ht->cnt[s];
-            victim = s;
-        }
-    }
-    ht->pc[victim] = key;
-    ht->cnt[victim] = weight;
-    return WASM_JIT_WAIT;
+    uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
+    ht->pc[at] = wasm_aot_hit_key(serial, pc);
+    uint32_t old = ht->cnt[at], score = old > UINT32_MAX - weight ? old : old + weight;
+    ht->cnt[at] = score;
+    _Static_assert(!(WASM_AOT_JIT_SCORE & (WASM_AOT_JIT_SCORE - 1)), "a doubling of the count");
+    if (score < WASM_AOT_JIT_SCORE || __builtin_clz(score) == __builtin_clz(old | 1u)) return WASM_JIT_WAIT;
+    return score < WASM_AOT_JIT_FLUSH_SCORE ? WASM_JIT_COMPILE : WASM_JIT_FLUSH;
+}
+
+// The block at `pc` is compiled: its place in the table is for one that is not.
+static inline void wasm_aot_hit_done(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
+    uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
+    if (ht->pc[at] == wasm_aot_hit_key(serial, pc)) ht->pc[at] = 0, ht->cnt[at] = 0;
 }
 
 // Before any jump table: the live code's budget in bytes (0: WASM_AOT_LIVE_BUDGET), and what the
@@ -415,25 +438,44 @@ void wasm_aot_reading_end(WasmAotReading *r);
 // *deps (unless NULL), at once under the lock. 1 when put in (0: no memory).
 int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count, uint32_t base,
                            const WasmJitDeps *deps);
+// The block of an image made ahead of time that has `pc` is `function`, `pc_delta` from where it was
+// made for: put in unless the table has `pc`. Worker 0's; and what a change of the images or of the
+// mappings they are known by takes out again, all of them, before code runs on (aot_function).
+void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta);
+void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
-// The window, page translations and contiguous RW arena depend only on the address space.
+// The window and the page translations depend only on the address space.
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
-// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging, COW split,
-// 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching.
-uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
-                                uint64_t address, uint32_t size);
+// Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging,
+// and what it finds goes into the context's page table. It never moves the
+// guest's memory: a write that needs a chunk made the process's own first is left to the interpreter
+// (0, as a fault), since the code that asks keeps addresses it read before in its locals and globals,
+// which only its end drops.
+uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size);
+
+// The kernel wrote guest memory for code that goes on after it (a system call or a library function
+// made without leaving the module): the context's page addresses may be of memory that has moved. What
+// the code itself keeps across such a call is only of chunks it may write in place, which do not move.
+static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) {
+    ir_wasm_tlb_clear(ctx);
+    memset(ctx->extent, 0, sizeof ctx->extent);
+}
+
+// Before a context prepared earlier is run with again: what the memory did not allow then, it may now
+// (a chunk of the process's own at last does not change the generation).
+static inline void wasm_aot_ctx_enter(IrWasmContext *ctx) { memset(ctx->refused, 0, sizeof ctx->refused); }
 
 // Compiles hot seeds and their path-selected successors. Discovery still requires
 // read-only code and the current guest bytes, independently of the branch history.
 // When `force == 0` and fewer than WASM_AOT_BATCH_MIN_BLOCKS new blocks are found, queues `seed_pc`
 // until WASM_AOT_BATCH_SEEDS accumulate (or `force != 0` on a hot tight loop) to avoid tiny module storms.
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, const WasmAotHitTable *hits, uint64_t serial,
+                               const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
                                uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled);
 
@@ -444,8 +486,8 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 // Returns 1 if a 64-bit Linux x86-64 syscall is strictly non-blocking (never returns KERNEL_PARK,
 // never alters VMA/page tables, never exits) and safe for in-module zero-exit dispatch (id=0x2000).
 // `rootfs_fd` is nonzero when arg0 is known to refer to a synchronous GUEST_FILE_ROOTFS regular file.
-static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg3,
-                                                  int rootfs_fd) {
+static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                                                  uint64_t arg3, int rootfs_fd) {
     switch (nr) {
     case 0:   // read (regular rootfs file only)
     case 1:   // write (regular rootfs file only)
@@ -541,6 +583,8 @@ static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg1, ui
         return 1;
     case 72:  // fcntl (all non-blocking cmds: exclude F_SETLKW=7 and F_OFD_SETLKW=38)
         return arg1 != 7u && arg1 != 38u;
+    case 158: // arch_prctl (ARCH_SET_GS, ARCH_SET_FS: registers of the thread, reloaded after the call)
+        return arg0 == 0x1001u || arg0 == 0x1002u;
     case 202: // futex (FUTEX_WAKE / FUTEX_WAKE_PRIVATE only)
         return (arg1 & 0x7fu) == 1u;
     default:

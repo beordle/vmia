@@ -432,8 +432,8 @@ export class Vmia {
     const ua = globalThis.navigator?.userAgent ?? '';
     const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
     vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
-    if (output.jitAccessTemplate || output.jitEdgeRegisters) {
-      vmia.#exports.vmia_jit_set_codegen(+!!output.jitAccessTemplate, +!!output.jitEdgeRegisters);
+    if (output.jitEdgeRegisters) {
+      vmia.#exports.vmia_jit_set_codegen(+!!output.jitEdgeRegisters);
     }
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);
@@ -2846,7 +2846,12 @@ export class Vmia {
   }
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
-  #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+  #viewed = null;
+  #view() {
+    const {buffer} = this.#memory ?? this.#exports.memory; // another when the memory has grown
+    if (this.#viewed?.buffer !== buffer) this.#viewed = new DataView(buffer);
+    return this.#viewed;
+  }
   memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
   // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
@@ -2900,6 +2905,10 @@ export class Vmia {
     const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {
+      if (msg && msg.type === 'output') { // what vmia's C wrote on that worker
+        (msg.fd === 1 ? this.#output.stdout : this.#output.stderr)?.(msg.bytes);
+        return;
+      }
       if (msg && msg.type === 'aot_ack') {
         const key = msg.batchId !== undefined ? `b:${msg.batchId}` : msg.number;
         const entry = this.#workerAotAcks.get(key);
@@ -4245,7 +4254,7 @@ export class Vmia {
   }
 
   // The import "aot_jit_free": the live JIT let go of a module, or a retired image's went
-  // (39-aot.md sections 10.14 and 10.16). Nothing
+  // (39-aot.md sections 10.14 and 10.18). Nothing
   // calls its slots again; the table no longer holds its functions, so its instance can go.
   #tableRelease(base, functions) {
     if (!base || !functions || base + functions > this.#table.length) return;
@@ -4927,7 +4936,17 @@ export class Vmia {
       // only uses as clocks that move forward (host/wasm/host_sync.c).
       clock_time_get(id, precision, out) {
         if (id > 3) return EINVAL;
-        vmia.#view().setBigUint64(out >>> 0, id === 0 ? realtimeNs() : monotonicNs(), true);
+        // Read several times in every slice of a thread: no BigInt is made for it. A double holds the
+        // monotonic clock to the nanosecond; the realtime clock's milliseconds and the rest are apart.
+        const view = vmia.#view(), now = performance.now();
+        let ms = 0, ns = Math.round(now * 1e6);
+        if (id === 0) {
+          const real = performance.timeOrigin + now;
+          ms = Math.floor(real), ns = Math.round((real - ms) * 1e6);
+        }
+        if (ms) return view.setBigUint64(out >>> 0, BigInt(ms) * 1000000n + BigInt(ns), true), ESUCCESS;
+        view.setUint32(out >>> 0, ns >>> 0, true);
+        view.setUint32((out >>> 0) + 4, Math.floor(ns / 0x100000000), true);
         return ESUCCESS;
       },
       random_get(at, length) {

@@ -16,11 +16,12 @@
 #include "core/linux_errno.h"
 #include "host/nommu/memory_object.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
-// aligned_alloc already commits a whole host chunk. Report that same capacity so
-// growing a mapped memfd within its allocation does not require replacing the object.
+// An object is whole chunks. Report that as its capacity, so that growing a mapped memfd within
+// them does not require replacing the object.
 enum { GRANULE = WASM_OBJECT_ALIGN };
 
 // Every object, in order of its bytes' address: which object a window's chunk is of.
@@ -79,7 +80,7 @@ static void release_locked(WasmObject *object) {
         memmove(&objects[i], &objects[i + 1], (object_count - i - 1) * sizeof(*objects));
         --object_count;
     }
-    free(object->bytes);
+    wasm_object_bytes_free(object->bytes, (size_t)object->capacity);
     free(object->pages);
     free(object);
 }
@@ -127,18 +128,18 @@ int host_memory_create(uint64_t capacity, int64_t *handle) {
     WasmObject *object = calloc(1, sizeof(*object));
     uint64_t words = (capacity / WASM_OBJECT_PAGE + 63) / 64;
     uint64_t *pages = object ? calloc((size_t)words, sizeof(*pages)) : NULL;
-    unsigned char *bytes = pages ? malloc((size_t)capacity) : NULL;
+    unsigned char *bytes = pages ? wasm_object_bytes((size_t)capacity) : NULL;
     if (!bytes) {
         free(pages);
         free(object);
         return -LINUX_ENOSPC;
     }
-    memset(bytes, 0, (size_t)capacity);
+    assert(!((uintptr_t)bytes & (WASM_OBJECT_ALIGN - 1)));
     *object = (WasmObject){.capacity = capacity, .bytes = bytes, .open = 1, .pages = pages};
     kernel_mutex_lock(&objects_lock);
     if (room_locked()) {
         kernel_mutex_unlock(&objects_lock);
-        free(bytes);
+        wasm_object_bytes_free(bytes, (size_t)capacity);
         free(pages);
         free(object);
         return -LINUX_ENOSPC;

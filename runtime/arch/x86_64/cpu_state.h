@@ -7,10 +7,20 @@
 // the one form of the registers at a safe point that signal frames and snapshots use: this file
 // is the only conversion between it and the IR's state.
 //
-// Each arithmetic flag is a slot of its own holding 0 or 1, so that the IR computes and reads
-// them as ordinary values; RFLAGS is put together only where the guest sees it whole (PUSHF,
-// SYSCALL's R11, GuestContext). The x87 and SSE state is FXSAVE's layout, which is also the
-// legacy region of an XSAVE area.
+// The arithmetic flags are kept as what they are flags of, not as six bits: nearly every
+// instruction sets all of them and next to nothing reads them, so what sets them only stores values
+// it has at hand, and what reads one works it out (refactor/37-ir.md, "标志位"). Written by a
+// subtraction r = a - b, each value sign-extended from the operands' size:
+//   ZF: flag_z == 0                         (r)
+//   SF: bit 63 of flag_r                    (r)
+//   PF: the low byte of flag_r has an even number of ones
+//   OF: bit 63 of (flag_a ^ flag_r) & (flag_a ^ flag_b)
+//   AF: bit 4 of flag_a ^ flag_b ^ flag_r
+//   CF: cf, 0 or 1
+// An addition stores b with its sign inverted, which makes OF's rule its own; ZF has a value of its
+// own so that every combination of the six exists (POPF). RFLAGS is put together only where the
+// guest sees it whole (PUSHF, SYSCALL's R11, GuestContext). The x87 and SSE state is FXSAVE's
+// layout, which is also the legacy region of an XSAVE area.
 
 #include "../ir/ir.h"
 #include "../ir/ir_interp.h"
@@ -65,13 +75,22 @@ typedef enum {
     X86_EXIT_TRAP,        // a signal: exit_info[0] the signal, [1] si_code, [2] si_addr, [3] trapno | error << 32
     X86_EXIT_PREEMPT,     // the engine asked the thread to stop between blocks (preempt)
     X86_EXIT_INVALIDATED, // the block was invalidated while it ran (code written)
+    X86_EXIT_RETRY,       // the instruction at rip, which has not run, is for the interpreter (IR_TRAP_RETRY):
+                          // a block lifted without X86LiftOptions.may_retry runs it
 } X86ExitKind;
 
 typedef struct X86CpuState {
     uint64_t gpr[16]; // in the hardware's order: rax rcx rdx rbx rsp rbp rsi rdi r8 .. r15
     uint64_t rip;
-    uint32_t cf, pf, af, zf, sf, of, df; // 0 or 1 each
-    uint32_t reserved;
+    uint64_t flag_z, flag_r, flag_a, flag_b; // the arithmetic flags but CF (above)
+    uint32_t cf, df; // 0 or 1 each
+    // FOP and FDP are of the last non-control x87 instruction (AMD's), not only of the last with an
+    // unmasked exception (Intel's): x87.c. Of env's CPU model, for the IR to read.
+    uint32_t x87_operands;
+    // Not the guest's: how many more blocks of x87 code are to run without assuming anything of the
+    // state (X86LiftOptions.versions), as one that did met what it does not do (x86_cpu_misfit).
+    // After x87_operands, for the IR to look at both at once.
+    uint32_t x87_hold;
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
@@ -98,7 +117,7 @@ typedef struct X86CpuState {
     // machine that made it, which has 8-byte pointers where WebAssembly has 4.
     const X86CpuEnv *env;
 } X86CpuState;
-_Static_assert(offsetof(X86CpuState, compat) == 2100, "the slots are where they are on every host");
+_Static_assert(offsetof(X86CpuState, compat) == 2116, "the slots are where they are on every host");
 _Static_assert(offsetof(X86CpuState, env) > offsetof(X86CpuState, compat), "no slot after a host's pointer");
 
 static inline GuestCpuVendor x86_cpu_vendor(const X86CpuState *s) {
@@ -117,13 +136,14 @@ enum {
 // Offsets of the IR's slots.
 #define X86_SLOT_GPR(r) ((uint32_t)(offsetof(X86CpuState, gpr) + 8u * (unsigned)(r)))
 #define X86_SLOT_RIP ((uint32_t)offsetof(X86CpuState, rip))
+#define X86_SLOT_FLAG_Z ((uint32_t)offsetof(X86CpuState, flag_z))
+#define X86_SLOT_FLAG_R ((uint32_t)offsetof(X86CpuState, flag_r))
+#define X86_SLOT_FLAG_A ((uint32_t)offsetof(X86CpuState, flag_a))
+#define X86_SLOT_FLAG_B ((uint32_t)offsetof(X86CpuState, flag_b))
 #define X86_SLOT_CF ((uint32_t)offsetof(X86CpuState, cf))
-#define X86_SLOT_PF ((uint32_t)offsetof(X86CpuState, pf))
-#define X86_SLOT_AF ((uint32_t)offsetof(X86CpuState, af))
-#define X86_SLOT_ZF ((uint32_t)offsetof(X86CpuState, zf))
-#define X86_SLOT_SF ((uint32_t)offsetof(X86CpuState, sf))
-#define X86_SLOT_OF ((uint32_t)offsetof(X86CpuState, of))
 #define X86_SLOT_DF ((uint32_t)offsetof(X86CpuState, df))
+#define X86_SLOT_X87_OPERANDS ((uint32_t)offsetof(X86CpuState, x87_operands))
+#define X86_SLOT_X87_HOLD ((uint32_t)offsetof(X86CpuState, x87_hold))
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
@@ -142,8 +162,11 @@ enum { X86_SSE_REG_YMMH = 22, X86_SSE_REG_XTMP = 38, X86_SSE_REG_SCRATCH = 39 };
 // of FMA), 32 bytes: the scratch after the second operand's upper half (lift_avx.c).
 #define X86_SLOT_VEX_THIRD ((uint32_t)offsetof(X86CpuState, scratch) + 32u)
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
+#define X86_SLOT_X87_OUTCOME X86_SLOT_SCRATCH // x86_x87_value_helper's
 #define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
 #define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
+#define X86_SLOT_FOP ((uint32_t)(offsetof(X86CpuState, fx) + 6u))
+#define X86_SLOT_FDP ((uint32_t)(offsetof(X86CpuState, fx) + 16u))
 #define X86_SLOT_FIP ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FIP))
 
 // Whether the guest may load `selector` into segment register `index` (X86CpuState.selectors; CS by
@@ -184,6 +207,7 @@ enum {
     X86_HELPER_VENDOR_AMD = 11,  // whether the guest's CPU is AMD's (x86_cpu_vendor), when the code runs
     X86_HELPER_SEGMENT = 12,     // what a selector names (x86_cpu_segment)
     X86_HELPER_BCD = 13,         // DAA, DAS, AAA, AAS, AAM and AAD (bcd.h)
+    X86_HELPER_X87_VALUE = 14, // x87.h, "Values"
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
@@ -234,6 +258,15 @@ int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMe
 // The same for a block that left by `exit` (ir_interp_run's, or ir_interp_abandon's when the
 // direct path faulted on the host).
 int x86_cpu_exit(X86CpuState *s, const IrExit *exit);
+// How often a thread's compiled code met what it assumes not to be so (x86_cpu_misfit).
+typedef struct X86Misfits {
+    uint64_t last; // when, in blocks the thread had run
+    uint32_t held; // for how many blocks of x87 code not to assume, the last time
+} X86Misfits;
+// Compiled code left an instruction to the interpreter (IR_TRAP_RETRY) after the thread's `blocks`th
+// block. That costs as much as assuming saves in some dozens of blocks: where it was so again soon
+// after, blocks go on in their full versions (x87_hold), each time for longer.
+void x86_cpu_misfit(X86CpuState *s, X86Misfits *m, uint64_t blocks);
 
 // An instruction that cannot be fetched whole (IR_TRAP_FETCH) is a page fault at the first byte
 // that cannot be executed, exit_info[2], which x86_cpu_exit reports as though nothing were mapped

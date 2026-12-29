@@ -55,6 +55,13 @@ typedef struct HostGpu {
     // process that stays valid until resource_destroy. The device keeps it coherent with the guest's
     // mappings around transfers (core/host_memory.h).
     int (*resource_create)(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size);
+    // A resource that `context`'s commands `commands` make as their blob `blob`, a buffer whose bytes
+    // the guest writes and reads while the GPU uses it (GL's persistent, coherent mappings). They are
+    // the `size` bytes at `backing`, as resource_create's: what a submission uses of them is what
+    // they hold when it runs, and what the GPU writes is there when it has retired. NULL: the host
+    // has no such buffers, and the guest's driver is told so.
+    int (*blob_create)(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
+                       uint64_t blob, void *backing, uint64_t size);
     void (*resource_destroy)(void *ctx, uint32_t resource);
     // Whether `context`'s commands may name `resource` (a resource is attached when one of the
     // context's files has a handle of it).

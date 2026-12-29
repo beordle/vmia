@@ -809,15 +809,20 @@ static void gpu_context_destroy(void *ctx, uint32_t context) {
     }
 }
 
+static int resource_room(HostGles *g) {
+    if (g->resource_count < g->resource_cap) return 0;
+    size_t next = g->resource_cap ? g->resource_cap * 2 : 16;
+    GlesResource *grown = realloc(g->resources, next * sizeof(*grown));
+    if (!grown) return -LINUX_ENOMEM;
+    g->resources = grown;
+    g->resource_cap = next;
+    return 0;
+}
+
 static int gpu_resource_create(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size) {
     HostGles *g = ctx;
-    if (g->resource_count == g->resource_cap) {
-        size_t next = g->resource_cap ? g->resource_cap * 2 : 16;
-        GlesResource *grown = realloc(g->resources, next * sizeof(*grown));
-        if (!grown) return -LINUX_ENOMEM;
-        g->resources = grown;
-        g->resource_cap = next;
-    }
+    int error = resource_room(g);
+    if (error) return error;
     int in_fb = 0;
     if (g->has_fallback && info && !host_gpu_resource_is_blob(info)) {
         int err = g->fallback.resource_create(g->fallback.ctx, resource, info, backing, size);
@@ -827,6 +832,20 @@ static int gpu_resource_create(void *ctx, uint32_t resource, const HostGpuResour
     g->resources[g->resource_count++] = (GlesResource){
         .id = resource, .backing = backing, .size = size, .in_fallback = in_fb,
     };
+    return 0;
+}
+
+// Only a context of the fallback's makes one: the forwarded commands have none that names a blob.
+static int gpu_blob_create(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
+                           uint64_t blob, void *backing, uint64_t size) {
+    HostGles *g = ctx;
+    GlesContext *c = find_context(g, context);
+    if (!c || c->is_gles) return -LINUX_EINVAL;
+    int error = resource_room(g);
+    if (!error)
+        error = g->fallback.blob_create(g->fallback.ctx, context, resource, commands, commands_size, blob, backing, size);
+    if (error) return error;
+    g->resources[g->resource_count++] = (GlesResource){.id = resource, .backing = backing, .size = size, .in_fallback = 1};
     return 0;
 }
 
@@ -921,6 +940,7 @@ HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback) {
         .context_create = gpu_context_create,
         .context_destroy = gpu_context_destroy,
         .resource_create = gpu_resource_create,
+        .blob_create = fallback && fallback->blob_create ? gpu_blob_create : NULL,
         .resource_destroy = gpu_resource_destroy,
         .context_attach = gpu_context_attach,
         .context_detach = gpu_context_detach,

@@ -5,6 +5,7 @@
 #include "sse.h"
 #include "sse_internal.h"
 #include "cpu_state.h"
+#include "x87.h"
 #include "x87_internal.h"
 
 #include <string.h>
@@ -1079,6 +1080,7 @@ int x86_sse_lane(X86CpuState *s, uint32_t desc, unsigned imm, uint8_t a[16], uin
 // on: every MMX instruction makes physical register 0 the top, and all of them valid.
 static void enter_mmx(unsigned char *fx) {
     unsigned top = fx[3] >> 3 & 7;
+    x86_x87_export(fx);
     if (top) {
         unsigned char st[128];
         memcpy(st, fx + X86_FX_ST, sizeof st);

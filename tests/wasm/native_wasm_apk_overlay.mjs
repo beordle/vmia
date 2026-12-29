@@ -175,6 +175,8 @@ const res = await runSh(script);
 console.log(res.out);
 if (res.err) console.error('STDERR:', res.err);
 
+// apk itself goes on, with status 0, when a package's script or trigger fails.
+if (/^ERROR:/m.test(res.err)) throw new Error('apk reported an error');
 if (res.code !== 0) {
   throw new Error(`Alpine apk overlay test exited with code ${res.code}`);
 }

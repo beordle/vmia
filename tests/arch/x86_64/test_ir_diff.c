@@ -353,6 +353,16 @@ static void random_ext(unsigned char *p) {
     }
 }
 
+// A value programs compute with: a double or a single of moderate size, as an extended value.
+static void everyday_ext(unsigned char *p) {
+    uint16_t sign = rn(2) ? 0x8000 : 0;
+    uint64_t digits = rn(4) ? rnd() : rnd() << rn(63);
+    unsigned kept = rn(3) == 0 ? 24 : 53;
+    if (rn(12) == 0) put80(p, sign, 0);
+    else put80(p, (uint16_t)(sign | (0x3fff - 30 + (rn(3) ? 28 + rn(5) : rn(60)))),
+               (UINT64_C(1) << 63 | digits) & ~((UINT64_C(1) << (64 - kept)) - 1));
+}
+
 // An x87 state in FXSAVE64's layout (around the MXCSR and the XMM registers in `regs`).
 static void random_x87(Regs *regs) {
     unsigned char *fx = regs->fx;
@@ -376,6 +386,33 @@ static void random_x87(Regs *regs) {
         memcpy(fx + 32 + 16 * i + 10, &junk, 6);
     }
     memcpy(fx + 160, regs->xmm, 256);
+    if (rn(4)) { // as programs have it: masked, inexact already, half of the stack in use
+        fcw = (uint16_t)(0x7f | (rn(8) ? rn(2) << 9 : 0x300) | (rn(6) ? 0 : rn(4) << 10));
+        fsw = (uint16_t)((fsw & 0x7f00) | (rn(8) ? 0x20 : 0));
+        unsigned top = fsw >> 11 & 7, used = 1 + rn(6);
+        uint8_t valid = 0;
+        for (unsigned i = 0; i < used; ++i) valid |= (uint8_t)(1u << ((top + i) & 7)), everyday_ext(fx + 32 + 16 * i);
+        memcpy(fx, &fcw, 2);
+        memcpy(fx + 2, &fsw, 2);
+        fx[4] = valid;
+    }
+}
+
+// The registers as compiled code leaves them in the state (x87.h, "Values"): doubles where they are
+// ones, so that a block starts with some.
+static void tag_doubles(unsigned char *fx) {
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned char *p = fx + 32 + 16 * i;
+        uint64_t sig, se;
+        memcpy(&sig, p, 8);
+        memcpy(&se, p + 8, 8);
+        unsigned exp = se & 0x7fff;
+        int zero = !exp && !sig, inside = sig >> 63 && !(sig & 0x7ff) && exp >= X86_X87_DOUBLE_MIN && exp <= X86_X87_DOUBLE_MAX;
+        if (se >> 16 || (!zero && !inside) || rn(8) == 0) continue;
+        uint64_t bits = (se >> 15) << 63 | (zero ? 0 : (uint64_t)(exp - 0x3c00) << 52 | sig << 1 >> 12), tag = X86_X87_TAG_DOUBLE;
+        memcpy(p, &bits, 8);
+        memcpy(p + 8, &tag, 8);
+    }
 }
 
 static int x87_transcendental(const X86Decoded *d, const unsigned char *bytes) {
@@ -1001,6 +1038,15 @@ static void x87_domain(const Insn *in, Regs *regs) {
     }
 }
 
+static void everyday_float(unsigned char *p, unsigned n) {
+    random_float_lane(p, n);
+    if (rn(3) == 0) return;
+    uint64_t v = rnd();
+    uint32_t v4 = (uint32_t)(v >> 63 << 31 | (127 - 4 + rn(9)) << 23 | (v & 0x7fffff & ~((1u << rn(23)) - 1)));
+    v = (v & ~(UINT64_C(0x7ff) << 52) & ~((UINT64_C(1) << rn(52)) - 1)) | (uint64_t)(1023 - 4 + rn(9)) << 52;
+    memcpy(p, n == 4 ? (void *)&v4 : (void *)&v, n);
+}
+
 // What an x87 instruction reads from memory, at addr: a value of its type.
 static void x87_operand(const Insn *in, uint64_t addr) {
     const X86Decoded *d = &in->d;
@@ -1017,13 +1063,13 @@ static void x87_operand(const Insn *in, uint64_t addr) {
     }
     unsigned op = d->opcode & 7;
     switch (op) {
-    case 0: random_float_lane(p, 4); return;
-    case 4: random_float_lane(p, 8); return;
+    case 0: everyday_float(p, 4); return;
+    case 4: everyday_float(p, 8); return;
     case 2: case 6: { uint64_t v = interesting(); memcpy(p, &v, 8); return; }
     default: break;
     }
-    if (op == 1 && reg == 0) random_float_lane(p, 4);
-    else if (op == 5 && reg == 0) random_float_lane(p, 8);
+    if (op == 1 && reg == 0) everyday_float(p, 4);
+    else if (op == 5 && reg == 0) everyday_float(p, 8);
     else if (op == 3 && reg == 5) random_ext(p);
     else if (op == 7 && reg == 4) { // packed decimal
         for (unsigned i = 0; i < 9; ++i) p[i] = (unsigned char)(rn(10) << 4 | rn(10));
@@ -1075,6 +1121,7 @@ typedef struct {
     int signal, code; // 0: no signal
     uint64_t addr;    // the signal's si_addr
     uint64_t rip;
+    int no_empty; // what the x87's empty registers hold is not compared (assumed_runs)
     unsigned char memory[DATA_BYTES];
 } Outcome;
 
@@ -1138,6 +1185,15 @@ static GuestIsaPolicy policy;
 static GuestCpuModel model;
 static X86CpuEnv env;
 
+// The next block is one for what an inline_float block leaves (X86_EXIT_RETRY).
+static int retried;
+
+// Blocks in two versions (X86LiftOptions.versions). The one that assumes leaves the x87's empty registers
+// with contents of its own, so that there is none in a program that shows them: MMX, FXSAVE and its
+// kind, FNSAVE, FLDENV (whose tags make them valid). `assumed_runs`: how often one ran to its end.
+static unsigned assumed_runs, assumed_wrong;
+static int shows_empty(void);
+
 static int lift(IrBlock *b, uint64_t pc) {
     X86LiftSource src = {NULL, fetch};
     static unsigned lifts;
@@ -1147,9 +1203,10 @@ static int lift(IrBlock *b, uint64_t pc) {
     // as the digest of the WebAssembly translator does: engine/aot/ir_wasm.c), which must do the same.
     ++lifts;
     int canonical = (int)((lifts >> 1) & 1);
-    X86LiftOptions options = {.policy = &policy, .max_insns = program_count, .inline_float = (int)(lifts & 1),
+    X86LiftOptions options = {.policy = &policy, .max_insns = pc == CODE ? program_count : 1, .inline_float = (int)(lifts & 1), .may_retry = !retried,
                               .no_optimize = canonical};
     char why[200] = "no canonical order";
+    options.versions = (lifts >> 2 & 3) && !shows_empty();
     if (x86_lift_block(b, pc, &src, &options) || (canonical && ir_canonical_order(b)) ||
         (canonical && (ir_optimize(b), b->oom)) || ir_check(b, why, sizeof why)) {
         fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);
@@ -1196,9 +1253,12 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     s.rip = CODE;
     memcpy(s.fx, start->fx, 512); // as FXRSTOR64 loads it
     x86_x87_normalize(s.fx);
+    tag_doubles(s.fx);
     memcpy(s.fx + X86_FX_MXCSR, &start->mxcsr, 4);
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
     memcpy(s.ymmh, start->ymmh, sizeof s.ymmh);
+    retried = 0;
+    out->no_empty = 0;
     if (lift(b, CODE)) return;
     // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
     // the guard page's end, and the host's faults there end the block (ir_interp_abandon); or
@@ -1207,15 +1267,26 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     // A REP string instruction is a block that runs one iteration and goes back to itself.
     volatile int kind = -1;
     volatile unsigned rounds = 0;
+    IrBlock *volatile running = b;
     if (sigsetjmp(interp_jump, 1) == 0) {
         do {
             // A block ends before a REP string instruction, which is a block of its own that
             // runs one iteration and goes back to itself.
             if (s.rip != b->pc && lift(b, s.rip)) break;
             in_interp = 1;
+            const uint64_t at = s.rip;
+            running = b;
             kind = x86_cpu_run_block(&s, interp, b, &mem);
+            if (b->full && kind == X86_EXIT_RETRY && s.rip == at) { // or its first instruction met a value that does not fit
+                ++assumed_wrong;
+                kind = x86_cpu_run_block(&s, interp, running = b->full, &mem);
+            } else if (b->full) {
+                ++assumed_runs, out->no_empty = 1;
+            }
             in_interp = 0;
-        } while (kind == X86_EXIT_MISS && s.rip >= CODE && s.rip < CODE + program_len && ++rounds < 100000);
+            retried = kind == X86_EXIT_RETRY;
+            if (retried) b->pc = 0; // lifted again
+        } while ((kind == X86_EXIT_MISS || kind == X86_EXIT_RETRY) && s.rip >= CODE && s.rip < CODE + program_len && ++rounds < 100000);
     } else {
         IrExit exit;
         int fault = fault_signal == SIGSEGV && fault_code == SEGV_ACCERR ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
@@ -1224,7 +1295,8 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
             ++check_failures;
         }
         ++abandoned;
-        ir_interp_abandon(interp, b, &s, fault, interp_fault_addr, &exit);
+        if (running == b && b->full) out->no_empty = 1;
+        ir_interp_abandon(interp, running, &s, fault, interp_fault_addr, &exit);
         kind = x86_cpu_exit(&s, &exit);
     }
     memcpy(out->regs.gpr, s.gpr, sizeof s.gpr);
@@ -1232,6 +1304,7 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(&out->regs.mxcsr, s.fx + X86_FX_MXCSR, 4);
     memcpy(out->regs.xmm, s.fx + X86_FX_XMM, sizeof out->regs.xmm);
     memcpy(out->regs.fx, s.fx, 512);
+    x86_x87_export(out->regs.fx);
     memcpy(out->regs.ymmh, s.ymmh, sizeof s.ymmh);
     out->rip = s.rip;
     out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;
@@ -1565,7 +1638,7 @@ static int close80(const unsigned char *a, const unsigned char *b) {
     return d <= m * 0x1p-60L || d < 0x1p-16380L;
 }
 
-static void compare_x87(const Insn *in, const unsigned char *n, const unsigned char *v, char *what, size_t size, size_t *at,
+static void compare_x87(const Insn *in, const unsigned char *n, const unsigned char *v, int no_empty, char *what, size_t size, size_t *at,
                         int *bad) {
 #define XDIFF(...) (*bad = 1, *at += (size_t)snprintf(what + *at, *at < size ? size - *at : 0, __VA_ARGS__))
     int loose = x87_transcendental(&in->d, in->bytes);
@@ -1591,6 +1664,7 @@ static void compare_x87(const Insn *in, const unsigned char *n, const unsigned c
     size_t slot = h->reserved ? 16 : 10;
     for (int i = 0; i < 8; ++i) {
         const unsigned char *x = n + 32 + 16 * i, *y = v + 32 + 16 * i;
+        if (no_empty && !(n[4] >> (((n[3] >> 3) + i) & 7) & 1)) continue;
         if (memcmp(x, y, slot) && !(loose && !memcmp(x + 10, y + 10, slot - 10) && close80(x, y))) {
             uint64_t sx, sy;
             uint16_t ex, ey;
@@ -1603,6 +1677,18 @@ static void compare_x87(const Insn *in, const unsigned char *n, const unsigned c
 
 // The instructions of the program, for what faulted natively.
 static Insn program_insns[5];
+
+static int shows_empty(void) {
+    for (unsigned j = 0; j < program_count; ++j) {
+        const X86Decoded *d = &program_insns[j].d;
+        unsigned form = d->modrm < 0xc0 ? d->modrm >> 3 & 7 : 8;
+        if (d->map == 0 && ((d->opcode == 0xdd && form == 6) || (d->opcode == 0xd9 && form == 4))) return 1; // FNSAVE, FLDENV
+        if ((d->map == 1 && ((d->opcode >= 0x10 && d->opcode < 0x80 && (d->opcode & 0xf0) != 0x40) || d->opcode >= 0xae)) ||
+            d->map > 1)
+            return 1;
+    }
+    return 0;
+}
 
 // The instruction at rip in the program (NULL: none).
 static const Insn *insn_at(uint64_t rip) {
@@ -1654,7 +1740,7 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
         const Insn *at_fault = n->signal ? insn_at(n->rip) : NULL;
         uint32_t mx_ignore = at_fault && (at_fault->spec->vex & V_VEX) && at_fault->d.map == 3 && at_fault->d.opcode == 0x1d ? 0x3f : 0;
         if ((n->regs.mxcsr ^ v->regs.mxcsr) & ~mx_ignore) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
-        compare_x87(in, n->regs.fx, v->regs.fx, what, sizeof what, &at, &bad);
+        compare_x87(in, n->regs.fx, v->regs.fx, v->no_empty, what, sizeof what, &at, &bad);
         // A gather that faults has gathered some of its elements first (and cleared their bits of the
         // mask); the IR's gathers all of them or none (refactor/37-ir.md, "AVX"): its destination
         // and mask do not count then.
@@ -1973,6 +2059,7 @@ int main(void) {
                     specs[k].reg, per_spec_bad[k], per_spec_runs[k]);
     printf("%u instructions (%u kinds) against this CPU, %u faulted natively (%u of the interpreter's on the host), %u differ\n",
            run, SPEC_COUNT, faults, abandoned, mismatches);
+    printf("  blocks that assume: %u ran, %u did not hold\n", assumed_runs, assumed_wrong);
     if (five_levels)
         printf("five levels of page tables (LA57) on this host: %u page faults at addresses canonical in 57 bits but not "
                "48 compared as the interpreter's #GP or #SS\n",

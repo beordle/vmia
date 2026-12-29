@@ -306,8 +306,26 @@ mkdir -p "$out/written"
 # What the parent writes after fork, clone and clone3 is its own (tests/linux/fork_after_write.c;
 # refactor/34-wasm.md, section 4.0.1: the translations it held before the fork go).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/fork_after_write.c" -o "$out/written/fork_after_write"
+# What a system call, or the program through another pointer, writes into memory a fork shares is what
+# is read next (tests/linux/fork_copy_out.c; core/mm/guest_paged.h, GuestPaged.moves).
+"$zig" cc -target x86_64-linux-musl -O2 -static "$repo/tests/linux/fork_copy_out.c" -o "$out/written/fork_copy_out"
+# Loops whose addresses are proved once and not checked round by round (tests/linux/loop_memory.c;
+# refactor/61-regions.md, section 10.7): what they read and write, and what stops them, is Linux's.
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
+    -o "$out/written/loop_memory"
+# REP MOVS and REP STOS, which are done many elements at a time, in 64-bit and 32-bit code
+# (tests/linux/rep_strings.c; refactor/61-regions.md, section 10.7).
+"$zig" cc -target x86_64-linux-musl -O2 -static -fno-PIE -no-pie -Wall -Wextra -Werror "$repo/tests/linux/rep_strings.c" \
+    -o "$out/written/rep_strings"
+# Calls made without leaving compiled code, with signals arriving between them
+# (tests/linux/fast_calls.c; refactor/39-aot.md, section 10.20).
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/fast_calls.c" \
+    -o "$out/written/fast_calls"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Threads in one translation at three places (tests/wasm/aot_threads.c).
+"$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie -Wall -Wextra -Werror -Wno-unused-command-line-argument \
+    "$repo/tests/wasm/aot_threads.c" -o "$out/written/aot_threads"
 # Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
 # (tests/linux/big_reservation.c; refactor/34-wasm.md, section 4.0: no band until a page is used).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/big_reservation.c" -o "$out/written/big_reservation"
@@ -326,6 +344,8 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 image=written pack=$out/written.pack
 bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
 bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+bounded "$script_limit" 'aot_retire.mjs aot_threads' "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$pack" \
+    /aot_threads
 bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then
@@ -397,6 +417,10 @@ written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
 written_native "$out/want-fork-write" "$out/written/fork_after_write"
+written_native "$out/want-fork-copy-out" "$out/written/fork_copy_out"
+written_native "$out/want-loops" "$out/written/loop_memory"
+written_native "$out/want-rep" "$out/written/rep_strings"
+written_native "$out/want-calls" "$out/written/fast_calls"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -413,9 +437,17 @@ written_others() { # the rest, in this $mode
     written_check 'memory not written, copy on write' "$out/want-lazy" /lazy_memory
     written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks
     written_check 'what the parent writes after a fork' "$out/want-fork-write" /fork_after_write
+    written_check 'what the kernel writes after a fork' "$out/want-fork-copy-out" /fork_copy_out
+    written_check 'loops over memory' "$out/want-loops" /loop_memory
+    written_check 'repeated string instructions' "$out/want-rep" /rep_strings
+    written_check 'calls from compiled code' "$out/want-calls" /fast_calls
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others
+# Again with each address a loop does not check checked all the same: a proof that is wrong is a trap.
+if [ -e "$out/want-loops.ran" ]; then
+    check 'loops over memory, each proof checked' 0 "$out/want-loops" /dev/null -- run --debug aot=check-loops written /loop_memory
+fi
 if ls "$out/aot/written."* >/dev/null 2>&1; then
     build_image written "$out/written"
 fi
@@ -442,6 +474,9 @@ mkdir -p "$out/shared"
 # IrInterpLink; refactor/37-ir.md, section 7), with the whole slice chained (aot=off) and as it is
 # by default.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/chain_owner.c" -o "$out/shared/chain_owner"
+# FS and GS bases set by arch_prctl and read in the next instruction, in hot code: the generated
+# code makes the call without leaving (arch/ir/wasm.c, emit_fast_syscall).
+"$zig" cc -target x86_64-linux-musl -O2 -static "$repo/tests/linux/seg_bases.c" -o "$out/shared/seg_bases"
 # RLIMIT_NOFILE kept through fork, vfork and posix_spawn, and set by prlimit on another process, or
 # on a thread of one (tests/linux/nofile_inherit.c; refactor/03-files.md, "描述符表有多大"): the
 # processes of the module are scheduled M:1, with no transfer blocks between them. `alone`: the
@@ -477,6 +512,12 @@ if bounded "$native_limit" 'native chain_owner' "$out/shared/chain_owner" >"$out
     check 'links between blocks, other code at one address' 0 "$out/want" /dev/null -- run shared /chain_owner
 else
     printf '%s\n' 'wasm: links between blocks: does not run natively here, skipped'
+fi
+if bounded "$native_limit" 'native seg_bases' "$out/shared/seg_bases" >"$out/want" 2>&1; then
+    check 'FS and GS bases in hot code' 0 "$out/want" /dev/null -- run shared /seg_bases
+    check 'FS and GS bases (aot=off)' 0 "$out/want" /dev/null -- run --debug aot=off shared /seg_bases
+else
+    printf '%s\n' 'wasm: FS and GS bases: does not run natively here, skipped'
 fi
 
 # A directory made in the record of removed tmpfs nodes and used by its handle, in the in-memory

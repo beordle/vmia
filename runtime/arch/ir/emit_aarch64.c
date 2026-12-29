@@ -3509,12 +3509,13 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             A64Fixup f_skip = a64_cbz_placeholder(b, 1, 9);
             emit_load_val(b, 10, op->b);
             emit_load_val(b, 11, op->c);
+            emit_load_val(b, 12, op->a);
             a64_stp_pre(b, 14, 15, A64_SP, -16);
             emit_pins_spill(&st);
             a64_mov_reg(b, 1, 0, R_STATE);
             a64_mov_reg(b, 1, 1, 10);
             a64_mov_reg(b, 1, 2, 11);
-            a64_mov_imm64(b, 3, 0);
+            a64_mov_reg(b, 1, 3, 12);
             emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_A64);
             a64_blr(b, 16);
             emit_pins_load(&st);

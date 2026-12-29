@@ -116,7 +116,7 @@ static void call_returned(void *cpu, uint64_t value, uint64_t pc) {
 static int lift_with(IrBlock *block, uint64_t pc, const CrossLift *from, int darwin) {
     AArch64LiftSource source = {.ctx = from->ctx, .fetch = from->fetch};
     AArch64LiftOptions options = {.max_insns = from->max_insns, .superblock = 1, .stop_at_call = from->stop_at_call,
-                                  .darwin = darwin};
+                                  .darwin = darwin, .cuts = from->cuts};
     return aarch64_lift_block(block, pc, &source, &options);
 }
 
@@ -197,7 +197,7 @@ static void a32_call_returned(void *cpu, uint64_t value, uint64_t pc) { call_ret
 
 static int a32_lift(IrBlock *block, uint64_t pc, const CrossLift *from) {
     AArch64LiftSource source = {.ctx = from->ctx, .fetch = from->fetch};
-    AArch64LiftOptions options = {.max_insns = from->max_insns};
+    AArch64LiftOptions options = {.max_insns = from->max_insns, .cuts = from->cuts};
     return aarch32_lift_block(block, pc, &source, &options);
 }
 

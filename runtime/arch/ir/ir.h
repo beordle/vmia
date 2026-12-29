@@ -141,6 +141,10 @@ typedef enum {
     IR_TRAP_GENERAL,       // a protection fault of the instruction (x86: #GP of HLT, INT n); info is its error code
     IR_TRAP_FETCH,         // the instruction's bytes cannot be read; info is the address
     IR_TRAP_FLOAT,         // a floating-point exception the guest's FPU holds pending (x86's #MF)
+    IR_TRAP_RETRY,         // no trap: the state is as before the instruction, which this block's translation does not
+                           // do as it now stands (a rare case); another translation of it does
+    IR_TRAP_ASSUMED,       // no trap, before anything the block does: what it assumes (IrBlock.full) does not hold.
+                           // A back end goes on in `full`; to who runs a block without one it is a RETRY
     IR_TRAP_COUNT,
 } IrTrapKind;
 
@@ -210,9 +214,9 @@ typedef struct IrTerm {
     uint8_t kind;     // IrTermKind
     uint8_t hint;     // IrJumpHint
     uint8_t trap;     // IrTrapKind
-    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ)
+    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ): cond says into which
     uint32_t insn;
-    IrValue cond, target;
+    IrValue cond, target; // of a JUMP_IND with no_chain, cond (i32) is IrBlock.compat of where it goes
     uint64_t pc, pc_false, info;
     uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;
@@ -382,6 +386,7 @@ enum {
 typedef struct IrBulkRep {
     uint8_t kind;       // IR_BULK_*
     uint8_t size;       // element size in bytes (1, 2, 4, 8)
+    uint8_t half;       // addresses and count are their slots' low 32 bits, and are written zero-extended
     uint16_t df_off;    // i32 direction flag offset in guest state (0 = forward)
     uint16_t count_off; // i64 iteration count offset in guest state
     uint16_t dst_off;   // i64 destination address offset in guest state
@@ -425,6 +430,10 @@ typedef struct IrBlock {
     // The first of the link slots the block's code uses on a host whose code links blocks through
     // data (arch/ir/ir_jit_fast.h, IrJitLink); whoever has the code made sets it.
     uint32_t link_base;
+    // The same guest instructions from the same pc without what this block assumes of the state, which
+    // it looks at first (IR_TRAP_ASSUMED); NULL: it assumes nothing (refactor/37-ir.md, section 11.8).
+    // It is this block's own, as its arrays are: `full_room` is where, kept from one lift to the next.
+    struct IrBlock *full, *full_room;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -432,6 +441,8 @@ void ir_block_init(IrBlock *b, const IrGuest *guest);
 void ir_block_destroy(IrBlock *b);
 // Empties the block for a new one at `pc`, keeping its memory.
 void ir_block_reset(IrBlock *b, uint64_t pc);
+// The room for b's `full`, for the front end to lift into (b->full stays as it is). NULL without memory.
+IrBlock *ir_block_full_room(IrBlock *b);
 // Gives back the room the block's operations and instructions do not fill (what lifting grew by
 // doubling): for a block that is kept rather than lifted into again.
 void ir_block_fit(IrBlock *b);
@@ -486,8 +497,8 @@ void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, I
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
 IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm);
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z);
-// helper(y, z) when cond (an i32) is not 0, else 0 and no call. It is a CALL of the helper for
-// everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
+// helper(y, z, cond) when cond (an i32 or an i64) is not 0, else 0 and no call: a call that has more
+// to say than y and z describes itself in its condition. It is a CALL of the helper for everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
 IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z);
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info);
 
@@ -502,6 +513,19 @@ static inline int ir_op_exits(const IrOp *op) {
     return op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG ||
            op->op == IR_EXIT_IF || op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE;
 }
+
+// The index of the block at `pc` among `count` blocks, or -1; `order` sorts them by pc.
+int64_t ir_find_block(const IrBlock *const *blocks, const uint32_t *order, size_t count, uint64_t pc);
+
+// Addresses, sorted, of instructions that blocks end before, so that each only ever starts one
+// (ir_region.h makes them); a front end that is given some takes no block across one.
+typedef struct IrCuts {
+    uint64_t *pc;
+    size_t count;
+} IrCuts;
+
+// Whether `cuts` (NULL: none) has `pc`.
+int ir_cut_at(const IrCuts *cuts, uint64_t pc);
 
 // ---- Checks, printing, optimization ------------------------------------------------------------
 

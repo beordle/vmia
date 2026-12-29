@@ -62,6 +62,17 @@ static ChunkSlot *find_slot(uintptr_t addr) {
     return NULL;
 }
 
+void *wasm_object_bytes(size_t size) {
+    void *bytes = aligned_alloc(WASM_OBJECT_ALIGN, size);
+    if (bytes) memset(bytes, 0, size);
+    return bytes;
+}
+
+void wasm_object_bytes_free(void *bytes, size_t size) {
+    (void)size;
+    free(bytes);
+}
+
 static int insert_chunk(uintptr_t addr) {
     size_t i = hash_addr(addr);
     for (size_t step = 0; step < CHUNK_TABLE_CAP; ++step) {

@@ -15,10 +15,17 @@
 // virglrenderer's capability sets, in the order the device lists them.
 static const uint32_t capsets[] = {HOST_GPU_CAPSET_VIRGL, HOST_GPU_CAPSET_VIRGL2};
 
+// A resource whose bytes are the guest's memory: GL's buffer of it.
+typedef struct Blob {
+    struct Blob *next;
+    uint32_t resource, buffer;
+} Blob;
+
 static struct {
     const HostGlContexts *gl;
     // Fences: virglrenderer's are 32 bits, the device's 64; the highest one made, and retired.
     uint64_t made, retired;
+    struct Blob *blobs;
     HostGpu gpu;
     int started;
 } state;
@@ -54,6 +61,13 @@ static int make_current(void *cookie, int scanout, virgl_renderer_gl_context con
     return state.gl->make_current(state.gl->ctx, (uintptr_t)context);
 }
 
+// Its messages end a line or do not, as each was written.
+static void log_message(enum virgl_log_level_flags level, const char *message, void *cookie) {
+    (void)cookie;
+    if (level < VIRGL_LOG_LEVEL_ERROR) return;
+    fprintf(stderr, "vmia: virglrenderer: %.*s\n", (int)strcspn(message, "\n"), message);
+}
+
 static struct virgl_renderer_callbacks callbacks = {
     .version = 1,
     .write_fence = write_fence,
@@ -80,6 +94,10 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
     unsigned char *caps = calloc(1, whole);
     if (!caps) return -ENOMEM;
     virgl_renderer_fill_caps(id, version, caps);
+    // virglrenderer offers these buffers where it knows how the GPU maps its memory; here the bytes
+    // are the guest's own (HostGlContexts.buffer_memory).
+    if (id == HOST_GPU_CAPSET_VIRGL2 && state.gl->buffer_memory)
+        ((union virgl_caps *)caps)->v2.capability_bits |= VIRGL_CAP_ARB_BUFFER_STORAGE;
     memset(out, 0, size);
     memcpy(out, caps, size < whole ? size : whole);
     free(caps);
@@ -125,8 +143,49 @@ static int resource_create(void *ctx, uint32_t resource, const HostGpuResource *
     return 0;
 }
 
+static int blob_create(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
+                       uint64_t blob, void *backing, uint64_t size) {
+    (void)ctx;
+    int error = linux_error(virgl_renderer_submit_cmd((void *)commands, (int)context, (int)(commands_size / 4)));
+    if (error) return error;
+    Blob *made = calloc(1, sizeof(*made));
+    if (!made) return -ENOMEM;
+    struct virgl_renderer_resource_create_blob_args args = {
+        .res_handle = resource, .ctx_id = context, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
+        .blob_flags = VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE, .blob_id = blob, .size = size,
+    };
+    struct virgl_renderer_resource_info info;
+    error = linux_error(virgl_renderer_resource_create_blob(&args));
+    if (error) {
+        free(made);
+        return error;
+    }
+    // Only buffers are made with bytes of the guest's (VIRGL_RESOURCE_FLAG_MAP_PERSISTENT), and
+    // GL's are of the size asked for: the backing is that, in whole pages.
+    error = linux_error(virgl_renderer_resource_get_info((int)resource, &info));
+    if (!error && (!info.tex_id || info.height != 1 || info.width > size)) error = -EINVAL;
+    if (error) {
+        virgl_renderer_resource_unref(resource);
+        free(made);
+        return error;
+    }
+    *made = (Blob){.next = state.blobs, .resource = resource, .buffer = info.tex_id};
+    state.blobs = made;
+    state.gl->buffer_memory(state.gl->ctx, made->buffer, backing, info.width);
+    return 0;
+}
+
 static void resource_destroy(void *ctx, uint32_t resource) {
     (void)ctx;
+    for (Blob **link = &state.blobs; *link; link = &(*link)->next) {
+        Blob *blob = *link;
+        if (blob->resource != resource) continue;
+        // The renderer may hold the buffer longer than the guest does, its bytes it may not.
+        state.gl->buffer_memory(state.gl->ctx, blob->buffer, NULL, 0);
+        *link = blob->next;
+        free(blob);
+        break;
+    }
     struct iovec *vector = NULL;
     int count = 0;
     if (state.gl->show_texture) state.gl->show_texture(state.gl->ctx, 0, resource);
@@ -179,6 +238,7 @@ const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigne
     }
     state.gl = gl;
     state.made = state.retired = 0;
+    virgl_set_log_callback(log_message, NULL, NULL);
     int error = virgl_renderer_init(&state, VIRGL_RENDERER_USE_GLES, &callbacks);
     if (error) {
         snprintf(why, why_size, "virglrenderer found no GLES 3.0 or later (%d)", error);
@@ -193,6 +253,7 @@ const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigne
         .context_destroy = context_destroy,
         .resource_create = resource_create,
         .resource_destroy = resource_destroy,
+        .blob_create = gl->buffer_memory ? blob_create : NULL,
         .context_attach = context_attach,
         .context_detach = context_detach,
         .transfer = transfer,

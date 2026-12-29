@@ -11,7 +11,7 @@ static const GuestRegion *near_region(WasmMuslMemory mem, unsigned slot, uint64_
     const GuestRegion *r = &mm->stack;
     if (src - r->start.value >= r->size) {
         if (!guest_memory_region_near(mm, src, &mem.hints[slot])) return 0;
-        r = &mm->regions[mem.hints[slot]];
+        r = guest_region_at(mm, mem.hints[slot]);
     }
     return r;
 }

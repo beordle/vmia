@@ -492,9 +492,7 @@ onmessage = async ({data}) => {
       ? await compileRuntime({threads: true}).then(m => { isMt = true; return m; }).catch(() => compileRuntime())
       : await compileRuntime();
     const manifest = aot.enabled && !data.load
-      ? (isMt
-          ? fetchJson('rootfs-mt.aot.json').then(m => m || fetchJson('rootfs.aot.json')).catch(() => null)
-          : fetchJson('rootfs.aot.json').catch(() => null))
+      ? fetchJson(isMt ? 'rootfs-mt.aot.json' : 'rootfs.aot.json').catch(() => null) // each build runs its own only
       : null;
     trail(isMt ? 'vmia-mt.wasm compiled' : 'vmia.wasm compiled');
     const output = {
@@ -534,11 +532,12 @@ onmessage = async ({data}) => {
         }
       }
       if (!output.gl) {
-        try {
-          output.gl = new WebGL2Gl();
+        const webgl2 = new WebGL2Gl();
+        if (webgl2.available) {
+          output.gl = webgl2;
           gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
-        } catch {
-          if (data.gpu !== 'auto') throw new Error('WebGL2 unavailable');
+        } else if (data.gpu !== 'auto') {
+          throw new Error('WebGL2 unavailable');
         }
       }
     }

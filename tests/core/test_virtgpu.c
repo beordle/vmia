@@ -69,6 +69,8 @@ static struct {
     unsigned char seen; // the first byte of the backing in the last transfer to the host
     char commands[64];
     uint64_t fence;
+    uint32_t blob_context, blob_commands;
+    uint64_t blob, blob_size;
 } fake;
 
 static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
@@ -133,10 +135,23 @@ static uint64_t retired(void *ctx) {
     return fake.fence;
 }
 
+// A blob of the host's: its bytes are the ones the guest maps.
+static int blob_create(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
+                       uint64_t blob, void *backing, uint64_t size) {
+    (void)ctx;
+    if (blob == 13) return -LINUX_EINVAL; // no such blob
+    fake.blob_context = context, fake.blob = blob, fake.blob_size = size;
+    fake.blob_commands = commands_size >= 4 ? *(const uint32_t *)commands : 0;
+    fake.backing[resource] = backing;
+    ++fake.resources;
+    return 0;
+}
+
 static const HostGpu backend = {
     .capset_info = capset_info, .capset = capset, .context_create = context_create, .context_destroy = context_destroy,
     .resource_create = resource_create, .resource_destroy = resource_destroy, .context_attach = context_attach,
     .context_detach = context_detach, .transfer = transfer, .submit = submit, .retired = retired,
+    .blob_create = blob_create,
 };
 
 // ---- The device --------------------------------------------------------------------------------
@@ -278,6 +293,7 @@ static void test_buffer(int fd) {
                                             .num_bo_handles = 1, .fence_fd = -1};
     CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), 0);
     CHECK(!strcmp(fake.commands, "draw"));
+
     handles[0] = 99;
     CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), -LINUX_ENOENT);
     exec->flags = 2; // a fence fd out: not with version 0.0
@@ -335,6 +351,22 @@ static void test_prime(int fd) {
 }
 
 // VIRTGPU_CONTEXT_INIT with capset and VIRTGPU_RESOURCE_CREATE_BLOB (BLOB_MEM_GUEST).
+static void test_fence_buffer(int fd) {
+    // Mesa's fence without fence descriptors: a buffer made after the commands, waited for. Its
+    // array size is 0; what sizes make a resource is the renderer's to say (Linux checks none).
+    struct drm_virtgpu_resource_create *fence = (void *)(arena + 0x100);
+    *fence = (struct drm_virtgpu_resource_create){.format = 64, .bind = 1u << 17, .width = 8, .height = 1, .depth = 1, .size = 8};
+    CHECK_EQ(ioctl_fd(fd, RESOURCE_CREATE, fence), 0);
+    CHECK(fence->bo_handle != 0);
+    struct drm_virtgpu_3d_wait *made = (void *)(arena + 0x180);
+    *made = (struct drm_virtgpu_3d_wait){.handle = fence->bo_handle};
+    CHECK_EQ(ioctl_fd(fd, WAIT, made), 0);
+    struct drm_gem_close *unref = (void *)(arena + 0x180);
+    *unref = (struct drm_gem_close){.handle = fence->bo_handle};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, unref), 0);
+    CHECK_EQ(fake.backing[fence->res_handle] == NULL, 1);
+}
+
 static void test_context_init_and_blob(void) {
     int fd = open_node();
     CHECK(fd >= 0);
@@ -362,6 +394,57 @@ static void test_context_init_and_blob(void) {
     CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), 0);
     CHECK(blob->bo_handle != 0);
     CHECK(blob->res_handle != 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+}
+
+// VIRTGPU_BLOB_MEM_HOST3D: a resource that commands of the context make, mapped by the guest.
+static void test_host_blob(void) {
+    int fd = open_node();
+    uint64_t *value = (void *)(arena + 0x300);
+    struct drm_virtgpu_getparam *param = (void *)(arena + 0x280);
+    *param = (struct drm_virtgpu_getparam){.param = 4, .value = at(value)}; // VIRTGPU_PARAM_HOST_VISIBLE
+    *value = 7;
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value & 0xffffffffu, 1);
+
+    uint32_t *commands = (void *)(arena + 0x400);
+    commands[0] = 0x1234, commands[1] = 0;
+    struct {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size;
+        uint32_t pad, cmd_size;
+        uint64_t cmd, blob_id;
+    } *blob = (void *)arena, request = {.blob_mem = 2, .blob_flags = 1, .size = 8192, .cmd_size = 8, .cmd = at(commands), .blob_id = 42};
+    *blob = request;
+    int made = fake.resources;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), 0);
+    CHECK_EQ(fake.resources, made + 1);
+    CHECK_EQ(fake.blob, 42);
+    CHECK_EQ(fake.blob_size, 8192);
+    CHECK_EQ(fake.blob_commands, 0x1234);
+    CHECK(fake.blob_context != 0);
+    uint32_t handle = blob->bo_handle;
+    CHECK(fake.backing[blob->res_handle] != NULL);
+
+    struct drm_virtgpu_resource_info *info = (void *)arena;
+    *info = (struct drm_virtgpu_resource_info){.bo_handle = handle};
+    CHECK_EQ(ioctl_fd(fd, RESOURCE_INFO, info), 0);
+    CHECK_EQ(info->size, 8192);
+    CHECK_EQ(info->blob_mem, 2);
+
+    // Commands that are no whole words, too many or not there; a blob the host does not know.
+    *blob = request, blob->cmd_size = 6;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), -LINUX_EINVAL);
+    *blob = request, blob->cmd_size = 8192;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), -LINUX_EINVAL);
+    *blob = request, blob->cmd = 8;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), -LINUX_EFAULT);
+    *blob = request, blob->blob_id = 13;
+    CHECK(ioctl_fd(fd, IOC(3, 0x4a, 48), blob) < 0);
+    // Commands are the host's blobs', not the guest's.
+    *blob = request, blob->blob_mem = 1;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), -LINUX_EINVAL);
+    CHECK_EQ(fake.resources, made + 1);
     CHECK_EQ(guest_fd_close(&table, fd), 0);
 }
 
@@ -442,6 +525,8 @@ int main(void) {
     test_buffer(fd);
     test_prime(fd);
     test_context_init_and_blob();
+    test_host_blob();
+    test_fence_buffer(fd);
     uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
     CHECK(left != 0);
     CHECK_EQ(guest_fd_close(&table, fd), 0);

@@ -62,7 +62,17 @@ static unsigned phys(const X87 *x, unsigned i) { return (x->top + i) & 7; }
 static unsigned char *image_register(const X87 *x, unsigned physical) {
     return x->image + X86_FX_ST + 16 * ((physical - x->image_top) & 7);
 }
-static extFloat80_t get(const X87 *x, unsigned i) { return rd80(image_register(x, phys(x, i))); }
+
+// A register as the state holds it (x87.h, "Values"): its payload and its tag.
+static extFloat80_t register_value(uint64_t payload, uint64_t tag) {
+    if (tag != X86_X87_TAG_DOUBLE) return x87_ext((uint16_t)tag, payload);
+    uint16_t sign = (uint16_t)(payload >> 63 << 15);
+    if (!(payload << 1)) return x87_ext(sign, 0);
+    return x87_ext((uint16_t)(sign | ((payload >> 52 & 0x7ff) + (0x3fff - 0x3ff))), UINT64_C(1) << 63 | payload << 11);
+}
+static extFloat80_t register_at(const unsigned char *p) { return register_value(rd64(p), rd64(p + 8)); }
+
+static extFloat80_t get(const X87 *x, unsigned i) { return register_at(image_register(x, phys(x, i))); }
 static void put(X87 *x, unsigned i, extFloat80_t v) {
     unsigned char *p = image_register(x, phys(x, i));
     wr64(p, v.signif), wr64(p + 8, v.signExp); // and the 6 bytes after them, zero
@@ -109,6 +119,15 @@ void x86_x87_init(unsigned char fx[512]) {
     wr16(fx, 0x37f);
     memset(fx + FX_FSW, 0, 22); // FSW, FTW, FOP, FIP, FDP
     memset(fx + X86_FX_ST, 0, 128);
+}
+
+void x86_x87_export(unsigned char fx[512]) {
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned char *p = fx + X86_FX_ST + 16 * i;
+        if (rd64(p + 8) != X86_X87_TAG_DOUBLE) continue;
+        extFloat80_t v = register_at(p);
+        wr64(p, v.signif), wr64(p + 8, v.signExp);
+    }
 }
 
 void x86_x87_normalize(unsigned char fx[512]) {
@@ -1199,7 +1218,9 @@ static void binary_math(X87 *x, int which) {
         Kind ka = kind(a), kb = kind(b);
         // The logarithm of a negative is invalid before its operands are denormal.
         int invalid = which == 1 && sign_of(a) && ka != K_ZERO;
-        if (!invalid && (is_denormal(ka) || is_denormal(kb)) && raise(x, SW_DE)) return;
+        // That of zero divides by zero whatever it is multiplied by.
+        int divides = which == 1 && ka == K_ZERO;
+        if (!invalid && !divides && (is_denormal(ka) || is_denormal(kb)) && raise(x, SW_DE)) return;
         a = canonical(a), b = canonical(b);
         int sa = sign_of(a), sb = sign_of(b);
         uint_fast8_t rc = rounding(x);
@@ -1304,7 +1325,7 @@ static uint16_t full_tag(const X87 *x) {
     for (unsigned p = 0; p < 8; ++p) {
         unsigned tag = 3;
         if (x->ftw >> p & 1) {
-            extFloat80_t v = rd80(image_register(x, p));
+            extFloat80_t v = register_at(image_register(x, p));
             switch (kind(v)) {
             case K_NORMAL: tag = 0; break;
             case K_ZERO: tag = 1; break;
@@ -1543,6 +1564,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
         if (reg == 0) { // FXSAVE: the state as it is, in the image's layout
             save_control(x, x->out);
             memcpy(x->out + X86_FX_ST, x->image + X86_FX_ST, 128);
+            x86_x87_export(x->out);
             memcpy(x->out + 24, s->fx + 24, 8); // MXCSR
             wr32(x->out + FX_MXCSR_MASK, MXCSR_MASK);
             memcpy(x->out + X86_FX_XMM, s->fx + X86_FX_XMM, 256);
@@ -1782,6 +1804,13 @@ fstp: // FST ST(i) (DD D0+i), FSTP ST(i) and its aliases
     }
 }
 
+// An unmasked overflow or underflow delivers the result with its exponent adjusted by 24576: until
+// softfloat_extF80_wrap is 0 again.
+static void wrap_exponents(uint16_t fcw) {
+    softfloat_extF80_wrap = (uint_fast8_t)((fcw & SW_OE ? 0 : softfloat_extF80_wrapOverflow) |
+                                           (fcw & SW_UE ? 0 : softfloat_extF80_wrapUnderflow));
+}
+
 static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, int commit) {
     X86CpuState *s = state;
     X87 x; // load gives it the registers; the rest is here
@@ -1791,9 +1820,7 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
     x.store = 0, x.ret = 0, x.fx_restore = 0;
     x.value = value;
     uint16_t fcw_before = x.fcw;
-    // An unmasked overflow or underflow delivers the result with its exponent adjusted by 24576.
-    softfloat_extF80_wrap = (uint_fast8_t)((x.fcw & SW_OE ? 0 : softfloat_extF80_wrapOverflow) |
-                                           (x.fcw & SW_UE ? 0 : softfloat_extF80_wrapUnderflow));
+    wrap_exponents(x.fcw);
     run(&x, (unsigned)a, s);
     softfloat_extF80_wrap = 0;
     // FOP and FDP: Intel's change only with an unmasked exception (CPUID FDP_EXCPTN_ONLY; FOP as
@@ -1824,3 +1851,75 @@ static uint64_t store_helper(void *state, uint64_t a, uint64_t b, uint64_t c) { 
 const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1};
 const IrHelper x86_x87_store_helper = {"x87_store", store_helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
                                       X86_HELPER_X87_STORE, 1};
+
+// ---- Values without the state (x87.h) --------------------------------------------------------------
+
+
+static extFloat80_t value_operand(uint64_t payload, unsigned tag, int *denormal) {
+    *denormal = 0;
+    switch (tag) {
+    case X86_X87_TAG_SINGLE: return from_f32((uint32_t)payload, denormal);
+    case X86_X87_TAG_LOADED: case X86_X87_TAG_DOUBLE: return from_f64(payload, denormal);
+    default: return x87_ext((uint16_t)tag, payload);
+    }
+}
+
+static uint64_t value_fn(void *state, uint64_t first, uint64_t second, uint64_t desc) {
+    uint64_t payload = 0;
+    unsigned op = X86_X87_VALUE_OP(desc);
+    int da, db, is_value = 1;
+    extFloat80_t a = value_operand(first, X86_X87_VALUE_TAG_A(desc), &da);
+    extFloat80_t b = value_operand(second, X86_X87_VALUE_TAG_B(desc), &db);
+    unsigned char image[X86_FX_ST + 16], stored[16] = {0}; // ST(0) alone, and valid
+    X87 x;
+    memset(&x, 0, sizeof x);
+    x.fcw = X86_X87_VALUE_FCW(desc);
+    x.image = image, x.ftw = 1, x.out = stored;
+    put(&x, 0, a);
+    wrap_exponents(x.fcw);
+    switch (op) {
+    case X86_X87_ADD: case X86_X87_MUL: case X86_X87_SUB: case X86_X87_SUBR: case X86_X87_DIV: case X86_X87_DIVR: {
+        ArithOp arithmetic = (ArithOp)op;
+        Kind ka = kind(a);
+        if (db && !is_nan(ka) && ka != K_UNSUPPORTED && !by_zero(arithmetic, a, b)) raise(&x, SW_DE);
+        if (!(x.raised & ~(unsigned)x.fcw)) arith(&x, arithmetic, a, b, 0);
+        break;
+    }
+    case X86_X87_COMPARE: case X86_X87_COMPARE_QUIET: {
+        int res = -2;
+        if (db && !is_nan(kind(a)) && kind(a) != K_UNSUPPORTED) raise(&x, SW_DE);
+        compare_checked(&x, a, b, op == X86_X87_COMPARE_QUIET, &res);
+        set_cc(&x, compare_cc(res));
+        payload = compare_flags(res), is_value = 0;
+        break;
+    }
+    case X86_X87_LOAD:
+        prepare_float_load(&x, &b, &db);
+        put(&x, 0, b);
+        break;
+    case X86_X87_LOAD_INTEGER: put(&x, 0, from_i64((int64_t)second)); break;
+    case X86_X87_CONSTANT: put(&x, 0, constant(&x, (unsigned)second)); break;
+    case X86_X87_SQRT: sqrt_or_round(&x, 0); break;
+    case X86_X87_ROUND: sqrt_or_round(&x, 1); break;
+    default: // X86_X87_STORE + StoreCtx's kind
+        store_value(&x, (int)(op - X86_X87_STORE), 0);
+        payload = rd64(stored), is_value = 0;
+        break;
+    }
+    softfloat_extF80_wrap = 0;
+    unsigned tag = 0;
+    if (is_value) {
+        extFloat80_t r = get(&x, 0);
+        unsigned exp = r.signExp & 0x7fff;
+        uint64_t sign = (uint64_t)sign_of(r) << 63;
+        payload = r.signif, tag = r.signExp;
+        if (kind(r) == K_ZERO) payload = sign, tag = X86_X87_TAG_DOUBLE;
+        else if (kind(r) == K_NORMAL && !(r.signif & 0x7ff) && exp >= X86_X87_DOUBLE_MIN && exp <= X86_X87_DOUBLE_MAX)
+            payload = sign | (uint64_t)(exp - 0x3c00) << 52 | (r.signif << 1 >> 12), tag = X86_X87_TAG_DOUBLE;
+    }
+    uint64_t stops = x.raised & ~(unsigned)x.fcw & SW_FLAGS ? X86_X87_OUTCOME_STOPS : 0;
+    wr64((unsigned char *)state + X86_SLOT_X87_OUTCOME, tag | (uint64_t)(x.fsw | x.raised) << X86_X87_OUTCOME_STATUS_SHIFT | stops);
+    return payload;
+}
+
+const IrHelper x86_x87_value_helper = {"x87_value", value_fn, IR_HELPER_WRITES_SCRATCH, X86_HELPER_X87_VALUE, 1};

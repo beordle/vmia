@@ -395,6 +395,7 @@ host/nommu/paged_space.c
 [host-wasm]
 include host/wasm
 host/wasm/memory.c
+host/nommu/chunk_runs.c
 host/wasm/host_net.c
 host/wasm/hostfs.c
 host/common/offline_net.c
@@ -563,6 +564,9 @@ host/darwin/rosetta_cpu.c
 arch/ir/ir.c
 arch/ir/ir_cache.c
 arch/ir/ir_check.c
+arch/ir/ir_flags.c
+arch/ir/ir_loop.c
+arch/ir/ir_region.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
 arch/ir/ir_jit_share.c
@@ -602,6 +606,7 @@ arch/x86_64/lift.c
 arch/x86_64/lift_avx.c
 arch/x86_64/lift_sse.c
 arch/x86_64/lift_x87.c
+arch/x86_64/lift_x87_inline.c
 arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c

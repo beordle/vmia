@@ -106,7 +106,7 @@ for test in $tests; do
         personality=
         if grep -q '^#include "\(personality\|abi\)/darwin/' "$test"; then personality=$out/libdarwin.a; fi
         # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
-        { $cc ${CFLAGS:-} "$object" $personality "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        { $cc ${CFLAGS:-} "$object" $personality "$out/libcore.a" -lpthread -lm -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
         links="$links$! "
         running=$((running + 1))
     else

@@ -965,8 +965,8 @@ static int states_equal(const void *a_ptr, const void *b_ptr, uint64_t step, uin
             return 0;
         }
     }
-    if (a->rip != b->rip || a->cf != b->cf || a->pf != b->pf || a->af != b->af ||
-        a->zf != b->zf || a->sf != b->sf || a->of != b->of || a->df != b->df) {
+    if (a->rip != b->rip || x86_cpu_state_rflags(a) != x86_cpu_state_rflags(b) ||
+        a->rflags_rest != b->rflags_rest) {
         fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: RIP/FLAGS mismatch\n",
                 (unsigned long long)step, (unsigned long long)pc);
         return 0;

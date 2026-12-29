@@ -112,15 +112,33 @@ static void vk_context_destroy(void *ctx, uint32_t context) {
         vk->fallback.context_destroy(vk->fallback.ctx, context);
 }
 
-static int vk_resource_create(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size) {
-    HostVk *vk = ctx;
+static int backing_add(HostVk *vk, uint32_t resource, void *backing, uint64_t size) {
     VkBacking *grown = realloc(vk->backings, (vk->backing_count + 1) * sizeof(*grown));
     if (!grown) return -LINUX_ENOMEM;
     vk->backings = grown;
     vk->backings[vk->backing_count++] = (VkBacking){.id = resource, .backing = backing, .size = size};
+    return 0;
+}
+
+static int vk_resource_create(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size) {
+    HostVk *vk = ctx;
+    int error = backing_add(vk, resource, backing, size);
+    if (error) return error;
     if (vk->has_fallback && vk->fallback.resource_create)
         return vk->fallback.resource_create(vk->fallback.ctx, resource, info, backing, size);
     return 0;
+}
+
+// Only a context of the fallback's makes one: the forwarded commands have none that names a blob.
+static int vk_blob_create(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
+                          uint64_t blob, void *backing, uint64_t size) {
+    HostVk *vk = ctx;
+    if (find_context(vk, context)) return -LINUX_EINVAL;
+    int error = vk->fallback.blob_create(vk->fallback.ctx, context, resource, commands, commands_size, blob, backing, size);
+    if (error) return error;
+    if ((error = backing_add(vk, resource, backing, size)) && vk->fallback.resource_destroy)
+        vk->fallback.resource_destroy(vk->fallback.ctx, resource);
+    return error;
 }
 
 static void vk_resource_destroy(void *ctx, uint32_t resource) {
@@ -472,6 +490,7 @@ HostVk *host_vk_new(const HostVkApi *api, const HostGpu *fallback) {
         .context_create = vk_context_create,
         .context_destroy = vk_context_destroy,
         .resource_create = vk_resource_create,
+        .blob_create = fallback && fallback->blob_create ? vk_blob_create : NULL,
         .resource_destroy = vk_resource_destroy,
         .context_attach = vk_context_attach,
         .context_detach = vk_context_detach,

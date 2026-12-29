@@ -147,6 +147,23 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave45.m"
 #include "wave46.m"
 #include "wave47.m"
+#include "wave48.m"
+#include "wave49.m"
+#include "wave50.m"
+#include "wave51.m"
+#include "wave52.m"
+#include "wave53.m"
+#include "wave54.m"
+#include "wave55.m"
+#include "wave56.m"
+#include "wave57.m"
+#include "wave58.m"
+#include "wave59.m"
+#include "wave60.m"
+#include "wave61.m"
+#include "wave62.m"
+#include "wave63.m"
+#include "wave64.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -2284,49 +2301,18 @@ int main(int argc, char **argv) {
         }
         } // end if (!only_filtered)
 
-        if (!only_wave || only_wave == 5)  run_wave5_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 6)  run_wave6_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 7)  run_wave7_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 8)  run_wave8_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 9)  run_wave9_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 10) run_wave10_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 11) run_wave11_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 12) run_wave12_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 13) run_wave13_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 14) run_wave14_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 15) run_wave15_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 16) run_wave16_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 17) run_wave17_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 18) run_wave18_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 19) run_wave19_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 20) run_wave20_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 21) run_wave21_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 22) run_wave22_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 23) run_wave23_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 24) run_wave24_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 25) run_wave25_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 26) run_wave26_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 27) run_wave27_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 28) run_wave28_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 29) run_wave29_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 30) run_wave30_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 31) run_wave31_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 32) run_wave32_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 33) run_wave33_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 34) run_wave34_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 35) run_wave35_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 36) run_wave36_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 37) run_wave37_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 38) run_wave38_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 39) run_wave39_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 40) run_wave40_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 41) run_wave41_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 42) run_wave42_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 43) run_wave43_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 44) run_wave44_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 45) run_wave45_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 46) run_wave46_tests(dev, queue, lib, out_dir, w_filter);
-        if (!only_wave || only_wave == 47) run_wave47_tests(dev, queue, lib, out_dir, w_filter);
+        #define RUN_WAVE(N) do { if (!only_wave || only_wave == N) run_wave##N##_tests(dev, queue, lib, out_dir, w_filter); } while (0)
+        RUN_WAVE(5);  RUN_WAVE(6);  RUN_WAVE(7);  RUN_WAVE(8);  RUN_WAVE(9);  RUN_WAVE(10);
+        RUN_WAVE(11); RUN_WAVE(12); RUN_WAVE(13); RUN_WAVE(14); RUN_WAVE(15); RUN_WAVE(16);
+        RUN_WAVE(17); RUN_WAVE(18); RUN_WAVE(19); RUN_WAVE(20); RUN_WAVE(21); RUN_WAVE(22);
+        RUN_WAVE(23); RUN_WAVE(24); RUN_WAVE(25); RUN_WAVE(26); RUN_WAVE(27); RUN_WAVE(28);
+        RUN_WAVE(29); RUN_WAVE(30); RUN_WAVE(31); RUN_WAVE(32); RUN_WAVE(33); RUN_WAVE(34);
+        RUN_WAVE(35); RUN_WAVE(36); RUN_WAVE(37); RUN_WAVE(38); RUN_WAVE(39); RUN_WAVE(40);
+        RUN_WAVE(41); RUN_WAVE(42); RUN_WAVE(43); RUN_WAVE(44); RUN_WAVE(45); RUN_WAVE(46);
+        RUN_WAVE(47); RUN_WAVE(48); RUN_WAVE(49); RUN_WAVE(50); RUN_WAVE(51); RUN_WAVE(52);
+        RUN_WAVE(53); RUN_WAVE(54); RUN_WAVE(55); RUN_WAVE(56); RUN_WAVE(57); RUN_WAVE(58);
+        RUN_WAVE(59); RUN_WAVE(60); RUN_WAVE(61); RUN_WAVE(62); RUN_WAVE(63); RUN_WAVE(64);
+        #undef RUN_WAVE
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
     }

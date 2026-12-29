@@ -12,6 +12,41 @@
 
 enum { LIFT_PENDING = 40, LIFT_KNOWN = 96 };
 
+// What a block needs of the x87's registers as it is entered, which lifting it once finds out and a
+// second lift assumes (X86LiftOptions.versions). Bit i is ST(i).
+typedef struct LiftX87Needs {
+    uint8_t known;   // the rest is so: the block has x87 instructions whose registers it can assume
+    uint8_t valid, empty;
+    uint8_t doubles; // of the valid ones, those that must be doubles (X86_X87_TAG_DOUBLE)
+} LiftX87Needs;
+
+// The x87 as the block has it (lift_x87_inline.c). A register's `place` is its number in the stack
+// as the block found it; `turned` pops, less pushes, later, ST(i) is the one at place i + turned.
+typedef struct {
+    uint8_t on;           // the rest is so
+    uint8_t none_pending; // no unmasked exception can be pending
+    uint8_t assumes;      // the block looked at its LiftX87Needs and at the control word: rounding to
+                          // nearest, to 24 or 53 digits, PE masked and set, every register read a double
+    uint8_t learns;       // Lift.needs is being found out: nothing touched the x87 since the block's start
+    uint8_t unfit;        // learns: an instruction that is not worth two versions, or whose result is no double
+    uint8_t moved;        // a push or pop: every register that is not empty has another number for a while
+    unsigned turned;
+    unsigned valid, empty; // the places known to be valid, or empty
+    unsigned changed;      // the places whose tag is not what the block found
+    IrValue fcw, flags, cc, c1, top, ftw; // i32: the control word; the status word's exceptions, SF, ES and B, its
+                                          // condition codes but C1, C1, and TOP as the block found it; the tag word then
+    IrValue status;                   // the last exact path's condition codes
+    IrValue all_operands, fop, fdp;   // X86CpuState.x87_operands, FOP and FDP
+    IrValue valid_bits, exact_control, pc24, pc53; // computed once: IR_NONE until then
+    IrValue least, count;                          // likewise: the exponents results may have (assumes)
+    struct {
+        IrValue payload, tag;
+        uint8_t is_double;
+        uint8_t from;     // the place it was in as the block found it, and 1; 0: the block made it
+        uint8_t is_short; // no more than 24 digits, where the precision is 24
+    } reg[8]; // by place
+} LiftX87;
+
 typedef struct Lift {
     IrBlock *b;
     const GuestIsaPolicy *policy;
@@ -26,6 +61,7 @@ typedef struct Lift {
     uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
     uint8_t inline_float; // X86LiftOptions.inline_float
+    uint8_t inline_x87;   // and may_retry
     uint8_t mmx; // the block's last x87 or MMX instruction was one that entered MMX state (lift_sse.c)
     uint8_t compat; // 32-bit compatibility mode (CS 0x23)
     // What the current instruction writes to the state, put when it ends (the precise-state
@@ -36,6 +72,16 @@ typedef struct Lift {
         IrValue v;
     } pending[LIFT_PENDING], known[LIFT_KNOWN];
     unsigned npending, nknown;
+    // The block's last subtraction whose flags are of p - q (or of p, with q 0), and the values it
+    // left in FLAG_R, FLAG_A, FLAG_B and CF: while those are still the slots', a condition of them
+    // is a comparison of p and q (lift_condition).
+    struct {
+        IrValue p, q, r, a, b, cf;
+        uint8_t set;
+    } compared;
+    LiftX87 x87;
+    uint8_t synced; // lift_sync since the block's start
+    LiftX87Needs *needs; // NULL, or what the full version of a block finds out (lift_x87_learnt)
 } Lift;
 
 // An operand of ModRM's r/m: memory at `addr`, or register `reg` (0..15, or for a byte register
@@ -76,6 +122,13 @@ IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size);
 void lift_write_reg(Lift *l, unsigned reg, unsigned size, IrValue v);
 IrValue lift_load(Lift *l, IrType ty, IrValue addr, unsigned flags);
 void lift_store(Lift *l, IrValue addr, IrValue v);
+// The arithmetic flags (cpu_state.h says how they are kept): condition `cc` as Jcc numbers them, an
+// i32 0 or 1; the six as RFLAGS' bits in an i64; and what sets ZF, SF and PF by r, CF to cf (an i32
+// 0 or 1) and clears OF, with AF left undefined.
+IrValue lift_condition(Lift *l, unsigned cc);
+IrValue lift_flags_bits(Lift *l);
+void lift_flags_logic(Lift *l, IrValue r, IrValue cf);
+void lift_flag_z(Lift *l, IrValue zf); // ZF alone, from an i32 0 or 1
 void lift_set_flags_bits(Lift *l, IrValue packed); // CF, PF, AF, ZF, SF, OF from RFLAGS' bits in an i64
 void lift_unimplemented(Lift *l);
 void lift_illegal(Lift *l);
@@ -108,6 +161,15 @@ void lift_xgetbv(Lift *l);
 int lift_x87(Lift *l);
 // #MF before a waiting instruction, an MMX one among them: an exception the control word does not mask.
 void lift_x87_pending(Lift *l);
+// lift_x87_inline.c, of a block in two versions (X86LiftOptions.versions). At the start of the one that
+// assumes: whether what it assumes holds.
+void lift_x87_assume(Lift *l, const LiftX87Needs *needs);
+// In the full one, before the x87 state is anyone's to change and after the block: what its
+// instructions up to there needed (Lift.needs).
+void lift_x87_learnt(Lift *l);
 int lift_fxsave(Lift *l, unsigned reg);
+// lift_x87_inline.c: x87 instruction D8 + op with `modrm` as IR operations (`condition`: FCMOVcc's);
+// `waits`: after a check for a pending exception. -1: not done, but for that check.
+int lift_x87_inline(Lift *l, unsigned op, unsigned modrm, int waits, IrValue condition);
 
 #endif
