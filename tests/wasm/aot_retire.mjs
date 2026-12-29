@@ -1,4 +1,4 @@
-// aot_retire.mjs VMIA.WASM ROOTFS.PACK: an embedder that translates a region again each time more of
+// aot_retire.mjs VMIA.WASM ROOTFS.PACK [PROGRAM ARGUMENT...]: an embedder that translates a region again each time more of
 // it ran, as the page does (embed/web/worker.mjs), and retires the image before. The modules of the
 // retired images give their slots back (refactor/39-aot.md, section 10.18), the guest prints what it
 // prints without any image, and the number of images made of a region grows with its logarithm.
@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Vmia} from '../../runtime/embed/js/vmia.mjs';
 
+const [program, ...rest] = process.argv.slice(4);
 const wasm = await WebAssembly.compile(readFileSync(process.argv[2]));
 const pack = readFileSync(process.argv[3]);
 // Applets one after another: each runs code of busybox's that none before it ran.
@@ -15,6 +16,8 @@ gzip -c a > a.gz; gunzip -c a.gz | tail -n 2; awk '{s+=$1*$1} END {print s}' a; 
 grep -c 7 a; tr 0-9 a-j < a | uniq | wc; od -An -tx1 a | md5sum; expr 17 '*' 23; printf '%05d %x\\n' 42 255
 base64 a | md5sum; bzip2 -c a | bunzip2 | cmp - a && echo same; diff a a && echo none; echo '2^64 7*6' | tr ' ' '\\n' | bc
 find /etc -name 'p*' | sort | head -n 4; cut -c1 a | sort | uniq -c; tar -cf - a | tar -tf -; done`;
+
+const command = program ? [program, ...rest] : ['/bin/busybox', 'sh', '-c', script];
 
 async function run(translate) {
   let out = '', err = '', instantiated = 0, made = 0, retired = 0, largest = 0;
@@ -26,7 +29,7 @@ async function run(translate) {
   const builder = translate ? await Vmia.load(wasm) : null, regions = new Map();
   if (translate) vm.aotRecord({hot: true});
   const taken = new Map(); // an image's number -> its modules the instance has taken
-  const status = await vm.run(['run', '--debug', 'aot=stats', 'root', '/bin/busybox', 'sh', '-c', script], {
+  const status = await vm.run(['run', '--debug', 'aot=stats', 'root', ...command], {
     onStep() {
       if (!translate) return false;
       for (let request; (request = vm.aotPending(16));) {
@@ -53,15 +56,18 @@ async function run(translate) {
     },
   });
   assert.equal(status, 0, err);
-  const free = Number(err.match(/aot: (\d+) modules of retired images let go of/)?.[1] ?? 0);
-  return {out, made, retired, instantiated, free, largest};
+  const [, free, waiting] = (err.match(/aot: (\d+) modules of retired images let go of, (\d+) waiting/) ?? [0, 0, 0]).map(Number);
+  return {out, made, retired, instantiated, free, waiting, largest};
 }
 
 const plain = await run(false), images = await run(true);
-assert.match(plain.out, /same\nnone\n/);
+assert.match(plain.out, program ? /./ : /same\nnone\n/);
 assert.equal(images.out, plain.out);
 assert.ok(images.retired > 0, 'no image that ran was retired: the check checked nothing');
-assert.equal(images.free, images.retired);
+// The instance ends in a slice, which the last ones may wait for.
+assert.equal(images.free + images.waiting, images.retired);
+assert.ok(images.free > 0);
 assert.ok(images.largest <= 32, `${images.largest} images of one region`);
 console.log(`wasm: ${images.made} images made, ${images.instantiated} modules taken, ` +
-            `all ${images.free} of the retired ones let go of ok`);
+            `${images.free} of the ${images.retired} retired ones let go of ok`);
+process.exit(0); // the workers of a build with several wait for more

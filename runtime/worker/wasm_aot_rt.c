@@ -245,16 +245,6 @@ static int jumps_ensure(WasmAotJumps *j) {
     return 0;
 }
 
-// The cell of `pc`: the one that has it, or the first free one it may be in, or NULL.
-static IrWasmJump *entries_cell(IrWasmJump *entries, uint32_t mask, uint64_t pc) {
-    IrWasmJump *cell = ir_wasm_jump_find(entries, mask, pc);
-    if (cell) return cell;
-    cell = &entries[ir_wasm_jump_slot(pc, mask)];
-    for (unsigned i = 0; i < IR_WASM_JUMP_REACH; ++i, ++cell)
-        if (!cell->function) return cell;
-    return NULL;
-}
-
 // Twice the slots, or as many times as it takes for every entry to have its cell. 0, or -1: it is as
 // it was (no memory, or as large as a table gets).
 static int jumps_grow(WasmAotJumps *j) {
@@ -264,7 +254,7 @@ static int jumps_grow(WasmAotJumps *j) {
         int fits = 1;
         for (uint32_t i = 0; fits && i < ir_wasm_jump_cells(j->mask); ++i) {
             if (!j->entries[i].function) continue;
-            IrWasmJump *cell = entries_cell(grown, mask, j->entries[i].pc);
+            IrWasmJump *cell = ir_wasm_jump_cell(grown, mask, j->entries[i].pc);
             if (cell) *cell = j->entries[i];
             else fits = 0;
         }
@@ -288,8 +278,8 @@ static int jumps_grow(WasmAotJumps *j) {
 static void jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn, uint32_t kind, uint64_t pc_delta) {
     if (jumps_ensure(j) < 0) return;
     if (j->count * 2u >= j->mask) jumps_grow(j);
-    IrWasmJump *cell = entries_cell(j->entries, j->mask, pc);
-    if (!cell && jumps_grow(j) == 0) cell = entries_cell(j->entries, j->mask, pc);
+    IrWasmJump *cell = ir_wasm_jump_cell(j->entries, j->mask, pc);
+    if (!cell && jumps_grow(j) == 0) cell = ir_wasm_jump_cell(j->entries, j->mask, pc);
     if (!cell) {
         // Full there, and as large as it gets: one goes, which is found or compiled again once it is
         // hot again (a new serial for the hotness of its blocks, wasm_aot_visit).
@@ -427,14 +417,21 @@ void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, 
     live_unlock(j->owner);
 }
 
+// No images' entry in `entries`, while helper workers' code may be reading them: who has read an
+// entry's function finds the pc_delta that goes with it, which stays.
+static void entries_forget_ahead(IrWasmJump *entries, uint32_t mask) {
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(mask); ++i) {
+        if (!(entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD)) continue;
+        entries[i].pc = ir_wasm_jump_empty(i);
+        entries[i].function = 0, entries[i].reserved = 0;
+    }
+}
+
 void wasm_aot_jumps_forget_ahead(WasmAotJumps *j) {
     live_lock(j->owner);
-    for (uint32_t i = 0; j->ahead && i < ir_wasm_jump_cells(j->mask); ++i)
-        if (j->entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD) j->entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    if (j->ahead) entries_forget_ahead(j->entries, j->mask);
 #ifdef __wasm_atomics__
-    for (uint32_t i = 0; j->ahead && j->mt_entries && i < ir_wasm_jump_cells(j->mt_mask); ++i)
-        if (j->mt_entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD)
-            j->mt_entries[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    if (j->ahead && j->mt_entries) entries_forget_ahead(j->mt_entries, j->mt_mask);
 #endif
     j->count -= j->ahead;
     j->ahead = 0;

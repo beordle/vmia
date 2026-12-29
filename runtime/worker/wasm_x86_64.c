@@ -145,8 +145,8 @@ enum {
     MAX_WASM_WORKERS = 16, // maximum M:N Web Workers / Node worker_threads
     HELPER_CACHE_BITS = 13,
     HELPER_CACHE_BUDGET = 4 << 20,
-    JUMP_SLOTS_INIT = 1 << 12, // lazy initial jump cache (64 KiB; avoids 2 MiB memset on short fork())
-    JUMP_SLOTS = 1 << 17,      // full jump cache for large multi-DLL processes (2 MiB)
+    AOT_TABLE_SLOTS = 1 << 12,      // of a process's first table of images' blocks (AotTable): a short fork's child fills it
+    AOT_TABLE_SLOTS_MAX = 1 << 18,  // and of its largest
     USER_CS = 0x33,
     USER_SS = 0x2b,
     HOST_PROCESS = 1, // the one host process, as the process table knows it
@@ -232,15 +232,11 @@ enum { MAP_HINT_SLOTS = 256 }; // WasmProcess.aot_map_hint
 // (IrWasmContext.other_jumps); the dispatcher looks in the tables of the mode the thread is in
 // (thread_mode).
 typedef struct WasmCode {
-    IrWasmJump *jumps; // of the images made ahead of time (aot_function)
-    IrWasmJump *retired_jumps;
-    uint64_t *jump_deltas;
-    uint64_t *retired_jump_deltas;
-    uint32_t jump_slots;
-    uint32_t jump_filled;
-    uint32_t jumps_alloc_gen;
-    _Atomic uint32_t jumps_seq;
-    uint32_t jumps_gen, jumps_retire_gen, jumps_images;
+    // Of the images made ahead of time (aot_function), as they were when aot.generation was table_gen:
+    // read by any worker without a lock, changed under aot_mt_lock.
+    struct AotTable *_Atomic table;
+    _Atomic uint32_t table_gen;
+    uint32_t table_retire_gen, table_images;
     WasmAotJumps live_jumps; // of the live JIT
     WasmAotLiveState live_aot;
 } WasmCode;
@@ -465,11 +461,22 @@ typedef struct AotMapping {
 // that one again: a block takes the translator some 30 us, and the interpreter 100 ns or so a run.
 enum { AOT_REBUILD_HEAT = 256 };
 
-// The slots of one module that no jump table will name again.
-typedef struct AotSlots {
-    struct AotSlots *next;
+// What a slice that runs now may still use and no later one will: the slots of a module that no jump
+// table will name again, or (functions == 0) the table that begins with it. malloc's.
+typedef struct AotLeaving {
+    struct AotLeaving *next;
     uint32_t base, functions;
-} AotSlots;
+} AotLeaving;
+
+// Where a process's blocks of one mode are that the images have (IrWasmJump), for the workers' threads
+// and for the blocks themselves (IrWasmContext.jumps). An entry is put in a free cell and never changed
+// (ir_wasm_jump_publish); a table that is full, or that names what is gone, is replaced.
+typedef struct AotTable {
+    AotLeaving leaving;
+    uint32_t mask, count;
+    IrWasmJump cells[]; // ir_wasm_jump_cells(mask)
+} AotTable;
+_Static_assert(offsetof(AotTable, cells) % 8 == 0, "blocks load the cells' addresses whole");
 
 enum { MODULE_NONE = 0, MODULE_WANT, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
 
@@ -537,13 +544,12 @@ static struct {
     uint32_t module_count; // of every image
     _Atomic uint32_t generation;   // bumped when an image comes or goes: mappings look again
     uint32_t retire_gen;   // bumped only on retire: forces jump-cache clear across processes
-    // The slots of retired images' modules on their way back to the embedder (aot_slots_retire):
-    // `leaving` goes once every worker that was in a slice when it was put there has left that
-    // slice (its number in `since`), `next` after it.
-    AotSlots *leaving, *next;
+    // What was replaced or retired (aot_leave): `leaving` goes once every worker that was in a slice
+    // when it was put there has left that slice (its number in `since`), `next` after it.
+    AotLeaving *leaving, *next;
     uint32_t since[MAX_WASM_WORKERS];
     _Atomic uint32_t slice[MAX_WASM_WORKERS]; // odd while the worker runs a slice (run_slice)
-    _Atomic int slots_wait;                   // `leaving` is not empty
+    _Atomic int leaving_waits;                // `leaving` is not empty
     uint64_t slots_freed;                     // modules whose slots went back
     // Digests of files mapped as code, by their bytes (an image's files stay where they are).
     struct {
@@ -777,23 +783,23 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
     return id;
 }
 
-// ---- Slots of the blocks' table that go back to the embedder (refactor/39-aot.md, 10.18) ------------
+// ---- What goes when the slices that run now are over (refactor/39-aot.md, 10.18) -------------------
 //
 // Code finds a block of an image only through its process's jump table, and a slice looks at
 // aot.generation (aot_function) before it runs any: one that begins after an image was retired
-// has forgotten the table that named it. So a retired image's slots are nobody's once the slices
-// that ran when it was retired are over. Under M:1 none runs while the embedder calls: at once.
+// has forgotten the table that named it. So a retired image's slots of the blocks' table are nobody's
+// once the slices that ran when it was retired are over: they go back to the embedder. Under M:1 none
+// runs while the embedder calls: at once. A process's jump table that was replaced goes the same way.
 
 // Takes back what may go now. Under aot_mt_lock, on worker 0, whose table is the embedder's.
-static void aot_slots_collect(void) {
+static void aot_leaving_collect(void) {
     while (aot.leaving) {
         for (int w = 0; w < MAX_WASM_WORKERS; ++w)
             if ((aot.since[w] & 1u) && atomic_load_explicit(&aot.slice[w], memory_order_seq_cst) == aot.since[w])
                 return;
-        for (AotSlots *s = aot.leaving, *after; s; s = after) {
+        for (AotLeaving *s = aot.leaving, *after; s; s = after) {
             after = s->next;
-            wasm_aot_jit_free_import(s->base, s->functions);
-            ++aot.slots_freed;
+            if (s->functions) wasm_aot_jit_free_import(s->base, s->functions), ++aot.slots_freed;
             free(s);
         }
         aot.leaving = aot.next;
@@ -802,25 +808,30 @@ static void aot_slots_collect(void) {
         for (int w = 0; w < MAX_WASM_WORKERS; ++w)
             aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
     }
-    atomic_store_explicit(&aot.slots_wait, 0, memory_order_relaxed);
+    atomic_store_explicit(&aot.leaving_waits, 0, memory_order_relaxed);
+}
+
+// `s` is nothing's that begins from now on. Under aot_mt_lock.
+static void aot_leave(AotLeaving *s) {
+    if (aot.leaving) {
+        s->next = aot.next, aot.next = s;
+        return;
+    }
+    s->next = NULL, aot.leaving = s;
+    atomic_store_explicit(&aot.leaving_waits, 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    for (int w = 0; w < MAX_WASM_WORKERS; ++w)
+        aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
 }
 
 // Module `local` of `im`, which is retired: its slots are given back. Under aot_mt_lock, after
 // aot.generation has changed. Without memory they stay as they are, unused.
 static void aot_slots_retire(AotImage *im, uint32_t local) {
-    AotSlots *s = im->modules[local].state == MODULE_READY ? malloc(sizeof(*s)) : NULL;
+    AotLeaving *s = im->modules[local].state == MODULE_READY ? malloc(sizeof(*s)) : NULL;
     if (!s) return;
-    *s = (AotSlots){.base = im->modules[local].base, .functions = im->modules[local].functions};
+    *s = (AotLeaving){.base = im->modules[local].base, .functions = im->modules[local].functions};
     im->modules[local].state = MODULE_FAILED;
-    if (aot.leaving) {
-        s->next = aot.next, aot.next = s;
-        return;
-    }
-    aot.leaving = s;
-    atomic_store_explicit(&aot.slots_wait, 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_seq_cst);
-    for (int w = 0; w < MAX_WASM_WORKERS; ++w)
-        aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
+    aot_leave(s);
 }
 
 // The embedder replaced image `number` (with one that has all of it and more): nothing more is
@@ -842,7 +853,7 @@ WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
     ++aot.retire_gen;
     ++aot.generation;
     for (uint32_t m = 0; m < im->module_count; ++m) aot_slots_retire(im, m);
-    aot_slots_collect();
+    aot_leaving_collect();
     aot_mt_unlock();
 }
 
@@ -876,7 +887,7 @@ static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, in
         ++aot.loaded;
         if (im->retired) { // while it was being compiled: no block of it was ever looked up
             aot_slots_retire(im, local);
-            aot_slots_collect();
+            aot_leaving_collect();
             return;
         }
         if (async_ready && im != &aot.images[0]) {
@@ -1529,17 +1540,59 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
     aot_mt_unlock();
 }
 
-// No entry of an image in the tables, one step for aot_function's reading without the lock.
+// Without memory NULL.
+static AotTable *aot_table_new(uint32_t slots) {
+    const uint32_t cells = ir_wasm_jump_cells(slots - 1);
+    AotTable *made = malloc(sizeof(*made) + cells * sizeof(made->cells[0]));
+    if (!made) return NULL;
+    made->leaving = (AotLeaving){0};
+    made->mask = slots - 1, made->count = 0;
+    for (uint32_t i = 0; i < cells; ++i) made->cells[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    return made;
+}
+
+// `table` (NULL: none) is the one that is read from now on. Under aot_mt_lock.
+static void aot_table_replace(WasmCode *code, AotTable *table) {
+    AotTable *old = atomic_exchange_explicit(&code->table, table, memory_order_acq_rel);
+    if (old) aot_leave(&old->leaving);
+}
+
+// Enters the block of `jump`, which the table does not have. Under aot_mt_lock. Not entered, it is
+// looked for each time: without memory, or where the largest table is full.
+static void aot_table_put(WasmCode *code, IrWasmJump jump) {
+    AotTable *table = atomic_load_explicit(&code->table, memory_order_relaxed);
+    if (!table) {
+        if (!(table = aot_table_new(AOT_TABLE_SLOTS))) return;
+        aot_table_replace(code, table);
+    }
+    IrWasmJump *cell = 2 * table->count < table->mask ? ir_wasm_jump_cell(table->cells, table->mask, jump.pc) : NULL;
+    for (uint32_t slots = 2 * (table->mask + 1); !cell && slots <= AOT_TABLE_SLOTS_MAX; slots *= 2) {
+        AotTable *grown = aot_table_new(slots);
+        if (!grown) break;
+        int fits = 1;
+        for (uint32_t i = 0; fits && i < ir_wasm_jump_cells(table->mask); ++i) {
+            if (!table->cells[i].function) continue;
+            IrWasmJump *to = ir_wasm_jump_cell(grown->cells, grown->mask, table->cells[i].pc);
+            if (to) *to = table->cells[i], ++grown->count;
+            else fits = 0;
+        }
+        cell = fits ? ir_wasm_jump_cell(grown->cells, grown->mask, jump.pc) : NULL;
+        if (!cell) {
+            free(grown);
+            continue;
+        }
+        table = grown;
+        aot_table_replace(code, table);
+    }
+    if (!cell) cell = ir_wasm_jump_cell(table->cells, table->mask, jump.pc); // the largest, more than half full
+    if (!cell || !jump.pc) return;
+    ir_wasm_jump_publish(cell, jump);
+    ++table->count;
+}
+
+// The tables name no block of an image: what changed is not theirs. Under aot_mt_lock.
 static void code_forget_jumps(WasmCode *code) {
-#ifdef __wasm_atomics__
-    atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
-    for (uint32_t i = 0; code->jumps && i < ir_wasm_jump_cells(code->jump_slots - 1); ++i)
-        code->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
-    code->jump_filled = 0;
-#ifdef __wasm_atomics__
-    atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
+    aot_table_replace(code, NULL);
     wasm_aot_jumps_forget_ahead(&code->live_jumps);
 }
 
@@ -1587,7 +1640,7 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     self->aot_map_count = kept;
     if (ro_hit) ++self->ro_gen;
     for (int mode = 0; mode < CODE_MODES; ++mode)
-        if (self->code[mode].jumps) code_forget_jumps(&self->code[mode]);
+        if (atomic_load_explicit(&self->code[mode].table, memory_order_relaxed)) code_forget_jumps(&self->code[mode]);
     aot_mt_unlock();
 }
 
@@ -2451,8 +2504,6 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
     return 1;
 }
 
-static int aot_ensure_jumps(WasmCode *code, uint32_t want, int seq_held);
-
 // Returns 1 if every 64 KiB chunk touched by `module` in `region` is already verified in `m`
 // (O(1), zero faulting, safe during bulk jump-cache prefill).
 static int aot_module_chunks_ready(const AotMapping *m, const AotImage *im, uint32_t region, uint32_t module) {
@@ -2578,21 +2629,14 @@ static void aot_prefill_region(WasmProcess *self, WasmCode *code, const AotMappi
                  aot_module_chunks_ready(m, im, region, (uint32_t)e->code);
         }
         if (!ok) continue;
-        if (code->jump_slots < JUMP_SLOTS && code->jump_filled >= JUMP_SLOTS_INIT / 2u) {
-            if (aot_ensure_jumps(code, JUMP_SLOTS, 1) != 0) return;
-        }
-        uint64_t delta = actual_start - key->start;
         uint64_t epc = actual_start + e->offset;
-        uint32_t idx = ir_wasm_jump_slot(epc, code->jump_slots - 1);
-        if (code->jumps[idx].pc == ir_wasm_jump_empty(idx)) {
-            code->jumps[idx] = (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes};
-            code->jump_deltas[idx] = delta;
-            ++code->jump_filled;
-        }
+        AotTable *table = atomic_load_explicit(&code->table, memory_order_relaxed);
+        if (table && ir_wasm_jump_find(table->cells, table->mask, epc)) continue; // another image's, before
+        aot_table_put(code, (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes,
+                                         .pc_delta = actual_start - key->start});
     }
 }
 
-// Returns 1 if any newly loaded image in [since .. aot.image_count) contains a region mapped in `self`.
 static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
     for (size_t i = since; i < aot.image_count; ++i) {
         const AotImage *im = &aot.images[i];
@@ -2603,96 +2647,33 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
     return 0;
 }
 
-static int aot_ensure_jumps(WasmCode *code, uint32_t want, int seq_held) {
-    if (code->jumps && code->jump_slots >= want) return 0;
-    const uint32_t cells = ir_wasm_jump_cells(want - 1); // an address is in its slot only, but blocks look further
-    IrWasmJump *grown = malloc(cells * sizeof(*grown));
-    uint64_t *deltas = calloc(want, sizeof(*deltas));
-    if (!grown || !deltas) { free(grown); free(deltas); return code->jumps ? 0 : -1; }
-    for (uint32_t i = 0; i < cells; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
-    uint32_t copied = 0;
-    if (code->jumps && code->jump_deltas) {
-        for (uint32_t i = 0; i < code->jump_slots; ++i) {
-            uint64_t epc = code->jumps[i].pc;
-            if (epc == ir_wasm_jump_empty(i)) continue;
-            uint32_t idx = ir_wasm_jump_slot(epc, want - 1);
-            grown[idx] = code->jumps[i];
-            deltas[idx] = code->jump_deltas[i];
-            ++copied;
-        }
-    }
-#ifdef __wasm_atomics__
-    if (!seq_held) atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-    // Defer freeing the old jump table until process exit so sibling MT workers inside
-    // aot_call_import or lock-free aot_function() never dereference freed memory when jumps grows.
-    if (code->jumps && !code->retired_jumps) code->retired_jumps = code->jumps;
-    else free(code->jumps);
-    if (code->jump_deltas && !code->retired_jump_deltas) code->retired_jump_deltas = code->jump_deltas;
-    else free(code->jump_deltas);
-#else
-    (void)seq_held;
-    free(code->jumps);
-    free(code->jump_deltas);
-#endif
-    code->jumps = grown;
-    code->jump_deltas = deltas;
-    code->jump_slots = want;
-    code->jump_filled = copied;
-    ++code->jumps_alloc_gen;
-#ifdef __wasm_atomics__
-    if (!seq_held) atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
-    return 0;
-}
-
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out) {
     WasmCode *code = &self->code[compat];
-#ifdef __wasm_atomics__
-    // Lock-free seqlock fast path: avoids global aot_mt_lock() on 99.9%+ of AOT lookups across all cores.
-    uint32_t seq1 = atomic_load_explicit(&code->jumps_seq, memory_order_acquire);
-    if (!(seq1 & 1u) && code->jumps &&
-        code->jumps_gen == atomic_load_explicit(&aot.generation, memory_order_relaxed)) {
-        uint32_t idx = ir_wasm_jump_slot(pc, code->jump_slots - 1);
-        IrWasmJump slot = code->jumps[idx];
-        uint64_t delta = code->jump_deltas[idx];
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&code->jumps_seq, memory_order_relaxed) == seq1 && slot.pc == pc) {
-            if (delta_out) *delta_out = delta;
-            return slot.function;
+    // Without the lock, as most are found: the table is of this generation, or newer.
+    if (atomic_load_explicit(&code->table_gen, memory_order_acquire) ==
+        atomic_load_explicit(&aot.generation, memory_order_relaxed)) {
+        AotTable *table = atomic_load_explicit(&code->table, memory_order_acquire);
+        const IrWasmJump *known = table ? ir_wasm_jump_find(table->cells, table->mask, pc) : NULL;
+        if (known) {
+            if (delta_out) *delta_out = known->pc_delta;
+            return known->function;
         }
     }
-#else
-    if (code->jumps && code->jumps_gen == aot.generation) {
-        uint32_t idx = ir_wasm_jump_slot(pc, code->jump_slots - 1);
-        IrWasmJump *slot = &code->jumps[idx];
-        if (slot->pc == pc) { if (delta_out) *delta_out = code->jump_deltas[idx]; return slot->function; }
-    }
-#endif
     aot_mt_lock();
-    if (aot_ensure_jumps(code, JUMP_SLOTS_INIT, 0)) {
-        aot_mt_unlock();
-        return 0;
-    }
     uint32_t cur_gen = atomic_load_explicit(&aot.generation, memory_order_relaxed);
-    if (code->jumps_gen != cur_gen) {
-        if (code->jumps_retire_gen != aot.retire_gen || new_images_touch_process(self, code->jumps_images))
+    if (atomic_load_explicit(&code->table_gen, memory_order_relaxed) != cur_gen) {
+        if (code->table_retire_gen != aot.retire_gen || new_images_touch_process(self, code->table_images))
             code_forget_jumps(code);
-#ifdef __wasm_atomics__
-        atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
-        code->jumps_gen = cur_gen;
-        code->jumps_retire_gen = aot.retire_gen;
-        code->jumps_images = (uint32_t)aot.image_count;
-#ifdef __wasm_atomics__
-        atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
+        code->table_retire_gen = aot.retire_gen;
+        code->table_images = (uint32_t)aot.image_count;
+        atomic_store_explicit(&code->table_gen, cur_gen, memory_order_release);
     }
-    uint32_t idx = ir_wasm_jump_slot(pc, code->jump_slots - 1);
-    IrWasmJump *slot = &code->jumps[idx];
-    if (slot->pc == pc) {
-        uint32_t fn = slot->function;
-        if (delta_out) *delta_out = code->jump_deltas[idx];
+    AotTable *table = atomic_load_explicit(&code->table, memory_order_relaxed);
+    const IrWasmJump *known = table ? ir_wasm_jump_find(table->cells, table->mask, pc) : NULL;
+    if (known) {
+        uint32_t fn = known->function;
+        if (delta_out) *delta_out = known->pc_delta;
         aot_mt_unlock();
         return fn;
     }
@@ -2765,27 +2746,10 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
         }
         if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
         uint64_t delta = m->key.start - im->image.regions[m->found[k].region - 1].start;
-#ifdef __wasm_atomics__
-        atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
-        if (code->jump_slots < JUMP_SLOTS && code->jump_filled >= JUMP_SLOTS_INIT / 2u) {
-            aot_ensure_jumps(code, JUMP_SLOTS, 1);
-            idx = ir_wasm_jump_slot(pc, code->jump_slots - 1);
-            slot = &code->jumps[idx];
-        }
-        if (slot->pc == ir_wasm_jump_empty(idx)) {
-            aot_prefill_region(self, code, m, im, m->found[k].region, m->key.start);
-            idx = ir_wasm_jump_slot(pc, code->jump_slots - 1);
-            slot = &code->jumps[idx];
-        }
-        if (slot->pc == ir_wasm_jump_empty(idx)) ++code->jump_filled;
-        *slot = (IrWasmJump){.pc = pc, .function = im->modules[module].base + entry->code_bytes};
-        code->jump_deltas[idx] = delta;
-#ifdef __wasm_atomics__
-        atomic_fetch_add_explicit(&code->jumps_seq, 1, memory_order_release);
-#endif
+        uint32_t fn = im->modules[module].base + entry->code_bytes;
+        aot_table_put(code, (IrWasmJump){.pc = pc, .function = fn, .pc_delta = delta});
+        aot_prefill_region(self, code, m, im, m->found[k].region, m->key.start);
         if (delta_out) *delta_out = delta;
-        uint32_t fn = slot->function;
         aot_mt_unlock();
         return fn;
     }
@@ -2834,7 +2798,7 @@ static int aot_start(void) {
 
 static int aot_process_init(WasmProcess *self) {
     for (int mode = 0; mode < CODE_MODES; ++mode) {
-        // jumps[] comes with its first entry: a child that forks and exits pays nothing for it.
+        // Its tables come with their first entries: a child that forks and exits pays nothing for them.
         self->code[mode] = (WasmCode){0};
         wasm_aot_jumps_attach(&self->code[mode].live_jumps, &worker.live_gcache);
     }
@@ -2853,10 +2817,7 @@ static void aot_process_destroy(WasmProcess *self) {
     free(self->aot_maps);
     for (int mode = 0; mode < CODE_MODES; ++mode) {
         WasmCode *code = &self->code[mode];
-        free(code->jumps);
-        free(code->retired_jumps);
-        free(code->jump_deltas);
-        free(code->retired_jump_deltas);
+        free(atomic_load_explicit(&code->table, memory_order_relaxed)); // no thread of it is in a slice
         wasm_aot_jumps_destroy(&code->live_jumps);
         *code = (WasmCode){0};
     }
@@ -2936,17 +2897,9 @@ static const IrWasmJump *code_table(const WasmCode *code, int live, uint32_t *ma
     (void)live;
 #endif
     if (tls_worker_id == 0 && code->live_jumps.entries) return *mask = code->live_jumps.mask, code->live_jumps.entries;
-    const IrWasmJump *jumps = code->jumps;
-    *mask = code->jump_slots - 1;
-#ifdef __wasm_atomics__
-    // The two of one table: another worker may be giving it more slots (aot_ensure_jumps).
-    for (uint32_t seq = 1; (seq & 1u) || seq != atomic_load_explicit(&code->jumps_seq, memory_order_relaxed);) {
-        seq = atomic_load_explicit(&code->jumps_seq, memory_order_acquire);
-        jumps = code->jumps, *mask = code->jump_slots - 1;
-        atomic_thread_fence(memory_order_acquire);
-    }
-#endif
-    return jumps;
+    static const IrWasmJump none[2 + IR_WASM_JUMP_REACH - 1] = {{.pc = 1}}; // ir_wasm_jump_empty, of mask 1
+    const AotTable *table = atomic_load_explicit(&code->table, memory_order_acquire);
+    return *mask = table ? table->mask : 1, table ? table->cells : none;
 }
 
 // The tables the thread's compiled code begins with: its mode's, and the other's for a jump into it,
@@ -2958,7 +2911,7 @@ static void give_tables(WasmThread *t, int live) {
     uint32_t mask = 0;
     t->aot_ctx.jumps = (uint32_t)(uintptr_t)code_table(&self->code[mode], live, &mask);
     t->aot_ctx.jump_mask = mask;
-    int current = other->jumps_gen == atomic_load_explicit(&aot.generation, memory_order_acquire);
+    int current = atomic_load_explicit(&other->table_gen, memory_order_acquire) == atomic_load_explicit(&aot.generation, memory_order_acquire);
     const IrWasmJump *entries = current ? code_table(other, live, &mask) : NULL;
     t->aot_ctx.other_jumps = (uint32_t)(uintptr_t)entries;
     t->aot_ctx.other_mask = mask;
@@ -3044,8 +2997,14 @@ static void aot_finish(void) {
         for (unsigned i = 1; i < MUSL_COUNT; ++i)
             fprintf(stderr, " %s=%llu", musl_names[i], (unsigned long long)aot.musl_hits[i]);
         fputs(")\n", stderr);
-        if (aot.slots_freed)
-            fprintf(stderr, "vmia: aot: %llu modules of retired images let go of\n", (unsigned long long)aot.slots_freed);
+        aot_mt_lock();
+        unsigned waiting = 0; // for a worker's slice: with several, the last images' may
+        for (const AotLeaving *l = aot.leaving; l; l = l->next) waiting += l->functions != 0;
+        for (const AotLeaving *l = aot.next; l; l = l->next) waiting += l->functions != 0;
+        if (aot.slots_freed || waiting)
+            fprintf(stderr, "vmia: aot: %llu modules of retired images let go of, %u waiting\n",
+                    (unsigned long long)aot.slots_freed, waiting);
+        aot_mt_unlock();
         const WasmAotLiveCode *live = &worker.live_gcache.live;
         fprintf(stderr, "vmia: jit: %llu modules made, %u kept (%llu bytes, at most %llu of %llu), %llu let go of"
                         " unnamed, %llu evicted, in %llu passes\n",
@@ -4326,9 +4285,9 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     KernelSliceEnd end = run_slice_on(context, thread);
     if (!wid) wasm_aot_live_leave(&worker.live_gcache);
     atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
-    if (!wid && atomic_load_explicit(&aot.slots_wait, memory_order_relaxed)) {
+    if (!wid && atomic_load_explicit(&aot.leaving_waits, memory_order_relaxed)) {
         aot_mt_lock();
-        aot_slots_collect();
+        aot_leaving_collect();
         aot_mt_unlock();
     }
     return end;

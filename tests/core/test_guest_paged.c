@@ -525,8 +525,7 @@ int main(void) {
     CHECK_EQ(guest_paged_own(&b.paged, 4 * CHUNK, CHUNK), CHUNK);
     CHECK(b.paged.slot[4] != raced);
     CHECK_EQ(b.paged.store[4], b.paged.slot[4]);
-    ++takes; // the other window's hold of it
-    give(NULL, raced);
+    give(NULL, raced); // the other window's
     guest_paged_clear(&b.paged);
     check_extents(w, 3 * PAGE), check_extents(w, 2 * CHUNK);
     guest_paged_clear(paged);

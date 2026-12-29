@@ -191,8 +191,28 @@ static inline uint32_t ir_wasm_jump_cells(uint32_t mask) { return mask + IR_WASM
 static inline IrWasmJump *ir_wasm_jump_find(IrWasmJump *jumps, uint32_t mask, uint64_t pc) {
     IrWasmJump *cell = &jumps[ir_wasm_jump_slot(pc, mask)];
     for (unsigned i = 0; i < IR_WASM_JUMP_REACH; ++i, ++cell)
-        if (cell->pc == pc && cell->function) return cell;
+        if (__atomic_load_n(&cell->pc, __ATOMIC_ACQUIRE) == pc && cell->function) return cell;
     return NULL;
+}
+
+// The cell of `pc`: the one that has it, or the first free one it may be in, or NULL.
+static inline IrWasmJump *ir_wasm_jump_cell(IrWasmJump *jumps, uint32_t mask, uint64_t pc) {
+    IrWasmJump *cell = ir_wasm_jump_find(jumps, mask, pc);
+    if (cell) return cell;
+    cell = &jumps[ir_wasm_jump_slot(pc, mask)];
+    for (unsigned i = 0; i < IR_WASM_JUMP_REACH; ++i, ++cell)
+        if (!cell->function) return cell;
+    return NULL;
+}
+
+// `jump` into a free cell while other threads' blocks may look at it: the address comes last, so who
+// sees it sees the rest. A cell with a block has no such way to another: what a thread read of one
+// and what it reads next would be two blocks'. Not for address 0, which most empty cells hold.
+static inline void ir_wasm_jump_publish(IrWasmJump *cell, IrWasmJump jump) {
+    cell->pc_delta = jump.pc_delta;
+    cell->reserved = jump.reserved;
+    cell->function = jump.function;
+    __atomic_store_n(&cell->pc, jump.pc, __ATOMIC_RELEASE);
 }
 
 // A block's function, as a C caller in the module's memory has it (a function pointer is an index

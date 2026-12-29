@@ -820,6 +820,17 @@ static void take_pc_delta(Fn *f, uint32_t slot) {
     mem(f, OP_I64_STORE, (uint32_t)offsetof(IrWasmContext, pc_delta));
 }
 
+// The address a cell of the jump cache has, the cell's address being on the stack: before the rest of
+// it, which another worker's thread wrote first (ir_wasm_jump_publish).
+static void jump_pc(Fn *f) {
+    _Static_assert(offsetof(IrWasmJump, pc) == 0 && sizeof(IrWasmJump) % 8 == 0, "an aligned address");
+#ifdef __wasm_atomics__
+    op(f, 0xfe), uleb(f->b, 0x11), uleb(f->b, 3), uleb(f->b, 0); // i64.atomic.load
+#else
+    mem(f, OP_I64_LOAD, 0);
+#endif
+}
+
 // Both callers flush deferred state and loop locals before this lookup.
 // Only hosts advertising cross-tail support can tail-call another instance.
 // WebKit uses the bounded call path below (refactor/39-aot.md, section 10.7).
@@ -845,7 +856,7 @@ static void lookup(Fn *f, uint32_t pc) {
     set(f, slot);
     for (unsigned i = 1; i < IR_WASM_JUMP_NEAR; ++i) { // another address of the slot was first
         get(f, slot);
-        mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmJump, pc));
+        jump_pc(f);
         get(f, pc);
         op(f, OP_I64_NE);
         if_unlikely(f, T_EMPTY);
@@ -856,7 +867,7 @@ static void lookup(Fn *f, uint32_t pc) {
     }
     for (unsigned i = 1; i < IR_WASM_JUMP_NEAR; ++i) op(f, OP_END);
     get(f, slot);
-    mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmJump, pc));
+    jump_pc(f);
     get(f, pc);
     op(f, OP_I64_EQ);
     if_likely(f, T_EMPTY);

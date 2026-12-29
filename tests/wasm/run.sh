@@ -315,6 +315,9 @@ mkdir -p "$out/written"
     -o "$out/written/loop_memory"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Threads in one translation at three places (tests/wasm/aot_threads.c).
+"$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie -Wall -Wextra -Werror -Wno-unused-command-line-argument \
+    "$repo/tests/wasm/aot_threads.c" -o "$out/written/aot_threads"
 # Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
 # (tests/linux/big_reservation.c; refactor/34-wasm.md, section 4.0: no band until a page is used).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/big_reservation.c" -o "$out/written/big_reservation"
@@ -333,6 +336,8 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 image=written pack=$out/written.pack
 bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
 bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+bounded "$script_limit" 'aot_retire.mjs aot_threads' "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$pack" \
+    /aot_threads
 bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then
