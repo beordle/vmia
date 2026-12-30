@@ -26,6 +26,7 @@ typedef enum {
     IR_FAULT_ACCERR, // it is mapped without the access
     IR_FAULT_GENERAL, // the address itself is wrong (not canonical, or misaligned for IR_MEM_ALIGNED)
     IR_FAULT_BUS,     // the page is mapped, but what is behind it is gone (a file mapped past its end)
+    IR_FAULT_NO_ACCESS, // it is mapped with no access at all (PROT_NONE): IR_FAULT_ACCERR to Linux, not present to the CPU
 } IrFault;
 
 // Guest memory. An access of `size` bytes at guest address `addr` either happens whole or fails

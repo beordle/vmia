@@ -114,6 +114,7 @@ typedef enum {
 enum {
     IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
     IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
+    IR_MEM_UPDATE = 8,  // the instruction goes on to write there: a fault of this access is a write's
     IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
 };
 

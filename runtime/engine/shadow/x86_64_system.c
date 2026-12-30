@@ -150,25 +150,30 @@ static void unlock_memory(const X86ThreadState *state) {
     if (host->unlock_memory) host->unlock_memory(host->context);
 }
 
-// Copies `size` bytes of guest memory at `address` from (to, `writing`) `buffer`, as the CPU
-// accesses them for the instruction. On a fault, raises SIGSEGV for it and returns -1.
-static int access_guest(Insn *insn, uint64_t address, void *buffer, size_t size, int writing) {
+// Copies `size` bytes of guest memory at `address` to `buffer`, or from it (ACCESS_WRITE), as the CPU
+// accesses them for the instruction. ACCESS_UPDATE reads what the instruction then writes: to the CPU a
+// write. On a fault, raises SIGSEGV for it and returns -1.
+enum { ACCESS_READ, ACCESS_WRITE, ACCESS_UPDATE };
+static int access_guest(Insn *insn, uint64_t address, void *buffer, size_t size, int access) {
     const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
     lock_memory(insn->state);
-    size_t done = guest_memory_piece_prefix(memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ);
+    size_t done = guest_memory_piece_prefix(memory, (GuestAddress){address}, size,
+                                            access == ACCESS_READ ? GUEST_READ : GUEST_WRITE);
     if (done == size) {
-        if (writing) guest_memory_write(memory, address, buffer, size);
+        if (access == ACCESS_WRITE) guest_memory_write(memory, address, buffer, size);
         else guest_memory_read(memory, address, buffer, size);
     }
-    int mapped = done < size && guest_memory_piece_prefix(memory, (GuestAddress){address + done}, 1, 0) == 1;
+    X86ShadowSignal fault = {0};
+    if (done < size) fault = x86_shadow_page_fault(memory, address + done, access == ACCESS_READ ? 0 : X86_PF_WRITE);
     unlock_memory(insn->state);
     if (done == size) return 0;
-    raise_at(insn, LINUX_SIGSEGV, mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, address + done, 0);
+    insn->state->saved_rip = insn->rip;
+    x86_shadow_raise(insn->state, fault);
     return -1;
 }
 
 static int read_guest(Insn *insn, uint64_t address, void *out, size_t size) {
-    return access_guest(insn, address, out, size, 0);
+    return access_guest(insn, address, out, size, ACCESS_READ);
 }
 
 // A value of `width` bytes (2, 4 or 8) at `address`, zero-extended.
@@ -217,11 +222,9 @@ static void far_branch(Insn *insn, int call, unsigned width, uint64_t offset, ui
     }
     if (call) {
         // Pushes CS, then the return address, each `width` bytes.
-        unsigned char frame[16];
         uint64_t cs = state->segment_selectors[1], rsp = stack_address(state, x86_guest_rsp(state) - 2 * width);
-        memcpy(frame, &insn->next, width);
-        memcpy(frame + width, &cs, width);
-        if (access_guest(insn, rsp, frame, 2 * width, 1)) return;
+        if (access_guest(insn, stack_address(state, rsp + width), &cs, width, ACCESS_WRITE) ||
+            access_guest(insn, rsp, &insn->next, width, ACCESS_WRITE)) return;
         x86_set_guest_rsp(state, rsp);
     }
     set_code_segment(state, (uint16_t)(selector | 3u), offset);
@@ -296,7 +299,7 @@ static void segment_branch(Insn *insn) {
     if (read_value(insn, address, width, &target)) return;
     if (((insn->d.modrm >> 3) & 7u) == 2) {
         uint64_t rsp = stack_address(state, x86_guest_rsp(state) - width);
-        if (access_guest(insn, rsp, &insn->next, width, 1)) return;
+        if (access_guest(insn, rsp, &insn->next, width, ACCESS_WRITE)) return;
         x86_set_guest_rsp(state, rsp);
     }
     state->saved_rip = target;
@@ -360,7 +363,7 @@ static void segment_string(Insn *insn) {
         if (op == 0xd7u) offset = (*rbx + (uint8_t)*rax) & mask;
         else memcpy(&offset, insn->raw + d->imm_pos, d->imm_size); // 4 bytes with 67, zero-extended
         if (op == 0xa2u || op == 0xa3u) {
-            if (access_guest(insn, segment + offset, rax, width, 1)) return;
+            if (access_guest(insn, segment + offset, rax, width, ACCESS_WRITE)) return;
         } else {
             if (read_guest(insn, segment + offset, &value, width)) return;
             set_low(rax, value, width);
@@ -382,8 +385,8 @@ static void segment_string(Insn *insn) {
         }
         uint64_t from = segment + (*rsi & mask), to = *rdi & mask;
         if (source && read_guest(insn, from, &value, width)) return;
-        if (kind == 0xa4u && access_guest(insn, to, &value, width, 1)) return;
-        if (kind == 0xaau && access_guest(insn, to, rax, width, 1)) return;
+        if (kind == 0xa4u && access_guest(insn, to, &value, width, ACCESS_WRITE)) return;
+        if (kind == 0xaau && access_guest(insn, to, rax, width, ACCESS_WRITE)) return;
         if ((kind == 0xa6u || kind == 0xaeu) && read_guest(insn, to, &other, width)) return;
         if (kind == 0xacu) set_low(rax, value, width);
         if (kind == 0xa6u || kind == 0xaeu) {
@@ -450,7 +453,7 @@ static void segment(Insn *insn) {
             if (direct) {
                 uint64_t *target = gpr(state, reg);
                 *target = operand_width(d) == 2 ? (*target & ~UINT64_C(0xffff)) | value : value;
-            } else if (access_guest(insn, address, &value, sizeof(value), 1)) return;
+            } else if (access_guest(insn, address, &value, sizeof(value), ACCESS_WRITE)) return;
         } else {
             if (direct) selector = *gpr(state, reg);
             else if (read_value(insn, address, 2, &selector)) return;
@@ -739,10 +742,10 @@ static void store_extended_state(Insn *insn) {
     uint64_t rfbm = ((uint64_t)(uint32_t)state->saved_rdx << 32 | (uint32_t)state->saved_rax) & xcr0;
     size_t size = EMULATED_AVX_OFFSET + (rfbm & EMULATED_AVX ? EMULATED_AVX_BYTES : 0);
     _Alignas(64) unsigned char image[EMULATED_AVX_OFFSET + EMULATED_AVX_BYTES];
-    if (read_guest(insn, address, image, size)) return;
+    if (access_guest(insn, address, image, size, ACCESS_UPDATE)) return;
     x86_shadow_guest_fip(state);
     emulated_store(state, compacted, rfbm, image);
-    if (access_guest(insn, address, image, size, 1)) return;
+    if (access_guest(insn, address, image, size, ACCESS_WRITE)) return;
     state->saved_rip = insn->next;
 }
 
@@ -962,9 +965,9 @@ static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
     uint64_t rsp = stack_address(state, x86_guest_rsp(state) - 4);
     uint32_t slot = 0;
-    if (!guest_amd(state) && read_guest(insn, rsp, &slot, 4)) return;
+    if (!guest_amd(state) && access_guest(insn, rsp, &slot, 4, ACCESS_UPDATE)) return;
     slot = (slot & 0xffff0000u) | selector;
-    if (access_guest(insn, rsp, &slot, 4, 1)) return;
+    if (access_guest(insn, rsp, &slot, 4, ACCESS_WRITE)) return;
     x86_set_guest_rsp(state, rsp);
     state->saved_rip = insn->next;
 }
@@ -1033,7 +1036,7 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
     uint64_t rfbm = (state->saved_rdx << 32 | (uint32_t)state->saved_rax) & state->xsave_mask;
     size_t size = fx ? 512 : (size_t)xrstor_extent(rfbm, xsavec ? rfbm | UINT64_C(1) << 63 : 0);
     unsigned char original[X86_XSAVE_BYTES];
-    if (read_guest(insn, address, image, size)) return;
+    if (access_guest(insn, address, image, size, ACCESS_UPDATE)) return;
     memcpy(original, image, size);
     x86_shadow_guest_fip(state);
     if (emulating_xsave(state) && fx) // FXSAVE's legacy area: x87, MXCSR and the XMM registers
@@ -1068,7 +1071,7 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
         memcpy(image + offset + 256, original + offset + 256, 256);
     if (!fx && rfbm & HI16_ZMM && (xstate_place(7, xcomp_bv, &offset, &bytes), bytes))
         memcpy(image + offset, original + offset, 1024);
-    if (access_guest(insn, address, image, size, 1)) return;
+    if (access_guest(insn, address, image, size, ACCESS_WRITE)) return;
     state->saved_rip = insn->next;
 }
 static void compat_instruction(Insn *insn) {
@@ -1149,7 +1152,7 @@ static void compat_instruction(Insn *insn) {
             if (direct) {
                 uint64_t *r = gpr(state, d->modrm & 7u);
                 *r = (*r & ~UINT64_C(0xffff)) | dst;
-            } else if (access_guest(insn, address, &dst, 2, 1)) {
+            } else if (access_guest(insn, address, &dst, 2, ACCESS_WRITE)) {
                 return;
             }
         }
@@ -1176,17 +1179,17 @@ static void compat_instruction(Insn *insn) {
         // it may be (the old frame pointer near the stack's top reads what was just pushed).
         uint32_t ebp = (uint32_t)state->saved_rbp, esp = (uint32_t)x86_guest_rsp(state);
         esp -= 4;
-        if (access_guest(insn, esp, &ebp, 4, 1)) return;
+        if (access_guest(insn, esp, &ebp, 4, ACCESS_WRITE)) return;
         uint32_t frame_ptr = esp;
         for (unsigned i = 1; i < level; ++i) {
             uint32_t value;
             if (read_guest(insn, (uint32_t)(ebp - 4 * i), &value, 4)) return;
             esp -= 4;
-            if (access_guest(insn, esp, &value, 4, 1)) return;
+            if (access_guest(insn, esp, &value, 4, ACCESS_WRITE)) return;
         }
         if (level) {
             esp -= 4;
-            if (access_guest(insn, esp, &frame_ptr, 4, 1)) return;
+            if (access_guest(insn, esp, &frame_ptr, 4, ACCESS_WRITE)) return;
         }
         state->saved_rbp = frame_ptr;
         x86_set_guest_rsp(state, (uint32_t)(esp - size));
@@ -1269,7 +1272,7 @@ static void store_fpu_environment(Insn *insn) {
         memcpy(image + (o16 ? 8 : 16), &fcs, 2);
         memcpy(image + (o16 ? 12 : 24), &fds, 2);
     }
-    if (access_guest(insn, address, image, size, 1)) return;
+    if (access_guest(insn, address, image, size, ACCESS_WRITE)) return;
     uint64_t state_bv;
     memcpy(&state_bv, x86_xsave_area(state) + 512, 8);
     if (!save && state_bv & 1) keep_x87_pointers(state, after, x86_xsave_area(state), 1);
@@ -1296,7 +1299,7 @@ static void push_or_pop_flags(Insn *insn, int pop) {
         value = (state->saved_rflags & ~(uint64_t)(RFLAGS_RF | RFLAGS_VM)) | (state->guest_tf ? RFLAGS_TF : 0) |
                 (state->guest_ac ? RFLAGS_AC : 0);
         uint64_t rsp = stack_address(state, x86_guest_rsp(state) - width);
-        if (access_guest(insn, rsp, &value, width, 1)) return;
+        if (access_guest(insn, rsp, &value, width, ACCESS_WRITE)) return;
         x86_set_guest_rsp(state, rsp);
     }
     state->saved_rip = insn->next;

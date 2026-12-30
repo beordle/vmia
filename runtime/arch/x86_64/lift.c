@@ -280,8 +280,20 @@ IrValue lift_read(Lift *l, const LiftOperand *o) {
     return o->mem ? lift_load(l, lift_type(o->size), o->addr, o->flags) : lift_read_reg(l, o->reg, o->size);
 }
 
+// The instruction goes on to write at `addr`: to the CPU what it read there was a write as well, as the
+// error code of its page fault says.
+static void reads_update(Lift *l, IrValue addr) {
+    for (uint32_t i = l->b->nops; i-- > 0 && l->b->ops[i].insn == l->b->ninsns - 1;)
+        if (l->b->ops[i].op == IR_LOAD && l->b->ops[i].a == addr) l->b->ops[i].aux |= IR_MEM_UPDATE;
+}
+
+static void store_update(Lift *l, IrValue addr, IrValue v, unsigned flags) {
+    reads_update(l, addr);
+    ir_store(l->b, addr, v, flags);
+}
+
 void lift_write(Lift *l, const LiftOperand *o, IrValue v) {
-    if (o->mem) ir_store(l->b, o->addr, v, o->flags);
+    if (o->mem) store_update(l, o->addr, v, o->flags);
     else lift_write_reg(l, o->reg, o->size, v);
 }
 
@@ -477,7 +489,8 @@ static unsigned stack_size(const Lift *l) { return l->d.has_66 && !(l->d.ext & 8
 // instruction again when another writer came between (an exit before anything is put).
 static void rmw_write(Lift *l, const LiftOperand *dst, IrValue a, IrValue r) {
     if (l->lock && dst->mem) {
-        IrValue got = ir_cmpxchg(l->b, dst->addr, a, r, dst->flags);
+        reads_update(l, dst->addr);
+        IrValue got = ir_cmpxchg(l->b, dst->addr, a, r, dst->flags | IR_MEM_UPDATE);
         ir_exit_if(l->b, cmp(l, IR_NE, got, a), IR_TRAP_NONE, l->pc);
         return;
     }
@@ -892,7 +905,7 @@ static uint64_t vendor_amd_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
 static const IrHelper vendor_amd_helper = {"vendor_amd", vendor_amd_fn, IR_HELPER_READS_STATE, X86_HELPER_VENDOR_AMD,
                                            1};
 
-static const IrHelper segment_helper, bcd_helper;
+static const IrHelper segment_helper, bcd_helper, enter_helper;
 
 const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
@@ -902,6 +915,7 @@ const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
     [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper, [X86_HELPER_SEGMENT] = &segment_helper,
     [X86_HELPER_BCD] = &bcd_helper,         [X86_HELPER_X87_VALUE] = &x86_x87_value_helper,
+    [X86_HELPER_ENTER] = &enter_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -1051,7 +1065,7 @@ static void lift_insn(Lift *l) {
         unsigned r = sized_reg(l, lift_modrm_reg(l), size);
         IrValue b = lift_read_reg(l, r, size), old;
         if (a.mem) {
-            old = ir_rmw(l->b, IR_RMW_XCHG, a.addr, b, a.flags);
+            old = ir_rmw(l->b, IR_RMW_XCHG, a.addr, b, a.flags | IR_MEM_UPDATE);
         } else {
             old = lift_read(l, &a);
             lift_write(l, &a, b);
@@ -1382,7 +1396,7 @@ static void lift_map1(Lift *l) {
         IrValue acc = lift_read_reg(l, X86_RAX, size), src = lift_read_reg(l, sized_reg(l, lift_modrm_reg(l), size), size);
         IrValue old;
         if (dst.mem) {
-            old = ir_cmpxchg(l->b, dst.addr, acc, src, dst.flags);
+            old = ir_cmpxchg(l->b, dst.addr, acc, src, dst.flags | IR_MEM_UPDATE);
         } else {
             old = lift_read(l, &dst);
         }
@@ -1454,7 +1468,7 @@ static void lift_map1(Lift *l) {
         unsigned r = sized_reg(l, lift_modrm_reg(l), size);
         IrValue b = lift_read_reg(l, r, size), a;
         if (dst.mem && l->lock) {
-            a = ir_rmw(l->b, IR_RMW_ADD, dst.addr, b, dst.flags);
+            a = ir_rmw(l->b, IR_RMW_ADD, dst.addr, b, dst.flags | IR_MEM_UPDATE);
         } else {
             a = lift_read(l, &dst);
         }
@@ -1477,7 +1491,7 @@ static void lift_map1(Lift *l) {
             IrValue eq = bin(l, IR_AND, cmp(l, IR_EQ, lo, rax), cmp(l, IR_EQ, hi, rdx));
             IrValue repl = bin(l, IR_OR, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RBX))),
                                ir_vec_imm(l->b, IR_VBSHL, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RCX))), 8));
-            ir_store(l->b, addr, sel(l, eq, repl, m), lift_stack_segment(l));
+            store_update(l, addr, sel(l, eq, repl, m), lift_stack_segment(l));
             lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lo));
             lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, hi));
             lift_flag_z(l, eq);
@@ -1487,7 +1501,7 @@ static void lift_map1(Lift *l) {
         IrValue expected = bin(l, IR_OR, bin(l, IR_SHL, rdx, C64(l, 32)), lift_zext(l, lift_zext(l, rax, IR_I32), IR_I64));
         IrValue repl = bin(l, IR_OR, bin(l, IR_SHL, lift_get(l, IR_I64, gpr(X86_RCX)), C64(l, 32)),
                            lift_zext(l, lift_zext(l, lift_get(l, IR_I64, gpr(X86_RBX)), IR_I32), IR_I64));
-        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, lift_stack_segment(l));
+        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, lift_stack_segment(l) | IR_MEM_UPDATE);
         IrValue eq = cmp(l, IR_EQ, old, expected);
         lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lift_zext(l, lift_zext(l, old, IR_I32), IR_I64)));
         lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, bin(l, IR_SHR, old, C64(l, 32))));
@@ -1601,6 +1615,41 @@ static void compat_push(Lift *l, unsigned size, IrValue val) {
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
+// Where an instruction with several pushes puts its first: if that page is not there, the fault is this
+// push's (IR_MEM_UPDATE), as the CPU does them one by one from the top. (Where only a lower one's is
+// not, the address reported is the store's, in the same page.)
+static void first_push(Lift *l, IrValue at, unsigned size) {
+    lift_load(l, lift_type(size), at, IR_MEM_STACK | IR_MEM_UPDATE);
+}
+
+// Several pushes of one instruction: one store of all of them, so that none is done when another
+// faults. They go through the scratch, where pushed_slot is the k-th one's.
+static uint32_t pushed_slot(unsigned size, unsigned n, unsigned k) { return X86_SLOT_SCRATCH + size * (n - 1 - k); }
+
+static void compat_push_all(Lift *l, unsigned size, unsigned n) {
+    IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, size * n));
+    ir_store_state(l->b, lift_zext(l, sp, IR_I64), X86_SLOT_SCRATCH, size * n, IR_NONE, IR_MEM_STACK);
+    lift_write_reg(l, X86_RSP, 4, sp);
+}
+
+// ENTER with a nesting level pushes EBP, `level` - 1 frame pointers it reads below EBP, each after
+// the pushes before it, and its own frame. The scratch has them as they are to lie on the stack, the
+// ones it read as memory was before; where EBP is no more than that above the frame, some of the
+// bytes read are pushed ones: these are taken from there.
+static uint64_t enter_fn(void *state, uint64_t above, uint64_t level, uint64_t c) {
+    (void)c;
+    unsigned char *image = (unsigned char *)state + X86_SLOT_SCRATCH;
+    uint32_t top = 4 * (uint32_t)level; // where EBP's image is
+    if (!(uint32_t)above || (uint32_t)above >= top + 4) return 0;
+    for (uint32_t i = 1; i < level; ++i)
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t to = top - 4 * i + k, from = to + (uint32_t)above;
+            if (from >= top - 4 * i + 4 && from < top + 4) image[to] = image[from];
+        }
+    return 0;
+}
+static const IrHelper enter_helper = {"enter", enter_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH, X86_HELPER_ENTER, 1};
+
 // ---- Segment registers and far branches ------------------------------------------------------------
 //
 // The same instructions in 64-bit and in 32-bit code (l->compat), but for the stack's width. Their
@@ -1661,8 +1710,12 @@ static void far_branch(Lift *l, int call, unsigned width, IrValue offset, IrValu
         far_transfer(l, cs, offset, lift_get(l, IR_I64, gpr(X86_RSP)), IR_HINT_NONE);
         return;
     }
-    ir_store(l->b, stack_at(l, -(int64_t)width), lift_zext(l, read_segment(l, 1), lift_type(width)), IR_MEM_STACK);
-    ir_store(l->b, stack_at(l, -2 * (int64_t)width), lift_zext(l, PC64(l, l->next), lift_type(width)), IR_MEM_STACK);
+    // Both at once: where the lower one cannot be written, the other is not either.
+    first_push(l, stack_at(l, -(int64_t)width), width);
+    IrType both = lift_type(2 * width);
+    IrValue from = lift_zext(l, read_segment(l, 1), both), next = lift_zext(l, lift_zext(l, PC64(l, l->next), lift_type(width)), both);
+    from = width == 8 ? ir_vec_imm(l->b, IR_VBSHL, from, 8) : bin(l, IR_SHL, from, lift_const(l, both, 8 * width));
+    ir_store(l->b, stack_at(l, -2 * (int64_t)width), bin(l, IR_OR, from, next), IR_MEM_STACK);
     far_transfer(l, cs, offset, stack_at(l, -2 * (int64_t)width), IR_HINT_CALL);
 }
 
@@ -1751,9 +1804,9 @@ static int lift_segments(Lift *l) {
 
 // PUSH of a segment register: ESP moves by the operand's size, and a 32-bit slot gets the selector
 // as the guest's vendor's CPU puts it there, which the SDM leaves to it (refactor/37-ir.md, 11.6):
-// Intel's with a 16-bit store, which leaves the upper half as it was, AMD's zero-extended. Two
-// 16-bit stores: AMD's 0 into the upper half, or Intel's selector into the lower one once more,
-// then the selector; the vendor is asked when the code runs (vendor_amd_helper).
+// Intel's with a 16-bit store, which leaves the upper half as it was, AMD's zero-extended. One store
+// of the slot, with what is there in the upper half or 0 (two stores could leave one done as the other
+// faults); the vendor is asked when the code runs (vendor_amd_helper).
 static void compat_push_selector(Lift *l, unsigned size, IrValue selector) {
     if (size != 4) {
         compat_push(l, size, selector);
@@ -1762,10 +1815,9 @@ static void compat_push_selector(Lift *l, unsigned size, IrValue selector) {
     IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, 4));
     IrValue sp64 = lift_zext(l, sp, IR_I64);
     IrValue amd = ir_call(l->b, &vendor_amd_helper, IR_I32, IR_NONE, IR_NONE, IR_NONE);
-    IrValue value = lift_zext(l, selector, IR_I16);
-    ir_store(l->b, sel(l, amd, bin(l, IR_ADD, sp64, C64(l, 2)), sp64), sel(l, amd, lift_const(l, IR_I16, 0), value),
-             IR_MEM_STACK);
-    ir_store(l->b, sp64, value, IR_MEM_STACK);
+    IrValue value = lift_zext(l, lift_zext(l, selector, IR_I16), IR_I32);
+    IrValue upper = bin(l, IR_AND, lift_load(l, IR_I32, sp64, IR_MEM_STACK), C32(l, 0xffff0000u));
+    store_update(l, sp64, sel(l, amd, value, bin(l, IR_OR, upper, value)), IR_MEM_STACK);
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
@@ -1839,7 +1891,10 @@ static void lift_compat_only(Lift *l) {
         IrValue want = bin(l, IR_AND, lift_read_reg(l, lift_modrm_reg(l), 2), three);
         IrValue less = cmp(l, IR_LTU, bin(l, IR_AND, x, three), want);
         IrValue adjusted = bin(l, IR_OR, bin(l, IR_AND, x, C(l, IR_I16, 0xfffc)), want);
-        lift_write(l, &dst, sel(l, less, adjusted, x));
+        // The CPU's read is no write yet: it writes when there is something to change.
+        IrValue value = sel(l, less, adjusted, x);
+        if (dst.mem) ir_store(l->b, dst.addr, value, dst.flags);
+        else lift_write(l, &dst, value);
         lift_flag_z(l, less);
         return;
     }
@@ -1882,8 +1937,10 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     }
     case X86_COMPAT_PUSHA: {
         IrValue orig_sp = lift_read_reg(l, X86_RSP, v);
+        first_push(l, lift_zext(l, bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, v)), IR_I64), v);
         for (unsigned r = 0; r < 8; ++r)
-            compat_push(l, v, r == X86_RSP ? orig_sp : lift_read_reg(l, r, v));
+            ir_put(l->b, pushed_slot(v, 8, r), r == X86_RSP ? orig_sp : lift_read_reg(l, r, v));
+        compat_push_all(l, v, 8);
         return;
     }
     case X86_COMPAT_POPA: {
@@ -1907,16 +1964,23 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     }
     case X86_COMPAT_ENTER: {
         uint64_t alloc = field(l, d->imm_pos, 2);
-        uint64_t level = field(l, d->imm_pos + 2, 1) & 31u;
+        unsigned level = (unsigned)field(l, d->imm_pos + 2, 1) & 31u, n = level + 1;
         IrValue bp = lift_read_reg(l, X86_RBP, 4);
-        compat_push(l, 4, bp);
-        IrValue frame = lift_read_reg(l, X86_RSP, 4);
-        // Each frame pointer is read after the pushes before it, which it may be.
-        for (uint64_t i = 1; i < level; ++i) {
-            IrValue at = lift_zext(l, bin(l, IR_SUB, bp, C32(l, 4 * i)), IR_I64);
-            compat_push(l, 4, lift_load(l, IR_I32, at, IR_MEM_STACK));
+        IrValue frame = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, 4));
+        if (!level) {
+            compat_push(l, 4, bp);
+        } else {
+            first_push(l, lift_zext(l, frame, IR_I64), 4);
+            ir_put(l->b, pushed_slot(4, n, 0), bp);
+            for (unsigned i = 1; i < level; ++i) {
+                IrValue at = lift_zext(l, bin(l, IR_SUB, bp, C32(l, 4 * i)), IR_I64);
+                ir_put(l->b, pushed_slot(4, n, i), lift_load(l, IR_I32, at, IR_MEM_STACK));
+            }
+            ir_put(l->b, pushed_slot(4, n, level), frame);
+            if (level > 1)
+                ir_call(l->b, &enter_helper, IR_VOID, lift_zext(l, bin(l, IR_SUB, bp, frame), IR_I64), C64(l, level), C64(l, 0));
+            compat_push_all(l, 4, n);
         }
-        if (level) compat_push(l, 4, frame);
         lift_write_reg(l, X86_RBP, 4, frame);
         if (alloc) lift_write_reg(l, X86_RSP, 4, bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, alloc)));
         return;

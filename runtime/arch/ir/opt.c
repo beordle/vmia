@@ -267,6 +267,15 @@ static void simplify(IrBlock *b) {
             op->a = op->b, op->b = tmp;
         }
 
+        // A choice that is made already: of a constant (a shift by an immediate keeps the flags when its
+        // count is 0, and reads them all for that), or between a value and itself.
+        if (op->op == IR_SELECT && op->a < i && op->b < i && op->c < i &&
+            (op->b == op->c || ir_is_plain_const(&b->ops[op->a]))) {
+            int first = op->b == op->c || (b->ops[op->a].imm & ir_mask((IrType)b->ops[op->a].ty));
+            same[i] = first ? op->b : op->c;
+            continue;
+        }
+
         flags_condition(b, op);
 
         // What a front end makes of a condition and its opposite (a flag's slot read back, then

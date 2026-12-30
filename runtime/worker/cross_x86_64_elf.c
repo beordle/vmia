@@ -67,13 +67,8 @@ static uint64_t host_tsc(void *ctx) {
 }
 
 static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, unsigned req) {
-    size_t ok = guest_memory_prefix(mem, (GuestAddress){addr}, size, req);
-    uint64_t bad = addr + ok;
-    size_t idx = 0;
-    if (mm_find_region(mem, bad, &idx)) return IR_FAULT_ACCERR;
-    if (mem->stack.size && bad >= mem->stack.start.value && bad - mem->stack.start.value < mem->stack.size)
-        return IR_FAULT_ACCERR;
-    return IR_FAULT_MAPERR;
+    int access = guest_memory_access_at(mem, addr + guest_memory_prefix(mem, (GuestAddress){addr}, size, req));
+    return access < 0 ? IR_FAULT_MAPERR : access ? IR_FAULT_ACCERR : IR_FAULT_NO_ACCESS;
 }
 
 static int guest_ir_read(void *ctx, uint64_t addr, void *out, size_t size) {

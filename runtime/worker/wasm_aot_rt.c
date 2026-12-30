@@ -852,10 +852,11 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uin
         if (space && snapshot_lazy_active(space->memory.lazy)) return 0;
         return ir_wasm_extent(wasm, address, size);
     }
-    size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
+    size_t bytes = size & (((uint32_t)1 << IR_WASM_ACCESS_SPAN_SHIFT) - 1);
     if (space && snapshot_lazy_active(space->memory.lazy)) {
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;
     }
+    if (size & IR_WASM_ACCESS_SPAN) return ir_wasm_span(wasm, address, size);
     uint32_t host = ir_wasm_access(wasm, address, size);
     if (host) ir_wasm_tlb_fill(wasm, address, host);
     return host;

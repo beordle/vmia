@@ -345,6 +345,72 @@ static void case_fault(void) {
     printf("fault %#x seen %d\n", value, fault_seen);
 }
 
+// Page faults of instructions that write to the stack, or read what they then write: which address and
+// which error code (a read's or a write's) the CPU gives, with none of the instruction done. ESP or EDX is
+// the start of a mapped page; the page below is unmapped for the guest (PROT_NONE), then read-only.
+static unsigned long page_fault_code, page_fault_address, page_fault_esp, page_fault_ebp;
+static void on_page_fault(int sig, siginfo_t *info, void *context) {
+    (void)sig;
+    greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
+    page_fault_code = (unsigned long)g[REG_ERR], page_fault_address = (unsigned long)(uintptr_t)info->si_addr;
+    page_fault_esp = (unsigned long)g[REG_RSP], page_fault_ebp = (unsigned long)g[REG_RBP];
+    g[REG_RIP] = (greg_t)(uintptr_t)c32_fault_resume;
+    g[REG_RSP] = stack_top; // and on, on a stack that is one
+}
+
+static void case_page_fault(void) {
+    static const struct { const char *name; uint8_t code[8]; uint8_t size, several; } insns[] = {
+        {"push %eax", {0x50}, 1, 0}, {"push %ds", {0x1e}, 1, 0}, {"push %fs", {0x0f, 0xa0}, 2, 0},
+        {"pusha", {0x60}, 1, 1}, {"enter $0,$0", {0xc8, 0, 0, 0}, 4, 0},
+        {"enter $0,$3", {0xc8, 0, 0, 3}, 4, 1}, {"lcall", {0x9a, 0, 0, 0, 0, 0x23, 0}, 7, 1},
+        {"add %eax,-4(%edx)", {0x01, 0x42, 0xfc}, 3, 0}, {"lock incl -4(%edx)", {0xf0, 0xff, 0x42, 0xfc}, 4, 0},
+        {"xchg %eax,-4(%edx)", {0x87, 0x42, 0xfc}, 3, 0}, {"shll -8(%edx)", {0xd1, 0x62, 0xf8}, 3, 0},
+        {"cmpxchg %ecx,-8(%edx)", {0x0f, 0xb1, 0x4a, 0xf8}, 4, 0}, {"btsl $3,-8(%edx)", {0x0f, 0xba, 0x6a, 0xf8, 3}, 5, 0},
+        {"fxsave -512(%edx)", {0x0f, 0xae, 0x82, 0, 0xfe, 0xff, 0xff}, 7, 2},
+        {"add %eax,-4098(%edx)", {0x01, 0x82, 0xfe, 0xef, 0xff, 0xff}, 6, 0}, // from the code's page on
+        // From a page that may only be read into one of no access.
+        {"add %eax,8190(%edx)", {0x01, 0x82, 0xfe, 0x1f, 0, 0}, 6, 0}, {"xchg %eax,8190(%edx)", {0x87, 0x82, 0xfe, 0x1f, 0, 0}, 6, 0},
+        {"mov %eax,8190(%edx)", {0x89, 0x82, 0xfe, 0x1f, 0, 0}, 6, 0}, {"mov 8190(%edx),%eax", {0x8b, 0x82, 0xfe, 0x1f, 0, 0}, 6, 0},
+        {"arpl %ax,-4(%edx)", {0x63, 0x42, 0xfc}, 3, 0},
+        {"mov %al,-1(%edx)", {0x88, 0x42, 0xff}, 3, 0}, {"mov -4(%edx),%eax", {0x8b, 0x42, 0xfc}, 3, 0},
+    };
+    enum { PAGES = 5 }; // the code, the one that ESP and EDX are the end of, theirs, a read-only one, one of no access
+    static char on[16384];
+    stack_t alternate = {.ss_sp = on, .ss_size = sizeof on}, none = {.ss_flags = SS_DISABLE};
+    struct sigaction action = {.sa_sigaction = on_page_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK}, old;
+    uint8_t *page = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (page == MAP_FAILED) return;
+    uint32_t top = (uint32_t)(uintptr_t)page + 8192;
+    memset(page, 1, PAGES * 4096); // there: a page not yet there is absent to the CPU, whatever it allows
+    mprotect(page + 3 * 4096, 4096, PROT_READ), mprotect(page + 4 * 4096, 4096, PROT_NONE);
+    sigaltstack(&alternate, NULL);
+    sigaction(SIGSEGV, &action, &old);
+    for (int readable = 0; readable < 2; ++readable) {
+        mprotect(page + 4096, 4096, readable ? PROT_READ : PROT_NONE);
+        for (size_t i = 0; i < sizeof insns / sizeof *insns; ++i) {
+            // mov $top, %esp; mov %esp, %edx; mov $top + 64, %ebp; the instruction; HLT
+            uint8_t *at = page;
+            uint32_t frame = top + 64;
+            *at++ = 0xbc, memcpy(at, &top, 4), at += 4;
+            *at++ = 0x89, *at++ = 0xe2;
+            *at++ = 0xbd, memcpy(at, &frame, 4), at += 4;
+            memcpy(at, insns[i].code, insns[i].size), at += insns[i].size;
+            *at = 0xf4;
+            page_fault_code = 99, page_fault_address = page_fault_esp = page_fault_ebp = 0;
+            compat_enter((uint32_t)(uintptr_t)page, stack_top);
+            printf("%s, page %s: code %lu", insns[i].name, readable ? "read-only" : "absent", page_fault_code);
+            // An instruction with several pushes may do those above a page it may not write, and of a
+            // large operand (2) CPUs say which byte they tried first: the last one, here.
+            if (page_fault_code & 4 && page_fault_address && !(insns[i].several && (readable || insns[i].several == 2)))
+                printf(" at %ld", (long)(page_fault_address - top));
+            printf(", esp %ld ebp %ld\n", (long)(page_fault_esp - top), (long)(page_fault_ebp - top));
+        }
+    }
+    sigaction(SIGSEGV, &old, NULL);
+    sigaltstack(&none, NULL);
+    munmap(page, PAGES * 4096);
+}
+
 static void case_smc(void) {
     unsigned char *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
                                -1, 0);
@@ -404,7 +470,7 @@ static const struct {
 } cases[] = {
     {"arith", c32_arith, NULL},     {"stack", c32_stack, NULL},   {"indirect", c32_indirect, NULL},
     {"string", c32_string, NULL},   {"legacy", c32_legacy, NULL}, {"float", c32_float, NULL},
-    {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
+    {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault}, {"page_fault", NULL, case_page_fault},
     {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
     {"x87_selectors", NULL, case_x87_selectors}, {"bcd", NULL, case_bcd},
     {"modes", NULL, case_modes},    {"push_selector", c32_push_selector, NULL}, {"tls_base", NULL, case_tls_base},

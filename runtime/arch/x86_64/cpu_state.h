@@ -208,6 +208,7 @@ enum {
     X86_HELPER_SEGMENT = 12,     // what a selector names (x86_cpu_segment)
     X86_HELPER_BCD = 13,         // DAA, DAS, AAA, AAS, AAM and AAD (bcd.h)
     X86_HELPER_X87_VALUE = 14, // x87.h, "Values"
+    X86_HELPER_ENTER = 15,     // the frame pointers a nested ENTER copies out of its own pushes (lift.c)
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];

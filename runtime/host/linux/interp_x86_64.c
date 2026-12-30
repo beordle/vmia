@@ -196,7 +196,10 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     }
     InterpThread *it = of(linux_thread_current());
     if (it && it->running && (signal == SIGSEGV || signal == SIGBUS)) {
-        it->fault = signal == SIGBUS ? IR_FAULT_BUS : info->si_code == SEGV_ACCERR ? IR_FAULT_ACCERR : IR_FAULT_MAPERR;
+        // The CPU's own P bit: clear for a page of no access, and for one nobody touched yet.
+        int present = (int)(((const ucontext_t *)context)->uc_mcontext.gregs[REG_ERR] & 1);
+        it->fault = signal == SIGBUS ? IR_FAULT_BUS
+                    : info->si_code != SEGV_ACCERR ? IR_FAULT_MAPERR : present ? IR_FAULT_ACCERR : IR_FAULT_NO_ACCESS;
         it->fault_address = (uint64_t)(uintptr_t)info->si_addr;
         siglongjmp(it->jump, 1);
     }

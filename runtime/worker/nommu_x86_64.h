@@ -43,20 +43,21 @@ static inline int nommu_x86_code_writable(const GuestMemory *memory, uint64_t pc
 static inline int nommu_x86_access_fault(const GuestMemory *memory, uint64_t addr, size_t size, unsigned need) {
     size_t allowed = guest_memory_prefix(memory, (GuestAddress){addr}, size, need);
     if (allowed == size) return 0;
-    uint64_t at = addr + allowed;
-    size_t index;
-    const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
-                                : mm_find_region(memory, at, &index)                 ? guest_region_at(memory, index)
-                                                                                     : NULL;
-    if (!region) return IR_FAULT_MAPERR;
-    return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;
+    int access = guest_memory_access_at(memory, addr + allowed);
+    if (access < 0) return IR_FAULT_MAPERR;
+    return ((unsigned)access & need) == need ? IR_FAULT_BUS : access ? IR_FAULT_ACCERR : IR_FAULT_NO_ACCESS;
 }
 
-// The address of a page fault that an access from `addr` on met: its first byte in a page that does
-// not allow it. No access spans more than two pages, so where the first allows it, that is the second's.
-static inline uint64_t nommu_x86_fault_address(const GuestMemory *memory, uint64_t addr, unsigned need) {
-    uint64_t rest = 4096 - (addr & 4095);
-    return guest_memory_prefix(memory, (GuestAddress){addr}, rest, need) == rest ? addr + rest : addr;
+// The page fault `exit` of an access that began at exit->info: at its first byte in a page that does not
+// allow it, and what is there. No access spans more than two pages, so where the first allows it, that is
+// the second's. A write's (exit->write) looked for as one: what an instruction reads that it then writes
+// (IR_MEM_UPDATE) may fail in the second page, and its write in the first.
+static inline void nommu_x86_page_fault(const GuestMemory *memory, IrExit *exit) {
+    unsigned need = exit->write ? GUEST_WRITE : GUEST_READ;
+    uint64_t rest = 4096 - (exit->info & 4095);
+    if (guest_memory_prefix(memory, (GuestAddress){exit->info}, rest, need) == rest) exit->info += rest;
+    int fault = nommu_x86_access_fault(memory, exit->info, 1, need);
+    if (fault) exit->fault = (uint8_t)fault; // (else what is behind the page is gone: IR_FAULT_BUS)
 }
 
 static inline int nommu_x86_memory_read(const GuestMemory *memory, uint64_t addr, void *out, size_t size) {

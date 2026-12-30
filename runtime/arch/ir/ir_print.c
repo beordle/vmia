@@ -63,6 +63,7 @@ void ir_print(const IrBlock *b, FILE *out) {
             if (op->op == IR_ATOMIC_RMW) fprintf(out, " rmw%u", (unsigned)op->imm);
             if (op->aux & IR_MEM_ALIGNED) fprintf(out, " aligned");
             if (op->aux & IR_MEM_STACK) fprintf(out, " stack");
+            if (op->aux & IR_MEM_UPDATE) fprintf(out, " update");
             break;
         case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
         case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:

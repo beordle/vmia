@@ -70,6 +70,8 @@ static int spread_write(void *w, uint64_t address, const void *in, size_t size) 
     return 0;
 }
 
+static unsigned spans_asked, spans_found; // IR_WASM_ACCESS_SPAN
+
 // The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
@@ -84,6 +86,11 @@ __attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint3
                                                                             uint32_t size) {
     IrWasmContext *c = (IrWasmContext *)(uintptr_t)context;
     if (size & IR_WASM_ACCESS_EXTENT) return ir_wasm_extent(c, address, size);
+    if (size & IR_WASM_ACCESS_SPAN) {
+        uint32_t span = ir_wasm_span(c, address, size);
+        ++spans_asked, spans_found += span != 0;
+        return span;
+    }
     uint32_t host = ir_wasm_access(c, address, size);
     if (host) ir_wasm_tlb_fill(c, address, host);
     return host || !spread ? host : spread_access((const GuestWindow *)(uintptr_t)c->window, address, size);
@@ -849,6 +856,8 @@ static int check_regions(const IrBlock *const *blocks, unsigned count) {
         }
         for (uint32_t i = 0; !what && i < r->count; ++i) {
             if (in[i] != r->in[i] || (i && !in[i])) what = "how many jumps lead to a block";
+            if (what) fprintf(stderr, "block %#llx of the region at %#llx: %u jumps, not %u\n", (unsigned long long)blocks[r->block[i]]->pc,
+                              (unsigned long long)blocks[r->block[0]]->pc, in[i], r->in[i]);
             if (!back[i] != !r->loop[i]) what = "where the loops are";
             stats_region_joins += in[i] > 1;
         }
@@ -2622,7 +2631,9 @@ static int cut_blocks(const IrBlock *const *list, unsigned n, IrBlock *cut, cons
     int failed = cuts.count < n;
     for (size_t i = 0; !failed && i < cuts.count; ++i) {
         if (x86_lift_block(&cut[made], cuts.pc[i], src, &options) || ir_check(&cut[made], why, sizeof why)) failed = 1;
-        for (uint32_t k = 1; !failed && k < cut[made].ninsns; ++k) failed = ir_cut_at(&cuts, cut[made].insn_pc[k]);
+        if (failed) fprintf(stderr, "cut block at %#llx: %s\n", (unsigned long long)cuts.pc[i], why);
+        for (uint32_t k = 1; !failed && k < cut[made].ninsns; ++k)
+            if ((failed = ir_cut_at(&cuts, cut[made].insn_pc[k]))) fprintf(stderr, "cut block at %#llx goes past a cut\n", (unsigned long long)cuts.pc[i]);
         cut_list[made] = &cut[made];
         ++made;
     }
@@ -2698,6 +2709,7 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
         unsigned ntodo = 0, n = 0;
         todo[ntodo++] = vex ? vex_starts[rn(vex_nstarts)] : code_place();
         options.superblock = rn(2); // half the cases in superblocks, as the interpreting engines lift
+        options.compat = rn(3) == 0; // the same bytes as 32-bit code
         while (ntodo && n < (unsigned)(1 + rn(MAX_BLOCKS))) {
             uint64_t pc = todo[--ntodo];
             if (block_of(list, n, pc) >= 0 || pc < text_addr || pc >= text_addr + text_size) continue;
@@ -2717,6 +2729,7 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
         x86_cpu_state_init(&s, &env);
         for (int r = 0; r < 16; ++r) s.gpr[r] = x86_value();
         s.gpr[4] = 0x1000 + rn(WINDOW - 0x2000); // rsp
+        if (rn(2)) s.gpr[5] = s.gpr[4] + rn(256); // a frame pointer
         x86_cpu_state_set_rflags(&s, rnd() & 0x8d5);
         for (int i = 0; i < 16 * 16; ++i) s.fx[X86_FX_XMM + i] = (unsigned char)rnd();
         if (vex) {
@@ -2756,6 +2769,7 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
                 memcpy(st + 16 * i, v, 16);
             }
         }
+        for (int r = 0; options.compat && r < 16; ++r) s.gpr[r] = r < 8 ? (uint32_t)s.gpr[r] : 0;
         s.fs_base = rn(WINDOW), s.gs_base = rn(WINDOW); // thread pointers into the window
         s.rip = blocks[0].pc;
         random_window();
@@ -2780,6 +2794,45 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
     return 0;
 }
 
+// Regions of shapes that chance seldom makes: what a region leaves out for want of room. Letters are
+// blocks in the order of their addresses; one in `big` has as many operations as a region holds. `with_region`: blocks that must have one.
+static int region_shape(const char *const *jumps_of, const char *big, const char *with_region) {
+    static IrBlock blocks[8];
+    const IrBlock *list[8];
+    uint32_t order[8];
+    unsigned n = 0;
+    for (; jumps_of[n]; ++n) {
+        IrBlock *b = &blocks[n];
+        ir_block_init(b, &small_guest);
+        ir_block_reset(b, 0x1000 + 16 * n);
+        ir_begin_insn(b, b->pc);
+        IrValue v = ir_get(b, IR_I32, 8);
+        for (unsigned k = 0; k < (strchr(big, 'A' + (int)n) ? IR_REGION_OPS : 1); ++k) ir_put(b, 8, v);
+        const char *to = jumps_of[n];
+        if (to[0] && to[1]) ir_term_branch(b, v, 0x1000 + 16 * (uint64_t)(to[0] - 'A'), 0x1000 + 16 * (uint64_t)(to[1] - 'A'));
+        else if (to[0]) ir_term_jump(b, 0x1000 + 16 * (uint64_t)(to[0] - 'A'));
+        else ir_term_jump(b, 0x9000);
+        list[n] = b, order[n] = n;
+    }
+    int failed = check_regions(list, n);
+    IrRegionPlan plan;
+    if (failed || ir_region_plan(&plan, list, order, n)) return 1;
+    for (const char *w = with_region; *w; ++w)
+        if (plan.rooted[*w - 'A'] < 0) failed = 1, fprintf(stderr, "no region at block %c of the shape %s\n", *w, big);
+    ir_region_plan_destroy(&plan);
+    for (unsigned i = 0; i < n; ++i) ir_block_destroy(&blocks[i]);
+    return failed;
+}
+
+static int region_shapes(void) {
+    // B and C have no room beside A, and only they lead to D, a loop's way in: the loop is D's region.
+    static const char *const join[] = {"BC", "D", "D", "E", "F", "EG", "", NULL};
+    // C and D jump to each other, and D is the way in by B, which has no room: in A's region, C's jump to D
+    // would go into a loop past its header.
+    static const char *const crossed[] = {"BC", "D", "D", "C", NULL};
+    return region_shape(join, "BC", "DE") || region_shape(crossed, "B", "");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "loops") && strcmp(argv[1], "flags") &&
                      strcmp(argv[1], "x86") && strcmp(argv[1], "vex") && strcmp(argv[1], "x87")) ||
@@ -2797,7 +2850,7 @@ int main(int argc, char **argv) {
     memset(context, 0, sizeof(*context));
     paged_a = paged_window(window_a);
     paged_b = paged_window(window_b);
-    int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count)
+    int failed = !strcmp(argv[1], "ir") ? region_shapes() || run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
                : !strcmp(argv[1], "loops") ? run_loop_cases(count)
                : !strcmp(argv[1], "flags") ? run_flags_cases(count)
@@ -2808,11 +2861,16 @@ int main(int argc, char **argv) {
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",
            argv[1], argv[2], stats_cases, stats_apart, stats_blocks, stats_chained, stats_ops, stats_exits[0], stats_exits[1],
            stats_exits[2], stats_exits[3], stats_refused);
+    if (spans_asked) printf("  %u spans of the stack looked for, %u in one piece\n", spans_asked, spans_found);
     if (stats_versions) printf("  %u blocks in two versions, %u ran as one that assumes\n", stats_versions, stats_assumed);
     printf("  %u regions, %u loops and %u joins in them; %u cases with code cut from others', %u blocks compared with the cut ones\n",
            stats_regions, stats_region_loops, stats_region_joins, stats_cut, stats_cut_compared);
     if (!failed && count >= 1000 && !strcmp(argv[1], "cfg") && (!stats_regions || !stats_region_loops || !stats_region_joins)) {
         fprintf(stderr, "no region, loop or join: the cases test none\n");
+        return 1;
+    }
+    if (!failed && count >= 1000 && !strcmp(argv[1], "x86") && (!spans_found || spans_found == spans_asked)) {
+        fprintf(stderr, "every span of the stack was found, or none: the cases test one half\n");
         return 1;
     }
     if (!failed && count >= 1000 && !strcmp(argv[1], "x86") && (!stats_cut || !stats_cut_compared)) {

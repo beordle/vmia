@@ -124,6 +124,34 @@ IrRegionEdge ir_region_edge(const IrRegion *r, uint32_t from, uint32_t to, uint3
     return IR_REGION_LEAVES;
 }
 
+// Leaves out of taken[] what only blocks that did not fit lead to: nothing in the region would enter it
+// (IR_REGION_ON: from a block that runs before it). What it dominates stays its own region's.
+static uint32_t reached_only(Graph *g, uint32_t *taken, uint32_t *where, uint32_t n) {
+    uint8_t in[IR_REGION_BLOCKS] = {1};
+    uint32_t now[IR_REGION_BLOCKS], kept = 0;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t op = 0;
+            uint64_t pc;
+            while (in[i] && jump(g->blocks[taken[i]], &op, &pc)) {
+                int64_t to = find(g, pc);
+                for (uint32_t k = 0; to >= 0 && k < n; ++k)
+                    if (taken[k] == (uint32_t)to && !in[k] && g->post[to] < g->post[taken[i]]) in[k] = 1, changed = 1;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!in[i]) {
+            if (in[where[i]]) g->root[taken[i]] = 1;
+            continue;
+        }
+        // Its dominator is on every way to it, and before it in taken[].
+        now[i] = kept, taken[kept] = taken[i], where[kept] = now[where[i]], ++kept;
+    }
+    return kept;
+}
+
 // The blocks `root` dominates, as many as a region holds. A block that no longer fits becomes a root.
 static void grow(Graph *g, uint32_t root, IrRegion *r) {
     uint32_t taken[IR_REGION_BLOCKS], where[IR_REGION_BLOCKS], ops = g->blocks[root]->nops;
@@ -138,6 +166,7 @@ static void grow(Graph *g, uint32_t root, IrRegion *r) {
             else g->root[c] = 1;
         }
     }
+    n = reached_only(g, taken, where, n);
     // In reverse postorder, which a dominator always comes first in.
     uint8_t position[IR_REGION_BLOCKS] = {0};
     for (uint32_t i = 0; i < n; ++i) {

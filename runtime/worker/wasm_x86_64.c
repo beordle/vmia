@@ -4311,7 +4311,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             t->interpreted_blocks += ran > 0 ? (uint64_t)ran : 1;
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0 && !a64 && exit.kind == IR_EXIT_FAULT && exit.fault != IR_FAULT_GENERAL) {
-                exit.info = nommu_x86_fault_address(&self->space.memory, exit.info, exit.write ? GUEST_WRITE : GUEST_READ);
+                nommu_x86_page_fault(&self->space.memory, &exit);
                 if (compat) exit.info = (uint32_t)exit.info; // 32-bit code's go on at 0
             }
             if (kind == 0) {

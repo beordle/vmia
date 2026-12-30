@@ -180,6 +180,15 @@ typedef struct {
     uint8_t writable;
 } AddrSlot;
 
+// Accesses of a block at fixed distances, [low, high), of what a register held as the block began.
+typedef struct {
+    IrValue root;
+    int64_t low, high;
+    uint8_t kind;  // IrWasmSpan
+    uint8_t found; // its local has its host address, or 0: it is not in one piece
+} Span;
+enum { SPANS = 2 };
+
 typedef struct {
     uint32_t off;
     uint32_t bytes;
@@ -210,7 +219,7 @@ typedef struct {
     const IrBlock *const *blocks; // the module's, sorted by pc (`order`)
     const uint32_t *order;
     size_t count;
-    const uint16_t *cold; // one-based recovery lists indexed by exit, NULL for eager blocks
+    const uint16_t *cold; // schedule_cold's of the block, or NULL: nothing is left to its ways out
     uint32_t *local; // each operation's value's local
     uint32_t state, slot, off; // locals: the state, host_address's
     uint32_t t32[TEMP32], t64[TEMP64], t128[TEMP128];
@@ -234,7 +243,9 @@ typedef struct {
     uint32_t ndef;
     // Intra-block Software-TLB CSE (reuses a page's address across same-base accesses).
     uint32_t addr_slots;
-    uint32_t addr_base[ADDR_CACHE], addr_off[ADDR_CACHE];
+    uint32_t addr_page[ADDR_CACHE], addr_delta[ADDR_CACHE]; // locals, an i64 and an i32: of each page found, as IrWasmTlb
+    Span span[SPANS];
+    uint32_t nspans, span_host[SPANS]; // (locals, i32s)
     AddrSlot addr_cache[ADDR_CACHE];
     uint32_t addr_n;
     SymAddr *sym;
@@ -595,6 +606,13 @@ static void def_flush_overlap(Fn *f, uint32_t off, uint32_t bytes) {
         }
         f->def[i].dirty = 0;
     }
+}
+
+// What is overwritten there before anything reads it: nothing to write of a slot that lies inside.
+static void def_drop(Fn *f, uint32_t off, uint32_t bytes) {
+    for (uint32_t i = 0; i < f->ndef; ++i)
+        if (off <= f->def[i].off && f->def[i].off + f->def[i].bytes <= off + bytes) f->def[i].dirty = 0;
+    def_flush_overlap(f, off, bytes);
 }
 
 // Whether the slot at `off` is of the guest's flags: written again by nearly every instruction, so
@@ -1334,55 +1352,45 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
 }
 
 static unsigned fault_flags(const IrOp *o, int write) {
+    write |= o->aux & IR_MEM_UPDATE;
     unsigned flags = (write ? IR_WASM_EXIT_WRITE : 0) | ((o->aux & IR_MEM_STACK) ? IR_WASM_EXIT_STACK : 0);
     if (!write && (o->op == IR_ATOMIC_RMW || o->op == IR_CMPXCHG)) flags |= ir_type_bytes((IrType)o->ty) * IR_WASM_EXIT_UPDATE;
     return flags;
 }
 
-// Schedule only single-exit cold chains. Keep a shared operand eager when
-// its users would need it at different exits. This bounds code duplication
-// without changing the IR, in particular the interpreter's recovery hints.
-enum { COLD_LIMIT = 512 };
+// The cold operations that the way through a block does not run at all, but a way out of it, where it
+// needs them (recover_cold). at[i] of such a PUT is its killer's index, of such a value COLD_VALUE, and
+// of every other operation 0. Each of the ways out has a copy: a PUT that more of them need than
+// COLD_EXITS is done on the way through, as is a value that anything done there uses.
+enum { COLD_LIMIT = 512, COLD_EXITS = 6, COLD_VALUE = UINT16_MAX };
 static void schedule_cold(Fn *f, uint16_t *at) {
     const IrBlock *b = f->block;
+    uint8_t eager[COLD_LIMIT] = {0};
     f->cold = NULL;
     if (b->nops > COLD_LIMIT) return;
-    uint32_t next = b->nops, second = b->nops;
     memset(at, 0, b->nops * sizeof(*at));
     for (uint32_t i = b->nops; i-- > 0;) {
         const IrOp *o = &b->ops[i];
-        if (ir_op_exits(o)) {
-            second = next;
-            next = i;
+        if (o->flags & IR_OP_COLD) {
+            if (o->op == IR_PUT) {
+                uint32_t exits = 0, killer = i + 1, end = (uint32_t)o->imm + ir_type_bytes((IrType)o->sty);
+                for (; killer < b->nops; ++killer) {
+                    const IrOp *k = &b->ops[killer];
+                    if (k->op == IR_PUT && k->imm < end && o->imm < k->imm + ir_type_bytes((IrType)k->sty)) break;
+                    exits += (uint32_t)ir_op_exits(k);
+                }
+                if (killer < b->nops && exits <= COLD_EXITS) at[i] = (uint16_t)killer;
+            } else if (!eager[i]) {
+                at[i] = COLD_VALUE;
+            }
+        }
+        if (at[i]) {
+            f->cold = at;
             continue;
         }
-        if (!(o->flags & IR_OP_COLD)) continue;
-        // A PUT may be needed at several exits before its killer. Aligned
-        // accesses have two fault sites, and a normal side branch stays hot.
-        if (o->op == IR_PUT && next < b->nops) {
-            const IrOp *exit = &b->ops[next];
-            int single = exit->op == IR_EXIT_IF ? exit->aux != IR_TRAP_NONE : !(exit->aux & IR_MEM_ALIGNED);
-            if (single && ir_op_cold_put_applies(b, i, next) &&
-                (second == b->nops || !ir_op_cold_put_applies(b, i, second)))
-                at[i] = (uint16_t)(next + 1);
-        }
-        // Before visiting a definition, at[v] records its users' common
-        // destination. UINT16_MAX pins it to the main path.
-        uint16_t dest = at[i] == UINT16_MAX ? 0 : at[i];
         const IrValue args[] = {o->a, o->b, o->c};
-        for (unsigned k = 0; k < 3; ++k) {
-            IrValue v = args[k];
-            if (v >= i || !(b->ops[v].flags & IR_OP_COLD)) continue;
-            at[v] = !dest || (at[v] && at[v] != dest) ? UINT16_MAX : dest;
-        }
-        // Prepend in reverse SSA order. A nonzero link on a cold op
-        // suppresses its original emission, including the last list item.
-        at[i] = 0;
-        if (dest) {
-            at[i] = at[dest - 1] ? at[dest - 1] : UINT16_MAX;
-            at[dest - 1] = (uint16_t)(i + 1);
-            f->cold = at;
-        }
+        for (unsigned k = 0; k < 3; ++k)
+            if (args[k] < i) eager[args[k]] = 1;
     }
 }
 
@@ -1401,13 +1409,66 @@ static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t addres
     exit_end(f, IR_EXIT_FAULT, kind, 0, fault_flags(o, write), o->insn);
 }
 
+// The spans of a block: what it does to the stack, of what its stack pointer and its frame pointer held
+// as it began. A frame pointer is a register as any other where the guest has no use for one, and a
+// pointer to anything else misses the context's `span` over and over: it is taken for one in 32-bit code
+// that goes below it, or that takes its stack pointer from it.
+static void spans_of(Fn *f) {
+    const IrBlock *b = f->block;
+    const IrGuest *g = b->guest;
+    int below = 0;
+    f->nspans = 0;
+    if (!g->stack_offset_count || f->streams) return;
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *o = &b->ops[i];
+        uint32_t bytes = 0;
+        int write = o->op != IR_LOAD && o->op != IR_LOAD_STATE;
+        IrValue addr = o->a;
+        switch ((IrOpcode)o->op) {
+        case IR_LOAD: case IR_ATOMIC_RMW: case IR_CMPXCHG: bytes = ir_type_bytes((IrType)o->ty); break;
+        case IR_STORE: bytes = ir_type_bytes((IrType)o->sty); break;
+        case IR_LOAD_STATE: bytes = ir_state_span_bytes(o->imm); break;
+        case IR_STORE_STATE: bytes = o->b == IR_NONE ? ir_state_span_bytes(o->imm) : 0; break;
+        case IR_PUT: if (o->imm != g->stack_offsets[0]) continue; break;
+        default: continue;
+        }
+        if (addr >= i || !f->sym[addr].valid || b->ops[f->sym[addr].root].op != IR_GET) continue;
+        uint64_t reg = b->ops[f->sym[addr].root].imm;
+        int frame = g->stack_offset_count > 1 && reg == g->stack_offsets[1];
+        if (!frame && reg != g->stack_offsets[0]) continue;
+        if (frame && !b->compat) continue;
+        if (!bytes) { // the PUT
+            below |= frame;
+            continue;
+        }
+        int64_t low = f->sym[addr].off, high = low + bytes;
+        if (frame && low < 0) below = 1;
+        if (bytes > IR_WASM_SPAN_MAX) continue; // (XSAVE's area)
+        uint32_t k = 0;
+        while (k < f->nspans && f->span[k].root != f->sym[addr].root) ++k;
+        if (k == SPANS) continue;
+        if (k == f->nspans) f->span[f->nspans++] = (Span){.root = f->sym[addr].root, .low = low, .high = high,
+                                                          .kind = frame ? IR_WASM_SPAN_FRAME_READ : IR_WASM_SPAN_STACK};
+        Span *s = &f->span[k];
+        // What would make it too long is left out: it is looked at as any other access is.
+        if ((high > s->high ? high : s->high) - (low < s->low ? low : s->low) > IR_WASM_SPAN_MAX) continue;
+        if (low < s->low) s->low = low;
+        if (high > s->high) s->high = high;
+        if (write && frame) s->kind = IR_WASM_SPAN_FRAME;
+    }
+    uint32_t kept = 0;
+    for (uint32_t k = 0; k < f->nspans; ++k)
+        if (f->span[k].kind == IR_WASM_SPAN_STACK || below) f->span[kept++] = f->span[k];
+    f->nspans = kept;
+}
+
 // Pre-analyzes a single block to trace symbolic (base, const_offset) chains through IR_GET/IR_PUT,
 // IR_ADD/IR_SUB with constants, and IR_ZEXT(i32->i64), and counts how many memory ops share each root.
 static void prepare_block(Fn *f, uint16_t *cold_at) {
     schedule_cold(f, cold_at);
     f->flags_op = 0, f->flags_settled = 0, f->flags_joined = 0;
     if (f->flags) f->flags_index = (uint32_t)block_at(f, f->block->pc);
-    f->addr_n = 0;
+    f->addr_n = 0, f->nspans = 0;
     if (!f->addr_slots || !f->sym || !f->root_uses) return;
     const IrBlock *b = f->block;
     uint32_t n = b->nops;
@@ -1536,6 +1597,7 @@ static void prepare_block(Fn *f, uint16_t *cold_at) {
         default: break;
         }
     }
+    spans_of(f);
 }
 
 // What the blocks do where the page table does not have it: past a page's end, a page not entered, one
@@ -1589,15 +1651,55 @@ static void loop_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
     get(f, f->slot);
 }
 
+// The host address of the access of `size` bytes at `address` where it is one of a span of the block's
+// (spans_of), on the stack, and how far from there; -1: it is not. The span is looked for before the first
+// of them; where it is not in one piece, or does not allow all that is done to it, each looks for itself.
+static int32_t span_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr, uint32_t size, int write_outside,
+                            int store) {
+    if (!f->nspans || addr >= f->block->nops || !f->sym[addr].valid) return -1;
+    for (uint32_t k = 0; k < f->nspans; ++k) {
+        Span *s = &f->span[k];
+        if (s->root != f->sym[addr].root || f->sym[addr].off < s->low || f->sym[addr].off + size > s->high) continue;
+        uint32_t from = (uint32_t)(f->sym[addr].off - s->low), bytes = (uint32_t)(s->high - s->low), class = 0;
+        if (!s->found) {
+            const uint32_t at = (uint32_t)offsetof(IrWasmContext, span) + s->kind * (uint32_t)sizeof((IrWasmContext *)0)->span[0];
+            while (ir_wasm_span_bytes(class) < bytes) ++class;
+            if (from) get(f, address), i64c(f, from), op(f, OP_I64_SUB), set(f, address);
+            get(f, address), get(f, L_CONTEXT), mem(f, OP_I64_LOAD, at), op(f, OP_I64_SUB);
+            get(f, L_CONTEXT), mem(f, OP_I64_LOAD, at + 8 + 8 * class), op(f, OP_I64_LT_U);
+            if_likely(f, T_I32);
+            get(f, address), op(f, OP_I32_WRAP_I64);
+            get(f, L_CONTEXT), mem(f, OP_I32_LOAD, at + 8 + 8 * IR_WASM_SPAN_CLASSES), op(f, OP_I32_ADD);
+            op(f, OP_ELSE);
+            get(f, L_CONTEXT), get(f, address), i32c(f, (int32_t)(bytes | (s->kind + 1u) << IR_WASM_ACCESS_SPAN_SHIFT));
+            op(f, OP_CALL), uleb(f->b, fn_mem_slow(f));
+            op(f, OP_END);
+            set(f, f->span_host[k]);
+            if (from) get(f, address), i64c(f, from), op(f, OP_I64_ADD), set(f, address);
+            s->found = 1;
+        }
+        get(f, f->span_host[k]);
+        if_likely(f, T_I32);
+        get(f, f->span_host[k]);
+        op(f, OP_ELSE);
+        host_address_slow(f, o, address, size, write_outside, store);
+        if (from) i32c(f, (int32_t)from), op(f, OP_I32_SUB);
+        op(f, OP_END);
+        return (int32_t)from;
+    }
+    return -1;
+}
+
 // The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
 // read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
 // the page an access of the same base in this block found, else the context's page table (wasm.h,
 // "Memory"), and else the import "access", whose 0 faults. The same for every address the guest has,
 // 32-bit code's, the stack's and thread-local storage's too: guest code is wide, and what it runs
-// into is the size of the code made for it (39-aot.md, section 10.19).
-static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_val, uint32_t size, int aligned,
+// into is the size of the code made for it (39-aot.md, section 10.19). Returns how far from what is on
+// the stack the access is, for its instruction's offset: only one of a span is not at it.
+static uint32_t host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_val, uint32_t size, int aligned,
                          int write_misaligned, int write_outside, int store, int can_cache) {
-    enum { PAGE = 1 << GUEST_WINDOW_PAGE_SHIFT, NO_OFFSET = 0x100000 };
+    enum { PAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
     if (aligned && size > 1) {
         get(f, address);
         i64c(f, size - 1);
@@ -1611,78 +1713,68 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
 
     if (f->streams) {
         loop_address(f, o, address, size, store);
-        return;
+        return 0;
     }
 
-    int record_slot = -1;
-    AddrSlot *upgrade = NULL;
+    int32_t from = can_cache ? span_address(f, o, address, addr_val, size, write_outside, store) : -1;
+    if (from >= 0) return (uint32_t)from;
+
+    AddrSlot *slot = NULL;
+    int known = 0;
     if (can_cache && f->addr_slots && f->sym && addr_val < f->block->nops && f->sym[addr_val].valid) {
         SymAddr s = f->sym[addr_val];
-        for (uint32_t k = 0; k < f->addr_n; ++k) {
+        for (uint32_t k = 0; k < f->addr_n && !known; ++k) {
             AddrSlot *e = &f->addr_cache[k];
             if (e->root != s.root || e->width != s.width) continue;
-            if (!store || e->writable) {
-                int64_t delta = s.off - e->off0;
-                if (delta > -PAGE && delta < PAGE) {
-                    get(f, f->addr_off[e->slot]);
-                    if (delta != 0) i32c(f, delta), op(f, OP_I32_ADD);
-                    tee(f, f->off);
-                    i32c(f, PAGE - (int64_t)size);
-                    op(f, OP_I32_LE_U);
-                    if_likely(f, T_I32);
-                    get(f, f->addr_base[e->slot]), get(f, f->off), op(f, OP_I32_ADD);
-                    op(f, OP_ELSE);
-                    host_address_slow(f, o, address, size, write_outside, store);
-                    op(f, OP_END);
-                    return;
-                }
-            } else {
-                upgrade = e;
-            }
+            known = (!store || e->writable) && s.off - e->off0 > -PAGE && s.off - e->off0 < PAGE;
+            if (known || (store && !e->writable)) slot = e;
         }
-        if (f->root_uses[s.root] >= 2) {
-            if (upgrade) {
-                record_slot = (int)upgrade->slot;
-                upgrade->off0 = s.off;
-                upgrade->writable = 1;
-            } else if (f->addr_n < f->addr_slots) {
-                uint32_t sl = f->addr_n;
-                record_slot = (int)sl;
-                f->addr_cache[f->addr_n++] = (AddrSlot){
-                    .root = s.root, .off0 = s.off, .slot = sl, .width = s.width, .writable = store ? 1 : 0};
-            }
+        if (!known && !slot && f->root_uses[s.root] >= 2 && f->addr_n < f->addr_slots) {
+            slot = &f->addr_cache[f->addr_n];
+            *slot = (AddrSlot){.root = s.root, .slot = f->addr_n++, .width = s.width};
         }
+        if (slot && !known) slot->off0 = s.off, slot->writable = store ? 1 : 0;
     }
 
     op(f, OP_BLOCK), put(f->b, T_I32);
     op(f, OP_BLOCK), put(f->b, T_EMPTY);
-    tlb_entry(f, address), tee(f, f->slot), mem(f, OP_I64_LOAD, tlb_page_offset(store));
-    get(f, address);
-    if (size > 1) i64c(f, size - 1), op(f, OP_I64_ADD);
-    i64c(f, ~UINT64_C(0xfff)), op(f, OP_I64_AND), op(f, OP_I64_NE);
-    branch_hint(f, 0), op(f, OP_BR_IF), uleb(f->b, 0);
-    get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->slot), mem(f, OP_I32_LOAD, tlb_delta_offset(store));
-    op(f, OP_I32_ADD);
-    if (record_slot >= 0) {
-        tee(f, f->slot);
-        get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, PAGE - 1), op(f, OP_I32_AND), tee(f, f->addr_off[record_slot]);
-        op(f, OP_I32_SUB), set(f, f->addr_base[record_slot]);
-        get(f, f->slot);
+    // The page's number first, then what the table has: a load right before its comparison is part of
+    // it, one with anything between is done twice (V8's x64 back end keeps the first, as it may trap).
+    if (known) {
+        // All of the access in that page: a page is not known to be followed by the next one.
+        get(f, address), get(f, f->addr_page[slot->slot]), op(f, OP_I64_SUB);
+        i64c(f, PAGE - (int64_t)size), op(f, OP_I64_GT_U);
+        branch_hint(f, 0), op(f, OP_BR_IF), uleb(f->b, 0);
+        get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->addr_delta[slot->slot]);
+    } else {
+        // (The entry is of the first byte's page: the last byte's is only there when they are one.)
+        tlb_entry(f, address), set(f, f->slot);
+        get(f, address);
+        if (size > 1) i64c(f, size - 1), op(f, OP_I64_ADD);
+        i64c(f, ~UINT64_C(0xfff)), op(f, OP_I64_AND);
+        if (slot) tee(f, f->addr_page[slot->slot]);
+        get(f, f->slot), mem(f, OP_I64_LOAD, tlb_page_offset(store)), op(f, OP_I64_NE);
+        branch_hint(f, 0), op(f, OP_BR_IF), uleb(f->b, 0);
+        get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->slot), mem(f, OP_I32_LOAD, tlb_delta_offset(store));
+        if (slot) tee(f, f->addr_delta[slot->slot]);
     }
+    op(f, OP_I32_ADD);
     op(f, OP_BR), uleb(f->b, 1);
     op(f, OP_END);
-    if (record_slot >= 0) i32c(f, NO_OFFSET), set(f, f->addr_off[record_slot]);
+    // No page: what is far from every access that asks for it, which are less than one away from this.
+    if (slot && !known) get(f, address), i64c(f, INT64_C(1) << 62), op(f, OP_I64_ADD), set(f, f->addr_page[slot->slot]);
     host_address_slow(f, o, address, size, write_outside, store);
     op(f, OP_END);
+    return 0;
 }
 
-static void load(Fn *f, IrType ty) {
+static void load(Fn *f, IrType ty, uint32_t offset) {
     switch (ty) {
-    case IR_I8: mem(f, OP_I32_LOAD8_U, 0); break;
-    case IR_I16: mem(f, OP_I32_LOAD16_U, 0); break;
-    case IR_I32: mem(f, OP_I32_LOAD, 0); break;
-    case IR_I64: mem(f, OP_I64_LOAD, 0); break;
-    default: mem_simd(f, V_LOAD, 0); break;
+    case IR_I8: mem(f, OP_I32_LOAD8_U, offset); break;
+    case IR_I16: mem(f, OP_I32_LOAD16_U, offset); break;
+    case IR_I32: mem(f, OP_I32_LOAD, offset); break;
+    case IR_I64: mem(f, OP_I64_LOAD, offset); break;
+    default: mem_simd(f, V_LOAD, offset); break;
     }
 }
 
@@ -2467,9 +2559,10 @@ static uint32_t full_function(const Fn *f) {
 static void go_full(Fn *f) {
     Fn arm = *f;
     def_flush(&arm, 0);
+    // What is pending may take registers from the state (IrFlagsBlock.held_at).
+    hot_flush(&arm, arm.hot_dirty);
     flags_commit(&arm);
     if (arm.flags && arm.flags->any_pending) i32c(&arm, 0), op(&arm, OP_GLOBAL_SET), uleb(f->b, G_FLAGS_ID);
-    hot_flush_loop(&arm);
     // The function that is entered takes the fuel this one has already taken for the block.
     get(&arm, L_CONTEXT), get(&arm, L_FUEL), i32c(&arm, 1), op(&arm, OP_I32_ADD);
     for (uint32_t k = 0; k < arm.mod_nhot; ++k) get(&arm, 2u + k);
@@ -2739,16 +2832,16 @@ static int emit_operation(Fn *f, uint32_t i) {
     case IR_LOAD: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0, 1);
-        load(f, ty);
+        uint32_t from = host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0, 1);
+        load(f, ty, from);
         break;
     }
     case IR_STORE: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, o->a, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1, 1);
+        uint32_t from = host_address(f, o, address, o->a, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1, 1);
         value_as(f, o->b, sty);
-        store_at(f, sty, 0);
+        store_at(f, sty, from);
         return 0;
     }
     case IR_ATOMIC_RMW: case IR_CMPXCHG: {
@@ -2757,7 +2850,8 @@ static int emit_operation(Fn *f, uint32_t i) {
         // the two the pages refuse is found as it leaves (ir_wasm_exit), as the interpreter has them.
         uint32_t address = f->t64[0], host = f->t32[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1, 1);
+        uint32_t from = host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1, 1);
+        if (from) i32c(f, from), op(f, OP_I32_ADD);
         tee(f, host);
 #ifdef __wasm_atomics__
         // A helper can change a lock word between a plain load and store.
@@ -2769,7 +2863,7 @@ static int emit_operation(Fn *f, uint32_t i) {
         op(f, OP_ELSE);
         get(f, host);
 #endif
-        load(f, ty);
+        load(f, ty, 0);
         set(f, f->local[i]);
         get(f, host);
         if (o->op == IR_CMPXCHG) {
@@ -2810,11 +2904,13 @@ static int emit_operation(Fn *f, uint32_t i) {
         }
         value_as(f, o->a, IR_I64), set(f, address);
         if (write) {
-            host_address(f, o, address, o->a, bytes, 0, 1, 1, 1, !conditional);
+            uint32_t from = host_address(f, o, address, o->a, bytes, 0, 1, 1, 1, !conditional);
+            if (from) i32c(f, from), op(f, OP_I32_ADD);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
         } else {
             uint32_t host = f->t32[0];
-            host_address(f, o, address, o->a, bytes, 0, 0, 0, 0, 1);
+            uint32_t from = host_address(f, o, address, o->a, bytes, 0, 0, 0, 0, 1);
+            if (from) i32c(f, from), op(f, OP_I32_ADD);
             set(f, host);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
             get(f, host);
@@ -2962,8 +3058,13 @@ static int emit_operation(Fn *f, uint32_t i) {
 static int operation(Fn *f, uint32_t i) {
     int failed = 0;
     f->flags_op = i;
-    if (!(f->cold && f->cold[i] && (f->block->ops[i].flags & IR_OP_COLD)) && !flags_deferred(f, i))
+    if (flags_deferred(f, i)) {
+        // flags_write or the recipe has it from here on, so what it overwrites need not be written.
+        const IrOp *o = &f->block->ops[i];
+        if (o->op == IR_PUT) def_drop(f, (uint32_t)o->imm, ir_type_bytes((IrType)o->sty));
+    } else if (!(f->cold && f->cold[i])) {
         failed = emit_operation(f, i);
+    }
     f->flags_op = i + 1;
     return failed;
 }
@@ -3195,9 +3296,20 @@ static int flags_function(const IrBlock *const *blocks, const IrFlagsPlan *plan,
 static void recover_cold(Fn *f, const IrOp *exit) {
     if (!f->cold) return;
     const IrOp *ops = f->block->ops;
-    for (uint16_t link = f->cold[exit - ops]; link && link != UINT16_MAX; link = f->cold[link - 1]) {
-        uint32_t i = link - 1;
+    uint32_t end = (uint32_t)(exit - ops), first = end;
+    uint8_t needed[COLD_LIMIT];
+    assert(end < COLD_LIMIT);
+    memset(needed, 0, end);
+    for (uint32_t i = end; i-- > 0;) {
+        if (!f->cold[i] || (ops[i].op == IR_PUT ? f->cold[i] < end : !needed[i])) continue;
+        needed[i] = 1, first = i;
+        const IrValue args[] = {ops[i].a, ops[i].b, ops[i].c};
+        for (unsigned k = 0; k < 3; ++k)
+            if (args[k] < i) needed[args[k]] = 1;
+    }
+    for (uint32_t i = first; i < end; ++i) {
         const IrOp *o = &ops[i];
+        if (!needed[i] || !f->cold[i]) continue;
         if (o->op != IR_PUT) {
             if (emit_operation(f, i)) f->b->failed = 1;
             continue;
@@ -3656,7 +3768,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
 
     // Locals: the parameters (context, fuel, hot[0..nhot-1]), then the i32s (state, slot, off,
-    // [cfg_pc], [addr_base/off], temporaries, values), the i64s (temporaries, values), the v128s.
+    // [cfg_pc], [addr_delta], temporaries, values), the i64s ([addr_page], temporaries, values), the v128s.
     // Promote additional loop-local i64 (and under aggressive AOT, v128/XMM) state slots into
     // function-private Wasm locals across OP_LOOP so tight loops keep live registers in hardware CPU/SIMD regs.
     uint32_t nloop_hot = f.nhot - f.mod_nhot;
@@ -3710,9 +3822,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int flags_locals = 0; // flags pending from one block of this function to another
     for (size_t t = 0; plan && (ntrace > 1 || self_loop) && t < ntrace; ++t)
         flags_locals |= plan->blocks[block_at(&f, trace[t]->pc)].pending_in;
-    uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = nloop_hot_i32 + 3 + 2u * addr_slots + TEMP32 + (flags_locals ? 1u : 0u);
-    uint32_t n64 = nloop_hot - nloop_hot_i32 - nloop_hot_v128 + TEMP64 + (flags_locals ? IR_FLAGS_LEAVES : 0u);
+    uint32_t addr_slots = (load_ops + store_ops) ? ADDR_CACHE : 0;
+    uint32_t n32 = nloop_hot_i32 + 3 + SPANS + addr_slots + TEMP32 + (flags_locals ? 1u : 0u);
+    uint32_t n64 = nloop_hot - nloop_hot_i32 - nloop_hot_v128 + addr_slots + TEMP64 + (flags_locals ? IR_FLAGS_LEAVES : 0u);
     uint32_t n128 = nloop_hot_v128 + TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -3729,11 +3841,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     for (uint32_t k = f.mod_nhot; k < f.nhot; ++k)
         f.hot_loc[k] = f.hot_is32[k] == 2 ? next128++ : f.hot_is32[k] ? next32++ : next64++;
     f.state = next32++, f.slot = next32++, f.off = next32++;
+    for (uint32_t k = 0; k < SPANS; ++k) f.span_host[k] = next32++;
     f.addr_slots = addr_slots;
-    for (uint32_t s = 0; s < addr_slots; ++s) {
-        f.addr_base[s] = next32++;
-        f.addr_off[s] = next32++;
-    }
+    for (uint32_t s = 0; s < addr_slots; ++s) f.addr_page[s] = next64++, f.addr_delta[s] = next32++;
     if (addr_slots && max_nops) {
         f.sym = malloc(max_nops * sizeof(*f.sym));
         f.root_uses = malloc(max_nops * sizeof(*f.root_uses));
@@ -4476,14 +4586,15 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
     }
 
     uint32_t planned = region_loops(&frame, &f, ops);
-    f.addr_slots = loads + stores > 1 ? ADDR_CACHE : 0;
-    uint32_t n32 = own32 + 3 + 2 * f.addr_slots + TEMP32 + (pending ? 1u : 0u) +
+    f.addr_slots = loads + stores ? ADDR_CACHE : 0;
+    uint32_t n32 = own32 + 3 + SPANS + f.addr_slots + TEMP32 + (pending ? 1u : 0u) +
                    (planned ? 2 + IR_LOOP_STREAMS + 3 * planned : 0u);
-    uint32_t n64 = f.nhot - nhot - own32 + TEMP64 + 3 + (pending ? IR_FLAGS_LEAVES : 0u);
+    uint32_t n64 = f.nhot - nhot - own32 + f.addr_slots + TEMP64 + 3 + (pending ? IR_FLAGS_LEAVES : 0u);
     uint32_t next32 = 2 + nhot, next64 = next32 + n32 + max32, next128 = next64 + n64 + max64;
     f.state = next32++, f.slot = next32++, f.off = next32++;
+    for (uint32_t k = 0; k < SPANS; ++k) f.span_host[k] = next32++;
     for (uint32_t k = nhot; k < f.nhot; ++k) f.hot_loc[k] = f.hot_is32[k] ? next32++ : next64++;
-    for (uint32_t s = 0; s < f.addr_slots; ++s) f.addr_base[s] = next32++, f.addr_off[s] = next32++;
+    for (uint32_t s = 0; s < f.addr_slots; ++s) f.addr_page[s] = next64++, f.addr_delta[s] = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
     if (planned) {
         f.loop_floor = next32++, f.loop_t = next32++;
@@ -5162,7 +5273,10 @@ uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t
     return (uint32_t)guest_window_paged_access(window, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need);
 }
 
-void ir_wasm_tlb_clear(IrWasmContext *context) { memset(context->tlb, 0xff, sizeof context->tlb); }
+void ir_wasm_tlb_clear(IrWasmContext *context) {
+    memset(context->tlb, 0xff, sizeof context->tlb);
+    memset(context->span, 0, sizeof context->span);
+}
 
 // Whether page `page` (its number) of `window` is one of a chunk that another thread, which writes it as
 // this one runs on another worker, moves without this one hearing of it. Without other workers nothing
@@ -5237,6 +5351,19 @@ uint32_t ir_wasm_extent(IrWasmContext *context, uint64_t address, uint32_t size)
     context->extent_behind = (uint32_t)(address - found->low);
     context->extent_ahead = found->bytes - context->extent_behind;
     return found->host + context->extent_behind;
+}
+
+uint32_t ir_wasm_span(IrWasmContext *context, uint64_t address, uint32_t size) {
+    unsigned kind = ((size & IR_WASM_ACCESS_SPAN) >> IR_WASM_ACCESS_SPAN_SHIFT) - 1;
+    size &= (UINT32_C(1) << IR_WASM_ACCESS_SPAN_SHIFT) - 1;
+    uint32_t host = ir_wasm_extent(context, address, kind == IR_WASM_SPAN_FRAME_READ ? size : size | IR_WASM_ACCESS_STORE);
+    if (!host) return 0;
+    uint64_t bytes = (uint64_t)context->extent_behind + context->extent_ahead;
+    context->span[kind].low = address - context->extent_behind;
+    for (unsigned c = 0; c < IR_WASM_SPAN_CLASSES; ++c)
+        context->span[kind].reach[c] = bytes >= ir_wasm_span_bytes(c) ? bytes - ir_wasm_span_bytes(c) + 1 : 0;
+    context->span[kind].delta = host - (uint32_t)address;
+    return host;
 }
 
 uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {

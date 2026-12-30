@@ -411,7 +411,7 @@ static void masked(Lift *l, unsigned op, int wide) {
     uint64_t desc = reg << 8 | v << 12 | n << 16 | (unsigned)wide << 20;
     lift_flush(l);
     IrValue window = ir_call(l->b, &x86_avx_scratch_helper, IR_I64, K64(l, desc | X86_AVX_MASK_WINDOW), m.addr, safe_address(l));
-    ir_load_state(l->b, window, X86_AVX_SLOT_WINDOW, 32, m.flags);
+    ir_load_state(l->b, window, X86_AVX_SLOT_WINDOW, 32, m.flags | IR_MEM_UPDATE);
     IrValue any = ir_call(l->b, &x86_avx_scratch_helper, IR_I64, K64(l, desc | X86_AVX_MASK_MERGE), m.addr, window);
     ir_store_state(l->b, window, X86_AVX_SLOT_WINDOW, 32, lift_zext(l, any, IR_I32), m.flags);
 }
@@ -431,7 +431,7 @@ void lift_maskmovdqu(Lift *l) {
     if (d->has_fs || d->has_gs) addr = bin(l, IR_ADD, addr, lift_get(l, IR_I64, d->has_fs ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE));
     uint64_t desc = reg_of(l) << 8 | rm_of(l) << 12 | 1u << 16;
     lift_flush(l);
-    ir_load_state(l->b, addr, X86_AVX_SLOT_WINDOW, 16, 0);
+    ir_load_state(l->b, addr, X86_AVX_SLOT_WINDOW, 16, IR_MEM_UPDATE);
     ir_call(l->b, &x86_avx_scratch_helper, IR_I64, K64(l, desc | X86_AVX_MASK_MERGE), addr, addr);
     ir_store_state(l->b, addr, X86_AVX_SLOT_WINDOW, 16, IR_NONE, 0);
 }
@@ -659,7 +659,7 @@ void lift_xsave(Lift *l, unsigned reg) {
     // XSAVE and XSAVEOPT read and write back the whole standard area (832 bytes), whatever RFBM
     // asks for: a fault where the CPU, which writes only the components asked for and the header,
     // has none (refactor/37-ir.md, "AVX").
-    ir_load_state(l->b, m.addr, X86_SLOT_SCRATCH, X86_XSAVE_AREA, m.flags);
+    ir_load_state(l->b, m.addr, X86_SLOT_SCRATCH, X86_XSAVE_AREA, m.flags | IR_MEM_UPDATE);
     lift_flush(l);
     ir_call(l->b, &x86_avx_scratch_helper, IR_I64, K64(l, X86_AVX_XSAVE | rex_w << 8 | (reg == 6 ? 1u : 0u) << 9), rfbm, K64(l, 0));
     ir_store_state(l->b, m.addr, X86_SLOT_SCRATCH, X86_XSAVE_AREA, IR_NONE, m.flags);

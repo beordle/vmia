@@ -1002,7 +1002,7 @@ static inline void ir_jit_exit_fault(const IrBlock *b, const IrOp *op, void *sta
     memset(exit, 0, sizeof(*exit));
     exit->kind = IR_EXIT_FAULT;
     exit->fault = (uint8_t)fault;
-    exit->write = (uint8_t)(write != 0);
+    exit->write = write || (op->aux & IR_MEM_UPDATE);
     exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
     exit->insn = op->insn;
     exit->pc = pc;

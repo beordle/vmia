@@ -72,6 +72,11 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
 // state then holds the handler's registers), or the process ends of it when the host has no
 // safe points.
 void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal);
+// The SIGSEGV of a page fault at `address`, for an access `error` tells of (X86_PF_WRITE, X86_PF_FETCH):
+// its code, and the error code of the CPU's exception, whose P bit is clear where nothing is mapped and
+// for a page of no access alike, which Linux maps absent. The memory's lock is held.
+enum { X86_PF_PRESENT = 1, X86_PF_WRITE = 2, X86_PF_USER = 4, X86_PF_FETCH = 16 };
+X86ShadowSignal x86_shadow_page_fault(const GuestMemory *memory, uint64_t address, unsigned error);
 // Linux's PKRU for a new process: every protection key but 0 denies access.
 enum { X86_INIT_PKRU = 0x55555554 };
 enum {
