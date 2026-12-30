@@ -40719,3 +40719,418 @@ fragment float4 fs_w95_sample_cube(VOut in [[stage_in]], texturecube<float> t [[
     float4 c = t.sample(s, dir);
     return float4(saturate(c.rgb), saturate(c.a));
 }
+
+// ---- Wave 96: Real 3D Rendering Pipeline Core ----
+struct W96Vert {
+    float3 pos;
+    float3 nrm;
+    float2 uv;
+    float4 tan; // xyz = tangent, w = sign
+};
+struct W96MVP {
+    float4x4 mvp;
+    float4x4 model;
+    float4x4 light_vp;
+    float4   color;
+    float4   cam_pos;
+    float4   clip_plane0;
+    float4   clip_plane1;
+};
+struct W96VOut {
+    float4 pos [[position]];
+    float3 world_pos;
+    float3 world_nrm;
+    float3 world_tan;
+    float  tan_sign;
+    float2 uv;
+    float4 color;
+};
+
+vertex W96VOut vs_w96_mesh3d(const device W96Vert *verts [[buffer(0)]],
+                             constant W96MVP &u [[buffer(1)]],
+                             uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W96VOut o;
+    float4 wp = u.model * float4(v.pos, 1.0f);
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.world_tan = normalize((u.model * float4(v.tan.xyz, 0.0f)).xyz);
+    o.tan_sign = v.tan.w;
+    o.uv = v.uv;
+    o.color = u.color;
+    return o;
+}
+
+fragment float4 fs_w96_lit3d(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(u.cam_pos.xyz - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float spec = pow(max(dot(N, H), 0.0f), 24.0f) * 0.35f;
+    float3 col = in.color.rgb * (0.22f + 0.78f * ndl) + float3(spec);
+    return float4(saturate(col), in.color.a);
+}
+
+fragment float4 fs_w96_solid_wire(W96VOut in [[stage_in]]) {
+    return in.color;
+}
+
+// Clip distance (dual water/oblique planes)
+struct W96ClipVOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+    float  clip_d [[clip_distance]] [2];
+};
+struct W96ClipFIn {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+};
+vertex W96ClipVOut vs_w96_clip_plane(const device W96Vert *verts [[buffer(0)]],
+                                     constant W96MVP &u [[buffer(1)]],
+                                     uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W96ClipVOut o;
+    float4 wp = u.model * float4(v.pos, 1.0f);
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.color = u.color;
+    o.clip_d[0] = dot(wp, u.clip_plane0);
+    o.clip_d[1] = dot(wp, u.clip_plane1);
+    return o;
+}
+fragment float4 fs_w96_clip_plane(W96ClipFIn in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.6f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 3D Point Cloud ([[point_size]] + [[point_coord]])
+struct W96PtVert {
+    float4 pos_sz; // xyz = pos, w = base size
+    float4 col;
+};
+struct W96PtOut {
+    float4 pos [[position]];
+    float  psize [[point_size]];
+    float4 col;
+};
+vertex W96PtOut vs_w96_points3d(const device W96PtVert *pts [[buffer(0)]],
+                                constant W96MVP &u [[buffer(1)]],
+                                uint vid [[vertex_id]]) {
+    W96PtVert p = pts[vid];
+    W96PtOut o;
+    o.pos = u.mvp * float4(p.pos_sz.xyz, 1.0f);
+    o.psize = clamp(p.pos_sz.w / max(o.pos.w, 0.5f), 2.0f, 18.0f);
+    o.col = p.col;
+    return o;
+}
+fragment float4 fs_w96_points3d(W96PtOut in [[stage_in]], float2 pc [[point_coord]]) {
+    float2 d = pc * 2.0f - 1.0f;
+    float r2 = dot(d, d);
+    if (r2 > 1.0f) discard_fragment();
+    float shade = sqrt(max(1.0f - r2, 0.0f));
+    return float4(saturate(in.col.rgb * (0.3f + 0.7f * shade)), 1.0f);
+}
+
+// Fragment Depth ([[depth(any)]], [[depth(less)]], [[depth(greater)]])
+struct W96DepthAnyOut {
+    float4 color [[color(0)]];
+    float  depth [[depth(any)]];
+};
+struct W96DepthLessOut {
+    float4 color [[color(0)]];
+    float  depth [[depth(less)]];
+};
+struct W96DepthGreaterOut {
+    float4 color [[color(0)]];
+    float  depth [[depth(greater)]];
+};
+fragment W96DepthAnyOut fs_w96_sphere_impostor(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.64f) discard_fragment();
+    float nz = sqrt(max(0.64f - r2, 0.0f)) / 0.8f;
+    float3 N = normalize(float3(p.x / 0.8f, -p.y / 0.8f, nz));
+    float ndl = max(dot(N, normalize(float3(0.4f, 0.7f, 0.6f))), 0.0f);
+    W96DepthAnyOut o;
+    o.color = float4(saturate(float3(0.95f, 0.45f, 0.15f) * (0.2f + 0.8f * ndl)), 1.0f);
+    // Sphere depth curves from 0.25 at center to 0.75 at rim, intersecting a plane at z=0.5
+    o.depth = 0.75f - 0.50f * nz;
+    return o;
+}
+fragment W96DepthLessOut fs_w96_depth_less(VOut in [[stage_in]]) {
+    W96DepthLessOut o;
+    // Push depth closer on left half (0.35 < 0.50), keep at 0.50 on right
+    float z = (in.uv.x < 0.5f) ? 0.35f : 0.50f;
+    o.color = float4(0.15f, 0.85f, 0.35f, 1.0f);
+    o.depth = z;
+    return o;
+}
+fragment W96DepthGreaterOut fs_w96_depth_greater(VOut in [[stage_in]]) {
+    W96DepthGreaterOut o;
+    // Push depth farther on right half (0.70 > 0.50), keep at 0.30 on left
+    float z = (in.uv.x > 0.5f) ? 0.70f : 0.30f;
+    o.color = float4(0.25f, 0.45f, 0.95f, 1.0f);
+    o.depth = z;
+    return o;
+}
+
+// Layered Rendering ([[render_target_array_index]]) — Single-Pass 6-Face CubeMap & 4-Cascade CSM
+struct W96LayerVOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+    uint   layer [[render_target_array_index]];
+};
+struct W96LayerUniforms {
+    float4x4 vp[6];
+    float4   face_tint[6];
+};
+vertex W96LayerVOut vs_w96_layered_cube(const device W96Vert *verts [[buffer(0)]],
+                                        constant W96LayerUniforms &lu [[buffer(1)]],
+                                        uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    uint face = min(iid, 5u);
+    W96LayerVOut o;
+    o.pos = lu.vp[face] * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = lu.face_tint[face];
+    o.layer = face;
+    return o;
+}
+fragment float4 fs_w96_layered_cube(W96LayerVOut in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.4f, 0.8f, 0.5f))), 0.0f);
+    float lscale = 0.75f + 0.05f * float(in.layer);
+    return float4(saturate(in.color.rgb * (0.3f + 0.7f * ndl) * lscale), 1.0f);
+}
+
+// Visualize 4-cascade Depth 2DArray in 2x2 grid
+fragment float4 fs_w96_vis_depth_array4(VOut in [[stage_in]], depth2d_array<float> da [[texture(0)]], sampler s [[sampler(0)]]) {
+    uint col = min(uint(in.uv.x * 2.0f), 1u);
+    uint row = min(uint(in.uv.y * 2.0f), 1u);
+    uint sl = row * 2u + col;
+    float2 sub_uv = fract(in.uv * 2.0f);
+    float d = da.sample(s, sub_uv, sl);
+    float3 tint = (sl == 0u) ? float3(1.0f, 0.6f, 0.6f) :
+                  (sl == 1u) ? float3(0.6f, 1.0f, 0.6f) :
+                  (sl == 2u) ? float3(0.6f, 0.6f, 1.0f) : float3(1.0f, 1.0f, 0.6f);
+    return float4(saturate(tint * (1.0f - d * 0.85f)), 1.0f);
+}
+
+// Skeletal Skinning (4-bone matrix palette)
+struct W96SkinVert {
+    float3 pos;
+    float3 nrm;
+    uint4  joints;
+    float4 weights;
+};
+struct W96SkinUniforms {
+    float4x4 vp;
+    float4x4 bones[4];
+    float4   cam_pos;
+};
+vertex W96VOut vs_w96_skinned(const device W96SkinVert *verts [[buffer(0)]],
+                              constant W96SkinUniforms &su [[buffer(1)]],
+                              uint vid [[vertex_id]]) {
+    W96SkinVert v = verts[vid];
+    float4x4 skin = su.bones[v.joints.x & 3u] * v.weights.x
+                  + su.bones[v.joints.y & 3u] * v.weights.y
+                  + su.bones[v.joints.z & 3u] * v.weights.z
+                  + su.bones[v.joints.w & 3u] * v.weights.w;
+    float4 wp = skin * float4(v.pos, 1.0f);
+    float3 wn = normalize((skin * float4(v.nrm, 0.0f)).xyz);
+    W96VOut o;
+    o.pos = su.vp * wp;
+    o.world_pos = wp.xyz;
+    o.world_nrm = wn;
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = float2(v.weights.x, v.weights.y);
+    o.color = float4(0.35f + 0.55f * v.weights.x, 0.35f + 0.55f * v.weights.y, 0.35f + 0.55f * v.weights.z, 1.0f);
+    return o;
+}
+
+// Shadow Mapping (Depth Bias + 3x3 PCF sample_compare)
+struct W96ShadowVOut {
+    float4 pos [[position]];
+    float3 world_pos;
+    float3 world_nrm;
+    float4 light_clip;
+    float4 color;
+};
+vertex W96ShadowVOut vs_w96_shadow_recv(const device W96Vert *verts [[buffer(0)]],
+                                        constant W96MVP &u [[buffer(1)]],
+                                        uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W96ShadowVOut o;
+    float4 wp = u.model * float4(v.pos, 1.0f);
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.light_clip = u.light_vp * wp;
+    o.color = u.color;
+    return o;
+}
+fragment float4 fs_w96_shadow_pcf(W96ShadowVOut in [[stage_in]],
+                                  depth2d<float> smap [[texture(0)]],
+                                  sampler scmp [[sampler(0)]]) {
+    float3 proj = in.light_clip.xyz / max(in.light_clip.w, 1e-5f);
+    float2 suv = float2(proj.x * 0.5f + 0.5f, 0.5f - proj.y * 0.5f);
+    float ref_z = proj.z - 0.004f;
+    float lit = 0.0f;
+    float texel = 1.0f / 128.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            lit += smap.sample_compare(scmp, suv + float2(float(dx), float(dy)) * texel, ref_z);
+        }
+    }
+    lit /= 9.0f;
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.85f, 0.45f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.20f + 0.80f * ndl * lit)), 1.0f);
+}
+
+// 3-Cascade CSM receiver
+struct W96CsmUniforms {
+    float4x4 vp;
+    float4x4 model;
+    float4x4 light_vp[3];
+    float4   splits; // x, y, z = view-depth thresholds
+    float4   color;
+};
+vertex W96VOut vs_w96_csm_recv(const device W96Vert *verts [[buffer(0)]],
+                               constant W96CsmUniforms &cu [[buffer(1)]],
+                               uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W96VOut o;
+    float4 wp = cu.model * float4(v.pos, 1.0f);
+    o.pos = cu.vp * wp;
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((cu.model * float4(v.nrm, 0.0f)).xyz);
+    o.world_tan = float3(0, 0, o.pos.w); // pass view depth in world_tan.z
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    o.color = cu.color;
+    return o;
+}
+fragment float4 fs_w96_csm_recv(W96VOut in [[stage_in]],
+                                constant W96CsmUniforms &cu [[buffer(0)]],
+                                depth2d_array<float> csm [[texture(0)]],
+                                sampler scmp [[sampler(0)]]) {
+    float vd = in.world_tan.z;
+    uint ci = (vd < cu.splits.x) ? 0u : ((vd < cu.splits.y) ? 1u : 2u);
+    float4 lc = cu.light_vp[ci] * float4(in.world_pos, 1.0f);
+    float3 proj = lc.xyz / max(lc.w, 1e-5f);
+    float2 suv = float2(proj.x * 0.5f + 0.5f, 0.5f - proj.y * 0.5f);
+    float lit = csm.sample_compare(scmp, suv, ci, proj.z - 0.005f);
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.4f, 0.9f, 0.35f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.22f + 0.78f * ndl * lit)), 1.0f);
+}
+
+// TBN Normal Mapping with BC5 Compressed Normal Map
+fragment float4 fs_w96_tbn_bc5(W96VOut in [[stage_in]],
+                               constant W96MVP &u [[buffer(0)]],
+                               texture2d<float> nmap [[texture(0)]],
+                               sampler s [[sampler(0)]]) {
+    float2 rg = nmap.sample(s, in.uv * 2.0f).rg * 2.0f - 1.0f;
+    float nz = sqrt(max(1.0f - dot(rg, rg), 0.0f));
+    float3 tn = normalize(float3(rg.x, rg.y, nz));
+    float3 N = normalize(in.world_nrm);
+    float3 T = normalize(in.world_tan - N * dot(in.world_tan, N));
+    float3 B = cross(N, T) * in.tan_sign;
+    float3 wn = normalize(T * tn.x + B * tn.y + N * tn.z);
+    float3 L = normalize(float3(0.6f, 0.8f, 0.5f));
+    float3 V = normalize(u.cam_pos.xyz - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(wn, L), 0.0f);
+    float spec = pow(max(dot(wn, H), 0.0f), 32.0f) * 0.5f;
+    return float4(saturate(in.color.rgb * (0.18f + 0.82f * ndl) + float3(spec)), 1.0f);
+}
+
+// Skybox + CubeMap IBL Reflection
+struct W96SkyVOut {
+    float4 pos [[position]];
+    float3 dir;
+};
+vertex W96SkyVOut vs_w96_skybox(const device W96Vert *verts [[buffer(0)]],
+                                constant W96MVP &u [[buffer(1)]],
+                                uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W96SkyVOut o;
+    float4 p = u.mvp * float4(v.pos, 1.0f);
+    o.pos = float4(p.xy, p.w, p.w); // push to far plane z=1.0
+    o.dir = v.pos;
+    return o;
+}
+fragment float4 fs_w96_skybox(W96SkyVOut in [[stage_in]],
+                              texturecube<float> env [[texture(0)]],
+                              sampler s [[sampler(0)]]) {
+    return float4(env.sample(s, normalize(in.dir), level(0.0f)).rgb, 1.0f);
+}
+fragment float4 fs_w96_ibl_reflect(W96VOut in [[stage_in]],
+                                   constant W96MVP &u [[buffer(0)]],
+                                   texturecube<float> env [[texture(0)]],
+                                   sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(u.cam_pos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float roughness = clamp(u.color.a, 0.0f, 1.0f);
+    float3 ibl = env.sample(s, R, level(roughness * 3.0f)).rgb;
+    float fresnel = 0.25f + 0.75f * pow(1.0f - max(dot(N, V), 0.0f), 3.0f);
+    return float4(saturate(mix(in.color.rgb * 0.35f, ibl, fresnel)), 1.0f);
+}
+
+// GPU-Driven Compute Frustum Culling -> drawIndexedPrimitives:indirectBuffer:
+struct W96InstData {
+    float4 pos_radius; // xyz = world center, w = radius
+    float4 col;
+};
+struct W96IndirectArgs {
+    uint indexCount;
+    uint instanceCount;
+    uint indexStart;
+    int  baseVertex;
+    uint baseInstance;
+};
+kernel void cs_w96_frustum_cull(const device W96InstData *insts [[buffer(0)]],
+                                device W96IndirectArgs *cmd [[buffer(1)]],
+                                device uint *vis_ids [[buffer(2)]],
+                                constant float4 *planes [[buffer(3)]], // 4 frustum planes (L,R,B,T)
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= 16u) return;
+    float3 c = insts[gid].pos_radius.xyz;
+    float r = insts[gid].pos_radius.w;
+    bool visible = true;
+    for (uint pi = 0u; pi < 4u; ++pi) {
+        if (dot(planes[pi].xyz, c) + planes[pi].w < -r) visible = false;
+    }
+    if (visible) {
+        uint slot = atomic_fetch_add_explicit((device atomic_uint *)&cmd[0].instanceCount, 1u, memory_order_relaxed);
+        vis_ids[slot] = gid;
+    }
+}
+vertex W96VOut vs_w96_indirect_inst(const device W96Vert *verts [[buffer(0)]],
+                                    constant W96MVP &u [[buffer(1)]],
+                                    const device W96InstData *insts [[buffer(2)]],
+                                    const device uint *vis_ids [[buffer(3)]],
+                                    uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    uint real_id = vis_ids[iid];
+    W96InstData ins = insts[real_id];
+    W96Vert v = verts[vid];
+    float3 wp = v.pos * 0.45f + ins.pos_radius.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = v.tan.w;
+    o.uv = v.uv;
+    o.color = ins.col;
+    return o;
+}

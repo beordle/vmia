@@ -746,6 +746,9 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
                 if (nv && nv->kind == MD_VAL && bc_const_u32(p, nv->val_id, &cc) && cc > 0 && cc <= 8)
                     b.clip_count = (uint8_t)cc;
             }
+        } else if (strcmp(s, "air.render_target_array_index") == 0) {
+            b.kind = AIR_BIND_RENDER_TARGET_ARRAY_INDEX;
+            matched = 1;
         } else if (strcmp(s, "air.render_target") == 0) {
             b.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             matched = 1;
@@ -764,6 +767,7 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             matched = 1;
         } else if (strcmp(s, "air.instance_id") == 0) {
             b.kind = AIR_BIND_INSTANCE_ID;
+            matched = 1;
         } else if (strcmp(s, "air.base_instance") == 0) {
             b.kind = AIR_BIND_BASE_INSTANCE;
             matched = 1;
