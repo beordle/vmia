@@ -582,6 +582,7 @@ recompiler/slots.c
 recompiler/ssa.c
 recompiler/values.c
 recompiler/structure.c
+recompiler/stack.c
 recompiler/program.c
 recompiler/emit_c.c
 

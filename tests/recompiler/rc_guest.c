@@ -32,13 +32,17 @@
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
 #include "recompiler/program.h"
+#include "recompiler/stack.h"
 #include "recompiler/values.h"
 
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -130,6 +134,16 @@ static uint64_t image0, image1; // the file's addresses
 static uint32_t *times;         // by address: calls that entered there
 static Seen flows; // of every block: where it went, with the jump's hint in the top bits
 #define FLOW_HINT 62
+
+// How far the stack pointer moved between the start of a block and the start of the block that ran
+// next in the same activation (after a call: when the callee had returned): from is the two
+// addresses, the first in the low half; to, the distances seen.
+static Seen moves;
+typedef struct Pending {
+    uint64_t from, ret, sp_from, sp_called;
+} Pending;
+static Pending *pending; // the calls that have not returned
+static size_t npending, pending_cap;
 
 static size_t seen_find(const Seen *s, uint64_t from) {
     size_t lo = 0, hi = s->n;
@@ -343,6 +357,26 @@ static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_
     n_compiled++;
 }
 
+// A compared run of compiled code is left through here when it fails in the host or does not end.
+#define TRIAL_SECONDS 20
+static sigjmp_buf trial_out;
+static volatile sig_atomic_t trial_armed;
+
+static void trial_broke(int sig) {
+    if (trial_armed) siglongjmp(trial_out, 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void trial_watch(void) {
+    static char stack[1 << 16];
+    stack_t alt = {.ss_sp = stack, .ss_size = sizeof stack};
+    struct sigaction sa = {.sa_handler = trial_broke, .sa_flags = SA_ONSTACK | SA_NODEFER};
+    const int signals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGALRM};
+    sigaltstack(&alt, NULL);
+    for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i) sigaction(signals[i], &sa, NULL);
+}
+
 typedef struct Trial {
     const Region *r;
     size_t n;
@@ -360,7 +394,20 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     RcEnv env;
     copy_in(t->before, t->r, t->n);
     cpu = *t->cpu0;
-    run_compiled(f, &env, limit, TRIAL_CALLS);
+    // Compiled code that is wrong may never end, or fail in the host: both are a difference, not
+    // the end of this process.
+    volatile int broke = 0;
+    struct itimerval watch = {.it_value = {.tv_sec = TRIAL_SECONDS}}, off = {0};
+    trial_armed = 1;
+    if (sigsetjmp(trial_out, 1)) {
+        broke = 1;
+        memset(&env, 0, sizeof env);
+    } else {
+        setitimer(ITIMER_REAL, &watch, NULL);
+        run_compiled(f, &env, limit, TRIAL_CALLS);
+    }
+    trial_armed = 0;
+    setitimer(ITIMER_REAL, &off, NULL);
     cpu1 = cpu;
     copy_out(t->after, t->r, t->n);
     copy_in(t->before, t->r, t->n);
@@ -371,7 +418,9 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     memory.limit = WINDOW;
     const char *what = NULL;
     size_t where = 0;
-    if (env.exit.kind != exit->kind || env.exit.pc != exit->pc || env.exit.trap != exit->trap ||
+    if (broke) {
+        what = "ending at all: it failed in the host or ran too long";
+    } else if (env.exit.kind != exit->kind || env.exit.pc != exit->pc || env.exit.trap != exit->trap ||
         env.exit.hint != exit->hint) {
         what = "how it left";
     } else if (exit->kind == IR_EXIT_FAULT && (env.exit.fault != exit->fault || env.exit.write != exit->write ||
@@ -451,7 +500,25 @@ static void run(uint32_t compare_runs) {
             }
         } else {
             Block *k = block_at(pc);
+            uint64_t sp = cpu.gpr[X86_RSP];
+            // A call returned when the stack pointer is above where the callee was entered with it.
+            while (emit_path && npending && sp > pending[npending - 1].sp_called) {
+                const Pending *c = &pending[--npending];
+                if (c->ret != pc) continue; // left some other way
+                saw(&moves, c->from | pc << 32, sp - c->sp_from);
+                break;
+            }
             if (ir_interp_exec(&interp, &k->code, &cpu, &memory, &exit)) die("the interpreter failed", pc);
+            if (emit_path && (exit.kind == IR_EXIT_SYSCALL || (exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_NONE)))
+                saw(&moves, pc | exit.pc << 32, cpu.gpr[X86_RSP] - sp);
+            if (emit_path && exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_CALL) {
+                if (npending == pending_cap) {
+                    pending_cap = pending_cap ? 2 * pending_cap : 64;
+                    pending = realloc(pending, pending_cap * sizeof *pending);
+                    if (!pending) _exit(125);
+                }
+                pending[npending++] = (Pending){pc, rc_block_end(&k->b), sp, cpu.gpr[X86_RSP]};
+            }
             n_interpreted++;
             interpreted[pc - text0]++;
             if (emit_path && exit.kind == IR_EXIT_JUMP && exit.pc >= text0 && exit.pc < text1) {
@@ -718,6 +785,76 @@ static void emit_functions(const char *dir) {
     fprintf(stderr, "rc_guest: %zu functions written (%zu blocks; %zu files changed), %zu not\n", written, nblocks, changed,
             refused);
     if (outside || upward) emit_failed = 1;
+    // Where the stack pointer is (recompiler/stack.h), and whether the run agrees: wherever two
+    // blocks of one function that ran one after the other both start with it known, it moved
+    // between them by what the analysis says.
+    RcStack stack;
+    if (rc_stack_build(&stack, &values)) die("out of memory", 0);
+    size_t returns_known = 0, returns_not = 0, blocks_known = 0, blocks_all = 0, at_frame = 0, accesses = 0, guessed = 0;
+    size_t checked = 0, wrong = 0;
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        const RcFunc *f = p.funcs[i];
+        const RcFuncStack *st = &stack.funcs[i];
+        const RcSsa *ssa = &values.funcs[i].ssa;
+        returns_known += st->returns.kind == RC_SP_PLUS, returns_not += st->returns.kind == RC_SP_NOT, guessed += st->guessed;
+        for (size_t b = 0; b < f->nblocks; ++b) {
+            blocks_all++, blocks_known += st->in[b].kind == RC_SP_PLUS;
+            for (uint32_t k = 0; k < f->blocks[b]->nops; ++k) {
+                const IrOp *op = &f->blocks[b]->ops[k];
+                if (op->op != IR_LOAD && op->op != IR_STORE && op->op != IR_ATOMIC_RMW && op->op != IR_CMPXCHG) continue;
+                accesses++, at_frame += op->a != IR_NONE && rc_sp_frame(&stack, st->of[ssa->base[b] + op->a]);
+            }
+        }
+        for (size_t m = 0; m < moves.n; ++m) {
+            uint32_t from = rc_func_block_index(f, moves.at[m].from & UINT32_MAX), to = rc_func_block_index(f, moves.at[m].from >> 32);
+            if (from == UINT32_MAX || to == UINT32_MAX || st->in[from].kind != RC_SP_PLUS || st->in[to].kind != RC_SP_PLUS) continue;
+            for (size_t k = 0; k < moves.at[m].n; ++k, ++checked) {
+                if ((int64_t)moves.at[m].to[k] == st->in[to].plus - st->in[from].plus) continue;
+                if (wrong++ < 5)
+                    fprintf(stderr, "rc_guest: in %#" PRIx64 " the stack pointer moved by %" PRId64 " from %#" PRIx64 " to %#" PRIx64
+                                    ", not by %" PRId64 "\n",
+                            f->entry, (int64_t)moves.at[m].to[k], f->blocks[from]->pc, f->blocks[to]->pc,
+                            st->in[to].plus - st->in[from].plus);
+            }
+        }
+    }
+    fprintf(stderr,
+            "rc_guest: stack: %zu of %zu functions return with the stack pointer moved by a known distance (%zu by none, of an"
+            " unknown callee taken to be %s%" PRId64 "); it is known where %zu of %zu blocks start; %zu of %zu memory accesses"
+            " are at a known place of the frame; after %zu calls it is a guess; %zu moves of the run checked, %zu differ\n",
+            returns_known, p.nfuncs, returns_not, stack.guess.kind == RC_SP_PLUS ? "" : "unknown: ", stack.guess.plus, blocks_known,
+            blocks_all, at_frame, accesses, guessed, checked, wrong);
+    snprintf(name, sizeof name, "%s/stack.txt", dir);
+    FILE *stext = fopen(name, "w");
+    if (!stext) die("cannot write the stack", 0);
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        const RcFunc *f = p.funcs[i];
+        const RcFuncStack *st = &stack.funcs[i];
+        fprintf(stext, "function %" PRIx64 ": returns with the stack pointer ", f->entry);
+        if (st->returns.kind == RC_SP_PLUS) fprintf(stext, "%+" PRId64, st->returns.plus);
+        else fputs(st->returns.kind == RC_SP_NOT ? "unknown" : "never", stext);
+        fputs("; keeps", stext);
+        for (uint32_t o = 0; o < 16 * 8; o += 8) // the general registers
+            if (st->keeps[o / 8 / 64] >> (o / 8 % 64) & 1 && x86_ir_guest.slot_name(X86_SLOT_GPR(0) + o))
+                fprintf(stext, " %s", x86_ir_guest.slot_name(X86_SLOT_GPR(0) + o));
+        for (size_t b = 0; b < f->nblocks; ++b) {
+            if (st->in[b].kind == RC_SP_PLUS && st->end[b].kind == RC_SP_NOT)
+                fprintf(stext, "; lost in %" PRIx64, f->blocks[b]->pc);
+            if (st->in[b].kind == RC_SP_NOT && b == rc_func_block_index(f, f->entry)) fputs("; unknown at the entry", stext);
+            const RcEdge *e = NULL;
+            for (size_t k = 0; k < f->nedges && st->in[b].kind == RC_SP_NOT; ++k)
+                if (f->edges[k].to == b && st->end[f->edges[k].from].kind == RC_SP_PLUS) e = &f->edges[k];
+            if (e) fprintf(stext, "; lost at %" PRIx64 " (from %" PRIx64 ", edge %u)", f->blocks[b]->pc, f->blocks[e->from]->pc, e->kind);
+        }
+        fputs("\n", stext);
+    }
+    if (fclose(stext)) die("cannot write the stack", 0);
+    fputs("rc_guest: stack: an unknown callee is taken to keep", stderr);
+    for (uint32_t o = 0; o < x86_ir_guest.state_size; o += 8)
+        if (stack.guess_keeps[o / 8 / 64] >> (o / 8 % 64) & 1 && x86_ir_guest.slot_name && x86_ir_guest.slot_name(o))
+            fprintf(stderr, " %s", x86_ir_guest.slot_name(o));
+    fputs("\n", stderr);
+    rc_stack_destroy(&stack);
     rc_values_destroy(&values);
     rc_program_destroy(&p);
 }
@@ -778,6 +915,7 @@ int main(int argc, char **argv) {
         }
     }
     run_compare = compare_runs;
+    if (compare_runs) trial_watch();
     run(compare_runs);
     return 0;
 }

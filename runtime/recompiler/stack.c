@@ -1,0 +1,334 @@
+#include "stack.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define CELLS 48 // of a frame that are followed; a function that stores to more has the rest unknown
+
+void rc_stack_destroy(RcStack *s) {
+    for (size_t i = 0; s->funcs && i < s->v->p->nfuncs; ++i) {
+        free(s->funcs[i].of);
+        free(s->funcs[i].in);
+        free(s->funcs[i].end);
+        free(s->funcs[i].pre);
+        free(s->funcs[i].keeps);
+    }
+    free(s->funcs);
+    free(s->guess_keeps);
+    memset(s, 0, sizeof *s);
+}
+
+static const RcSp not_sp = {RC_SP_NOT, 0, 0}, unseen = {RC_SP_UNSEEN, 0, 0};
+
+static int same(RcSp a, RcSp b) { return a.kind == b.kind && a.base == b.base && a.plus == b.plus; }
+
+// What is known when it is a and also b.
+static RcSp meet(RcSp a, RcSp b) {
+    if (a.kind == RC_SP_UNSEEN) return b;
+    if (b.kind == RC_SP_UNSEEN) return a;
+    return same(a, b) ? a : not_sp;
+}
+
+static RcSp moved(RcSp a, uint64_t by) {
+    if (a.kind == RC_SP_PLUS) a.plus = (int64_t)((uint64_t)a.plus + by);
+    return a;
+}
+
+static int set(RcSp *at, RcSp x) {
+    if (same(*at, x)) return 0;
+    *at = x;
+    return 1;
+}
+
+static int bit(const uint64_t *bits, uint32_t offset) { return bits[offset / 8 / 64] >> (offset / 8 % 64) & 1; }
+
+// The callee of the function's call `site`, or RC_NO_FUNC when its results are a guess.
+static uint32_t callee_of(const RcStack *s, size_t fi, size_t site) {
+    const RcProgram *p = s->v->p;
+    if (p->funcs[fi]->calls[site].indirect) return RC_NO_FUNC;
+    for (uint32_t e = p->calls_of[fi]; e < p->calls_of[fi + 1]; ++e)
+        if (p->calls[e].site == site) return p->calls[e].callee;
+    return RC_NO_FUNC;
+}
+
+// Whether what the callee does is a guess: it is unknown, or its own result is.
+static int guess_of(const RcStack *s, uint32_t callee) { return callee == RC_NO_FUNC || s->funcs[callee].returns.kind == RC_SP_NOT; }
+static RcSp returns_of(const RcStack *s, uint32_t callee) { return guess_of(s, callee) ? s->guess : s->funcs[callee].returns; }
+static const uint64_t *keeps_of(const RcStack *s, uint32_t callee) {
+    return guess_of(s, callee) ? s->guess_keeps : s->funcs[callee].keeps;
+}
+
+typedef struct Frame {
+    int64_t at[CELLS]; // the cells: 8 bytes at the entry's stack pointer plus this
+    uint32_t n;
+    RcSp *in, *out;     // [block * CELLS + cell]
+    uint8_t *stored;    // [block * CELLS + cell]: the block stores over it
+} Frame;
+
+static void frame_store(Frame *fr, RcSp *now, uint8_t *stored, int64_t at, unsigned bytes, RcSp value) {
+    for (uint32_t c = 0; c < fr->n; ++c)
+        if (fr->at[c] < at + (int64_t)bytes && at < fr->at[c] + 8) now[c] = not_sp, stored[c] = 1;
+    if (bytes != 8) return;
+    uint32_t c = 0;
+    while (c < fr->n && fr->at[c] != at) ++c;
+    if (c == CELLS) return;
+    if (c == fr->n) fr->at[fr->n++] = at;
+    now[c] = value;
+    stored[c] = 1;
+}
+
+// One function, from what is known of the others. 1 when what is known of it changed.
+static int function(RcStack *s, size_t fi) {
+    const RcProgram *p = s->v->p;
+    const RcFuncValues *fv = &s->v->funcs[fi];
+    const RcSsa *ssa = &fv->ssa;
+    const RcFunc *f = ssa->f;
+    RcFuncStack *st = &s->funcs[fi];
+    uint32_t nops = ssa->base[f->nblocks], nslots = (uint32_t)fv->slots.n, entry = rc_func_block_index(f, f->entry);
+    size_t nvalues = nops + ssa->ndefs;
+    if (st->slot == UINT32_MAX) {
+        int changed = set(&st->returns, not_sp);
+        for (size_t w = 0; w < s->words; ++w) changed |= st->keeps[w] != 0, st->keeps[w] = 0;
+        return changed;
+    }
+    Frame fr = {.n = 0};
+    fr.in = calloc(f->nblocks * CELLS, sizeof *fr.in);
+    fr.out = calloc(f->nblocks * CELLS, sizeof *fr.out);
+    fr.stored = calloc(f->nblocks * CELLS, 1);
+    if (!fr.in || !fr.out || !fr.stored) return free(fr.in), free(fr.out), free(fr.stored), 0;
+    memset(st->of, 0, (nvalues ? nvalues : 1) * sizeof *st->of);
+    memset(st->end, 0, f->nblocks * sizeof *st->end);
+    uint32_t sp_offset = fv->slots.slots[st->slot].offset;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        // Definitions that are no operation; a call's needs the block's end, of the round before.
+        for (size_t i = 0; i < ssa->ndefs; ++i) {
+            const RcDef *d = &ssa->defs[i];
+            const RcSlot *slot = &fv->slots.slots[d->slot];
+            RcSp x = not_sp;
+            if (slot->bytes == 8 && !slot->v128) {
+                RcValue before = d->kind == RC_DEF_AFTER ? st->pre[d->block * nslots + d->slot] : RC_NO_VALUE;
+                RcSp was = before == RC_NO_VALUE ? not_sp : st->of[before];
+                if (d->kind == RC_DEF_ENTRY) x = (RcSp){RC_SP_PLUS, slot->offset, 0};
+                if (d->kind == RC_DEF_PHI) {
+                    x = unseen;
+                    for (uint32_t a = 0; a < d->nargs; ++a)
+                        if (ssa->phi_args[d->args + a] != RC_NO_VALUE) x = meet(x, st->of[ssa->phi_args[d->args + a]]);
+                }
+                if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_SYSCALL && d->slot == st->slot) x = was;
+                if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_HELPER) {
+                    // What the operation may write of the state: a helper that says it writes none
+                    // and a store from the state write nothing, a load into it its span.
+                    const IrOp *op = &f->blocks[d->block]->ops[d->op];
+                    const IrHelper *helper = op->op == IR_CALL || op->op == IR_CALL_IF ? (const IrHelper *)(uintptr_t)op->imm : NULL;
+                    if (helper && !(helper->effects & IR_HELPER_WRITES_STATE)) x = was;
+                    if (op->op == IR_STORE_STATE) x = was;
+                    if (op->op == IR_LOAD_STATE && (slot->offset + slot->bytes <= ir_state_span_offset(op->imm) ||
+                                                    ir_state_span_offset(op->imm) + ir_state_span_bytes(op->imm) <= slot->offset))
+                        x = was;
+                }
+                // A jump writes no register: where its indirect jump was seen to go, they are as they were.
+                if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_JUMP) x = was;
+                if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_CALL) {
+                    for (size_t site = 0; site < f->ncalls; ++site) {
+                        if (f->calls[site].block != d->block) continue;
+                        uint32_t callee = callee_of(s, fi, site);
+                        RcSp by = returns_of(s, callee);
+                        if (d->slot == st->slot) x = by.kind == RC_SP_PLUS ? moved(was, (uint64_t)by.plus) : by.kind == RC_SP_UNSEEN ? unseen : not_sp;
+                        else if (bit(keeps_of(s, callee), slot->offset)) x = was;
+                    }
+                }
+            }
+            changed |= set(&st->of[nops + i], x);
+        }
+        for (size_t i = 0; i < f->nblocks; ++i) {
+            const IrBlock *b = f->blocks[i];
+            RcSp *now = fr.out + i * CELLS;
+            uint8_t *stored = fr.stored + i * CELLS;
+            // The frame where the block starts: unknown where the function is entered, and what
+            // the blocks before it leave.
+            RcSp start[CELLS];
+            for (uint32_t c = 0; c < CELLS; ++c) start[c] = i == entry ? not_sp : unseen;
+            for (size_t e = 0; e < f->nedges; ++e) {
+                const RcEdge *x = &f->edges[e];
+                if (x->to != i) continue;
+                for (uint32_t c = 0; c < CELLS; ++c) {
+                    RcSp from = fr.out[x->from * CELLS + c];
+                    // Left in its middle: a cell the block stores over may be either.
+                    if (x->kind == RC_EDGE_EXIT_IF && fr.stored[x->from * CELLS + c]) from = not_sp;
+                    start[c] = meet(start[c], from);
+                }
+            }
+            for (uint32_t c = 0; c < CELLS; ++c) changed |= set(&fr.in[i * CELLS + c], start[c]);
+            memcpy(now, start, sizeof start);
+            for (uint32_t k = 0; k < b->nops; ++k) {
+                const IrOp *op = &b->ops[k];
+                RcValue v = ssa->base[i] + k;
+                RcSp x = not_sp;
+                RcSp at = op->a != IR_NONE ? st->of[ssa->base[i] + op->a] : not_sp;
+                int framed = at.kind == RC_SP_PLUS && at.base == sp_offset;
+                if (op->op == IR_GET && ssa->reach[v] != RC_NO_VALUE && op->ty == IR_I64) x = st->of[ssa->reach[v]];
+                if (op->op == IR_PUT && rc_slots_of(&fv->slots, op) && op->sty == IR_I64) x = at;
+                if ((op->op == IR_ADD || op->op == IR_SUB) && op->ty == IR_I64 && op->a != IR_NONE && op->b != IR_NONE) {
+                    const IrOp *a = &b->ops[op->a], *c = &b->ops[op->b];
+                    if (c->op == IR_CONST) x = moved(at, op->op == IR_ADD ? c->imm : 0 - c->imm);
+                    else if (a->op == IR_CONST && op->op == IR_ADD) x = moved(st->of[ssa->base[i] + op->b], a->imm);
+                }
+                if (op->op == IR_LOAD && framed && op->ty == IR_I64) {
+                    for (uint32_t c = 0; c < fr.n; ++c)
+                        if (fr.at[c] == at.plus) x = now[c];
+                }
+                if (op->op == IR_STORE && framed)
+                    frame_store(&fr, now, stored, at.plus, ir_type_bytes((IrType)op->sty),
+                                op->b != IR_NONE ? st->of[ssa->base[i] + op->b] : not_sp);
+                if ((op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG) && framed)
+                    frame_store(&fr, now, stored, at.plus, 16, not_sp);
+                changed |= set(&st->of[v], x);
+            }
+            RcValue in = ssa->in[i * nslots + st->slot], end = st->pre[i * nslots + st->slot];
+            RcSp at_in = in == RC_NO_VALUE ? not_sp : st->of[in], at_end = end == RC_NO_VALUE ? not_sp : st->of[end];
+            changed |= set(&st->in[i], at_in.kind == RC_SP_PLUS && at_in.base != sp_offset ? not_sp : at_in);
+            changed |= set(&st->end[i], at_end.kind == RC_SP_PLUS && at_end.base != sp_offset ? not_sp : at_end);
+        }
+    }
+    free(fr.in);
+    free(fr.out);
+    free(fr.stored);
+    // What it returns with: at its returns, and at its jumps to other functions with what those do.
+    RcSp returns = unseen;
+    uint64_t *keeps = malloc(s->words * sizeof *keeps);
+    if (!keeps) return 0;
+    memset(keeps, 0xff, s->words * sizeof *keeps);
+    // A register the function has no slot of is kept when everything it calls keeps it; one it
+    // reads or writes in parts is not followed.
+    for (size_t t = 0; t < nslots; ++t) {
+        const RcSlot *slot = &fv->slots.slots[t];
+        for (uint32_t o = slot->offset / 8; o <= (slot->offset + slot->bytes - 1) / 8; ++o)
+            if (!slot->local || slot->bytes != 8 || slot->v128) keeps[o / 64] &= ~(UINT64_C(1) << (o % 64));
+    }
+    for (size_t site = 0; site < f->ncalls; ++site) {
+        const uint64_t *callee = keeps_of(s, callee_of(s, fi, site));
+        for (size_t w = 0; w < s->words; ++w) {
+            uint64_t followed = 0;
+            for (size_t t = 0; t < nslots; ++t) {
+                const RcSlot *slot = &fv->slots.slots[t];
+                if (slot->local && slot->bytes == 8 && !slot->v128 && slot->offset / 8 / 64 == w)
+                    followed |= UINT64_C(1) << (slot->offset / 8 % 64);
+            }
+            keeps[w] &= callee[w] | followed;
+        }
+    }
+    st->guessed = 0;
+    for (size_t site = 0; site < f->ncalls; ++site) st->guessed += (uint32_t)guess_of(s, callee_of(s, fi, site));
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        const IrTerm *t = &f->blocks[i]->term;
+        if (st->in[i].kind == RC_SP_UNSEEN) continue; // no path reaches the block
+        int tail = t->kind == IR_TERM_JUMP && t->hint == IR_HINT_NONE && !rc_func_block(f, t->pc);
+        int tail_ind = t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE;
+        // An indirect jump seen to go to the function's own blocks is one of its switches, not a leave.
+        for (size_t e = 0; tail_ind && e < f->nedges; ++e)
+            if (f->edges[e].from == i && f->edges[e].kind == RC_EDGE_SEEN) tail_ind = 0;
+        if (!tail && !tail_ind && !(t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_RETURN)) continue;
+        uint32_t callee = tail ? rc_program_func(p, t->pc) : RC_NO_FUNC;
+        RcSp by = tail || tail_ind ? returns_of(s, callee) : (RcSp){RC_SP_PLUS, 0, 0};
+        returns = meet(returns, by.kind == RC_SP_PLUS ? moved(st->end[i], (uint64_t)by.plus) : by.kind == RC_SP_UNSEEN ? unseen : not_sp);
+        for (size_t slot_i = 0; slot_i < nslots; ++slot_i) {
+            const RcSlot *slot = &fv->slots.slots[slot_i];
+            if (!slot->local || slot->bytes != 8 || slot->v128) continue;
+            RcValue w = st->pre[i * nslots + slot_i];
+            RcSp x = w == RC_NO_VALUE ? not_sp : st->of[w];
+            int kept = x.kind == RC_SP_UNSEEN || (x.kind == RC_SP_PLUS && x.base == slot->offset && x.plus == 0);
+            if ((tail || tail_ind) && !bit(keeps_of(s, callee), slot->offset)) kept = 0;
+            if (!kept) keeps[slot->offset / 8 / 64] &= ~(UINT64_C(1) << (slot->offset / 8 % 64));
+        }
+    }
+    int changed = set(&st->returns, returns) | (memcmp(keeps, st->keeps, s->words * sizeof *keeps) != 0);
+    memcpy(st->keeps, keeps, s->words * sizeof *keeps);
+    free(keeps);
+    return changed;
+}
+
+static void program(RcStack *s) {
+    const RcProgram *p = s->v->p;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        s->funcs[i].returns = unseen;
+        memset(s->funcs[i].keeps, 0xff, s->words * sizeof *s->funcs[i].keeps);
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        s->rounds++;
+        for (size_t k = 0; k < p->nfuncs; ++k) changed |= function(s, p->order[k]); // callees first
+    }
+}
+
+int rc_stack_build(RcStack *s, const RcValues *v) {
+    const RcProgram *p = v->p;
+    memset(s, 0, sizeof *s);
+    s->v = v;
+    s->words = p->guest->state_size / 8 / 64 + 1;
+    s->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *s->funcs);
+    s->guess_keeps = calloc(s->words, sizeof *s->guess_keeps);
+    if (!s->funcs || !s->guess_keeps) return rc_stack_destroy(s), -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFuncValues *fv = &v->funcs[i];
+        const RcFunc *f = p->funcs[i];
+        const RcSsa *ssa = &fv->ssa;
+        RcFuncStack *st = &s->funcs[i];
+        uint32_t nops = ssa->base[f->nblocks], nslots = (uint32_t)fv->slots.n;
+        size_t nvalues = nops + ssa->ndefs, nblocks = f->nblocks;
+        st->slot = UINT32_MAX;
+        for (size_t t = 0; p->guest->stack_offset_count && t < fv->slots.n; ++t)
+            if (fv->slots.slots[t].local && fv->slots.slots[t].bytes == 8 && fv->slots.slots[t].offset == p->guest->stack_offsets[0])
+                st->slot = (uint32_t)t;
+        st->of = calloc(nvalues ? nvalues : 1, sizeof *st->of);
+        st->in = calloc(nblocks ? nblocks : 1, sizeof *st->in);
+        st->end = calloc(nblocks ? nblocks : 1, sizeof *st->end);
+        st->pre = malloc((nblocks && nslots ? nblocks * nslots : 1) * sizeof *st->pre);
+        st->keeps = calloc(s->words, sizeof *st->keeps);
+        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps) return rc_stack_destroy(s), -1;
+        // Each slot's writer where a block ends, before what its terminator does.
+        for (size_t b = 0; b < nblocks; ++b) {
+            RcValue *cur = st->pre + b * nslots;
+            memcpy(cur, ssa->in + b * nslots, nslots * sizeof *cur);
+            for (uint32_t k = 0; k < f->blocks[b]->nops; ++k) {
+                const IrOp *op = &f->blocks[b]->ops[k];
+                const RcSlot *slot = op->op == IR_PUT ? rc_slots_of(&fv->slots, op) : NULL;
+                if (slot) cur[slot - fv->slots.slots] = ssa->base[b] + k;
+            }
+        }
+        for (size_t d = 0; d < ssa->ndefs; ++d) { // an operation that writes the state on its own: in order
+            const RcDef *def = &ssa->defs[d];
+            if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_HELPER) continue;
+            RcValue *cur = &st->pre[def->block * nslots + def->slot];
+            // unless a later PUT of the slot in the block is its writer
+            if (*cur != RC_NO_VALUE && *cur >= nops && ssa->defs[*cur - nops].kind == RC_DEF_AFTER &&
+                ssa->defs[*cur - nops].block == def->block && ssa->defs[*cur - nops].op > def->op)
+                continue;
+            if (*cur == RC_NO_VALUE || *cur >= nops || *cur < ssa->base[def->block] + def->op) *cur = nops + (RcValue)d;
+        }
+    }
+    // First with nothing taken of unknown callees; then with what the functions with a known result do.
+    s->guess = not_sp;
+    program(s);
+    // The stack pointer: what they all move it by. A register: kept by an unknown callee when
+    // nine in ten of them keep it (one that jumps out of its callers, or is written in assembly,
+    // keeps less than the program's convention has).
+    RcSp agreed = unseen;
+    size_t known = 0, bits = s->words * 64;
+    uint32_t *votes = calloc(bits, sizeof *votes);
+    if (!votes) return rc_stack_destroy(s), -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        if (s->funcs[i].returns.kind != RC_SP_PLUS) continue;
+        agreed = meet(agreed, s->funcs[i].returns);
+        known++;
+        for (size_t b = 0; b < bits; ++b) votes[b] += s->funcs[i].keeps[b / 64] >> (b % 64) & 1;
+    }
+    if (agreed.kind == RC_SP_PLUS) {
+        for (size_t b = 0; b < bits; ++b)
+            if (votes[b] * 10 >= known * 9) s->guess_keeps[b / 64] |= UINT64_C(1) << (b % 64);
+        s->guess = agreed;
+        program(s);
+    }
+    free(votes);
+    return 0;
+}

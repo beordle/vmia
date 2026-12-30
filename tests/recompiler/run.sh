@@ -88,6 +88,12 @@ for level in 0 1 2 3 4 5; do
         grep -q '^for (;;) {$' "$dir"/f_*.c && grep -q '{ break; }' "$dir"/f_*.c ||
             { echo "recompiler: level 5: no loop written as one" >&2; exit 1; }
     fi
+    # Where the stack pointer is (recompiler/stack.h): known for the functions that return, and
+    # the run moved it between blocks by what the analysis says.
+    grep -q ' stack: 9 of 10 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+        "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    grep -q '^function [0-9a-f]*: returns with the stack pointer +8; keeps .* rbx rbp ' "$dir/stack.txt" ||
+        { echo "recompiler: level $level: stack.txt has no function that keeps rbx and rbp" >&2; exit 1; }
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
     # once a call and a return show the flags only where the other side reads them.
     grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 0 functions show the flags$' \
