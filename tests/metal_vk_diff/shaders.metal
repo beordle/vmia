@@ -43936,3 +43936,239 @@ fragment float4 fs_w107_wboit_composite(VOut in [[stage_in]],
     float3 bg = float3(0.06f, 0.08f, 0.14f);
     return float4(saturate(avg * (1.0f - rev) + bg * rev), 1.0f);
 }
+
+// ============================================================================
+// Wave 108: P0 #3/#4 — atomic_float (device & threadgroup) + threadgroup struct arrays & addrspace(3) memcpy (+8 tests)
+// ============================================================================
+
+// 01: device atomic_float add/sub/load/store/exchange (exact binary fractions for associative determinism)
+kernel void cs_w108_dev_atomic_float(device atomic_float *accum [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     uint lid [[thread_position_in_threadgroup]]) {
+    if (lid < 4u) {
+        atomic_store_explicit(&accum[lid], 0.5f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    uint slot = lid & 3u;
+    // Exact power-of-two fractions: 16 threads total -> 4 threads per slot
+    atomic_fetch_add_explicit(&accum[slot], 0.125f * float((lid >> 2u) + 1u), memory_order_relaxed);
+    if ((lid & 4u) != 0u) {
+        atomic_fetch_sub_explicit(&accum[slot], 0.0625f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lid < 4u) {
+        float v = atomic_load_explicit(&accum[lid], memory_order_relaxed);
+        float prev = atomic_exchange_explicit(&accum[lid], v * 0.5f, memory_order_relaxed);
+        out[lid] = prev;
+        out[lid + 4u] = atomic_load_explicit(&accum[lid], memory_order_relaxed);
+    }
+}
+
+fragment float4 fs_w108_float_lut_lit(W96VOut in [[stage_in]],
+                                      const device float *vals [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.78f, 0.45f))), 0.0f);
+    float3 base = float3(vals[0] * 0.4f, vals[1] * 0.5f, vals[5] * 0.8f);
+    return float4(saturate(base * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 02: device atomic_float compare_exchange_weak (float atomic min & max reduction)
+kernel void cs_w108_dev_atomic_float_cas(device atomic_float *minmax [[buffer(0)]],
+                                         device float *out [[buffer(1)]],
+                                         uint lid [[thread_position_in_threadgroup]]) {
+    if (lid == 0u) {
+        atomic_store_explicit(&minmax[0],  100.0f, memory_order_relaxed);
+        atomic_store_explicit(&minmax[1], -100.0f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    float v = float(int(lid) - 12) * 0.125f; // [-1.5, +2.375]
+    // CAS min
+    float cur = atomic_load_explicit(&minmax[0], memory_order_relaxed);
+    for (int it = 0; it < 32 && v < cur; ++it) {
+        if (atomic_compare_exchange_weak_explicit(&minmax[0], &cur, v, memory_order_relaxed, memory_order_relaxed)) break;
+    }
+    // CAS max
+    cur = atomic_load_explicit(&minmax[1], memory_order_relaxed);
+    for (int it = 0; it < 32 && v > cur; ++it) {
+        if (atomic_compare_exchange_weak_explicit(&minmax[1], &cur, v, memory_order_relaxed, memory_order_relaxed)) break;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lid == 0u) {
+        out[0] = atomic_load_explicit(&minmax[0], memory_order_relaxed);
+        out[1] = atomic_load_explicit(&minmax[1], memory_order_relaxed);
+    }
+}
+
+fragment float4 fs_w108_cas_minmax_lit(W96VOut in [[stage_in]],
+                                       const device float *mm [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.45f, 0.80f, 0.45f))), 0.0f);
+    float lo = saturate((mm[0] + 2.0f) * 0.5f); // (-1.5+2)*0.5 = 0.25
+    float hi = saturate(mm[1] * 0.35f);         // 2.375*0.35 = 0.83125
+    float3 c = float3(hi, 0.45f, lo) * (0.22f + 0.78f * ndl);
+    return float4(saturate(c), 1.0f);
+}
+
+// 03: device atomic_float multi-slot add/sub/load/store reduction
+kernel void cs_w108_tg_atomic_float(device atomic_float *accum [[buffer(0)]],
+                                    device float *out [[buffer(1)]],
+                                    uint lid [[thread_position_in_threadgroup]]) {
+    if (lid < 4u) {
+        atomic_store_explicit(&accum[lid], 0.25f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    uint slot = lid & 3u;
+    atomic_fetch_add_explicit(&accum[slot], 0.0625f * float((lid >> 2u) + 1u), memory_order_relaxed);
+    if ((lid & 1u) != 0u) {
+        atomic_fetch_sub_explicit(&accum[slot], 0.03125f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lid < 4u) {
+        out[lid] = atomic_load_explicit(&accum[lid], memory_order_relaxed);
+    }
+}
+
+// 04: device atomic_float exchange + compare_exchange_weak (exact u32 compute check)
+kernel void cs_w108_tg_atomic_float_cas(device atomic_float *dmax [[buffer(0)]],
+                                        device uint *out [[buffer(1)]],
+                                        uint lid [[thread_position_in_threadgroup]]) {
+    if (lid < 2u) {
+        atomic_store_explicit(&dmax[lid], -10.0f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    uint slot = lid & 1u;
+    float v = float(lid) * 0.25f - 1.0f; // slot0 max = 14*0.25-1 = 2.5, slot1 max = 15*0.25-1 = 2.75
+    float cur = atomic_load_explicit(&dmax[slot], memory_order_relaxed);
+    for (int it = 0; it < 32 && v > cur; ++it) {
+        if (atomic_compare_exchange_weak_explicit(&dmax[slot], &cur, v, memory_order_relaxed, memory_order_relaxed)) break;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lid < 2u) {
+        float prev = atomic_exchange_explicit(&dmax[lid], 4.0f, memory_order_relaxed);
+        float now  = atomic_load_explicit(&dmax[lid], memory_order_relaxed);
+        out[lid * 2u + 0u] = uint(round(prev * 16.0f));
+        out[lid * 2u + 1u] = uint(round(now  * 16.0f));
+    }
+}
+
+// 05: threadgroup struct array AoS Bitonic Sort (struct swap + device<->threadgroup memcpy)
+struct W108SortItem {
+    float4 pos_dist;
+    float4 color;
+};
+
+kernel void cs_w108_tg_struct_bitonic(device W108SortItem *items [[buffer(0)]],
+                                      uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup W108SortItem sh[16];
+    sh[lid] = items[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 16u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = lid ^ j;
+            if (ixj > lid) {
+                bool asc = ((lid & k) == 0u);
+                float da = sh[lid].pos_dist.w;
+                float db = sh[ixj].pos_dist.w;
+                // Descending order (back-to-front)
+                bool doSwap = asc ? (da < db) : (da > db);
+                if (doSwap) {
+                    W108SortItem tmp = sh[lid];
+                    sh[lid] = sh[ixj];
+                    sh[ixj] = tmp;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    items[lid] = sh[lid];
+}
+
+// 06: threadgroup struct array Tile Light Culling -> 2D lighting texture on 3D sphere
+struct W108Light {
+    float3 pos;
+    float  radius;
+    float3 color;
+    float  intensity;
+};
+
+kernel void cs_w108_tg_struct_lights(const device W108Light *inLights [[buffer(0)]],
+                                     texture2d<float, access::write> outTex [[texture(0)]],
+                                     uint2 gid [[thread_position_in_grid]],
+                                     uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup W108Light shLights[8];
+    uint flat = lid.y * 8u + lid.x;
+    if (flat < 8u) {
+        shLights[flat] = inLights[flat];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 uv = (float2(gid) + 0.5f) / 32.0f;
+    float3 p = float3(uv.x * 2.0f - 1.0f, uv.y * 2.0f - 1.0f, 0.0f);
+    float3 acc = float3(0.08f, 0.09f, 0.14f);
+    for (uint i = 0u; i < 8u; ++i) {
+        float3 d = shLights[i].pos - p;
+        float dist = length(d);
+        float att = saturate(1.0f - dist / shLights[i].radius);
+        acc += shLights[i].color * (att * att * shLights[i].intensity);
+    }
+    outTex.write(float4(saturate(acc), 1.0f), gid);
+}
+
+fragment float4 fs_w108_tex_lit(W96VOut in [[stage_in]],
+                                texture2d<float> t [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.45f))), 0.0f);
+    float3 c = t.sample(s, in.uv).rgb * (0.25f + 0.75f * ndl);
+    return float4(saturate(c), 1.0f);
+}
+
+// 07: device atomic_float 16-bin 3D Gaussian-like splatting histogram -> 3D sphere
+kernel void cs_w108_atomic_float_splat(device atomic_float *bins [[buffer(0)]],
+                                       uint lid [[thread_position_in_threadgroup]]) {
+    if (lid < 16u) {
+        atomic_store_explicit(&bins[lid], 0.0f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    uint b0 = (lid * 3u) & 15u;
+    uint b1 = (b0 + 1u) & 15u;
+    atomic_fetch_add_explicit(&bins[b0], 0.125f, memory_order_relaxed);
+    atomic_fetch_add_explicit(&bins[b1], 0.0625f, memory_order_relaxed);
+}
+
+fragment float4 fs_w108_splat_sphere(W96VOut in [[stage_in]],
+                                     const device float *bins [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.45f))), 0.0f);
+    uint idx = min(uint(saturate(in.uv.x) * 16.0f), 15u);
+    float v = saturate(bins[idx]);
+    float3 c = float3(v, 0.35f + 0.55f * v, 1.0f - 0.5f * v) * (0.22f + 0.78f * ndl);
+    return float4(saturate(c), 1.0f);
+}
+
+// 08: Pure compute exact u32 check: mixed threadgroup struct copy + swap + device atomic_float
+struct W108MixRec {
+    float4 f;
+    uint4  u;
+};
+
+kernel void cs_w108_tg_struct_and_fatomic_cs(const device W108MixRec *src [[buffer(0)]],
+                                             device atomic_float *tot [[buffer(1)]],
+                                             device uint *out [[buffer(2)]],
+                                             uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup W108MixRec sh[16];
+    if (lid == 0u) atomic_store_explicit(&tot[0], 0.0f, memory_order_relaxed);
+    sh[lid] = src[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Reverse pairs via threadgroup<->threadgroup struct swap
+    if ((lid & 1u) == 0u) {
+        W108MixRec tmp = sh[lid];
+        sh[lid] = sh[lid + 1u];
+        sh[lid + 1u] = tmp;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    atomic_fetch_add_explicit(&tot[0], sh[lid].f.x, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    uint sum16 = uint(round(atomic_load_explicit(&tot[0], memory_order_relaxed) * 16.0f));
+    out[lid * 2u + 0u] = sh[lid].u.x ^ (sh[lid].u.y << 8u) ^ (sh[lid].u.z << 16u);
+    out[lid * 2u + 1u] = uint(round((sh[lid].f.x + sh[lid].f.y) * 16.0f)) + (sum16 << 16u);
+}
