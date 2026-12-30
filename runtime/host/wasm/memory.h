@@ -20,27 +20,13 @@ typedef NommuSpace WasmSpace;
 // Fresh zeroed pages from WebAssembly linear memory (memory.grow); never returned to the host.
 void *wasm_memory_fresh(size_t bytes);
 
-typedef struct WasmMemoryStats {
-    uint64_t total_chunks;   // total 64 KiB chunks carved from linear memory
-    uint64_t live_chunks;    // currently held by at least one guest window
-    uint64_t free_chunks;    // recycled and available in the chunk free stack
-    uint64_t dedup_hits;     // cumulative 64 KiB chunks deduplicated via dedup_ro
-    uint64_t dedup_indexed;  // live 64 KiB RO chunks currently indexed in ro_table
-    uint64_t table_bytes;    // cumulative bytes carved for GuestPaged tables
-} WasmMemoryStats;
-
-void wasm_memory_stats(WasmMemoryStats *out);
-
-// Monotonic counter bumped whenever RO chunk deduplication replaces a live chunk, so MT workers
-// refresh their per-thread MRU TLB caches on the next slice.
+// Goes up whenever a window's read-only chunk is replaced by an equal one, so that threads drop the
+// host addresses they kept.
 uint64_t wasm_memory_dedup_gen(void);
 
-// Number of dedup-replaced chunks currently awaiting a safe point in quarantine.
-size_t wasm_memory_quarantine_count(void);
-
-// Moves quarantined dedup-replaced chunks into the free chunk pool once no worker thread is inside
-// guest code (safe point where mt_active_helpers == 0 on Worker 0).
-void wasm_memory_drain_quarantine(void);
+// Makes the replaced chunks free that no slice reads any more (host/wasm/slices.h). On the first
+// worker, between its slices.
+void wasm_memory_take_back(void);
 
 int wasm_space_init(WasmSpace *space, size_t page_size);
 // How often memory of `space` has moved without a change of its mappings: a chunk made its own

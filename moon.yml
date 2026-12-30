@@ -392,6 +392,7 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
       - 'runtime/guest/gles/**/*'
 
   prepare-rootfs-x86_64:
@@ -405,6 +406,7 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
       - 'runtime/guest/gles/**/*'
 
   pack-rootfs-aarch64:
@@ -417,6 +419,7 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
       - 'tests/wasm/aot_threads.c'
       - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
@@ -431,6 +434,7 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
       - 'tests/wasm/aot_threads.c'
       - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
@@ -1123,6 +1127,9 @@ tasks:
       # Threads on every worker in code that is translated and put in place meanwhile, at three places
       # of the program at once (refactor/39-aot.md, section 10.19).
       node tests/wasm/aot_retire.mjs "$WASM" "$PACK" /usr/bin/aot_threads
+      # Read-only chunks replaced by equal ones while others read them: used again once no slice may
+      # read them (refactor/34-wasm.md, section 4.0.2).
+      node tests/wasm/replaced_chunks.mjs "$WASM" "$PACK" /usr/bin/replaced_chunks
       # membarrier by the scheduler; two processes that read each other's /proc while their threads map
       # memory; signals to threads on other workers (refactor/36-scheduler.md; 34-wasm.md, section 6.4).
       for check in 'membarrier:membarrier ok' 'proc_peers:proc peers ok' 'thread_signals:thread signals ok, 200 of 200 taken'; do
@@ -1150,6 +1157,8 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/replaced_chunks.mjs'
       - 'tests/wasm/aot_retire.mjs'
       - 'tests/wasm/aot_threads.c'
       - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
@@ -1187,12 +1196,15 @@ tasks:
       - 'runtime/core/syscall.c'
       - 'runtime/core/host.h'
       - 'runtime/host/nommu/**/*'
+      - 'runtime/host/wasm/**/*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/run_aarch64.sh'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/replaced_chunks.mjs'
 
   live-wasm-mixed-node:
     script: |

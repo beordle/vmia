@@ -2849,9 +2849,9 @@ export class Vmia {
   memoryStats() {
     const linear = this.memoryBytes();
     if (!this.#exports?.vmia_memory_stats) {
-      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, waitingChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
     }
-    const at = this.#alloc(48);
+    const at = this.#alloc(56);
     if (!at) return null;
     this.#exports.vmia_memory_stats(at);
     const v = this.#view();
@@ -2861,12 +2861,14 @@ export class Vmia {
     const dedupHits = Number(v.getBigUint64(at + 24, true));
     const dedupIndexed = Number(v.getBigUint64(at + 32, true));
     const tableBytes = Number(v.getBigUint64(at + 40, true));
+    const waitingChunks = Number(v.getBigUint64(at + 48, true));
     this.#exports.vmia_free(at);
     const totalChunkBytes = totalChunks * 65536;
     return {
       linearBytes: linear,
       liveChunksBytes: liveChunks * 65536,
       freeChunksBytes: freeChunks * 65536,
+      waitingChunksBytes: waitingChunks * 65536, // replaced by an equal chunk, free after the slices that run now
       dedupSavedBytes: dedupHits * 65536,
       dedupIndexedBytes: dedupIndexed * 65536,
       tableBytes,

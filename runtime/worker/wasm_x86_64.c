@@ -115,6 +115,7 @@
 #include "worker/wasm_fast_path.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/home.h"
+#include "host/wasm/slices.h"
 #include "host/wasm/net_look.h"
 
 #include <stdarg.h>
@@ -144,7 +145,6 @@ enum {
     NATIVE_WASM_CLOCK_NS = 1000 * 1000,
     NATIVE_WASM_CLOCK_STRIDE_MAX = 256,
     CACHE_BITS = 15,       // the module keeps 2^15 blocks, by guest address
-    MAX_WASM_WORKERS = 16, // maximum M:N Web Workers / Node worker_threads
     HELPER_CACHE_BITS = 13,
     HELPER_CACHE_BUDGET = 4 << 20,
     AOT_TABLE_SLOTS = 1 << 12,      // of a process's first table of images' blocks (AotTable): a short fork's child fills it
@@ -562,13 +562,8 @@ static struct {
     _Atomic uint32_t generation;   // bumped when an image comes or goes: mappings look again
     _Atomic uint32_t changes; // modules that came (WasmThread.unheld)
     uint32_t retire_gen;   // bumped only on retire: forces jump-cache clear across processes
-    // What was replaced or retired (aot_leave): `leaving` goes once every worker that was in a slice
-    // when it was put there has left that slice (its number in `since`), `next` after it.
-    AotLeaving *leaving, *next;
-    uint32_t since[MAX_WASM_WORKERS];
-    _Atomic uint32_t slice[MAX_WASM_WORKERS]; // odd while the worker runs a slice (run_slice)
-    _Atomic int leaving_waits;                // `leaving` is not empty
-    uint64_t slots_freed;                     // modules whose slots went back
+    WasmGrace grace; // what was replaced or retired, each an AotLeaving (aot_leave)
+    uint64_t slots_freed; // modules whose slots went back
     // Digests of files mapped as code, by their bytes (an image's files stay where they are).
     struct {
         const void *contents;
@@ -811,36 +806,16 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
 
 // Takes back what may go now. Under aot_mt_lock, on worker 0, whose table is the embedder's.
 static void aot_leaving_collect(void) {
-    while (aot.leaving) {
-        for (int w = 0; w < MAX_WASM_WORKERS; ++w)
-            if ((aot.since[w] & 1u) && atomic_load_explicit(&aot.slice[w], memory_order_seq_cst) == aot.since[w])
-                return;
-        for (AotLeaving *s = aot.leaving, *after; s; s = after) {
+    for (AotLeaving *s, *after; (s = (AotLeaving *)wasm_grace_take(&aot.grace));)
+        for (; s; s = after) {
             after = s->next;
             if (s->functions) wasm_aot_jit_free_import(s->base, s->functions), ++aot.slots_freed;
             free(s);
         }
-        aot.leaving = aot.next;
-        aot.next = NULL;
-        atomic_thread_fence(memory_order_seq_cst);
-        for (int w = 0; w < MAX_WASM_WORKERS; ++w)
-            aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
-    }
-    atomic_store_explicit(&aot.leaving_waits, 0, memory_order_relaxed);
 }
 
 // `s` is nothing's that begins from now on. Under aot_mt_lock.
-static void aot_leave(AotLeaving *s) {
-    if (aot.leaving) {
-        s->next = aot.next, aot.next = s;
-        return;
-    }
-    s->next = NULL, aot.leaving = s;
-    atomic_store_explicit(&aot.leaving_waits, 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_seq_cst);
-    for (int w = 0; w < MAX_WASM_WORKERS; ++w)
-        aot.since[w] = atomic_load_explicit(&aot.slice[w], memory_order_seq_cst);
-}
+static void aot_leave(AotLeaving *s) { s->next = (AotLeaving *)wasm_grace_put(&aot.grace, (uintptr_t)s); }
 
 // Module `local` of `im`, which is retired: its slots are given back. Under aot_mt_lock, after
 // aot.generation has changed. Without memory they stay as they are, unused.
@@ -1214,17 +1189,6 @@ WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
     out[1] = atomic_load_explicit(&aot.misses, memory_order_relaxed);
     out[2] = aot.loaded;
     out[3] = units;
-}
-
-WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
-    WasmMemoryStats st = {0};
-    wasm_memory_stats(&st);
-    out[0] = st.total_chunks;
-    out[1] = st.live_chunks;
-    out[2] = st.free_chunks;
-    out[3] = st.dedup_hits;
-    out[4] = st.dedup_indexed;
-    out[5] = st.table_bytes;
 }
 
 // Whether hot blocks are made into code while the guest runs.
@@ -3083,8 +3047,8 @@ static void aot_finish(void) {
         fputs(")\n", stderr);
         aot_mt_lock();
         unsigned waiting = 0; // for a worker's slice: with several, the last images' may
-        for (const AotLeaving *l = aot.leaving; l; l = l->next) waiting += l->functions != 0;
-        for (const AotLeaving *l = aot.next; l; l = l->next) waiting += l->functions != 0;
+        for (const AotLeaving *l = (const AotLeaving *)aot.grace.leaving; l; l = l->next) waiting += l->functions != 0;
+        for (const AotLeaving *l = (const AotLeaving *)aot.grace.next; l; l = l->next) waiting += l->functions != 0;
         unsigned coming = 0; // asked of the embedder, which had not put them into every worker's table
         for (size_t i = 0; i < aot.image_count; ++i)
             for (uint32_t m = 0; aot.images[i].retired && m < aot.images[i].module_count; ++m)
@@ -4426,23 +4390,27 @@ __attribute__((noinline)) static KernelSliceEnd watched_slice(void *context, Ker
 
 // Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
 // of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
-// And every worker says that it is in one: the slots of a retired image go back after it.
+// And every worker says that it is in one: what it may still use of what is replaced meanwhile is let
+// go of after it (host/wasm/slices.h).
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     uint32_t wid = tls_worker_id < MAX_WASM_WORKERS ? tls_worker_id : 0;
-    atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
-    atomic_thread_fence(memory_order_seq_cst); // before it reads aot.generation
+    wasm_slice_begin(wid);
     if (!wid) wasm_aot_live_enter(&worker.live_gcache);
     KernelSliceEnd end = thread->task->tid == atomic_load_explicit(&watched_thread, memory_order_relaxed)
                              ? watched_slice(context, thread) : run_slice_on(context, thread);
     if (!wid) wasm_aot_live_leave(&worker.live_gcache);
     tls_parked_native = end == KERNEL_SLICE_PARKED && thread->task->park.native_count;
-    atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
-    if (!wid && atomic_load_explicit(&aot.leaving_waits, memory_order_relaxed)) {
-        aot_mt_lock();
-        aot_leaving_collect();
-        aot_mt_unlock();
-    }
+    wasm_slice_end(wid);
     return end;
+}
+
+// Between two slices of the first worker: takes back what no slice uses any more.
+static void take_back(void) {
+    wasm_memory_take_back();
+    if (!wasm_grace_waits(&aot.grace)) return;
+    aot_mt_lock();
+    aot_leaving_collect();
+    aot_mt_unlock();
 }
 
 // ---- What the host asks of the worker (host/wasm/host_system.h) --------------------------------
@@ -4942,11 +4910,13 @@ int64_t vmia_native_wasm_syscall_on(uint32_t proc, uint32_t thread_ptr, uint64_t
     KernelTask *task = &t->task;
     KernelTask *prev_cur = kernel_current;
     kernel_current = task;
+    wasm_loose_call_begin();
     task->regs = &t->regs;
     t->call = (GuestSyscall){.number = nr, .args = {a0, a1, a2, a3, a4, a5}, .regs = &t->regs};
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
     task->regs = NULL;
     kernel_lock_release(task);
+    wasm_loose_call_end();
     kernel_current = prev_cur;
     if (result.exited || task->exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
         if (action_out) *action_out = 1;
@@ -5910,12 +5880,6 @@ WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) {
 }
 
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
-#ifdef __wasm_atomics__
-    if (wasm_memory_quarantine_count() &&
-        atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire) == 0) {
-        wasm_memory_drain_quarantine();
-    }
-#endif
     if (!worker.started) return -LINUX_EAGAIN;
     if (worker.finished) return 0;
     if (worker.lazy_active && snapshot_lazy_active(&worker.lazy))
@@ -7194,6 +7158,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
         int64_t deadline = -1;
         int done = atomic_load_explicit(&worker.finished, memory_order_acquire);
         int ran = done ? -1 : kernel_sched_step_worker(&worker.sched, 0, &deadline);
+        take_back();
         let_go();
         int moved = wasm_stdio_flush(&worker.stdio);
         if (tls_lazy_pending) return INSTANCE_STEP_WAIT;

@@ -338,6 +338,9 @@ for name in fsgsbase proc_peers thread_signals; do
 done
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Read-only chunks replaced by equal ones while others read them (tests/wasm/replaced_chunks.c).
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/wasm/replaced_chunks.c" \
+    -o "$out/written/replaced_chunks"
 # Threads in one translation at three places (tests/wasm/aot_threads.c).
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie -Wall -Wextra -Werror -Wno-unused-command-line-argument \
     "$repo/tests/wasm/aot_threads.c" -o "$out/written/aot_threads"
@@ -361,6 +364,8 @@ bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_larg
 bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 bounded "$script_limit" 'aot_retire.mjs aot_threads' "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$pack" \
     /aot_threads
+bounded "$script_limit" replaced_chunks.mjs "$node" "$repo/tests/wasm/replaced_chunks.mjs" "$out/vmia.wasm" "$pack" \
+    /replaced_chunks
 bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then

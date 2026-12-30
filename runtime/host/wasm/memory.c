@@ -2,20 +2,23 @@
 //
 // One pool for the whole module, and in vmia-mt.wasm several workers reach it at once (each runs
 // other guest processes; after a fork two of them hold the same chunks). pool_lock owns the free
-// stack, the runs that memory objects left and the recycled tables; holders and chunk_bits change
-// by atomics, as a chunk's count is two processes' and eight chunks share a byte of bits. dirty[]
-// needs neither: a chunk is written only while one process holds it alone (a shared one is copied
-// first).
+// chunks, those that wait to be, the runs that memory objects left and the recycled tables; holders
+// and chunk_bits change by atomics, as a chunk's count is two processes' and eight chunks share a byte
+// of bits. dirty[] needs neither: a chunk is written only while one process holds it alone (a shared
+// one is copied first).
 
 #include "host/wasm/memory.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
 #include "host/nommu/chunk_runs.h"
 #include "host/nommu/memory_object.h"
+#include "host/wasm/home.h"
+#include "host/wasm/slices.h"
 
 #include <stddef.h>
-#include <stdlib.h>
 #include <string.h>
+
+#define WASM_EXPORT(name) __attribute__((export_name(name)))
 
 enum {
     PAGE = 4096,
@@ -37,7 +40,7 @@ static uint16_t dirty[MEMORY_CHUNKS];
 static uint32_t holders[MEMORY_CHUNKS];
 static uint8_t chunk_bits[MEMORY_CHUNKS / 8];
 #ifdef __wasm_atomics__
-static uint8_t dedup_quarantine_bits[MEMORY_CHUNKS / 8];
+static uint8_t replaced_bits[MEMORY_CHUNKS / 8]; // a window has another chunk in its place (dedup_ro_chunk)
 #endif
 static uint16_t ro_slot[MEMORY_CHUNKS]; // 0 = not indexed; else (slot + 1) in ro_table
 static RoDedupEntry ro_table[RO_DEDUP_SLOTS];
@@ -47,14 +50,16 @@ static uint64_t stat_table_bytes;
 static uint64_t stat_dedup_hits;
 static uint64_t stat_dedup_indexed;
 static uint64_t stat_dedup_gen;
-static uintptr_t *free_chunks;
-static size_t free_count, free_capacity;
-static uintptr_t *quarantine_chunks;
-static size_t quarantine_count;
+// The chunks nobody holds: those free, the last to come first, and those that were replaced while
+// slices ran that may still read them (host/wasm/slices.h). A chunk is in one list at most, which goes
+// on at chunk_next, by number: 0, where the module's own data is, is no chunk of the pool's.
+static uint16_t chunk_next[MEMORY_CHUNKS];
+static size_t free_first, free_count;
+static size_t replaced_count; // that wait
 #ifdef __wasm_atomics__
-static size_t quarantine_capacity;
+static WasmGrace replaced = {.loose = 1};
 #endif
-static KernelMutex pool_lock; // free_chunks, quarantine_chunks and pooled_tables
+static KernelMutex pool_lock; // all of these, object_runs and pooled_tables
 
 static ChunkRuns object_runs = {.shift = WASM_CHUNK_SHIFT}; // free, and of no chunk of the pool's
 
@@ -66,15 +71,10 @@ static int lent(uintptr_t slot) {
 }
 
 // With pool_lock held.
-static int pool_chunk_locked(uintptr_t chunk) {
-    if (free_count == free_capacity) {
-        size_t capacity = free_capacity ? 2 * free_capacity : 256;
-        uintptr_t *grown = realloc(free_chunks, capacity * sizeof *grown);
-        if (!grown) return -1;
-        free_chunks = grown, free_capacity = capacity;
-    }
-    free_chunks[free_count++] = chunk;
-    return 0;
+static void pool_chunk_locked(uintptr_t chunk) {
+    chunk_next[number(chunk)] = (uint16_t)free_first;
+    free_first = number(chunk);
+    ++free_count;
 }
 
 void *wasm_memory_fresh(size_t bytes) {
@@ -84,11 +84,10 @@ void *wasm_memory_fresh(size_t bytes) {
     return old == (size_t)-1 ? NULL : (void *)(old * WASM_PAGE);
 }
 
-static int pool_chunk(uintptr_t chunk) {
+static void pool_chunk(uintptr_t chunk) {
     kernel_mutex_lock(&pool_lock);
-    int result = pool_chunk_locked(chunk);
+    pool_chunk_locked(chunk);
     kernel_mutex_unlock(&pool_lock);
-    return result;
 }
 
 static uintptr_t fresh_chunk_locked(void) {
@@ -105,10 +104,13 @@ static uintptr_t fresh_chunk_locked(void) {
             __atomic_fetch_or(&chunk_bits[n / 8], (uint8_t)(1u << (n % 8)), __ATOMIC_RELEASE);
         }
         for (int i = count - 1; i > 0; --i)
-            if (pool_chunk_locked((uintptr_t)fresh + (uintptr_t)i * WASM_CHUNK_BYTES)) break;
+            pool_chunk_locked((uintptr_t)fresh + (uintptr_t)i * WASM_CHUNK_BYTES);
         return (uintptr_t)fresh;
     }
-    return free_chunks[--free_count];
+    uintptr_t chunk = (uintptr_t)free_first << WASM_CHUNK_SHIFT;
+    free_first = chunk_next[free_first];
+    --free_count;
+    return chunk;
 }
 
 static uintptr_t fresh_chunk(void) {
@@ -255,13 +257,22 @@ static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
         return 0;
     }
     kernel_mutex_unlock(&ro_lock);
+#ifdef __wasm_atomics__
+    // Another process holds the chunk as well (fork): it keeps it, and nothing would wait before it is
+    // the only one and writes in place, while a slice may read the chunk still for this window. No
+    // window comes to hold it meanwhile: it is not in the table, and a fork is not under way.
+    if (__atomic_load_n(&holders[n], __ATOMIC_ACQUIRE) > 1) {
+        give_chunk(NULL, candidate);
+        return 0;
+    }
+#endif
     // Verify full 64 KiB byte equality outside ro_lock while holding a live ref on `candidate`.
     if (memcmp((const void *)candidate, (const void *)chunk, WASM_CHUNK_BYTES) == 0) {
         __atomic_fetch_add(&stat_dedup_hits, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&stat_dedup_gen, 1, __ATOMIC_RELEASE);
 #ifdef __wasm_atomics__
         size_t cn = number(chunk);
-        __atomic_fetch_or(&dedup_quarantine_bits[cn / 8], (uint8_t)(1u << (cn % 8)), __ATOMIC_RELEASE);
+        __atomic_fetch_or(&replaced_bits[cn / 8], (uint8_t)(1u << (cn % 8)), __ATOMIC_RELEASE);
 #endif
         return candidate;
     }
@@ -270,20 +281,14 @@ static uintptr_t dedup_ro_chunk(void *context, uintptr_t chunk) {
 }
 
 #ifdef __wasm_atomics__
-static int quarantine_chunk(uintptr_t chunk) {
+// A chunk that was replaced, and that nobody holds any more: free once no slice may read it.
+static void replaced_chunk(uintptr_t chunk) {
+    enum { MANY = 64 }; // 4 MiB
     kernel_mutex_lock(&pool_lock);
-    if (quarantine_count == quarantine_capacity) {
-        size_t capacity = quarantine_capacity ? 2 * quarantine_capacity : 256;
-        uintptr_t *grown = realloc(quarantine_chunks, capacity * sizeof *grown);
-        if (!grown) {
-            kernel_mutex_unlock(&pool_lock);
-            return -1;
-        }
-        quarantine_chunks = grown, quarantine_capacity = capacity;
-    }
-    quarantine_chunks[quarantine_count++] = chunk;
+    chunk_next[number(chunk)] = (uint16_t)wasm_grace_put(&replaced, number(chunk));
+    int many = ++replaced_count % MANY == 0;
     kernel_mutex_unlock(&pool_lock);
-    return 0;
+    if (many) wasm_home_wanted(); // which takes them back, and may have nothing else to do
 }
 #endif
 
@@ -291,17 +296,18 @@ uint64_t wasm_memory_dedup_gen(void) {
     return __atomic_load_n(&stat_dedup_gen, __ATOMIC_ACQUIRE);
 }
 
-size_t wasm_memory_quarantine_count(void) {
-    return __atomic_load_n(&quarantine_count, __ATOMIC_RELAXED);
-}
-
-void wasm_memory_drain_quarantine(void) {
+void wasm_memory_take_back(void) {
+#ifdef __wasm_atomics__
+    if (!wasm_grace_waits(&replaced)) return;
     kernel_mutex_lock(&pool_lock);
-    while (quarantine_count) {
-        uintptr_t chunk = quarantine_chunks[--quarantine_count];
-        if (pool_chunk_locked(chunk)) break;
-    }
+    for (size_t n, after; (n = wasm_grace_take(&replaced));)
+        for (; n; n = after) {
+            after = chunk_next[n];
+            pool_chunk_locked((uintptr_t)n << WASM_CHUNK_SHIFT);
+            --replaced_count;
+        }
     kernel_mutex_unlock(&pool_lock);
+#endif
 }
 
 static void give_chunk(void *context, uintptr_t chunk) {
@@ -311,13 +317,20 @@ static void give_chunk(void *context, uintptr_t chunk) {
         if (object) wasm_object_give(object);
         return;
     }
-    if (__atomic_sub_fetch(&holders[number(chunk)], 1, __ATOMIC_ACQ_REL)) return;
+    size_t n = number(chunk);
+#ifdef __wasm_atomics__
+    uint8_t mask = (uint8_t)(1u << (n % 8));
+    // The window that had it replaced names the other one by now, so the generation changes again: a
+    // thread that read it after dedup_ro_chunk's change may have found this chunk in the window still.
+    // It drops the address before its next slice, by when the chunk may be free or another's to write.
+    if (__atomic_load_n(&replaced_bits[n / 8], __ATOMIC_ACQUIRE) & mask)
+        __atomic_fetch_add(&stat_dedup_gen, 1, __ATOMIC_SEQ_CST);
+#endif
+    if (__atomic_sub_fetch(&holders[n], 1, __ATOMIC_ACQ_REL)) return;
     ro_dedup_evict(chunk);
 #ifdef __wasm_atomics__
-    size_t n = number(chunk);
-    uint8_t mask = (uint8_t)(1u << (n % 8));
-    if (__atomic_fetch_and(&dedup_quarantine_bits[n / 8], (uint8_t)~mask, __ATOMIC_ACQ_REL) & mask) {
-        quarantine_chunk(chunk);
+    if (__atomic_fetch_and(&replaced_bits[n / 8], (uint8_t)~mask, __ATOMIC_ACQ_REL) & mask) {
+        replaced_chunk(chunk);
         return;
     }
 #endif
@@ -388,21 +401,21 @@ static void *wasm_alloc_tables(size_t bytes) {
     return fresh;
 }
 
-void wasm_memory_stats(WasmMemoryStats *out) {
-    if (!out) return;
+// Of the pool, for the embedder: how many chunks linear memory gave, how many of them a window holds,
+// are free, wait (replaced_chunk); how many were replaced by an equal one so far, how many equal ones
+// can be found; the bytes of the windows' tables.
+WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
     kernel_mutex_lock(&pool_lock);
-    uint64_t total = stat_total_chunks;
-    uint64_t free_n = (uint64_t)free_count + (uint64_t)quarantine_count;
+    out[0] = stat_total_chunks;
+    out[2] = free_count;
+    out[6] = replaced_count;
     kernel_mutex_unlock(&pool_lock);
+    out[1] = out[0] - out[2] - out[6];
     kernel_mutex_lock(&ro_lock);
-    uint64_t indexed = stat_dedup_indexed;
+    out[4] = stat_dedup_indexed;
     kernel_mutex_unlock(&ro_lock);
-    out->total_chunks = total;
-    out->free_chunks = free_n;
-    out->live_chunks = total > free_n ? total - free_n : 0;
-    out->dedup_hits = __atomic_load_n(&stat_dedup_hits, __ATOMIC_RELAXED);
-    out->dedup_indexed = indexed;
-    out->table_bytes = __atomic_load_n(&stat_table_bytes, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&stat_dedup_hits, __ATOMIC_RELAXED);
+    out[5] = __atomic_load_n(&stat_table_bytes, __ATOMIC_RELAXED);
 }
 
 static void wasm_free_tables(void *tables, size_t bytes) {
