@@ -184,6 +184,16 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave82.m"
 #include "wave83.m"
 #include "wave84.m"
+#include "wave85.m"
+#include "wave86.m"
+#include "wave87.m"
+#include "wave88.m"
+#include "wave89.m"
+#include "wave90.m"
+#include "wave91.m"
+#include "wave92.m"
+#include "wave93.m"
+#include "wave94.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -2338,6 +2348,8 @@ int main(int argc, char **argv) {
         RUN_WAVE(71); RUN_WAVE(72); RUN_WAVE(73); RUN_WAVE(74);
         RUN_WAVE(75); RUN_WAVE(76); RUN_WAVE(77); RUN_WAVE(78); RUN_WAVE(79);
         RUN_WAVE(80); RUN_WAVE(81); RUN_WAVE(82); RUN_WAVE(83); RUN_WAVE(84);
+        RUN_WAVE(85); RUN_WAVE(86); RUN_WAVE(87); RUN_WAVE(88); RUN_WAVE(89);
+        RUN_WAVE(90); RUN_WAVE(91); RUN_WAVE(92); RUN_WAVE(93); RUN_WAVE(94);
         #undef RUN_WAVE
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);
