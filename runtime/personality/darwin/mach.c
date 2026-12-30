@@ -5,6 +5,7 @@
 #include "personality/darwin/mach.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/iokit.h"
+#include "abi/darwin/signal.h"
 #include "personality/darwin/windowserver.h"
 #include "personality/darwin/xpc.h"
 #include "core/linux_errno.h"
@@ -657,6 +658,102 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                                         args[0], local, sent, capacity, id);
         kernel_lock_narrow(task, held);
         return status;
+    }
+    if ((id == 3601 || id == 3603) &&
+        (destination == DARWIN_THREAD_SELF ||
+         (server && server->kind == DARWIN_PORT_THREAD && server->send_refs))) {
+        // act_get_state (3601) / thread_get_state (3603): ARM_THREAD_STATE64 (flavor 6, 68 words).
+        enum { DARWIN_ARM_THREAD_STATE64 = 6, DARWIN_ARM_THREAD_STATE64_COUNT = 68, DARWIN_MIG_ARRAY_TOO_LARGE = -307 };
+        typedef struct {
+            DarwinMachHeader header;
+            uint8_t ndr[8];
+            uint32_t flavor;
+            uint32_t count;
+        } ThreadGetStateReq;
+        typedef struct {
+            DarwinMachHeader header;
+            uint8_t ndr[8];
+            int32_t result;
+            uint32_t count;
+            uint32_t state[DARWIN_ARM_THREAD_STATE64_COUNT];
+            uint32_t trailer_type, trailer_size;
+        } ThreadGetStateReply;
+        _Static_assert(sizeof(ThreadGetStateReq) == 40, "thread_get_state MIG request");
+        _Static_assert(offsetof(ThreadGetStateReply, trailer_type) == 40 + DARWIN_ARM_THREAD_STATE64_COUNT * 4,
+                       "thread_get_state MIG reply");
+        if (sent < sizeof(ThreadGetStateReq) || capacity < sizeof(DarwinMachStatusReply))
+            return DARWIN_KERN_INVALID_ARGUMENT;
+        ThreadGetStateReq req;
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int bad_in = guest_copy_in(memory, send_address, &req, sizeof(req));
+        kernel_lock_narrow(task, held);
+        if (bad_in) return DARWIN_KERN_INVALID_ADDRESS;
+        int32_t err_rc = 0;
+        if (req.flavor != DARWIN_ARM_THREAD_STATE64) err_rc = DARWIN_KERN_INVALID_ARGUMENT;
+        else if (req.count < DARWIN_ARM_THREAD_STATE64_COUNT || capacity < sizeof(ThreadGetStateReply))
+            err_rc = DARWIN_MIG_ARRAY_TOO_LARGE;
+        ThreadGetStateReply reply = {0};
+        if (!err_rc) {
+            int found = 0;
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            KernelTask *target = NULL;
+            if (destination == DARWIN_THREAD_SELF) {
+                target = task;
+            } else {
+                for (KernelTask *t = task->process->tasks; t; t = t->next_task) {
+                    if (t->exiting) continue;
+                    uint32_t tport = kernel_darwin_thread(t)->self_port ? kernel_darwin_thread(t)->self_port
+                                                                        : DARWIN_THREAD_SELF;
+                    if (tport == destination) { target = t; break; }
+                }
+            }
+            if (target) {
+                found = 1;
+                if (target == task && task->regs) {
+                    darwin_arm64_thread_state_from_regs(task->regs, reply.state);
+                } else {
+                    const DarwinAbiThread *dt = kernel_darwin_thread(target);
+                    struct {
+                        uint64_t x[29], fp, lr, sp, pc;
+                        uint32_t cpsr, flags;
+                    } ts = {
+                        .fp = __atomic_load_n(&dt->last_fp, __ATOMIC_RELAXED),
+                        .lr = __atomic_load_n(&dt->last_lr, __ATOMIC_RELAXED),
+                        .sp = __atomic_load_n(&dt->last_sp, __ATOMIC_RELAXED),
+                        .pc = __atomic_load_n(&dt->last_pc, __ATOMIC_RELAXED),
+                    };
+                    memcpy(reply.state, &ts, sizeof(ts));
+                }
+            }
+            kernel_lock_narrow(task, held);
+            if (!found) err_rc = DARWIN_KERN_INVALID_ARGUMENT;
+        }
+        if (err_rc) {
+            DarwinMachStatusReply err_reply = {
+                .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                           .local_port = local, .id = id + 100},
+                .ndr = {[4] = 1},
+                .result = err_rc,
+                .trailer_size = 8,
+            };
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int bad_out = guest_copy_out(memory, receive_address, &err_reply, sizeof(err_reply));
+            kernel_lock_narrow(task, held);
+            return bad_out ? DARWIN_KERN_INVALID_ADDRESS : 0;
+        }
+        reply.header = (DarwinMachHeader){
+            .bits = 18u << 8, .size = offsetof(ThreadGetStateReply, trailer_type),
+            .local_port = local, .id = id + 100,
+        };
+        reply.ndr[4] = 1;
+        reply.result = DARWIN_KERN_SUCCESS;
+        reply.count = DARWIN_ARM_THREAD_STATE64_COUNT;
+        reply.trailer_size = 8;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int bad_out = guest_copy_out(memory, receive_address, &reply, sizeof(reply));
+        kernel_lock_narrow(task, held);
+        return bad_out ? DARWIN_KERN_INVALID_ADDRESS : 0;
     }
     if ((id == 3605 || id == 3606) &&
         (destination == DARWIN_THREAD_SELF ||

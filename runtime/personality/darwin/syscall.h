@@ -84,6 +84,8 @@ typedef struct {
     int64_t trace_syscall;
     int64_t trace_enter_ns;
     uint64_t trace_arg0, trace_arg1, trace_arg5, trace_pc, trace_fp;
+    // Last syscall-entry registers (updated atomically for cross-thread thread_get_state).
+    uint64_t last_pc, last_sp, last_fp, last_lr;
     unsigned trace_in_syscall;
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];

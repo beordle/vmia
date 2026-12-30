@@ -15,4 +15,7 @@ int darwin_arm64_signal_frame_push(const GuestMemory *memory, GuestContext *regs
 int darwin_arm64_signal_frame_pop(const GuestMemory *memory, GuestContext *regs,
                                   uint64_t ucontext_addr, uint32_t *out_darwin_sigmask);
 
+// Pack GuestContext into XNU ARM_THREAD_STATE64 (68 natural_t words).
+void darwin_arm64_thread_state_from_regs(const GuestContext *regs, uint32_t out[68]);
+
 #endif

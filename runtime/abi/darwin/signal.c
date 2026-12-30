@@ -145,3 +145,26 @@ int darwin_arm64_signal_frame_pop(const GuestMemory *memory, GuestContext *regs,
     if (out_darwin_sigmask) *out_darwin_sigmask = uc.uc_sigmask;
     return 0;
 }
+
+void darwin_arm64_thread_state_from_regs(const GuestContext *regs, uint32_t out[68]) {
+    typedef struct {
+        uint64_t x[29];
+        uint64_t fp;
+        uint64_t lr;
+        uint64_t sp;
+        uint64_t pc;
+        uint32_t cpsr;
+        uint32_t flags;
+    } ArmThreadState64;
+    _Static_assert(sizeof(ArmThreadState64) == 68 * sizeof(uint32_t), "ARM_THREAD_STATE64 size");
+    ArmThreadState64 ts = {0};
+    if (regs) {
+        memcpy(ts.x, regs->x, sizeof(ts.x));
+        ts.fp = regs->x[29];
+        ts.lr = regs->x[30];
+        ts.sp = regs->sp;
+        ts.pc = regs->pc;
+        ts.cpsr = (uint32_t)regs->pstate;
+    }
+    memcpy(out, &ts, sizeof(ts));
+}
