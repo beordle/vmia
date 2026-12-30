@@ -52,7 +52,7 @@ fi
 # Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
 # computed where they are needed. The compiler's flags are the ones the emitted C is written for
 # (63-recompiler.md, section 0.5).
-for level in 0 1 2 3 4 5 6 7; do
+for level in 0 1 2 3 4 5 6 7 8; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -83,6 +83,10 @@ for level in 0 1 2 3 4 5 6 7; do
     if [ "$level" -ge 6 ]; then # what the analysis of the stack says of calls and returns held each time
         grep -q '^rc_guest: [1-9][0-9]* checks of calls and returns, 0 failed$' "$out/run.$level.log" ||
             { cat "$out/run.$level.log"; exit 1; }
+    fi
+    if [ "$level" -ge 8 ]; then # registers nobody is said to read are made something else, twice: nothing seen depends on them
+        grep -q '^rc_guest: [1-9][0-9]* compared runs gave registers nobody is said to read a value, and ran again with another: [0-9]* bytes differed between the two and were not compared$' \
+            "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
     fi
     if [ "$level" -ge 7 ]; then # saved registers nobody else can see are not stored: all that differs
         grep -q '^rc_guest: [1-9][0-9]* stores to the stack not made; in the compared runs [1-9][0-9]* of them were all that differed where they would have been$' \

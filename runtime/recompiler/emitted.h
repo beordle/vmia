@@ -47,7 +47,18 @@ struct RcEnv {
     // RC_LEVEL_FRAME: told of each store to the stack the code did not make, because it holds the
     // value in a variable and nobody else can see the cell (frame.h). NULL: nobody asks.
     void (*elided)(RcEnv *env, uint64_t addr, uint64_t value);
+    uint64_t poison, poisoned; // RC_LEVEL_SIGNATURES: the value, and how many registers were given it
 };
+
+// RC_LEVEL_SIGNATURES: what a register is made to hold when the analysis says nobody will read it
+// (stack.h: not what the callee takes, not what it gives) is RcEnv.poison, whatever the environment
+// chooses. Nothing the code does that anybody sees may depend on it: run twice with two values, it
+// differs only where nobody looks. RC_POISON is a value that is no address.
+#define RC_POISON UINT64_C(0xdead5ca1ab1edead)
+static inline uint64_t rc_poison(RcEnv *env) {
+    env->poisoned++;
+    return env->poison;
+}
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks
 // (sorted): the code may be entered at any of them.
@@ -99,6 +110,7 @@ static inline unsigned char *rc_mem(const RcEnv *env, uint64_t addr, uint64_t si
     if (addr >= env->limit || env->limit - addr < size) return NULL;
     return (unsigned char *)(uintptr_t)(addr + env->delta);
 }
+
 
 static inline void rc_elided(RcEnv *env, uint64_t addr, uint64_t value) {
     if (env->elided) env->elided(env, addr, value);

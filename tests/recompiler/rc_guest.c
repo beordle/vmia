@@ -79,6 +79,10 @@ static uint64_t n_checks, n_checks_failed, check_failed_pc;
 // run, where and what, the last of each address.
 #define ELIDED (1u << 16)
 static uint64_t n_elided, n_elided_seen;
+// RC_LEVEL_SIGNATURES: compared runs that gave some register the poison, and the bytes of state and
+// memory that then differed between two poisons (what nobody is said to read) and were not compared.
+static uint64_t n_poisoned_runs, n_poison_bytes;
+static uint64_t poison_now = RC_POISON;
 static struct { uint64_t addr, value; } *elided;
 static int elided_on, elided_full;
 
@@ -241,6 +245,9 @@ static void guest_exit(int status) {
     if (emitted && n_elided)
         fprintf(stderr, "rc_guest: %" PRIu64 " stores to the stack not made; in the compared runs %" PRIu64
                         " of them were all that differed where they would have been\n", n_elided, n_elided_seen);
+    if (emitted && n_poisoned_runs)
+        fprintf(stderr, "rc_guest: %" PRIu64 " compared runs gave registers nobody is said to read a value, and ran again with another: %"
+                        PRIu64 " bytes differed between the two and were not compared\n", n_poisoned_runs, n_poison_bytes);
     if (emitted && n_checks) {
         fprintf(stderr, "rc_guest: %" PRIu64 " checks of calls and returns, %" PRIu64 " failed", n_checks, n_checks_failed);
         if (n_checks_failed) fprintf(stderr, " (the first at %#" PRIx64 ")", check_failed_pc);
@@ -388,6 +395,7 @@ static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_
     env->resolve = resolve;
     env->budget = budget;
     env->elided = elided_store;
+    env->poison = poison_now;
     f->code(env, cpu.rip);
     n_compiled++;
     n_checks += env->checks;
@@ -420,6 +428,7 @@ typedef struct Trial {
     size_t n;
     const unsigned char *before; // the regions' bytes and the state the trial starts from
     unsigned char *after;
+    unsigned char *other; // after the run with the other poison
     const X86CpuState *cpu0;
 } Trial;
 
@@ -452,16 +461,54 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     setitimer(ITIMER_REAL, &off, NULL);
     cpu1 = cpu;
     copy_out(t->after, t->r, t->n);
+    // With what nobody is said to read made something else: what then differs is not compared, and
+    // nothing else may differ, how it left included.
+    X86CpuState cpu2 = cpu1;
+    RcEnv env2;
+    volatile int depends = 0;
+    if (!broke && env.poisoned) {
+        n_poisoned_runs++;
+        copy_in(t->before, t->r, t->n);
+        cpu = *t->cpu0;
+        poison_now = ~RC_POISON;
+        trial_armed = 1;
+        if (sigsetjmp(trial_out, 1)) {
+            depends = 1;
+        } else {
+            setitimer(ITIMER_REAL, &watch, NULL);
+            run_compiled(f, &env2, limit, TRIAL_CALLS);
+        }
+        trial_armed = 0;
+        setitimer(ITIMER_REAL, &off, NULL);
+        poison_now = RC_POISON;
+        cpu2 = cpu;
+        copy_out(t->other, t->r, t->n);
+        if (!depends && (env2.exit.kind != env.exit.kind || env2.exit.pc != env.exit.pc || env2.exit.trap != env.exit.trap ||
+                         env2.exit.fault != env.exit.fault || env2.exit.info != env.exit.info))
+            depends = 1;
+    }
     copy_in(t->before, t->r, t->n);
     cpu = *t->cpu0;
     memory.limit = limit;
     RcEnv mirror = {.budget = TRIAL_CALLS};
     interpret_run(f, &mirror, exit);
     memory.limit = WINDOW;
+    if (!broke && env.poisoned && !depends) { // what differed between the two poisons is the interpreter's
+        size_t total = 0;
+        for (size_t i = 0; i < sizeof cpu; ++i)
+            if (((unsigned char *)&cpu1)[i] != ((unsigned char *)&cpu2)[i]) ((unsigned char *)&cpu1)[i] = ((unsigned char *)&cpu)[i], n_poison_bytes++;
+        for (size_t i = 0; i < t->n; total += t->r[i].size, ++i)
+            for (size_t o = 0; o < t->r[i].size; ++o)
+                if (t->after[total + o] != t->other[total + o])
+                    t->after[total + o] = ((const unsigned char *)(uintptr_t)t->r[i].at)[o], n_poison_bytes++;
+    }
     const char *what = NULL;
     size_t where = 0;
+    uint64_t ours = 0, theirs = 0; // the 8 bytes around the first difference
     if (broke) {
         what = "ending at all: it failed in the host or ran too long";
+    } else if (depends) {
+        what = "what nobody is said to read: with another value there it left another way";
     } else if (env.exit.kind != exit->kind || env.exit.pc != exit->pc || env.exit.trap != exit->trap ||
         env.exit.hint != exit->hint) {
         what = "how it left";
@@ -475,6 +522,8 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     } else if (memcmp(&cpu1, &cpu, sizeof cpu)) {
         what = "the state";
         while (((const unsigned char *)&cpu1)[where] == ((const unsigned char *)&cpu)[where]) where++;
+        memcpy(&ours, (const unsigned char *)&cpu1 + (where & ~(size_t)7), 8);
+        memcpy(&theirs, (const unsigned char *)&cpu + (where & ~(size_t)7), 8);
     } else {
         // A store the compiled code did not make: where the interpreter's memory holds what it
         // would have stored, that is the whole difference there.
@@ -497,6 +546,8 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
             if (!memcmp(p, (void *)(uintptr_t)t->r[i].at, t->r[i].size)) continue;
             what = "memory";
             while (p[where] == ((const unsigned char *)(uintptr_t)t->r[i].at)[where]) where++;
+            memcpy(&ours, p + (where & ~(size_t)7), 8);
+            memcpy(&theirs, (const unsigned char *)(uintptr_t)t->r[i].at + (where & ~(size_t)7), 8);
             where += t->r[i].at;
         }
     }
@@ -508,9 +559,9 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
             f->entry, pc, limit, what, where);
     if (!strcmp(what, "the state") && x86_ir_guest.slot_name && x86_ir_guest.slot_name((uint32_t)where))
         fprintf(stderr, ", %s", x86_ir_guest.slot_name((uint32_t)where));
-    fprintf(stderr, "): compiled left as %u to %#" PRIx64 " (fault %u at %#" PRIx64 "), the interpreter as %u to %#" PRIx64
+    fprintf(stderr, "; %#" PRIx64 " against %#" PRIx64 "): compiled left as %u to %#" PRIx64 " (fault %u at %#" PRIx64 "), the interpreter as %u to %#" PRIx64
                     " (fault %u at %#" PRIx64 ")\n",
-            env.exit.kind, env.exit.pc, env.exit.fault, env.exit.info, exit->kind, exit->pc, exit->fault, exit->info);
+            ours, theirs, env.exit.kind, env.exit.pc, env.exit.fault, env.exit.info, exit->kind, exit->pc, exit->fault, exit->info);
     return -1;
 }
 
@@ -525,7 +576,9 @@ static int compare(const RcEmitted *f, IrExit *exit) {
     unsigned char *before = malloc(total), *after = malloc(total);
     if (!before || !after) die("out of memory", total);
     X86CpuState cpu0 = cpu;
-    Trial t = {r, n, before, after, &cpu0};
+    unsigned char *other = malloc(total);
+    if (!other) die("out of memory", total);
+    Trial t = {r, n, before, after, other, &cpu0};
     uint64_t sp = cpu.gpr[X86_RSP];
     const uint64_t limits[] = {data0, sp & ~UINT64_C(4095), sp, sp + 8, sp + 64, HEAP, MAPS, WINDOW};
     int differs = 0;
@@ -533,6 +586,7 @@ static int compare(const RcEmitted *f, IrExit *exit) {
     for (size_t i = 0; i < sizeof limits / sizeof *limits; ++i) differs |= trial(f, &t, limits[i], exit);
     free(before);
     free(after);
+    free(other);
     return differs;
 }
 
@@ -978,7 +1032,7 @@ static void emit_functions(const char *dir) {
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '7' && !argv[2][1]) {
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '8' && !argv[2][1]) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
@@ -989,7 +1043,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6|7 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6|7|8 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);

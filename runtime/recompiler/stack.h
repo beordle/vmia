@@ -56,6 +56,11 @@ typedef struct RcFuncStack {
     // a callee that does): not known to be an argument, so not in `takes`, but whoever is handed an
     // address in it may use it.
     uint64_t *through;
+    // What it may use as entered on a path the analysis cannot rule out: one of several writers of
+    // a value somebody wants (a register set on one path and left as entered on another, used after
+    // they join), itself or through a callee. Not counted in `takes`, which is for reading; whoever
+    // needs to be sure a register is not read (RC_LEVEL_SIGNATURES) leaves these alone.
+    uint64_t *maybe;
     uint64_t stack_takes; // bit n: it loads the 8 bytes n * 8 above where the stack pointer is when it returns
 } RcFuncStack;
 
@@ -66,6 +71,7 @@ typedef struct RcStack {
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
     uint64_t *every;    // all bits
+    uint64_t *registers; // what some function holds as 8 bytes of its own, the flags aside
     uint64_t *ambient;  // what no function of the program writes: it passes between none of them
     unsigned rounds;
 } RcStack;

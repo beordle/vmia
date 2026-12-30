@@ -77,6 +77,7 @@ typedef struct Ctx {
     size_t fi;
     int whole;
     int reading;              // RcEmitC.reading
+    int signatures;           // RC_LEVEL_SIGNATURES
 } Ctx;
 
 typedef struct Prelude {
@@ -761,6 +762,20 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     const char *frame_out = c->whole ? "RC_FRAME_OUT(); " : "";
     fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
                     ")) : 0;\n", c->whole ? "RC_OUT(); " : out_(c), target, ret);
+    uint32_t known = c->signatures ? rc_program_func(c->stack->v->p, target) : RC_NO_FUNC;
+    const uint64_t *callee_keeps = NULL;
+    if (known != RC_NO_FUNC) { // the callee starts with nothing but what it is said to take
+        RcSp returns;
+        int guess;
+        const RcFuncStack *fs = &c->stack->funcs[known];
+        callee_keeps = rc_stack_call(c->stack, target, &returns, &guess);
+        fputs("     ", c->out);
+        for (uint32_t o = next_register(c, c->stack->registers, 0); o != UINT32_MAX; o = next_register(c, c->stack->registers, o + 8))
+            if (o != c->f->guest->stack_offsets[0] && !rc_stack_bit(fs->takes, o) && !rc_stack_bit(fs->through, o) && !rc_stack_bit(fs->maybe, o) &&
+                !rc_stack_bit(callee_keeps, o) && !rc_stack_bit(c->stack->guess_keeps, o) && !rc_stack_bit(c->stack->ambient, o))
+                fprintf(c->out, " rc_store(st + %" PRIu32 ", rc_poison(env), 8);", o);
+        fputs("\n", c->out);
+    }
     fprintf(c->out, "      if (!callee) { %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
             frame_out, stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target);
     fprintf(c->out, "      env->depth++; callee(env, UINT64_C(0x%" PRIx64 ")); env->depth--;\n", target);
@@ -780,9 +795,18 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
             if (s->offset == sp && returns.kind == RC_SP_PLUS)
                 fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s + UINT64_C(%" PRId64 "), UINT64_C(0x%" PRIx64 "));\n",
                         s->offset, s->name, returns.plus, ret);
-            else if (s->offset != sp && rc_stack_bit(keeps, s->offset))
+            else if (s->offset != sp && (rc_stack_bit(keeps, s->offset) || (c->signatures && rc_stack_bit(c->stack->guess_keeps, s->offset))))
                 fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s, UINT64_C(0x%" PRIx64 "));\n", s->offset, s->name, ret);
         }
+    }
+    if (known != RC_NO_FUNC) { // and it comes back with nothing but what it is said to give
+        const RcFuncStack *fs = &c->stack->funcs[known];
+        fputs("     ", c->out);
+        for (uint32_t o = next_register(c, c->stack->registers, 0); o != UINT32_MAX; o = next_register(c, c->stack->registers, o + 8))
+            if (o != c->f->guest->stack_offsets[0] && !rc_stack_bit(fs->gives, o) && !rc_stack_bit(callee_keeps, o) && !rc_stack_bit(c->stack->guess_keeps, o) &&
+                !rc_stack_bit(c->stack->ambient, o))
+                fprintf(c->out, " rc_store(st + %" PRIu32 ", rc_poison(env), 8);", o);
+        fputs("\n", c->out);
     }
     fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%s", c->slots ? "RC_IN(); " : "",
             c->plan ? "fl = 0; " : "");
@@ -1244,6 +1268,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     if (e->level >= RC_LEVEL_CHECKED && stack) {
         uint32_t fi = rc_program_func(stack->v->p, f->entry);
         if (fi != RC_NO_FUNC) c.stack = stack, c.own = &stack->funcs[fi], c.fi = fi;
+        c.signatures = e->level >= RC_LEVEL_SIGNATURES && c.own && !e->reading;
     }
 
     RcStructure structure = {0};

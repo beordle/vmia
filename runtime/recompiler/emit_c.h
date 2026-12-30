@@ -59,6 +59,13 @@
 // that whoever goes on finds the stack as the guest's own code leaves it. What differs from the
 // guest's run is then only below the stack pointer, in cells that are dead: the stores never made
 // of registers that were restored from variables.
+// RC_LEVEL_SIGNATURES is that with what passes between functions held to what stack.h says: at a
+// direct call of a function of the program, every register the callee is not said to take, keep or
+// hand on (or maybe use) is given the environment's poison when it starts, and when it is back every
+// register it is not said to give or keep is. A callee that reads more than it takes, or a caller
+// that reads more than is given, then runs differently from the guest. What differs when the
+// analysis is right is only what nobody reads, and that is what differs between two runs with two
+// poisons (emitted.h).
 typedef enum {
     RC_LEVEL_STATE,
     RC_LEVEL_LOCALS,
@@ -67,7 +74,8 @@ typedef enum {
     RC_LEVEL_EXPRESSIONS,
     RC_LEVEL_STRUCTURE,
     RC_LEVEL_CHECKED,
-    RC_LEVEL_FRAME
+    RC_LEVEL_FRAME,
+    RC_LEVEL_SIGNATURES
 } RcLevel;
 
 typedef struct RcEmitC {

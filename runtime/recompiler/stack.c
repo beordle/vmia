@@ -18,11 +18,13 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].takes);
         free(s->funcs[i].gives);
         free(s->funcs[i].through);
+        free(s->funcs[i].maybe);
     }
     free(s->funcs);
     free(s->guess_keeps);
     free(s->ambient);
     free(s->every);
+    free(s->registers);
     memset(s, 0, sizeof *s);
 }
 
@@ -387,7 +389,16 @@ int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {
            (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].through, slot->offset));
 }
 
-void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) {
+// As rc_stack_hands, of what the callee or the callers are said to use only: not what a callee
+// hands on to somebody unknown.
+static int hands_known(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {
+    uint32_t sp = s->v->p->guest->stack_offsets[0];
+    if (!slot->local || slot->flag || slot->offset == sp || bit(s->ambient, slot->offset)) return 0;
+    return (leave->wants && bit(leave->wants, slot->offset)) ||
+           (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].maybe, slot->offset));
+}
+
+static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too) {
     const RcFuncValues *fv = &s->v->funcs[fi];
     const RcSsa *ssa = &fv->ssa;
     const RcFunc *f = s->v->p->funcs[fi];
@@ -400,9 +411,10 @@ void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) {
         if (t->kind == IR_TERM_BRANCH && t->cond != IR_NONE) bits[ssa->base[i] + t->cond] = ~UINT64_C(0);
         if (t->kind == IR_TERM_JUMP_IND) bits[ssa->base[i] + t->target] = ~UINT64_C(0);
         if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
+        if (leave.unknown && !unknown_too) continue;
         for (size_t q = 0; q < nslots; ++q) {
             RcValue w = st->pre[i * nslots + q];
-            if (w != RC_NO_VALUE && rc_stack_hands(s, &leave, &fv->slots.slots[q])) bits[w] = ~UINT64_C(0);
+            if (w != RC_NO_VALUE && (unknown_too ? rc_stack_hands(s, &leave, &fv->slots.slots[q]) : hands_known(s, &leave, &fv->slots.slots[q]))) bits[w] = ~UINT64_C(0);
         }
     }
     // A want of a register after something that kept it is a want of what it held before.
@@ -418,6 +430,8 @@ void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) {
         }
     }
 }
+
+void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) { wants(s, fi, bits, 1); }
 
 // The function's uses of what its registers held at entry, given what its callees take so far and
 // what it gives: 1 when its takes grew.
@@ -444,6 +458,7 @@ static int uses(RcStack *s, size_t fi) {
         // What it hands on, as entered, to somebody unknown, itself or through a callee.
         if (leave.unknown) changed |= hands_on(s, fi, i, s->every, st->through);
         else if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, s->funcs[leave.callee].through, st->through);
+        if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, s->funcs[leave.callee].maybe, st->maybe);
         for (size_t q = 0; leave.callers && q < nslots; ++q) { // handed back as entered
             const RcSlot *slot = &fv->slots.slots[q];
             RcValue w = st->pre[i * nslots + q];
@@ -452,6 +467,27 @@ static int uses(RcStack *s, size_t fi) {
             if (x.kind == RC_SP_PLUS && x.base != sp) changed |= add(st->takes, x.base);
         }
     }
+    int whole = 1;
+    for (size_t i = 0; i < f->nblocks; ++i) whole &= st->in[i].kind == RC_SP_PLUS;
+    // Where the function loads from its frame (each access taken as 8 bytes wide at most).
+    size_t nloaded = 0, loaded_cap = 0;
+    int64_t *loaded_at = NULL;
+    for (size_t i = 0; i < f->nblocks; ++i)
+        for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
+            const IrOp *op = &f->blocks[i]->ops[k];
+            if (op->op != IR_LOAD && op->op != IR_ATOMIC_RMW && op->op != IR_CMPXCHG) continue;
+            RcSp x = st->of[ssa->base[i] + op->a];
+            if (x.kind != RC_SP_PLUS || x.base != sp) continue;
+            if (nloaded == loaded_cap) {
+                int64_t *more = realloc(loaded_at, (loaded_cap = loaded_cap ? 2 * loaded_cap : 16) * sizeof *more);
+                if (!more) {
+                    whole = 0; // as if not followed
+                    break;
+                }
+                loaded_at = more;
+            }
+            loaded_at[nloaded++] = x.plus;
+        }
     rc_stack_wants(s, fi, bits);
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
@@ -468,7 +504,18 @@ static int uses(RcStack *s, size_t fi) {
                 if (!rc_bits_wants(&fv->slots, b, op, n, bits[v])) continue;                      // nobody wants those bits
                 if (op->op == IR_PUT && rc_slots_of(&fv->slots, op)) continue;                    // a copy
                 if ((op->op == IR_ADD || op->op == IR_SUB) && st->of[v].kind == RC_SP_PLUS) continue; // it plus a constant
-                if (op->op == IR_STORE && n == 1 && framed && op->sty == IR_I64) continue;       // saved in the frame
+                if (op->op == IR_STORE && n == 1 && framed && op->sty == IR_I64) { // saved in the frame
+                    // A cell the function loads is followed, and its uses are the loaded value's.
+                    // But one it never loads may be there for somebody else to read (a structure
+                    // of its own it hands the address of; or nobody: a push that aligns the
+                    // stack), and where the frame is not followed everywhere, or the register is
+                    // not given back as it came, a reader nobody recognizes may use it. Which
+                    // cells others can reach is frame.h's, built on this: not fed back yet.
+                    int loaded = 0;
+                    for (size_t q = 0; q < nloaded && !loaded; ++q) loaded = loaded_at[q] < at.plus + 8 && loaded_at[q] + 8 > at.plus;
+                    if (!loaded || !whole || !bit(st->keeps, x.base)) changed |= add(st->maybe, x.base);
+                    continue;
+                }
                 changed |= add(st->takes, x.base);
             }
         }
@@ -477,7 +524,24 @@ static int uses(RcStack *s, size_t fi) {
         if (used != IR_NONE && st->of[ssa->base[i] + used].kind == RC_SP_PLUS && st->of[ssa->base[i] + used].base != sp)
             changed |= add(st->takes, st->of[ssa->base[i] + used].base);
     }
+    // One of several writers a path may come with, somebody wanting the result: a use of each
+    // (a PHI that is always the register as entered is a copy of it, and followed as one).
+    // What somebody unknown is handed is not counted, here as above.
+    memset(bits, 0, total * sizeof *bits);
+    wants(s, fi, bits, 0);
+    for (size_t d = 0; d < ssa->ndefs; ++d) {
+        const RcDef *def = &ssa->defs[d];
+        RcValue v = ssa->base[f->nblocks] + (RcValue)d;
+        if (def->kind != RC_DEF_PHI || !bits[v] || st->of[v].kind == RC_SP_PLUS) continue;
+        for (uint32_t n = 0; n < def->nargs; ++n) {
+            RcValue arg = ssa->phi_args[def->args + n];
+            if (arg == RC_NO_VALUE) continue;
+            RcSp x = st->of[arg];
+            if (x.kind == RC_SP_PLUS && x.base != sp && !bit(s->ambient, x.base)) changed |= add(st->maybe, x.base);
+        }
+    }
     free(bits);
+    free(loaded_at);
     return changed;
 }
 
@@ -591,6 +655,12 @@ void rc_stack_print(const RcStack *s, FILE *out) {
             if (st->stack_takes >> n & 1) fprintf(out, " stack+%u", n * 8);
         fputs("; gives", out);
         names(p->guest, st->gives, s->words, out);
+        int any = 0;
+        for (size_t w = 0; w < s->words; ++w) any |= st->maybe[w] != 0;
+        if (any) {
+            fputs("; may use", out);
+            names(p->guest, st->maybe, s->words, out);
+        }
         fputs("; keeps", out);
         uint64_t kept[8] = {0}; // of the registers some function of the program does not keep
         for (size_t w = 0; w < s->words && w < 8; ++w) {
@@ -610,10 +680,16 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
     s->words = p->guest->state_size / 8 / 64 + 1;
     s->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *s->funcs);
     s->guess_keeps = calloc(s->words, sizeof *s->guess_keeps);
+    s->registers = calloc(s->words ? s->words : 1, sizeof *s->registers);
+    for (size_t i = 0; s->registers && i < v->p->nfuncs; ++i)
+        for (size_t k = 0; k < v->funcs[i].slots.n; ++k) {
+            const RcSlot *slot = &v->funcs[i].slots.slots[k];
+            if (slot->local && slot->bytes == 8 && !slot->v128 && !slot->flag) add(s->registers, slot->offset);
+        }
     s->every = malloc((s->words ? s->words : 1) * sizeof *s->every);
     if (s->every) memset(s->every, 0xff, s->words * sizeof *s->every);
     s->ambient = calloc(s->words, sizeof *s->ambient);
-    if (!s->funcs || !s->guess_keeps || !s->ambient || !s->every) return rc_stack_destroy(s), -1;
+    if (!s->funcs || !s->guess_keeps || !s->ambient || !s->every || !s->registers) return rc_stack_destroy(s), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &v->funcs[i];
         const RcFunc *f = p->funcs[i];
@@ -633,7 +709,8 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
         st->takes = calloc(s->words, sizeof *st->takes);
         st->gives = calloc(s->words, sizeof *st->gives);
         st->through = calloc(s->words, sizeof *st->through);
-        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through) return rc_stack_destroy(s), -1;
+        st->maybe = calloc(s->words, sizeof *st->maybe);
+        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe) return rc_stack_destroy(s), -1;
         // Each slot's writer where a block ends, before what its terminator does.
         for (size_t b = 0; b < nblocks; ++b) {
             RcValue *cur = st->pre + b * nslots;
