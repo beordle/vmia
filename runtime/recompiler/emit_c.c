@@ -61,6 +61,9 @@ typedef struct Ctx {
     const IrFlagsBlock *fb;
     uint32_t at;
     struct Prelude *pre;
+    // RC_LEVEL_VALUES: the function's values, and the index of the block being written.
+    const RcFuncValues *values;
+    uint32_t bi;
 } Ctx;
 
 typedef struct Prelude {
@@ -370,6 +373,21 @@ static void flags_edge(const Ctx *c, uint32_t i, uint64_t pc) {
     fputs(pending ? "    fl = 0; " : "    ", c->out);
 }
 
+// RC_LEVEL_VALUES: what a leave says when the flags are not kept right for it (values.h): a failed
+// access or a trap (`fault`), the block's call, a return. Other leaves show the flags.
+typedef enum { LEAVE_FAULT, LEAVE_CALL, LEAVE_RETURN, LEAVE_OTHER } LeaveKind;
+
+static const char *stale(const Ctx *c, LeaveKind kind) {
+    const RcFuncValues *v = c->values;
+    int shown = 1;
+    if (!v) return "";
+    if (kind == LEAVE_FAULT) shown = 0; // the level's premise (emit_c.h): whoever handles it does not read them
+    if (kind == LEAVE_RETURN) shown = v->return_shows;
+    for (size_t i = 0; kind == LEAVE_CALL && i < c->f->ncalls; ++i)
+        if (c->f->calls[i].block == c->bi) shown = v->call_shows[i];
+    return shown ? "" : "env->flags_unspecified = 1; ";
+}
+
 // The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
 static void go(const Ctx *c, uint64_t pc, unsigned hint) {
     if (rc_func_block(c->f, pc)) {
@@ -389,15 +407,15 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
 static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
                     ")) : 0;\n", out_(c), target, ret);
-    fprintf(c->out, "      if (!callee) { env->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
-            (unsigned)IR_HINT_CALL, target);
+    fprintf(c->out, "      if (!callee) { %senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
+            stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target);
     fprintf(c->out, "      env->depth++; callee(env, UINT64_C(0x%" PRIx64 ")); env->depth--;\n", target);
     if (!rc_func_block(c->f, ret)) {
         fputs("      return; }", c->out);
         return;
     }
     fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) return;\n", ret);
-    fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); %s%sgoto L_%" PRIx64 "; }", c->slots ? "RC_IN(); " : "",
+    fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%sgoto L_%" PRIx64 "; }", c->slots ? "RC_IN(); " : "",
             c->plan ? "fl = 0; " : "", ret);
 }
 
@@ -414,13 +432,13 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
     if (op->aux & IR_MEM_ALIGNED) {
         fputs("    if (", c->out);
         lo(c, op->a);
-        fprintf(c->out, " & %uu) { %src_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
-                out_(c), write, stack, pc);
+        fprintf(c->out, " & %uu) { %s%src_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
+                out_(c), stale(c, LEAVE_FAULT), write, stack, pc);
         lo(c, op->a);
         fputs("); return; }\n", c->out);
     }
-    fprintf(c->out, "    if (!p%" PRIu32 ") { %src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
-            out_(c), write_outside, stack, pc);
+    fprintf(c->out, "    if (!p%" PRIu32 ") { %s%src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
+            out_(c), stale(c, LEAVE_FAULT), write_outside, stack, pc);
     lo(c, op->a);
     fputs("); return; }\n", c->out);
 }
@@ -498,8 +516,8 @@ static void operation(const Ctx *c, uint32_t k) {
         if (op->aux == IR_TRAP_NONE) {
             go(c, op->imm, 0);
         } else {
-            fprintf(out, "{ %src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
-                    out_(c), (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
+            fprintf(out, "{ %s%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
+                    out_(c), stale(c, LEAVE_FAULT), (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
         }
         fputs("\n", out);
         return;
@@ -589,27 +607,25 @@ static void terminator(const Ctx *c) {
         go(c, t->pc_false, 0);
         break;
     case IR_TERM_JUMP_IND:
-        // Any block may be next: the flags go into their variables first.
-        if (c->plan && flags_from_entry(c, c->at)) {
-            fprintf(out, "if (fl) { RC_OUT(); rc_flags_%" PRIx64 "(st, fl, fl0, fl1); fl = 0; RC_IN(); }\n    ", c->f->entry);
-        } else if (c->plan) {
-            fputs("{\n", out);
-            flags_write(c, c->at, out);
-            fputs("    fl = 0; }\n    ", out);
-        }
-        fputs("pc = ", out);
+        // An indirect jump leaves the function, wherever it goes: a block of this function is
+        // entered again from outside, with the state whole. So the function's edges are all direct
+        // (what its values are computed over, ssa.h), and whoever runs it knows without the
+        // function's blocks when it is left.
+        fprintf(out, "{ %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, ", out_(c),
+                stale(c, t->hint == IR_HINT_CALL ? LEAVE_CALL : t->hint == IR_HINT_RETURN ? LEAVE_RETURN : LEAVE_OTHER),
+                (unsigned)t->hint);
         lo(c, t->target);
-        fprintf(out, "; hint = %u; goto dispatch;", (unsigned)t->hint);
+        fputs("); return; }", out);
         break;
     case IR_TERM_SYSCALL:
         fprintf(out, "%src_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", out_(c), t->pc);
         break;
     case IR_TERM_TRAP:
-        fprintf(out, "%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;", out_(c),
-                (unsigned)t->trap, t->pc, t->info);
+        fprintf(out, "%s%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;", out_(c),
+                stale(c, LEAVE_FAULT), (unsigned)t->trap, t->pc, t->info);
         break;
     default:
-        if (t->hint == IR_HINT_CALL && !rc_func_block(c->f, t->pc)) call_direct(c, t->pc, rc_block_end(c->b));
+        if (t->hint == IR_HINT_CALL) call_direct(c, t->pc, rc_block_end(c->b)); // a call of itself too
         else go(c, t->pc, t->hint);
         break;
     }
@@ -621,7 +637,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
     e->out = out;
     e->level = level;
     fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): %s.\n",
-            level == RC_LEVEL_FLAGS    ? "registers in variables, flags where they are needed"
+            level == RC_LEVEL_VALUES   ? "registers in variables, only what is needed; the flags right where they are read"
+            : level == RC_LEVEL_FLAGS  ? "registers in variables, flags where they are needed"
             : level == RC_LEVEL_LOCALS ? "registers in variables"
                                        : "registers in the state");
     fputs(
@@ -636,7 +653,7 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
           out);
 }
 
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) {
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, char *why, size_t why_size) {
     const char *no = refusal(f);
     if (no) {
         snprintf(why, why_size, "%s", no);
@@ -666,7 +683,8 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
     c.slots = slots.slots, c.nslots = slots.n;
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
-    uint32_t *order = e->level >= RC_LEVEL_FLAGS && f->guest->flags_size ? malloc(f->nblocks * sizeof *order) : NULL;
+    if (e->level == RC_LEVEL_VALUES) c.values = values;
+    uint32_t *order = e->level == RC_LEVEL_FLAGS && f->guest->flags_size ? malloc(f->nblocks * sizeof *order) : NULL;
     for (size_t i = 0; order && i < f->nblocks; ++i) order[i] = (uint32_t)i;
     if (order && !ir_flags_plan(&plan, (const IrBlock *const *)f->blocks, order, f->nblocks)) {
         if (plan.any_pending) c.plan = &plan;
@@ -679,7 +697,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
     fprintf(out, "};\n\nstatic void rc_fn_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", f->entry);
     // An indirect jump goes through the switch: to a block of the function, or out with its hint.
     fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
-          "    memset(&env->exit, 0, sizeof env->exit);\n", out);
+          "    memset(&env->exit, 0, sizeof env->exit);\n    env->flags_unspecified = 0;\n    (void)hint;\n", out);
     if (c.plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     if (c.slots) slots_declare(&c);
     fputs("dispatch:\n    switch (pc) {\n", out);
@@ -690,6 +708,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
     for (size_t i = 0; i < f->nblocks; ++i) {
         c.b = f->blocks[i];
         c.fb = c.plan ? &c.plan->blocks[i] : NULL;
+        c.bi = (uint32_t)i;
         fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
         uint32_t insn = UINT32_MAX;
         for (uint32_t k = 0; k < c.b->nops; ++k) {
@@ -698,6 +717,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
                 fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
             }
             c.at = k;
+            if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
             if (!flags_deferred(&c, k)) operation(&c, k);
         }
         c.at = c.b->nops;

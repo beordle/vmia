@@ -52,7 +52,7 @@ fi
 # Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
 # computed where they are needed. The compiler's flags are the ones the emitted C is written for
 # (63-recompiler.md, section 0.5).
-for level in 0 1 2; do
+for level in 0 1 2 3; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -75,9 +75,14 @@ for level in 0 1 2; do
     for pid in $pids; do wait "$pid"; done
     "$out/rc_guest" run "$dir" "${COMPARE:-100}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
     cmp "$out/native.out" "$out/compiled.out"
-    grep -q ' and [1-9][0-9]* direct calls, 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
+    grep -q ' and [1-9][0-9]* direct calls, 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access; [0-9]* without the flags), 0 differ$' \
         "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
+    # From the values (level 3) the flags are right only where somebody reads them: runs must have
+    # left without them, and been compared without them.
+    if [ "$level" = 3 ]; then
+        grep -q '; [1-9][0-9]* without the flags), 0 differ$' "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
+    fi
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
     # once a call and a return show the flags only where the other side reads them.
     grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 0 functions show the flags$' \

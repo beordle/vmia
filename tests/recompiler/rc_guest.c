@@ -4,7 +4,8 @@
 //
 //   rc_guest emit LEVEL DIR ELF [ARG...]     run interpreted; write the called functions' C at
 //                                            LEVEL (0 registers in the state, 1 in variables, 2 and
-//                                            the flags where they are needed), a
+//                                            the flags where they are needed, 3 from the
+//                                            function's values: only what is needed), a
 //                                            function a file DIR/f_ENTRY.c, and their names in
 //                                            DIR/functions.txt, of the called functions and every
 //                                            function their direct calls reach; the program they
@@ -76,6 +77,7 @@ static const RcEmitted **emitted; // every library's functions
 static size_t emitted_count;
 static uint8_t *disabled;
 static uint64_t n_compiled, n_interpreted, n_compared, n_faulted, n_differ;
+static uint64_t n_unflagged; // compared runs that left saying the flags are not kept (RcEnv.flags_unspecified)
 
 static void die(const char *what, uint64_t x) {
     fprintf(stderr, "rc_guest: %s (%#" PRIx64 ")\n", what, x);
@@ -191,8 +193,9 @@ static void guest_exit(int status) {
     if (emitted)
         fprintf(stderr,
                 "rc_guest: %zu functions; %" PRIu64 " runs of compiled code and %" PRIu64 " direct calls, %" PRIu64
-                " blocks interpreted; %" PRIu64 " runs compared (%" PRIu64 " left by a failed access), %" PRIu64 " differ\n",
-                emitted_count, n_compiled, n_direct, n_interpreted, n_compared, n_faulted, n_differ);
+                " blocks interpreted; %" PRIu64 " runs compared (%" PRIu64 " left by a failed access; %" PRIu64
+                " without the flags), %" PRIu64 " differ\n",
+                emitted_count, n_compiled, n_direct, n_interpreted, n_compared, n_faulted, n_unflagged, n_differ);
     for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
         uint64_t best = 0;
         for (uint64_t pc = text0; pc < text1; ++pc)
@@ -290,6 +293,16 @@ static RcCode resolve(RcEnv *env, uint64_t target, uint64_t ret) {
     return emitted[fi - 1]->code;
 }
 
+// Whether the block was left by its indirect jump: not by an EXIT_IF, which leaves with a jump too.
+static int left_by_indirect(const IrBlock *b, const IrExit *exit) {
+    if (b->term.kind != IR_TERM_JUMP_IND) return 0;
+    if (exit->hint || exit->insn != b->term.insn) return exit->hint != 0;
+    for (uint32_t i = 0; i < b->nops; ++i)
+        if (b->ops[i].op == IR_EXIT_IF && b->ops[i].aux == IR_TRAP_NONE && b->ops[i].insn == b->term.insn)
+            die("a block's indirect jump and an exit of the same instruction cannot be told apart", b->pc);
+    return 1;
+}
+
 // Interprets from the state's pc until the guest leaves the function as its compiled code would:
 // direct calls included, asked of resolve as the compiled code asks (env: the interpreter's own
 // depth and budget).
@@ -298,8 +311,14 @@ static void interpret_run(const RcEmitted *f, RcEnv *env, IrExit *exit) {
         Block *k = block_at(cpu.rip);
         if (ir_interp_exec(&interp, &k->code, &cpu, &memory, exit)) die("the interpreter failed", cpu.rip);
         if (exit->kind != IR_EXIT_JUMP) return;
-        if (in_function(f, exit->pc)) continue;
-        if (exit->hint != IR_HINT_CALL || k->b.term.kind != IR_TERM_JUMP) return;
+        // As the emitted C has it (emit_c.c): an indirect jump leaves, wherever it goes; a direct
+        // call is a call, of the function itself too; any other jump stays while it is to a block
+        // of the function.
+        if (left_by_indirect(&k->b, exit)) return;
+        if (exit->hint != IR_HINT_CALL) {
+            if (in_function(f, exit->pc)) continue;
+            return;
+        }
         uint64_t ret = rc_block_end(&k->b);
         if (!resolve(env, exit->pc, ret)) return;
         env->depth++;
@@ -356,6 +375,10 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     } else if (exit->kind == IR_EXIT_FAULT && (env.exit.fault != exit->fault || env.exit.write != exit->write ||
                                                env.exit.stack != exit->stack || env.exit.info != exit->info)) {
         what = "the fault";
+    } else if (env.flags_unspecified &&
+               (memcpy((unsigned char *)&cpu1 + x86_ir_guest.flags_offset, (unsigned char *)&cpu + x86_ir_guest.flags_offset,
+                       x86_ir_guest.flags_size),
+                n_unflagged++, 0)) {
     } else if (memcmp(&cpu1, &cpu, sizeof cpu)) {
         what = "the state";
         while (((const unsigned char *)&cpu1)[where] == ((const unsigned char *)&cpu)[where]) where++;
@@ -637,17 +660,19 @@ static void emit_functions(const char *dir) {
     rc_values_print(&values, vtext);
     if (fclose(vtext)) die("cannot write the values", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) { // the same with every leave showing everything, to compare
+        RcFuncValues *fv = &values.funcs[i];
+        RcSees sees = {values.flags_at_fault, fv->return_shows, fv->call_shows};
         size_t a, b, c;
-        if (rc_ssa_live(&values.funcs[i].ssa, NULL)) die("out of memory", 0);
-        rc_ssa_count(&values.funcs[i].ssa, &a, &b, &c);
+        if (rc_ssa_live(&fv->ssa, NULL)) die("out of memory", 0);
+        rc_ssa_count(&fv->ssa, &a, &b, &c);
         dead_strict += b;
+        if (rc_ssa_live(&fv->ssa, &sees)) die("out of memory", 0); // and back, for the C
     }
     fprintf(stderr,
             "rc_guest: values: %zu writes of registers and flags, %zu not needed (%zu when every leave shows the flags), %zu"
             " PHIs; %u rounds: %zu of %zu functions read flags as entered, %zu of %zu calls and the returns of %zu functions"
             " show the flags\n",
             puts, dead, dead_strict, phis, values.rounds, entry_flags, p.nfuncs, sites_show, sites, return_shows);
-    rc_values_destroy(&values);
 
     snprintf(name, sizeof name, "%s/program.txt", dir);
     FILE *text = fopen(name, "w");
@@ -667,7 +692,7 @@ static void emit_functions(const char *dir) {
         FILE *out = open_memstream(&c, &size_c);
         if (!out) die("out of memory", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        int no = rc_emit_c_function(&e, f, why, sizeof why);
+        int no = rc_emit_c_function(&e, f, &values.funcs[i], why, sizeof why);
         if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", f->entry);
         if (no) {
             fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", f->entry, why);
@@ -691,13 +716,14 @@ static void emit_functions(const char *dir) {
     fprintf(stderr, "rc_guest: %zu functions written (%zu blocks; %zu files changed), %zu not\n", written, nblocks, changed,
             refused);
     if (outside || upward) emit_failed = 1;
+    rc_values_destroy(&values);
     rc_program_destroy(&p);
 }
 
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '2' && !argv[2][1]) {
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '3' && !argv[2][1]) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
@@ -708,7 +734,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2|3 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);

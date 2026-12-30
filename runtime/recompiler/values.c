@@ -12,15 +12,29 @@ void rc_values_destroy(RcValues *v) {
         free(f->entry_reads);
         free(f->after_reads);
         free(f->call_shows);
+        free(f->after_flags);
     }
     free(v->funcs);
     memset(v, 0, sizeof *v);
 }
 
-static int reads_flag(const RcFuncValues *f, const uint64_t *bits) {
-    for (size_t t = 0; t < f->slots.n; ++t)
-        if (f->slots.slots[t].flag && (bits[t / 64] >> (t % 64) & 1)) return 1;
-    return 0;
+// Which flags the function needs from outside, after rc_ssa_live: a needed definition of a flag
+// that is the entry's is the caller's to have right, one that is a call's the callee's. Needed is
+// not only read: a leave that shows the flags (because whoever is there reads them) needs them
+// from wherever they come, so the demand is handed on through a function that only passes them.
+static void flags_from_outside(RcFuncValues *f, const RcFunc *fn) {
+    const RcSsa *s = &f->ssa;
+    uint32_t nops = s->base[fn->nblocks];
+    f->entry_flags = 0;
+    memset(f->after_flags, 0, fn->ncalls ? fn->ncalls : 1);
+    for (size_t i = 0; i < s->ndefs; ++i) {
+        const RcDef *d = &s->defs[i];
+        if (!s->live[nops + i] || !f->slots.slots[d->slot].flag) continue;
+        if (d->kind == RC_DEF_ENTRY) f->entry_flags = 1;
+        if (d->kind != RC_DEF_AFTER || d->after != RC_AFTER_CALL) continue;
+        for (size_t site = 0; site < fn->ncalls; ++site)
+            if (fn->calls[site].block == d->block) f->after_flags[site] = 1;
+    }
 }
 
 int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
@@ -37,7 +51,8 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
         f->entry_reads = calloc(words, sizeof *f->entry_reads);
         f->after_reads = calloc(calls * words, sizeof *f->after_reads);
         f->call_shows = calloc(calls, 1);
-        if (!f->entry_reads || !f->after_reads || !f->call_shows) return rc_values_destroy(v), -1;
+        f->after_flags = calloc(calls, 1);
+        if (!f->entry_reads || !f->after_reads || !f->call_shows || !f->after_flags) return rc_values_destroy(v), -1;
     }
     // From nobody showing the flags, up.
     int any_entry = 0, all_return = 0;
@@ -46,19 +61,19 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
         v->rounds++;
         for (size_t i = 0; i < p->nfuncs; ++i) {
             RcFuncValues *f = &v->funcs[i];
+            const RcFunc *fn = p->funcs[i];
             RcSees sees = {v->flags_at_fault, f->return_shows, f->call_shows};
             if (rc_ssa_live(&f->ssa, &sees) || rc_ssa_reads_outside(&f->ssa, f->entry_reads, f->after_reads))
                 return rc_values_destroy(v), -1;
-            f->entry_flags = (uint8_t)reads_flag(f, f->entry_reads);
+            flags_from_outside(f, fn);
             any_entry |= f->entry_flags;
         }
         for (size_t i = 0; i < p->nfuncs; ++i) {
             RcFuncValues *f = &v->funcs[i];
             const RcFunc *fn = p->funcs[i];
-            size_t words = rc_ssa_words(&f->ssa);
             uint32_t e = p->calls_of[i];
             for (size_t site = 0; site < fn->ncalls; ++site) {
-                int after = reads_flag(f, f->after_reads + site * words), shows;
+                int after = f->after_flags[site], shows;
                 if (fn->calls[site].indirect) {
                     shows = any_entry;
                     if (after && !all_return) all_return = 1, changed = 1;

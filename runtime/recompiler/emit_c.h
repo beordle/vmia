@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_RECOMPILER_EMIT_C_H
 #define ELF_RUNTIME_RECOMPILER_EMIT_C_H
 
-// The C of a function (refactor/63-recompiler.md, section 0.3), at one of three levels so far.
+// The C of a function (refactor/63-recompiler.md, section 0.3), at one of four levels so far.
 //
 // RC_LEVEL_STATE is the lowest: every operation of the IR one statement, the guest's registers
 // the bytes of its state. It is the interpreter with the function's code fixed: what each statement
@@ -25,12 +25,17 @@
 //   rc_emit_c_function(&e, f, why, sizeof why);   // once a function; one that is refused writes nothing
 //   rc_emit_c_end(&e);                            // const RcEmitted rc_emitted[]; const size_t rc_emitted_count;
 
-#include "func.h"
+#include "values.h"
 
 #include <stddef.h>
 #include <stdio.h>
 
-typedef enum { RC_LEVEL_STATE, RC_LEVEL_LOCALS, RC_LEVEL_FLAGS } RcLevel;
+//
+// RC_LEVEL_VALUES is written from the function's values (values.h) instead: an operation nothing
+// needs is not written, which is most of the flags, and the flags are right only where somebody
+// reads them: where the function leaves with them not right it says so (RcEnv.flags_unspecified).
+// The registers are right wherever it leaves, as at the other levels.
+typedef enum { RC_LEVEL_STATE, RC_LEVEL_LOCALS, RC_LEVEL_FLAGS, RC_LEVEL_VALUES } RcLevel;
 
 typedef struct RcEmitC {
     FILE *out;
@@ -43,7 +48,7 @@ typedef struct RcEmitC {
 void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // 0, or -1 with the reason in `why` when the function holds an operation this level does not
 // write (nothing of it is written then).
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size);
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, char *why, size_t why_size);
 // 0, or -1 when memory ran out or writing failed along the way.
 int rc_emit_c_end(RcEmitC *e);
 

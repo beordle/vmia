@@ -38,6 +38,9 @@ struct RcEnv {
     RcCode (*resolve)(RcEnv *env, uint64_t target, uint64_t ret);
     uint32_t depth, budget;
     void *ctx;
+    // Set where emitted code leaves without having kept the arithmetic flags right, because nobody
+    // on the other side reads them there (values.h); 0 where the state is right whole.
+    uint8_t flags_unspecified;
 };
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks

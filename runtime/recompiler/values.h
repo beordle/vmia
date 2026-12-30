@@ -6,7 +6,9 @@
 //
 // A function need not keep the arithmetic flags right where it calls or returns if nobody on the
 // other side reads them. That is found here, not assumed: to a fixed point over the call graph,
-//   - a call shows the flags when its callee reads flags as it was entered with them (an indirect
+//   - a call shows the flags when its callee needs flags as it was entered with them (to read
+//     them, or to show them on where it leaves: the demand passes through a function that only
+//     hands the flags on) (an indirect
 //     call: when any function of the program does; a callee that is not a function of the
 //     program: always);
 //   - a function's returns show the flags when a call of it is followed by a read of the flags it
@@ -29,7 +31,8 @@ typedef struct RcFuncValues {
     uint64_t *after_reads;   // the same for each of the function's calls, one after the other
     uint8_t *call_shows;     // of each of the function's calls: it shows the flags
     uint8_t return_shows;    // its returns show the flags
-    uint8_t entry_flags;     // it reads a flag as it was entered with it
+    uint8_t entry_flags;     // it needs a flag as it was entered with it: to read, or to show on
+    uint8_t *after_flags;    // of each of its calls: it needs a flag as the call left it
 } RcFuncValues;
 
 typedef struct RcValues {
