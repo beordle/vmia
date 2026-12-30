@@ -3,6 +3,7 @@
 #include "arch/ir/ir_ops.h"
 
 #include "slots.h"
+#include "structure.h"
 
 #include "../arch/ir/ir_flags.h"
 
@@ -68,6 +69,8 @@ typedef struct Ctx {
     uint32_t bi;
     // RC_LEVEL_EXPRESSIONS: of each operation of the block, whether it is written where it is used.
     const uint8_t *folded;
+    // RC_LEVEL_STRUCTURE: the function's scopes.
+    const RcStructure *structure;
 } Ctx;
 
 typedef struct Prelude {
@@ -575,7 +578,23 @@ static const char *stale(const Ctx *c, LeaveKind kind) {
 }
 
 // The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
+// RC_LEVEL_STRUCTURE: the jump from the block being written to the function's block at pc, as the
+// structure has it; `end`: from the block's end (from inside it, going on is not the block's end).
+static void jump(const Ctx *c, uint64_t pc, int end) {
+    RcGo how = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, pc));
+    if (how == RC_GO_ON && end) return;
+    if (how == RC_GO_CONTINUE) fputs("continue; ", c->out);
+    else if (how == RC_GO_BREAK) fputs("break; ", c->out);
+    else fprintf(c->out, "goto L_%" PRIx64 "; ", pc);
+}
+
 static void go(const Ctx *c, uint64_t pc, unsigned hint) {
+    if (c->structure && rc_func_block(c->f, pc)) {
+        fputs("{ ", c->out);
+        jump(c, pc, c->at == c->b->nops);
+        fputs("}", c->out);
+        return;
+    }
     if (rc_func_block(c->f, pc)) {
         fputs("{ ", c->out);
         flags_edge(c, c->at, pc);
@@ -601,8 +620,11 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
         return;
     }
     fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) return;\n", ret);
-    fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%sgoto L_%" PRIx64 "; }", c->slots ? "RC_IN(); " : "",
-            c->plan ? "fl = 0; " : "", ret);
+    fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%s", c->slots ? "RC_IN(); " : "",
+            c->plan ? "fl = 0; " : "");
+    if (c->structure) jump(c, ret, 1);
+    else fprintf(c->out, "goto L_%" PRIx64 "; ", ret);
+    fputs("}", c->out);
 }
 
 // p = the host bytes of the access of operation k, or the function leaves with its fault: of the
@@ -794,15 +816,32 @@ static void terminator(const Ctx *c) {
     FILE *out = c->out;
     fputs("    ", out);
     switch ((IrTermKind)t->kind) {
-    case IR_TERM_BRANCH:
-        fputs("if (", out);
-        if (c->folded && t->cond != IR_NONE && c->folded[t->cond]) expression(c, t->cond, 1);
+    case IR_TERM_BRANCH: {
+        const RcScope *scope = c->structure ? rc_structure_if(c->structure, c->bi) : NULL;
+        int folds = c->folded && t->cond != IR_NONE && c->folded[t->cond];
+        fputs(scope && scope->negate ? "if (!(" : "if (", out);
+        if (folds) expression(c, t->cond, c->structure ? 0 : 1);
         else lo(c, t->cond);
+        if (scope) { // the conditional's body follows, inside this block's braces
+            fputs(scope->negate ? ")) {\n" : ") {\n", out);
+            return;
+        }
+        if (c->structure && rc_func_block(c->f, t->pc) && rc_func_block(c->f, t->pc_false)) {
+            // Only the side that does not go on is written.
+            int yes = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc)) == RC_GO_ON;
+            int no = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc_false)) == RC_GO_ON;
+            if (yes != no) {
+                fputs(yes ? " == 0) " : ") ", out);
+                go(c, yes ? t->pc_false : t->pc, 0);
+                break;
+            }
+        }
         fputs(") ", out);
         go(c, t->pc, 0);
         fputs(" else ", out);
         go(c, t->pc_false, 0);
         break;
+    }
     case IR_TERM_JUMP_IND:
         // An indirect jump leaves the function, wherever it goes: a block of this function is
         // entered again from outside, with the state whole. So the function's edges are all direct
@@ -834,7 +873,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
     e->out = out;
     e->level = level;
     fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): %s.\n",
-            level == RC_LEVEL_EXPRESSIONS ? "only what is needed, a value written where it is used"
+            level == RC_LEVEL_STRUCTURE     ? "only what is needed, a value written where it is used, loops and conditionals"
+            : level == RC_LEVEL_EXPRESSIONS ? "only what is needed, a value written where it is used"
             : level == RC_LEVEL_VALUES ? "registers in variables, only what is needed; the flags right where they are read"
             : level == RC_LEVEL_FLAGS  ? "registers in variables, flags where they are needed"
             : level == RC_LEVEL_LOCALS ? "registers in variables"
@@ -884,6 +924,16 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
     if (e->level >= RC_LEVEL_VALUES) c.values = values;
+    RcStructure structure = {0};
+    if (e->level >= RC_LEVEL_STRUCTURE) {
+        if (rc_structure_build(&structure, f)) {
+            rc_slots_destroy(&slots);
+            e->failed = 1;
+            snprintf(why, why_size, "out of memory");
+            return -1;
+        }
+        c.structure = &structure;
+    }
     uint32_t most = 0;
     for (size_t i = 0; i < f->nblocks; ++i) most = f->blocks[i]->nops > most ? f->blocks[i]->nops : most;
     uint8_t *folded = e->level >= RC_LEVEL_EXPRESSIONS ? malloc(most + 1u) : NULL;
@@ -891,6 +941,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     if (e->level >= RC_LEVEL_EXPRESSIONS && (!folded || !room)) {
         free(folded);
         free(room);
+        rc_structure_destroy(&structure);
         rc_slots_destroy(&slots);
         e->failed = 1;
         snprintf(why, why_size, "out of memory");
@@ -921,6 +972,8 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         c.b = f->blocks[i];
         c.fb = c.plan ? &c.plan->blocks[i] : NULL;
         c.bi = (uint32_t)i;
+        for (size_t k = 0; k < structure.n; ++k) // a loop is entered at its head's label, inside it
+            if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == i) fputs("for (;;) {\n", out);
         fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
         uint32_t insn = UINT32_MAX;
         if (folded) fold(&c, folded, room, room + most + 1, room + 2 * (most + 1)), c.folded = folded;
@@ -936,13 +989,27 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         }
         c.at = c.b->nops;
         terminator(&c);
-        fputs("}\n", out);
+        if (!c.structure || !rc_structure_if(c.structure, c.bi)) fputs("}\n", out);
+        for (size_t k = structure.n; k-- > 0;) { // what ends with this block, innermost first
+            const RcScope *x = &structure.scopes[k];
+            if (x->kind == RC_SCOPE_IF && x->else_first <= x->last && x->else_first == i + 1) fputs("} else {\n", out);
+            if (x->last != i) continue;
+            if (x->kind == RC_SCOPE_LOOP) {
+                fputs("}\n", out);
+            } else { // the conditional, then its first block's braces
+                uint32_t other = x->last + 1;
+                if (x->else_first > x->last && rc_structure_after(&structure, x) != other)
+                    fprintf(out, "} else { goto L_%" PRIx64 "; }\n}\n", f->blocks[other]->pc);
+                else fputs("}\n}\n", out);
+            }
+        }
     }
     fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     if (c.plan) ir_flags_plan_destroy(&plan);
     free(pre.text);
     free(folded);
     free(room);
+    rc_structure_destroy(&structure);
     rc_slots_destroy(&slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;

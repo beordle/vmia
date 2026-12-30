@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_RECOMPILER_EMIT_C_H
 #define ELF_RUNTIME_RECOMPILER_EMIT_C_H
 
-// The C of a function (refactor/63-recompiler.md, section 0.3), at one of five levels so far.
+// The C of a function (refactor/63-recompiler.md, section 0.3), at one of six levels so far.
 //
 // RC_LEVEL_STATE is the lowest: every operation of the IR one statement, the guest's registers
 // the bytes of its state. It is the interpreter with the function's code fixed: what each statement
@@ -40,7 +40,18 @@
 // used once is written where it is used (emit_c.c, "Expressions"), a constant wherever it is
 // used, and the integer operations C has are written with C's operators. Nothing is assumed: a
 // read of a register moves only where nothing writes the register on the way.
-typedef enum { RC_LEVEL_STATE, RC_LEVEL_LOCALS, RC_LEVEL_FLAGS, RC_LEVEL_VALUES, RC_LEVEL_EXPRESSIONS } RcLevel;
+//
+// RC_LEVEL_STRUCTURE is that with the function's loops and conditionals (structure.h) written as
+// C's: a jump the structure explains is not written, or is a break or a continue. Every block
+// keeps its label, where the function may be entered.
+typedef enum {
+    RC_LEVEL_STATE,
+    RC_LEVEL_LOCALS,
+    RC_LEVEL_FLAGS,
+    RC_LEVEL_VALUES,
+    RC_LEVEL_EXPRESSIONS,
+    RC_LEVEL_STRUCTURE
+} RcLevel;
 
 typedef struct RcEmitC {
     FILE *out;

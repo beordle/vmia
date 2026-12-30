@@ -581,6 +581,7 @@ recompiler/func.c
 recompiler/slots.c
 recompiler/ssa.c
 recompiler/values.c
+recompiler/structure.c
 recompiler/program.c
 recompiler/emit_c.c
 

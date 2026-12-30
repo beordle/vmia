@@ -52,7 +52,7 @@ fi
 # Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
 # computed where they are needed. The compiler's flags are the ones the emitted C is written for
 # (63-recompiler.md, section 0.5).
-for level in 0 1 2 3 4; do
+for level in 0 1 2 3 4 5; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -82,6 +82,11 @@ for level in 0 1 2 3 4; do
     # left without them, and been compared without them.
     if [ "$level" -ge 3 ]; then
         grep -q '; [1-9][0-9]* without the flags), 0 differ$' "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
+    fi
+    # With structure (level 5) the function that hashes has its loop as a loop, left by a break.
+    if [ "$level" = 5 ]; then
+        grep -q '^for (;;) {$' "$dir"/f_*.c && grep -q '{ break; }' "$dir"/f_*.c ||
+            { echo "recompiler: level 5: no loop written as one" >&2; exit 1; }
     fi
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
     # once a call and a return show the flags only where the other side reads them.

@@ -6,7 +6,8 @@
 //                                            LEVEL (0 registers in the state, 1 in variables, 2 and
 //                                            the flags where they are needed, 3 from the
 //                                            function's values: only what is needed, 4 a
-//                                            value written where it is used), a
+//                                            value written where it is used, 5 loops and
+//                                            conditionals), a
 //                                            function a file DIR/f_ENTRY.c, and their names in
 //                                            DIR/functions.txt, of the called functions and every
 //                                            function their direct calls reach; the program they
@@ -724,7 +725,7 @@ static void emit_functions(const char *dir) {
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '4' && !argv[2][1]) {
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '5' && !argv[2][1]) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
@@ -735,7 +736,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);
