@@ -733,7 +733,7 @@ static ssize_t probe_attribute(int dir, const char *name, int nofollow) {
     return 0;
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
 // getxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, where the path through
 // /proc/self/fd costs a walk of procfs as well. Returns the attribute's size, or -1 with errno;
 // ENOSYS once, on an older host, and the caller takes the other way from then on.
@@ -760,7 +760,7 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 }
 #endif
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
 // setxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, as getxattr_at reads it.
 // -1 with errno; ENOSYS once, on an older host, and the caller takes the other way from then on.
 enum { SYS_SETXATTRAT = 463 };
@@ -804,7 +804,7 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
         ssize_t result = fd_attribute(dir, op, value, size);
         if (result >= 0 || (errno != EBADF && errno != EACCES)) return result;
     }
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
     // One call where the host has it; a lent permission and an older host take the path way below.
     else if (op == HOST_OWNER_GET) {
         ssize_t got = getxattr_at(dir, name, nofollow, value, size);

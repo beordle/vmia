@@ -2037,9 +2037,16 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
-    WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
-    int64_t result = resource->ops->ftruncate(object, (int64_t)args[1]);
-    if (!result) remove_privs(resource);
+    GuestFileDescription *file;
+    int error = use_file(files, (int)args[0], &file);
+    if (error) return error;
+    const GuestFdResource *resource = guest_file_resource(file);
+    int64_t result = -LINUX_EINVAL;
+    if (resource->ops && resource->ops->ftruncate) {
+        result = resource->ops->ftruncate(resource->metadata, (int64_t)args[1]);
+        if (!result) remove_privs(resource);
+    }
+    guest_file_release(file);
     return result;
 }
 
@@ -2086,22 +2093,33 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
 // FALLOC_FL_KEEP_SIZE has nothing left to do. musl's posix_fallocate relies on this call.
 static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
     enum { KEEP_SIZE = 1 };
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
-    int64_t offset = (int64_t)args[2], length = (int64_t)args[3];
-    if (offset < 0 || length <= 0 || offset > INT64_MAX - length) return -LINUX_EINVAL;
-    if (args[1] & ~(uint64_t)KEEP_SIZE) return -LINUX_EOPNOTSUPP;
-    KernelStat status;
-    int error = stat_resource(resource, &status);
+    GuestFileDescription *file;
+    int error = use_file(files, (int)args[0], &file);
     if (error) return error;
-    if ((status.mode & MODE_TYPE) == MODE_DIRECTORY) return -LINUX_EISDIR;
-    if ((status.mode & MODE_TYPE) == MODE_FIFO) return -LINUX_ESPIPE;
-    if ((status.mode & MODE_TYPE) != MODE_REGULAR || !resource->ops || !resource->ops->ftruncate)
-        return -LINUX_ENODEV;
-    if ((guest_resource_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
-    if (args[1] & KEEP_SIZE || offset + length <= status.size) return 0;
-    error = resource->ops->ftruncate(resource->metadata, offset + length);
-    if (!error) remove_privs(resource);
+    const GuestFdResource *resource = guest_file_resource(file);
+    int64_t offset = (int64_t)args[2], length = (int64_t)args[3];
+    if (offset < 0 || length <= 0 || offset > INT64_MAX - length) {
+        guest_file_release(file);
+        return -LINUX_EINVAL;
+    }
+    if (args[1] & ~(uint64_t)KEEP_SIZE) {
+        guest_file_release(file);
+        return -LINUX_EOPNOTSUPP;
+    }
+    KernelStat status;
+    error = stat_resource(resource, &status);
+    if (!error) {
+        if ((status.mode & MODE_TYPE) == MODE_DIRECTORY) error = -LINUX_EISDIR;
+        else if ((status.mode & MODE_TYPE) == MODE_FIFO) error = -LINUX_ESPIPE;
+        else if ((status.mode & MODE_TYPE) != MODE_REGULAR || !resource->ops || !resource->ops->ftruncate)
+            error = -LINUX_ENODEV;
+        else if ((guest_resource_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) error = -LINUX_EBADF;
+        else if (!(args[1] & KEEP_SIZE) && offset + length > status.size) {
+            error = resource->ops->ftruncate(resource->metadata, offset + length);
+            if (!error) remove_privs(resource);
+        }
+    }
+    guest_file_release(file);
     return error;
 }
 
@@ -2169,13 +2187,20 @@ static int flock_file(KernelFiles *files, KernelProcess *process, GuestFileDescr
 
 static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int fd = (int)args[0];
-    const GuestFdResource *resource = guest_fd_get(files->table, fd);
-    int flags = opened_file_flags(resource);
-    if (flags < 0) return flags;
+    GuestFileDescription *file;
+    int error = use_file(files, fd, &file);
+    if (error) return error;
+    int flags = opened_file_flags(guest_file_resource(file));
+    if (flags < 0) {
+        guest_file_release(file);
+        return flags;
+    }
     int operation = (int)args[1];
     int kind = operation & ~LINUX_LOCK_NB;
-    if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) return -LINUX_EINVAL;
-    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+    if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) {
+        guest_file_release(file);
+        return -LINUX_EINVAL;
+    }
     // A lock that has to wait parks (core/event/park.h); the call has changed nothing then.
     int was_open = kernel_park_open(kernel_current);
     int result = flock_file(files, calling_process(), file, operation);
@@ -2658,9 +2683,12 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
     uint64_t form = args[5] & KFILE_XATTR_FORM_MASK;
     *nofollow = form == KFILE_XATTR_LINK;
     if (form == KFILE_XATTR_FD) {
-        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-        if (!resource) return -LINUX_EBADF;
-        if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
+        GuestFileDescription *desc;
+        int fd_err = use_file(files, (int)args[0], &desc);
+        if (fd_err) return fd_err;
+        int desc_err = kernel_files_describe_file(files, guest_file_resource(desc), name, sizeof(name));
+        guest_file_release(desc);
+        if (desc_err) return -LINUX_EOPNOTSUPP;
         *nofollow = 1;
     } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
         return error;
@@ -2713,6 +2741,41 @@ static int fcaps_write(KernelFileCall op, const KernelStat *status, unsigned cha
                                 : kernel_cred_file_caps_remove(kernel_current, status);
 }
 
+static const char unprefixed_xattr_prefix[] = "user.guest.";
+
+static int xattr_unprefixed_map(const char *name, char out[KXATTR_NAME_MAX + 1]) {
+    if (!strncmp(name, "user.", 5) || !strncmp(name, "security.", 9) ||
+        !strncmp(name, "system.", 7) || !strncmp(name, "trusted.", 8))
+        return 0;
+    size_t plen = sizeof(unprefixed_xattr_prefix) - 1;
+    size_t nlen = strlen(name);
+    if (plen + nlen > KXATTR_NAME_MAX) return 0;
+    memcpy(out, unprefixed_xattr_prefix, plen);
+    memcpy(out + plen, name, nlen + 1);
+    return 1;
+}
+
+static int64_t xattr_path_apply(KernelFiles *files, const KernelPath *path, int nofollow, KernelFileCall op,
+                                const char *name, unsigned char *buffer, size_t size, int flags) {
+    const KernelFsOps *ops = path->mount->ops;
+    void *fs = path->mount->fs;
+    switch (op) {
+    case KFILE_SETXATTR:
+        if (read_only(path)) return -LINUX_EROFS;
+        return ops->setxattr ? ops->setxattr(fs, path->node, path->rest, nofollow, name, buffer, size, flags)
+                             : -LINUX_EOPNOTSUPP;
+    case KFILE_GETXATTR:
+        return get_path_xattr(files, path, name, buffer, size);
+    case KFILE_LISTXATTR:
+        return ops->listxattr ? ops->listxattr(fs, path->node, path->rest, nofollow, (char *)buffer, size)
+                              : -LINUX_EOPNOTSUPP;
+    default:
+        if (read_only(path)) return -LINUX_EROFS;
+        return ops->removexattr ? ops->removexattr(fs, path->node, path->rest, nofollow, name)
+                                : -LINUX_EOPNOTSUPP;
+    }
+}
+
 // An attribute call on the file args[0] names (a descriptor, or a path with args[5]), with its
 // name and value or list already in core's memory (`buffer`, `size`).
 // `fcaps`: the call is on security.capability, whose set or removal asks CAP_SETFCAP over the file
@@ -2728,11 +2791,20 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
     const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
         !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     const int restricted_acl = acl && policy_path(KERNEL_POLICY_WRITE_ACL, NULL, 0);
+    const int unprefixed_fallback = (args[5] & KFILE_XATTR_UNPREFIXED) && !fcaps && op != KFILE_LISTXATTR;
     if ((args[5] & KFILE_XATTR_FORM_MASK) == KFILE_XATTR_FD) {
-        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr)
-            return get_open_xattr(files, file, name, buffer, size);
+        GuestFileDescription *desc;
+        int fd_err = use_file(files, (int)args[0], &desc);
+        if (fd_err) return fd_err;
+        const GuestFdResource *file = guest_file_resource(desc);
+        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr) {
+            result = get_open_xattr(files, file, name, buffer, size);
+            char mapped[KXATTR_NAME_MAX + 1];
+            if (unprefixed_fallback && result == -LINUX_EOPNOTSUPP && xattr_unprefixed_map(name, mapped))
+                result = get_open_xattr(files, file, mapped, buffer, size);
+            guest_file_release(desc);
+            return result;
+        }
         result = policy_open_file(files, writing ? KERNEL_POLICY_WRITE_XATTR
                                                          : KERNEL_POLICY_READ_XATTR, file, NULL, name);
         if (!result && restricted_acl)
@@ -2742,12 +2814,24 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
             result = stat_resource(file, &status);
             if (!result) result = fcaps_write(op, &status, buffer, &size);
         }
-        if (result) return result;
+        if (result) {
+            guest_file_release(desc);
+            return result;
+        }
         if (file->ops && file->ops->xattr) {
             KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
                                            : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
-            return file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            char mapped[KXATTR_NAME_MAX + 1];
+            if (unprefixed_fallback && result == -LINUX_EOPNOTSUPP && xattr_unprefixed_map(name, mapped)) {
+                int64_t perr = policy_open_file(files, writing ? KERNEL_POLICY_WRITE_XATTR
+                                                               : KERNEL_POLICY_READ_XATTR, file, NULL, mapped);
+                result = perr ? perr : file->ops->xattr(file->metadata, operation, mapped, buffer, size, (unsigned)args[4]);
+            }
+            guest_file_release(desc);
+            return result;
         }
+        guest_file_release(desc);
     }
     KernelPath path;
     int nofollow;
@@ -2760,8 +2844,6 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
         kernel_path_release(&path);
         return error;
     }
-    const KernelFsOps *ops = path.mount->ops;
-    void *fs = path.mount->fs;
     if (fcaps && writing && !read_only(&path)) {
         KernelStat status;
         error = stat_resolved(&path, nofollow, &status);
@@ -2771,22 +2853,16 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
             return error;
         }
     }
-    result = -LINUX_EOPNOTSUPP;
-    switch (op) {
-    case KFILE_SETXATTR:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
-        break;
-    case KFILE_GETXATTR:
-        result = get_path_xattr(files, &path, name, buffer, size);
-        break;
-    case KFILE_LISTXATTR:
-        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
-        break;
-    default:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
-        break;
+    result = xattr_path_apply(files, &path, nofollow, op, name, buffer, size, (int)args[4]);
+    // Guests whose personality allows unprefixed xattr names (e.g. com.apple.*) fail with
+    // EOPNOTSUPP on Linux hosts because Linux VFS requires a namespace prefix; retry under
+    // "user.guest." on the already-resolved path so missing attrs return ENODATA without a second walk.
+    char mapped[KXATTR_NAME_MAX + 1];
+    if (unprefixed_fallback && result == -LINUX_EOPNOTSUPP && xattr_unprefixed_map(name, mapped)) {
+        int map_err = writing && policy_named_path(KERNEL_POLICY_WRITE_XATTR, NULL, 0, mapped)
+                          ? policy_metadata_path(KERNEL_POLICY_WRITE_XATTR, &path, &nofollow, mapped)
+                          : 0;
+        result = map_err ? map_err : xattr_path_apply(files, &path, nofollow, op, mapped, buffer, size, (int)args[4]);
     }
     kernel_path_release(&path);
     return result;
@@ -2828,40 +2904,34 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(KXATTR_CREATE | KXATTR_REPLACE)))
         return -LINUX_EINVAL;
     if (op != KFILE_SETXATTR && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
-    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
-    if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    unsigned char stack_buf[512];
+    unsigned char *heap_buf = NULL;
+    unsigned char *buffer = NULL;
+    if (op != KFILE_REMOVEXATTR) {
+        if (size <= sizeof(stack_buf)) {
+            buffer = stack_buf;
+        } else {
+            heap_buf = malloc(size);
+            if (!heap_buf) return -LINUX_ENOMEM;
+            buffer = heap_buf;
+        }
+    }
     if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
-        free(buffer);
+        free(heap_buf);
         return -LINUX_EFAULT;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     // Rootless storage labels can only be applied via the sandbox MAC syscall, not set/removed directly.
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
-        free(buffer);
+        free(heap_buf);
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
     if (!strcmp(name, "com.apple.rootless") && (op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR)) {
-        free(buffer);
+        free(heap_buf);
         return -LINUX_EPERM;
     }
     int64_t result = !strcmp(name, KERNEL_FCAPS_XATTR) ? fcaps_xattr(files, memory, op, args, buffer, size)
                                                         : xattr_at(files, memory, op, args, name, buffer, size, 0);
-    // Guests whose personality allows unprefixed xattr names (e.g. com.apple.*) fail with
-    // EOPNOTSUPP on Linux hosts because Linux VFS requires a namespace prefix; retry under
-    // "user.guest." so missing attrs return ENODATA and writes persist cleanly.
-    static const char unprefixed_xattr_prefix[] = "user.guest.";
-    if ((args[5] & KFILE_XATTR_UNPREFIXED) && op != KFILE_LISTXATTR && result == -LINUX_EOPNOTSUPP &&
-        strncmp(name, "user.", 5) && strncmp(name, "security.", 9) &&
-        strncmp(name, "system.", 7) && strncmp(name, "trusted.", 8)) {
-        size_t plen = sizeof(unprefixed_xattr_prefix) - 1;
-        size_t nlen = strlen(name);
-        if (plen + nlen <= KXATTR_NAME_MAX) {
-            char mapped[KXATTR_NAME_MAX + 1];
-            memcpy(mapped, unprefixed_xattr_prefix, plen);
-            memcpy(mapped + plen, name, nlen + 1);
-            result = xattr_at(files, memory, op, args, mapped, buffer, size, 0);
-        }
-    }
     if ((args[5] & KFILE_XATTR_UNPREFIXED) && op == KFILE_LISTXATTR && result > 0 && size) {
         size_t plen = sizeof(unprefixed_xattr_prefix) - 1;
         size_t out_len = 0;
@@ -2886,7 +2956,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
     }
-    free(buffer);
+    free(heap_buf);
     return result;
 }
 
