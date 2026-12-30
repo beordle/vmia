@@ -31,12 +31,13 @@ export function httpHostfsImports(config, memory) {
     // Copy out of SharedArrayBuffer before TextDecoder.decode (V8/JSC reject shared views).
     return dec.decode(new Uint8Array(refreshed(memory).buffer, p, n).slice());
   };
+  // One for all of a thread's requests: each keeps its bytes until it is collected, and the collector does not count them.
+  const xhr = new XMLHttpRequest();
   const syncReq = (op, queryObj, bodyBytes) => {
     const params = token ? {token, ...queryObj} : queryObj;
     const qs = new URLSearchParams(params).toString();
-    const xhr = new XMLHttpRequest();
     xhr.open(bodyBytes ? 'POST' : 'GET', `${baseUrl}/${op}?${qs}`, false);
-    if (op === 'pread') xhr.responseType = 'arraybuffer';
+    xhr.responseType = op === 'pread' ? 'arraybuffer' : '';
     xhr.send(bodyBytes || null);
     return xhr;
   };
