@@ -59,19 +59,19 @@ int main(void) {
     // Code another thread writes while its block is lifted: the block is of the code as it was, and
     // is lifted again the next time, when the code is another. (Compared with the bytes read after the
     // lift it would be taken for the new code's from then on.)
-    IrCache one;
-    CHECK_EQ(ir_cache_init(&one, 4, 0), 0);
+    IrCache raced;
+    CHECK_EQ(ir_cache_init(&raced, 4, 0), 0);
     unsigned char *at = &code[5 * STRIDE];
     memcpy(at, "\xb0\x01\xc3", 3); // MOV AL, 1; RET
     written = at + 1, byte = 2;
-    const IrInterpCode *was = ir_cache_block(&one, &host, block(5));
+    const IrInterpCode *was = ir_cache_block(&raced, &host, block(5));
     CHECK(was && !written && at[1] == 2);
     lifted = 0;
-    CHECK(ir_cache_block(&one, &host, block(5)) != NULL);
+    CHECK(ir_cache_block(&raced, &host, block(5)) != NULL);
     CHECK_EQ(lifted, 1);
-    CHECK(ir_cache_block(&one, &host, block(5)) != NULL);
+    CHECK(ir_cache_block(&raced, &host, block(5)) != NULL);
     CHECK_EQ(lifted, 1);
-    ir_cache_destroy(&one);
+    ir_cache_destroy(&raced);
     memset(at, 0xc3, 3);
 
     // A budget of a quarter of them: what the blocks hold stays near it (a generation's share
