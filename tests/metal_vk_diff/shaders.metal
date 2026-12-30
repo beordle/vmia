@@ -42850,3 +42850,263 @@ fragment float4 fs_w103_sobel_outline(VOut in [[stage_in]],
     float3 base = col_tex.sample(s, in.uv).rgb;
     return float4(mix(base, float3(0.06f, 0.05f, 0.09f), edge), 1.0f);
 }
+
+// ============================================================================
+// Wave 104: Point-Light CubeMap Shadows (depthcube & depthcube_array), Blit/Compute 3D, Deferred & SSR
+// ============================================================================
+
+// 01: Omnidirectional Point-Light CubeMap Shadow (depthcube<float> + sample_compare)
+fragment float4 fs_w104_depthcube_shadow(W96VOut in [[stage_in]],
+                                         depthcube<float> shadowCube [[texture(0)]],
+                                         sampler cmpS [[sampler(0)]],
+                                         constant float4 &lightPos [[buffer(0)]]) {
+    float3 toFrag = in.world_pos - lightPos.xyz;
+    float dist = length(toFrag);
+    float3 L = -toFrag / max(dist, 1e-4f);
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, L), 0.0f);
+    // Perspective depth in cubemap (near=0.2, far=12.0) along major axis
+    float3 ad = abs(toFrag);
+    float major = max(ad.x, max(ad.y, ad.z));
+    float zn = 0.2f, zf = 12.0f;
+    float refZ = (zf / (zf - zn)) - (zf * zn / (zf - zn)) / max(major, zn);
+    float vis = shadowCube.sample_compare(cmpS, toFrag, saturate(refZ - 0.015f));
+    float att = 1.0f / (1.0f + 0.14f * dist * dist);
+    float3 col = in.color.rgb * (0.16f + 0.95f * ndl * vis * att);
+    return float4(saturate(col), 1.0f);
+}
+
+// 02: Dual Point-Light CubeMap Shadow Array (depthcube_array<float> + sample_compare)
+struct W104DualLights {
+    float4 pos0;
+    float4 col0;
+    float4 pos1;
+    float4 col1;
+};
+
+fragment float4 fs_w104_depthcube_array(W96VOut in [[stage_in]],
+                                        depthcube_array<float> shadowArr [[texture(0)]],
+                                        sampler cmpS [[sampler(0)]],
+                                        constant W104DualLights &dl [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float zn = 0.2f, zf = 12.0f;
+    float3 acc = in.color.rgb * 0.12f;
+    for (uint i = 0u; i < 2u; ++i) {
+        float3 lp = (i == 0u) ? dl.pos0.xyz : dl.pos1.xyz;
+        float3 lc = (i == 0u) ? dl.col0.rgb : dl.col1.rgb;
+        float3 d = in.world_pos - lp;
+        float dist = length(d);
+        float3 L = -d / max(dist, 1e-4f);
+        float ndl = max(dot(N, L), 0.0f);
+        float3 ad = abs(d);
+        float major = max(ad.x, max(ad.y, ad.z));
+        float refZ = (zf / (zf - zn)) - (zf * zn / (zf - zn)) / max(major, zn);
+        float vis = shadowArr.sample_compare(cmpS, d, i, saturate(refZ - 0.015f));
+        float att = 1.0f / (1.0f + 0.12f * dist * dist);
+        acc += in.color.rgb * lc * ndl * vis * att;
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+// 03: depthcube_array<float> gather_compare 4-Tap PCF
+fragment float4 fs_w104_depthcube_array_gather(W96VOut in [[stage_in]],
+                                               depthcube_array<float> shadowArr [[texture(0)]],
+                                               sampler cmpS [[sampler(0)]],
+                                               constant W104DualLights &dl [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float zn = 0.2f, zf = 12.0f;
+    float3 acc = in.color.rgb * 0.14f;
+    for (uint i = 0u; i < 2u; ++i) {
+        float3 lp = (i == 0u) ? dl.pos0.xyz : dl.pos1.xyz;
+        float3 lc = (i == 0u) ? dl.col0.rgb : dl.col1.rgb;
+        float3 d = in.world_pos - lp;
+        float dist = length(d);
+        float3 L = -d / max(dist, 1e-4f);
+        float ndl = max(dot(N, L), 0.0f);
+        float3 ad = abs(d);
+        float major = max(ad.x, max(ad.y, ad.z));
+        float refZ = (zf / (zf - zn)) - (zf * zn / (zf - zn)) / max(major, zn);
+        float4 g = shadowArr.gather_compare(cmpS, d, i, saturate(refZ - 0.015f));
+        float vis = 0.25f * (g.x + g.y + g.z + g.w);
+        float att = 1.0f / (1.0f + 0.12f * dist * dist);
+        acc += in.color.rgb * lc * ndl * vis * att;
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+// 05/07: Textured Lit 3D Mesh Fragment Shader
+fragment float4 fs_w104_tex3d(W96VOut in [[stage_in]],
+                              texture2d<float> tex [[texture(0)]],
+                              sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    float3 alb = tex.sample(s, in.uv).rgb;
+    return float4(saturate(alb * (0.24f + 0.76f * ndl)), 1.0f);
+}
+
+// 05: Compute Procedural Height/Color Texture into Buffer (Blit copyFromBuffer:toTexture:)
+kernel void cs_w104_gen_tex_buf(device uchar4 *out [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float u = (float(gid.x) + 0.5f) / 32.0f;
+    float v = (float(gid.y) + 0.5f) / 32.0f;
+    float h = 0.5f + 0.28f * sin(u * 12.566f) * cos(v * 12.566f) + 0.18f * sin((u + v) * 18.85f);
+    float3 c = mix(float3(0.18f, 0.42f, 0.22f), float3(0.88f, 0.78f, 0.52f), saturate(h));
+    out[gid.y * 32u + gid.x] = uchar4(uchar(c.r * 255.0f), uchar(c.g * 255.0f), uchar(c.b * 255.0f), 255u);
+}
+
+// 06: Solid Face Color for CubeMap 2D-View Render Target
+fragment float4 fs_w104_face_grad(VOut in [[stage_in]],
+                                  constant float4 &faceCol [[buffer(0)]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float ring = 0.65f + 0.35f * cos(length(p) * 6.283f);
+    return float4(saturate(faceCol.rgb * ring), 1.0f);
+}
+
+fragment float4 fs_w104_cube_reflect(W96VOut in [[stage_in]],
+                                     texturecube<float> env [[texture(0)]],
+                                     sampler s [[sampler(0)]],
+                                     constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float3 c = env.sample(s, R).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 07: Non-Uniform dispatchThreads Compute Texture Generator (50x50)
+kernel void cs_w104_nonuniform_tex(texture2d<float, access::write> outTex [[texture(0)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 50u || gid.y >= 50u) return;
+    float2 uv = float2(gid) / 50.0f;
+    float chk = ((((gid.x / 5u) + (gid.y / 5u)) & 1u) == 0u) ? 0.92f : 0.25f;
+    outTex.write(float4(uv.x * chk + 0.08f, uv.y * chk + 0.08f, (1.0f - uv.x) * chk + 0.12f, 1.0f), gid);
+}
+
+// 08: Sampler bias() + min_lod_clamp() on 3D Perspective Floor
+fragment float4 fs_w104_bias_minlod(W96VOut in [[stage_in]],
+                                    texture2d<float> tex [[texture(0)]],
+                                    sampler s [[sampler(0)]],
+                                    constant float4 &params [[buffer(0)]]) {
+    float2 uv = in.uv * 4.0f;
+    float3 c = (in.uv.x < 0.5f)
+                   ? tex.sample(s, uv, bias(params.x)).rgb
+                   : tex.sample(s, uv, min_lod_clamp(params.y)).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 09: 3D Triplanar World-Space Texture Mapping
+fragment float4 fs_w104_triplanar(W96VOut in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 w = pow(abs(N), float3(4.0f));
+    w /= max(w.x + w.y + w.z, 1e-4f);
+    float3 p = in.world_pos * 0.85f;
+    float3 cx = tex.sample(s, p.yz).rgb;
+    float3 cy = tex.sample(s, p.xz).rgb;
+    float3 cz = tex.sample(s, p.xy).rgb;
+    float3 alb = cx * w.x + cy * w.y + cz * w.z;
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    return float4(saturate(alb * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 10: 3-Attachment Deferred G-Buffer + 3-Point-Light Fullscreen Lighting Pass
+struct W104GBufOut {
+    float4 albedo [[color(0)]];
+    float4 normal [[color(1)]];
+    float4 wpos   [[color(2)]];
+};
+
+fragment W104GBufOut fs_w104_gbuffer(W96VOut in [[stage_in]]) {
+    W104GBufOut o;
+    o.albedo = float4(in.color.rgb, 1.0f);
+    o.normal = float4(normalize(in.world_nrm) * 0.5f + 0.5f, 1.0f);
+    o.wpos   = float4(in.world_pos, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w104_deferred_light(VOut in [[stage_in]],
+                                       texture2d<float> gAlb [[texture(0)]],
+                                       texture2d<float> gNrm [[texture(1)]],
+                                       texture2d<float> gPos [[texture(2)]],
+                                       sampler s [[sampler(0)]],
+                                       constant float4 &camPos [[buffer(0)]]) {
+    float4 a = gAlb.sample(s, in.uv);
+    float4 n = gNrm.sample(s, in.uv);
+    float4 p = gPos.sample(s, in.uv);
+    if (p.w < 0.5f) return float4(0.06f, 0.07f, 0.12f, 1.0f);
+    float3 N = normalize(n.xyz * 2.0f - 1.0f);
+    float3 V = normalize(camPos.xyz - p.xyz);
+    float3 lpos[3] = {float3(-1.8f, 1.4f, 1.2f), float3(1.8f, 1.2f, 1.1f), float3(0.0f, 1.8f, -1.6f)};
+    float3 lcol[3] = {float3(1.0f, 0.35f, 0.25f), float3(0.25f, 0.75f, 1.0f), float3(0.40f, 1.0f, 0.45f)};
+    float3 acc = a.rgb * 0.12f;
+    for (int i = 0; i < 3; ++i) {
+        float3 d = lpos[i] - p.xyz;
+        float dist = length(d);
+        float3 L = d / max(dist, 1e-4f);
+        float att = 1.0f / (1.0f + 0.18f * dist * dist);
+        float ndl = max(dot(N, L), 0.0f);
+        float spec = pow(max(dot(N, normalize(L + V)), 0.0f), 28.0f);
+        acc += (a.rgb * ndl + float3(0.45f) * spec) * lcol[i] * att;
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+// 11: Screen-Space Reflections (SSR) Glossy Floor
+fragment float4 fs_w104_ssr(VOut in [[stage_in]],
+                            texture2d<float> colTex [[texture(0)]],
+                            depth2d<float> depTex [[texture(1)]],
+                            sampler s [[sampler(0)]]) {
+    float3 base = colTex.sample(s, in.uv).rgb;
+    float d0 = depTex.sample(s, in.uv);
+    // Floor occupies lower half of screen with moderate depth
+    if (in.uv.y < 0.52f || d0 > 0.995f) return float4(base, 1.0f);
+    float3 refl = base;
+    for (int step = 1; step <= 14; ++step) {
+        float2 suv = in.uv + float2(0.0f, -float(step) * (1.8f / 64.0f));
+        if (suv.y < 0.02f) break;
+        float ds = depTex.sample(s, suv);
+        if (ds < d0 - 0.008f && ds < 0.99f) {
+            refl = colTex.sample(s, suv).rgb;
+            break;
+        }
+    }
+    float fres = saturate((in.uv.y - 0.52f) * 1.8f) * 0.58f;
+    return float4(saturate(mix(base, refl, fres)), 1.0f);
+}
+
+// 12: Camera-Facing 3D Volumetric Fire Billboards (8 Instanced Quads)
+struct W104FireOut {
+    float4 pos [[position]];
+    float2 uv;
+    float  seed;
+};
+
+vertex W104FireOut vs_w104_billboard(const device float4 *quad [[buffer(0)]],
+                                     constant W96MVP &u [[buffer(1)]],
+                                     uint vid [[vertex_id]],
+                                     uint iid [[instance_id]]) {
+    float4 q = quad[vid];
+    float fi = float(iid);
+    float ang = fi * 0.7854f;
+    float3 center = float3(cos(ang) * 0.55f, (fi - 3.5f) * 0.16f, sin(ang) * 0.55f);
+    float sz = 0.65f;
+    float3 right = float3(0.82f, 0.0f, -0.57f);
+    float3 up    = float3(0.0f, 1.0f, 0.0f);
+    float3 wp = center + right * (q.x * sz) + up * (q.y * sz);
+    W104FireOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.uv = q.zw;
+    o.seed = fi * 1.37f;
+    return o;
+}
+
+fragment float4 fs_w104_fire_billboard(W104FireOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r = length(p * float2(1.25f, 0.95f));
+    float turb = 0.5f + 0.5f * sin(p.x * 7.0f + in.seed) * cos(p.y * 6.0f - in.seed * 0.7f);
+    float mask = saturate(1.0f - r - (1.0f - in.uv.y) * 0.25f + turb * 0.28f);
+    float3 c = mix(float3(0.95f, 0.18f, 0.02f), float3(1.0f, 0.88f, 0.32f), saturate(mask * 1.3f));
+    return float4(c, saturate(mask * 0.55f));
+}
