@@ -5,6 +5,7 @@
 // 2. Browsers have no local HTTP hostfs daemon -> POSIX-compliant createMemoryHostFS()
 // 3. COOP/COEP + SharedArrayBuffer + SIMD/Threads capability detection -> detectBrowserCapabilities()
 // 4. High-level cached Web Worker runner -> runInBrowserSandbox()
+import {WEBKIT} from './turns.mjs';
 
 import { Vmia } from './vmia.mjs';
 
@@ -31,8 +32,6 @@ export function detectBrowserCapabilities() {
   const isolated = typeof crossOriginIsolated !== 'undefined' ? !!crossOriginIsolated : false;
   const hasWorkers = typeof Worker === 'function';
   const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-  const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
   const canMultiThread = hasSAB && isolated && hasWorkers;
   return {
     sharedArrayBuffer: hasSAB,
@@ -41,7 +40,7 @@ export function detectBrowserCapabilities() {
     canMultiThread,
     cores,
     recommendedThreads: canMultiThread ? Math.max(1, Math.min(4, cores)) : 1,
-    isWebKit,
+    isWebKit: WEBKIT,
   };
 }
 

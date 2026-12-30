@@ -756,6 +756,10 @@ JavaScript 一侧的东西（GL 和 WebGPU 的上下文、中继的流、窗口�
 - **不需要回答的不用去。** GPU 的提交排队（[41-gpu.md](41-gpu.md) 第 3.1 节），套接字的关闭也排队（`host/wasm/home.h`）。
 - **没事做的 worker 睡在 futex 里**（`embed/js/turns.mjs` 的 `WakeWord.block`），不经事件循环，最多 4 毫秒回去看一次
   消息；有消息时 0 号 worker 用 `nudge` 叫醒它们。以前用 `Atomics.waitAsync`，每次唤醒要多转一圈事件循环。
+- **0 号 worker 不能睡死**，它的事件循环还要收消息，所以等在 `turns.mjs` 的 `changed` 里：`Atomics.waitAsync`，WebKit 上改为每 5 毫秒
+  看一次。WebKit（Playwright 带的 26.6）的 `waitAsync` 不论被叫醒还是超时，都要等别的事把这个 worker 的事件循环转起来才兑现；
+  没有别的事时一直睡着，恢复出来的 shell 第一次 `fork` 后就不再动。区块缓存的等待（`blocks.mjs`）走同一个函数。检查 H 的 WebKit 一遍会发现它；
+  Safari 本身没有跑过。
 - **ioctl 与同进程的其他调用并行**：文件自己说能不能（`KernelFileOps.concurrent_ioctl`，GPU 和声卡），能的话只拿
   `files` 的读端，画图的线程不再挡住别的线程开关文件。
 

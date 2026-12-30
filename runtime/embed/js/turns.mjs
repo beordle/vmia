@@ -13,6 +13,30 @@ export const nextTurn = (() => {
   return () => new Promise(resolve => setTimeout(resolve, 0));
 })();
 
+// Safari, and every browser on iOS, whatever its name.
+export const WEBKIT = (() => {
+  const agent = globalThis.navigator?.userAgent ?? '';
+  return /AppleWebKit\//.test(agent) && !/Chrome\/|Chromium\/|Edg\/|OPR\//.test(agent);
+})();
+
+const POLL_MS = 5;
+
+// Until words[index], in shared memory, is no longer `seen`, `ms` pass, or stop() says so. WebKit (26.6)
+// settles Atomics.waitAsync's promise, notified or timed out, only once something else wakes the
+// worker's event loop: a worker with nothing else to do would sleep for good, so there it looks.
+export async function changed(words, index, seen, ms = Infinity, stop = () => false) {
+  if (!WEBKIT && typeof Atomics.waitAsync === 'function') {
+    await Atomics.waitAsync(words, index, seen, ms).value;
+    return;
+  }
+  const until = performance.now() + ms;
+  while (Atomics.load(words, index) === seen && !stop()) {
+    const left = until - performance.now();
+    if (left <= 0) return;
+    await new Promise(resolve => setTimeout(resolve, Math.min(left, POLL_MS)));
+  }
+}
+
 // The scheduler's wake word in the module's shared memory (vmia_mt_wake_word): `seen` before a
 // step that may find nothing to run, then sleep(ms, poke) after it.
 export class WakeWord {
@@ -22,8 +46,7 @@ export class WakeWord {
   constructor(memory, address) { this.#word = new Int32Array(memory.buffer, address >>> 0, 1); }
 
   static usable(memory, address) {
-    return address && typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer &&
-      typeof Atomics.waitAsync === 'function';
+    return address && typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer;
   }
 
   see() { this.#seen = Atomics.load(this.#word, 0); }
@@ -41,8 +64,9 @@ export class WakeWord {
 
   // Until the word moves past what see() saw, `ms` pass, or the function given to `poke` is called.
   async sleep(ms, poke) {
-    const waited = Atomics.waitAsync(this.#word, 0, this.#seen, ms);
-    if (!waited.async) return nextTurn();
-    await Promise.race([waited.value, new Promise(poke)]);
+    if (Atomics.load(this.#word, 0) !== this.#seen) return nextTurn();
+    let over = false;
+    await Promise.race([changed(this.#word, 0, this.#seen, ms, () => over), new Promise(poke)]);
+    over = true;
   }
 }

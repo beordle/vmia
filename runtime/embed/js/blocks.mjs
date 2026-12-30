@@ -2,7 +2,7 @@
 // are read again: one cache for the instance, whichever of its workers fetched a block. The first
 // worker (vmia.mjs) and the helpers of vmia-mt.wasm (mt_worker.mjs) have it in one SharedArrayBuffer;
 // without shared memory it is the only worker's (refactor/43-lazy-snapshot-cos.md, section 4.1).
-// No imports: the single-file page (tools/build_html.py) takes this file as it is.
+import {changed} from './turns.mjs';
 
 const WAIT_MS = 10000; // for another worker's fetch, before one of its own
 
@@ -179,14 +179,7 @@ export class RangeBlocks {
   // Calls `each` with the blocks used since `uses` was `seen`, once there are any, and gives the count
   // to go on from. Of more than RING_SIZE only the last; one that is being noted now may be read wrong.
   async used(seen, each) {
-    for (let now; (now = this.uses) === seen;) {
-      if (typeof Atomics.waitAsync === 'function') {
-        const {async, value} = Atomics.waitAsync(this.#words, USES, seen);
-        if (async) await value;
-      } else {
-        await new Promise(resolve => setTimeout(resolve, 5));
-      }
-    }
+    while (this.uses === seen) await changed(this.#words, USES, seen);
     const now = this.uses;
     for (let left = Math.min(now - seen >>> 0, RING_SIZE); left > 0; --left)
       each(Atomics.load(this.#words, RING + (now - left >>> 0) % RING_SIZE));
@@ -211,13 +204,7 @@ export class RangeBlocks {
 
   async arrived(block) {
     const slot = this.#slotOf(block);
-    if (slot < 0) return;
-    if (typeof Atomics.waitAsync === 'function') {
-      await Atomics.waitAsync(this.#words, this.#at(slot, HOLDERS), BUSY, WAIT_MS).value;
-      return;
-    }
-    for (const until = performance.now() + WAIT_MS; this.#busy(slot) && performance.now() < until;)
-      await new Promise(resolve => setTimeout(resolve, 5));
+    if (slot >= 0) await changed(this.#words, this.#at(slot, HOLDERS), BUSY, WAIT_MS);
   }
 }
 
