@@ -85,19 +85,18 @@ typedef struct Frame {
     int64_t at[CELLS]; // the cells: 8 bytes at the entry's stack pointer plus this
     uint32_t n;
     RcSp *in, *out;     // [block * CELLS + cell]
-    uint8_t *stored;    // [block * CELLS + cell]: the block stores over it
+    RcSp *left;         // [edge * CELLS + cell]: what an edge out of a block's middle leaves with
 } Frame;
 
-static void frame_store(Frame *fr, RcSp *now, uint8_t *stored, int64_t at, unsigned bytes, RcSp value) {
+static void frame_store(Frame *fr, RcSp *now, int64_t at, unsigned bytes, RcSp value) {
     for (uint32_t c = 0; c < fr->n; ++c)
-        if (fr->at[c] < at + (int64_t)bytes && at < fr->at[c] + 8) now[c] = not_sp, stored[c] = 1;
+        if (fr->at[c] < at + (int64_t)bytes && at < fr->at[c] + 8) now[c] = not_sp;
     if (bytes != 8) return;
     uint32_t c = 0;
     while (c < fr->n && fr->at[c] != at) ++c;
     if (c == CELLS) return;
     if (c == fr->n) fr->at[fr->n++] = at;
     now[c] = value;
-    stored[c] = 1;
 }
 
 // Whether the slot of the definition d, made after something that may write any register, holds
@@ -140,8 +139,9 @@ static int function(RcStack *s, size_t fi) {
     Frame fr = {.n = 0};
     fr.in = calloc(f->nblocks * CELLS, sizeof *fr.in);
     fr.out = calloc(f->nblocks * CELLS, sizeof *fr.out);
-    fr.stored = calloc(f->nblocks * CELLS, 1);
-    if (!fr.in || !fr.out || !fr.stored) return free(fr.in), free(fr.out), free(fr.stored), 0;
+    fr.left = malloc((f->nedges * CELLS + 1) * sizeof *fr.left);
+    if (!fr.in || !fr.out || !fr.left) return free(fr.in), free(fr.out), free(fr.left), 0;
+    for (size_t i = 0; i < f->nedges * CELLS; ++i) fr.left[i] = unseen;
     memset(st->of, 0, (nvalues ? nvalues : 1) * sizeof *st->of);
     memset(st->end, 0, f->nblocks * sizeof *st->end);
     uint32_t sp_offset = fv->slots.slots[st->slot].offset;
@@ -176,7 +176,6 @@ static int function(RcStack *s, size_t fi) {
         for (size_t i = 0; i < f->nblocks; ++i) {
             const IrBlock *b = f->blocks[i];
             RcSp *now = fr.out + i * CELLS;
-            uint8_t *stored = fr.stored + i * CELLS;
             // The frame where the block starts: unknown where the function is entered, and what
             // the blocks before it leave.
             RcSp start[CELLS];
@@ -185,10 +184,8 @@ static int function(RcStack *s, size_t fi) {
                 const RcEdge *x = &f->edges[e];
                 if (x->to != i) continue;
                 for (uint32_t c = 0; c < CELLS; ++c) {
-                    RcSp from = fr.out[x->from * CELLS + c];
-                    // Left in its middle: a cell the block stores over may be either.
-                    if (x->kind == RC_EDGE_EXIT_IF && fr.stored[x->from * CELLS + c]) from = not_sp;
-                    start[c] = meet(start[c], from);
+                    // Left in its middle: with what the cells held there, not at the block's end.
+                    start[c] = meet(start[c], x->kind == RC_EDGE_EXIT_IF ? fr.left[e * CELLS + c] : fr.out[x->from * CELLS + c]);
                 }
             }
             for (uint32_t c = 0; c < CELLS; ++c) changed |= set(&fr.in[i * CELLS + c], start[c]);
@@ -198,6 +195,9 @@ static int function(RcStack *s, size_t fi) {
                 RcValue v = ssa->base[i] + k;
                 RcSp x = not_sp;
                 RcSp at = op->a != IR_NONE ? st->of[ssa->base[i] + op->a] : not_sp;
+                for (size_t e = 0; op->op == IR_EXIT_IF && e < f->nedges; ++e)
+                    if (f->edges[e].from == i && f->edges[e].kind == RC_EDGE_EXIT_IF && f->edges[e].op == k)
+                        for (uint32_t c = 0; c < CELLS; ++c) changed |= set(&fr.left[e * CELLS + c], now[c]);
                 int framed = at.kind == RC_SP_PLUS && at.base == sp_offset;
                 if (op->op == IR_GET && ssa->reach[v] != RC_NO_VALUE && op->ty == IR_I64) x = st->of[ssa->reach[v]];
                 if (op->op == IR_PUT && rc_slots_of(&fv->slots, op) && op->sty == IR_I64) x = at;
@@ -206,15 +206,26 @@ static int function(RcStack *s, size_t fi) {
                     if (c->op == IR_CONST) x = moved(at, op->op == IR_ADD ? c->imm : 0 - c->imm);
                     else if (a->op == IR_CONST && op->op == IR_ADD) x = moved(st->of[ssa->base[i] + op->b], a->imm);
                 }
+                // What is not computed yet is not seen, not unknown: an unknown would stay in a loop's
+                // cells after the round that corrects it. A cell first met by a load is followed
+                // from there on (every block already carries what it holds: nothing known where
+                // the function is entered).
+                if (op->op == IR_LOAD && at.kind == RC_SP_UNSEEN) x = unseen;
                 if (op->op == IR_LOAD && framed && op->ty == IR_I64) {
-                    for (uint32_t c = 0; c < fr.n; ++c)
-                        if (fr.at[c] == at.plus) x = now[c];
+                    uint32_t c = 0;
+                    while (c < fr.n && fr.at[c] != at.plus) ++c;
+                    if (c == fr.n && c < CELLS) {
+                        int apart = 1;
+                        for (uint32_t o = 0; o < fr.n; ++o) apart &= fr.at[o] + 8 <= at.plus || at.plus + 8 <= fr.at[o];
+                        if (apart) fr.at[fr.n++] = at.plus;
+                    }
+                    if (c < fr.n) x = now[c];
                 }
                 if (op->op == IR_STORE && framed)
-                    frame_store(&fr, now, stored, at.plus, ir_type_bytes((IrType)op->sty),
+                    frame_store(&fr, now, at.plus, ir_type_bytes((IrType)op->sty),
                                 op->b != IR_NONE ? st->of[ssa->base[i] + op->b] : not_sp);
                 if ((op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG) && framed)
-                    frame_store(&fr, now, stored, at.plus, 16, not_sp);
+                    frame_store(&fr, now, at.plus, 16, not_sp);
                 changed |= set(&st->of[v], x);
             }
             RcValue in = ssa->in[i * nslots + st->slot], end = st->pre[i * nslots + st->slot];
@@ -225,7 +236,7 @@ static int function(RcStack *s, size_t fi) {
     }
     free(fr.in);
     free(fr.out);
-    free(fr.stored);
+    free(fr.left);
     // What it returns with: at its returns, and at its jumps to other functions with what those do.
     RcSp returns = unseen;
     uint64_t *keeps = malloc(s->words * sizeof *keeps);
