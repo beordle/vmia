@@ -88,6 +88,23 @@ for level in 0 1 2 3 4 5 6 7; do
         grep -q '^rc_guest: [1-9][0-9]* stores to the stack not made; in the compared runs [1-9][0-9]* of them were all that differed where they would have been$' \
             "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
     fi
+    if [ "$level" -ge 7 ]; then
+        # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
+        # takes, and what it still holds that nobody would have written. It is not run.
+        grep -q '^rc_guest: reading form: 10 of 10 functions$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
+            -I "$runtime" -fsyntax-only "$dir/reading.c"
+        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rsi, uint64_t r_rdi) {$' "$dir/reading.c" ||
+            { echo "recompiler: the reading form has no function of two parameters and a result" >&2; exit 1; }
+        if grep -q 'rc_mem(\|rc_leave\|rc_check(\|rc_elided(' "$dir/reading.c"; then
+            echo "recompiler: the reading form holds what is for running beside the interpreter" >&2; exit 1
+        fi
+        if command -v python3 >/dev/null 2>&1; then
+            python3 "$here/reading_stats.py" "$dir/reading.c" | sed 's/^/recompiler: /'
+        else
+            echo "recompiler: the reading form's numbers skipped: no python3"
+        fi
+    fi
     if [ "$level" -ge 3 ]; then
         grep -q '; [1-9][0-9]* without the flags), 0 differ$' "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
     fi

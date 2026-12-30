@@ -845,6 +845,23 @@ static void emit_functions(const char *dir) {
         }
         free(c);
     }
+    // The reading form of the same (emit_c.h): one file, not run.
+    if (emit_level >= RC_LEVEL_FRAME) {
+        RcEmitC e;
+        char why[128];
+        size_t read = 0;
+        snprintf(name, sizeof name, "%s/reading.c", dir);
+        FILE *out = fopen(name, "w");
+        if (!out) die("cannot write the reading form", 0);
+        rc_emit_c_begin(&e, out, emit_level);
+        rc_emit_c_reading_begin(&e, &stack);
+        for (size_t i = 0; i < p.nfuncs; ++i) {
+            if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
+            else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
+        }
+        if (rc_emit_c_end(&e) || fclose(out)) die("writing the reading form failed", 0);
+        fprintf(stderr, "rc_guest: reading form: %zu of %zu functions\n", read, p.nfuncs);
+    }
     if (fclose(list)) die("cannot write the list of functions", 0);
     fprintf(stderr,
             "rc_guest: program: %zu functions (%zu called in the run), %zu calls, %" PRIu32 " components (largest %zu, %zu calls"

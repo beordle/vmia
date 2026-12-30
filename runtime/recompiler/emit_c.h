@@ -76,12 +76,21 @@ typedef struct RcEmitC {
     uint64_t *entries;
     size_t nentries, cap;
     int failed;
+    // Set after rc_emit_c_begin: the reading form (reading.h). The same analyses, written without
+    // what makes the code run beside the interpreter: no tests of accesses and no leaves, no
+    // checks, a function once, with what it takes as its parameters and what it gives as its
+    // result. Wants RC_LEVEL_FRAME and its analyses. It is not run: what vouches for it is the
+    // running form of the same level, written from the same analyses by the same statements.
+    int reading;
 } RcEmitC;
 
 void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // 0, or -1 with the reason in `why` when the function holds an operation this level does not
 // write (nothing of it is written then).
 // `stack` is needed from RC_LEVEL_CHECKED on, and may be NULL below.
+// After rc_emit_c_begin at RC_LEVEL_FRAME: what follows is the reading form, and the program's
+// functions are declared.
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack);
 // `frames` from RC_LEVEL_FRAME on.
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
                        char *why, size_t why_size);
