@@ -545,7 +545,8 @@ class Run:
                 path = log_dir / f'{safe_name(case.id)}.txt'
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'--- argv: ' + ' '.join(case.argv).encode() + b'\n--- stdout\n'
-                                 + completed.stdout[:LOG_LIMIT] + b'\n--- stderr\n' + completed.stderr[:LOG_LIMIT])
+                                 + completed.stdout[:LOG_LIMIT] + b'\n--- stderr\n' + completed.stderr[:LOG_LIMIT]
+                                 + (b'\n--- at the timeout\n' + completed.state.encode() if completed.state else b''))
                 record['log'] = str(path.relative_to(self.results_dir / self.bridge.name))
             return record
 

@@ -61,7 +61,8 @@ typedef struct LinuxGuestThread {
             uint64_t clear_child_tid; // CLONE_CHILD_CLEARTID's word, a guest address; 0 for none
             uint32_t tid;
             // Kicked and not at its safe point yet: host calls fail with EINTR
-            // (linux_thread_host_call). Set by linux_thread_kick, cleared at the safe point.
+            // (linux_thread_host_call). Set by the engine's kick, cleared at the safe point: so an
+            // engine that asks for the safe point apart sets it before it asks, and never after.
             _Atomic uint32_t interrupted;
             // A kick signal is on its way, so another need not be sent.
             _Atomic uint32_t kick_sent;
@@ -282,6 +283,9 @@ enum { LINUX_KICK_SIGNAL = 28 };
 // The host's part of a kick: marks `thread` interrupted and sends it LINUX_KICK_SIGNAL unless one
 // is on its way. Async-signal-safe.
 void linux_thread_kick(LinuxGuestThread *thread);
+// The signal alone, for an engine that marked the thread before it asked for a safe point: by now
+// the thread may have reached it and cleared the mark, which no safe point would clear again.
+void linux_thread_send_kick(LinuxGuestThread *thread);
 // Whether a LINUX_KICK_SIGNAL that arrived on the host thread of `thread` (NULL once the guest
 // thread is gone) is a kick, not the guest's signal; a kick is acknowledged.
 int linux_thread_is_kick(LinuxGuestThread *thread, const siginfo_t *info);
