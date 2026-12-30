@@ -2106,8 +2106,13 @@ static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
 }
 
 static int64_t sys_fsync(KernelFiles *files, const uint64_t args[6]) {
-    WITH_SLOT(files, args[0], fsync, 0)
-    return resource->ops->fsync(object, 0);
+    GuestFileDescription *file;
+    int error = use_file(files, (int)args[0], &file);
+    if (error) return error;
+    const GuestFdResource *resource = guest_file_resource(file);
+    if (resource->ops && resource->ops->fsync) error = resource->ops->fsync(resource->metadata, 0);
+    guest_file_release(file);
+    return error;
 }
 
 // ---- Advisory locks -----------------------------------------------------------------------------

@@ -44,8 +44,8 @@
     X86(dup2, 33, FD, 0)                                                           \
     BOTH(fcntl, 72, 25, PATH, BLOCK)                                               \
     BOTH(flock, 73, 32, FD, BLOCK)                                                 \
-    BOTH(fsync, 74, 82, FD, BLOCK)                                                     \
-    BOTH(fdatasync, 75, 83, FD, BLOCK)                                                 \
+    BOTH(fsync, 74, 82, FILE, BLOCK)                                                   \
+    BOTH(fdatasync, 75, 83, FILE, BLOCK)                                               \
     BOTH(truncate, 76, 45, FD, BLOCK)                                                  \
     BOTH(ftruncate, 77, 46, FD, BLOCK)                                                 \
     X86(getdents, 78, PATH, BLOCK)                                                   \
