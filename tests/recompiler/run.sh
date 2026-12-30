@@ -149,6 +149,17 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         fi
         if command -v python3 >/dev/null 2>&1; then
             python3 "$here/reading_stats.py" "$dir/reading.c" | sed 's/^/recompiler: /'
+            # The structure (recompiler/structure.h): the blocks are written from the entry down the
+            # dominators, so few jumps are left to write; the interpreter's jump by address is a
+            # switch of the addresses the run saw; a short block that returns is written again
+            # where it is jumped to, so more returns than functions.
+            gotos=$(grep -c 'goto L_' "$dir/reading.c")
+            [ "$gotos" -le 10 ] || { echo "recompiler: the reading form has $gotos lines with a goto, more than 10" >&2; exit 1; }
+            grep -q '^    switch (v[0-9]*) {$' "$dir/reading.c" && grep -q '^    default: return rc_jump(v[0-9]*);$' "$dir/reading.c" &&
+                [ "$(grep -c '^case UINT64_C(0x[0-9a-f]*):$' "$dir/reading.c")" -ge 6 ] ||
+                { echo "recompiler: the reading form has no switch with its cases" >&2; exit 1; }
+            [ "$(grep -c '^    return' "$dir/reading.c")" -gt 19 ] ||
+                { echo "recompiler: the reading form has no return written again where it is jumped to" >&2; exit 1; }
         else
             echo "recompiler: the reading form's numbers skipped: no python3"
         fi

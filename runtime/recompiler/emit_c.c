@@ -72,6 +72,9 @@ typedef struct Ctx {
     const uint8_t *folded;
     // RC_LEVEL_STRUCTURE: the function's scopes.
     const RcStructure *structure;
+    uint8_t *spare;       // room to write a block inside another (RC_GO_COPY): as `folded`, and as fold()'s three arrays
+    uint32_t *spare_room;
+    uint32_t most;        // the most operations a block of the function has
     const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
     const RcTypes *types;     // the reading form: what parameters and results are, or NULL
     const RcFuncStack *own;
@@ -89,6 +92,11 @@ typedef struct Ctx {
     const uint8_t *reading_in; // while that is worked out: [block][slot] read from the block's start on
     const uint8_t *call_result; // reading: by block, a call by address there is read for its result
 } Ctx;
+
+// A block that ends the function's run of it is written again where it is jumped from when it has
+// no more statements than this (structure.h, RcStructure.copied).
+#define RC_COPY_STATEMENTS 24
+#define RC_COPY_THROUGH 6 // one that goes on to another block
 
 typedef struct Prelude {
     char *text;
@@ -693,9 +701,30 @@ static const char *stale(const Ctx *c, LeaveKind kind) {
 // The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
 // RC_LEVEL_STRUCTURE: the jump from the block being written to the function's block at pc, as the
 // structure has it; `end`: from the block's end (from inside it, going on is not the block's end).
+static void body(Ctx *c, uint8_t *folded, uint32_t *room);
+static void statements(Ctx *c, uint8_t *folded, uint32_t *room);
+
 static void jump(const Ctx *c, uint64_t pc, int end) {
-    RcGo how = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, pc));
+    RcGo how = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, pc), c->reading);
     if (how == RC_GO_ON && end) return;
+    if (how == RC_GO_COPY) { // the block at pc, here
+        Ctx d = *c;
+        d.bi = rc_func_block_index(c->f, pc);
+        d.b = c->f->blocks[d.bi];
+        d.fb = c->plan ? &c->plan->blocks[d.bi] : NULL;
+        fputs("\n", c->out);
+        if (c->structure->copied[d.bi] == 2) { // and from here on to where it goes
+            statements(&d, c->spare, c->spare_room);
+            int again = c->structure->copied[rc_func_block_index(c->f, d.b->term.pc)] != 0; // its values have the same names
+            fputs(again ? "    { " : "    ", c->out);
+            jump(c, d.b->term.pc, end);
+            if (again) fputs("}\n    ", c->out);
+            return;
+        }
+        body(&d, c->spare, c->spare_room);
+        fputs("    ", c->out);
+        return;
+    }
     if (how == RC_GO_CONTINUE) fputs("continue; ", c->out);
     else if (how == RC_GO_BREAK) fputs("break; ", c->out);
     else fprintf(c->out, "goto L_%" PRIx64 "; ", pc);
@@ -1354,6 +1383,47 @@ static void operation(const Ctx *c, uint32_t k) {
     }
 }
 
+static void terminator(const Ctx *c);
+static int flags_deferred(const Ctx *c, uint32_t k);
+
+// The block c->b: its operations. `folded` and `room` are the function's (c->most + 1 bytes, and
+// three times as many words).
+static void statements(Ctx *c, uint8_t *folded, uint32_t *room) {
+    FILE *out = c->out;
+    uint32_t insn = UINT32_MAX;
+    if (folded) fold(c, folded, room, room + c->most + 1, room + 2 * (c->most + 1)), c->folded = folded;
+    for (uint32_t k = 0; k < c->b->nops; ++k) {
+        c->at = k;
+        if (c->values && !c->values->ssa.live[c->values->ssa.base[c->bi] + k]) continue; // nothing needs it
+        if (folded && folded[k]) continue;                                               // written where it is used
+        if (c->unread && c->unread[c->values->ssa.base[c->bi] + k]) continue;            // nobody reads it
+        if (c->b->ops[k].insn != insn && c->b->ops[k].op != IR_NOP) {
+            insn = c->b->ops[k].insn;
+            fprintf(out, "    // %" PRIx64 "\n", c->b->insn_pc[insn]);
+        }
+        if (!flags_deferred(c, k)) operation(c, k);
+    }
+    c->at = c->b->nops;
+}
+
+// And how it ends.
+static void body(Ctx *c, uint8_t *folded, uint32_t *room) {
+    statements(c, folded, room);
+    terminator(c);
+}
+
+// A branch's side at pc is written by going on in the text (a conditional's body or else part,
+// or what follows it): when the side is a block copied for going on elsewhere, its statements here.
+static void through(const Ctx *c, uint64_t pc) {
+    uint32_t i = rc_func_block_index(c->f, pc);
+    if (!c->structure || i >= c->f->nblocks || c->structure->copied[i] != 2) return;
+    Ctx d = *c;
+    d.bi = i;
+    d.b = c->f->blocks[i];
+    d.fb = c->plan ? &c->plan->blocks[i] : NULL;
+    statements(&d, c->spare, c->spare_room);
+}
+
 static void terminator(const Ctx *c) {
     const IrTerm *t = &c->b->term;
     FILE *out = c->out;
@@ -1367,12 +1437,13 @@ static void terminator(const Ctx *c) {
         else lo(c, t->cond);
         if (scope) { // the conditional's body follows, inside this block's braces
             fputs(scope->negate ? ")) {\n" : ") {\n", out);
+            through(c, scope->negate ? t->pc_false : t->pc);
             return;
         }
         if (c->structure && rc_func_block(c->f, t->pc) && rc_func_block(c->f, t->pc_false)) {
             // Only the side that does not go on is written.
-            int yes = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc)) == RC_GO_ON;
-            int no = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc_false)) == RC_GO_ON;
+            int yes = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc), c->reading) == RC_GO_ON;
+            int no = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, t->pc_false), c->reading) == RC_GO_ON;
             if (yes != no) {
                 fputs(yes ? " == 0) " : ") ", out);
                 go(c, yes ? t->pc_false : t->pc, 0);
@@ -1398,10 +1469,18 @@ static void terminator(const Ctx *c) {
                     reading_call_by_address(c, t->target);
                     break;
                 }
+                // Where a run saw it go and the function's own code is: the cases of a switch
+                // on the address (structure.h); anywhere else is the default.
+                int cases = t->hint == IR_HINT_NONE && c->structure && rc_structure_switch(c->structure, c->bi);
+                if (cases) {
+                    fputs("switch (", out);
+                    lo(c, t->target);
+                    fputs(") {\n    default: ", out);
+                }
                 fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? "return rc_jump" : "rc_jump",
                         t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
                 lo(c, t->target);
-                fputs(");", out);
+                fputs(cases && !reading_out(c)[0] ? "); return;" : ");", out);
             }
             break;
         }
@@ -1425,8 +1504,9 @@ static void terminator(const Ctx *c) {
     case IR_TERM_SYSCALL:
         if (c->reading) {
             fputs("rc_syscall(); ", out);
-            if (rc_func_block(c->f, t->pc)) fprintf(out, "goto L_%" PRIx64 ";", t->pc);
-            else reading_call(c, t->pc, 1);
+            if (!rc_func_block(c->f, t->pc)) reading_call(c, t->pc, 1);
+            else if (c->structure) fputs("{ ", out), jump(c, t->pc, 1), fputs("}", out);
+            else fprintf(out, "goto L_%" PRIx64 ";", t->pc);
             break;
         }
         fprintf(out, "%src_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", out_(c), t->pc);
@@ -1769,7 +1849,17 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
 
     RcStructure structure = {0};
     if (e->level >= RC_LEVEL_STRUCTURE) {
-        if (rc_structure_build(&structure, f)) {
+        uint8_t *copied = c.values ? calloc(f->nblocks + 1, 1) : NULL;
+        for (size_t i = 0; copied && i < f->nblocks; ++i) { // short: few operations that are statements
+            const IrBlock *b = f->blocks[i];
+            uint32_t statements = 0;
+            for (uint32_t k = 0; k < b->nops; ++k)
+                statements += c.values->ssa.live[c.values->ssa.base[i] + k] && (b->ops[k].ty == IR_VOID || b->ops[k].op == IR_LOAD);
+            copied[i] = (uint8_t)((statements <= RC_COPY_STATEMENTS) | (statements <= RC_COPY_THROUGH) << 1);
+        }
+        int failed = rc_structure_build(&structure, f, copied);
+        free(copied);
+        if (failed) {
             rc_slots_destroy(&slots);
             e->failed = 1;
             snprintf(why, why_size, "out of memory");
@@ -1779,8 +1869,9 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     }
     uint32_t most = 0;
     for (size_t i = 0; i < f->nblocks; ++i) most = f->blocks[i]->nops > most ? f->blocks[i]->nops : most;
-    uint8_t *folded = e->level >= RC_LEVEL_EXPRESSIONS ? malloc(most + 1u) : NULL;
-    uint32_t *room = folded ? malloc(3 * (most + 1u) * sizeof *room) : NULL;
+    uint8_t *folded = e->level >= RC_LEVEL_EXPRESSIONS ? malloc(2 * (most + 1u)) : NULL;
+    uint32_t *room = folded ? malloc(6 * (most + 1u) * sizeof *room) : NULL;
+    c.most = most, c.spare = folded ? folded + most + 1 : NULL, c.spare_room = room ? room + 3 * (most + 1u) : NULL;
     if (e->level >= RC_LEVEL_EXPRESSIONS && (!folded || !room)) {
         free(folded);
         free(room);
@@ -1864,40 +1955,37 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n",
                     c.slots ? "RC_OUT(); " : "");
         }
-        for (size_t i = 0; i < f->nblocks; ++i) {
+        for (size_t at = 0; at < f->nblocks; ++at) { // in the structure's order (structure.h), else that of the addresses
+            size_t i = c.structure ? structure.order[at] : at;
             c.b = f->blocks[i];
             c.fb = c.plan ? &c.plan->blocks[i] : NULL;
             c.bi = (uint32_t)i;
+            if (c.reading && c.structure && structure.copied[i]) continue; // written where it is jumped from
             for (size_t k = 0; k < structure.n; ++k) // a loop is entered at its head's label, inside it
-                if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == i) fputs("for (;;) {\n", out);
+                if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == at) fputs("for (;;) {\n", out);
+            if (c.reading && c.structure && structure.is_case[i]) fprintf(out, "case UINT64_C(0x%" PRIx64 "):\n", c.b->pc);
             fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
-            uint32_t insn = UINT32_MAX;
-            if (folded) fold(&c, folded, room, room + most + 1, room + 2 * (most + 1)), c.folded = folded;
-            for (uint32_t k = 0; k < c.b->nops; ++k) {
-                c.at = k;
-                if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
-                if (folded && folded[k]) continue;                                           // written where it is used
-                if (c.unread && c.unread[c.values->ssa.base[i] + k]) continue;                // nobody reads it
-                if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
-                    insn = c.b->ops[k].insn;
-                    fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
-                }
-                if (!flags_deferred(&c, k)) operation(&c, k);
-            }
-            c.at = c.b->nops;
-            terminator(&c);
-            if (!c.structure || !rc_structure_if(c.structure, c.bi)) fputs("}\n", out);
+            body(&c, folded, room);
+            if (!c.structure || !(rc_structure_if(c.structure, c.bi) || (c.reading && rc_structure_switch(c.structure, c.bi)))) fputs("}\n", out);
             for (size_t k = structure.n; k-- > 0;) { // what ends with this block, innermost first
                 const RcScope *x = &structure.scopes[k];
-                if (x->kind == RC_SCOPE_IF && x->else_first <= x->last && x->else_first == i + 1) fputs("} else {\n", out);
-                if (x->last != i) continue;
-                if (x->kind == RC_SCOPE_LOOP) {
+                const IrTerm *branch = &f->blocks[structure.order[x->first]]->term; // RC_SCOPE_IF: its sides
+                uint64_t other = x->kind != RC_SCOPE_IF ? 0 : x->negate ? branch->pc : branch->pc_false;
+                if (x->kind == RC_SCOPE_IF && x->else_first <= x->last && x->else_first == at + 1) {
+                    fputs("} else {\n", out);
+                    through(&c, other);
+                }
+                if (x->last != at) continue;
+                if (x->kind == RC_SCOPE_IF && x->else_first > x->last && structure.copied[rc_func_block_index(f, other)] == 2) {
+                    fputs("} else {\n", out); // skipping the body is the other side, which is not empty
+                    through(&c, other);
+                }
+                if (x->kind == RC_SCOPE_SWITCH) {
+                    if (c.reading) fputs("}\n}\n", out); // the switch, then its block's braces
+                } else if (x->kind == RC_SCOPE_LOOP) {
                     fputs("}\n", out);
                 } else { // the conditional, then its first block's braces
-                    uint32_t other = x->last + 1;
-                    if (x->else_first > x->last && rc_structure_after(&structure, x) != other)
-                        fprintf(out, "} else { goto L_%" PRIx64 "; }\n}\n", f->blocks[other]->pc);
-                    else fputs("}\n}\n", out);
+                    fputs("}\n}\n", out); // skipping it is going to the other side (structure.h)
                 }
             }
         }
