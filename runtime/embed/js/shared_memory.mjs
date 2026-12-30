@@ -26,3 +26,11 @@ export function sharedMemoryUpTo(initial, maximum) {
     }
   }
 }
+
+// Lets go of a copy that a request moved, now and not when the engine next collects its garbage. A
+// shared memory of 1 GB counts as each thread's own heap, so a collection waits until a thread has
+// left hundreds of MB of such copies (4 threads and 1 GB in WebKitGTK 2.52.6: 4.4 GB at the peak, 0.3 GB
+// with this), and a phone ends the page before that.
+export function release(buffer) {
+  buffer.transfer?.(0);
+}
