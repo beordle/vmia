@@ -227,6 +227,21 @@ static int results(RcRecords *r);
 
 enum { RC_READ = 1, RC_READ_HERE = 2 };
 
+// Whether the value is made in a block no known path reaches. Where paths meet, what comes from
+// there is left out: it is other code's value, which the code that does get there never sees.
+static int from_unreached(const RcStack *st, size_t fi, const RcSsa *s, RcValue v) {
+    uint32_t nblocks = s->f->nblocks, nops = s->base[nblocks];
+    if (v == RC_NO_VALUE) return 0;
+    if (v >= nops) return s->defs[v - nops].kind != RC_DEF_ENTRY && unreached(st, fi, s->defs[v - nops].block);
+    uint32_t lo = 0, hi = nblocks;
+    while (hi - lo > 1) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->base[mid] <= v) lo = mid;
+        else hi = mid;
+    }
+    return unreached(st, fi, lo);
+}
+
 // Whether something looks at what the GET `k` of the block reads: any use of it but being put away in
 // the function's own frame (a register saved there, or pushed only to keep the stack aligned).
 static int looked_at(const RcStack *st, size_t fi, uint32_t block, uint32_t k) {
@@ -361,7 +376,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 for (uint32_t a = 0; a < (kept ? 1u : def->kind == RC_DEF_PHI ? def->nargs : 0u); ++a) {
                     int64_t d = 0;
                     RcValue w = kept ? before[k] : s->phi_args[def->args + a], o = w == RC_NO_VALUE ? w : origin(s, w, &d), y;
-                    if (w == RC_NO_VALUE) continue;
+                    if (w == RC_NO_VALUE || (!kept && from_unreached(st, i, s, w))) continue;
                     y = d || o == RC_NO_VALUE ? w : o >= nops ? is[o - nops] : o;
                     if (y == RC_NO_VALUE || y == self) continue;
                     if (x == RC_NO_VALUE) x = y;
@@ -392,7 +407,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 int64_t d = 0;
                 RcValue o = origin(s, s->phi_args[def->args + a], &d);
                 // A loop's counter comes together with itself plus a step: that is no record.
-                if (o != RC_NO_VALUE && !d) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
+                if (o != RC_NO_VALUE && !d && !from_unreached(st, i, s, s->phi_args[def->args + a])) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
             }
         }
         for (size_t k = 0; k < s->ndefs; ++k) r->read[r->first[i] + nops + k] = read[k];
