@@ -15,6 +15,7 @@
 //   rc_guest run DIR COMPARE ELF [ARG...]    run with the compiled functions DIR/functions.txt
 //                                            names; compare the first COMPARE runs that start at
 //                                            each block
+//   rc_guest run-nocalls DIR COMPARE ELF…    the same, every call of the guest's through this runner
 //   rc_guest interp ELF [ARG...]             run interpreted
 //
 // The guest's memory is the host's at the same addresses and its system calls are the host's, but
@@ -60,6 +61,10 @@ static IrMemory memory;
 static uint64_t text0, text1, data0, data1, brk_top = HEAP, map_top = MAPS;
 static Block **blocks;     // by address in the text
 static uint8_t *called;    // addresses a call went to
+static uint32_t *entry_of; // by address: 1 + the emitted function entered there
+static uint32_t run_compare; // each block's first runs that are compared
+static int direct_calls;   // emitted code calls emitted code (emitted.h, resolve)
+static uint64_t n_direct;
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
 static uint32_t *compared; // by address: comparisons that started there
 static const char *emit_path;
@@ -181,9 +186,9 @@ static void guest_exit(int status) {
     if (emit_path) emit_functions(emit_path);
     if (emitted)
         fprintf(stderr,
-                "rc_guest: %zu functions; %" PRIu64 " runs of compiled code, %" PRIu64 " blocks interpreted; %" PRIu64
-                " runs compared (%" PRIu64 " left by a failed access), %" PRIu64 " differ\n",
-                emitted_count, n_compiled, n_interpreted, n_compared, n_faulted, n_differ);
+                "rc_guest: %zu functions; %" PRIu64 " runs of compiled code and %" PRIu64 " direct calls, %" PRIu64
+                " blocks interpreted; %" PRIu64 " runs compared (%" PRIu64 " left by a failed access), %" PRIu64 " differ\n",
+                emitted_count, n_compiled, n_direct, n_interpreted, n_compared, n_faulted, n_differ);
     for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
         uint64_t best = 0;
         for (uint64_t pc = text0; pc < text1; ++pc)
@@ -257,22 +262,58 @@ static int in_function(const RcEmitted *f, uint64_t pc) {
     return lo < f->nblocks && f->blocks[lo] == pc;
 }
 
-// Interprets from the state's pc until the guest leaves the function as its compiled code would.
-static void interpret_run(const RcEmitted *f, IrExit *exit) {
+enum {
+    CALL_DEPTH = 64, // direct calls open at once: bounds the host's stack
+    TRIAL_CALLS = 4, // direct calls a compared run makes: bounds how far a comparison goes
+};
+
+// emitted.h, resolve: the code a direct call to `target` runs, or NULL for the call to leave. A
+// compared run (its budget is not UINT32_MAX) makes TRIAL_CALLS of them; the guest's own run makes
+// one once the callee's entry and the block the call returns to have had their comparisons, so
+// that going through calls takes no comparison away.
+static RcCode resolve(RcEnv *env, uint64_t target, uint64_t ret) {
+    if (!direct_calls || target < text0 || target >= text1 || env->depth >= CALL_DEPTH) return NULL;
+    uint32_t fi = entry_of[target - text0];
+    if (!fi || disabled[fi - 1]) return NULL;
+    if (env->budget != UINT32_MAX) {
+        if (!env->budget) return NULL;
+        env->budget--;
+    } else {
+        if (compared[target - text0] < run_compare) return NULL;
+        if (ret >= text0 && ret < text1 && compared[ret - text0] < run_compare) return NULL;
+        n_direct++;
+    }
+    return emitted[fi - 1]->code;
+}
+
+// Interprets from the state's pc until the guest leaves the function as its compiled code would:
+// direct calls included, asked of resolve as the compiled code asks (env: the interpreter's own
+// depth and budget).
+static void interpret_run(const RcEmitted *f, RcEnv *env, IrExit *exit) {
     for (;;) {
         Block *k = block_at(cpu.rip);
         if (ir_interp_exec(&interp, &k->code, &cpu, &memory, exit)) die("the interpreter failed", cpu.rip);
-        if (exit->kind != IR_EXIT_JUMP || !in_function(f, exit->pc)) return;
+        if (exit->kind != IR_EXIT_JUMP) return;
+        if (in_function(f, exit->pc)) continue;
+        if (exit->hint != IR_HINT_CALL || k->b.term.kind != IR_TERM_JUMP) return;
+        uint64_t ret = rc_block_end(&k->b);
+        if (!resolve(env, exit->pc, ret)) return;
+        env->depth++;
+        interpret_run(emitted[entry_of[exit->pc - text0] - 1], env, exit);
+        env->depth--;
+        if (exit->kind != IR_EXIT_JUMP || exit->pc != ret || !in_function(f, ret)) return;
     }
 }
 
 #define WINDOW (UINT64_C(1) << 40)
 
-static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit) {
+static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_t budget) {
+    memset(env, 0, sizeof *env);
     env->state = (unsigned char *)&cpu;
     env->guest = &x86_ir_guest;
-    env->delta = 0;
     env->limit = limit;
+    env->resolve = resolve;
+    env->budget = budget;
     f->code(env, cpu.rip);
     n_compiled++;
 }
@@ -294,13 +335,14 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     RcEnv env;
     copy_in(t->before, t->r, t->n);
     cpu = *t->cpu0;
-    run_compiled(f, &env, limit);
+    run_compiled(f, &env, limit, TRIAL_CALLS);
     cpu1 = cpu;
     copy_out(t->after, t->r, t->n);
     copy_in(t->before, t->r, t->n);
     cpu = *t->cpu0;
     memory.limit = limit;
-    interpret_run(f, exit);
+    RcEnv mirror = {.budget = TRIAL_CALLS};
+    interpret_run(f, &mirror, exit);
     memory.limit = WINDOW;
     const char *what = NULL;
     size_t where = 0;
@@ -375,7 +417,7 @@ static void run(uint32_t compare_runs) {
                 if (compare(f, &exit)) disabled[fi - 1] = 1;
             } else {
                 RcEnv env;
-                run_compiled(f, &env, WINDOW);
+                run_compiled(f, &env, WINDOW, UINT32_MAX);
                 exit = env.exit;
             }
         } else {
@@ -598,17 +640,18 @@ int main(int argc, char **argv) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
-    } else if (argc >= 5 && !strcmp(argv[1], "run")) {
+    } else if (argc >= 5 && (!strcmp(argv[1], "run") || !strcmp(argv[1], "run-nocalls"))) {
         compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
+        direct_calls = !argv[1][3];
         first = 4;
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2 DIR ELF [ARG...] | run DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);
-    if (!strcmp(argv[1], "run")) {
+    if (!strncmp(argv[1], "run", 3)) {
         size_t cap = 0;
         char path[4096], line[128];
         snprintf(path, sizeof path, "%s/functions.txt", argv[2]);
@@ -634,14 +677,18 @@ int main(int argc, char **argv) {
         fclose(list);
         owner = calloc((size_t)(text1 - text0), sizeof *owner);
         disabled = calloc(emitted_count + 1, 1);
-        if (!owner || !disabled) die("out of memory", 0);
-        for (size_t i = 0; i < emitted_count; ++i)
+        entry_of = calloc((size_t)(text1 - text0), sizeof *entry_of);
+        if (!owner || !disabled || !entry_of) die("out of memory", 0);
+        for (size_t i = 0; i < emitted_count; ++i) {
+            entry_of[emitted[i]->entry - text0] = (uint32_t)i + 1;
             for (uint32_t k = 0; k < emitted[i]->nblocks; ++k) {
                 uint64_t pc = emitted[i]->blocks[k];
                 // A block of several functions runs in the one it is the entry of, else in the first.
                 if (pc == emitted[i]->entry || !owner[pc - text0]) owner[pc - text0] = (uint32_t)i + 1;
             }
+        }
     }
+    run_compare = compare_runs;
     run(compare_runs);
     return 0;
 }

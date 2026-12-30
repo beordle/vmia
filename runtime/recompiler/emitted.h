@@ -18,15 +18,27 @@
 
 // Where emitted code runs: the guest's state (its front end's structure, IrGuest) and its memory,
 // one linear window: guest address a, below `limit`, is the host byte at a + delta.
-typedef struct RcEnv {
+//
+// A direct call of the guest's: emitted code asks `resolve` for the code of the function entered at
+// `target` (the guest goes on at `ret` when it returns) and calls it, the state whole in `state`
+// as when it leaves; with no answer (or no resolve) it leaves with the call as before. When the
+// callee has left, the caller goes on only if it left with a jump to `ret`: whatever else it did
+// (a system call, a fault, a jump elsewhere) is the caller's way of leaving too. Nothing is assumed
+// of the callee. `depth` is how many such calls are open, for whoever answers to bound the host's
+// stack; `budget` and `ctx` are that one's own.
+typedef struct RcEnv RcEnv;
+typedef void (*RcCode)(RcEnv *env, uint64_t pc);
+
+struct RcEnv {
     unsigned char *state;
     const IrGuest *guest;
     uintptr_t delta;
     uint64_t limit;
     IrExit exit;
-} RcEnv;
-
-typedef void (*RcCode)(RcEnv *env, uint64_t pc);
+    RcCode (*resolve)(RcEnv *env, uint64_t target, uint64_t ret);
+    uint32_t depth, budget;
+    void *ctx;
+};
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks
 // (sorted): the code may be entered at any of them.

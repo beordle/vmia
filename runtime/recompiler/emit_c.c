@@ -443,6 +443,24 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
     fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }", pc);
 }
 
+// The block ends with a direct call to `target`, which is not a block of the function (emitted.h):
+// the callee's code runs from the whole state, and the function goes on at `ret` when the callee
+// left for there.
+static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
+    fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
+                    ")) : 0;\n", out_(c), target, ret);
+    fprintf(c->out, "      if (!callee) { env->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
+            (unsigned)IR_HINT_CALL, target);
+    fprintf(c->out, "      env->depth++; callee(env, UINT64_C(0x%" PRIx64 ")); env->depth--;\n", target);
+    if (!rc_func_block(c->f, ret)) {
+        fputs("      return; }", c->out);
+        return;
+    }
+    fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) return;\n", ret);
+    fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); %s%sgoto L_%" PRIx64 "; }", c->slots ? "RC_IN(); " : "",
+            c->plan ? "fl = 0; " : "", ret);
+}
+
 // p = the host bytes of the access of operation k, or the function leaves with its fault: of the
 // alignment, a write's when `write`; of the window, when `write_outside` (a read-modify-write reads
 // first, and a fault of the read is a read's, as the interpreter has them).
@@ -651,7 +669,8 @@ static void terminator(const Ctx *c) {
                 (unsigned)t->trap, t->pc, t->info);
         break;
     default:
-        go(c, t->pc, t->hint);
+        if (t->hint == IR_HINT_CALL && !rc_func_block(c->f, t->pc)) call_direct(c, t->pc, rc_block_end(c->b));
+        else go(c, t->pc, t->hint);
         break;
     }
     fputs("\n", out);

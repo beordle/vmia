@@ -75,7 +75,7 @@ for level in 0 1 2; do
     for pid in $pids; do wait "$pid"; done
     "$out/rc_guest" run "$dir" "${COMPARE:-100}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
     cmp "$out/native.out" "$out/compiled.out"
-    grep -q ' 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
+    grep -q ' and [1-9][0-9]* direct calls, 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
         "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
     sed -n "s/^rc_guest: /recompiler: level $level: /p" "$out/emit.$level.log" "$out/run.$level.log"
