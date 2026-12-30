@@ -1,6 +1,7 @@
 #include "recompiler/tidy.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -225,6 +226,141 @@ static int unread(Line *lines, size_t n) {
     return 0;
 }
 
+// ---- A variable given its one value where it is declared ------------------------------------------
+//
+// A register's variable that one statement of the text gives a value, before every other place that
+// names it and with all of them inside the braces that statement is in, is declared there:
+// `uint64_t r_rax_3 = ...;`. Nothing of what the text does changes.
+
+typedef struct Late {
+    const char *at;
+    size_t n;
+    size_t first, last, given, count; // lines: the first and last that name it, the one that gives it a value; and how many do
+    size_t gives;                     // statements that give it a value
+    size_t declared;                  // the line of its declaration
+    const char *type;                 // "uint64_t " or "struct sN *"
+    size_t type_n;
+} Late;
+
+static int by_late(const void *a, const void *b) {
+    const Late *x = a, *y = b;
+    int c = memcmp(x->at, y->at, x->n < y->n ? x->n : y->n);
+    return c ? c : (x->n > y->n) - (x->n < y->n);
+}
+
+static const char *text_of(const Line *l) { return l->own ? l->own : l->at; }
+static size_t indent_of(const Line *l) {
+    size_t k = 0;
+    while (k < l->n && text_of(l)[k] == ' ') k++;
+    return k;
+}
+// A line that is no statement of its own depth: a label, a case, nothing, or the preprocessor's.
+static int label_line(const Line *l) {
+    const char *p = text_of(l) + indent_of(l);
+    size_t n = l->n - indent_of(l);
+    if (!n || *p == '#') return 1;
+    if ((n > 5 && !memcmp(p, "case ", 5)) || (n >= 8 && !memcmp(p, "default:", 8))) return 2;
+    return n > 4 && p[0] == 'L' && p[1] == '_' && p[n - 1] == ';' && p[n - 2] == ':';
+}
+
+static int late(Line *lines, size_t n) {
+    size_t count = 0;
+    Late *names = NULL;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < n; ++i) {
+            Line l = lines[i];
+            l.at = text_of(&lines[i]);
+            const char *p = lines[i].gone ? NULL : declares(&l), *end = l.at + l.n, *type = l.at + 4;
+            for (; p && p < end; ++p) {
+                size_t w = !word(p[-1]) ? tracked(p, end) : 0;
+                if (!w) continue;
+                if (pass) {
+                    size_t tn = !memcmp(type, "uint64_t ", 9) ? 9 : (size_t)(declares(&l) - type);
+                    names[count] = (Late){.at = p, .n = w, .first = SIZE_MAX, .declared = i, .type = type, .type_n = tn};
+                }
+                count++, p += w - 1;
+            }
+        }
+        if (pass) break;
+        names = malloc((count ? count : 1) * sizeof *names);
+        if (!names) return -1;
+        count = 0;
+    }
+    qsort(names, count, sizeof *names, by_late);
+    for (size_t i = 0; i < n; ++i) {
+        Line l = lines[i];
+        l.at = text_of(&lines[i]);
+        if (l.gone || declares(&l)) continue;
+        const char *end = l.at + l.n, *start = l.at + indent_of(&lines[i]);
+        for (const char *p = l.at; p < end; ++p) {
+            size_t w = (p == l.at || !word(p[-1])) ? tracked(p, end) : 0;
+            if (!w) continue;
+            Late key = {.at = p, .n = w}, *x = bsearch(&key, names, count, sizeof *names, by_late);
+            if (x) {
+                if (x->first == SIZE_MAX) x->first = i;
+                if (x->last != i || !x->count) x->count++;
+                x->last = i;
+                if (p == start && end - (p + w) > 3 && !memcmp(p + w, " = ", 3)) x->gives++, x->given = i;
+                else if (x->gives && x->given == i) x->gives = 2; // it reads itself
+            }
+            p += w - 1;
+        }
+    }
+    for (size_t k = 0; k < count; ++k) {
+        Late *x = &names[k];
+        if (x->gives != 1 || x->first != x->given) continue;
+        size_t depth = indent_of(&lines[x->given]), end = x->given + 1, before = x->given;
+        for (; end < n; ++end)
+            if (!lines[end].gone && !label_line(&lines[end]) && indent_of(&lines[end]) < depth) break;
+        if (x->last >= end) continue;
+        while (before > 0 && (lines[before - 1].gone || !lines[before - 1].n)) before--;
+        if (before > 0 && label_line(&lines[before - 1]) == 2) continue; // a declaration is no statement a case can label
+        Line *l = &lines[x->given];
+        char *text = malloc(l->n + x->type_n + 1);
+        if (!text) return free(names), -1;
+        memcpy(text, text_of(l), depth);
+        memcpy(text + depth, x->type, x->type_n);
+        memcpy(text + depth + x->type_n, text_of(l) + depth, l->n - depth);
+        free(l->own);
+        l->own = text, l->n += x->type_n;
+        x->gives = 0; // declared there
+    }
+    // The declarations at the head, without those.
+    char **old = calloc(n ? n : 1, sizeof *old);
+    if (!old) return free(names), -1;
+    for (size_t i = 0; i < n; ++i) {
+        Line l = lines[i];
+        l.at = text_of(&lines[i]);
+        const char *first = lines[i].gone ? NULL : declares(&l), *end = l.at + l.n;
+        if (!first) continue;
+        char *text = malloc(l.n + 1);
+        if (!text) {
+            for (size_t k = 0; k < n; ++k) free(old[k]);
+            return free(names), free(old), -1;
+        }
+        size_t at = (size_t)(first - l.at), kept = 0;
+        memcpy(text, l.at, at);
+        for (const char *p = first; p < end; ++p) {
+            size_t w = !word(p[-1]) ? tracked(p, end) : 0;
+            if (!w) continue;
+            Late key = {.at = p, .n = w}, *x = bsearch(&key, names, count, sizeof *names, by_late);
+            if (!x || x->gives || x->first == SIZE_MAX || x->first != x->given || x->declared != i) {
+                if (kept++) text[at++] = ',', text[at++] = ' ';
+                memcpy(text + at, p, w), at += w;
+            }
+            p += w - 1;
+        }
+        text[at++] = ';';
+        old[i] = lines[i].own; // the names are words of it: freed when they are done with
+        lines[i].own = NULL;
+        if (!kept) lines[i].gone = 1, free(text);
+        else lines[i].own = text, lines[i].n = at;
+    }
+    for (size_t i = 0; i < n; ++i) free(old[i]);
+    free(names), free(old);
+    return 0;
+}
+
 int rc_tidy(const char *text, FILE *out) {
     size_t n = 0, cap = 0;
     Line *lines = NULL;
@@ -264,7 +400,10 @@ int rc_tidy(const char *text, FILE *out) {
             if (!used) l->gone = 1, more = 1;
         }
     }
-    if (unread(lines, n)) return free(lines), -1;
+    if (unread(lines, n) || late(lines, n)) {
+        for (size_t i = 0; i < n; ++i) free(lines[i].own);
+        return free(lines), -1;
+    }
     for (size_t i = 0; i < n; ++i)
         if (!lines[i].gone) fprintf(out, "%.*s\n", (int)lines[i].n, lines[i].own ? lines[i].own : lines[i].at);
     for (size_t i = 0; i < n; ++i) free(lines[i].own);

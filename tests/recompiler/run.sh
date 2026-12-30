@@ -167,6 +167,9 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # Nothing is given a value nobody reads (tidy.c).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 variables given a value nobody reads$' ||
                 { echo "recompiler: the reading form gives a variable a value nobody reads" >&2; exit 1; }
+            # A variable given its one value is declared there.
+            grep -q '^ *uint64_t r_[a-z0-9_]* = ' "$dir/reading.c" ||
+                { echo "recompiler: the reading form declares no variable where it is given its value" >&2; exit 1; }
             # The structure (recompiler/structure.h): the blocks are written from the entry down the
             # dominators, so few jumps are left to write; the interpreter's jump by address is a
             # switch of the addresses the run saw; a short block that returns is written again
