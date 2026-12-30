@@ -45400,3 +45400,216 @@ vertex W96VOut vs_w120_base_v_i(const device W96Vert *verts [[buffer(0)]],
     o.color = float4(obj.color.r * bvF, obj.color.g * biF, obj.color.b, 1.0f);
     return o;
 }
+
+// ============================================================================
+// Wave 121: P4 #2 — Framebuffer Fetch Programmable Blend, Single-Pass Deferred & HDR/Int/Packed RTs (+6 tests)
+// ============================================================================
+
+// 01: Framebuffer fetch programmable overlay/screen blend in same render pass
+fragment float4 fs_w121_fb_fetch_blend(W96VOut in [[stage_in]],
+                                       constant W96MVP &u [[buffer(0)]],
+                                       float4 dst [[color(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float3 src = u.color.rgb * (0.28f + 0.72f * ndl);
+    // Screen blend: 1 - (1 - dst)*(1 - src)
+    float3 blended = 1.0f - (1.0f - dst.rgb) * (1.0f - src);
+    return float4(saturate(mix(dst.rgb, blended, 0.75f)), 1.0f);
+}
+
+// 02: Single-pass tile-style deferred: write albedo+normal to color(0)/color(1), then fetch both in same RP
+struct W121TileG {
+    float4 alb [[color(0)]];
+    float4 nrm [[color(1)]];
+};
+
+fragment W121TileG fs_w121_tile_gbuf(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    W121TileG g;
+    g.alb = float4(u.color.rgb, 1.0f);
+    g.nrm = float4(normalize(in.world_nrm) * 0.5f + 0.5f, 1.0f);
+    return g;
+}
+
+fragment float4 fs_w121_tile_light(FSIn in [[stage_in]],
+                                   float4 alb [[color(0)]],
+                                   float4 nrm [[color(1)]]) {
+    if (alb.a < 0.5f) return float4(0.05f, 0.07f, 0.12f, 1.0f);
+    float3 n = normalize(nrm.xyz * 2.0f - 1.0f);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.75f, 0.58f))), 0.0f);
+    return float4(saturate(alb.rgb * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 03: Over-bright HDR writer into RGBA32Float & RG11B10Float MRTs
+struct W121Hdr2 {
+    float4 h0 [[color(0)]];
+    float4 h1 [[color(1)]];
+};
+
+fragment W121Hdr2 fs_w121_hdr_write(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float3 hdr = u.color.rgb * (0.4f + 2.8f * ndl);
+    W121Hdr2 o;
+    o.h0 = float4(hdr, 1.0f);
+    o.h1 = float4(hdr * float3(0.7f, 1.1f, 1.3f), 1.0f);
+    return o;
+}
+
+fragment float4 fs_w121_hdr_reinhard(FSIn in [[stage_in]],
+                                     texture2d<float> t32 [[texture(0)]],
+                                     texture2d<float> t11 [[texture(1)]],
+                                     sampler smp [[sampler(0)]]) {
+    float3 c = (in.uv.x < 0.5f) ? t32.sample(smp, in.uv).rgb : t11.sample(smp, in.uv).rgb;
+    float3 mapped = c / (1.0f + c);
+    return float4(saturate(mapped), 1.0f);
+}
+
+// 04: Integer RT RGBA16Uint Object-ID picking + visualization
+fragment uint4 fs_w121_obj_id(W96VOut in [[stage_in]], constant uint &objId [[buffer(0)]]) {
+    float3 n = abs(normalize(in.world_nrm));
+    uint face = (n.x > n.y && n.x > n.z) ? 1u : ((n.y > n.z) ? 2u : 3u);
+    return uint4(objId, face, 0u, 1u);
+}
+
+fragment float4 fs_w121_vis_obj_id(FSIn in [[stage_in]],
+                                   texture2d<uint> idTex [[texture(0)]]) {
+    uint4 id = idTex.read(uint2(in.pos.xy));
+    if (id.x == 0u) return float4(0.05f, 0.07f, 0.12f, 1.0f);
+    float3 cols[3] = { float3(0.95f, 0.30f, 0.22f), float3(0.24f, 0.88f, 0.42f), float3(0.26f, 0.56f, 0.96f) };
+    float shade = 0.55f + 0.15f * float(id.y);
+    return float4(saturate(cols[(id.x - 1u) % 3u] * shade), 1.0f);
+}
+
+// 06: RG16Float depth moments (z, z^2) writer & visualizer
+fragment float4 fs_w121_moments(W96VOut in [[stage_in]]) {
+    float z = saturate(in.pos.z);
+    return float4(z, z * z, 0.0f, 1.0f);
+}
+
+fragment float4 fs_w121_vis_moments(FSIn in [[stage_in]],
+                                    texture2d<float> mom [[texture(0)]],
+                                    sampler smp [[sampler(0)]]) {
+    float2 m = mom.sample(smp, in.uv).xy;
+    float dVis = saturate((1.0f - m.x) * 1.5f);
+    float d2Vis = saturate((1.0f - m.y) * 1.5f);
+    return float4(saturate(float3(dVis, d2Vis * 0.85f, 0.15f + 0.75f * dVis)), 1.0f);
+}
+
+// ============================================================================
+// Wave 122: P4 #3 — CSM, Point-Light DepthCube, Occlusion Query, ClipDist, FragDepth & Dual-Source Blend (+6 tests)
+// ============================================================================
+
+// 01: 3-Cascade Shadow Map (depth2d_array::sample_compare)
+struct W122CsmUniforms {
+    float4x4 mvp;
+    float4x4 lightVP[3];
+    float4   color;
+};
+
+vertex W116LayerOut vs_w122_csm_depth(const device W96Vert *verts [[buffer(0)]],
+                                      constant W116QuadUniforms &u [[buffer(1)]],
+                                      uint vid [[vertex_id]],
+                                      uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    W116LayerOut o;
+    o.pos = u.mvp[iid % 3u] * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = float4(1.0f);
+    o.layer = iid % 3u;
+    return o;
+}
+
+fragment float4 fs_w122_csm_recv(W96VOut in [[stage_in]],
+                                 constant W122CsmUniforms &u [[buffer(0)]],
+                                 depth2d_array<float> csm [[texture(0)]],
+                                 sampler scmp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.85f, 0.45f))), 0.0f);
+    uint casc = (in.world_pos.x < -0.5f) ? 0u : ((in.world_pos.x < 0.5f) ? 1u : 2u);
+    float4 lc = u.lightVP[casc] * float4(in.world_pos, 1.0f);
+    float3 lp = lc.xyz / max(lc.w, 1e-5f);
+    float2 suv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
+    float vis = 1.0f;
+    if (suv.x > 0.02f && suv.x < 0.98f && suv.y > 0.02f && suv.y < 0.98f && lp.z > 0.0f && lp.z < 1.0f) {
+        vis = csm.sample_compare(scmp, suv, casc, lp.z - 0.008f);
+    }
+    return float4(saturate(u.color.rgb * (0.24f + 0.76f * ndl * (0.25f + 0.75f * vis))), 1.0f);
+}
+
+// 02: Point-light CubeMap shadow receiver (depthcube::sample_compare)
+fragment float4 fs_w122_cube_shadow_recv(W96VOut in [[stage_in]],
+                                         constant W96MVP &u [[buffer(0)]],
+                                         depthcube<float> dcb [[texture(0)]],
+                                         sampler scmp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 lpos = float3(0.0f, 1.2f, 0.0f);
+    float3 toFrag = in.world_pos - lpos;
+    float dist = length(toFrag);
+    float ndl = max(dot(n, normalize(-toFrag)), 0.0f);
+    float refz = saturate((dist - 0.2f) / 6.0f);
+    float vis = dcb.sample_compare(scmp, toFrag, refz);
+    return float4(saturate(u.color.rgb * (0.22f + 0.78f * ndl * (0.30f + 0.70f * vis))), 1.0f);
+}
+
+// 04: Vertex [[clip_distance]] (4 user clip planes)
+struct W122ClipOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+    float  clip [[clip_distance]] [4];
+};
+
+struct W122ClipIn {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+};
+
+vertex W122ClipOut vs_w122_clip4(const device W96Vert *verts [[buffer(0)]],
+                                 constant W96MVP &u [[buffer(1)]],
+                                 uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    float3 wp = (u.model * float4(v.pos, 1.0f)).xyz;
+    W122ClipOut o;
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = u.color;
+    o.clip[0] = wp.y + 0.65f;  // cut bottom
+    o.clip[1] = 0.65f - wp.y;  // cut top
+    o.clip[2] = wp.x + 0.95f;  // cut left
+    o.clip[3] = 0.95f - wp.x;  // cut right
+    return o;
+}
+
+fragment float4 fs_w122_clip4(W122ClipIn in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+// 05: Fragment [[depth(any)]] raymarched 3D sphere intersecting a rasterized 3D cube
+struct W122DepthOut {
+    float4 col [[color(0)]];
+    float  dep [[depth(any)]];
+};
+
+fragment W122DepthOut fs_w122_impostor_depth(FSIn in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
+    float r2 = dot(ndc, ndc);
+    if (r2 > 0.36f) discard_fragment();
+    float zSphere = sqrt(0.36f - r2);
+    float3 n = normalize(float3(ndc.x, ndc.y, zSphere));
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    W122DepthOut o;
+    o.col = float4(saturate(float3(0.22f, 0.86f, 0.56f) * (0.25f + 0.75f * ndl)), 1.0f);
+    // Write custom depth in [0.76, 0.84] so it intersects the 3D cube cleanly!
+    o.dep = 0.84f - zSphere * 0.14f;
+    return o;
+}
+
+// 06: BlendAlpha / OneMinusBlendAlpha + SourceAlphaSaturated colored glass over 3D cube
+fragment float4 fs_w122_glass_blend(W96VOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    return float4(saturate(float3(0.20f, 0.78f, 0.95f) * (0.28f + 0.72f * ndl)), 0.65f);
+}
