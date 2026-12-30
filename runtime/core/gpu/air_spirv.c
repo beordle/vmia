@@ -9493,6 +9493,68 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, dptr); spv_push(&body, store_v);
                         }
                         }
+                    } else if (dv && dv->res_slot >= 0 && dv->res_slot < 16 && id_var_ssbo_slots[dv->res_slot] &&
+                               sv && sv->kind == SPV_VAL_PTR && lv && lv->has_const_u32) {
+                        uint32_t dst_base = spv_ptr_word_id(&ctx, stage, dv, cur_bb_tag);
+                        uint32_t src_base = (sv->res_slot >= 0)
+                                                ? spv_ptr_word_id(&ctx, stage, sv, cur_bb_tag)
+                                                : (sv->ptr_word_id ? sv->ptr_word_id : id_c_u32_zero);
+                        uint32_t nwords = (lv->const_u32 + 3u) >> 2;
+                        if (nwords > 256u) nwords = 256u;
+                        int dst_au = (atomic_ssbo_mask & (1u << (uint32_t)dv->res_slot)) != 0u;
+                        for (uint32_t wi = 0; wi < nwords; ++wi) {
+                            uint32_t cwi = spv_emit_u32_const(&ctx, wi);
+                            uint32_t si = src_base;
+                            uint32_t di = dst_base;
+                            if (wi > 0u) {
+                                si = next_id++;
+                                spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, si); spv_push(&body, src_base); spv_push(&body, cwi);
+                                di = next_id++;
+                                spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, di); spv_push(&body, dst_base); spv_push(&body, cwi);
+                            }
+                            uint32_t loaded_f = id_c_zero;
+                            if (sv->res_slot >= 0 && sv->res_slot < 16 && id_var_ssbo_slots[sv->res_slot]) {
+                                int src_au = (atomic_ssbo_mask & (1u << (uint32_t)sv->res_slot)) != 0u;
+                                uint32_t sptr = next_id++, lv0 = next_id++;
+                                spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                                spv_push(&body, src_au ? id_ptr_ussbo_u32 : id_ptr_ssbo_f32); spv_push(&body, sptr);
+                                spv_push(&body, id_var_ssbo_slots[sv->res_slot]); spv_push(&body, id_c_u32_zero); spv_push(&body, si);
+                                spv_op(&body, SPV_OP_LOAD, 4);
+                                spv_push(&body, src_au ? id_u32 : id_f32); spv_push(&body, lv0); spv_push(&body, sptr);
+                                if (src_au) {
+                                    loaded_f = next_id++;
+                                    spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_f32); spv_push(&body, loaded_f); spv_push(&body, lv0);
+                                } else {
+                                    loaded_f = lv0;
+                                }
+                            } else if (sv->res_slot == -4 && sv->const_u32 < local_arr_cnt && local_arr_var[sv->const_u32] &&
+                                       local_arr_ekind[sv->const_u32] == SPV_VAL_F32) {
+                                uint32_t sptr = next_id++;
+                                loaded_f = next_id++;
+                                spv_op(&body, SPV_OP_ACCESS_CHAIN, 5);
+                                spv_push(&body, id_ptr_fn_f32); spv_push(&body, sptr);
+                                spv_push(&body, local_arr_var[sv->const_u32]); spv_push(&body, si);
+                                spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_f32); spv_push(&body, loaded_f); spv_push(&body, sptr);
+                            } else if (sv->res_slot == -6 && sv->const_u32 < const_arr_cnt && const_arr_var[sv->const_u32] &&
+                                       const_arr_ekind[sv->const_u32] == SPV_VAL_F32) {
+                                uint32_t sptr = next_id++;
+                                loaded_f = next_id++;
+                                spv_op(&body, SPV_OP_ACCESS_CHAIN, 5);
+                                spv_push(&body, id_ptr_fn_f32); spv_push(&body, sptr);
+                                spv_push(&body, const_arr_var[sv->const_u32]); spv_push(&body, si);
+                                spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_f32); spv_push(&body, loaded_f); spv_push(&body, sptr);
+                            }
+                            uint32_t store_v = loaded_f;
+                            if (dst_au) {
+                                store_v = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_u32); spv_push(&body, store_v); spv_push(&body, loaded_f);
+                            }
+                            uint32_t dptr = next_id++;
+                            spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                            spv_push(&body, dst_au ? id_ptr_ussbo_u32 : id_ptr_ssbo_f32); spv_push(&body, dptr);
+                            spv_push(&body, id_var_ssbo_slots[dv->res_slot]); spv_push(&body, id_c_u32_zero); spv_push(&body, di);
+                            spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, dptr); spv_push(&body, store_v);
+                        }
                     }
                     out->lowered_intrinsics++;
                     out->translated_insts++;

@@ -3780,6 +3780,7 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         t->sample_count = sc;
         t->mip_levels = (sc == 1u && d->mipmap_level_count > 1u && d->mipmap_level_count <= 16u) ? d->mipmap_level_count : 1u;
         uint32_t max_dim = t->width > t->height ? t->width : t->height;
+        if (d->texture_type == 7u && t->depth > max_dim) max_dim = t->depth;
         uint32_t max_mips = 1u;
         while ((max_dim >> max_mips) > 0u) max_mips++;
         if (t->mip_levels > max_mips) t->mip_levels = max_mips;
@@ -5901,7 +5902,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         VkGpuTexture *t = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].texture, VMIA_GPU_OBJ_TEXTURE);
                         if (!t || !t->view) continue;
                         uint32_t lv = rp.colors[ci].level;
-                        uint32_t t_lays = t->array_layers ? t->array_layers : 1u;
+                        uint32_t t_lays = (t->texture_type == 7u)
+                                              ? ((t->depth >> lv) ? (t->depth >> lv) : 1u)
+                                              : (t->array_layers ? t->array_layers : 1u);
                         uint32_t sl = ((t->texture_type == 7u) ? rp.colors[ci].depth_plane : rp.colors[ci].slice) + active_layer;
                         if (sl >= t_lays) sl = t_lays - 1u;
                         uint32_t tw = t->width >> lv; if (!tw) tw = 1u;
@@ -7889,10 +7892,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         VkMemoryBarrier mb = {
                             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                             .srcAccessMask = 0x00000040u, // VK_ACCESS_SHADER_WRITE_BIT
-                            .dstAccessMask = 0x00000020u | 0x00000004u | 0x00000002u, // SHADER_READ | VERTEX_ATTR | INDEX
+                            .dstAccessMask = 0x00000020u | 0x00000004u | 0x00000002u | 0x00000001u, // SHADER_READ | VERTEX_ATTR | INDEX | INDIRECT_CMD
                         };
                         c->cmd_barrier(cb, 0x00000800u, // VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                       0x00000004u | 0x00000008u | 0x00000080u | 0x00000800u, // VERTEX_INPUT|VS|FS|COMPUTE
+                                       0x00000002u | 0x00000004u | 0x00000008u | 0x00000080u | 0x00000800u, // DRAW_INDIRECT|VERTEX_INPUT|VS|FS|COMPUTE
                                        0, 1, &mb, 0, NULL, 0, NULL);
                         if (c->cmd_copy_img_to_buf) {
                             for (uint32_t si = 0; si < VMIA_VK_MAX_STORAGE_IMAGES; ++si) {
