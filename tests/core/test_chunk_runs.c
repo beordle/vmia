@@ -1,6 +1,6 @@
 // Runs of free chunks (host/nommu/chunk_runs.h): what is taken is whole chunks nobody else has, and
 // what was put back is one run again, whichever the order.
-#include "host/nommu/chunk_runs.c"
+#include "host/nommu/chunk_runs.c" // NOLINT(bugprone-suspicious-include): its static functions are tested
 
 #include <stdio.h>
 #include <stdlib.h>

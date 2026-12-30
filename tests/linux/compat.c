@@ -310,7 +310,7 @@ static void case_tls_base(void) {
                      "mov %[base], %%r8\n mov $56, %%eax\n syscall\n test %%eax, %%eax\n jnz 1f\n"
                      "mov %%fs, %[child]\n xor %%edi, %%edi\n mov $60, %%eax\n syscall\n"
                      "1: mov $0x1002, %%edi\n mov %[base], %%rsi\n" PRCTL
-                     : "=a"(result), [base] "+m"(base), [after] "+m"(after), [fs] "+m"(selectors[0]),
+                     : "=&a"(result), [base] "+m"(base), [after] "+m"(after), [fs] "+m"(selectors[0]),
                        [gs] "+m"(selectors[1]), [child] "+m"(child_selector), [tid] "+m"(child_tid)
                      : [selector] "r"(selector), [desc] "r"((uint32_t)(uintptr_t)desc),
                        [stack] "r"(child_stack + sizeof child_stack)

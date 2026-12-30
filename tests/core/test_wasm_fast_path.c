@@ -1,7 +1,7 @@
 // The WebAssembly workers' native memset and memcpy (worker/wasm_fast_path.c) take a range for what
 // the memory map says it is, also when the map is a tree (core/mm/gap_tree.h), whose flat array of
 // regions is not kept.
-#include "worker/wasm_fast_path.c"
+#include "worker/wasm_fast_path.c" // NOLINT(bugprone-suspicious-include): its static functions are tested
 
 #include "core/mm/gap_tree.h"
 

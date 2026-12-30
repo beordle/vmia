@@ -76,7 +76,7 @@ static void test_emulate(void) {
     CHECK(!x86_insn_policy_parse("cpuid-set=7:0:ebx:0x20", &policy));
     set_cpu(&policy, &v2, &host);
     CHECK_EQ(emulate(&policy, X86_INSN_CPUID, 7, 0, &state), 0);
-    CHECK_EQ(state.saved_rbx, 0x20);
+    CHECK_EQ(state.saved_rbx, 0x21); // and FSGSBASE, which the engine has whatever the host (cpu_model.c)
 
     if (guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL)) {
         printf("x86-64-v3 tests skipped: the host CPU lacks some of it\n");

@@ -286,6 +286,7 @@ static int check_rest(void) {
     for (int i = 0; i < 2; ++i) pthread_join(workers[i], NULL);
     const int64_t took = kernel_clock_monotonic_ns() - began;
     kernel_sched_destroy(&sched);
+    process->mn_sched = NULL;
     close(env.wake_pipe[0]), close(env.wake_pipe[1]);
     // 100 ms of work, at most one turn in 50 us of it; then 10000 turns, which with rests take 500 ms.
     const int ok = asking.turns <= 2100 && asking.after == 10000 && took < 100 * MS + 400 * MS;
