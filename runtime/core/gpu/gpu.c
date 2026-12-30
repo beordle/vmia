@@ -211,6 +211,60 @@ static uint32_t alloc_handle(KernelGpuContext *ctx, uint32_t kind, uint64_t size
     return 0;
 }
 
+static int gpu_pixel_format_compressed_block(uint32_t fmt, uint32_t *out_bw, uint32_t *out_bh, uint32_t *out_bb) {
+    uint32_t bw = 4u, bh = 4u, bb = 16u;
+    switch (fmt) {
+    case 130u: case 131u: case 140u: case 141u:
+    case 170u: case 172u: case 180u: case 181u: case 182u: case 183u:
+        bb = 8u; break;
+    case 132u: case 133u: case 134u: case 135u:
+    case 142u: case 143u: case 150u: case 151u: case 152u: case 153u:
+    case 174u: case 176u: case 178u: case 179u:
+        bb = 16u; break;
+    case 186u: case 204u: bw = 4u; bh = 4u; break;
+    case 187u: case 205u: bw = 5u; bh = 4u; break;
+    case 188u: case 206u: bw = 5u; bh = 5u; break;
+    case 189u: case 207u: bw = 6u; bh = 5u; break;
+    case 190u: case 208u: bw = 6u; bh = 6u; break;
+    case 192u: case 210u: bw = 8u; bh = 5u; break;
+    case 193u: case 211u: bw = 8u; bh = 6u; break;
+    case 194u: case 212u: bw = 8u; bh = 8u; break;
+    case 195u: case 213u: bw = 10u; bh = 5u; break;
+    case 196u: case 214u: bw = 10u; bh = 6u; break;
+    case 197u: case 215u: bw = 10u; bh = 8u; break;
+    case 198u: case 216u: bw = 10u; bh = 10u; break;
+    case 199u: case 217u: bw = 12u; bh = 10u; break;
+    case 200u: case 218u: bw = 12u; bh = 12u; break;
+    default: return 0;
+    }
+    if (out_bw) *out_bw = bw;
+    if (out_bh) *out_bh = bh;
+    if (out_bb) *out_bb = bb;
+    return 1;
+}
+
+static uint64_t gpu_clamp_compressed_pixels_size(const KernelGpuContext *ctx, const VmiaGpuTexUploadDesc *desc) {
+    uint64_t psize = desc->pixels_size;
+    if (!ctx || !ctx->objects || desc->texture == 0 || desc->texture >= ctx->capacity) return psize;
+    const KernelGpuObject *obj = &ctx->objects[desc->texture];
+    if (obj->kind != VMIA_GPU_OBJ_TEXTURE || !obj->desc_data || obj->desc_size < sizeof(VmiaGpuTextureDesc)) return psize;
+    VmiaGpuTextureDesc td;
+    memcpy(&td, obj->desc_data, sizeof(td));
+    uint32_t bw = 1u, bh = 1u, bb = 0u;
+    if (!gpu_pixel_format_compressed_block(td.pixel_format, &bw, &bh, &bb)) return psize;
+    uint32_t bx = (desc->width + bw - 1u) / bw;
+    uint32_t by = (desc->height + bh - 1u) / bh;
+    uint32_t row_bytes = bx * bb;
+    uint32_t eff_bpr = desc->bytes_per_row ? desc->bytes_per_row : row_bytes;
+    uint32_t ud = desc->depth ? desc->depth : 1u;
+    uint64_t eff_bpi = desc->bytes_per_image ? desc->bytes_per_image : (uint64_t)eff_bpr * by;
+    uint64_t needed = (ud > 1u)
+        ? ((uint64_t)(ud - 1u) * eff_bpi + (uint64_t)(by - 1u) * eff_bpr + row_bytes)
+        : ((uint64_t)(by - 1u) * eff_bpr + row_bytes);
+    if (needed > 0 && psize > needed) return needed;
+    return psize;
+}
+
 static void fill_default_caps(const KernelGpuContext *ctx, VmiaGpuCaps *caps) {
     memset(caps, 0, sizeof(*caps));
     caps->protocol_version = VMIA_GPU_PROTOCOL_VERSION;
@@ -610,6 +664,7 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
             return -1;
         void *tex_obj = kernel_gpu_lookup(ctx, desc.texture, VMIA_GPU_OBJ_TEXTURE);
         if (!tex_obj) return -1;
+        desc.pixels_size = gpu_clamp_compressed_pixels_size(ctx, &desc);
         const void *pixels = resolve->resolve_guest(resolve->ctx, desc.guest_pixels_addr, (size_t)desc.pixels_size);
         if (!pixels) return -1;
         if (ctx->backend && ctx->backend->texture_upload && ctx->backend_ctx)
@@ -642,6 +697,7 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
             return -1;
         void *tex_obj = kernel_gpu_lookup(ctx, desc.texture, VMIA_GPU_OBJ_TEXTURE);
         if (!tex_obj) return -1;
+        desc.pixels_size = gpu_clamp_compressed_pixels_size(ctx, &desc);
         void *out_pixels = resolve->resolve_guest(resolve->ctx, desc.guest_pixels_addr, (size_t)desc.pixels_size);
         if (!out_pixels) return -1;
         if (ctx->backend && ctx->backend->texture_read && ctx->backend_ctx)

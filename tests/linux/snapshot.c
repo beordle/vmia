@@ -423,13 +423,19 @@ static int state(const char *go) {
     if (rest_size < 0 || whole_size != rest_size + 2 || memcmp(whole, first, 2) || strcmp(whole + 2, rest))
         return fail("/etc/hostname after the restore");
     dprintf(1, "hostname continued\n");
-    // A socket does not survive a restore, and the port it held is free.
+    // The listener of the guest's own loopback goes on: its port is still its own, and it takes connections.
     errno = 0;
-    if (read(listener, buffer, 1) >= 0 || errno != ECONNRESET) return fail("read from a restored socket");
+    if (read(listener, buffer, 1) >= 0 || errno != ENOTCONN) return fail("read from the restored listener");
     int second = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (second < 0 || bind(second, (struct sockaddr *)&address, sizeof(address)) || listen(second, 1))
-        return fail("the restored socket's port");
-    dprintf(1, "socket reset, port free\n");
+    errno = 0;
+    if (second < 0 || bind(second, (struct sockaddr *)&address, sizeof(address)) >= 0 || errno != EADDRINUSE)
+        return fail("the restored listener's port");
+    if (connect(second, (struct sockaddr *)&address, sizeof(address))) return fail("connect to the restored listener");
+    int accepted = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    if (accepted < 0 || write(second, "c", 1) != 1 || read(accepted, buffer, 1) != 1 || buffer[0] != 'c')
+        return fail("a connection to the restored listener");
+    if (close(accepted) || close(second)) return fail("close the connection");
+    dprintf(1, "listener kept\n");
     // The shared mapping: its bytes, and the hole, which mincore finds unmapped (ENOMEM).
     unsigned char vector;
     if (shared[0] != 0x40 || shared[page] != 0x41 || shared[3 * page + page - 1] != 0x43)

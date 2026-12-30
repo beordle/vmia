@@ -293,11 +293,24 @@ static uintptr_t vmia_pool_grow(size_t bytes, size_t *got) {
     return (uintptr_t)prev << 16;
 }
 
+/* A mapping here is a copy of the file. /dev/vmia-swap has none (core/fs/swap_dev.h): a copy of what
+ * the program moved out would be the memory it wanted back. */
+static int vmia_fd_has_no_mapping(int fd) {
+    unsigned char st_buf[128];
+    uint32_t mode = 0;
+    uint64_t rdev = 0;
+    if (vmia_syscall(VNR_FSTAT, fd, (int64_t)(uintptr_t)st_buf, 0, 0, 0, 0) != 0) return 0;
+    memcpy(&mode, st_buf + 16 /* offsetof(aarch64 struct stat, st_mode) */, sizeof(mode));
+    memcpy(&rdev, st_buf + 32 /* st_rdev */, sizeof(rdev));
+    return (mode & 0170000u) == 0020000u && rdev == ((10u << 8) | 242u);
+}
+
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
     if (!(flags & MAP_ANONYMOUS) && fd < 0) return -EBADF;
     if (flags & MAP_FIXED) return -ENOMEM;
     if (length > 0x7fff0000u) return -ENOMEM;
+    if (!(flags & MAP_ANONYMOUS) && vmia_fd_has_no_mapping(fd)) return -ENODEV;
     size_t need = (length + 4095u) & ~(size_t)4095u;
     int need_zero = 0;
     vmia_mm_lock();
@@ -368,6 +381,13 @@ static long vmia_sys_munmap(void *addr, size_t length) {
     vmia_pool_free(&g_pages, a, sz);
     vmia_mm_unlock();
     return 0;
+}
+
+/* The end of a detached thread, which has its stack in the mapping that goes: nothing after the unmapping may
+ * use it, and neither call here does. musl's own changes to another stack, which only assembly can. */
+__attribute__((__noreturn__)) void __unmapself(void *base, size_t size) {
+    (void)vmia_sys_munmap(base, size);
+    for (;;) (void)vmia_syscall(VNR_EXIT, 0, 0, 0, 0, 0, 0);
 }
 
 /* ---- 32 -> 64-bit ABI struct adapters ---- */
@@ -619,6 +639,33 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
 long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     return __vmia_musl_syscall(n, a0, a1, a2, a3, a4, a5);
 }
+
+#ifdef __wasm_atomics__
+/* What threads in workers of their own wait and wake each other with, without leaving WebAssembly. The way out is slow and
+ * makes JavaScript objects of the arguments, which WebKit collects late when the memory is large: threads that share a
+ * busy lock left GBs of them. The host still has the rest: a wait with a timeout, one that takes long (the host then
+ * looks whether the program ends or stops), and threads that take turns in one worker, whose waiters only the kernel
+ * knows. Those never wait here: threads wait at the host until a wake here found somebody. From then on the memory knows all
+ * waiters, and a wake that finds none is over too. Not so where other processes may wait: only private futexes are here. */
+static long vmia_futex(long addr, long op, long value, long timeout) {
+    enum { WAIT = 0, WAKE = 1, PRIVATE = 128 };
+    static _Atomic int waiters_are_here;
+    int *word = (int *)(uintptr_t)addr;
+    if ((addr & 3) || (uint64_t)(uint32_t)addr + 4 > (uint64_t)__builtin_wasm_memory_size(0) << 16) return -ENOSYS;
+    if (op == (WAKE | PRIVATE)) {
+        const long woken = __builtin_wasm_memory_atomic_notify(word, value < 0 ? 0 : (unsigned)value);
+        if (woken) waiters_are_here = 1;
+        return waiters_are_here ? woken : -ENOSYS;
+    }
+    if (op == (WAIT | PRIVATE) && !timeout && waiters_are_here) {
+        switch (__builtin_wasm_memory_atomic_wait32(word, (int)value, 20 * 1000000LL)) {
+            case 0: return 0;
+            case 1: return -EAGAIN;
+        }
+    }
+    return -ENOSYS;
+}
+#endif
 
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {
@@ -995,6 +1042,10 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             return (long)r;
         }
         case VNR_FUTEX: {
+#ifdef __wasm_atomics__
+            const long here = vmia_futex(a0, a1, a2, a3);
+            if (here != -ENOSYS) return here;
+#endif
             int cmd = (int)a1 & 0x7f;
             if ((cmd == 0 /* FUTEX_WAIT */ || cmd == 6 /* FUTEX_LOCK_PI */ ||
                  cmd == 9 /* FUTEX_WAIT_BITSET */ || cmd == 11 /* FUTEX_WAIT_REQUEUE_PI */ ||

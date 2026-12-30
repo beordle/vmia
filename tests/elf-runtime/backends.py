@@ -23,7 +23,9 @@ from pathlib import Path
 import platform
 import shutil
 import signal
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -50,6 +52,8 @@ def lock_exclusive(file):
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 RUNTIME = REPOSITORY / 'runtime'
+sys.path.insert(0, str(REPOSITORY / 'tests/flaky'))
+import state as state_report  # noqa: E402
 MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
 HOST_ARCH = MACHINE_ALIASES.get(platform.machine(), platform.machine())
 CPU_BASELINES = ('host', 'x86-64-v1', 'x86-64-v2', 'x86-64-v3', 'x86-64-v4')
@@ -584,7 +588,8 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     recorded them. 022 is what vmia gives its first guest process whatever its caller's
     (core/fd/files.c), where a native child inherits its caller's: a known difference
     (runtime/refactor/31-cli.md, "guest 的环境变量"), which this hides from the suites rather than
-    tests. Returns the fields of tests/external/bridge.py's Completed."""
+    tests. At the timeout the session's processes are described before they are killed (`state`).
+    Returns the fields of tests/external/bridge.py's Completed."""
     started = time.monotonic()
     memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}
@@ -594,7 +599,7 @@ def execute(launch, cwd, timeout, limit=1 << 20):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                umask=0o022, **extra)
     RUNNING.add(process.pid)
-    timed_out, stopped = False, ''
+    timed_out, stopped, state = False, '', ''
     try:
         while True:
             try:
@@ -607,6 +612,7 @@ def execute(launch, cwd, timeout, limit=1 << 20):
                     break
                 if time.monotonic() >= started + timeout:
                     timed_out = True
+                    state = _state(process.pid)
                 elif (used := _session_memory(members := _session_members(process.pid))) > memory_limit:
                     stopped = (f'more than 1/{MEMORY_SHARE} of the memory ({used >> 20} MiB in '
                                f'{len(members)} processes)')
@@ -622,4 +628,13 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     return {'exit_status': None if status < 0 or timed_out else status,
             'signal': -status if status < 0 and not timed_out else None, 'timed_out': timed_out,
             'stdout': stdout[:limit], 'stderr': stderr[:limit], 'duration': time.monotonic() - started,
-            'stopped': stopped}
+            'stopped': stopped, 'state': state}
+
+
+def _state(session):
+    """What a session that ran out of time was doing (tests/flaky/state.py), which stops it. A
+    report that cannot be made says why: the case has failed whatever it says."""
+    try:
+        return state_report.report(sorted(_session_members(session)))
+    except (OSError, ValueError, IndexError, struct.error) as error:
+        return f'state: not read: {error!r}\n'

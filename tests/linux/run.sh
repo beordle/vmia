@@ -102,6 +102,7 @@ fi
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/kick_wait.c" -o "$out/kick_wait"
 # SSE floating point (sse_float.c), whose native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
 limited sse_float-native "$out/sse_float" >"$out/sse_float.want"
@@ -539,7 +540,12 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
         sleep "$EXPECT_HUNG" & nap=$!
         wait "$nap"
         : >"$out/.hung"
+        # What they are doing, for the failed output kept: were they stuck or slow, and where.
         # shellcheck disable=SC2046 # one pid per word
+        if command -v python3 >/dev/null 2>&1; then
+            python3 "$here/../flaky/state.py" $(host_tree "$watched_job") >"$out/.hung" 2>&1 || :
+        fi
+        # shellcheck disable=SC2046
         kill -STOP $(host_tree "$watched_job") 2>/dev/null || :
         # shellcheck disable=SC2046
         kill -KILL $(host_tree "$watched_job") 2>/dev/null || :
@@ -550,6 +556,7 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
     kill -TERM "$watched_dog" 2>/dev/null || :
     wait "$watched_dog" 2>/dev/null || :
     if [ -e "$out/.hung" ]; then
+        cat "$out/.hung" >>"$watched_err"
         rm -f "$out/.hung"
         hung=1
         # For the failed output kept, and a registered hang's signature (tests/flaky/known.txt).
@@ -801,6 +808,14 @@ expect_line shadow-interp-smoke stdout PASSED
 # translated code and ended the worker with SIGSEGV (refactor/05-engine.md, "附着之后的踢").
 expect shadow-attach-kick-smoke 0 $run --debug attach-kick -e SMOKE_ENV=yes --root / "$out/smoke"
 expect_line shadow-attach-kick-smoke stdout PASSED
+# A kick whose signal comes after the thread has answered it (host/linux/shadow_x86_64.c, shadow_kick):
+# --debug kick-gap holds each signal back, so that a waiting thread always has. It once left the
+# thread marked for good, and its wait started again for ever (refactor/05-engine.md, "迟到的踢").
+expect kick-wait-host 0 "$out/kick_wait"
+expect shadow-kick-wait 0 $run --root / "$out/kick_wait"
+for engine in kick-gap=500 interp; do
+    expect "shadow-kick-wait-$engine" 0 $run --debug "$engine" --cpu x86-64-v2 --root / "$out/kick_wait"
+done
 # The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
 # helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
 expect x87-host 0 "$out/x87"
@@ -3309,7 +3324,7 @@ rm -f "$out/$test_name.go"
 snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" state "$out/$test_name.go"
 touch "$out/$test_name.go"
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
-for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' \
+for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'listener kept' \
         'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
     expect_line "$test_name" stdout "$line"
 done

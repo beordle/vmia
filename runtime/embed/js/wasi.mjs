@@ -1,9 +1,11 @@
-// The WASI calls of vmia-mt.wasm's workers but the first (mt_worker.mjs, native_wasm_mt_worker.mjs):
+// The WASI calls of vmia-mt.wasm's workers but the first (mt_worker.mjs, kernel_stubs.mjs):
 // what wasi-libc asks of its host for a clock, random bytes and the standard streams. The first
 // worker's are vmia.mjs's own, whose streams are the embedder's.
 //
 // A pointer or a size comes from WebAssembly as a signed number: of memory from 2 GiB up it is
 // negative, so each is made unsigned here before anything is read or written through it.
+
+import {refreshed} from './shared_memory.mjs';
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 const RANDOM_MOST = 65536; // what one getRandomValues fills
@@ -12,8 +14,8 @@ const RANDOM_MOST = 65536; // what one getRandomValues fills
 // the realtime clock (0) or the monotonic one (1). `output(fd, bytes)`: what is written to standard
 // output or error, a copy; without it what is written is let go.
 export function workerWasi(memory, clock, output) {
-  const view = () => new DataView(memory.buffer);
-  const bytes = (at, size) => new Uint8Array(memory.buffer, at, size);
+  const view = end => new DataView(refreshed(memory, end).buffer);
+  const bytes = (at, size) => new Uint8Array(refreshed(memory, at + size).buffer, at, size);
   return {
     fd_write(fd, iovs, count, written) {
       if (fd !== 1 && fd !== 2) return EBADF;
@@ -45,7 +47,7 @@ export function workerWasi(memory, clock, output) {
     },
     clock_time_get(id, _precision, out) {
       if (id !== 0 && id !== 1) return EINVAL;
-      view().setBigUint64(out >>> 0, clock(id), true);
+      view((out >>> 0) + 8).setBigUint64(out >>> 0, clock(id), true);
       return ESUCCESS;
     },
     random_get(at, length) {

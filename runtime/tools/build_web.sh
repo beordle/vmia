@@ -124,6 +124,13 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 rm -f "$out"/rootfs-*.pack
 pack=rootfs-$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/rootfs.pack").pack
 ln -f "$out/rootfs.pack" "$out/$pack" 2>/dev/null || cp "$out/rootfs.pack" "$out/$pack"
+# The same pack as gzip's, which the page takes and the browser unpacks (site.json's packed; embed/web/
+# worker.mjs): 3.5 of 8.0 MB for Alpine's minirootfs, from any static server. Not named .gz: servers
+# exist that then send it as an encoding, already unpacked by the time the page has it. rootfs.pack stays: a
+# lazy root and a snapshot's root source read it by ranges and by its digest.
+python3 -c 'import gzip, sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[2], "wb").write(gzip.compress(data, 9, mtime=0))' "$out/rootfs.pack" "$out/rootfs.gzpack"
 rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
 if [ -n "$sdk" ]; then
     echo 'build_web: using packaged runtime without ahead-of-time images'
@@ -156,10 +163,11 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runt
 # (curl -fsSL https://play.wisp.me/install.sh | sh); they download from GitHub Releases.
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
 # What the page takes from the site (page.mjs): each key only when it has a value.
-python3 -c 'import json, sys
-pairs = zip(sys.argv[1::2], sys.argv[2::2])
-print(json.dumps({key: value for key, value in pairs if value}, indent=1))' \
-    pack "$pack" wisp "$relay" ticket "$ticket" repo "$repo" >"$out/site.json"
+python3 -c 'import json, os, sys
+pairs = zip(sys.argv[2::2], sys.argv[3::2])
+packed = {"url": "rootfs.gzpack", "size": os.path.getsize(sys.argv[1])}
+print(json.dumps({**{key: value for key, value in pairs if value}, "packed": packed}, indent=1))' \
+    "$out/rootfs.pack" pack "$pack" wisp "$relay" ticket "$ticket" repo "$repo" >"$out/site.json"
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"
@@ -186,8 +194,9 @@ if "${ZIG:-zig}" version >/dev/null 2>&1; then
 else
     printf '%s\n' 'build_web: no zig (ZIG): the page offers no example programs'
 fi
-printf 'build_web: %s (vmia.wasm %s KiB, rootfs.pack %s KiB)\n' "$out" \
-    "$(($(wc -c <"$out/vmia.wasm") / 1024))" "$(($(wc -c <"$out/rootfs.pack") / 1024))"
+printf 'build_web: %s (vmia.wasm %s KiB, rootfs.pack %s KiB, compressed %s KiB)\n' "$out" \
+    "$(($(wc -c <"$out/vmia.wasm") / 1024))" "$(($(wc -c <"$out/rootfs.pack") / 1024))" \
+    "$(($(wc -c <"$out/rootfs.gzpack") / 1024))"
 if [ -n "$single_file" ]; then
     python3 "$runtime/tools/build_html.py" --wasm "$out/vmia.wasm" --rootfs "$out/rootfs.pack" \
         ${relay:+--wisp "$relay"} -o "$single_file"

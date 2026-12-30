@@ -117,7 +117,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | 文件 | 是什么 |
 | --- | --- |
 | `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅，给第一次来的人（一行："Linux in your browser tab. Save it, share a link, or open it again on your laptop."，然后 GitHub 和 How it works 两个链接：`site.json` 的 `repo` 和它的 `#readme`，`build_web.sh --repo` 写的，默认 `https://github.com/beordle/vmia`，即安装脚本下载的仓库，`--repo ''` 不要链接；细节不放在屏幕上：按钮的 title、Run locally 后面的 #hint、README；状态栏用平常的话，"Ready: an Alpine Linux shell, running in this tab, …"，隔离与否、`?aot=off` 只写到控制台；手机宽度（640 px 以下）状态单占一行可以折行，按钮折行，不显示 Download & stop；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
-| `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
+| `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和根文件系统（压缩的 `rootfs.gzpack`，6.3 节；显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前交上预先翻译的代码的索引，模块在 shell 跑起来之后装（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
 | `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |
@@ -215,9 +215,17 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
   wss://proxy.wisp.me/ --wisp-ticket /ticket` 把两者写进 `site.json`。检查 H：Node 中继只收票据，
   `serve.mjs --site-json` 让页面默认用它，shell 里 `wget` 经它取到本机 HTTP 服务器的回答；同一个中继
   用 `?wisp=` 给（没有票据）时 `wget` 失败、中继记下拒绝（只在 Chromium 里）。
+- **压缩的根**：`build_web.sh` 把 `rootfs.pack` 再放一份 gzip 的 `rootfs.gzpack`（Alpine 的 minirootfs：8.0 MB 到 3.5 MB），
+  `site.json` 的 `packed` 给它的名字和解开后的大小（`{url, size}`）；worker 取它，浏览器的 `DecompressionStream`
+  边下边解，直接写进实例。由页面解而不是用 `Content-Encoding`：不要服务器配合，任何静态服务器都一样，而且
+  解开后的大小事先知道（压缩传输时 `Content-Length` 是压缩后的，没法先在实例里留好位置）。用 gzip 而不是更小的
+  brotli（2.9 MB）或 zstd（3.0 MB）：只有 gzip 是各浏览器都能在脚本里流式解的。名字不以 `.gz` 结尾：有的服务器
+  会把 `.gz` 当成编码发，到页面时已经解开了。浏览器没有 `DecompressionStream`、站点没有这个文件，或取不到时，取
+  `rootfs.pack`。`rootfs.pack` 和 `rootfs-SHA256.pack` 留着：按区间读的根（`?lazyRoot=`、`?restore=`）和快照的
+  `--root-source` 要原样的字节。解开的内容由 gzip 的 CRC-32 和大小核对。
 - **按内容命名的根**：`build_web.sh` 把 `rootfs.pack` 再放一份 `rootfs-SHA256.pack`（硬链接，名字是
   内容的 SHA-256），写进 `site.json` 的 `pack`。页面把它的绝对 URL 作为快照的 `--root-source`（6.5 节）；
-  worker 仍旧取 `rootfs.pack`（同一次构建里是同一个文件，部署一起上传）。让 worker 也按这个 URL 取包时，
+  worker 取不带版本的 `rootfs.gzpack` 或 `rootfs.pack`（同一次构建里是同一份内容，部署一起上传）。让 worker 也按这个 URL 取包时，
   WebKit 里跨源隔离（`vmia-mt.wasm`）打开分享链接的恢复偶尔停在 "Loading…"（`tests/web` 的复现：
   8 次里 2 次；取 `rootfs.pack` 时 10 次里 0 次，基线也是 0 次）：所有请求都已完成，卡在多线程的恢复里，
   原因没有查明（`TODO.md`）。页面开着时站点重新部署，之后的快照可能记旧包的 URL 而用的是新包，

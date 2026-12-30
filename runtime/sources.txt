@@ -229,6 +229,7 @@ core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
 core/fs/isa_dev.c
+core/fs/swap_dev.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c
@@ -431,6 +432,7 @@ host/wasm/host_net.c
 host/wasm/hostfs.c
 host/common/offline_net.c
 host/wasm/audio.c
+host/wasm/swap.c
 
 [host-esp32]
 include host/esp32
@@ -1006,6 +1008,7 @@ guest/ctl/vmia.c
 guest/wasm32/libc.c
 guest/wasm32/musl-arch/pthread_getattr_np.c
 guest/wasm32/musl-arch/vmia_musl_bridge.c
+guest/wasm32/musl-arch/vmia_thread_cache.c
 
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
 # tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.

@@ -5,6 +5,7 @@
 // without WASI or Emscripten JS glue. Keeps cross-instance calls as ordinary
 // call / call_indirect (no return_call_indirect) for iOS Safari/WKWebView safety.
 
+import {isEnd} from './guest_exit.mjs';
 import {instrumentNativeWasm} from './wasm_stream_instrument.mjs';
 
 function readULEB(bytes, off) {
@@ -532,7 +533,7 @@ export class WasmDylinkContext {
           }
         }
       } catch (e) {
-        if (e?.vmiaControlFlow) throw e;
+        if (isEnd(e)) throw e;
         const isWasmExc = typeof WebAssembly.Exception === 'function' && e instanceof WebAssembly.Exception;
         this.closeLibrary(handle, isWasmExc);
         if (isWasmExc) throw e;

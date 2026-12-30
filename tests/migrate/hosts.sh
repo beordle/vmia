@@ -112,7 +112,7 @@ check_counter() {
 # Every object of the state test is back, and the blocked thread kept its tid.
 check_state() {
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' \
-            'hostname continued' 'socket reset, port free' \
+            'hostname continued' 'listener kept' \
             'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         grep -qx -- "$line" "$dir/state.out" || { fail_case state "no line \"$line\""; return; }
     done

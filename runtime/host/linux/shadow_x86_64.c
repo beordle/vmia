@@ -89,6 +89,7 @@ static struct {
     // --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
     int trace_faults;
+    unsigned kick_gap_us; // --debug kick-gap
     int write_guest; // whether write_guest works here (write_guest_works)
     uint32_t has_fsgsbase; // kernel-enabled user-space WRFSBASE/RDFSBASE (AT_HWCAP2 bit 1)
     int hybrid_allowed;    // host CPUID passed the audited-ISA gate for --debug shadow-hybrid
@@ -378,6 +379,7 @@ static unsigned char *writable_code(void *address, size_t size) {
 static long report_id(void) { return (long)getpid(); }
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"kick-gap", "USEC", "for tests: a kick waits this long between asking for a safe point and its signal"},
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
     {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
@@ -1160,6 +1162,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.trace_faults = debug_option("shadow-faults") != NULL;
     engine.write_guest = write_guest_works();
     engine.has_fsgsbase = (getauxval(AT_HWCAP2) & 2UL) != 0;
+    if (debug_option("kick-gap")) engine.kick_gap_us = (unsigned)strtoul(debug_option("kick-gap"), NULL, 10);
     engine.hybrid_allowed = debug_option("shadow-hybrid") != NULL && hybrid_host_cpu_audited();
     if (debug_option("shadow-hybrid") && !engine.hybrid_allowed && debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: host CPU exposes unaudited ISA extensions; shadow-hybrid disabled\n");
@@ -1361,12 +1364,15 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 }
 
 // The host thread's mark first, then the engine's request: a state set up again meanwhile
-// (shadow_start) either keeps the request or sees the mark.
+// (shadow_start) either keeps the request or sees the mark. The mark once only: the thread may get to
+// its safe point before the signal is sent, and a mark set after that would stay, with every wait of
+// the thread's in the host ending at once (EINTR) and starting again.
 static void shadow_kick(LinuxGuestThread *thread) {
     atomic_store(&thread->interrupted, 1);
     X86ThreadState *state = thread_state(thread);
     if (state) x86_shadow_request_safe_point(state);
-    linux_thread_kick(thread);
+    if (engine.kick_gap_us) usleep(engine.kick_gap_us); // --debug kick-gap
+    linux_thread_send_kick(thread);
 }
 
 static void shadow_interrupted(LinuxGuestThread *thread, void *context) {

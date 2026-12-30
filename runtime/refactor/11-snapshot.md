@@ -413,7 +413,8 @@ MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8 �
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
 | PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`）。第 1 版：overlay 的合并目录读到中途（位置过了第一个名字）时，偏移是名字的 cookie，不再是条目序号（14-unix-sockets.md 第 6 节“目录的位置”）；其它 PATH 记录仍写第 0 版，旧构建照样读。恢复第 0 版的合并目录时，序号（0 “.”、1 “..”、之后按名字字节序的第几个）换成同一处的 cookie（`kernel_overlayfs_position_of_entry`）：已读的名字都排在未读的之前时正好，否则拒绝（"the directory ... was open part way through its listing (entry N) in a snapshot of an earlier vmia, which counted entries: no position here goes on from that entry exactly"），而不是重复或漏掉名字。旧构建拒绝第 1 版（"newer than this worker reads (0)"） |
-| CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
+| CLOSED | 2 | 连到宿主的 TCP 连接、UDP socket，和其他没有快照钩子的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：这样的连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
+| INET | 20 | 实例自己回环上的 TCP socket（没连上、监听中、已连接），第 0 版：地址族、`O_NONBLOCK`、异步通知、名字、选项、端点的状态、还没读的字节，监听 socket 还有排队等 `accept` 的连接（`core/net/socket.c`，`core/net/inet_local.c`） | 连接接着用：名字重新登记到回环名字表（端口仍被占用），两端按端点编号接回，选项对新的宿主 socket 再设一遍；一个描述由会话的几个进程共有时，先恢复的建端点，后来的只加引用（38-loopback.md） |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
 | EPOLL | 5 | 每个关注项：目标 FILE 的序号、fd、事件、data | 所有文件建好后再关联 |

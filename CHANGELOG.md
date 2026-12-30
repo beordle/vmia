@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- Snapshots carry the TCP sockets of the instance's own loopback: a listener keeps its port and the
+  connections waiting for it, and a connection between two of its programs goes on with the bytes not
+  read yet. A connection to the outside is still reset.
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
@@ -269,6 +272,30 @@ The first public development line. Everything below is new to users of this repo
   terminal) and `vmia restore` resumes it, on the same machine or another; a running process moves
   between Linux x86-64, Windows x64 and WebAssembly. `vmia restore URL` asks before restoring a
   snapshot from another machine.
+- `/dev/vmia-swap`, in WebAssembly: a program moves data it does not need now out of its memory with
+  `pwrite` and reads it back with `pread`, by offset. Where the bytes go is the embedder's to say
+  (`swap: {module, config}` of `Vmia.load`; without it there is no such device), and they are kept in
+  neither the program's memory nor VMIA's. Each open is an area of its own, which goes with its last
+  descriptor (`runtime/refactor/62-swap-device.md`).
+- `embed/js/swap_http.mjs`, a backend of `/dev/vmia-swap` for pages: their server keeps the data.
+- `embed/js/swap_file.mjs`, one for Node: a file for each area in a directory.
+- A native wasm32 program whose threads want more memory than the host will set aside gets the most it
+  will, rather than not starting (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
+- What a worker sends to `/dev/vmia-swap` or a host file is let go of at once. WebKit counts a shared memory as
+  each thread's own, so its garbage collection left GBs of such copies when the memory was large.
+- Threads of a native wasm32 program wait for each other and wake each other within WebAssembly. Each such call
+  went out to JavaScript, which was slow and left garbage that WebKit collects late. Programs have to be linked
+  again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
+- In WebAssembly, a thread of a native wasm32 program can start others (`pthread_create` answered `ENOSYS`
+  there), a thread that waits for the one it started no longer hangs in WebKit, and a thread's kernel
+  stack is used again when it ends (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
+- In WebAssembly, the threads of native wasm32 programs reach the files of an embedder's `hostfs` server.
+  Every thread can create, remove, rename, look up and list files, and read into memory the program just
+  allocated; only the first one could (`runtime/refactor/54-native-wasm-guest.md`, section 2.3).
+- In WebAssembly, threads of a native wasm32 program that allocate memory at once no longer wait for each other: `malloc`
+  and `free` of the wasm32 SDK keep a small cache for each thread, and a futex call no longer takes a lock of the
+  JavaScript engine (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
+- In WebAssembly, a native wasm32 program ends when it exits or runs out of memory, whatever C++ exceptions it catches.
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
   for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;
@@ -358,6 +385,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
+  of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
+  emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
 - In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
   a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
   all the time are faster too (`awk` with an array by about 14%).
@@ -540,6 +570,9 @@ The first public development line. Everything below is new to users of this repo
   ends with a segmentation fault at random when another of its threads maps or unmaps memory. A selector
   byte that is neither ALLOW nor BLOCK now ends the program with SIGSYS, as on Linux, and `prctl` takes and
   refuses the same ranges and selector addresses as Linux.
+- On x86-64 Linux hosts a program whose threads signal one another no longer hangs now and then at
+  100 % of a CPU: an interruption that came late could make every later wait of a thread start again
+  for ever (`runtime/refactor/05-engine.md`).
 - In WebAssembly, a process that shares memory with another after a fork could read bytes from before a
   system call wrote them (the status of `wait4`, what `read` returned), or from before its own write
   through another pointer; a script run by `apk` could die of signal 11 by it

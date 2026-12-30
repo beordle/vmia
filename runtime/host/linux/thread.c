@@ -51,6 +51,10 @@ static const char kick_mark;
 
 void linux_thread_kick(LinuxGuestThread *thread) {
     atomic_store(&thread->interrupted, 1);
+    linux_thread_send_kick(thread);
+}
+
+void linux_thread_send_kick(LinuxGuestThread *thread) {
     if (atomic_exchange(&thread->kick_sent, 1)) return;
     siginfo_t info = {.si_signo = LINUX_KICK_SIGNAL, .si_code = SI_QUEUE};
     info.si_pid = getpid();

@@ -77,6 +77,33 @@ def strip_es_module_syntax(src: str) -> str:
     return src
 
 
+def module_with_imports(entry: Path) -> str:
+    """The module `entry` as classic JS in the scope it is put in, after what it imports from its own
+    directory: each module once, in a scope of its own, that gives the names others import from it."""
+    imports = re.compile(r"(?m)^import\s+\{([^}]*)\}\s+from\s+['\"]\./([^'\"]+)['\"]")
+    names: dict[str, set[str]] = {}
+    order: list[str] = []
+
+    def visit(source: str) -> None:
+        for listed, file in imports.findall(source):
+            wanted = {name.strip() for name in listed.split(",") if name.strip()}
+            assert not any(" as " in name for name in wanted), f"{file}: a renamed import"
+            first = file not in names
+            names.setdefault(file, set()).update(wanted)
+            if first:
+                visit((entry.parent / file).read_text("utf-8"))
+                order.append(file)
+
+    source = entry.read_text("utf-8")
+    visit(source)
+    out = ""
+    for file in order:
+        given = ", ".join(sorted(names[file]))
+        body = strip_es_module_syntax((entry.parent / file).read_text("utf-8"))
+        out += f"const {{ {given} }} = (() => {{\n{body}\nreturn {{ {given} }};\n}})();\n"
+    return out + strip_es_module_syntax(source)
+
+
 def wrap_es_module_global(src: str) -> str:
     """Wrap a zero-import minified ES module (xterm.mjs / addon-fit.mjs) in an IIFE
     that exposes its `export{local as Public}` bindings on globalThis without polluting globals."""
@@ -102,12 +129,7 @@ def build_worker_source(runtime: Path) -> str:
     keys_js = strip_es_module_syntax((runtime / "embed/web/keys.mjs").read_text("utf-8"))
     screen_js = strip_es_module_syntax((runtime / "embed/web/screen.mjs").read_text("utf-8"))
     desktop_js = strip_es_module_syntax((runtime / "embed/web/desktop.mjs").read_text("utf-8"))
-    net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
-    stream_instr_js = strip_es_module_syntax((runtime / "embed/js/wasm_stream_instrument.mjs").read_text("utf-8"))
-    audio_js = strip_es_module_syntax((runtime / "embed/js/audio.mjs").read_text("utf-8"))
-    blocks_js = strip_es_module_syntax((runtime / "embed/js/blocks.mjs").read_text("utf-8"))
-    turns_js = strip_es_module_syntax((runtime / "embed/js/turns.mjs").read_text("utf-8"))
-    vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
+    vmia_js = module_with_imports(runtime / "embed/js/vmia.mjs")
     runner = r"""
 // Inline Blob Worker entry for VMIAHTML1 single-file distribution.
 let vmia = null;
@@ -337,11 +359,6 @@ self.onmessage = async ({ data }) => {
         f"const {{ evdevKey }} = (() => {{\n{keys_js}\nreturn {{ evdevKey }};\n}})();\n"
         f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
         f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
-        f"const {{ nextTurn, WakeWord }} = (() => {{\n{turns_js}\nreturn {{ nextTurn, WakeWord }};\n}})();\n"
-        f"const {{ RangeBlocks, rangeReader }} = (() => {{\n{blocks_js}\nreturn {{ RangeBlocks, rangeReader }};\n}})();\n"
-        f"const {{ audioImports }} = (() => {{\n{audio_js}\nreturn {{ audioImports }};\n}})();\n"
-        f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
-        f"const {{ instrumentNativeWasm }} = (() => {{\n{stream_instr_js}\nreturn {{ instrumentNativeWasm }};\n}})();\n"
         f"{vmia_js}\n{runner}"
     )
 

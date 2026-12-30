@@ -451,7 +451,6 @@ static void interp_forget(LinuxGuestThread *thread) {
 }
 
 static void interp_kick(LinuxGuestThread *thread) {
-    atomic_store(&thread->interrupted, 1);
     linux_thread_kick(thread);
 }
 

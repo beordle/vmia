@@ -24,14 +24,18 @@ async function run(jitCache, name = '/written', options = [], codegen = {}) {
   return vm.jitCacheStats();
 }
 
+// Of what a run records, step() as the guest wrote it: one module of one block. Another run begins with
+// the file's step(), so its replay must refuse that module, and only it.
+const WRITTEN = 1;
+
 assert.equal(await run(undefined), null);
 const cold = await run(cache);
 assert.ok(cold.recorded > 0 && cold.bytes > 0);
 const warm = await run(cache);
-assert.equal(warm.reused, cold.recorded);
-assert.equal(warm.blocks, cold.blocks);
-assert.equal(warm.bytes, cold.bytes);
-assert.equal(warm.rejected, 0);
+assert.equal(warm.reused, cold.recorded - WRITTEN);
+assert.equal(warm.blocks, cold.blocks - WRITTEN);
+assert.ok(warm.bytes < cold.bytes);
+assert.equal(warm.rejected, WRITTEN);
 assert.equal(cold.repeatBytes, 0);
 assert.equal(cold.hotBudget, 6 << 20);
 assert.ok(warm.repeatBytes > 0 && warm.hotBudget > cold.hotBudget);
@@ -61,7 +65,7 @@ const planned = new VmiaJitCache();
 const plan = {jitHotEdges: [{from: '0x1000', to: '0x2000'}]};
 const trained = await run(planned, '/written', [], plan);
 assert.ok(trained.recorded > 0);
-assert.equal((await run(planned, '/written', [], plan)).reused, trained.recorded);
+assert.equal((await run(planned, '/written', [], plan)).reused, trained.recorded - WRITTEN);
 const otherPlan = {jitHotEdges: [{from: '0x1000', to: '0x2010'}]};
 assert.equal((await run(planned, '/written', [], otherPlan)).rejected, trained.recorded);
 assert.equal((await run(planned)).rejected, trained.recorded);
@@ -80,13 +84,13 @@ assert.equal(one.hotModules, 1);
 const both = await run(limited);
 assert.equal(both.l1Hits, 1);
 assert.ok(both.l2Hits > 0);
-assert.equal(both.l1Hits + both.l2Hits, one.recorded);
+assert.equal(both.l1Hits + both.l2Hits, one.recorded - WRITTEN);
 const bytes = new VmiaJitCache({maxHotBytes: 1});
 const only = await run(bytes);
 assert.equal(only.hotBytes, 0);
 assert.equal(only.hotBudget, 1);
 assert.equal((await run(new VmiaJitCache({maxHotModules: 0}))).hotModules, 0);
-assert.equal((await run(bytes)).l2Hits, only.recorded);
+assert.equal((await run(bytes)).l2Hits, only.recorded - WRITTEN);
 assert.throws(() => new VmiaJitCache({maxHotModules: -1}), RangeError);
 
 // Round-trip only L2. Exercise a new worker object and a different build
@@ -114,7 +118,7 @@ assert.equal(await reader.open(blob, key), true);
 assert.equal(await reader.open(blob, key), false);
 const first = await run(reader);
 assert.equal(first.l1Hits, 0);
-assert.equal(first.l2Hits, original.recorded);
+assert.equal(first.l2Hits, original.recorded - WRITTEN);
 assert.ok((await run(reader)).l1Hits > 0);
 reader.clear();
 assert.equal(await reader.open(blob, key), true);
@@ -128,8 +132,10 @@ assert.ok(await lazy.open(blob, key));
 const deferred = await run(lazy);
 assert.equal(deferred.queued, original.recorded);
 assert.ok(deferred.requested > 0 && deferred.requested <= deferred.queued);
-assert.equal(deferred.requested, deferred.l2Hits);
-assert.equal(deferred.rejected, 0);
+// The module of the step() that was written is asked for first and refused, then the one of the file's.
+assert.equal(deferred.rejected, WRITTEN);
+assert.equal(deferred.l2Hits, original.recorded - WRITTEN);
+assert.equal(deferred.requested, original.recorded);
 const mixed = await run(lazy);
 assert.equal(mixed.l1Hits, 1);
 assert.equal(mixed.queued + mixed.l1Hits, original.recorded);

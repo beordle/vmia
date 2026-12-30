@@ -2615,57 +2615,103 @@ static void vex_text(const X86LiftOptions *options, int x87) {
 
 // The blocks `list` lifted again, cut where they run through the same code (ir_region_cuts), into
 // `cut`: none goes past a cut, and what a block of `list` does they do. How many, or -1.
-static unsigned stats_cut, stats_cut_compared;
+static unsigned stats_cut, stats_cut_compared, stats_cut_retried;
+
+// Each cut's block, lifted into `cut`; 0, or 1 having said why.
+static int lift_cuts(const IrCuts *cuts, IrBlock *cut, const IrBlock **cut_list, const X86LiftSource *src,
+                     const X86LiftOptions *options) {
+    char why[200] = "";
+    for (size_t i = 0; i < cuts->count; ++i) {
+        cut_list[i] = &cut[i];
+        int failed = x86_lift_block(&cut[i], cuts->pc[i], src, options) || ir_check(&cut[i], why, sizeof why);
+        if (failed) fprintf(stderr, "cut block at %#llx: %s\n", (unsigned long long)cuts->pc[i], why);
+        for (uint32_t k = 1; !failed && k < cut[i].ninsns; ++k)
+            if ((failed = ir_cut_at(cuts, cut[i].insn_pc[k])))
+                fprintf(stderr, "cut block at %#llx goes past a cut\n", (unsigned long long)cuts->pc[i]);
+        if (failed) return 1;
+    }
+    return 0;
+}
+
+// Whether the cut blocks do what block `at` of `list` does, from `state` and the window as it is, which
+// it leaves so. `whole`, `parts`: how it ended, and they, with as many steps as it has instructions.
+static int cut_blocks_agree(const IrBlock *const *list, unsigned n, unsigned at, const IrBlock *const *cut_list, unsigned made,
+                            const X86CpuState *state, IrInterp *interp, Outcome *whole, Outcome *parts) {
+    static unsigned char window[WINDOW], window_after[WINDOW];
+    static X86CpuState a, b;
+    memcpy(window, window_a, WINDOW);
+    a = *state, a.rip = list[at]->pc;
+    run_interp(list, n, at, 1, (unsigned char *)&a, interp, whole);
+    memcpy(window_after, window_a, WINDOW), memcpy(window_a, window, WINDOW);
+    unsigned first = (unsigned)block_of(cut_list, made, list[at]->pc);
+    int same = 0;
+    for (int fuel = 1; !same && fuel <= (int)list[at]->ninsns; ++fuel) {
+        b = *state, b.rip = list[at]->pc;
+        run_interp(cut_list, made, first, fuel, (unsigned char *)&b, interp, parts);
+        // Not `insn`, `hint`: the instruction's place in its block, and a cut block's jump on.
+        same = whole->exit.kind == parts->exit.kind && whole->exit.pc == parts->exit.pc &&
+               !memcmp(&a, &b, offsetof(X86CpuState, xtmp)) && !memcmp(window_a, window_after, WINDOW);
+        memcpy(window_a, window, WINDOW);
+    }
+    // A block that went round a loop can end where no cut is: the cut blocks do not stop there.
+    for (unsigned j = 0; !same && whole->exit.kind == IR_EXIT_JUMP && j < made; ++j)
+        for (uint32_t k = 1; k < cut_list[j]->ninsns; ++k) same |= cut_list[j]->insn_pc[k] == whole->exit.pc;
+    return same;
+}
+
+static int is_retry(const Outcome *out) { return out->exit.kind == IR_EXIT_TRAP && out->exit.trap == IR_TRAP_RETRY; }
+
 static int cut_blocks(const IrBlock *const *list, unsigned n, IrBlock *cut, const X86LiftSource *src, X86LiftOptions options,
                       const X86CpuState *state, IrInterp *interp) {
     IrCuts cuts;
     const IrBlock *cut_list[MAX_BLOCKS];
-    char why[200];
-    unsigned made = 0;
     if (ir_region_cuts(&cuts, list, n)) return -1;
     if (cuts.count > MAX_BLOCKS) {
         ir_region_cuts_destroy(&cuts);
         return 0;
     }
-    options.cuts = &cuts, options.versions = 0;
-    int failed = cuts.count < n;
-    for (size_t i = 0; !failed && i < cuts.count; ++i) {
-        if (x86_lift_block(&cut[made], cuts.pc[i], src, &options) || ir_check(&cut[made], why, sizeof why)) failed = 1;
-        if (failed) fprintf(stderr, "cut block at %#llx: %s\n", (unsigned long long)cuts.pc[i], why);
-        for (uint32_t k = 1; !failed && k < cut[made].ninsns; ++k)
-            if ((failed = ir_cut_at(&cuts, cut[made].insn_pc[k]))) fprintf(stderr, "cut block at %#llx goes past a cut\n", (unsigned long long)cuts.pc[i]);
-        cut_list[made] = &cut[made];
-        ++made;
-    }
-    ir_region_cuts_destroy(&cuts);
+    const unsigned made = (unsigned)cuts.count;
+    options.versions = 0;
+    X86LiftOptions cut_options = options;
+    cut_options.cuts = &cuts;
+    int failed = made < n || lift_cuts(&cuts, cut, cut_list, src, &cut_options);
     if (failed) fprintf(stderr, "cut blocks: one malformed, or past a cut\n");
-    static unsigned char window[WINDOW], window_after[WINDOW];
-    static X86CpuState a, b;
-    memcpy(window, window_a, WINDOW);
+
+    // The same blocks with nothing left to another translation, lifted when a case needs them.
+    static IrBlock plain[MAX_BLOCKS], plain_cut[MAX_BLOCKS];
+    const IrBlock *plain_list[MAX_BLOCKS], *plain_cut_list[MAX_BLOCKS];
+    int have_plain = 0;
     for (unsigned i = 0; !failed && i < n; ++i) {
         Outcome whole, parts;
-        a = *state, a.rip = list[i]->pc;
-        run_interp(list, n, i, 1, (unsigned char *)&a, interp, &whole);
-        memcpy(window_after, window_a, WINDOW), memcpy(window_a, window, WINDOW);
-        unsigned first = (unsigned)block_of(cut_list, made, list[i]->pc);
-        int same = 0;
-        for (int fuel = 1; !same && fuel <= (int)list[i]->ninsns; ++fuel) {
-            b = *state, b.rip = list[i]->pc;
-            run_interp(cut_list, made, first, fuel, (unsigned char *)&b, interp, &parts);
-            // Not `insn`, `hint`: the instruction's place in its block, and a cut block's jump on.
-            same = whole.exit.kind == parts.exit.kind && whole.exit.pc == parts.exit.pc &&
-                   !memcmp(&a, &b, offsetof(X86CpuState, xtmp)) && !memcmp(window_a, window_after, WINDOW);
-            memcpy(window_a, window, WINDOW);
+        int same = cut_blocks_agree(list, n, i, cut_list, made, state, interp, &whole, &parts);
+        if (!same && (is_retry(&whole) || is_retry(&parts))) {
+            // Which instruction is left to another translation (IR_TRAP_RETRY) depends on what the block has
+            // before it, and the guest sees nothing of it: with none left, they do the same.
+            if (!have_plain) {
+                static int ready;
+                for (unsigned k = 0; !ready && k < MAX_BLOCKS; ++k)
+                    ir_block_init(&plain[k], &x86_ir_guest), ir_block_init(&plain_cut[k], &x86_ir_guest);
+                ready = have_plain = 1;
+                options.may_retry = cut_options.may_retry = 0;
+                for (unsigned k = 0; !failed && k < n; ++k) {
+                    plain_list[k] = &plain[k];
+                    failed = x86_lift_block(&plain[k], list[k]->pc, src, &options) != 0;
+                }
+                failed = failed || lift_cuts(&cuts, plain_cut, plain_cut_list, src, &cut_options);
+            }
+            if (failed) break;
+            same = cut_blocks_agree(plain_list, n, i, plain_cut_list, made, state, interp, &whole, &parts);
+            ++stats_cut_retried;
         }
-        // A block that went round a loop can end where no cut is: the cut blocks do not stop there.
-        for (unsigned j = 0; !same && whole.exit.kind == IR_EXIT_JUMP && j < made; ++j)
-            for (uint32_t k = 1; k < cut[j].ninsns; ++k) same |= cut[j].insn_pc[k] == whole.exit.pc;
         stats_cut_compared += !same || whole.exit.kind != IR_EXIT_JUMP || block_of(cut_list, made, whole.exit.pc) >= 0;
         if (!same) {
-            fprintf(stderr, "cut blocks: not what the block at %#llx does\n", (unsigned long long)list[i]->pc);
+            fprintf(stderr, "cut blocks: not what the block at %#llx does: it ends with %d.%d at %#llx, they with %d.%d at %#llx\n",
+                    (unsigned long long)list[i]->pc, (int)whole.exit.kind, (int)whole.exit.trap, (unsigned long long)whole.exit.pc,
+                    (int)parts.exit.kind, (int)parts.exit.trap, (unsigned long long)parts.exit.pc);
             failed = 1;
         }
     }
+    ir_region_cuts_destroy(&cuts);
     if (failed) {
         for (unsigned i = 0; i < n; ++i) ir_print(list[i], stderr);
         fprintf(stderr, "cut:\n");
@@ -2863,8 +2909,8 @@ int main(int argc, char **argv) {
            stats_exits[2], stats_exits[3], stats_refused);
     if (spans_asked) printf("  %u spans of the stack looked for, %u in one piece\n", spans_asked, spans_found);
     if (stats_versions) printf("  %u blocks in two versions, %u ran as one that assumes\n", stats_versions, stats_assumed);
-    printf("  %u regions, %u loops and %u joins in them; %u cases with code cut from others', %u blocks compared with the cut ones\n",
-           stats_regions, stats_region_loops, stats_region_joins, stats_cut, stats_cut_compared);
+    printf("  %u regions, %u loops and %u joins in them; %u cases with code cut from others', %u blocks compared with the cut ones, %u of them again with nothing left to retry\n",
+           stats_regions, stats_region_loops, stats_region_joins, stats_cut, stats_cut_compared, stats_cut_retried);
     if (!failed && count >= 1000 && !strcmp(argv[1], "cfg") && (!stats_regions || !stats_region_loops || !stats_region_joins)) {
         fprintf(stderr, "no region, loop or join: the cases test none\n");
         return 1;

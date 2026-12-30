@@ -23,6 +23,7 @@
 #include "rtc.h"
 #include "core/task/sys_cred.h"
 #include "isa_dev.h"
+#include "swap_dev.h"
 #include "vmia_ctl.h"
 
 #include <stdio.h>
@@ -94,6 +95,12 @@ static int vmia_ctl_path(const char *name) { return !strcmp(name, "vmia"); }
 static int isa_path(const char *name) {
     struct Instance *instance = current_instance();
     return instance && instance->isa && !strcmp(name, "vmia-isa");
+}
+
+// /dev/vmia-swap (core/fs/swap_dev.h), in an instance whose host keeps what is written to it.
+static int swap_path(const char *name) {
+    struct Instance *instance = current_instance();
+    return instance && instance->swap && !strcmp(name, "vmia-swap");
 }
 
 // /dev/dri, the instance's GPU's (core/gpu/virtgpu.h) while it has one: 1 for the directory, 2 for
@@ -178,7 +185,7 @@ static int devfs_hides(void *instance, const char *path) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || isa_path(name) || dri_path(name) || screen_path(name) || kernel_sound_node(current_instance(), name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || isa_path(name) || swap_path(name) || dri_path(name) || screen_path(name) || kernel_sound_node(current_instance(), name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -456,10 +463,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
         bool camera = kernel_camera_generation(current_instance()) != 0, dri = dri_path("dri") != 0,
-             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0, screen = screen_path("fb0") != 0, isa = isa_path("vmia-isa") != 0;
+             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0, screen = screen_path("fb0") != 0, isa = isa_path("vmia-isa") != 0,
+             swap = swap_path("vmia-swap") != 0;
         KernelDirEntry *entries =
             malloc((count + serial_count + (unsigned)camera + (unsigned)dri + 2 * (unsigned)dsp + (unsigned)pts +
-                    2 * (unsigned)screen + (unsigned)isa +
+                    2 * (unsigned)screen + (unsigned)isa + (unsigned)swap +
                     (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
@@ -484,6 +492,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         }
         if (dri) entries[count++] = (KernelDirEntry){"dri", DRI_DIRECTORY_INO, KERNEL_DT_DIR};
         if (isa) entries[count++] = (KernelDirEntry){"vmia-isa", KERNEL_ISA_INO, KERNEL_DT_CHR};
+        if (swap) entries[count++] = (KernelDirEntry){"vmia-swap", KERNEL_SWAP_INO, KERNEL_DT_CHR};
         if (screen) {
             KernelStat info;
             kernel_fb_stat(&info);
@@ -644,6 +653,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         return kernel_vmia_ctl_open(current_instance(), kflags, out);
     }
     if (isa_path(name)) return kernel_isa_open(current_instance(), kflags, out);
+    if (swap_path(name)) return kernel_swap_open(current_instance(), kflags, out);
     if (!strcmp(name, "video0")) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
@@ -783,6 +793,10 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
     }
     if (isa_path(name)) {
         kernel_isa_stat(out);
+        return 0;
+    }
+    if (swap_path(name)) {
+        kernel_swap_stat(out);
         return 0;
     }
     if (!strcmp(name, "video0") && kernel_camera_generation(current_instance())) {

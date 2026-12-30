@@ -103,6 +103,13 @@ tasks:
       - 'runtime/embed/web/mixer.mjs'
       - 'tests/web/mixer_unit.mjs'
 
+  unit-hostfs-http:
+    command: 'node tests/web/hostfs_http_unit.mjs'
+    inputs:
+      - 'runtime/embed/js/hostfs_http.mjs'
+      - 'runtime/embed/js/shared_memory.mjs'
+      - 'tests/web/hostfs_http_unit.mjs'
+
   unit-host-vk-native:
     script: |
       set -eu
@@ -1254,6 +1261,12 @@ tasks:
       WASM_MT="$VMIA_MOON_OUT/wasm-mt/vmia-mt.wasm"
       node tests/wasm/native_wasm_dylink_advanced.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-adv"
       node tests/wasm/native_wasm_mt_pthread.mjs "$WASM_MT" "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-mt"
+      node tests/wasm/native_wasm_thread_spawn.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-threads"
+      node tests/wasm/native_wasm_thread_files.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-files"
+      node tests/wasm/native_wasm_thread_alloc.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-alloc"
+      node tests/wasm/native_wasm_thread_futex.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-futex"
+      node tests/wasm/native_wasm_exit.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-exit"
+      node tests/wasm/native_wasm_swap.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-swap"
       node tests/wasm/native_wasm_sjlj_signal.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-sjlj"
       if [ -x "$VMIA_MOON_OUT/rootfs-x86_64/sbin/apk" ]; then
         node tests/wasm/native_wasm_apk_overlay.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/rootfs-x86_64" "$VMIA_MOON_OUT/wasm32-apk"
@@ -1264,11 +1277,34 @@ tasks:
       - 'runtime/embed/js/wasm_dylink.mjs'
       - 'runtime/embed/js/wasm_stream_instrument.mjs'
       - 'runtime/embed/js/native_wasm_mt_worker.mjs'
+      - 'runtime/embed/js/thread_spawner.mjs'
+      - 'runtime/embed/js/guest_thread.mjs'
+      - 'runtime/embed/js/guest_exit.mjs'
+      - 'runtime/embed/js/guest_mirror.mjs'
+      - 'runtime/embed/js/shared_memory.mjs'
+      - 'runtime/embed/js/kernel_stubs.mjs'
+      - 'runtime/embed/js/shared_futex.mjs'
+      - 'runtime/embed/js/swap.mjs'
+      - 'runtime/embed/js/swap_file.mjs'
+      - 'runtime/core/fs/swap_*'
+      - 'runtime/host/wasm/swap.*'
       - 'runtime/guest/wasm32/musl-arch/**/*'
       - 'runtime/tools/vmia_mkapk.py'
       - 'runtime/worker/wasm_x86_64.c'
       - 'tests/wasm/native_wasm_dylink_advanced.mjs'
+      - 'tests/wasm/native_wasm_exit.mjs'
+      - 'tests/wasm/exit.cpp'
       - 'tests/wasm/native_wasm_mt_pthread.mjs'
+      - 'tests/wasm/native_wasm_swap.mjs'
+      - 'tests/wasm/native_wasm_thread_spawn.mjs'
+      - 'tests/wasm/thread_spawn.c'
+      - 'tests/wasm/native_wasm_thread_files.mjs'
+      - 'tests/wasm/thread_files.c'
+      - 'tests/wasm/native_wasm_thread_alloc.mjs'
+      - 'tests/wasm/thread_alloc.c'
+      - 'tests/wasm/native_wasm_thread_futex.mjs'
+      - 'tests/wasm/thread_futex.c'
+      - 'tests/wasm/swap_file_backend.mjs'
       - 'tests/wasm/native_wasm_sjlj_signal.mjs'
       - 'tests/wasm/native_wasm_apk_overlay.mjs'
 
@@ -1761,7 +1797,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-web-mixer', 'unit-host-vk-native', 'unit-spirv-golden', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-web-mixer', 'unit-hostfs-http', 'unit-host-vk-native', 'unit-spirv-golden', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
