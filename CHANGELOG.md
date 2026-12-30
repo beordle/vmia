@@ -175,6 +175,20 @@ The first public development line. Everything below is new to users of this repo
   terminal) and `vmia restore` resumes it, on the same machine or another; a running process moves
   between Linux x86-64, Windows x64 and WebAssembly. `vmia restore URL` asks before restoring a
   snapshot from another machine.
+- `/dev/vmia-swap`, in WebAssembly: a program moves data it does not need now out of its memory with
+  `pwrite` and reads it back with `pread`, by offset. Where the bytes go is the embedder's to say
+  (`swap: {module, config}` of `Vmia.load`; without it there is no such device), and they are kept in
+  neither the program's memory nor VMIA's. Each open is an area of its own, which goes with its last
+  descriptor (`runtime/refactor/62-swap-device.md`).
+- `embed/js/swap_http.mjs`, a backend of `/dev/vmia-swap` for pages: their server keeps the data.
+- `embed/js/swap_file.mjs`, one for Node: a file for each area in a directory.
+- In WebAssembly, a thread of a native wasm32 program can start others (`pthread_create` answered `ENOSYS`
+  there), a thread that waits for the one it started no longer hangs in WebKit, and a thread's kernel
+  stack is used again when it ends (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
+- In WebAssembly, the threads of native wasm32 programs reach the files of an embedder's `hostfs` server.
+  Every thread can create, remove, rename, look up and list files, and read into memory the program just
+  allocated; only the first one could (`runtime/refactor/54-native-wasm-guest.md`, section 2.3).
+- In WebAssembly, a native wasm32 program ends when it exits or runs out of memory, whatever C++ exceptions it catches.
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
   for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;
@@ -264,6 +278,14 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
+  a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
+  all the time are faster too (`awk` with an array by about 14%).
+- In WebAssembly, a loop that goes over memory in steady steps looks once at how much of it may be used,
+  and no longer at each address: a colour-keyed blit takes a fifth of the time in Node 22 and about a
+  third in Chromium, a sum of an array less than a third, a histogram of bytes a fourteenth; programs
+  without such loops change little, their code is 5 to 9 % larger. Images of code made ahead of time
+  have to be made again (`runtime/refactor/61-regions.md`, section 10.7).
 - In WebAssembly, a loop is translated as a loop, with its branches and joins inside, and no longer as
   one function for each piece of straight code: a colour-keyed blit takes half the time or less in
   Chromium and Node 22; programs that spend their time in calls change little. Images of code made

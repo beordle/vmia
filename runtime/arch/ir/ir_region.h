@@ -42,8 +42,8 @@ typedef struct IrRegionPlan {
 
 typedef enum IrRegionEdge { IR_REGION_LEAVES, IR_REGION_ON, IR_REGION_BACK } IrRegionEdge;
 
-// The regions of the `count` blocks of a module that have more than one block; `order` sorts the
-// blocks by pc. 0, or -1 without memory (the plan is then empty).
+// The regions of the `count` blocks of a module that have more than one block, or are a loop with a
+// plan (ir_loop.h); `order` sorts the blocks by pc. 0, or -1 without memory (the plan is then empty).
 int ir_region_plan(IrRegionPlan *plan, const IrBlock *const *blocks, const uint32_t *order, size_t count);
 void ir_region_plan_destroy(IrRegionPlan *plan);
 

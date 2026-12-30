@@ -431,7 +431,14 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uin
 // The kernel wrote guest memory for code that goes on after it (a system call or a library function
 // made without leaving the module): the context's page addresses may be of memory that has moved. What
 // the code itself keeps across such a call is only of chunks it may write in place, which do not move.
-static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) { memset(ctx->tlb, 0, sizeof ctx->tlb); }
+static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) {
+    memset(ctx->tlb, 0, sizeof ctx->tlb);
+    memset(ctx->extent, 0, sizeof ctx->extent);
+}
+
+// Before a context prepared earlier is run with again: what the memory did not allow then, it may now
+// (a chunk of the process's own at last does not change the generation).
+static inline void wasm_aot_ctx_enter(IrWasmContext *ctx) { memset(ctx->refused, 0, sizeof ctx->refused); }
 
 // Compiles hot seeds and their path-selected successors. Discovery still requires
 // read-only code and the current guest bytes, independently of the branch history.

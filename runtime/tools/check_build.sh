@@ -517,6 +517,7 @@ tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/fork_after_write.c      V
+tests/linux/loop_memory.c           V
 tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K

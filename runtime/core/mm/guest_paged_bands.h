@@ -87,6 +87,10 @@ uint64_t guest_paged_band_base(const GuestPagedBands *bands, const GuestPagedBan
 GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest);
 // `band` goes where nothing is mapped in it any more (guest_paged_empty). Whether it went.
 int guest_paged_bands_settle(GuestPagedBands *bands, GuestPagedBand *band);
+// Unmaps [start, start + size) (whole pages) in the bands it touches, each of which goes where
+// nothing is mapped in it any more. It takes as long as there are bands there, however large the
+// range (an address space that a process leaves is one of 2^47 bytes).
+void guest_paged_bands_unmap(GuestPagedBands *bands, uint64_t start, uint64_t size);
 // How many bands there are. Any thread.
 size_t guest_paged_bands_count(const GuestPagedBands *bands);
 // Band number `number` (0 to count - 1), or NULL past the last. Any thread (one that the bands

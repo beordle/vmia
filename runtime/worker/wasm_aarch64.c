@@ -202,7 +202,7 @@ static const DebugOptionInfo aarch64_debug_options[] = {
     {"core-layout", NULL, "use 47-bit core address layout"},
     {"wayland", NULL, "with --gui: trace Wayland protocol messages"},
     {"unimpl", NULL, "print unimplemented/illegal AArch64 instruction words on SIGILL"},
-    {"aot", "off|stats", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts"},
+    {"aot", "off|stats|check-loops", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts; check-loops: look at each address of the loops made to look at none, and trap where one is wrong"},
     {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {NULL, NULL, NULL},
 };
@@ -383,6 +383,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
     t->aot_ctx.jump_mask = self->jumps.mask;
     t->aot_ctx.fuel = fuel;
     t->aot_ctx.cross_depth = 0;
+    wasm_aot_ctx_enter(&t->aot_ctx);
     ++worker.aot_calls;
     aot_running = self;
     aot_running_thread = t;
@@ -418,10 +419,15 @@ static int writable_code(void *ctx, uint64_t pc, size_t len) {
 
 static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)->process; }
 
+// As the x86-64 worker's (wasm_x86_64.c).
+static void mappings_changed(WasmA64Process *self) {
+    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+}
+
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmA64Process *self = backend;
-    if (start || size) wasm_aot_jumps_invalidate_range(&self->jumps, start, size);
-    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+    wasm_aot_jumps_invalidate_range(&self->jumps, start, size);
+    mappings_changed(self);
 }
 
 static void no_op(void *backend) { (void)backend; }
@@ -663,7 +669,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             end = system_call(t);
             // AArch64 mm/process syscalls: brk(214), munmap(215), mremap(216), clone(220), execve(221), mmap(222), mprotect(226), madvise(233)
             if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                invalidate(self, 0, 0);
+                mappings_changed(self);
         } else if (kind == AARCH64_EXIT_TRAP) {
             if (debug_option("unimpl")) {
                 fprintf(stderr, "vmia-aarch64: TRAP pid=%d sig=%llu code=%llu addr=%#llx pc=%#llx x30=%#llx sp=%#llx\n",
@@ -1594,6 +1600,7 @@ int instance_start(const RunSpec *spec) {
     if (aot_opt && !strcmp(aot_opt, "stats")) worker.aot_stats = 1;
     if (wasm_aot_live_start(&worker.gcache, NULL, "vmia-aarch64")) return 2; // a command line not understood
     worker.gcache.wasm_flags |= IR_WASM_F_DETACHED;
+    if (aot_opt && !strcmp(aot_opt, "check-loops")) worker.gcache.wasm_flags |= IR_WASM_F_LOOP_CHECK;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
 

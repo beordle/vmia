@@ -669,7 +669,7 @@ void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t p
     uint32_t best_chunks = 0, best_host = 0;
     uint64_t best_va = 0;
     if (window->shift == IR_WASM_CHUNK_SHIFT) {
-        uint64_t chunks = window->size >> IR_WASM_CHUNK_SHIFT;
+        uint64_t chunks = space->paged.used; // of up to 65536: most of a 64-bit guest's are in the bands
         scan_arena_run(window->load, window->store, chunks < 65536 ? (size_t)chunks : 65536, 0,
                        &best_chunks, &best_va, &best_host);
     }
@@ -703,6 +703,13 @@ static void cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t add
 }
 
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size) {
+    if (size & IR_WASM_ACCESS_EXTENT) {
+        // Pages still to come from a snapshot are asked for one access at a time.
+        if (space && snapshot_lazy_active(space->memory.lazy)) return 0;
+        uint32_t at = ir_wasm_extent(wasm, address, size);
+        if (at && space && address >= WASM_SPACE_BYTES) cache_band(wasm, space, address);
+        return at;
+    }
     size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
     if (space && snapshot_lazy_active(space->memory.lazy)) {
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;

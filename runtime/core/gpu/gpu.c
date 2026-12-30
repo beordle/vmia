@@ -160,11 +160,25 @@ void *kernel_gpu_lookup(const KernelGpuContext *ctx, uint32_t handle, uint32_t e
     return obj->backend_obj;
 }
 
+static int gpu_grow_objects(KernelGpuContext *ctx, uint32_t min_cap) {
+    if (!ctx) return -1;
+    uint32_t new_cap = ctx->capacity ? ctx->capacity : VMIA_GPU_INIT_HANDLES;
+    while (new_cap < min_cap && new_cap < VMIA_GPU_MAX_HANDLES) {
+        new_cap = (new_cap <= VMIA_GPU_MAX_HANDLES / 2u) ? (new_cap * 2u) : VMIA_GPU_MAX_HANDLES;
+    }
+    if (new_cap < min_cap || new_cap > VMIA_GPU_MAX_HANDLES) return -1;
+    if (new_cap <= ctx->capacity && ctx->objects) return 0;
+    KernelGpuObject *grown = realloc(ctx->objects, (size_t)new_cap * sizeof(KernelGpuObject));
+    if (!grown) return -1;
+    memset(grown + ctx->capacity, 0, (size_t)(new_cap - ctx->capacity) * sizeof(KernelGpuObject));
+    ctx->objects = grown;
+    ctx->capacity = new_cap;
+    return 0;
+}
+
 static uint32_t alloc_handle(KernelGpuContext *ctx, uint32_t kind, uint64_t size, void *backend_obj) {
     if (!ctx->objects) {
-        ctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
-        if (!ctx->objects) return 0;
-        ctx->capacity = VMIA_GPU_MAX_HANDLES;
+        if (gpu_grow_objects(ctx, VMIA_GPU_INIT_HANDLES) != 0) return 0;
         ctx->next_handle = 1;
     }
     uint32_t start = ctx->next_handle;
@@ -180,6 +194,18 @@ static uint32_t alloc_handle(KernelGpuContext *ctx, uint32_t kind, uint64_t size
             };
             ctx->next_handle = (i + 1 < ctx->capacity) ? (i + 1) : 1;
             return i;
+        }
+    }
+    if (ctx->capacity < VMIA_GPU_MAX_HANDLES) {
+        uint32_t old_cap = ctx->capacity;
+        if (gpu_grow_objects(ctx, old_cap + 1u) == 0) {
+            ctx->objects[old_cap] = (KernelGpuObject){
+                .kind = kind,
+                .size = size,
+                .backend_obj = backend_obj,
+            };
+            ctx->next_handle = (old_cap + 1 < ctx->capacity) ? (old_cap + 1) : 1;
+            return old_cap;
         }
     }
     return 0;
@@ -993,9 +1019,7 @@ int kernel_gpu_snapshot_restore(KernelGpuContext *ctx, SnapshotReader *in) {
     if (in->error) return in->error;
 
     memset(ctx, 0, sizeof(*ctx));
-    ctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
-    if (!ctx->objects) return -LINUX_ENOMEM;
-    ctx->capacity = VMIA_GPU_MAX_HANDLES;
+    if (gpu_grow_objects(ctx, active + 1u) != 0) return -LINUX_ENOMEM;
     ctx->next_handle = next_handle ? next_handle : 1;
     ctx->next_fence = next_fence ? next_fence : 1;
     ctx->completed_fence = completed_fence;
@@ -1009,7 +1033,8 @@ int kernel_gpu_snapshot_restore(KernelGpuContext *ctx, SnapshotReader *in) {
         uint64_t p0 = snapshot_get_u64(in);
         uint64_t p1 = snapshot_get_u64(in);
         uint64_t p2 = snapshot_get_u64(in);
-        if (in->error || h == 0 || h >= ctx->capacity) return -LINUX_EINVAL;
+        if (in->error || h == 0 || h >= VMIA_GPU_MAX_HANDLES) return -LINUX_EINVAL;
+        if (h >= ctx->capacity && gpu_grow_objects(ctx, h + 1u) != 0) return -LINUX_ENOMEM;
         void *desc = NULL;
         uint32_t desc_size = 0;
         int err = gpu_get_blob(in, &desc, &desc_size, 64u << 20);

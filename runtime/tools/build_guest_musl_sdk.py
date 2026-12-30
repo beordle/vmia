@@ -256,6 +256,7 @@ def main():
             "ldso/dladdr.c", "ldso/dlinfo.c", "ldso/dl_iterate_phdr.c", "ldso/tlsdesc.c",
             "ldso/__dlsym.c",
             "thread/__set_thread_area.c", "thread/clone.c", "thread/pthread_getattr_np.c",
+            "thread/__unmapself.c",
             "signal/restore.c", "signal/siglongjmp.c", "signal/sigsetjmp_tail.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
             "unistd/lseek.c",

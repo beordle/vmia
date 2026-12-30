@@ -2,6 +2,8 @@
 
 #include "ir_region.h"
 
+#include "ir_loop.h"
+
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +26,8 @@ typedef struct {
 // A block that keeps to itself: its function does more than its operations say.
 static int alone(const IrBlock *b) {
     if (b->native_fn || b->bulk.kind != IR_BULK_NONE || b->spin_hint) return 1;
-    // A loop of one block: the back ends have a better form for it, and know the ones that wait.
+    // A loop of one block: a region only by itself (single), else the back ends have a form for it, and
+    // know the ones that wait.
     return b->term.kind == IR_TERM_BRANCH && (b->term.pc == b->pc || b->term.pc_false == b->pc);
 }
 
@@ -162,6 +165,17 @@ static void grow(Graph *g, uint32_t root, IrRegion *r) {
     }
 }
 
+// A loop of one block whose addresses follow from its registers is worth a region: that has the form
+// of it that looks at none of them.
+static int single(const Graph *g, uint32_t at, IrRegion *r) {
+    const IrBlock *b = g->blocks[at];
+    IrLoop loop;
+    if (b->native_fn || b->bulk.kind != IR_BULK_NONE || b->spin_hint) return 0;
+    memset(r, 0, sizeof *r);
+    r->count = 1, r->block[0] = at, r->loop[0] = 1, r->need[0] = 1, r->loops = 1;
+    return ir_loop_plan(g->blocks, g->order, g->count, r, 0, &loop, NULL);
+}
+
 static void mark(Graph *g, uint64_t pc) {
     int64_t to = pc ? find(g, pc) : -1;
     if (to >= 0) g->root[to] = 1;
@@ -219,7 +233,10 @@ int ir_region_plan(IrRegionPlan *plan, const IrBlock *const *blocks, const uint3
         if (g.root[i]) roots[nroots++] = i, queued[i] = 1;
     for (uint32_t i = 0; i < nroots; ++i) {
         IrRegion *r = &plan->regions[plan->count];
-        if (alone(blocks[roots[i]])) continue;
+        if (alone(blocks[roots[i]])) {
+            if (single(&g, roots[i], r)) plan->rooted[roots[i]] = (int32_t)plan->count++;
+            continue;
+        }
         grow(&g, roots[i], r);
         for (uint32_t k = 0; k < r->count; ++k) {
             uint32_t op = 0, to_at;

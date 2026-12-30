@@ -118,7 +118,7 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   共享页边界的 8 字节写和 `memcpy`、两层 fork 加周围的 munmap 和 mprotect，与原生逐行相同；以前第 1 行就不同，第 2 个
   用例挂住。
 - **块搬了家，记着旧地址的都要重读。** 第一次写让进程换到自己的块，别处可能还拿着旧块的宿主地址：解释器的
-  TLB、AOT 上下文的页缓存、模块的全局量和局部变量。`GuestPaged.moves` 只在一处加（`own`），这些地方把它和
+  TLB、AOT 上下文的页缓存和它留着的内存范围（[61-regions.md](61-regions.md) 10.7）、模块的全局量和局部变量。`GuestPaged.moves` 只在一处加（`own`），这些地方把它和
   映射的代际一起比（`wasm_space_moves`、`proc_ctx_gen`），变了就全丢掉。翻译出的代码自己碰到要先复制的写时，
   不在模块里换块，而是当成出错离开，由解释器写，再进来时一切重读：模块的局部变量里可能还有同一块的读地址，
   换了块没有办法告诉它。以前由几个写的地方各自加代际，内核替 guest 写内存（`wait4` 的状态、`read`）时漏了，
@@ -251,6 +251,18 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
   线程（vmia-mt.wasm）的翻译出的代码在看到映射变了之前，读到的是一张全零的表（走慢路径），不是已经给了别人的内存。
   备用的段被下一个段拿去之后，还拿着旧段缓存（`IrWasmContext.bands`）的线程访问旧段的地址会落到新段的内存上：只有
   一个线程在别的线程取消映射的同时还在用那块内存的 guest 会这样，和翻译出的代码的 TLB 留着的块一样，没有处理。
+- **取消一大片映射只看有的段**（`guest_paged_bands_unmap`）：范围跨的段位比现有的段多时按段的列表走，否则按地址找。
+  `exec` 和退出取消的是整个 47 位地址空间（`mm_reset`），以前每 64 MiB 找一次段，两百万次，占 `busybox true` 一次
+  fork+exec 的一半时间。表也只走到用过的最高那块（`GuestPaged.used`，只升不降，段重新启用时归零）：判断段空没空、
+  清空、`wasm_aot_ctx_prepare` 找最长的一段连续内存，都不再走完整张表。
+- **映射变了要重读什么**：会改映射的系统调用之后，worker 让从表里读来的东西失效（`mappings_changed`：翻译代码的上下文、
+  解释器的 TLB，留着的块再和代码比一遍）；从某段字节推出来的东西（验证过的 musl 代码段、跳转缓存）只在 core 说那一段
+  变了时丢（`exec_invalidate` 的范围、宿主的 `changed`）。以前前一种也丢掉验证过的 musl，每次 `mmap` 或 `munmap` 之后
+  下一个 musl 入口都要把整个代码段再比一遍。测试：`tests/core/test_guest_paged_bands.c` 的 `unmap_ranges`（检查 E），
+  `tests/wasm/libc_patched.c`（检查 V：程序在映射来来去去之间改写、改回 `strcmp` 的代码）。
+  实测（Node 22，x86-64 Linux 容器，4 核，新旧交替 5 轮取中位数）：`sh` 起 60 个 `busybox true` 1592 → 642 ms；
+  `awk` 5 万圈的数组循环（musl 约每 26 圈 `mmap`、`munmap` 一次）4010 → 3455 ms；不起进程也不改映射的 `sh` 循环不变。
+  `vmia-mt.wasm` 里线程不停地映射和取消映射的 `tests/matrix/mm_churn.c 4 0`（各 3 轮）20.8 → 7.9 s。浏览器里没有测。
 - **快照**：不可访问的区域只存表里有的页（`MmHost.held`，`host/nommu/paged_space.c` 的 `host_held`：没有段的那一片
   整段跳过，1 TiB 的预留查 16384 次段表），恢复时区域按 `PROT_NONE` 映射（不进表），存下的那几段先开成可读写、立即
   写入、再随整个区域改回 `PROT_NONE`：表里有、不可访问，与拍摄前一样（[11-snapshot.md](11-snapshot.md) 的"内存"）。

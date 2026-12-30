@@ -191,6 +191,54 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
     return window->slot[guest >> window->shift] + (uintptr_t)(guest & mask);
 }
 
+// Pages of a paged window that follow each other on the host as they do for the guest: `bytes` bytes
+// from guest address `low` on, at `host`.
+typedef struct GuestWindowExtent {
+    uint64_t low;
+    uint64_t bytes;
+    uintptr_t host;
+} GuestWindowExtent;
+
+// The host address of page number `page`, whose bytes are in its chunk's slot and which allows `need`
+// as it is; else 0.
+static inline uintptr_t guest_window_paged_page(const GuestWindow *window, uint64_t page, unsigned need) {
+    unsigned test = need | GUEST_WINDOW_PAGE_LAZY | GUEST_WINDOW_PAGE_APART |
+                    (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
+    unsigned shift = window->shift - GUEST_WINDOW_PAGE_SHIFT;
+    uintptr_t slot = window->slot[page >> shift];
+    if (!slot || (window->pages[page] & test) != need) return 0;
+    return slot + ((uintptr_t)(page & ((UINT64_C(1) << shift) - 1)) << GUEST_WINDOW_PAGE_SHIFT);
+}
+
+// The extent of pages allowing `need` that [guest, guest + bytes) lies in, and as much of it on each
+// side as begins within `reach` bytes. 0: there is none, not even of that. Unlike an access's, it
+// may go on from chunk to chunk.
+static inline int guest_window_paged_extent(const GuestWindow *window, uint64_t guest, uint32_t bytes, unsigned need,
+                                            uint32_t reach, GuestWindowExtent *out) {
+    if (guest >= window->size) {
+        if (!window->high_window) return 0;
+        uint64_t base = 0;
+        const GuestWindow *sub = window->high_window(window, guest, &base);
+        if (!sub || !guest_window_paged_extent(sub, guest - base, bytes, need, reach, out)) return 0;
+        out->low += base;
+        return 1;
+    }
+    if (!bytes || window->size - guest < bytes) return 0;
+    enum { PAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
+    uint64_t low = guest >> GUEST_WINDOW_PAGE_SHIFT, last = (guest + bytes - 1) >> GUEST_WINDOW_PAGE_SHIFT;
+    uint64_t end = low, pages = window->size >> GUEST_WINDOW_PAGE_SHIFT;
+    uintptr_t host = guest_window_paged_page(window, low, need);
+    if (!host) return 0;
+    while (++end < pages && (end <= last || (end << GUEST_WINDOW_PAGE_SHIFT) - guest < reach))
+        if (guest_window_paged_page(window, end, need) != host + (uintptr_t)(end - low) * PAGE) break;
+    if (end <= last) return 0;
+    while (low && guest - (low << GUEST_WINDOW_PAGE_SHIFT) < reach && host > PAGE &&
+           guest_window_paged_page(window, low - 1, need) == host - PAGE)
+        --low, host -= PAGE;
+    *out = (GuestWindowExtent){low << GUEST_WINDOW_PAGE_SHIFT, (end - low) << GUEST_WINDOW_PAGE_SHIFT, host};
+    return 1;
+}
+
 // The host address of guest address `guest`; in a chunked window, one of a chunk the host holds
 // nothing for is not canonical; in a paged one, it is 0.
 static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t guest) {

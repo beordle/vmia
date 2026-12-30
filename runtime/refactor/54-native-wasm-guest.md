@@ -26,11 +26,19 @@
 ### 2.3 独立线性内存与 O(1) 按需精准同步
 
 - Guest `.wasm` 持有自己独立的 `WebAssembly.Memory`（无需 `-fPIC` 动态重定位，也避免 guest 越界写破坏 VMIA 内核内存）。
-- `vmia.mjs` 通过 `#nativeWasmSyncSyscall` 按 syscall 语义做精准字节区间拷贝（`#nativeWasmSyncRange`）：
+- `guest_mirror.mjs` 的 `mirrorSyscall` 按 syscall 语义做精准字节区间拷贝（`mirrorRange`）：
   - 纯标量 syscall（`getpid`、`close`、`lseek`、`exit_group`、`clone` 等）**同步 0 字节**；
   - `write`/`read`/`openat`/`pipe2`/`uname`/`clock_gettime`/`wait4`/`fstat`/`getdents64` 等仅拷贝实际触碰的指针区间；
   - 当 guest 通过 `memory.grow`（如 `malloc`）扩容内存时，在进入 `core/` 前自动扩展 `WasmSpace` 映射。
 - 嵌入方从 `vmia.mjs` 的 `programMemory`（`{bytes, limit}`）读到正在运行的 guest 自己的内存：内核的内存（`onMemory`）里没有它。共享内存的 `limit` 是链接时的 `--max-memory`，其余是 4 GiB（模块自己的上限从外面读不到）。guest 一直占着线程时定时器不会触发，所以要在 `stdout`、`stderr` 之类的回调里读。
+
+每个线程都用同一份同步表（`embed/js/guest_mirror.mjs`）：跑内核的那个线程和 guest 的其他线程各有一个内核实例，
+但哪个调用读写哪些字节只写一次。线程还要做两件事：
+- 调用前把 guest 新增长的内存告诉内核（`mirrorGrowth`），否则内核认为刚分配的地址不存在；镜像块的查找和增长在
+  地址空间的锁下进行（`native_wasm_lock_space`），因为几个线程会同时来。
+- 别的线程增长共享内存后，本线程的 `memory.buffer` 可能还是旧长度，用之前先刷新（`embed/js/shared_memory.mjs`）。
+
+`tests/wasm/native_wasm_thread_files.mjs` 让一到八个线程在内存增长的同时做文件调用，并逐字节核对。
 
 ### 2.4 `vmia.meta` 特征码与零 AST 流式插桩（`runtime/embed/js/wasm_stream_instrument.mjs`）
 
@@ -82,6 +90,14 @@
 SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.mjs` 给它一个专门的 worker（`native_wasm_mt_worker.mjs`），线程在里面一口气跑完，不经 M:N 调度（2.7 是另一条路：`CLONE_THREAD`）。这样的线程等 futex 是在 guest 线性内存上 `Atomics.wait`，core 的 futex（`core/event/futex.c`）里没有它；主线程在有这种 worker 时也一样。所以凡是叫醒或搬动等待者的操作都得在 `handleSharedFutex` 里答，送进 core 的那一个找不到人，等待者就永远睡着：`FUTEX_WAIT`/`WAIT_BITSET`、`FUTEX_WAKE`/`WAKE_BITSET`、`FUTEX_REQUEUE`、`FUTEX_CMP_REQUEUE`、`FUTEX_WAKE_OP`。`Atomics` 不能把等待者挪到另一个字上，所以要被 requeue 的等待者改为直接叫醒：这是 futex 等待者本来就得容忍的虚假唤醒，结果和 Linux 一样（`FUTEX_REQUEUE` 返回叫醒的个数，`FUTEX_CMP_REQUEUE` 加上搬走的个数）。`FUTEX_WAKE_OP` 用 `Atomics` 的原子操作改第二个字，比较和 Linux 的 `futex_atomic_op_inuser` 一样（移位超过 31 取低 5 位，未知的操作和比较是 `ENOSYS`）。
 
 修之前（2026-12-16 查清）：只有 WAIT 和 WAKE 在 JavaScript 里，其余送进 core。musl 的 `pthread_cond_broadcast` 只放第一个等待者，每个醒来的等待者拿到互斥锁后用 `FUTEX_REQUEUE` 把下一个挪到锁上；core 里没有等待者，下一个就一直睡在自己的 barrier 上（值已是 0），`join` 它的主线程也跟着睡。`native_wasm_mt_pthread.mjs` 的 C++ 用例在 8 个并行时 1320 次里挂 10 次（C++ 运行时里两个线程同时等同一个条件变量时才走到 requeue），CI 的 `vmia:ci-linux-3` 曾挂一个多小时。现在用例 `c_cond_broadcast_mt` 每轮广播给 3 个等待者，300 轮；改前 3 次挂 3 次。
+
+**这些 worker 由谁建。** 浏览器启动一个 worker 要用建它的那个线程的事件循环。guest 的线程建了另一个线程，接着在 `Atomics.wait` 里等它，事件循环就停了：在 WebKit 里新 worker 永远起不来，两边一直互等。所以 worker 只由 `thread_spawner.mjs` 建，它自己也是一个 worker，不跑 guest 的代码，也从不等待；要线程的一方（主线程，或另一个线程）发一条消息就可以立刻睡下。线程因此没有数量上限，也不用预先建好；每个 worker 的内核栈和 TLS 归它管，线程结束后留给下一个。`Vmia.load` 在 guest 开始之前等它就绪。
+
+**怎么停。** WebKit 停不掉无限期睡在 `Atomics.wait` 里的 worker，它建的 worker 也跟着留下，所以 futex 的等待分段（没有快照机制时每段 100 毫秒）。
+
+2026-12-28 在 WebKitGTK 2.52.6（Linux x86-64，`tests/wasm/webkit.mjs`）上，guest 不插桩：改之前建一个线程并等它，12 秒没有结果；改之后 24 个线程一个建一个 1.2 秒，40 个同时存在 1.0 秒，中途结束网页的 worker 后线程不再运行。
+
+**怎么结束程序。** `exit`、`execve` 和崩溃都发生在 guest 调用 JavaScript 的途中，得把它的调用栈整个丢掉。抛 JavaScript 异常不行：C++ 的 `catch (...)` 会接住它，而 `std::terminate` 里正有一个，于是 `abort` 永远不结束。`guest_exit.mjs` 的 `endGuest` 因此用一个真的 wasm trap，它不会被 wasm 接住，JavaScript 再抛出同一个对象也一样；结束的原因记在旁边，外层用 `reasonOf` 取回。别的线程 `exit_group` 或崩溃时，睡在 `Atomics.wait` 里的线程没人叫醒，所以每段等待之后问一次 core 程序是否已经结束。检查：`tests/wasm/native_wasm_exit.mjs`（在 Node，主线程和另一个线程各四种结束方式）；2026-12-29 同样的程序在 WebKitGTK 2.52.6 上也都结束。
 
 优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
 
