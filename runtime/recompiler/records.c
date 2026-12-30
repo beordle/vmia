@@ -212,7 +212,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (!address(r, i, blk, k, &node, &d)) continue;
                 uint32_t x = set_of(r, &b, find(r, node, &dr));
                 IrType ty = (IrType)(op->op == IR_LOAD ? op->ty : op->sty);
-                if (x == UINT32_MAX || put(&b.sets[x], dr + d, ir_type_bytes(ty), op->op == IR_LOAD, op->op == IR_STORE) < 0)
+                if (x == UINT32_MAX || put(&b.sets[x], d, ir_type_bytes(ty), op->op == IR_LOAD, op->op == IR_STORE) < 0)
                     return build_free(&b), rc_records_destroy(r), -1;
                 if (b.sets[x].last_func != i) b.sets[x].funcs++, b.sets[x].last_func = (uint32_t)i;
                 r->accesses++;
@@ -254,7 +254,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     }
                     if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
                     // The same address: the caller's root + d1 is the callee's root + d2.
-                    if (from != to) b.hands[b.nhands++] = (Hand){from, to, d1 - d2};
+                    if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0};
                 }
             }
             // And what the callee reaches through an address it returns, the caller's value of
@@ -282,7 +282,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                             b.hands = q, b.hands_cap = cap;
                         }
                         if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
-                        if (from != to) b.hands[b.nhands++] = (Hand){from, to, d1 - d2};
+                        if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0};
                     }
                 }
             }
@@ -313,9 +313,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         set->f = NULL;
         if (!rec->nfields) continue;
         qsort(rec->fields, rec->nfields, sizeof *rec->fields, by_place);
-        rec->low = rec->fields[0].at;
         for (size_t k = 0; k < rec->nfields; ++k) {
-            rec->fields[k].at -= rec->low;
             own += rec->fields[k].loads + rec->fields[k].stores;
             if (m && rec->fields[k].at < rec->fields[m - 1].at + rec->fields[m - 1].bytes) rec->mixed = 1;
             m++;
@@ -333,7 +331,7 @@ int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uin
     uint32_t root = find(r, node, &dr);
     if (r->record[root] == UINT32_MAX || !r->records[r->record[root]].nfields) return 0;
     *record = r->record[root];
-    *at = dr + d - r->records[*record].low;
+    *at = d;
     return 1;
 }
 
@@ -347,7 +345,7 @@ int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_
         uint32_t root = find(r, r->first[fi] + nops + (uint32_t)k, &d);
         if (r->record[root] == UINT32_MAX || !r->records[r->record[root]].nfields) return 0;
         *record = r->record[root];
-        *at = d - r->records[*record].low;
+        *at = 0;
         return 1;
     }
     return 0;
@@ -361,7 +359,8 @@ void rc_records_print(const RcRecords *r, FILE *out) {
         fprintf(out, "record %zu: %zu fields, accessed in %" PRIu32 " functions%s\n", x, rec->nfields, rec->funcs,
                 rec->mixed ? "; fields overlap" : "");
         for (size_t k = 0; k < rec->nfields; ++k) {
-            fprintf(out, "  +%#" PRIx64 " %" PRIu32 " bytes: ", (uint64_t)rec->fields[k].at, rec->fields[k].bytes);
+            fprintf(out, "  %s%#" PRIx64 " %" PRIu32 " bytes: ", rec->fields[k].at < 0 ? "-" : "+",
+                    (uint64_t)(rec->fields[k].at < 0 ? -rec->fields[k].at : rec->fields[k].at), rec->fields[k].bytes);
             if (rec->fields[k].loads + rec->fields[k].stores) fprintf(out, "%" PRIu32 " loads, %" PRIu32 " stores\n", rec->fields[k].loads, rec->fields[k].stores);
             else fputs("a callee's\n", out);
         }
@@ -375,7 +374,7 @@ void rc_records_print(const RcRecords *r, FILE *out) {
             int64_t at;
             if (slot->bytes != 8 || slot->v128 || !rc_stack_bit(r->s->funcs[i].takes, slot->offset)) continue;
             if (!rc_records_parameter(r, i, slot->offset, &record, &at)) continue;
-            fprintf(out, "function %" PRIx64 " %s: record %" PRIu32 " at %" PRId64 "\n", p->funcs[i]->entry, slot->name + 2, record, at);
+            fprintf(out, "function %" PRIx64 " %s: record %" PRIu32 "\n", p->funcs[i]->entry, slot->name + 2, record);
         }
     }
 }

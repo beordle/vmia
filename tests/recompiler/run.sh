@@ -210,7 +210,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     # Across a call it goes one way: the callers' values have the node's fields as "a callee's", and
     # the function that walks the tree takes its address in its first argument's register.
     node=$(sed -n 's/^record \([0-9]*\): 4 fields, accessed in 1 functions$/\1/p' "$dir/records.txt" | head -1)
-    grep -q "^function [0-9a-f]* rdi: record $node at 0\$" "$dir/records.txt" ||
+    grep -q "^function [0-9a-f]* rdi: record $node\$" "$dir/records.txt" ||
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }

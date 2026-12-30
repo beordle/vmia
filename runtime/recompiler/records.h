@@ -4,7 +4,9 @@
 // The records the program reaches through addresses it holds in values: what `mem64(v + 0x18)` is
 // a field of.
 //
-// A value is an address of a record where a load or a store goes through it plus a constant. Inside
+// A value is an address of a record where a load or a store goes through it plus a constant; the
+// record's places are counted from that value (the values that come together in a PHI are at the
+// same place: only such are joined). Inside
 // a function, two values are addresses into the same record, a known distance apart, where one is
 // the other plus a constant and where both come together (a PHI): such values are one record, whose
 // fields are the places and sizes of the accesses through any of them. Across a call it goes one
@@ -23,7 +25,7 @@
 #include "stack.h"
 
 typedef struct RcField {
-    int64_t at;      // from the record's start (the lowest place anything is joined at is 0)
+    int64_t at;      // from the address the function got (as an argument, from a call, out of memory, by arithmetic): what C writes after ->
     uint32_t bytes;
     uint32_t loads, stores; // accesses in the program's code (not in a run) through the record's own values; both 0: a callee's
 } RcField;
@@ -33,7 +35,6 @@ typedef struct RcRecord {
     size_t nfields;
     uint32_t funcs;  // 1 where the function of its values accesses it itself, else 0
     uint8_t mixed;   // two fields overlap and are not the same
-    int64_t low;     // the place, from the root of its values, of its lowest field: the record's 0
 } RcRecord;
 
 typedef struct RcRecords {
