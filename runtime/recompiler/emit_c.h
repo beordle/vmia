@@ -27,6 +27,7 @@
 
 #include "frame.h"
 #include "stack.h"
+#include "types.h"
 #include "values.h"
 
 #include <stddef.h>
@@ -96,6 +97,7 @@ typedef struct RcEmitC {
     // result. Wants RC_LEVEL_FRAME and its analyses. It is not run: what vouches for it is the
     // running form of the same level, written from the same analyses by the same statements.
     int reading;
+    const RcTypes *types;
     size_t framed; // of the functions written in the reading form, those without a stack pointer
 } RcEmitC;
 
@@ -105,7 +107,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // `stack` is needed from RC_LEVEL_CHECKED on, and may be NULL below.
 // After rc_emit_c_begin at RC_LEVEL_FRAME: what follows is the reading form, and the program's
 // functions are declared.
-void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack);
+// `types` (types.h), or NULL: every register is then 64 bits of no kind.
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types);
 // `frames` from RC_LEVEL_FRAME on.
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
                        char *why, size_t why_size);

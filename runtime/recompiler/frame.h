@@ -71,6 +71,9 @@ typedef struct RcObject {
     uint32_t bytes;
     uint8_t scalar;  // one cell of 1, 2, 4 or 8 bytes, which is all of it but padding
     uint8_t leaves;  // it starts where an address left
+    uint8_t record;  // not a scalar, and every access the function makes of it is one of its fields: its cells, which do not overlap
+    uint32_t element; // not 0: its address is used with a multiple of this many bytes added that is no constant (an array's
+                      // elements; 1: bytes), and what the function accesses of it by a constant is such elements
 } RcObject;
 
 typedef struct RcFrame {
@@ -81,6 +84,9 @@ typedef struct RcFrame {
     size_t ncells;
     int64_t *left;    // every address that left (escapes), in no order, some twice
     size_t nleft, left_cap;
+    int64_t *indexed; // addresses something that is no constant is added to, and the step of each:
+    uint32_t *step;   // the constant that something is multiplied by, 1 when by none
+    size_t nindexed;
     uint8_t left_lost; // not all are in `left`: no objects
     uint8_t lost;      // a register that held an address of the frame is read after something not known to keep it: not whole
     RcObject *objects; // ascending, apart; only of a frame known whole

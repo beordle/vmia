@@ -6,6 +6,9 @@
 
 #include "recompiler/emitted.h"
 
+// A register the program uses as an address (types.h): the guest's own address, 64 bits.
+typedef uint64_t ptr_t;
+
 #define mem8(a) (*(uint8_t *)(uintptr_t)(a))
 #define mem16(a) (*(uint16_t *)(uintptr_t)(a))
 #define mem32(a) (*(uint32_t *)(uintptr_t)(a))

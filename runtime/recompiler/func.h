@@ -29,6 +29,11 @@ typedef struct RcSource {
     size_t (*jump_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
     // The same of the indirect call that ends the block at `pc`: the functions it was seen to call.
     size_t (*call_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
+    // Whether a run saw the register at state `offset` hold something that is no address (neither
+    // zero nor an address of mapped memory) when the function at `entry` was called (result 0) or
+    // when it returned (result 1). NULL: no run says. Such a register is not called an address
+    // (types.h), whatever the code does with it on a path the run did not take.
+    int (*not_address)(void *ctx, uint64_t entry, uint32_t offset, int result);
 } RcSource;
 
 // An edge of a function's control flow: from the block `from` to the block `to` (indices of blocks).

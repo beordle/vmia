@@ -58,6 +58,22 @@ static int apart(const RcCell *c) { return c->variable || c->link || c->kept; }
 static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_SAVED; }
 
 // The frame's objects (frame.h), once its cells are what they are.
+// An address of the frame with something added that is no constant: an array's element, the
+// step what that something is multiplied by.
+static void indexed(RcFrame *f, int64_t at, uint32_t step) {
+    for (size_t i = 0; i < f->nindexed; ++i)
+        if (f->indexed[i] == at) {
+            if (step < f->step[i]) f->step[i] = step;
+            return;
+        }
+    int64_t *p = realloc(f->indexed, (f->nindexed + 1) * sizeof *p);
+    if (p) f->indexed = p;
+    uint32_t *q = p ? realloc(f->step, (f->nindexed + 1) * sizeof *q) : NULL;
+    if (!q) return; // forgotten: the object is then bytes
+    f->step = q;
+    f->indexed[f->nindexed] = at, f->step[f->nindexed++] = step;
+}
+
 static int objects(RcFrame *out) {
     if (!out->whole || out->left_lost) return 0;
     // Where something starts or ends for certain: an address that left; a cell that is apart; a cell
@@ -110,6 +126,26 @@ static int objects(RcFrame *out) {
         if (ncells == 1 && first->at == o.at && !first->mixed && (first->bytes == 1 || first->bytes == 2 || first->bytes == 4 || first->bytes == 8) &&
             (o.bytes == first->bytes || (!leaves && o.bytes <= 8)))
             o.scalar = 1, o.bytes = first->bytes;
+        // What it is made of. An array: its address is indexed, and what is accessed of it by a
+        // constant is elements. A record: its cells are its fields.
+        uint32_t step = 0;
+        for (size_t k = 0; k < out->nindexed; ++k)
+            if (out->indexed[k] == o.at) step = out->step[k];
+        int bytes_only = 1;
+        int fields = !o.scalar && ncells > 0, elements = !o.scalar && (step == 1 || step == 2 || step == 4 || step == 8) && o.bytes % step == 0;
+        const RcCell *before = NULL;
+        for (size_t k = 0; k < out->ncells; ++k) {
+            const RcCell *c = &out->cells[k];
+            if (c->at < o.at || c->at >= o.at + (int64_t)o.bytes) continue;
+            int plain = !c->mixed && (c->bytes == 1 || c->bytes == 2 || c->bytes == 4 || c->bytes == 8) && c->at + (int64_t)c->bytes <= o.at + (int64_t)o.bytes;
+            fields &= plain && (!before || before->at + (int64_t)before->bytes <= c->at);
+            elements = elements && (step == 1 || (!c->mixed && c->bytes % step == 0 && (c->at - o.at) % step == 0)); // or several at once: a copy
+            bytes_only &= c->bytes == 1;
+            before = c;
+        }
+        if (elements) o.element = step;
+        else if (fields && !step && bytes_only && ncells > 2) o.element = 1; // written a byte at a time: bytes
+        else if (fields && !step) o.record = 1;
         obj[nobj++] = o;
     }
     free(at);
@@ -221,6 +257,14 @@ static int frame(RcFrames *fr, size_t fi) {
                 if ((op->op == IR_ADD || op->op == IR_SUB) && rc_sp_frame(s, st->of[v])) continue; // moved by a constant
                 if (op->op == IR_EQ || op->op == IR_NE || op->op == IR_LTU || op->op == IR_LTS || op->op == IR_LEU || op->op == IR_LES)
                     continue; // compared: nothing of it goes on
+                if (op->op == IR_ADD && op->a != IR_NONE && op->b != IR_NONE) {
+                    const IrOp *other = &b->ops[n == 0 ? op->b : op->a];
+                    const IrOp *by = other->b != IR_NONE ? &b->ops[other->b] : NULL;
+                    uint32_t step = 1;
+                    if (by && ir_is_plain_const(by) && other->op == IR_SHL && by->imm < 16) step = UINT32_C(1) << by->imm;
+                    if (by && ir_is_plain_const(by) && other->op == IR_MUL && by->imm && by->imm < 65536) step = (uint32_t)by->imm;
+                    if (!ir_is_plain_const(other)) indexed(out, x.plus, step);
+                }
                 escape(out, x.plus);
             }
         }
@@ -374,7 +418,7 @@ int rc_frames_build(RcFrames *fr, const RcStack *s) {
 }
 
 void rc_frames_destroy(RcFrames *fr) {
-    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects);
+    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects), free(fr->funcs[i].indexed), free(fr->funcs[i].step);
     free(fr->funcs);
     memset(fr, 0, sizeof *fr);
 }
@@ -427,7 +471,11 @@ void rc_frames_print(const RcFrames *fr, FILE *out) {
                     c->maybe_passed ? "; may be passed to a callee" : "", c->link ? "; a call's return address" : c->variable ? "; private, a variable" : c->kept ? "; kept" : rc_cell_private(f, c) ? "; private" : "");
         }
         for (size_t k = 0; k < f->nobjects; ++k)
-            fprintf(out, "  object %+" PRId64 " %" PRIu32 " bytes%s%s\n", f->objects[k].at, f->objects[k].bytes, f->objects[k].scalar ? "; a scalar" : "",
-                    f->objects[k].leaves ? "; its address leaves" : "");
+        {
+            const RcObject *o = &f->objects[k];
+            fprintf(out, "  object %+" PRId64 " %" PRIu32 " bytes%s", o->at, o->bytes, o->scalar ? "; a scalar" : o->record ? "; a record" : "");
+            if (o->element) fprintf(out, "; an array of elements of %" PRIu32 " byte%s", o->element, o->element > 1 ? "s" : "");
+            fprintf(out, "%s\n", o->leaves ? "; its address leaves" : "");
+        }
     }
 }

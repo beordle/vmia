@@ -34,6 +34,7 @@
 #include "recompiler/program.h"
 #include "recompiler/frame.h"
 #include "recompiler/stack.h"
+#include "recompiler/types.h"
 #include "recompiler/values.h"
 
 #include <dlfcn.h>
@@ -67,6 +68,7 @@ static X86CpuState cpu;
 static X86CpuEnv cpu_env;
 static IrInterp interp;
 static IrMemory memory;
+static uint64_t image0, image1; // the program's segments, read-only data included
 static uint64_t text0, text1, data0, data1, brk_top = HEAP, map_top = MAPS;
 static Block **blocks;     // by address in the text
 static uint8_t *called;    // addresses a call went to
@@ -664,6 +666,9 @@ static int compare(const RcEmitted *f, IrExit *exit) {
 
 // ---- running -----------------------------------------------------------------------------------
 
+static void entered_with(uint64_t target);
+static void returned_with(uint64_t target);
+
 static void run(uint32_t compare_runs) {
     int after_call = 1; // the entry counts as called
     for (;;) {
@@ -692,6 +697,7 @@ static void run(uint32_t compare_runs) {
                 for (uint32_t o = 0; o + 8 <= c->kept; o += 8)
                     if (memcmp(c->above + o, (const void *)(uintptr_t)(c->sp_called + 8 + o), 8)) saw(&changed_above, c->from, 8 + o);
                 saw(&moves, c->from | pc << 32, sp - c->sp_from);
+                returned_with(c->target);
                 break;
             }
             access_pc = pc;
@@ -707,6 +713,7 @@ static void run(uint32_t compare_runs) {
                 Pending *c = &pending[npending++];
                 uint64_t entered = cpu.gpr[X86_RSP], top = STACK + STACK_SIZE;
                 *c = (Pending){.from = pc, .ret = rc_block_end(&k->b), .sp_from = sp, .sp_called = entered, .target = exit.pc};
+                entered_with(exit.pc);
                 if (entered >= STACK && entered + 8 < top) {
                     c->kept = top - entered - 8 < KEPT ? (uint32_t)(top - entered - 8) & ~7u : KEPT;
                     memcpy(c->above, (const void *)(uintptr_t)(entered + 8), c->kept);
@@ -742,6 +749,7 @@ static void load(const char *path, int argc, char **argv) {
     }
     lo &= ~UINT64_C(4095);
     hi = (hi + 4095) & ~UINT64_C(4095);
+    image0 = lo, image1 = hi;
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, rw = PROT_READ | PROT_WRITE;
     if (mmap((void *)(uintptr_t)lo, hi - lo, rw, flags, -1, 0) != (void *)(uintptr_t)lo ||
         mmap((void *)(uintptr_t)STACK, STACK_SIZE, rw, flags, -1, 0) != (void *)(uintptr_t)STACK ||
@@ -859,13 +867,74 @@ static size_t fact_syscalls(void *ctx, uint64_t pc, const uint64_t **numbers) {
     return seen_targets(&syscalls, pc, numbers);
 }
 
+// What the general registers held each time the run called a function, against what the types say
+// its parameters are (types.h): zero, an address of mapped memory, or neither.
+typedef struct Entered {
+    uint64_t target, n;
+    uint64_t zero[16], mapped[16];
+    uint64_t returned, result_zero, result_mapped; // what rax held when it returned
+} Entered;
+static Entered *entered_at;
+static size_t entered_n, entered_cap;
+
+static int mapped_address(uint64_t a) {
+    Region r[4];
+    size_t n = regions(r);
+    if (a >= image0 && a <= image1) return 1;
+    for (size_t i = 0; i < n; ++i)
+        if (a >= r[i].at && a - r[i].at <= r[i].size) return 1; // or one past its end
+    return 0;
+}
+
+static Entered *entered_find(uint64_t target, int add) {
+    if (!entered_cap) return NULL;
+    for (size_t h = (size_t)(target * UINT64_C(0x9e3779b97f4a7c15) >> 40);; ++h) {
+        Entered *e = &entered_at[h & (entered_cap - 1)];
+        if (e->n && e->target == target) return e;
+        if (!e->n) return add ? (e->target = target, entered_n++, e) : NULL;
+    }
+}
+
+static void entered_with(uint64_t target) {
+    if (!emit_path) return;
+    if (2 * (entered_n + 1) > entered_cap) {
+        size_t old = entered_cap;
+        Entered *was = entered_at;
+        entered_cap = old ? 2 * old : 1024, entered_n = 0;
+        entered_at = calloc(entered_cap, sizeof *entered_at);
+        if (!entered_at) die("out of memory", 0);
+        for (size_t i = 0; i < old; ++i)
+            if (was[i].n) *entered_find(was[i].target, 1) = was[i];
+        free(was);
+    }
+    Entered *e = entered_find(target, 1);
+    e->n++;
+    for (int r = 0; r < 16; ++r) e->zero[r] += !cpu.gpr[r], e->mapped[r] += cpu.gpr[r] && mapped_address(cpu.gpr[r]);
+}
+
+static void returned_with(uint64_t target) {
+    Entered *e = entered_find(target, 0);
+    if (!e) return;
+    e->returned++, e->result_zero += !cpu.gpr[X86_RAX], e->result_mapped += cpu.gpr[X86_RAX] && mapped_address(cpu.gpr[X86_RAX]);
+}
+
+// RcSource.not_address.
+static int not_address(void *ctx, uint64_t entry, uint32_t offset, int result) {
+    (void)ctx;
+    const Entered *e = entered_find(entry, 0);
+    size_t gpr = offsetof(__typeof__(cpu), gpr);
+    if (!e || offset < gpr || offset >= gpr + 16 * 8) return 0;
+    size_t r = (offset - gpr) / 8;
+    return result ? r == X86_RAX && e->result_zero + e->result_mapped < e->returned : e->zero[r] + e->mapped[r] < e->n;
+}
+
 static int by_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y;
 }
 
 static void emit_functions(const char *dir) {
-    RcSource source = {NULL, lift, jump_targets, call_targets};
+    RcSource source = {NULL, lift, jump_targets, call_targets, NULL};
     RcProgram p;
     size_t written = 0, changed = 0, refused = 0, nblocks = 0, nentries = 0, outside = 0, nflows = 0, upward = 0, largest = 0;
     char name[4096];
@@ -955,6 +1024,8 @@ static void emit_functions(const char *dir) {
     if (rc_stack_build(&stack, &values)) die("out of memory", 0);
     RcFrames frames;
     if (rc_frames_build(&frames, &stack)) die("out of memory", 0);
+    RcTypes types;
+    if (rc_types_build(&types, &stack, &(RcSource){.not_address = not_address})) die("out of memory", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) {
         const RcFunc *f = p.funcs[i];
         RcEmitC e;
@@ -986,7 +1057,7 @@ static void emit_functions(const char *dir) {
         FILE *out = fopen(name, "w");
         if (!out) die("cannot write the reading form", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        rc_emit_c_reading_begin(&e, &stack);
+        rc_emit_c_reading_begin(&e, &stack, &types);
         for (size_t i = 0; i < p.nfuncs; ++i) {
             if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
             else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
@@ -1092,6 +1163,7 @@ static void emit_functions(const char *dir) {
     // The frames' objects (frame.h), and whether the run agrees: no access reaches across the end
     // of the object it starts in, and a callee reaches only what an address that left leads to or
     // what it was passed.
+    size_t in_made = 0, off_made = 0; // accesses of records and arrays: a field or an element, or not
     size_t reach_all = 0, reach_callee = 0, reach_across = 0, reach_unled = 0, reach_nowhere = 0, reach_shared = 0, leaving = 0, leaving_reached = 0;
     size_t all_blocks = 0, nobjects = 0;
     for (size_t i = 0; i < p.nfuncs; ++i) all_blocks += p.funcs[i]->nblocks, nobjects += frames.funcs[i].nobjects;
@@ -1134,6 +1206,11 @@ static void emit_functions(const char *dir) {
             if (fr->cells[k].at <= plus && plus < fr->cells[k].at + (int64_t)fr->cells[k].bytes) c = &fr->cells[k];
         reach_all++, reach_callee += (size_t)callee;
         const char *wrong = NULL;
+        if (o && (o->record || o->element > 1)) {
+            const RcCell *field = o->record ? rc_frame_cell(&frames, fi, plus) : NULL;
+            int fits = o->record ? field && field->bytes == bytes : (plus - o->at) % o->element == 0 && bytes == o->element;
+            in_made += fits, off_made += !fits;
+        }
         if (o && plus + (int64_t)bytes > o->at + (int64_t)o->bytes) wrong = "reaches across the end of its object", reach_across++;
         else if (!o && !c) wrong = "is at no known place", reach_nowhere++;
         else if (callee && !(o && o->leaves) && !(c && (c->passed || c->maybe_passed || c->reachable)))
@@ -1151,7 +1228,56 @@ static void emit_functions(const char *dir) {
             " their object, %zu by a callee where no address led, %zu at no known place; callees reached %zu of the %zu objects whose"
             " address leaves; %zu in code of several functions were left out\n",
             reach_all, reach_callee, nobjects, reach_across, reach_unled, reach_nowhere, leaving_reached, leaving, reach_shared);
+    {
+        size_t records = 0, arrays = 0, bytes_arrays = 0, all = 0;
+        for (size_t i = 0; i < p.nfuncs; ++i)
+            for (size_t k = 0; k < frames.funcs[i].nobjects; ++k) {
+                const RcObject *o = &frames.funcs[i].objects[k];
+                all++, records += o->record, arrays += o->element > 1, bytes_arrays += o->element == 1;
+            }
+        fprintf(stderr,
+                "rc_guest: objects: of %zu, %zu are records, %zu arrays of elements of 2, 4 or 8 bytes and %zu of bytes; the run's accesses of records "
+                "and arrays: %zu a field or an element, %zu something else\n",
+                all, records, arrays, bytes_arrays, in_made, off_made);
+    }
     free(where), free(object_reached), free(object_base);
+    snprintf(name, sizeof name, "%s/types.txt", dir);
+    FILE *ttext = fopen(name, "w");
+    if (!ttext) die("cannot write the types", 0);
+    rc_types_print(&types, ttext);
+    if (fclose(ttext)) die("cannot write the types", 0);
+    {
+        size_t params = 0, addresses = 0, narrow = 0, is_signed = 0, unread = 0, results = 0, result_addresses = 0, result_narrow = 0;
+        size_t seen = 0, seen_zero = 0, seen_mapped = 0, missed = 0, refuted = 0, result_refuted = 0, result_seen = 0, result_fine = 0;
+        size_t gpr = offsetof(__typeof__(cpu), gpr);
+        for (size_t i = 0; i < p.nfuncs; ++i) {
+            const Entered *e = entered_find(p.funcs[i]->entry, 0);
+            for (uint32_t o = 0; o / 8 < types.nreg; o += 8) {
+                if (!rc_stack_bit(stack.funcs[i].takes, o) || o < gpr || o >= gpr + 16 * 8) continue;
+                RcType ty = rc_types_takes(&types, i, o);
+                size_t r = (o - gpr) / 8;
+                refuted += types.funcs[i].never[o / 8] == 2;
+                params++, addresses += ty.address, narrow += ty.bits && ty.bits < 64, is_signed += ty.is_signed, unread += !ty.bits;
+                if (!e) continue;
+                if (ty.address) seen += e->n, seen_zero += e->zero[r], seen_mapped += e->mapped[r];
+                else if (ty.bits == 64 && e->mapped[r] == e->n) missed++;
+            }
+            if (types.result != UINT32_MAX && rc_stack_bit(stack.funcs[i].gives, types.result)) {
+                RcType ty = rc_types_gives(&types, i);
+                results++, result_addresses += ty.address, result_narrow += ty.bits && ty.bits < 64, result_refuted += types.funcs[i].gives_never == 2;
+                if (e && ty.address) result_seen += e->returned, result_fine += e->result_zero + e->result_mapped;
+            }
+        }
+        fprintf(stderr,
+                "rc_guest: types: %zu of %zu parameters in general registers are addresses, %zu are read in fewer than 64 bits (%zu with their sign), %zu "
+                "not at all; %zu of %zu results are addresses, %zu are read in fewer than 64 bits; in the run the parameters said to be addresses held "
+                "%zu values: %zu zero, %zu an address of mapped memory, %zu neither, and the results %zu: %zu neither; %zu parameters and %zu results the "
+                "code uses as addresses are not called so: the run saw them hold none; %zu parameters of 64 bits not said to be addresses held one "
+                "every time\n",
+                addresses, params, narrow, is_signed, unread, result_addresses, results, result_narrow, seen, seen_zero, seen_mapped,
+                seen - seen_zero - seen_mapped, result_seen, result_seen - result_fine, refuted, result_refuted, missed);
+    }
+    rc_types_destroy(&types);
     snprintf(name, sizeof name, "%s/frame.txt", dir);
     FILE *ftext = fopen(name, "w");
     if (!ftext) die("cannot write the frames", 0);

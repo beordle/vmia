@@ -5,7 +5,7 @@ import re
 import sys
 
 text = open(sys.argv[1]).read()
-bodies = re.split(r"(?m)^(?:void|uint64_t|IrV128) f_[0-9a-f]+\([^;{]*\) \{\n", text)[1:]
+bodies = re.split(r"(?m)^(?:void|IrV128|ptr_t|u?int(?:8|16|32|64)_t) f_[0-9a-f]+\([^;{]*\) \{\n", text)[1:]
 lines = sorted(b.count("\n") for b in bodies)
 count = lambda pattern: sum(len(re.findall(pattern, b)) for b in bodies)
 used = sum(len(set(re.findall(r"goto (L_[0-9a-f]+)", b))) for b in bodies)

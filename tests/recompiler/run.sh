@@ -106,9 +106,24 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             -I "$runtime" -fsyntax-only "$dir/reading.c"
         # Parameters in the order the program's own functions take them (the most taken first), those on
         # the stack after them, at the call too; a call by address is read for its result and arguments.
-        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rdi, uint64_t r_rsi) {$' "$dir/reading.c" ||
-            { echo "recompiler: the reading form has no function of two parameters and a result" >&2; exit 1; }
-        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rdi, uint64_t r_rsi, uint64_t r_rdx, uint64_t r_rcx, uint64_t r_r8, uint64_t r_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
+        # With what they are (types.h): hash(p, n) takes an address and gives 32 bits.
+        grep -q '^uint32_t f_[0-9a-f]*(ptr_t r_rdi, uint64_t r_rsi) {$' "$dir/reading.c" ||
+            { echo "recompiler: the reading form has no function of an address and a count that gives 32 bits" >&2; exit 1; }
+        grep -q '^[a-z0-9_]* f_[0-9a-f]*(.*int32_t [ar]_rdx.*) {$' "$dir/reading.c" && grep -q '^    uint64_t r_rdx = a_rdx;$' "$dir/reading.c" ||
+            { echo "recompiler: the reading form has no parameter extended with its sign, or none that is a name apart from its register" >&2; exit 1; }
+        grep -q ' types: [1-9][0-9]* of [0-9]* parameters in general registers are addresses, .* [1-9][0-9]* an address of mapped memory, 0 neither, and the results [0-9]*: 0 neither; ' \
+            "$out/emit.$level.log" || { grep ' types: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the types" >&2; exit 1; }
+        grep -q '^function [0-9a-f]*: takes rdi an address, rsi 64 bits,; gives 32 bits$' "$dir/types.txt" ||
+            { echo "recompiler: level $level: types.txt lacks hash(p, n)" >&2; exit 1; }
+        # The frame's objects by what they are made of: r[4] of the interpreter an array, indexed;
+        # a record's fields by name; a buffer written a byte at a time bytes.
+        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^    frame_[0-9]*\[r_[a-z0-9]*\] = ' "$dir/reading.c" ||
+            { echo "recompiler: the reading form has no array of the frame indexed by a register" >&2; exit 1; }
+        grep -q '^    struct { uint32_t f_0; uint32_t f_4; uint32_t f_8; } __attribute__((packed)) frame_[0-9]*;$' "$dir/reading.c" &&
+            grep -q '^    frame_[0-9]*\.f_4 = ' "$dir/reading.c" || { echo "recompiler: the reading form has no record of the frame with its fields" >&2; exit 1; }
+        grep -q ' objects: of [0-9]*, [1-9][0-9]* are records, [1-9][0-9]* arrays of elements of 2, 4 or 8 bytes and [1-9][0-9]* of bytes; ' "$out/emit.$level.log" ||
+            { grep ' objects: of' "$out/emit.$level.log" >&2; echo "recompiler: level $level: no record, array or bytes among the frames' objects" >&2; exit 1; }
+        grep -q '^uint32_t f_[0-9a-f]*(uint32_t [ar]_rdi, uint32_t [ar]_rsi, uint32_t [ar]_rdx, uint32_t [ar]_rcx, uint32_t [ar]_r8, uint32_t [ar]_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
             grep -q ' = f_[0-9a-f]*(r_rdi, r_rsi, r_rdx, r_rcx, r_r8, r_r9, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
             grep -q 'u32(stack_0)\|= stack_8;' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no arguments on the stack in a signature and at its call" >&2; exit 1; }
@@ -119,7 +134,8 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             { echo "recompiler: level $level: the reading form names no object of a frame"; exit 1; }
         [ "$(grep -c 'r_rsp = ' "$dir/reading.c")" -lt 20 ] ||
             { echo "recompiler: level $level: the reading form still moves the stack pointer"; exit 1; }
-        grep -q "; a call's return address\$" "$dir/frame.txt" && grep -q '^  object -[0-9]* [0-9]* bytes; its address leaves$' "$dir/frame.txt" ||
+        grep -q "; a call's return address\$" "$dir/frame.txt" && grep -q '^  object -[0-9]* [0-9]* bytes; an array of elements of 4 bytes; its address leaves$' "$dir/frame.txt" &&
+            grep -q '^  object -[0-9]* [0-9]* bytes; a record; its address leaves$' "$dir/frame.txt" ||
             { echo "recompiler: level $level: frame.txt has no call's return address or no object"; exit 1; }
         # What nobody reads is not written: no register that only points into the frame, saved registers
         # that are only saved and restored are not there, RC_IN and RC_OUT only where a helper sees the state.

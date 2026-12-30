@@ -422,7 +422,7 @@ static int hands_known(const RcStack *s, const RcLeave *leave, const RcSlot *slo
            (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].maybe, slot->offset));
 }
 
-static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too) {
+static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too, RcHandBits *hand, void *ctx) {
     const RcFuncValues *fv = &s->v->funcs[fi];
     const RcSsa *ssa = &fv->ssa;
     const RcFunc *f = s->v->p->funcs[fi];
@@ -438,7 +438,8 @@ static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too) 
         if (leave.unknown && !unknown_too) continue;
         for (size_t q = 0; q < nslots; ++q) {
             RcValue w = st->pre[i * nslots + q];
-            if (w != RC_NO_VALUE && (unknown_too ? rc_stack_hands(s, &leave, &fv->slots.slots[q]) : hands_known(s, &leave, &fv->slots.slots[q]))) bits[w] = ~UINT64_C(0);
+            if (w != RC_NO_VALUE && (unknown_too ? rc_stack_hands(s, &leave, &fv->slots.slots[q]) : hands_known(s, &leave, &fv->slots.slots[q])))
+                bits[w] |= hand ? hand(ctx, fi, &leave, &fv->slots.slots[q]) : ~UINT64_C(0);
         }
     }
     // A want of a register after something that kept it is a want of what it held before.
@@ -455,7 +456,9 @@ static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too) 
     }
 }
 
-void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) { wants(s, fi, bits, 1); }
+void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) { wants(s, fi, bits, 1, NULL, NULL); }
+void rc_stack_wants_by(const RcStack *s, size_t fi, uint64_t *bits, RcHandBits *hand, void *ctx) { wants(s, fi, bits, 1, hand, ctx); }
+int rc_stack_carried(const RcStack *s, size_t fi, const RcDef *d) { return carried(s, fi, d); }
 
 // The function's uses of what its registers held at entry, given what its callees take so far and
 // what it gives: 1 when its takes grew.
@@ -552,7 +555,7 @@ static int uses(RcStack *s, size_t fi) {
     // (a PHI that is always the register as entered is a copy of it, and followed as one).
     // What somebody unknown is handed is not counted, here as above.
     memset(bits, 0, total * sizeof *bits);
-    wants(s, fi, bits, 0);
+    wants(s, fi, bits, 0, NULL, NULL);
     for (size_t d = 0; d < ssa->ndefs; ++d) {
         const RcDef *def = &ssa->defs[d];
         RcValue v = ssa->base[f->nblocks] + (RcValue)d;

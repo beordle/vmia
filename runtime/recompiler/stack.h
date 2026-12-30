@@ -112,6 +112,15 @@ int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot);
 // above: bits[] of rc values (operations, then definitions), zeroed by the caller.
 void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits);
 
+// The same, with the bits a leave wants of what a slot it is handed holds there given by `hand`
+// (every bit without one): a callee may read less than the register, and so may the callers of
+// the result (types.h).
+typedef uint64_t RcHandBits(void *ctx, size_t fi, const RcLeave *leave, const RcSlot *slot);
+void rc_stack_wants_by(const RcStack *s, size_t fi, uint64_t *bits, RcHandBits *hand, void *ctx);
+// Whether what the slot held before definition d (RC_DEF_AFTER) is what it holds after: the
+// helper writes no state, the callee keeps the register.
+int rc_stack_carried(const RcStack *s, size_t fi, const RcDef *d);
+
 // As text, a function a line: what it returns with, keeps, takes and gives.
 void rc_stack_print(const RcStack *s, FILE *out);
 

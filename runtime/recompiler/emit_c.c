@@ -73,6 +73,7 @@ typedef struct Ctx {
     // RC_LEVEL_STRUCTURE: the function's scopes.
     const RcStructure *structure;
     const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
+    const RcTypes *types;     // the reading form: what parameters and results are, or NULL
     const RcFuncStack *own;
     const RcFrames *frames;   // RC_LEVEL_FRAME, in the copy entered at the entry: the cells held in variables
     size_t fi;
@@ -158,11 +159,53 @@ static void frame_address(const Ctx *c, int64_t at) {
 }
 
 // The scalar object that an access of `bytes` at address value v is all of, or NULL.
-static const RcObject *frame_scalar(const Ctx *c, IrValue v, unsigned bytes) {
+// The name the `bytes` at the address v have, when they are all of a scalar of the frame and, in
+// the reading form, a field of one of its records or an element of one of its arrays: 0 when they
+// have none; else *index is IR_NONE, or the value (of the block) that counts the elements, for an
+// address that is the array's with that value times the element added. frame_name() writes it.
+static const RcObject *frame_named(const Ctx *c, IrValue v, unsigned bytes, IrValue *index) {
     int64_t at;
-    if (!frame_at(c, v, &at)) return NULL;
+    *index = IR_NONE;
+    if (!frame_at(c, v, &at)) {
+        const IrOp *sum = c->reading && c->framed && v != IR_NONE ? &c->b->ops[v] : NULL;
+        if (!sum || sum->op != IR_ADD || sum->a == IR_NONE || sum->b == IR_NONE) return NULL;
+        for (int n = 0; n < 2; ++n) {
+            IrValue base = n ? sum->b : sum->a, other = n ? sum->a : sum->b;
+            if (!frame_at(c, base, &at)) continue;
+            const RcObject *o = rc_frame_object(c->frames, c->fi, at);
+            if (!o || o->at != at || o->element != bytes) return NULL;
+            const IrOp *scaled = &c->b->ops[other];
+            const IrOp *by = scaled->b != IR_NONE ? &c->b->ops[scaled->b] : NULL;
+            if (bytes == 1) return *index = other, o;
+            if (scaled->op != IR_SHL || !by || !ir_is_plain_const(by) || (UINT64_C(1) << (by->imm & 63)) != bytes || scaled->ty != IR_I64) return NULL;
+            return *index = scaled->a, o;
+        }
+        return NULL;
+    }
     const RcObject *o = rc_frame_object(c->frames, c->fi, at);
-    return o && o->scalar && o->at == at && o->bytes == bytes ? o : NULL;
+    if (!o) return NULL;
+    if (o->scalar) return o->at == at && o->bytes == bytes ? o : NULL;
+    if (!c->reading) return NULL;
+    if (o->element) return (at - o->at) % o->element == 0 && bytes == o->element ? o : NULL;
+    const RcCell *cell = o->record ? rc_frame_cell(c->frames, c->fi, at) : NULL;
+    return cell && cell->bytes == bytes ? o : NULL;
+}
+
+static void expression(const Ctx *c, IrValue v, int top);
+static void frame_name(const Ctx *c, IrValue v, unsigned bytes) {
+    IrValue index;
+    int64_t at = 0;
+    const RcObject *o = frame_named(c, v, bytes, &index);
+    if (index != IR_NONE) {
+        fprintf(c->out, "frame_%" PRId64 "[", -o->at);
+        expression(c, index, 1);
+        fputs("]", c->out);
+        return;
+    }
+    frame_at(c, v, &at);
+    if (o->scalar) fprintf(c->out, "frame_%" PRId64, -o->at);
+    else if (o->element) fprintf(c->out, "frame_%" PRId64 "[%" PRId64 "]", -o->at, (at - o->at) / o->element);
+    else fprintf(c->out, "frame_%" PRId64 ".f_%" PRId64, -o->at, at - o->at);
 }
 
 // Operand v as an integer (the low lane of a vector), and as a vector.
@@ -691,14 +734,32 @@ static int vector_at(const RcStack *st, uint32_t offset) {
 }
 
 // `uint64_t f_1234(uint64_t r_rdi, IrV128 r_xmm0)`: function fi's, with the names its body uses.
-static void signature(FILE *out, const RcStack *st, size_t fi) {
+// Whether the function assigns the register at `offset`: a parameter narrower than the register
+// is then a name of its own, and the register a variable that starts as it.
+static int assigned(const RcStack *st, size_t fi, uint32_t offset) {
+    const RcFunc *f = st->v->p->funcs[fi];
+    const RcSlots *sl = &st->v->funcs[fi].slots;
+    for (size_t i = 0; i < f->nblocks; ++i)
+        for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
+            const IrOp *op = &f->blocks[i]->ops[k];
+            const RcSlot *to = op->op == IR_PUT ? rc_slots_of(sl, op) : NULL;
+            if (to && to->offset <= offset && offset < to->offset + to->bytes) return 1;
+        }
+    return 0;
+}
+
+static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, uint32_t offset) {
+    return types && !vector_at(st, offset) && rc_types_takes(types, fi, offset).bits != 64 && !rc_types_takes(types, fi, offset).address && assigned(st, fi, offset);
+}
+
+static void signature(FILE *out, const RcStack *st, const RcTypes *types, size_t fi) {
     const RcProgram *p = st->v->p;
     const RcFuncStack *fs = &st->funcs[fi];
     const RcSlots *sl = &st->v->funcs[fi].slots;
     uint32_t r = UINT32_MAX;
     for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
         if (rc_stack_bit(fs->gives, o)) r = o;
-    fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : "uint64_t", p->funcs[fi]->entry);
+    fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : types && r == types->result ? rc_type_name(rc_types_gives(types, fi)) : "uint64_t", p->funcs[fi]->entry);
     int n = 0;
     for (size_t at = 0; at < st->norder; ++at) {
         uint32_t o = st->order[at];
@@ -707,18 +768,21 @@ static void signature(FILE *out, const RcStack *st, size_t fi) {
         for (size_t k = 0; k < sl->n; ++k)
             if (sl->slots[k].local && sl->slots[k].offset == o && (sl->slots[k].bytes == 8 || sl->slots[k].v128)) name = sl->slots[k].name;
         const char *reg = p->guest->slot_name ? p->guest->slot_name(o) : NULL;
-        fprintf(out, "%s%s %s%s", n++ ? ", " : "", vector_at(st, o) ? "IrV128" : "uint64_t", name ? "" : "p_", name ? name : reg ? reg : "state");
+        const char *ty = vector_at(st, o) ? "IrV128" : types ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t";
+        if (name && param_narrowed(st, types, fi, o)) fprintf(out, "%s%s a_%s", n++ ? ", " : "", ty, reg ? reg : name);
+        else fprintf(out, "%s%s %s%s", n++ ? ", " : "", ty, name ? "" : "p_", name ? name : reg ? reg : "state");
     }
     for (unsigned k = 0; k < 64; ++k)
         if (fs->stack_takes >> k & 1) fprintf(out, "%suint64_t stack_%u", n++ ? ", " : "", 8 * k);
     fputs(n ? ")" : "void)", out);
 }
 
-void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack) {
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types) {
     e->reading = 1;
+    e->types = types;
     fputs("#include \"recompiler/reading.h\"\n\n", e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
-        signature(e->out, stack, i);
+        signature(e->out, stack, e->types, i);
         fputs(";\n", e->out);
     }
     fputs("\n", e->out);
@@ -1143,9 +1207,11 @@ static void operation(const Ctx *c, uint32_t k) {
                 return;
             }
         }
-        if (!held(c, op, &bit) && frame_scalar(c, op->a, ir_type_bytes(ty))) {
+        IrValue index;
+        if (!held(c, op, &bit) && frame_named(c, op->a, ir_type_bytes(ty), &index)) {
             define(c, k);
-            fprintf(out, "frame_%" PRId64 ";\n", -frame_scalar(c, op->a, ir_type_bytes(ty))->at);
+            frame_name(c, op->a, ir_type_bytes(ty));
+            fputs(";\n", out);
             return;
         }
         if (held(c, op, &bit) == 2) { // a local: the variable once it was stored, the memory before
@@ -1188,8 +1254,11 @@ static void operation(const Ctx *c, uint32_t k) {
             int64_t at;
             if (held(c, op, &bit)) return; // the register is kept in a variable, not here
             if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) return; // the call is it
-            if (frame_scalar(c, op->a, ir_type_bytes(sty))) {
-                fprintf(out, "    frame_%" PRId64 " = ", -frame_scalar(c, op->a, ir_type_bytes(sty))->at);
+            IrValue index;
+            if (frame_named(c, op->a, ir_type_bytes(sty), &index)) {
+                fputs("    ", out);
+                frame_name(c, op->a, ir_type_bytes(sty));
+                fputs(" = ", out);
                 lo(c, op->b);
                 fputs(";\n", out);
                 return;
@@ -1478,7 +1547,11 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
         case IR_LOAD:
             if (!used[k] && !marked) gone = 1;
             else if (held(c, op, &bit) == 2) live[c->nslots + bit] = 1;
-            else if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->ty))) used_by(used, op->a, k);
+            else if (!held(c, op, &bit)) {
+                IrValue index;
+                if (!frame_named(c, op->a, ir_type_bytes((IrType)op->ty), &index)) used_by(used, op->a, k);
+                else if (index != IR_NONE) used_by(used, index, k);
+            }
             break;
         case IR_STORE:
             if (held(c, op, &bit) == 1) gone = 1;
@@ -1486,7 +1559,9 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
             else if (held(c, op, &bit) == 2) live[c->nslots + bit] = 0, used_by(used, op->b, k);
             else if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) gone = 1;
             else {
-                if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->sty))) used_by(used, op->a, k);
+                IrValue index;
+                if (!held(c, op, &bit) && !frame_named(c, op->a, ir_type_bytes((IrType)op->sty), &index)) used_by(used, op->a, k);
+                else if (!held(c, op, &bit) && index != IR_NONE) used_by(used, index, k);
                 used_by(used, op->b, k);
             }
             break;
@@ -1567,14 +1642,17 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
 // as the function was entered with it says so), and the saved registers kept off the stack.
 static void reading_head(const Ctx *c, unsigned nheld) {
     FILE *out = c->out;
-    signature(out, c->stack, c->fi);
+    signature(out, c->stack, c->types, c->fi);
     fputs(" {\n", out);
     if (c->plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     // A variable read before the C assigns it starts as the register was at entry (reading_live).
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
         if (!s->local || hidden(c, s)) continue;
-        if ((s->bytes == 8 || s->v128) && rc_stack_bit(c->own->takes, s->offset)) continue; // a parameter
+        if ((s->bytes == 8 || s->v128) && rc_stack_bit(c->own->takes, s->offset)) { // a parameter
+            if (param_narrowed(c->stack, c->types, c->fi, s->offset)) fprintf(out, "    uint64_t %s = a_%s;\n", s->name, register_name(c, s->offset));
+            continue;
+        }
         fprintf(out, "    %s %s", s->v128 ? "IrV128" : "uint64_t", s->name);
         if (!c->entry_read || c->entry_read[i]) {
             if (s->bytes == 8 || s->v128) fprintf(out, " = rc_entry%s(%s, %" PRIu32 ")", s->v128 ? "_vector" : "", register_name(c, s->offset), s->offset);
@@ -1587,7 +1665,21 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     for (size_t i = 0; c->framed && i < c->frames->funcs[c->fi].nobjects; ++i) {
         const RcObject *o = &c->frames->funcs[c->fi].objects[i];
         if (o->scalar) fprintf(out, "    uint%u_t frame_%" PRId64 ";\n", 8 * o->bytes, -o->at);
-        else fprintf(out, "    unsigned char frame_%" PRId64 "[%" PRIu32 "];\n", -o->at, o->bytes);
+        else if (o->element > 1) fprintf(out, "    uint%u_t frame_%" PRId64 "[%" PRIu32 "];\n", 8 * o->element, -o->at, o->bytes / o->element);
+        else if (o->record) {
+            const RcFrame *fr = &c->frames->funcs[c->fi];
+            int64_t at = o->at;
+            fputs("    struct {", out);
+            for (size_t k = 0; k < fr->ncells; ++k) {
+                const RcCell *cell = &fr->cells[k];
+                if (cell->at < o->at || cell->at >= o->at + (int64_t)o->bytes) continue;
+                if (cell->at > at) fprintf(out, " unsigned char pad_%" PRId64 "[%" PRId64 "];", at - o->at, cell->at - at);
+                fprintf(out, " uint%u_t f_%" PRId64 ";", 8 * cell->bytes, cell->at - o->at);
+                at = cell->at + (int64_t)cell->bytes;
+            }
+            if (at < o->at + (int64_t)o->bytes) fprintf(out, " unsigned char pad_%" PRId64 "[%" PRId64 "];", at - o->at, o->at + (int64_t)o->bytes - at);
+            fprintf(out, " } __attribute__((packed)) frame_%" PRId64 ";\n", -o->at);
+        } else fprintf(out, "    unsigned char frame_%" PRId64 "[%" PRIu32 "];\n", -o->at, o->bytes);
     }
 }
 
@@ -1612,7 +1704,7 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     FILE *out = e->out;
     Prelude pre = {NULL, NULL, 0};
     IrFlagsPlan plan;
-    Ctx c = {.out = out, .f = f, .pre = &pre};
+    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL};
     RcSlots slots = {0};
     if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f)) {
         e->failed = 1;
