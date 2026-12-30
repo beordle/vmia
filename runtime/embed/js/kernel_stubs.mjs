@@ -44,7 +44,7 @@ export function kernelStubs(compiled, memory, swap = null, hostfs = null) {
     environ_get: () => ESUCCESS,
     proc_exit: () => {},
   };
-  const vmia = {...httpHostfsImports(hostfs, memory), ...swapImports(swap, () => refreshed(memory))};
+  const vmia = {...httpHostfsImports(hostfs, () => refreshed(memory)), ...swapImports(swap, () => refreshed(memory))};
   const gl = {};
   const vk = {};
   for (const {module: from, name} of WebAssembly.Module.imports(compiled)) {

@@ -130,7 +130,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
-    ...httpHostfsImports(hostfsConfig, memory),
+    ...httpHostfsImports(hostfsConfig, () => refreshed(memory)),
     ...swapImports(swap, () => refreshed(memory)),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();

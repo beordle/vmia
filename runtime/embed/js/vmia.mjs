@@ -67,6 +67,7 @@
 // A GPU (refactor/41-gpu.md): with `output.gl`, an object whose imports(memory) is the module "gl"
 // the GPU's GL calls import (embed/web/gl.mjs makes one on WebGL2; `memory()` is the module's
 // memory), `vmia run --gpu ...` gives the guest /dev/dri/renderD128. Without one, --gpu fails.
+import {httpHostfsConfig, httpHostfsImports} from './hostfs_http.mjs';
 import {netImports} from './net.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
 import {
@@ -356,6 +357,7 @@ export class Vmia {
   // vmia's own messages on the latter); the array is the caller's to keep.
   static async load(module, output = {}) {
     const vmia = new Vmia(output);
+    const hostfsConfig = httpHostfsConfig(output.hostfs);
     const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
     const needsSharedMem = WebAssembly.Module.imports(compiled).some(i => i.module === 'env' && i.name === 'memory');
     if (output.jitTrainEdges || output.jitHotEdges != null) {
@@ -412,7 +414,8 @@ export class Vmia {
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => refreshed(getMemory()).buffer, () => vmia.#poke()),
-      ...hostfsImports(output.hostfs, () => refreshed(getMemory())),
+      ...(hostfsConfig ? httpHostfsImports(hostfsConfig, () => refreshed(getMemory()))
+                       : hostfsImports(output.hostfs, () => refreshed(getMemory()))),
       ...swapImports(vmia.#swap, () => refreshed(getMemory())),
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
@@ -2279,9 +2282,7 @@ export class Vmia {
     const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? Math.min(4, navigator.hardwareConcurrency) : 4;
     const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
-    const hostfsConfig = this.#output.hostfs?.baseUrl
-      ? {baseUrl: this.#output.hostfs.baseUrl, token: this.#output.hostfs.token ?? ''}
-      : null;
+    const hostfsConfig = httpHostfsConfig(this.#output.hostfs);
     // In browsers without a local HTTP hostfs server (in-memory JS hostfs), keep the vmia kernel
     // scheduler on worker 0 so all /workspace syscalls hit the JS hostfs. The threads of native wasm
     // guests have workers of their own all the same (thread_spawner.mjs).
@@ -4450,7 +4451,7 @@ export class AotTier2Scheduler {
 }
 
 
-// Synchronous hostfs imports for VmiaSandboxKit (/workspace & native /tmp offload).
+// The imports for a `hostfs` that is JavaScript of the embedder: one with a server (`baseUrl`) is hostfs_http.mjs's.
 // Defaults to disabled (hostfs_available -> 0) when the embedder does not pass `options.hostfs`.
 function hostfsImports(hostfs, getMem) {
   if (!hostfs) {
