@@ -36,8 +36,8 @@ typedef struct RcRecord {
     size_t nfields;
     uint32_t funcs;  // 1 where the function of its values accesses it itself, else 0
     uint8_t mixed;   // two fields overlap and are not the same
-    uint32_t layout; // the records with the same declared fields have the same; UINT32_MAX: none is declared (fewer
-                     // than two such fields, a negative place)
+    uint32_t as;     // the record it is written as: its structure (one of records[nrecords...]), or itself
+    uint32_t layout; // of a structure: the structures with the same fields have the same; of the others UINT32_MAX
 } RcRecord;
 
 typedef struct RcRecords {
@@ -48,6 +48,7 @@ typedef struct RcRecords {
     uint32_t *record; // of each node that is a root some access or call names: its record (which may have no field), else UINT32_MAX
     RcRecord *records;
     size_t nrecords;
+    size_t nstructs;   // the structures, records[nrecords ... nrecords + nstructs): see rc_records_field
     uint32_t *layouts; // of each layout, a record that has it
     size_t nlayouts;
     size_t accesses, placed; // loads and stores through a value plus a constant; and those in records of two or more fields
@@ -65,8 +66,14 @@ int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uin
 // The same of the register at state `offset` as the function `fi` is entered with it.
 int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_t *record, int64_t *at);
 
-// Of that access: the layout of its record and the place, when the access is all of one field of a
-// declared layout; else 0.
+// A structure is what records are joined into across calls: the value a caller hands and the register
+// its callee takes are addresses of one structure where their declared fields agree (no field of the
+// one overlaps a different one of the other). Where they do not, they stay apart: the callee takes
+// more than one kind of thing there. It is a reading: two structures whose fields happen to agree
+// and that meet in such a parameter are joined.
+//
+// Of that access: the layout of its record's structure and the place, when the access is all of one
+// of its fields; else 0.
 int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *layout, int64_t *at);
 
 // Where fields overlap (one access takes two neighbours at once, another a part of one), the

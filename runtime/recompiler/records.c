@@ -132,7 +132,7 @@ static size_t declare(RcRecord *rec) {
 }
 
 void rc_records_destroy(RcRecords *r) {
-    for (size_t i = 0; i < r->nrecords; ++i) free(r->records[i].fields);
+    for (size_t i = 0; r->records && i < r->nrecords + r->nstructs; ++i) free(r->records[i].fields);
     free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record);
     memset(r, 0, sizeof *r);
 }
@@ -146,6 +146,7 @@ typedef struct Set {
 typedef struct Hand { // what the class `from` (a callee's register at entry) has, the class `to` (the caller's value) has `shift` further on
     uint32_t from, to;
     int64_t shift;
+    uint8_t argument; // from is a register a callee takes, to the value a caller hands in it
 } Hand;
 
 typedef struct Build {
@@ -184,6 +185,21 @@ static int put(Set *s, int64_t at, uint32_t bytes, uint32_t loads, uint32_t stor
 static void build_free(Build *b) {
     for (size_t x = 0; x < b->nsets; ++x) free(b->sets[x].f);
     free(b->sets), free(b->hands);
+}
+
+static int by_size(const void *a, const void *b) { // the most fields first, then as they were
+    const Hand *x = a, *y = b;
+    if (x->shift != y->shift) return x->shift > y->shift ? -1 : 1;
+    return x->from != y->from ? (x->from < y->from ? -1 : 1) : x->to != y->to ? (x->to < y->to ? -1 : 1) : 0;
+}
+
+static int agree(const Set *a, const Set *b) {
+    for (size_t i = 0; i < a->n; ++i)
+        for (size_t k = 0; k < b->n; ++k) {
+            const RcField *x = &a->f[i], *y = &b->f[k];
+            if ((x->at != y->at || x->bytes != y->bytes) && x->at < y->at + y->bytes && y->at < x->at + x->bytes) return 0;
+        }
+    return 1;
 }
 
 #define RC_RECORD_FIELDS 512 // a class takes no more from its callees: something went round and round
@@ -283,7 +299,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     }
                     if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
                     // The same address: the caller's root + d1 is the callee's root + d2.
-                    if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0};
+                    if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0, 1};
                 }
             }
             // And what the callee reaches through an address it returns, the caller's value of
@@ -311,7 +327,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                             b.hands = q, b.hands_cap = cap;
                         }
                         if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
-                        if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0};
+                        if (from != to) b.hands[b.nhands++] = (Hand){from, to, 0, 0};
                     }
                 }
             }
@@ -349,19 +365,74 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         }
         if (rec->nfields >= 2) r->placed += own;
     }
-    build_free(&b);
-    // The layouts: the records in the order of their fields, the same ones next to each other.
-    const RcRecord **order = malloc((r->nrecords ? r->nrecords : 1) * sizeof *order);
-    r->layouts = malloc((r->nrecords ? r->nrecords : 1) * sizeof *r->layouts);
-    if (!order || !r->layouts) return free(order), rc_records_destroy(r), -1;
-    size_t n_declared = 0;
+    // The fields of each record that are declared.
     for (size_t x = 0; x < r->nrecords; ++x) {
-        const RcRecord *rec = &r->records[x];
-        r->records[x].layout = UINT32_MAX;
-        if (rec->nfields >= 2 && rec->fields[0].at >= 0 && declare(&r->records[x]) >= 2) order[n_declared++] = rec;
+        r->records[x].layout = UINT32_MAX, r->records[x].as = (uint32_t)x;
+        if (r->records[x].nfields && r->records[x].fields[0].at >= 0) declare(&r->records[x]);
     }
-    qsort(order, n_declared, sizeof *order, by_layout);
-    for (size_t k = 0; k < n_declared; ++k) {
+    // The structures: the value a caller hands and the register its callee takes are addresses of
+    // one structure where their declared fields agree (none of the one overlaps one of the other
+    // that is not the same); where they do not, the callee takes more than one kind there, or the
+    // two are something else, and they stay apart. The hands whose records have the most fields
+    // come first, so that the big ones find each other before something small stands between.
+    uint32_t *kind = malloc((r->nrecords ? r->nrecords : 1) * sizeof *kind);
+    Set *has = calloc(r->nrecords ? r->nrecords : 1, sizeof *has);
+    if (!kind || !has) return free(kind), free(has), build_free(&b), rc_records_destroy(r), -1;
+    int failed = 0;
+    for (size_t x = 0; x < r->nrecords; ++x) {
+        kind[x] = (uint32_t)x;
+        for (size_t k = 0; k < r->records[x].nfields; ++k)
+            if (r->records[x].fields[k].declared) failed |= put(&has[x], r->records[x].fields[k].at, r->records[x].fields[k].bytes, 0, 0) < 0;
+    }
+    size_t nargs = 0;
+    for (size_t h = 0; h < b.nhands; ++h)
+        if (b.hands[h].argument && has[b.hands[h].from].n && has[b.hands[h].to].n) {
+            b.hands[nargs] = b.hands[h];
+            b.hands[nargs++].shift = (int64_t)(has[b.hands[h].from].n < has[b.hands[h].to].n ? has[b.hands[h].from].n : has[b.hands[h].to].n);
+        }
+    qsort(b.hands, nargs, sizeof *b.hands, by_size);
+    for (size_t h = 0; !failed && h < nargs; ++h) {
+        uint32_t x = b.hands[h].from, y = b.hands[h].to;
+        while (kind[x] != x) x = kind[x] = kind[kind[x]];
+        while (kind[y] != y) y = kind[y] = kind[kind[y]];
+        if (x == y || !agree(&has[x], &has[y])) continue;
+        kind[x] = y;
+        for (size_t k = 0; k < has[x].n; ++k) failed |= put(&has[y], has[x].f[k].at, has[x].f[k].bytes, 0, 0) < 0;
+    }
+    build_free(&b);
+    // A structure of two or more fields is one more record, after the others, that those of its
+    // kind are written as.
+    size_t nstructs = 0;
+    for (size_t x = 0; x < r->nrecords; ++x) nstructs += kind[x] == x && has[x].n >= 2;
+    RcRecord *grown = failed ? NULL : realloc(r->records, (r->nrecords + nstructs + 1) * sizeof *grown);
+    const RcRecord **order = malloc((nstructs ? nstructs : 1) * sizeof *order);
+    r->layouts = malloc((nstructs ? nstructs : 1) * sizeof *r->layouts);
+    if (!grown || !order || !r->layouts) {
+        for (size_t x = 0; x < r->nrecords; ++x) free(has[x].f);
+        return free(kind), free(has), free(order), rc_records_destroy(r), -1;
+    }
+    r->records = grown;
+    for (size_t x = 0; x < r->nrecords; ++x) {
+        if (kind[x] != x || has[x].n < 2) continue;
+        RcRecord *made = &r->records[r->nrecords + r->nstructs];
+        *made = (RcRecord){.fields = has[x].f, .nfields = has[x].n, .layout = UINT32_MAX};
+        has[x].f = NULL;
+        qsort(made->fields, made->nfields, sizeof *made->fields, by_place);
+        for (size_t k = 0; k < made->nfields; ++k) made->fields[k].declared = 1;
+        made->as = (uint32_t)(r->nrecords + r->nstructs);
+        has[x].funcs = made->as; // (the Set's count is not used here: where its structure is)
+        order[r->nstructs++] = made;
+    }
+    for (size_t x = 0; x < r->nrecords; ++x) {
+        uint32_t root = (uint32_t)x;
+        while (kind[root] != root) root = kind[root];
+        if (has[root].n >= 2 && has[x].n) r->records[x].as = has[root].funcs;
+    }
+    for (size_t x = 0; x < r->nrecords; ++x) free(has[x].f);
+    free(kind), free(has);
+    // The layouts: the structures in the order of their fields, the same ones next to each other.
+    qsort(order, r->nstructs, sizeof *order, by_layout);
+    for (size_t k = 0; k < r->nstructs; ++k) {
         if (!k || by_layout(&order[k - 1], &order[k])) r->layouts[r->nlayouts++] = (uint32_t)(order[k] - r->records);
         r->records[order[k] - r->records].layout = (uint32_t)r->nlayouts - 1;
     }
@@ -371,8 +442,9 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
 
 int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *layout, int64_t *at) {
     uint32_t record;
-    if (!rc_records_of(r, fi, block, k, &record, at) || r->records[record].layout == UINT32_MAX) return 0;
-    const RcRecord *rec = &r->records[record];
+    if (!rc_records_of(r, fi, block, k, &record, at)) return 0;
+    const RcRecord *rec = &r->records[r->records[record].as];
+    if (rec->layout == UINT32_MAX) return 0;
     const IrOp *op = &r->s->v->p->funcs[fi]->blocks[block]->ops[k];
     uint32_t bytes = ir_type_bytes((IrType)(op->op == IR_LOAD ? op->ty : op->sty));
     for (size_t f = 0; f < rec->nfields; ++f)
@@ -429,8 +501,10 @@ void rc_records_print(const RcRecords *r, FILE *out) {
     for (size_t x = 0; x < r->nrecords; ++x) {
         const RcRecord *rec = &r->records[x];
         if (!rec->nfields) continue;
-        fprintf(out, "record %zu: %zu fields, accessed in %" PRIu32 " functions%s\n", x, rec->nfields, rec->funcs,
+        fprintf(out, "record %zu: %zu fields, accessed in %" PRIu32 " functions%s", x, rec->nfields, rec->funcs,
                 rec->mixed ? "; fields overlap" : "");
+        if (r->records[rec->as].layout != UINT32_MAX) fprintf(out, "; s%" PRIu32, r->records[rec->as].layout);
+        fputs("\n", out);
         for (size_t k = 0; k < rec->nfields; ++k) {
             fprintf(out, "  %s%#" PRIx64 " %" PRIu32 " bytes: ", rec->fields[k].at < 0 ? "-" : "+",
                     (uint64_t)(rec->fields[k].at < 0 ? -rec->fields[k].at : rec->fields[k].at), rec->fields[k].bytes);
