@@ -27,6 +27,7 @@
 typedef struct RcField {
     int64_t at;      // from the address the function got (as an argument, from a call, out of memory, by arithmetic): what C writes after ->
     uint32_t bytes;
+    uint8_t declared; // it is a member of the record's layout
     uint32_t loads, stores; // accesses in the program's code (not in a run) through the record's own values; both 0: a callee's
 } RcField;
 
@@ -35,8 +36,8 @@ typedef struct RcRecord {
     size_t nfields;
     uint32_t funcs;  // 1 where the function of its values accesses it itself, else 0
     uint8_t mixed;   // two fields overlap and are not the same
-    uint32_t layout; // the records with the same fields have the same; UINT32_MAX: none is declared (one field, fields
-                     // that overlap, a negative place)
+    uint32_t layout; // the records with the same declared fields have the same; UINT32_MAX: none is declared (fewer
+                     // than two such fields, a negative place)
 } RcRecord;
 
 typedef struct RcRecords {
@@ -68,6 +69,10 @@ int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_
 // declared layout; else 0.
 int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *layout, int64_t *at);
 
+// Where fields overlap (one access takes two neighbours at once, another a part of one), the
+// layout has the ones accessed most in the program's code that do not overlap each other: which
+// of them the structure's author wrote is not known.
+//
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's.
 void rc_records_declare(const RcRecords *r, FILE *out);

@@ -104,12 +104,31 @@ static int by_place(const void *a, const void *b) {
 
 static int by_layout(const void *a, const void *b) {
     const RcRecord *x = *(const RcRecord *const *)a, *y = *(const RcRecord *const *)b;
-    if (x->nfields != y->nfields) return x->nfields < y->nfields ? -1 : 1;
-    for (size_t k = 0; k < x->nfields; ++k) {
-        int c = by_place(&x->fields[k], &y->fields[k]);
+    for (size_t i = 0, k = 0;; ++i, ++k) {
+        while (i < x->nfields && !x->fields[i].declared) ++i;
+        while (k < y->nfields && !y->fields[k].declared) ++k;
+        if (i == x->nfields || k == y->nfields) return (k == y->nfields) - (i == x->nfields);
+        int c = by_place(&x->fields[i], &y->fields[k]);
         if (c) return c;
     }
-    return 0;
+}
+
+// The fields of a record that are its layout's: all of them, or where some overlap, those accessed
+// most that do not overlap one taken before (of two accessed as often, the lower, then the smaller).
+static size_t declare(RcRecord *rec) {
+    size_t n = 0;
+    for (;;) {
+        RcField *best = NULL;
+        for (size_t k = 0; k < rec->nfields; ++k) {
+            RcField *f = &rec->fields[k];
+            int free_ = !f->declared;
+            for (size_t o = 0; free_ && o < rec->nfields; ++o)
+                free_ = !rec->fields[o].declared || f->at + f->bytes <= rec->fields[o].at || rec->fields[o].at + rec->fields[o].bytes <= f->at;
+            if (free_ && (!best || f->loads + f->stores > best->loads + best->stores)) best = f;
+        }
+        if (!best) return n;
+        best->declared = 1, ++n;
+    }
 }
 
 void rc_records_destroy(RcRecords *r) {
@@ -158,7 +177,7 @@ static int put(Set *s, int64_t at, uint32_t bytes, uint32_t loads, uint32_t stor
         if (!q) return -1;
         s->f = q, s->cap = cap;
     }
-    s->f[s->n++] = (RcField){at, bytes, loads, stores};
+    s->f[s->n++] = (RcField){.at = at, .bytes = bytes, .loads = loads, .stores = stores};
     return 1;
 }
 
@@ -339,7 +358,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     for (size_t x = 0; x < r->nrecords; ++x) {
         const RcRecord *rec = &r->records[x];
         r->records[x].layout = UINT32_MAX;
-        if (rec->nfields >= 2 && !rec->mixed && rec->fields[0].at >= 0) order[n_declared++] = rec;
+        if (rec->nfields >= 2 && rec->fields[0].at >= 0 && declare(&r->records[x]) >= 2) order[n_declared++] = rec;
     }
     qsort(order, n_declared, sizeof *order, by_layout);
     for (size_t k = 0; k < n_declared; ++k) {
@@ -357,7 +376,7 @@ int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, 
     const IrOp *op = &r->s->v->p->funcs[fi]->blocks[block]->ops[k];
     uint32_t bytes = ir_type_bytes((IrType)(op->op == IR_LOAD ? op->ty : op->sty));
     for (size_t f = 0; f < rec->nfields; ++f)
-        if (rec->fields[f].at == *at && rec->fields[f].bytes == bytes) return *layout = rec->layout, 1;
+        if (rec->fields[f].declared && rec->fields[f].at == *at && rec->fields[f].bytes == bytes) return *layout = rec->layout, 1;
     return 0;
 }
 
@@ -368,6 +387,7 @@ void rc_records_declare(const RcRecords *r, FILE *out) {
         fprintf(out, "struct s%zu {\n", l);
         for (size_t f = 0; f < rec->nfields; ++f) {
             const RcField *x = &rec->fields[f];
+            if (!x->declared) continue;
             if (x->at > end) fprintf(out, "    unsigned char at_%" PRIx64 "[%" PRId64 "];\n", (uint64_t)end, x->at - end);
             if (x->bytes == 16) fprintf(out, "    IrV128 f_%" PRIx64 ";\n", (uint64_t)x->at);
             else fprintf(out, "    uint%u_t f_%" PRIx64 ";\n", 8 * x->bytes, (uint64_t)x->at);
@@ -414,6 +434,7 @@ void rc_records_print(const RcRecords *r, FILE *out) {
         for (size_t k = 0; k < rec->nfields; ++k) {
             fprintf(out, "  %s%#" PRIx64 " %" PRIu32 " bytes: ", rec->fields[k].at < 0 ? "-" : "+",
                     (uint64_t)(rec->fields[k].at < 0 ? -rec->fields[k].at : rec->fields[k].at), rec->fields[k].bytes);
+            if (rec->layout != UINT32_MAX && !rec->fields[k].declared) fputs("not in the layout; ", out);
             if (rec->fields[k].loads + rec->fields[k].stores) fprintf(out, "%" PRIu32 " loads, %" PRIu32 " stores\n", rec->fields[k].loads, rec->fields[k].stores);
             else fputs("a callee's\n", out);
         }
