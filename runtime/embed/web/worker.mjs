@@ -265,7 +265,10 @@ async function createCosRangeReader(rawUrl) {
     const headers = {Range: `bytes=${offset}-${offset + length - 1}`};
     if (etag) headers['If-Match'] = etag;
     const res = await fetch(url, {headers, cache: 'no-store'});
-    if (res.status !== 206 && res.status !== 200) throw new Error(`${rawUrl}: HTTP ${res.status}`);
+    if (res.status !== 206) { // 200 is the whole file, from a server that does not know Range
+      res.body?.cancel().catch(() => {});
+      throw new Error(`${rawUrl}: HTTP ${res.status} for a range`);
+    }
     const bytes = new Uint8Array(await res.arrayBuffer());
     stats.reqs++;
     stats.bytes += bytes.length;
@@ -585,6 +588,7 @@ onmessage = async ({data}) => {
       const rootReader = await createCosRangeReader(rootfsPath);
       await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {
         url: rootReader.url,
+        etag: rootReader.etag,
         syncFallback: rootReader.readRangeSync,
       });
       trail(`lazy COS rootfs mounted (${rootfsPath}, async 1 MiB Range blocks)`);

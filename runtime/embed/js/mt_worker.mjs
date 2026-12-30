@@ -6,6 +6,7 @@
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
 import {audioImports} from './audio.mjs';
+import {RangeBlocks, rangeReader} from './blocks.mjs';
 import {nextTurn, WakeWord} from './turns.mjs';
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
@@ -27,7 +28,8 @@ if (typeof process !== 'undefined' && process.versions?.node) {
   nodeFs = await import('node:fs');
 }
 
-function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 128) {
+// What reads the lazy source {url, size, etag, blocks} here: a file, or the instance's blocks of it.
+function sourceReader({url, size, etag, blocks}) {
   if (nodeFs && url.startsWith('file://')) {
     const fd = nodeFs.openSync(new URL(url), 'r');
     return (offset, length, dst) => {
@@ -41,45 +43,7 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
       return 0;
     };
   }
-  const cache = new Map();
-  const fetchBlock = (idx) => {
-    if (cache.has(idx)) {
-      const hit = cache.get(idx);
-      cache.delete(idx);
-      cache.set(idx, hit);
-      return hit;
-    }
-    const start = idx * blockBytes;
-    const end = Math.min(totalSize - 1, start + blockBytes - 1);
-    const xhr = new XMLHttpRequest();
-    xhr.open('GET', url, false);
-    xhr.responseType = 'arraybuffer';
-    xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
-    xhr.send(null);
-    if (xhr.status !== 206 && xhr.status !== 200) return null;
-    const buf = new Uint8Array(xhr.response);
-    if (cache.size >= maxBlocks) cache.delete(cache.keys().next().value);
-    cache.set(idx, buf);
-    return buf;
-  };
-  return (offset, length, dst) => {
-    let pos = Number(offset);
-    let rem = length;
-    let outOff = 0;
-    while (rem > 0) {
-      const idx = Math.floor(pos / blockBytes);
-      const inBlk = pos - idx * blockBytes;
-      const blk = fetchBlock(idx);
-      if (!blk) return -5;
-      const take = Math.min(rem, blk.length - inBlk);
-      if (take <= 0) return -5;
-      dst.set(blk.subarray(inBlk, inBlk + take), outOff);
-      pos += take;
-      outOff += take;
-      rem -= take;
-    }
-    return 0;
-  };
+  return rangeReader(url, new RangeBlocks(blocks), etag);
 }
 
 function makeSyncHostFS(config, memory) {
@@ -552,9 +516,9 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       pendingAot.push(msg);
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
-      imageRead = makeSyncRangeReader(msg.url, msg.size);
+      imageRead = sourceReader(msg);
     } else if (msg && msg.type === 'snapshot_source' && msg.url && msg.size) {
-      snapshotRead = makeSyncRangeReader(msg.url, msg.size);
+      snapshotRead = sourceReader(msg);
     } else if (msg && (msg.type === 'native_wasm_load' || msg.type === 'native_wasm_drop')) {
       pendingNativeWasm.push(msg);
       poke();

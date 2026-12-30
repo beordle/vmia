@@ -1139,7 +1139,10 @@ tasks:
       done
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       node tests/wasm/native_wasm_mt.mjs "$WASM"
-      # And not before the slices of then are over.
+      # The pack's blocks kept once for all workers, by a guest that reads more than are kept
+      # (refactor/43-lazy-snapshot-cos.md, section 4.1).
+      node tests/wasm/range_blocks.mjs "$WASM" "$VMIA_MOON_OUT/rootfs-x86_64"
+      # A replaced chunk is not used again before the slices of then are over (34-wasm.md, section 4.0.2).
       sh tests/wasm/chunk_pool.sh "$VMIA_MOON_OUT/wasm-chunk-pool"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
     inputs:
@@ -1155,12 +1158,14 @@ tasks:
       - 'runtime/worker/wasm_aot_rt.*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
+      - 'runtime/embed/js/blocks.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
       - 'tests/wasm/chunk_pool.{c,sh}'
+      - 'tests/wasm/range_blocks.mjs'
       - 'tests/wasm/replaced_chunks.mjs'
       - 'tests/wasm/aot_retire.mjs'
       - 'tests/wasm/aot_threads.c'
@@ -1202,6 +1207,7 @@ tasks:
       - 'runtime/host/wasm/**/*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
+      - 'runtime/embed/js/blocks.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/run_aarch64.sh'
       - 'tests/matrix/mm_churn.c'

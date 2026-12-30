@@ -105,7 +105,8 @@
 #    hot, its modules let go of and their table slots used again (tests/wasm/jit_churn.c,
 #    tests/wasm/jit_churn.mjs), equal read-only chunks made one and the replaced ones used again
 #    (tests/wasm/replaced_chunks.c, tests/wasm/replaced_chunks.mjs) once no slice of then runs
-#    (tests/wasm/chunk_pool.sh, tests/wasm/chunk_pool.c), large restored AOT windows and hot profile export
+#    (tests/wasm/chunk_pool.sh, tests/wasm/chunk_pool.c), the blocks of a lazy source kept once for all
+#    workers (tests/wasm/range_blocks.mjs), large restored AOT windows and hot profile export
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),

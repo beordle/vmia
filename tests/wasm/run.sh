@@ -50,6 +50,8 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'wasm: no Node (NODE): built vmia.wasm, ran nothing'
     exit 0
 fi
+# The cache of a lazy source's blocks that all workers share.
+bounded "$native_limit" range_blocks.mjs "$node" "$repo/tests/wasm/range_blocks.mjs"
 # When a replaced chunk of guest memory is used again: the pool as vmia-mt.wasm has it.
 bounded "$native_limit" chunk_pool.sh env ZIG="${ZIG:-zig}" NODE="$node" sh "$repo/tests/wasm/chunk_pool.sh" "$out"
 bounded "$script_limit" image_tool.py python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
@@ -87,6 +89,7 @@ if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     [ "$failures" = 0 ]
     exit
 fi
+bounded "$script_limit" 'range_blocks.mjs, a guest' "$node" "$repo/tests/wasm/range_blocks.mjs" "$out/vmia.wasm" "$root"
 if [ -x "$root/sbin/apk" ]; then
     bounded "$script_limit" native_wasm_apk_overlay.mjs "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" \
         "$out/vmia.wasm" "$out/musl-sdk" "$root" "$out/native-wasm-apk"
