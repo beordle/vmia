@@ -108,6 +108,47 @@ static void check_pipe_snapshot(Instance *instance, GuestFdResource reader) {
     CHECK_EQ(instance->fifos->reserved_pages, reserved);
 }
 
+// A session's pipe comes back with the number its snapshots know it by, and no pipe made after it
+// gets that number: another snapshot would hold two pipes as one.
+static void check_pipe_numbers(void) {
+    KernelInstanceShared *shared = test_instance_map();
+    KernelLocalInstance local = {0};
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    GuestFdTable files;
+    guest_fd_table_init(&files);
+    enum { NUMBER = 3, AFTER = 5 };
+    unsigned char bytes[64];
+    SnapshotReader record = {.data = bytes};
+    const struct { uint64_t value; size_t size; } fields[] = {
+        {NUMBER, 8}, {KOPEN_RDONLY, 4}, {KERNEL_PIPE_CAP, 4}, {PIPE_UID, 4}, {PIPE_GID, 4}, {0600, 2}, {0, 2}};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+        for (size_t byte = 0; byte < fields[i].size; ++byte)
+            bytes[record.size++] = (unsigned char)(fields[i].value >> (8 * byte));
+    KernelProcess process = {.instance = &local.instance};
+    const SnapshotSession session = {0};
+    KernelSnapshotRestore restore = {.process = &process, .session = &session};
+    GuestFdResource restored;
+    CHECK_EQ(kernel_shared_pipe_snapshot_kind.restore(&restore, 1, &record, &restored), 0);
+    KernelStat status;
+    CHECK_EQ(restored.ops->stat(restored.metadata, &status), 0);
+    CHECK_EQ(status.ino, NUMBER);
+    uint64_t last = NUMBER;
+    for (int i = 0; i < AFTER; ++i) {
+        int fds[2];
+        CHECK_EQ(kernel_shared_pipe_create(&local.instance, &files, 0, PIPE_UID, PIPE_GID, fds), 0);
+        GuestFdResource reader = at(&files, fds[0]);
+        CHECK_EQ(reader.ops->stat(reader.metadata, &status), 0);
+        CHECK(status.ino > last);
+        last = status.ino;
+    }
+    kernel_snapshot_restore_release(&restore);
+    guest_resource_close(restored);
+    guest_fd_table_close_all(&files);
+    kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
+}
+
 static int commits;
 
 static int commit_reserved(void *bytes, size_t size) {
@@ -354,6 +395,7 @@ int main(void) {
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
         if (guest_fd_get(&files, fd)) CHECK_EQ(guest_fd_close(&files, fd), 0);
     check_local_resize();
+    check_pipe_numbers();
     check_shared_pipe();
     check_fifo_pollhup();
     return check_result();

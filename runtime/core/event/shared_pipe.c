@@ -763,8 +763,11 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
     return 0;
 }
 
-static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shrink, unsigned flags, uint32_t uid,
-                            uint32_t gid, GuestFdResource ends[2]) {
+// A pipe and its two ends. `inode` is what the pipe is told from every other by: 0 for the next one,
+// or a restored pipe's own, which no pipe made after it may get (a snapshot of the session knows its
+// pipes by it).
+static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shrink, unsigned flags, uint64_t inode,
+                            uint32_t uid, uint32_t gid, GuestFdResource ends[2]) {
     if (capacity < KERNEL_PIPE_BUF || capacity > KERNEL_PIPE_MAX_CAPACITY ||
         (capacity & (capacity - 1)))
         return -LINUX_EINVAL;
@@ -794,7 +797,9 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
                     KernelSharedFifo *pipe = &store->pipes[index - 1u];
                     pipe_lock(instance, pipe); // a stale source of the slot's last pipe may look
                     ++pipe->generation;
-                    pipe->inode = ++store->anonymous_inode;
+                    if (!inode) inode = store->anonymous_inode + 1;
+                    if (inode > store->anonymous_inode) store->anonymous_inode = inode;
+                    pipe->inode = inode;
                     pipe->anonymous = 1;
                     pipe->mode = KERNEL_PIPE_DEFAULT_MODE;
                     pipe->uid = uid;
@@ -835,7 +840,7 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
 
 int kernel_shared_pipe_pair(Instance *instance, uint32_t capacity, unsigned flags, uint32_t uid, uint32_t gid,
                             GuestFdResource ends[2]) {
-    return create_pipe_pair(instance, capacity, 0, flags, uid, gid, ends);
+    return create_pipe_pair(instance, capacity, 0, flags, 0, uid, gid, ends);
 }
 
 typedef struct {
@@ -986,20 +991,11 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
         if (!instance || !instance->fifos) return -LINUX_EOPNOTSUPP;
         pipe = calloc(1, sizeof(*pipe));
         if (!pipe) return -LINUX_ENOMEM;
-        int error = kernel_shared_pipe_pair(instance, capacity, 0, uid, gid, pipe->ends);
+        int error = create_pipe_pair(instance, capacity, 0, 0, restore->session ? key : 0, uid, gid, pipe->ends);
         if (!error) error = kernel_snapshot_keep(restore, key, pipe, restored_pipe_release);
         if (error) {
             restored_pipe_release(pipe);
             return error;
-        }
-        if (restore->session) {
-            FifoFile *f0 = pipe->ends[0].metadata;
-            lock(instance); // the inode is the pipe's identity: under both locks
-            KernelSharedFifo *queue = pipe_of(f0);
-            pipe_lock(instance, queue);
-            queue->inode = key;
-            pipe_unlock(queue);
-            unlock(instance);
         }
         file_chmod(pipe->ends[0].metadata, mode);
     } else {
@@ -1053,7 +1049,7 @@ int kernel_shared_pipe_create(Instance *instance, GuestFdTable *files, uint64_t 
     if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
     unsigned fd_flags = (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
     GuestFdResource ends[2];
-    int error = create_pipe_pair(instance, KERNEL_PIPE_CAP, 1, (unsigned)(flags & KOPEN_NONBLOCK), uid, gid, ends);
+    int error = create_pipe_pair(instance, KERNEL_PIPE_CAP, 1, (unsigned)(flags & KOPEN_NONBLOCK), 0, uid, gid, ends);
     if (error) return error;
     int reader = guest_fd_add(files, ends[0], fd_flags);
     if (reader < 0) {
