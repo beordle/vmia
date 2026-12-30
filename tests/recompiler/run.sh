@@ -101,7 +101,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 17 of 17 functions, 16 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 19 of 19 functions, 17 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
             -I "$runtime" -fsyntax-only "$dir/reading.c"
         # Parameters in the order the program's own functions take them (the most taken first), those on
@@ -126,7 +126,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         if grep -q 'r_rbp = rc_frame(\|r_rbp = (\?addr(frame_' "$dir/reading.c"; then
             echo "recompiler: level $level: the reading form assigns a register that only points into the frame"; exit 1
         fi
-        [ "$(grep -c 'rc_entry(rbp\|rc_entry(rbx' "$dir/reading.c")" -le 2 ] && [ "$(grep -c '#define RC_OUT' "$dir/reading.c")" -le 8 ] ||
+        [ "$(grep -c 'rc_entry(rbp\|rc_entry(rbx' "$dir/reading.c")" -le 3 ] && [ "$(grep -c '#define RC_OUT' "$dir/reading.c")" -le 9 ] || # lost() and _start read rbp
             { echo "recompiler: level $level: the reading form keeps what nobody reads"; exit 1; }
         if grep -q 'rc_mem(\|rc_leave\|rc_check(\|rc_elided(' "$dir/reading.c"; then
             echo "recompiler: the reading form holds what is for running beside the interpreter" >&2; exit 1
@@ -147,14 +147,21 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     fi
     # Where the stack pointer is (recompiler/stack.h): known for the functions that return, and
     # the run moved it between blocks by what the analysis says.
-    grep -q ' stack: 15 of 17 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 17 of 19 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
-    grep -q ' frame: 16 of 17 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    # The frames' objects against the run: every access of a known frame the interpreter made lies in
+    # one object, and a callee reaches only an object whose address left (or what it was passed).
+    grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
+        "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
+    grep -q ' frame: 17 of 19 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
+    grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||
+        { echo "recompiler: level $level: frame.txt has no frame whose address was lost" >&2; exit 1; }
     grep -q '^  -8 8 bytes: saved rbp; .*; private, a variable$' "$dir/frame.txt" && grep -q '; reachable$' "$dir/frame.txt" ||
         { echo "recompiler: level $level: frame.txt lacks a private saved register or a reachable cell" >&2; exit 1; }
     # What passes between functions: hash(p, n) takes its two arguments and gives its result,

@@ -60,46 +60,55 @@ static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_S
 // The frame's objects (frame.h), once its cells are what they are.
 static int objects(RcFrame *out) {
     if (!out->whole || out->left_lost) return 0;
-    // Where something starts or ends: an address that left; a cell that is apart; a cell no such
-    // address reaches; the return address.
+    // Where something starts or ends for certain: an address that left; a cell that is apart; a cell
+    // no such address reaches; the return address. And where it is only read to: a cell after a
+    // gap. What starts where an address left goes on to the next certain place, gaps and all:
+    // whoever has the address can reach that far (the run says so: tests/recompiler, "objects").
     size_t cap = out->nleft + 2 * out->ncells + 1, n = 0;
-    int64_t *at = malloc(cap * sizeof *at);
+    int64_t *at = malloc(2 * cap * sizeof *at); // the place, then 1 when it is certain
     RcObject *obj = malloc(cap * sizeof *obj);
     if (!at || !obj) return free(at), free(obj), -1;
     for (size_t i = 0; i < out->nleft; ++i)
-        if (out->left[i] < 0) at[n++] = out->left[i];
+        if (out->left[i] < 0) at[2 * n] = out->left[i], at[2 * n++ + 1] = 1;
     for (size_t i = 0; i < out->ncells; ++i) {
         const RcCell *c = &out->cells[i];
         if (c->at >= 0) continue;
-        if (apart(c) || alone(c) || !i || apart(c - 1) || (c - 1)->at + (int64_t)(c - 1)->bytes < c->at) at[n++] = c->at;
-        if (apart(c) || alone(c)) at[n++] = c->at + (int64_t)c->bytes < 0 ? c->at + (int64_t)c->bytes : 0;
+        int certain = apart(c) || alone(c);
+        if (certain || !i || apart(c - 1) || (c - 1)->at + (int64_t)(c - 1)->bytes < c->at) at[2 * n] = c->at, at[2 * n++ + 1] = certain;
+        if (certain) at[2 * n] = c->at + (int64_t)c->bytes < 0 ? c->at + (int64_t)c->bytes : 0, at[2 * n++ + 1] = 1;
     }
-    at[n++] = 0;
-    qsort(at, n, sizeof *at, by_place);
+    at[2 * n] = 0, at[2 * n++ + 1] = 1;
+    qsort(at, n, 2 * sizeof *at, by_place);
     size_t m = 0;
     for (size_t i = 0; i < n; ++i) { // once each, and none inside a cell
-        int inside = m && at[m - 1] == at[i];
-        for (size_t k = 0; k < out->ncells && !inside; ++k) inside = out->cells[k].at < at[i] && at[i] < out->cells[k].at + (int64_t)out->cells[k].bytes;
-        if (!inside) at[m++] = at[i];
+        int inside = 0;
+        if (m && at[2 * (m - 1)] == at[2 * i]) {
+            at[2 * (m - 1) + 1] |= at[2 * i + 1];
+            continue;
+        }
+        for (size_t k = 0; k < out->ncells && !inside; ++k) inside = out->cells[k].at < at[2 * i] && at[2 * i] < out->cells[k].at + (int64_t)out->cells[k].bytes;
+        if (!inside) at[2 * m] = at[2 * i], at[2 * m++ + 1] = at[2 * i + 1];
     }
     size_t nobj = 0;
-    for (size_t i = 0; i + 1 < m; ++i) {
+    for (size_t i = 0, next; i + 1 < m; i = next) {
         int leaves = 0;
-        for (size_t k = 0; k < out->nleft; ++k) leaves |= out->left[k] == at[i];
+        for (size_t k = 0; k < out->nleft; ++k) leaves |= out->left[k] == at[2 * i];
+        next = i + 1;
+        while (leaves && next + 1 < m && !at[2 * next + 1]) next++;
         const RcCell *first = NULL, *last = NULL;
         size_t ncells = 0;
         int hole = 0;
         for (size_t k = 0; k < out->ncells; ++k) {
             const RcCell *c = &out->cells[k];
-            if (c->at < at[i] || c->at >= at[i + 1]) continue;
+            if (c->at < at[2 * i] || c->at >= at[2 * next]) continue;
             if (apart(c)) hole = 1;
             else first = first ? first : c, last = c, ncells++;
         }
         if (hole || (!first && !leaves)) continue;
-        int64_t end = (leaves && !(first && alone(first))) || !last ? at[i + 1] : last->at + (int64_t)last->bytes;
-        RcObject o = {.at = at[i], .bytes = (uint32_t)(end - at[i]), .leaves = (uint8_t)leaves};
+        int64_t end = (leaves && !(first && alone(first))) || !last ? at[2 * next] : last->at + (int64_t)last->bytes;
+        RcObject o = {.at = at[2 * i], .bytes = (uint32_t)(end - at[2 * i]), .leaves = (uint8_t)leaves};
         if (ncells == 1 && first->at == o.at && !first->mixed && (first->bytes == 1 || first->bytes == 2 || first->bytes == 4 || first->bytes == 8) &&
-            (o.bytes == first->bytes || o.bytes <= 8))
+            (o.bytes == first->bytes || (!leaves && o.bytes <= 8)))
             o.scalar = 1, o.bytes = first->bytes;
         obj[nobj++] = o;
     }
@@ -148,6 +157,40 @@ static int frame(RcFrames *fr, size_t fi) {
     uint64_t *bits = calloc(total ? total : 1, sizeof *bits);
     if (!bits) return -1;
     rc_stack_wants(s, fi, bits);
+    // An address of the frame that the function goes on using without the analysis following it:
+    // a register that held one, written anew by something not known to keep it (a callee, a
+    // helper), and read after. What is reached through it may be anywhere in the frame, so the
+    // frame is not known whole.
+    {
+        RcValue nops = ssa->base[f->nblocks];
+        uint8_t *ever = calloc(nslots + ssa->ndefs + 1, 1), *lost = ever ? ever + nslots : NULL;
+        if (!ever) return free(bits), -1;
+        for (size_t i = 0; i < f->nblocks; ++i)
+            for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
+                const IrOp *op = &f->blocks[i]->ops[k];
+                const RcSlot *slot = op->op == IR_PUT && op->a != IR_NONE ? rc_slots_of(&fv->slots, op) : NULL;
+                if (slot && slot->bytes == 8 && !slot->v128 && slot->offset != sp && rc_sp_frame(s, st->of[ssa->base[i] + op->a]))
+                    ever[slot - fv->slots.slots] = 1;
+            }
+        for (size_t d = 0; d < ssa->ndefs; ++d)
+            lost[d] = ssa->defs[d].kind == RC_DEF_AFTER && ever[ssa->defs[d].slot] && st->of[nops + d].kind == RC_SP_NOT;
+        for (int more = 1; more;) { // and whichever of several writers may be one
+            more = 0;
+            for (size_t d = 0; d < ssa->ndefs; ++d) {
+                const RcDef *def = &ssa->defs[d];
+                for (uint32_t a = 0; def->kind == RC_DEF_PHI && !lost[d] && a < def->nargs; ++a) {
+                    RcValue w = ssa->phi_args[def->args + a];
+                    if (w != RC_NO_VALUE && w >= nops && lost[w - nops]) lost[d] = 1, more = 1;
+                }
+            }
+        }
+        for (size_t i = 0; i < f->nblocks; ++i)
+            for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
+                RcValue v = ssa->base[i] + k, w = f->blocks[i]->ops[k].op == IR_GET ? ssa->reach[v] : RC_NO_VALUE;
+                if (w != RC_NO_VALUE && w >= nops && lost[w - nops] && ssa->live[v]) out->whole = 0, out->lost = 1;
+            }
+        free(ever);
+    }
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
         if (st->in[i].kind == RC_SP_NOT || st->end[i].kind == RC_SP_NOT) out->whole = 0;
@@ -370,6 +413,7 @@ void rc_frames_print(const RcFrames *fr, FILE *out) {
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFrame *f = &fr->funcs[i];
         fprintf(out, "function %" PRIx64 ": %s", p->funcs[i]->entry, f->whole ? "frame known" : "frame not known whole");
+        if (f->lost) fputs("; a register that held an address of it is read after something not known to keep it", out);
         if (f->escapes) fprintf(out, "; an address of it leaves, the lowest %+" PRId64, f->lowest);
         fputs("\n", out);
         for (size_t k = 0; k < f->ncells; ++k) {

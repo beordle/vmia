@@ -82,6 +82,7 @@ typedef struct RcFrame {
     int64_t *left;    // every address that left (escapes), in no order, some twice
     size_t nleft, left_cap;
     uint8_t left_lost; // not all are in `left`: no objects
+    uint8_t lost;      // a register that held an address of the frame is read after something not known to keep it: not whole
     RcObject *objects; // ascending, apart; only of a frame known whole
     size_t nobjects;
 } RcFrame;

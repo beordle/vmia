@@ -171,7 +171,7 @@ static Seen flows; // of every block: where it went, with the jump's hint in the
 static Seen moves;
 #define KEPT 512 // bytes of the stack above the callee's return address that are held over a call
 typedef struct Pending {
-    uint64_t from, ret, sp_from, sp_called;
+    uint64_t from, ret, sp_from, sp_called, target;
     uint32_t kept;
     unsigned char above[KEPT]; // what was at sp_called + 8 when the call was made
 } Pending;
@@ -180,6 +180,72 @@ typedef struct Pending {
 static Seen changed_above;
 static Pending *pending; // the calls that have not returned
 static size_t npending, pending_cap;
+
+// What the run reaches of each frame (emit): every access of the stack the interpreter makes, by
+// the block that is running in the frame it lands in and the function that frame's call entered
+// (code may belong to several functions), as the distance from where the stack pointer was when the
+// frame's function was entered, the bytes, and whether a callee made it. The frame an address lies
+// in is the innermost one not below it: a callee reading its arguments on the stack reaches its
+// caller's frame. The frame of whoever made the first call is not known, and is left out.
+typedef struct Reached {
+    uint64_t code;  // the block's pc, and above it the call's target
+    uint64_t place; // 0: none; else 1, the distance (biased), the bytes, by a callee
+} Reached;
+static Reached *reached, reached_last[4096];
+static size_t nreached, reached_cap;
+static uint64_t access_pc; // the block the interpreter is running
+#define REACH_PLUS_BIAS (INT64_C(1) << 31)
+#define REACH_BYTES_MOST 127
+static size_t reach_hash(Reached r) { return (size_t)((r.code * UINT64_C(0x9E3779B97F4A7C15) ^ r.place * UINT64_C(0xC2B2AE3D27D4EB4F)) >> 20); }
+static void reach_add(Reached r) {
+    if (2 * (nreached + 1) > reached_cap) {
+        size_t cap = reached_cap ? 2 * reached_cap : 1 << 16;
+        Reached *more = calloc(cap, sizeof *more);
+        if (!more) _exit(125);
+        for (size_t i = 0; i < reached_cap; ++i)
+            if (reached[i].place) {
+                size_t at = reach_hash(reached[i]) & (cap - 1);
+                while (more[at].place) at = (at + 1) & (cap - 1);
+                more[at] = reached[i];
+            }
+        free(reached);
+        reached = more, reached_cap = cap;
+    }
+    size_t at = reach_hash(r) & (reached_cap - 1);
+    while (reached[at].place && (reached[at].code != r.code || reached[at].place != r.place)) at = (at + 1) & (reached_cap - 1);
+    if (!reached[at].place) reached[at] = r, nreached++;
+}
+static void reach(uint64_t addr, size_t bytes) {
+    if (addr < STACK || addr >= STACK + STACK_SIZE || !npending) return;
+    size_t i = npending - 1;
+    uint64_t pc = access_pc;
+    int callee = addr > pending[i].sp_called;
+    if (callee) { // above the running function's return address: a caller's frame
+        while (i > 0 && addr > pending[i - 1].sp_called) i--;
+        if (!i) return;
+        pc = pending[i--].from;
+    }
+    int64_t plus = (int64_t)(addr - pending[i].sp_called);
+    if (plus < -REACH_PLUS_BIAS || pc >> 32 || pending[i].target >> 32) return;
+    Reached r = {pc | pending[i].target << 32,
+                 1 | (uint64_t)(plus + REACH_PLUS_BIAS) << 1 | (uint64_t)(bytes > REACH_BYTES_MOST ? REACH_BYTES_MOST : bytes) << 40 | (uint64_t)callee << 48};
+    Reached *last = &reached_last[reach_hash(r) & 4095];
+    if (last->code == r.code && last->place == r.place) return;
+    *last = r;
+    reach_add(r);
+}
+static int traced_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx;
+    reach(addr, size);
+    memcpy(out, (const void *)(uintptr_t)addr, size);
+    return 0;
+}
+static int traced_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx;
+    reach(addr, size);
+    memcpy((void *)(uintptr_t)addr, in, size);
+    return 0;
+}
 
 static size_t seen_find(const Seen *s, uint64_t from) {
     size_t lo = 0, hi = s->n;
@@ -628,6 +694,7 @@ static void run(uint32_t compare_runs) {
                 saw(&moves, c->from | pc << 32, sp - c->sp_from);
                 break;
             }
+            access_pc = pc;
             if (ir_interp_exec(&interp, &k->code, &cpu, &memory, &exit)) die("the interpreter failed", pc);
             if (emit_path && (exit.kind == IR_EXIT_SYSCALL || (exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_NONE)))
                 saw(&moves, pc | exit.pc << 32, cpu.gpr[X86_RSP] - sp);
@@ -639,7 +706,7 @@ static void run(uint32_t compare_runs) {
                 }
                 Pending *c = &pending[npending++];
                 uint64_t entered = cpu.gpr[X86_RSP], top = STACK + STACK_SIZE;
-                *c = (Pending){.from = pc, .ret = rc_block_end(&k->b), .sp_from = sp, .sp_called = entered};
+                *c = (Pending){.from = pc, .ret = rc_block_end(&k->b), .sp_from = sp, .sp_called = entered, .target = exit.pc};
                 if (entered >= STACK && entered + 8 < top) {
                     c->kept = top - entered - 8 < KEPT ? (uint32_t)(top - entered - 8) & ~7u : KEPT;
                     memcpy(c->above, (const void *)(uintptr_t)(entered + 8), c->kept);
@@ -790,6 +857,11 @@ static uint64_t fact_times(void *ctx, uint64_t entry) {
 static size_t fact_syscalls(void *ctx, uint64_t pc, const uint64_t **numbers) {
     (void)ctx;
     return seen_targets(&syscalls, pc, numbers);
+}
+
+static int by_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
 }
 
 static void emit_functions(const char *dir) {
@@ -1017,6 +1089,69 @@ static void emit_functions(const char *dir) {
             whole, p.nfuncs, quiet, cells, private, reachable, passed, saved_private, saved, variables, local_variables, locals,
             with_variables, held,
             changed_private);
+    // The frames' objects (frame.h), and whether the run agrees: no access reaches across the end
+    // of the object it starts in, and a callee reaches only what an address that left leads to or
+    // what it was passed.
+    size_t reach_all = 0, reach_callee = 0, reach_across = 0, reach_unled = 0, reach_nowhere = 0, reach_shared = 0, leaving = 0, leaving_reached = 0;
+    size_t all_blocks = 0, nobjects = 0;
+    for (size_t i = 0; i < p.nfuncs; ++i) all_blocks += p.funcs[i]->nblocks, nobjects += frames.funcs[i].nobjects;
+    uint64_t *where = malloc((all_blocks ? all_blocks : 1) * sizeof *where); // (block's pc, function), sorted
+    uint8_t *object_reached = calloc(nobjects ? nobjects : 1, 1);
+    size_t *object_base = malloc((p.nfuncs ? p.nfuncs : 1) * sizeof *object_base);
+    if (!where || !object_reached || !object_base) die("out of memory", 0);
+    for (size_t i = 0, n = 0, o = 0; i < p.nfuncs; o += frames.funcs[i++].nobjects) {
+        object_base[i] = o;
+        for (size_t k = 0; k < p.funcs[i]->nblocks; ++k) where[n++] = p.funcs[i]->blocks[k]->pc << 32 | i;
+    }
+    qsort(where, all_blocks, sizeof *where, by_u64);
+    for (size_t r = 0; r < reached_cap; ++r) {
+        if (!reached[r].place) continue;
+        uint64_t pc = reached[r].code & UINT32_MAX, target = reached[r].code >> 32;
+        int64_t plus = (int64_t)(reached[r].place >> 1 & UINT32_MAX) - REACH_PLUS_BIAS;
+        unsigned bytes = (unsigned)(reached[r].place >> 40 & REACH_BYTES_MOST);
+        int callee = (int)(reached[r].place >> 48 & 1);
+        size_t lo = 0, hi = all_blocks;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (where[mid] >> 32 < pc) lo = mid + 1;
+            else hi = mid;
+        }
+        // Whose frame: the function the frame's call entered, when the block is its; else the one
+        // function the block belongs to (it was jumped to from the one called); else nobody's.
+        size_t fi = SIZE_MAX, owners = 0;
+        uint32_t entered = rc_program_func(&p, target);
+        for (size_t k = lo; k < all_blocks && where[k] >> 32 == pc; ++k) owners++, fi = entered != RC_NO_FUNC && (where[k] & UINT32_MAX) == entered ? entered : fi;
+        if (fi == SIZE_MAX && owners == 1) fi = where[lo] & UINT32_MAX;
+        if (fi == SIZE_MAX || (fi != entered && owners != 1)) {
+            reach_shared += owners > 1;
+            continue;
+        }
+        const RcFrame *fr = &frames.funcs[fi];
+        if (!fr->whole || plus >= 0 || bytes == REACH_BYTES_MOST) continue; // the return address; a frame not known
+        const RcObject *o = rc_frame_object(&frames, fi, plus);
+        const RcCell *c = NULL;
+        for (size_t k = 0; k < fr->ncells && !c; ++k)
+            if (fr->cells[k].at <= plus && plus < fr->cells[k].at + (int64_t)fr->cells[k].bytes) c = &fr->cells[k];
+        reach_all++, reach_callee += (size_t)callee;
+        const char *wrong = NULL;
+        if (o && plus + (int64_t)bytes > o->at + (int64_t)o->bytes) wrong = "reaches across the end of its object", reach_across++;
+        else if (!o && !c) wrong = "is at no known place", reach_nowhere++;
+        else if (callee && !(o && o->leaves) && !(c && (c->passed || c->maybe_passed || c->reachable)))
+            wrong = "is a callee's where no address led", reach_unled++;
+        if (wrong && reach_across + reach_nowhere + reach_unled <= 5)
+            fprintf(stderr, "rc_guest: objects: in %#" PRIx64 " (block %#" PRIx64 ") an access of %u bytes at %+" PRId64 " %s\n",
+                    p.funcs[fi]->entry, pc, bytes, plus, wrong);
+        if (o && callee) object_reached[object_base[fi] + (size_t)(o - fr->objects)] = 1;
+    }
+    for (size_t i = 0; i < p.nfuncs; ++i)
+        for (size_t k = 0; k < frames.funcs[i].nobjects; ++k)
+            leaving += frames.funcs[i].objects[k].leaves, leaving_reached += frames.funcs[i].objects[k].leaves && object_reached[object_base[i] + k];
+    fprintf(stderr,
+            "rc_guest: objects: %zu accesses of known frames in the run (%zu by callees) against %zu objects: %zu reach across the end of"
+            " their object, %zu by a callee where no address led, %zu at no known place; callees reached %zu of the %zu objects whose"
+            " address leaves; %zu in code of several functions were left out\n",
+            reach_all, reach_callee, nobjects, reach_across, reach_unled, reach_nowhere, leaving_reached, leaving, reach_shared);
+    free(where), free(object_reached), free(object_base);
     snprintf(name, sizeof name, "%s/frame.txt", dir);
     FILE *ftext = fopen(name, "w");
     if (!ftext) die("cannot write the frames", 0);
@@ -1056,6 +1191,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     load(argv[first], argc - first, argv + first);
+    if (emit_path) memory.limit = STACK, memory.read = traced_read, memory.write = traced_write; // the stack and above: every access is seen
     if (!strncmp(argv[1], "run", 3)) {
         size_t cap = 0;
         char path[4096], line[128];

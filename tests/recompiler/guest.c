@@ -112,6 +112,14 @@ NI u32 mix(u32 a, u32 b) {
     return x ^ (u32)(y >> 3) ^ z;
 }
 
+// A frame pointer that a callee is not known to keep (it does, by way of memory), read after the
+// call: what is reached through it could be anywhere in the frame, which is then not known whole.
+u32 lost(u32 x);
+__asm__(".text\n.globl lost\nlost:\n push %rbp\n mov %rsp, %rbp\n sub $16, %rsp\n mov %edi, -4(%rbp)\n call hide\n"
+        " mov -4(%rbp), %eax\n add $7, %eax\n add $16, %rsp\n pop %rbp\n ret\n"
+        "hide:\n mov %rbp, hidden(%rip)\n xor %ebp, %ebp\n mov hidden(%rip), %rbp\n ret\n"
+        ".bss\nhidden: .quad 0\n.text\n");
+
 // Eight arguments: the last two go on the stack. And a call by address whose result is used.
 NI u32 many(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u64 h) { return (a ^ b) + (c ^ d) + (e ^ f) + g * 3 + (u32)(h >> 5); }
 static NI u32 twice(u32 x) { return x * 2 + 1; }
@@ -119,7 +127,7 @@ static NI u32 thrice(u32 x) { return x * 3 + 2; }
 static u32 (*volatile const pick[2])(u32) = {twice, thrice};
 NI u32 spread(u32 h, u32 s) {
     u32 r = many(h, s, h >> 3, s >> 5, h + s, h - s, h ^ 0x55, (u64)h << 9 | s);
-    return r + pick[h & 1](s);
+    return r + pick[h & 1](s) + lost(r);
 }
 
 NI u32 round_(u8 *p, u64 n, u32 s) {
