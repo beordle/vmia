@@ -1,0 +1,300 @@
+#include "program.h"
+
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+static size_t lower_bound(const RcProgram *p, uint64_t entry) {
+    size_t lo = 0, hi = p->nfuncs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (p->funcs[mid]->entry < entry) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+uint32_t rc_program_func(const RcProgram *p, uint64_t entry) {
+    size_t i = lower_bound(p, entry);
+    return i < p->nfuncs && p->funcs[i]->entry == entry ? (uint32_t)i : RC_NO_FUNC;
+}
+
+void rc_program_destroy(RcProgram *p) {
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        rc_func_destroy(p->funcs[i]);
+        free(p->funcs[i]);
+        if (p->summary) free(p->summary[i].reads);
+    }
+    free(p->funcs);
+    free(p->calls);
+    free(p->calls_of);
+    free(p->scc);
+    free(p->order);
+    free(p->summary);
+    memset(p, 0, sizeof *p);
+}
+
+// ---- The functions ------------------------------------------------------------------------------
+
+typedef struct Work {
+    uint64_t *pc;
+    size_t n, cap;
+} Work;
+
+static int push(Work *w, uint64_t pc) {
+    if (w->n == w->cap) {
+        size_t cap = w->cap ? w->cap * 2 : 64;
+        uint64_t *q = realloc(w->pc, cap * sizeof *q);
+        if (!q) return -1;
+        w->pc = q;
+        w->cap = cap;
+    }
+    w->pc[w->n++] = pc;
+    return 0;
+}
+
+static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, const RcSource *source, size_t max_funcs,
+                     size_t max_blocks) {
+    Work w = {0};
+    size_t cap = 0;
+    int failed = 0;
+    for (size_t i = nentries; i-- > 0 && !failed;) failed = push(&w, entries[i]);
+    while (!failed && w.n) {
+        uint64_t pc = w.pc[--w.n];
+        size_t at = lower_bound(p, pc);
+        if (at < p->nfuncs && p->funcs[at]->entry == pc) continue;
+        if (p->nfuncs >= max_funcs) {
+            p->truncated = 1;
+            continue;
+        }
+        RcFunc *f = malloc(sizeof *f);
+        if (!f) {
+            failed = 1;
+            break;
+        }
+        if (rc_func_build(f, p->guest, pc, source, max_blocks)) {
+            free(f);
+            p->refused++;
+            continue;
+        }
+        if (p->nfuncs == cap) {
+            cap = cap ? cap * 2 : 64;
+            RcFunc **q = realloc(p->funcs, cap * sizeof *q);
+            if (!q) {
+                rc_func_destroy(f);
+                free(f);
+                failed = 1;
+                break;
+            }
+            p->funcs = q;
+        }
+        memmove(p->funcs + at + 1, p->funcs + at, (p->nfuncs - at) * sizeof *p->funcs);
+        p->funcs[at] = f;
+        p->nfuncs++;
+        for (size_t i = 0; i < f->ncalls && !failed; ++i) {
+            const RcCall *c = &f->calls[i];
+            if (!c->indirect) failed = push(&w, c->target);
+            for (size_t k = 0; k < c->nseen && !failed; ++k) failed = push(&w, c->seen[k]);
+        }
+    }
+    free(w.pc);
+    return failed ? -1 : 0;
+}
+
+// ---- The call graph -----------------------------------------------------------------------------
+
+static int call_graph(RcProgram *p) {
+    size_t n = 0;
+    for (size_t i = 0; i < p->nfuncs; ++i)
+        for (size_t k = 0; k < p->funcs[i]->ncalls; ++k) n += p->funcs[i]->calls[k].indirect ? p->funcs[i]->calls[k].nseen : 1;
+    p->calls = malloc((n ? n : 1) * sizeof *p->calls);
+    p->calls_of = calloc(p->nfuncs + 1, sizeof *p->calls_of);
+    if (!p->calls || !p->calls_of) return -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFunc *f = p->funcs[i];
+        p->calls_of[i] = (uint32_t)p->ncalls;
+        for (size_t k = 0; k < f->ncalls; ++k) {
+            const RcCall *c = &f->calls[k];
+            if (!c->indirect) {
+                uint32_t callee = rc_program_func(p, c->target);
+                if (callee != RC_NO_FUNC) p->calls[p->ncalls++] = (RcCallEdge){(uint32_t)i, (uint32_t)k, callee, 0};
+            }
+            for (size_t s = 0; s < c->nseen; ++s) {
+                uint32_t callee = rc_program_func(p, c->seen[s]);
+                if (callee != RC_NO_FUNC) p->calls[p->ncalls++] = (RcCallEdge){(uint32_t)i, (uint32_t)k, callee, 1};
+            }
+        }
+    }
+    p->calls_of[p->nfuncs] = (uint32_t)p->ncalls;
+    return 0;
+}
+
+// Tarjan's components, without recursion (a call chain may be as long as the program): a component
+// is numbered when it is complete, which is after every component it calls into.
+static int components(RcProgram *p) {
+    size_t n = p->nfuncs;
+    uint32_t *index = malloc((n ? n : 1) * sizeof *index), *low = malloc((n ? n : 1) * sizeof *low);
+    uint32_t *stack = malloc((n ? n : 1) * sizeof *stack), *frame = malloc((n ? n : 1) * sizeof *frame);
+    uint32_t *edge = malloc((n ? n : 1) * sizeof *edge);
+    uint8_t *on = calloc(n ? n : 1, 1);
+    p->scc = malloc((n ? n : 1) * sizeof *p->scc);
+    p->order = malloc((n ? n : 1) * sizeof *p->order);
+    int ok = index && low && stack && frame && edge && on && p->scc && p->order;
+    uint32_t next = 0, sp = 0, placed = 0;
+    for (size_t i = 0; ok && i < n; ++i) index[i] = UINT32_MAX;
+    for (uint32_t root = 0; ok && root < n; ++root) {
+        if (index[root] != UINT32_MAX) continue;
+        uint32_t depth = 0;
+        frame[depth] = root;
+        edge[root] = p->calls_of[root];
+        index[root] = low[root] = next++;
+        stack[sp++] = root, on[root] = 1;
+        for (;;) {
+            uint32_t v = frame[depth];
+            if (edge[v] < p->calls_of[v + 1]) {
+                uint32_t to = p->calls[edge[v]++].callee;
+                if (index[to] == UINT32_MAX) {
+                    index[to] = low[to] = next++;
+                    stack[sp++] = to, on[to] = 1;
+                    edge[to] = p->calls_of[to];
+                    frame[++depth] = to;
+                } else if (on[to] && index[to] < low[v]) {
+                    low[v] = index[to];
+                }
+                continue;
+            }
+            if (low[v] == index[v]) {
+                uint32_t member;
+                do {
+                    member = stack[--sp];
+                    on[member] = 0;
+                    p->scc[member] = p->nsccs;
+                    p->order[placed++] = member;
+                } while (member != v);
+                p->nsccs++;
+            }
+            if (!depth) break;
+            uint32_t parent = frame[--depth];
+            if (low[v] < low[parent]) low[parent] = low[v];
+        }
+    }
+    free(index), free(low), free(stack), free(frame), free(edge), free(on);
+    return ok ? 0 : -1;
+}
+
+// ---- What a function does to the state ----------------------------------------------------------
+
+static void mark(uint64_t *bits, uint64_t offset, unsigned bytes) {
+    for (uint64_t unit = offset / 8; unit <= (offset + bytes - 1) / 8; ++unit) bits[unit / 64] |= UINT64_C(1) << (unit % 64);
+}
+
+// The function's own part: what its blocks do, without its callees.
+static void own_summary(const RcProgram *p, uint32_t i) {
+    const RcFunc *f = p->funcs[i];
+    RcSummary *s = &p->summary[i];
+    if (f->open || f->truncated) s->whole |= RC_WHOLE_OPEN;
+    for (size_t k = 0; k < f->nblocks; ++k) {
+        const IrBlock *b = f->blocks[k];
+        for (uint32_t o = 0; o < b->nops; ++o) {
+            const IrOp *op = &b->ops[o];
+            switch ((IrOpcode)op->op) {
+            case IR_GET: mark(s->reads, op->imm, ir_type_bytes((IrType)op->ty)); break;
+            case IR_PUT: mark(s->writes, op->imm, ir_type_bytes((IrType)op->sty)); break;
+            case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE: s->whole |= RC_WHOLE_HELPER; break;
+            default: break;
+            }
+        }
+        if (b->term.kind == IR_TERM_SYSCALL) s->whole |= RC_WHOLE_SYSCALL;
+    }
+    for (size_t k = 0; k < f->ncalls; ++k) {
+        const RcCall *c = &f->calls[k];
+        if (c->indirect) s->whole |= RC_WHOLE_INDIRECT;
+        else if (rc_program_func(p, c->target) == RC_NO_FUNC) s->whole |= RC_WHOLE_UNKNOWN;
+    }
+}
+
+// A function's summary takes in its callees': to a fixed point, components bottom-up (so one pass
+// but for the functions of a component, which are gone over until nothing changes).
+static int summaries(RcProgram *p) {
+    size_t words = (p->guest->state_size / 8 + 64) / 64;
+    p->state_words = words;
+    p->summary = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *p->summary);
+    if (!p->summary) return -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        p->summary[i].reads = calloc(2 * words, sizeof(uint64_t));
+        if (!p->summary[i].reads) return -1;
+        p->summary[i].writes = p->summary[i].reads + words;
+        own_summary(p, (uint32_t)i);
+    }
+    for (size_t at = 0; at < p->nfuncs;) {
+        size_t end = at;
+        while (end < p->nfuncs && p->scc[p->order[end]] == p->scc[p->order[at]]) ++end;
+        for (int changed = 1; changed;) {
+            changed = 0;
+            for (size_t k = at; k < end; ++k) {
+                uint32_t i = p->order[k];
+                RcSummary *s = &p->summary[i];
+                for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e) {
+                    const RcSummary *c = &p->summary[p->calls[e].callee];
+                    if (c->whole && !(s->whole & RC_WHOLE_CALLEE)) s->whole |= RC_WHOLE_CALLEE, changed = 1;
+                    for (size_t w = 0; w < 2 * words; ++w) {
+                        uint64_t all = s->reads[w] | c->reads[w];
+                        if (all != s->reads[w]) s->reads[w] = all, changed = 1;
+                    }
+                }
+            }
+        }
+        at = end;
+    }
+    return 0;
+}
+
+int rc_program_build(RcProgram *p, const IrGuest *guest, const uint64_t *entries, size_t nentries, const RcSource *source,
+                     size_t max_funcs, size_t max_blocks) {
+    memset(p, 0, sizeof *p);
+    p->guest = guest;
+    if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p) || components(p) || summaries(p)) {
+        rc_program_destroy(p);
+        return -1;
+    }
+    return 0;
+}
+
+// ---- As text ------------------------------------------------------------------------------------
+
+static void print_units(const RcProgram *p, const uint64_t *bits, FILE *out) {
+    int any = 0;
+    for (size_t unit = 0; unit < p->state_words * 64; ++unit) {
+        if (!(bits[unit / 64] >> (unit % 64) & 1)) continue;
+        const char *name = p->guest->slot_name ? p->guest->slot_name((uint32_t)unit * 8) : NULL;
+        if (name) fprintf(out, " %s", name);
+        else fprintf(out, " +%zu", unit * 8);
+        any = 1;
+    }
+    if (!any) fputs(" nothing", out);
+}
+
+void rc_program_print(const RcProgram *p, FILE *out) {
+    static const char *const why[] = {"helper", "syscall", "indirect-call", "open", "unknown-callee", "callee"};
+    for (size_t k = 0; k < p->nfuncs; ++k) {
+        uint32_t i = p->order[k];
+        const RcFunc *f = p->funcs[i];
+        const RcSummary *s = &p->summary[i];
+        fprintf(out, "function %" PRIx64 ": component %" PRIu32 ", %zu blocks, %zu edges, %zu calls%s\n", f->entry, p->scc[i],
+                f->nblocks, f->nedges, f->ncalls, f->open ? ", open" : "");
+        fputs("  calls:", out);
+        for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e)
+            fprintf(out, " %" PRIx64 "%s", p->funcs[p->calls[e].callee]->entry, p->calls[e].seen ? "(seen)" : "");
+        if (p->calls_of[i] == p->calls_of[i + 1]) fputs(" none", out);
+        fputs("\n  reads:", out);
+        print_units(p, s->reads, out);
+        fputs("\n  writes:", out);
+        print_units(p, s->writes, out);
+        if (s->whole) {
+            fputs("\n  and the whole state:", out);
+            for (unsigned bit = 0; bit < 6; ++bit)
+                if (s->whole >> bit & 1) fprintf(out, " %s", why[bit]);
+        }
+        fputs("\n", out);
+    }
+}

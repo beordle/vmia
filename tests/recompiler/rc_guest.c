@@ -6,7 +6,10 @@
 //                                            LEVEL (0 registers in the state, 1 in variables, 2 and
 //                                            the flags where they are needed), a
 //                                            function a file DIR/f_ENTRY.c, and their names in
-//                                            DIR/functions.txt. A file whose text would not change
+//                                            DIR/functions.txt, of the called functions and every
+//                                            function their direct calls reach; the program they
+//                                            make (who calls whom, what each does to the state) in
+//                                            DIR/program.txt. A file whose text would not change
 //                                            is left as it is, so that only what changed compiles
 //                                            again (a library a function: DIR/f_ENTRY.so)
 //   rc_guest run DIR COMPARE ELF [ARG...]    run with the compiled functions DIR/functions.txt
@@ -24,6 +27,7 @@
 #include "arch/x86_64/lift.h"
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
+#include "recompiler/program.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -59,6 +63,7 @@ static uint8_t *called;    // addresses a call went to
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
 static uint32_t *compared; // by address: comparisons that started there
 static const char *emit_path;
+static int emit_failed; // the program does not hold what the run did
 static RcLevel emit_level;
 static uint32_t *interpreted; // by address: times the block there was interpreted
 static const RcEmitted **emitted; // every library's functions
@@ -97,36 +102,63 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     return x86_lift_block(b, pc, &src, &options);
 }
 
-// Where each block's indirect jump (not a call, not a return) went: `from` ascending.
-typedef struct Jumps {
+// What a run saw: for a block's address, the addresses it went on to. `from` ascending.
+typedef struct SeenFrom {
     uint64_t from, *to;
     size_t n;
-} Jumps;
-static Jumps *jumps;
-static size_t njumps;
+} SeenFrom;
 
-static void saw_jump(uint64_t from, uint64_t to) {
-    size_t i = 0;
-    while (i < njumps && jumps[i].from < from) i++;
-    if (i == njumps || jumps[i].from != from) {
-        jumps = realloc(jumps, (njumps + 1) * sizeof *jumps);
-        if (!jumps) _exit(125);
-        memmove(jumps + i + 1, jumps + i, (njumps - i) * sizeof *jumps);
-        jumps[i] = (Jumps){from, NULL, 0};
-        njumps++;
+typedef struct Seen {
+    SeenFrom *at;
+    size_t n;
+} Seen;
+
+static Seen jumps; // of a block's indirect jump that is neither a call nor a return
+static Seen calls; // of its indirect call
+static Seen flows; // of every block: where it went, with the jump's hint in the top bits
+#define FLOW_HINT 62
+
+static size_t seen_find(const Seen *s, uint64_t from) {
+    size_t lo = 0, hi = s->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (s->at[mid].from < from) lo = mid + 1;
+        else hi = mid;
     }
-    for (size_t k = 0; k < jumps[i].n; ++k)
-        if (jumps[i].to[k] == to) return;
-    jumps[i].to = realloc(jumps[i].to, (jumps[i].n + 1) * sizeof(uint64_t));
-    if (!jumps[i].to) _exit(125);
-    jumps[i].to[jumps[i].n++] = to;
+    return lo;
+}
+
+static void saw(Seen *s, uint64_t from, uint64_t to) {
+    size_t i = seen_find(s, from);
+    if (i == s->n || s->at[i].from != from) {
+        s->at = realloc(s->at, (s->n + 1) * sizeof *s->at);
+        if (!s->at) _exit(125);
+        memmove(s->at + i + 1, s->at + i, (s->n - i) * sizeof *s->at);
+        s->at[i] = (SeenFrom){from, NULL, 0};
+        s->n++;
+    }
+    for (size_t k = 0; k < s->at[i].n; ++k)
+        if (s->at[i].to[k] == to) return;
+    s->at[i].to = realloc(s->at[i].to, (s->at[i].n + 1) * sizeof(uint64_t));
+    if (!s->at[i].to) _exit(125);
+    s->at[i].to[s->at[i].n++] = to;
+}
+
+static size_t seen_targets(const Seen *s, uint64_t pc, const uint64_t **targets) {
+    size_t i = seen_find(s, pc);
+    if (i == s->n || s->at[i].from != pc) return 0;
+    *targets = s->at[i].to;
+    return s->at[i].n;
 }
 
 static size_t jump_targets(void *ctx, uint64_t pc, const uint64_t **targets) {
     (void)ctx;
-    for (size_t i = 0; i < njumps; ++i)
-        if (jumps[i].from == pc) return *targets = jumps[i].to, jumps[i].n;
-    return 0;
+    return seen_targets(&jumps, pc, targets);
+}
+
+static size_t call_targets(void *ctx, uint64_t pc, const uint64_t **targets) {
+    (void)ctx;
+    return seen_targets(&calls, pc, targets);
 }
 
 static Block *block_at(uint64_t pc) {
@@ -161,7 +193,7 @@ static void guest_exit(int status) {
         fprintf(stderr, "rc_guest:   interpreted %" PRIu32 " times: %#" PRIx64 "\n", interpreted[best - text0], best);
         interpreted[best - text0] = 0;
     }
-    _exit(n_differ ? 70 : status);
+    _exit(n_differ || emit_failed ? 70 : status);
 }
 
 static uint64_t system_call(void) {
@@ -351,9 +383,11 @@ static void run(uint32_t compare_runs) {
             if (ir_interp_exec(&interp, &k->code, &cpu, &memory, &exit)) die("the interpreter failed", pc);
             n_interpreted++;
             interpreted[pc - text0]++;
-            if (emit_path && k->b.term.kind == IR_TERM_JUMP_IND && k->b.term.hint == IR_HINT_NONE &&
-                exit.kind == IR_EXIT_JUMP && exit.pc >= text0 && exit.pc < text1)
-                saw_jump(pc, exit.pc);
+            if (emit_path && exit.kind == IR_EXIT_JUMP && exit.pc >= text0 && exit.pc < text1) {
+                if (k->b.term.kind == IR_TERM_JUMP_IND && exit.hint != IR_HINT_RETURN)
+                    saw(exit.hint == IR_HINT_CALL ? &calls : &jumps, pc, exit.pc);
+                saw(&flows, pc, exit.pc | (uint64_t)exit.hint << FLOW_HINT);
+            }
         }
         after_call = exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_CALL;
         if (exit.kind == IR_EXIT_SYSCALL) cpu.gpr[X86_RAX] = system_call();
@@ -439,45 +473,122 @@ static int write_if_changed(const char *path, const char *text, size_t size) {
     return 1;
 }
 
+// Whether the program has what the run saw the block at `from` do: go to `to` with `hint`. A block
+// may be of several functions: each that holds it must have it.
+static int in_model(const RcProgram *p, uint64_t from, uint64_t to, unsigned hint) {
+    int held = 0;
+    if (hint == IR_HINT_RETURN) return 1; // to whoever called: no function's own edge
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFunc *f = p->funcs[i];
+        uint32_t b = rc_func_block_index(f, from);
+        if (b == UINT32_MAX) continue;
+        int found = 0;
+        held = 1;
+        if (hint == IR_HINT_CALL) {
+            for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1] && !found; ++e)
+                found = f->calls[p->calls[e].site].block == b && p->funcs[p->calls[e].callee]->entry == to;
+        } else {
+            for (uint32_t e = f->out[b]; e < f->out[b + 1] && !found; ++e) found = f->blocks[f->edges[e].to]->pc == to;
+        }
+        if (!found && !f->truncated) return 0;
+    }
+    return held;
+}
+
+// Whether the run saw the block at `from` go on to `to`.
+static int flow_seen(uint64_t from, uint64_t to) {
+    const uint64_t *t = NULL;
+    size_t n = seen_targets(&flows, from, &t);
+    for (size_t i = 0; i < n; ++i)
+        if ((t[i] & ((UINT64_C(1) << FLOW_HINT) - 1)) == to) return 1;
+    return 0;
+}
+
 static void emit_functions(const char *dir) {
-    RcSource source = {NULL, lift, jump_targets};
-    size_t written = 0, changed = 0, refused = 0, nblocks = 0;
+    RcSource source = {NULL, lift, jump_targets, call_targets};
+    RcProgram p;
+    size_t written = 0, changed = 0, refused = 0, nblocks = 0, nentries = 0, outside = 0, nflows = 0, upward = 0, largest = 0;
     char name[4096];
+    uint64_t *entries = malloc((size_t)(text1 - text0) * sizeof *entries);
+    if (!entries) die("out of memory", 0);
+    for (uint64_t pc = text0; pc < text1; ++pc)
+        if (called[pc - text0]) entries[nentries++] = pc;
+    if (rc_program_build(&p, &x86_ir_guest, entries, nentries, &source, 1u << 20, 4096)) die("out of memory", 0);
+    free(entries);
+
+    // The program against the run: every step the run took is in it, and its components are in order.
+    for (size_t i = 0; i < flows.n; ++i)
+        for (size_t k = 0; k < flows.at[i].n; ++k, ++nflows) {
+            uint64_t to = flows.at[i].to[k] & ((UINT64_C(1) << FLOW_HINT) - 1);
+            unsigned hint = (unsigned)(flows.at[i].to[k] >> FLOW_HINT);
+            if (in_model(&p, flows.at[i].from, to, hint)) continue;
+            if (outside++ < 5) fprintf(stderr, "rc_guest: %#" PRIx64 " went to %#" PRIx64 " (hint %u): not in the program\n",
+                                       flows.at[i].from, to, hint);
+        }
+    // The other way: what of the program the run did not go through, which no comparison touched.
+    size_t edges = 0, edges_run = 0, funcs_run = 0;
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        const RcFunc *f = p.funcs[i];
+        funcs_run += called[f->entry - text0];
+        for (size_t e = 0; e < f->nedges; ++e, ++edges) {
+            const RcEdge *d = &f->edges[e];
+            // After a call or a system call the guest goes on from the callee: the run has no step
+            // from this block to there. It went through the edge if it went through its end.
+            edges_run += d->kind == RC_EDGE_AFTER_CALL || d->kind == RC_EDGE_AFTER_SYSCALL
+                             ? seen_find(&flows, f->blocks[d->to]->pc) < flows.n &&
+                                   flows.at[seen_find(&flows, f->blocks[d->to]->pc)].from == f->blocks[d->to]->pc
+                             : flow_seen(f->blocks[d->from]->pc, f->blocks[d->to]->pc);
+        }
+    }
+    for (size_t e = 0; e < p.ncalls; ++e) upward += p.scc[p.calls[e].callee] > p.scc[p.calls[e].caller];
+    uint32_t *size = calloc(p.nsccs ? p.nsccs : 1, sizeof *size);
+    if (!size) die("out of memory", 0);
+    for (size_t i = 0; i < p.nfuncs; ++i)
+        if (++size[p.scc[i]] > largest) largest = size[p.scc[i]];
+    free(size);
+
+    snprintf(name, sizeof name, "%s/program.txt", dir);
+    FILE *text = fopen(name, "w");
+    if (!text) die("cannot write the program", 0);
+    rc_program_print(&p, text);
+    if (fclose(text)) die("cannot write the program", 0);
+
     snprintf(name, sizeof name, "%s/functions.txt", dir);
     FILE *list = fopen(name, "w");
     if (!list) die("cannot write the list of functions", 0);
-    for (uint64_t pc = text0; pc < text1; ++pc) {
-        if (!called[pc - text0]) continue;
-        RcFunc f;
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        const RcFunc *f = p.funcs[i];
         RcEmitC e;
-        char why[128], *text = NULL;
-        size_t size = 0;
-        if (rc_func_build(&f, &x86_ir_guest, pc, &source, 4096)) {
-            fprintf(stderr, "rc_guest: %#" PRIx64 " does not lift\n", pc);
-            refused++;
-            continue;
-        }
-        FILE *out = open_memstream(&text, &size);
+        char why[128], *c = NULL;
+        size_t size_c = 0;
+        FILE *out = open_memstream(&c, &size_c);
         if (!out) die("out of memory", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        int no = rc_emit_c_function(&e, &f, why, sizeof why);
-        if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", pc);
+        int no = rc_emit_c_function(&e, f, why, sizeof why);
+        if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", f->entry);
         if (no) {
-            fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", pc, why);
+            fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", f->entry, why);
             refused++;
         } else {
-            snprintf(name, sizeof name, "%s/f_%" PRIx64 ".c", dir, pc);
-            changed += (size_t)write_if_changed(name, text, size);
-            fprintf(list, "f_%" PRIx64 "\n", pc);
+            snprintf(name, sizeof name, "%s/f_%" PRIx64 ".c", dir, f->entry);
+            changed += (size_t)write_if_changed(name, c, size_c);
+            fprintf(list, "f_%" PRIx64 "\n", f->entry);
             written++;
-            nblocks += f.nblocks;
+            nblocks += f->nblocks;
         }
-        free(text);
-        rc_func_destroy(&f);
+        free(c);
     }
     if (fclose(list)) die("cannot write the list of functions", 0);
+    fprintf(stderr,
+            "rc_guest: program: %zu functions (%zu called in the run), %zu calls, %" PRIu32 " components (largest %zu, %zu calls"
+            " upward); %zu steps of the run, %zu outside it; the run went through %zu of %zu functions and %zu of %zu edges;"
+            " %zu callees did not lift\n",
+            p.nfuncs, nentries, p.ncalls, p.nsccs, largest, upward, nflows, outside, funcs_run, p.nfuncs, edges_run, edges,
+            p.refused);
     fprintf(stderr, "rc_guest: %zu functions written (%zu blocks; %zu files changed), %zu not\n", written, nblocks, changed,
             refused);
+    if (outside || upward) emit_failed = 1;
+    rc_program_destroy(&p);
 }
 
 int main(int argc, char **argv) {

@@ -27,7 +27,36 @@ typedef struct RcSource {
     // Where the indirect jump that ends the block at `pc` was seen to go (a jump, not a call or a
     // return: a jump table's cases, a tail call): the number of addresses, at *targets. NULL: none known.
     size_t (*jump_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
+    // The same of the indirect call that ends the block at `pc`: the functions it was seen to call.
+    size_t (*call_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
 } RcSource;
+
+// An edge of a function's control flow: from the block `from` to the block `to` (indices of blocks).
+typedef enum {
+    RC_EDGE_JUMP,          // a direct jump
+    RC_EDGE_TAKEN,         // a branch, its condition true
+    RC_EDGE_NOT_TAKEN,     // and false
+    RC_EDGE_EXIT_IF,       // the EXIT_IF to an address at operation `op`, taken
+    RC_EDGE_AFTER_CALL,    // where the guest goes on when the block's call returns
+    RC_EDGE_AFTER_SYSCALL, // and its system call
+    RC_EDGE_SEEN,          // where a run saw the block's indirect jump go (RcSource.jump_targets)
+} RcEdgeKind;
+
+typedef struct RcEdge {
+    uint32_t from, to;
+    uint32_t op;  // RC_EDGE_EXIT_IF: the operation; else the block's nops
+    uint8_t kind; // RcEdgeKind
+} RcEdge;
+
+// A call a block ends with. `target` is where a direct call goes; an indirect one has 0 there and
+// the addresses a run saw it go to (RcSource.call_targets) in seen[].
+typedef struct RcCall {
+    uint32_t block;
+    uint8_t indirect;
+    uint64_t target, ret; // ret: where the guest goes on when it returns
+    uint64_t *seen;
+    size_t nseen;
+} RcCall;
 
 typedef struct RcFunc {
     const IrGuest *guest;
@@ -35,6 +64,16 @@ typedef struct RcFunc {
     IrBlock **blocks; // sorted by pc; blocks[i]->pc are distinct
     size_t nblocks, cap;
     int truncated;    // max_blocks was reached: edges to blocks that are not here leave the function
+    // The control flow between the blocks: edges sorted by `from` (out[i] to out[i + 1] are block
+    // i's), and the same edges by `to` (in[i] to in[i + 1] index into by_to).
+    RcEdge *edges;
+    uint32_t *out, *in, *by_to;
+    size_t nedges;
+    RcCall *calls; // by block
+    size_t ncalls;
+    // An indirect jump that is neither a call nor a return may go where no run saw it go: the
+    // function can be left to code nobody knows.
+    int open;
 } RcFunc;
 
 // Builds the function at `entry`: at most max_blocks blocks. 0, or -1 when the entry itself does
@@ -44,6 +83,8 @@ void rc_func_destroy(RcFunc *f);
 
 // The block that starts at pc, or NULL.
 const IrBlock *rc_func_block(const RcFunc *f, uint64_t pc);
+// Its index in blocks[], or UINT32_MAX.
+uint32_t rc_func_block_index(const RcFunc *f, uint64_t pc);
 
 // Where the guest goes on after the block's last instruction when its terminator is a call
 // (IR_HINT_CALL): the address after the block's bytes.

@@ -578,6 +578,7 @@ arch/ir/wasm.c
 # architecture, no host, no runtime.
 [recompiler]
 recompiler/func.c
+recompiler/program.c
 recompiler/emit_c.c
 
 # The file the IR JIT's shared translations are kept in, as bytes (arch/ir/ir_jit_share_file.h):

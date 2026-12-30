@@ -58,6 +58,9 @@ for level in 0 1 2; do
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
     cmp "$out/native.out" "$out/interp.out"
     grep -q ' functions written (.*), 0 not$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    # The program (recompiler/program.h) holds every step the run took, callees before callers.
+    grep -q ' (largest [0-9]*, 0 calls upward); [1-9][0-9]* steps of the run, 0 outside it; ' "$out/emit.$level.log" ||
+        { cat "$out/emit.$level.log"; exit 1; }
     # A function's library is made again only when its C is newer (rc_guest leaves a file whose
     # text did not change), all at once.
     pids=
