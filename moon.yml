@@ -97,6 +97,13 @@ tasks:
       - 'runtime/embed/web/worker.mjs'
       - 'tests/web/worker_launch_unit.mjs'
 
+  unit-hostfs-http:
+    command: 'node tests/web/hostfs_http_unit.mjs'
+    inputs:
+      - 'runtime/embed/js/hostfs_http.mjs'
+      - 'runtime/embed/js/shared_memory.mjs'
+      - 'tests/web/hostfs_http_unit.mjs'
+
   unit-host-vk-native:
     script: |
       set -eu
@@ -1746,7 +1753,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-host-vk-native', 'unit-spirv-golden', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-hostfs-http', 'unit-host-vk-native', 'unit-spirv-golden', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'

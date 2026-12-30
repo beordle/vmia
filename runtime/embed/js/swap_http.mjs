@@ -18,10 +18,11 @@ const EIO = 5;
 const PIECE = 1 << 20; // A request costs milliseconds however small it is; the server holds each whole.
 
 export function openSwap({baseUrl, token}) {
+  // One for all of a thread's requests: each keeps its bytes until it is collected, and the collector does not count them.
+  const xhr = new XMLHttpRequest();
   const request = (method, operation, query = {}, body = null) => {
-    const xhr = new XMLHttpRequest();
     xhr.open(method, `${baseUrl}/${operation}?${new URLSearchParams(token ? {token, ...query} : query)}`, false);
-    if (method === 'GET') xhr.responseType = 'arraybuffer';
+    xhr.responseType = method === 'GET' ? 'arraybuffer' : '';
     xhr.send(body);
     return xhr;
   };
