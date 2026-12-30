@@ -199,7 +199,9 @@ int kernel_udp_pending(Instance *instance, KernelObjectId id) {
 
 void kernel_udp_reap(Instance *instance) {
     KernelSharedSockets *table = instance->inet_sockets;
-    if (!table) return;
+    if (!table || (!__atomic_load_n(&table->pool.active, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&table->dns_used, __ATOMIC_ACQUIRE)))
+        return;
     kernel_ptable_lock_word(instance->processes, &table->udp_lock);
     uint32_t limit = table->pool.used + 1u;
     uint8_t inline_notified[256];

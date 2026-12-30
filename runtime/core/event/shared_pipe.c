@@ -192,7 +192,9 @@ static void notify_peer_closed(Instance *instance, KernelObjectId source) {
 }
 
 void kernel_shared_fifo_reap(Instance *instance) {
-    if (!instance || !instance->fifos) return;
+    if (!instance || !instance->fifos ||
+        !__atomic_load_n(&instance->fifos->end_pool.active, __ATOMIC_ACQUIRE))
+        return;
     KernelSharedFifos *store = instance->fifos;
     int notify = 0;
     for (;;) {

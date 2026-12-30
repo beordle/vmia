@@ -87,6 +87,7 @@ typedef struct KernelWaiterQueue {
     KernelMutex lock;
     KernelWaiter *head;
     KernelWaiter *tail;
+    _Atomic uint32_t waiter_count;
     _Atomic uint64_t rd_edge_gen;
     _Atomic uint64_t wr_edge_gen;
     // The queue of a watch of a point of the instance (core/event/wake.h): that point, which a
