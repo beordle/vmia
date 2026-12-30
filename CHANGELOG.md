@@ -448,6 +448,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On x86-64 Linux hosts a program whose threads signal one another no longer hangs now and then at
+  100 % of a CPU: an interruption that came late could make every later wait of a thread start again
+  for ever (`runtime/refactor/05-engine.md`).
 - In WebAssembly, a process that shares memory with another after a fork could read bytes from before a
   system call wrote them (the status of `wait4`, what `read` returned), or from before its own write
   through another pointer; a script run by `apk` could die of signal 11 by it

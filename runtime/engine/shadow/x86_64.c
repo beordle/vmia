@@ -972,6 +972,10 @@ void x86_shadow_thread_alone(X86ShadowSpace *engine, X86ThreadState *state) {
     // So did translations under way in other threads, whose records were on their stacks.
     shadow_translations_forked(&engine->translations);
     kernel_cond_init(&engine->translated);
+    // And one that paused for others (pause_unlocked) may have held this at the fork: no lock the fork
+    // takes keeps it out.
+    kernel_mutex_init(&engine->pause_lock);
+    kernel_cond_init(&engine->pause);
 }
 
 // The thread leaves the engine for a translation it got under the lock.
