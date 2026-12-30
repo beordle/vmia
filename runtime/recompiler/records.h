@@ -29,6 +29,7 @@ typedef struct RcField {
     uint32_t bytes;
     uint8_t declared; // it is a member of the record's layout
     uint32_t loads, stores; // accesses in the program's code (not in a run) through the record's own values; both 0: a callee's
+    uint32_t points;        // of a layout's field: 1 + the layout it holds an address of (rc_records_points), or 0
 } RcField;
 
 typedef struct RcRecord {
@@ -47,6 +48,8 @@ typedef struct RcRecords {
     uint32_t *parent; // union-find with distances: node = parent + delta
     int64_t *delta;
     uint32_t *record; // of each node that is a root some access or call names: its record (which may have no field), else UINT32_MAX
+    uint32_t *held;   // of each root without a record whose value is loaded from a field that holds a structure's address: 1 + its layout, else 0
+    uint32_t nnodes;
     RcRecord *records;
     size_t nrecords;
     size_t nstructs;   // the structures, records[nrecords ... nrecords + nstructs): see rc_records_field
@@ -98,13 +101,21 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
 // Never where no caller reads the result: what is left in the register is then no result.
 uint32_t rc_records_result(const RcRecords *r, size_t fi);
 
+// The layout of the structure the layout's 8-byte field at `at` holds an address of, or UINT32_MAX:
+// what is loaded from the field and what is stored to it, wherever a structure is known of it, is an
+// address of that one structure (a reading: a load or a store of which nothing is known says
+// nothing, and a null address is an address of any). What is loaded from such a field and of which
+// nothing else is known is then an address of that structure too (rc_records_value says so).
+uint32_t rc_records_points(const RcRecords *r, uint32_t layout, int64_t at);
+
 // Whether the layout declares a field that starts at `at`.
 int rc_records_declares(const RcRecords *r, uint32_t layout, int64_t at);
 
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's. `used`: by layout, whether to
-// declare it, or NULL for all.
-void rc_records_declare(const RcRecords *r, const uint8_t *used, FILE *out);
+// declare it, or NULL for all; those a declared field holds an address of are declared too (and
+// marked in `used`).
+void rc_records_declare(const RcRecords *r, uint8_t *used, FILE *out);
 
 // As text, a record a paragraph, then a line for each register a function takes that is an address
 // of one.

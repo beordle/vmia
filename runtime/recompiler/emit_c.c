@@ -235,6 +235,34 @@ static uint32_t vn(const Ctx *c, IrValue v) {
     return c->reading ? c->values->ssa.base[c->bi] + v : v;
 }
 
+// In the reading form, whether the load or store k is a field of the record its address is in: the
+// record's layout, the field's place, and the value of this block the place is counted from.
+static int field_at(const Ctx *c, uint32_t k, uint32_t *layout, int64_t *at, IrValue *base) {
+    int64_t sum = 0;
+    if (!c->reading || !c->records || !rc_records_field(c->records, c->fi, c->bi, k, layout, at)) return 0;
+    IrValue v = c->b->ops[k].a;
+    for (;;) {
+        const IrOp *op = &c->b->ops[v];
+        if (op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB)) break;
+        if (ir_is_plain_const(&c->b->ops[op->b])) sum += op->op == IR_ADD ? (int64_t)c->b->ops[op->b].imm : -(int64_t)c->b->ops[op->b].imm, v = op->a;
+        else if (op->op == IR_ADD && ir_is_plain_const(&c->b->ops[op->a])) sum += (int64_t)c->b->ops[op->a].imm, v = op->b;
+        else break;
+    }
+    *base = v;
+    return sum == *at; // else the address the record is counted from is not a value of this block
+}
+
+// The layout of the structure the field the load or store k is of holds an address of, or UINT32_MAX.
+static uint32_t field_points(const Ctx *c, uint32_t k) {
+    uint32_t layout;
+    int64_t at;
+    IrValue base;
+    const IrOp *op = &c->b->ops[k];
+    if (!((op->op == IR_LOAD && op->ty == IR_I64) || (op->op == IR_STORE && op->sty == IR_I64))) return UINT32_MAX;
+    if (frame_at(c, op->a, &at) || !field_at(c, k, &layout, &at, &base)) return UINT32_MAX;
+    return rc_records_points(c->records, layout, at);
+}
+
 // In the reading form, the layout of the structure the value v is declared as an address of
 // (`struct sN *const v7`), or UINT32_MAX: it is a number like the others.
 static uint32_t pointer(const Ctx *c, IrValue v) {
@@ -245,7 +273,8 @@ static uint32_t pointer(const Ctx *c, IrValue v) {
     case IR_GET: case IR_LOAD: case IR_ADD: case IR_SUB: break;
     default: return UINT32_MAX;
     }
-    return rc_records_pointer(c->records, c->fi, c->bi, v, &layout) ? layout : UINT32_MAX;
+    if (rc_records_pointer(c->records, c->fi, c->bi, v, &layout)) return layout;
+    return UINT32_MAX;
 }
 
 static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, uint32_t offset);
@@ -487,16 +516,19 @@ static void webs_declare(const Ctx *c) {
 }
 
 static void lo(const Ctx *c, IrValue v);
+static int field_name(const Ctx *c, uint32_t k);
 
 // The structure operand v is declared an address of, as a value or as the variable it only reads; or UINT32_MAX.
 static uint32_t address_layout(const Ctx *c, IrValue v) {
     if (v == IR_NONE || ir_value_type(c->b, v) != IR_I64) return UINT32_MAX;
     if (c->folded && c->folded[v] && c->b->ops[v].op == IR_GET && slot_local(c, &c->b->ops[v])) return var_layout(c, read_of(c, v));
+    if (c->folded && c->folded[v] && c->b->ops[v].op == IR_LOAD) return field_points(c, v); // a load written where it is read
     return pointer(c, v);
 }
 // Operand v where an address is wanted: its own name when it is declared one.
 static void address(const Ctx *c, IrValue v) {
     if (address_layout(c, v) == UINT32_MAX) lo(c, v);
+    else if (c->folded && c->folded[v] && c->b->ops[v].op == IR_LOAD) field_name(c, v);
     else if (c->folded && c->folded[v]) var(c, slot_local(c, &c->b->ops[v]), read_of(c, v));
     else fprintf(c->out, "v%" PRIu32, vn(c, v));
 }
@@ -868,7 +900,7 @@ static void define(const Ctx *c, uint32_t k) {
     uint32_t layout = pointer(c, k);
     if (layout != UINT32_MAX) { // tidy_reading() closes the bracket where the statement ends
         const IrOp *op = &c->b->ops[k];
-        int same = op->op == IR_GET && slot_local(c, op) && var_layout(c, read_of(c, k)) == layout;
+        int same = (op->op == IR_GET && slot_local(c, op) && var_layout(c, read_of(c, k)) == layout) || (op->op == IR_LOAD && field_points(c, k) == layout);
         fprintf(c->out, "    struct s%" PRIu32 " *const v%" PRIu32 " = ", layout, vn(c, k));
         if (!same) fprintf(c->out, "S%" PRIu32 "(", layout);
         return;
@@ -1509,23 +1541,11 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
 // where the address is the value p plus the field's place in this block. 0 when it is not written so.
 static int field_name(const Ctx *c, uint32_t k) {
     uint32_t layout;
-    int64_t at, sum = 0;
-    if (!c->records || !rc_records_field(c->records, c->fi, c->bi, k, &layout, &at)) return 0;
-    IrValue v = c->b->ops[k].a;
-    for (;;) {
-        const IrOp *op = &c->b->ops[v];
-        if (op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB)) break;
-        if (ir_is_plain_const(&c->b->ops[op->b])) sum += op->op == IR_ADD ? (int64_t)c->b->ops[op->b].imm : -(int64_t)c->b->ops[op->b].imm, v = op->a;
-        else if (op->op == IR_ADD && ir_is_plain_const(&c->b->ops[op->a])) sum += (int64_t)c->b->ops[op->a].imm, v = op->b;
-        else break;
-    }
-    if (sum != at) return 0; // the address the record is counted from is not a value of this block
-    if (pointer(c, v) == layout) {
-        fprintf(c->out, "v%" PRIu32 "->f_%" PRIx64, vn(c, v), (uint64_t)at);
-        return 1;
-    }
-    if (c->b->ops[v].op == IR_GET && slot_local(c, &c->b->ops[v]) && var_layout(c, read_of(c, v)) == layout) {
-        var(c, slot_local(c, &c->b->ops[v]), read_of(c, v));
+    int64_t at;
+    IrValue v;
+    if (!field_at(c, k, &layout, &at, &v)) return 0;
+    if (address_layout(c, v) == layout) { // a value or a variable declared its address, or a field that holds it
+        address(c, v);
         fprintf(c->out, "->f_%" PRIx64, (uint64_t)at);
         return 1;
     }
@@ -1585,10 +1605,14 @@ static void load_reading(const Ctx *c, uint32_t k) {
         fprintf(out, "local_%u", bit);
     } else if (held(c, op, &bit)) {
         fprintf(out, "saved_%u", bit);
-    } else if (!field_name(c, k) && !element_name(c, k)) {
-        fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
-        lo(c, op->a);
-        fputs(")", out);
+    } else {
+        // Where it is read as a number, or by a value declared another structure's address.
+        if (field_points(c, k) != UINT32_MAX && pointer(c, k) != field_points(c, k)) fputs("(uint64_t)", out);
+        if (!field_name(c, k) && !element_name(c, k)) {
+            fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
+            lo(c, op->a);
+            fputs(")", out);
+        }
     }
 }
 
@@ -1777,8 +1801,12 @@ static void operation(const Ctx *c, uint32_t k) {
                 fputs(")", out);
             }
             fputs(" = ", out);
+            uint32_t points = field_points(c, k);
             if (sty == IR_V128) vec(c, op->b);
-            else lo(c, op->b);
+            else if (points == UINT32_MAX) lo(c, op->b);
+            else if (address_layout(c, op->b) == points) address(c, op->b);
+            else if (op->b != IR_NONE && ir_is_plain_const(&c->b->ops[op->b]) && !c->b->ops[op->b].imm) fputs("0", out);
+            else fprintf(out, "S%" PRIu32 "(", points), lo(c, op->b), fputs(")", out);
             fputs(";\n", out);
             return;
         }

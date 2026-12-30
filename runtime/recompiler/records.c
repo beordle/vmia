@@ -137,7 +137,7 @@ static size_t declare(RcRecord *rec) {
 
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; r->records && i < r->nrecords + r->nstructs; ++i) free(r->records[i].fields);
-    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed), free(r->result), free(r->read);
+    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->held), free(r->framed), free(r->result), free(r->read);
     memset(r, 0, sizeof *r);
 }
 
@@ -224,6 +224,7 @@ static int unreached(const RcStack *st, size_t fi, uint32_t block) {
 #define RC_RECORD_FIELDS 512 // a class takes no more from its callees: something went round and round
 
 static int results(RcRecords *r);
+static int field_types(RcRecords *r);
 
 enum { RC_READ = 1, RC_READ_HERE = 2 };
 
@@ -271,6 +272,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         n += s->base[s->f->nblocks] + (uint32_t)s->ndefs;
     }
     r->first[p->nfuncs] = n;
+    r->nnodes = n;
     r->parent = malloc((n ? n : 1) * sizeof *r->parent);
     r->delta = calloc(n ? n : 1, sizeof *r->delta);
     r->record = malloc((n ? n : 1) * sizeof *r->record);
@@ -562,7 +564,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     }
     size_t nargs = 0;
     for (size_t h = 0; h < b.nhands; ++h)
-        if (b.hands[h].argument && has[b.hands[h].from].n && has[b.hands[h].to].n) {
+        if (has[b.hands[h].from].n && has[b.hands[h].to].n) {
             b.hands[nargs] = b.hands[h];
             b.hands[nargs++].shift = (int64_t)(has[b.hands[h].from].n < has[b.hands[h].to].n ? has[b.hands[h].from].n : has[b.hands[h].to].n);
         }
@@ -613,7 +615,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         r->records[order[k] - r->records].layout = (uint32_t)r->nlayouts - 1;
     }
     free(order);
-    if (results(r)) return rc_records_destroy(r), -1;
+    if (field_types(r) || results(r)) return rc_records_destroy(r), -1;
     return 0;
 }
 
@@ -639,12 +641,23 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
     RcValue o = origin(s, v, &d);
     if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(r, fi, s, o)) return 0;
     uint32_t root = find(r, r->first[fi] + o, &dr);
-    if (r->record[root] == UINT32_MAX) return 0;
+    if (r->record[root] == UINT32_MAX) return r->held && r->held[root] ? (*layout = r->held[root] - 1, 1) : 0;
     *layout = r->records[r->records[r->record[root]].as].layout;
     return *layout != UINT32_MAX;
 }
 
-void rc_records_declare(const RcRecords *r, const uint8_t *used, FILE *out) {
+void rc_records_declare(const RcRecords *r, uint8_t *used, FILE *out) {
+    for (int more = 1; used && more;) { // what a declared field holds an address of
+        more = 0;
+        for (size_t l = 0; l < r->nlayouts; ++l) {
+            const RcRecord *rec = &r->records[r->layouts[l]];
+            for (size_t f = 0; used[l] && f < rec->nfields; ++f)
+                if (rec->fields[f].declared && rec->fields[f].points && !used[rec->fields[f].points - 1]) used[rec->fields[f].points - 1] = 1, more = 1;
+        }
+    }
+    for (size_t l = 0; l < r->nlayouts; ++l)
+        if (!used || used[l]) fprintf(out, "struct s%zu;\n", l);
+    fputs("\n", out);
     for (size_t l = 0; l < r->nlayouts; ++l) {
         if (used && !used[l]) continue;
         const RcRecord *rec = &r->records[r->layouts[l]];
@@ -655,6 +668,7 @@ void rc_records_declare(const RcRecords *r, const uint8_t *used, FILE *out) {
             if (!x->declared) continue;
             if (x->at > end) fprintf(out, "    unsigned char at_%" PRIx64 "[%" PRId64 "];\n", (uint64_t)end, x->at - end);
             if (x->bytes == 16) fprintf(out, "    IrV128 f_%" PRIx64 ";\n", (uint64_t)x->at);
+            else if (x->points) fprintf(out, "    struct s%" PRIu32 " *f_%" PRIx64 ";\n", x->points - 1, (uint64_t)x->at);
             else fprintf(out, "    uint%u_t f_%" PRIx64 ";\n", 8 * x->bytes, (uint64_t)x->at);
             end = x->at + x->bytes;
         }
@@ -790,5 +804,86 @@ int rc_records_declares(const RcRecords *r, uint32_t layout, int64_t at) {
     const RcRecord *rec = &r->records[r->layouts[layout]];
     for (size_t f = 0; f < rec->nfields; ++f)
         if (rec->fields[f].declared && rec->fields[f].at == at) return 1;
+    return 0;
+}
+
+static RcField *layout_field(const RcRecords *r, uint32_t layout, int64_t at) {
+    if (!r || layout >= r->nlayouts) return NULL;
+    RcRecord *rec = &r->records[r->layouts[layout]];
+    for (size_t f = 0; f < rec->nfields; ++f)
+        if (rec->fields[f].declared && rec->fields[f].at == at && rec->fields[f].bytes == 8) return &rec->fields[f];
+    return NULL;
+}
+
+uint32_t rc_records_points(const RcRecords *r, uint32_t layout, int64_t at) {
+    const RcField *x = layout_field(r, layout, at);
+    return x && x->points ? x->points - 1 : UINT32_MAX;
+}
+
+// What each 8-byte field of a layout holds an address of: every load from it and store to it of
+// which a structure is known. While a round runs points is 0 (nothing said), 1 + a layout, or
+// UINT32_MAX (more than one). A value loaded from such a field, of which nothing else is known, is
+// then an address of that structure, which may say what more fields hold: a few rounds, each from
+// what the one before found.
+static void field_round(RcRecords *r, uint32_t *held) {
+    const RcStack *st = r->s;
+    const RcProgram *p = st->v->p;
+    for (size_t l = 0; l < r->nlayouts; ++l)
+        for (size_t f = 0; f < r->records[r->layouts[l]].nfields; ++f) r->records[r->layouts[l]].fields[f].points = 0;
+    for (int fill = 0; fill < 2; ++fill) {
+        for (size_t i = 0; i < p->nfuncs; ++i) {
+            const RcSsa *s = &st->v->funcs[i].ssa;
+            const RcFunc *f = s->f;
+            for (uint32_t bi = 0; bi < f->nblocks; ++bi) {
+                const IrBlock *b = f->blocks[bi];
+                for (uint32_t k = 0; !unreached(st, i, bi) && k < b->nops; ++k) {
+                    const IrOp *op = &b->ops[k];
+                    uint32_t layout, has;
+                    int64_t at, d = 0, dr;
+                    if (!((op->op == IR_LOAD && op->ty == IR_I64) || (op->op == IR_STORE && op->sty == IR_I64))) continue;
+                    if (!rc_records_field(r, i, bi, k, &layout, &at)) continue;
+                    RcField *x = layout_field(r, layout, at);
+                    if (!x) continue;
+                    RcValue v = s->base[bi] + (op->op == IR_LOAD ? k : op->b);
+                    if (!fill) {
+                        if (!rc_records_value(r, i, v, &has)) continue;
+                        if (!x->points) x->points = has + 1;
+                        else if (x->points != has + 1) x->points = UINT32_MAX;
+                    } else if (op->op == IR_LOAD && x->points) { // the loaded value: of that structure, when it has no record of its own
+                        RcValue o = origin(s, v, &d);
+                        if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(r, i, s, o)) continue;
+                        uint32_t root = find(r, r->first[i] + o, &dr);
+                        if (r->record[root] != UINT32_MAX) continue;
+                        if (!held[root]) held[root] = x->points;
+                        else if (held[root] != x->points) held[root] = UINT32_MAX;
+                    }
+                }
+            }
+        }
+        for (size_t l = 0; !fill && l < r->nlayouts; ++l) {
+            RcRecord *rec = &r->records[r->layouts[l]];
+            for (size_t f = 0; f < rec->nfields; ++f)
+                if (rec->fields[f].points == UINT32_MAX) rec->fields[f].points = 0;
+        }
+    }
+}
+
+static int field_types(RcRecords *r) {
+    uint32_t n = r->nnodes ? r->nnodes : 1;
+    uint32_t *next = calloc(n, sizeof *next);
+    r->held = calloc(n, sizeof *r->held);
+    if (!next || !r->held) return free(next), -1;
+    for (int round = 0; round < 6; ++round) {
+        memset(next, 0, n * sizeof *next);
+        field_round(r, next);
+        int same = 1;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (next[k] == UINT32_MAX) next[k] = 0; // loaded from fields that hold different structures
+            same &= next[k] == r->held[k];
+        }
+        memcpy(r->held, next, n * sizeof *next);
+        if (same) break;
+    }
+    free(next);
     return 0;
 }

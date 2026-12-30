@@ -194,9 +194,9 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
                 { echo "recompiler: the reading form has no load written where it is read" >&2; exit 1; }
             # A load or a store through an address of a record is the field (records.h): the tree's node
             # is declared with its four fields, and its fields are read and written by name.
-            tr -s ' \n' ' ' <"$dir/reading.c" | grep -q 'struct s[0-9]* { uint64_t f_0; uint64_t f_8; uint32_t f_10; uint32_t f_14; } __attribute__((packed));' ||
+            tr -s ' \n' ' ' <"$dir/reading.c" | grep -q 'struct \(s[0-9]*\) { struct \1 \*f_0; struct \1 \*f_8; uint32_t f_10; uint32_t f_14; } __attribute__((packed));' ||
                 { echo "recompiler: the reading form does not declare the tree's node" >&2; exit 1; }
-            grep -q -- '->f_8 = ' "$dir/reading.c" && grep -q ' = .*->f_8' "$dir/reading.c" ||
+            grep -q -- '^ *[a-z0-9_]*->f_8 = [a-z0-9_]*;$' "$dir/reading.c" && grep -q '^ *struct s[0-9]* \*\(const \)\?[a-z0-9_]* = [a-z0-9_]*->f_8;$' "$dir/reading.c" ||
                 { echo "recompiler: the reading form does not read and write the node's fields by name" >&2; exit 1; }
                         # A register is a variable for each unrelated thing it holds; one that holds a structure's address, and a
             # parameter that is one, are declared so and their fields read through them.
@@ -215,7 +215,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             grep -q '[( ][vr][a-z0-9_]* [=!]= 0[) ]' "$dir/reading.c" && grep -q '(uint64_t)&[vr][a-z0-9_]*->f_' "$dir/reading.c" ||
                 { echo "recompiler: the reading form compares no address as one, or writes no field's address" >&2; exit 1; }
 # A value that is a structure's address is declared as one, and its fields are read through it.
-            grep -q '^ *struct s[0-9]* \*const v[0-9]* = S[0-9]*(.*);$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||
+            grep -q '^ *struct s[0-9]* \*const v[0-9]* = .*;$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no value as a structure's address" >&2; exit 1; }
             # A load or a store at a constant address is the variable there, at a constant plus a
             # scaled value an element of the array there (globals.h): both are declared and used.
