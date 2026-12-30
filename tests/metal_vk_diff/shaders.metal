@@ -41134,3 +41134,194 @@ vertex W96VOut vs_w96_indirect_inst(const device W96Vert *verts [[buffer(0)]],
     o.color = ins.col;
     return o;
 }
+
+// ---- Wave 97: Advanced 3D Engine Pipeline Suite ----
+struct W97GBufOut {
+    float4 g_pos    [[color(0)]]; // RGBA16Float: world xyz, 1
+    float4 g_nrm    [[color(1)]]; // RGB10A2Unorm: N*0.5+0.5, 1
+    float4 g_albedo [[color(2)]]; // RGBA8Unorm: albedo.rgb, metallic
+    float4 g_rough  [[color(3)]]; // R16Float: roughness
+};
+fragment W97GBufOut fs_w97_gbuffer(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    W97GBufOut o;
+    float3 N = normalize(in.world_nrm);
+    o.g_pos = float4(in.world_pos, 1.0f);
+    o.g_nrm = float4(N * 0.5f + 0.5f, 1.0f);
+    o.g_albedo = float4(in.color.rgb, u.clip_plane0.x); // metallic in clip_plane0.x
+    o.g_rough = float4(u.clip_plane0.y, 0.0f, 0.0f, 1.0f); // roughness in clip_plane0.y
+    return o;
+}
+fragment float4 fs_w97_deferred_pbr(VOut in [[stage_in]],
+                                    texture2d<float> gPos [[texture(0)]],
+                                    texture2d<float> gNrm [[texture(1)]],
+                                    texture2d<float> gAlb [[texture(2)]],
+                                    texture2d<float> gRgh [[texture(3)]],
+                                    sampler s [[sampler(0)]]) {
+    float4 wp = gPos.sample(s, in.uv);
+    if (wp.w < 0.5f) return float4(0.06f, 0.08f, 0.14f, 1.0f);
+    float3 N = normalize(gNrm.sample(s, in.uv).xyz * 2.0f - 1.0f);
+    float4 albM = gAlb.sample(s, in.uv);
+    float rough = clamp(gRgh.sample(s, in.uv).r, 0.08f, 1.0f);
+    float3 V = normalize(float3(2.6f, 2.1f, 3.2f) - wp.xyz);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float ndv = max(dot(N, V), 0.001f);
+    float ndh = max(dot(N, H), 0.0f);
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / max(3.14159265f * d * d, 1e-4f);
+    float3 F0 = mix(float3(0.04f), albM.rgb, albM.a);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * G * F) / max(4.0f * ndv * ndl, 0.001f);
+    float3 kd = (1.0f - F) * (1.0f - albM.a);
+    float3 col = albM.rgb * 0.14f + (kd * albM.rgb / 3.14159265f + spec) * ndl * 2.4f;
+    // ACES filmic tone map
+    col = (col * (2.51f * col + 0.03f)) / (col * (2.43f * col + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+
+// SSAO from depth + normal G-Buffer
+fragment float4 fs_w97_ssao(VOut in [[stage_in]],
+                            depth2d<float> dtex [[texture(0)]],
+                            texture2d<float> gNrm [[texture(1)]],
+                            sampler s [[sampler(0)]]) {
+    float z0 = dtex.sample(s, in.uv);
+    if (z0 >= 0.999f) return float4(0.1f, 0.12f, 0.18f, 1.0f);
+    float3 N = normalize(gNrm.sample(s, in.uv).xyz * 2.0f - 1.0f);
+    float occ = 0.0f;
+    const float2 offs[8] = {
+        float2( 1, 0), float2(-1, 0), float2(0,  1), float2(0, -1),
+        float2( 0.7f, 0.7f), float2(-0.7f, 0.7f), float2(0.7f, -0.7f), float2(-0.7f, -0.7f)
+    };
+    for (int i = 0; i < 8; ++i) {
+        float2 suv = clamp(in.uv + offs[i] * (3.0f / 64.0f), float2(0.0f), float2(1.0f));
+        float zs = dtex.sample(s, suv);
+        float dz = z0 - zs;
+        if (dz > 0.002f && dz < 0.08f) occ += 1.0f;
+    }
+    float ao = 1.0f - (occ / 8.0f) * 0.75f;
+    return float4(saturate((N * 0.5f + 0.5f) * ao), 1.0f);
+}
+
+// 3D LUT Color Grading
+fragment float4 fs_w97_lut3d_grade(VOut in [[stage_in]],
+                                   texture2d<float> scene [[texture(0)]],
+                                   texture3d<float> lut [[texture(1)]],
+                                   sampler s [[sampler(0)]]) {
+    float3 c = saturate(scene.sample(s, in.uv).rgb);
+    float3 uvw = c * (15.0f / 16.0f) + (0.5f / 16.0f);
+    float3 graded = lut.sample(s, uvw).rgb;
+    return float4(saturate(graded), 1.0f);
+}
+
+// Volumetric 3D Density Raymarching
+kernel void cs_w97_gen_vol3d(texture3d<float, access::write> vol [[texture(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 16u || gid.y >= 16u || gid.z >= 16u) return;
+    float3 p = (float3(gid) + 0.5f) / 16.0f * 2.0f - 1.0f;
+    float r = length(p);
+    float d = saturate(1.0f - r * 1.15f) * (0.65f + 0.35f * sin(p.x * 6.0f) * cos(p.y * 6.0f));
+    vol.write(float4(d, 0, 0, 1), gid);
+}
+fragment float4 fs_w97_vol3d_raymarch(VOut in [[stage_in]], texture3d<float> vol [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, -2.2f);
+    float3 rd = normalize(float3(p.x * 0.85f, -p.y * 0.85f, 1.5f));
+    float trans = 1.0f;
+    float3 accum = float3(0.0f);
+    for (int i = 0; i < 24; ++i) {
+        float t = 1.1f + float(i) * (2.2f / 24.0f);
+        float3 wp = ro + rd * t;
+        float3 uvw = wp * 0.5f + 0.5f;
+        if (all(uvw >= 0.0f) && all(uvw <= 1.0f)) {
+            float dens = vol.sample(s, uvw).r;
+            float light = 0.35f + 0.65f * saturate(wp.y * 0.5f + 0.5f);
+            float step_a = dens * 0.22f;
+            accum += trans * step_a * mix(float3(0.35f, 0.55f, 0.95f), float3(1.0f, 0.85f, 0.65f), light);
+            trans *= (1.0f - step_a);
+        }
+    }
+    float3 bg = float3(0.08f, 0.12f, 0.22f);
+    return float4(saturate(accum + bg * trans), 1.0f);
+}
+
+// Alpha-to-Coverage foliage/radial disc
+fragment float4 fs_w97_alpha_cov(W96VOut in [[stage_in]]) {
+    float2 d = in.uv * 2.0f - 1.0f;
+    float a = saturate(1.15f - length(d));
+    return float4(in.color.rgb, a);
+}
+
+// Dual-Aspect Depth32Float_Stencil8 + X32_Stencil8 Visualization
+fragment float4 fs_w97_depth_and_stencil(VOut in [[stage_in]],
+                                         depth2d<float> dtex [[texture(0)]],
+                                         texture2d<uint> stex [[texture(1)]],
+                                         sampler s [[sampler(0)]]) {
+    float d = dtex.sample(s, in.uv);
+    uint2 coord = uint2(clamp(in.uv * 64.0f, float2(0.0f), float2(63.0f)));
+    uint st = stex.read(coord).r;
+    float3 sc = (st == 1u) ? float3(0.95f, 0.25f, 0.25f) :
+                (st == 2u) ? float3(0.25f, 0.95f, 0.35f) :
+                (st == 3u) ? float3(0.25f, 0.45f, 0.95f) : float3(0.12f, 0.12f, 0.16f);
+    float df = (st > 0u) ? (1.0f - d * 0.6f) : 1.0f;
+    return float4(saturate(sc * df), 1.0f);
+}
+
+// Mega-Buffer Batching ([[base_vertex]] + [[base_instance]])
+vertex W96VOut vs_w97_mega_batch(const device W96Vert *verts [[buffer(0)]],
+                                 const device W96MVP *draws [[buffer(1)]],
+                                 uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    W96MVP u = draws[iid];
+    W96VOut o;
+    float4 wp = u.model * float4(v.pos, 1.0f);
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = v.tan.w;
+    o.uv = v.uv;
+    o.color = u.color;
+    return o;
+}
+
+// Per-Instance Vertex Attribute with stepRate=2
+struct W97InstVIn {
+    float3 pos [[attribute(0)]];
+    float3 nrm [[attribute(1)]];
+    float4 inst_col [[attribute(2)]];
+};
+vertex W96VOut vs_w97_inst_steprate(W97InstVIn in [[stage_in]],
+                                    const device W96MVP *mats [[buffer(2)]],
+                                    uint iid [[instance_id]]) {
+    W96MVP u = mats[iid];
+    W96VOut o;
+    float4 wp = u.model * float4(in.pos, 1.0f);
+    o.pos = u.mvp * float4(in.pos, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(in.nrm, 0.0f)).xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = float2(0.0f);
+    o.color = in.inst_col;
+    return o;
+}
+
+// HDR Bloom Bright-Pass + ACES Tone-Mapping
+fragment float4 fs_w97_bloom_tonemap(VOut in [[stage_in]], texture2d<float> hdr [[texture(0)]], sampler s [[sampler(0)]]) {
+    float3 base = hdr.sample(s, in.uv).rgb;
+    float3 glow = float3(0.0f);
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float3 c = hdr.sample(s, in.uv + float2(float(dx), float(dy)) / 64.0f).rgb;
+            float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+            glow += (luma > 0.75f) ? (c - 0.75f) : float3(0.0f);
+        }
+    }
+    float3 col = base + glow * (0.45f / 25.0f);
+    col = (col * (2.51f * col + 0.03f)) / (col * (2.43f * col + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
