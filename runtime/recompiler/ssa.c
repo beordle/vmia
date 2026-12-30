@@ -218,11 +218,13 @@ static void shows(Marks *m, const RcValue *cur, int flags) {
         if (slots->slots[t].local && (flags || !slots->slots[t].flag)) need(m, cur[t]);
 }
 
-int rc_ssa_live(RcSsa *s, unsigned sees) {
+int rc_ssa_live(RcSsa *s, const RcSees *sees) {
     const RcFunc *f = s->f;
     const RcSlots *slots = s->slots;
     uint32_t nops = s->base[f->nblocks];
     size_t n = slots->n ? slots->n : 1, total = nops + s->ndefs;
+    int at_fault = !sees || sees->flags_at_fault, at_return = !sees || sees->flags_at_return;
+    size_t site = 0; // the block's call, if it ends with one: calls[] is by block
     Marks m = {.s = s};
     free(s->live);
     s->live = calloc(total ? total : 1, 1);
@@ -239,11 +241,11 @@ int rc_ssa_live(RcSsa *s, unsigned sees) {
             switch ((IrOpcode)op->op) {
             case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG:
                 need(&m, base + k); // it may fail, and the registers are then the handler's
-                shows(&m, cur, (sees & RC_SEES_FLAGS_AT_FAULT) != 0);
+                shows(&m, cur, at_fault);
                 break;
             case IR_EXIT_IF:
                 need(&m, base + k);
-                if (op->aux != IR_TRAP_NONE) shows(&m, cur, (sees & RC_SEES_FLAGS_AT_FAULT) != 0);
+                if (op->aux != IR_TRAP_NONE) shows(&m, cur, at_fault);
                 else if (!rc_func_block(f, op->imm)) shows(&m, cur, 1);
                 break;
             case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE:
@@ -265,23 +267,23 @@ int rc_ssa_live(RcSsa *s, unsigned sees) {
                 break;
             }
         }
+        int at_call = 1;
+        if (site < f->ncalls && f->calls[site].block == i) at_call = !sees || !sees->flags_at_call || sees->flags_at_call[site++];
         if (t->cond != IR_NONE && t->kind == IR_TERM_BRANCH) need(&m, base + t->cond);
         if (t->kind == IR_TERM_JUMP_IND) need(&m, base + t->target);
         switch ((IrTermKind)t->kind) {
         case IR_TERM_JUMP:
-            if (t->hint == IR_HINT_CALL) shows(&m, cur, (sees & RC_SEES_FLAGS_AT_CALL) != 0);
+            if (t->hint == IR_HINT_CALL) shows(&m, cur, at_call);
             else if (!rc_func_block(f, t->pc)) shows(&m, cur, 1);
             break;
         case IR_TERM_BRANCH:
             if (!rc_func_block(f, t->pc) || !rc_func_block(f, t->pc_false)) shows(&m, cur, 1);
             break;
         case IR_TERM_JUMP_IND:
-            shows(&m, cur, t->hint == IR_HINT_CALL     ? (sees & RC_SEES_FLAGS_AT_CALL) != 0
-                           : t->hint == IR_HINT_RETURN ? (sees & RC_SEES_FLAGS_AT_RETURN) != 0
-                                                       : 1);
+            shows(&m, cur, t->hint == IR_HINT_CALL ? at_call : t->hint == IR_HINT_RETURN ? at_return : 1);
             break;
         case IR_TERM_TRAP:
-            shows(&m, cur, (sees & RC_SEES_FLAGS_AT_FAULT) != 0);
+            shows(&m, cur, at_fault);
             break;
         default:
             shows(&m, cur, 1);
@@ -313,30 +315,36 @@ int rc_ssa_live(RcSsa *s, unsigned sees) {
     return s->failed ? -1 : 0;
 }
 
-unsigned rc_ssa_flags_cross(const RcSsa *s) {
+int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
     const RcFunc *f = s->f;
     uint32_t nops = s->base[f->nblocks];
-    unsigned from = 0;
-    // The definitions a needed GET of a flag may read, through PHIs: is one of them the entry's
-    // or a call's? (A leave also shows what a caller or a callee set, but only by handing it on,
-    // which is for whoever reads it there to answer.)
+    size_t words = rc_ssa_words(s), n = 0;
+    memset(entry, 0, words * sizeof *entry);
+    if (after) memset(after, 0, (f->ncalls ? f->ncalls : 1) * words * sizeof *after);
+    // The definitions a needed GET may read, through PHIs (a PHI's writers are its slot's).
     uint8_t *seen = calloc(s->ndefs ? s->ndefs : 1, 1);
     RcValue *work = malloc((s->ndefs ? s->ndefs : 1) * sizeof *work);
-    size_t n = 0;
-    if (!seen || !work) return free(seen), free(work), RC_FLAGS_FROM_ENTRY | RC_FLAGS_FROM_CALL;
+    if (!seen || !work) return free(seen), free(work), -1;
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
         for (uint32_t k = 0; k < b->nops; ++k) {
             RcValue v = s->base[i] + k, w = s->reach[v];
-            if (w == RC_NO_VALUE || w < nops || !s->live[v] || b->ops[k].op != IR_GET) continue;
-            const RcSlot *slot = rc_slots_of(s->slots, &b->ops[k]);
-            if (slot && slot->flag && !seen[w - nops]) seen[w - nops] = 1, work[n++] = w;
+            if (w == RC_NO_VALUE || w < nops || !s->live[v] || seen[w - nops]) continue;
+            seen[w - nops] = 1, work[n++] = w;
         }
     }
     while (n) {
         const RcDef *d = &s->defs[work[--n] - nops];
-        if (d->kind == RC_DEF_ENTRY) from |= RC_FLAGS_FROM_ENTRY;
-        if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_CALL) from |= RC_FLAGS_FROM_CALL;
+        if (d->kind == RC_DEF_ENTRY) entry[d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
+        if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_CALL && after) {
+            size_t lo = 0, hi = f->ncalls; // the call of the block
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (f->calls[mid].block < d->block) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < f->ncalls) after[lo * words + d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
+        }
         for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) {
             RcValue w = s->phi_args[d->args + a];
             if (w != RC_NO_VALUE && w >= nops && !seen[w - nops]) seen[w - nops] = 1, work[n++] = w;
@@ -344,7 +352,7 @@ unsigned rc_ssa_flags_cross(const RcSsa *s) {
     }
     free(seen);
     free(work);
-    return from;
+    return 0;
 }
 
 void rc_ssa_count(const RcSsa *s, size_t *puts, size_t *dead_puts, size_t *phis) {

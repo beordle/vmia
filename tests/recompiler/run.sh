@@ -78,10 +78,12 @@ for level in 0 1 2; do
     grep -q ' and [1-9][0-9]* direct calls, 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
         "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
-    # The functions' values (recompiler/ssa.h): writes nothing needs are found, more of them when
-    # the flags are not shown where the function leaves.
-    grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when ' "$out/emit.$level.log" ||
-        { cat "$out/emit.$level.log"; exit 1; }
+    # The program's values (recompiler/values.h): writes nothing needs are found, most of them
+    # once a call and a return show the flags only where the other side reads them.
+    grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 0 functions show the flags$' \
+        "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    # What passes between functions (recompiler/values.h): insert() reads what its own call returned.
+    grep -q 'to [0-9a-f]* reads: rax ' "$dir/values.txt" || { echo "recompiler: level $level: values.txt lacks a result read" >&2; exit 1; }
     # What is known of each function besides its code (RcFacts): here, the text print() points at and the system calls (write, exit_group).
     grep -q '^  text: "0123456789abcdef"$' "$dir/program.txt" && grep -q '^  system calls seen: 1 231$' "$dir/program.txt" ||
         { echo "recompiler: level $level: program.txt lacks the facts" >&2; exit 1; }

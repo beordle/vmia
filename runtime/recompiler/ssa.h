@@ -47,18 +47,11 @@ typedef struct RcDef {
 
 // Who looks at the arithmetic flags (RcSlot.flag) where the function leaves. Every other slot is
 // looked at wherever it leaves: a failed access hands the registers to whoever handles it.
-enum {
-    RC_SEES_FLAGS_AT_FAULT = 1,  // a failed access, a trap
-    RC_SEES_FLAGS_AT_CALL = 2,   // a call of the guest's: the callee
-    RC_SEES_FLAGS_AT_RETURN = 4, // a return: the caller
-    RC_SEES_ALL = 7,
-};
-
-// rc_ssa_flags_cross: the flags come into the function from outside.
-enum {
-    RC_FLAGS_FROM_ENTRY = 1, // a needed operation reads a flag the caller set
-    RC_FLAGS_FROM_CALL = 2,  // or one a callee left
-};
+typedef struct RcSees {
+    uint8_t flags_at_fault;      // a failed access, a trap
+    uint8_t flags_at_return;     // a return: the caller
+    const uint8_t *flags_at_call; // of each of the function's calls (RcFunc.calls): the callee; NULL: every one
+} RcSees;
 
 typedef struct RcSsa {
     const RcFunc *f;
@@ -78,12 +71,18 @@ typedef struct RcSsa {
 int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots);
 void rc_ssa_destroy(RcSsa *s);
 
-// Marks the values that are needed when `sees` (RC_SEES_*) look at the flags: an operation with an
-// effect, what a leave shows, and what those are computed from. 0, or -1 without memory.
-int rc_ssa_live(RcSsa *s, unsigned sees);
+// Marks the values that are needed when `sees` look at the flags (NULL: everyone, everywhere): an
+// operation with an effect, what a leave shows, and what those are computed from. 0, or -1
+// without memory.
+int rc_ssa_live(RcSsa *s, const RcSees *sees);
 
-// After rc_ssa_live: RC_FLAGS_FROM_*, of the needed reads of flags.
-unsigned rc_ssa_flags_cross(const RcSsa *s);
+// After rc_ssa_live: the slots that come into the function from outside and are read there, as
+// bits by slot index (words of rc_ssa_words): `entry`, those a needed GET reads as the function
+// was entered with them (through PHIs); `after` (one such set for each of the function's calls, or
+// NULL), those it reads as that call left them. A slot a leave only shows is not read here. 0, or
+// -1 without memory.
+int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after);
+static inline size_t rc_ssa_words(const RcSsa *s) { return (s->slots->n + 63) / 64 + !s->slots->n; }
 
 // The writer a value stands for: itself, or what a PHI that is always one writer is.
 RcValue rc_ssa_writer(const RcSsa *s, RcValue v);

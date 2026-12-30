@@ -29,7 +29,7 @@
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
 #include "recompiler/program.h"
-#include "recompiler/ssa.h"
+#include "recompiler/values.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -617,33 +617,37 @@ static void emit_functions(const char *dir) {
         if (++size[p.scc[i]] > largest) largest = size[p.scc[i]];
     free(size);
 
-    // Each function's values (recompiler/ssa.h): how many writes of registers nothing needs, when
-    // every leave shows the flags and when a failed access, a call and a return do not; and whether
-    // the flags come into a function from outside, which is what the second may be used on.
-    size_t puts = 0, dead_strict = 0, dead_relaxed = 0, phis = 0, from_entry = 0, from_call = 0;
+    // The program's values (recompiler/values.h): how many writes of registers and flags nothing
+    // needs when every leave shows everything, and when a failed access does not show the flags
+    // and a call or a return shows them only where the other side reads them.
+    size_t puts = 0, dead_strict = 0, dead = 0, phis = 0, entry_flags = 0, return_shows = 0, sites = 0, sites_show = 0;
+    RcValues values;
+    if (rc_values_build(&values, &p, 0)) die("out of memory", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) {
-        RcSlots slots;
-        RcSsa ssa;
+        RcFuncValues *fv = &values.funcs[i];
         size_t a, b, c;
-        if (rc_slots_build(&slots, p.funcs[i]) || rc_ssa_build(&ssa, p.funcs[i], &slots)) die("out of memory", 0);
-        if (rc_ssa_live(&ssa, RC_SEES_ALL)) die("out of memory", 0);
-        unsigned from = rc_ssa_flags_cross(&ssa);
-        if ((from & RC_FLAGS_FROM_ENTRY) && from_entry++ < 5)
-            fprintf(stderr, "rc_guest: %#" PRIx64 " reads flags its caller set\n", p.funcs[i]->entry);
-        if ((from & RC_FLAGS_FROM_CALL) && from_call++ < 5)
-            fprintf(stderr, "rc_guest: %#" PRIx64 " reads flags a callee left\n", p.funcs[i]->entry);
-        rc_ssa_count(&ssa, &a, &b, &c);
-        puts += a, dead_strict += b, phis += c;
-        if (rc_ssa_live(&ssa, 0)) die("out of memory", 0);
-        rc_ssa_count(&ssa, &a, &b, &c);
-        dead_relaxed += b;
-        rc_ssa_destroy(&ssa);
-        rc_slots_destroy(&slots);
+        rc_ssa_count(&fv->ssa, &a, &b, &c);
+        puts += a, dead += b, phis += c;
+        entry_flags += fv->entry_flags, return_shows += fv->return_shows, sites += p.funcs[i]->ncalls;
+        for (size_t k = 0; k < p.funcs[i]->ncalls; ++k) sites_show += fv->call_shows[k];
+    }
+    snprintf(name, sizeof name, "%s/values.txt", dir);
+    FILE *vtext = fopen(name, "w");
+    if (!vtext) die("cannot write the values", 0);
+    rc_values_print(&values, vtext);
+    if (fclose(vtext)) die("cannot write the values", 0);
+    for (size_t i = 0; i < p.nfuncs; ++i) { // the same with every leave showing everything, to compare
+        size_t a, b, c;
+        if (rc_ssa_live(&values.funcs[i].ssa, NULL)) die("out of memory", 0);
+        rc_ssa_count(&values.funcs[i].ssa, &a, &b, &c);
+        dead_strict += b;
     }
     fprintf(stderr,
-            "rc_guest: values: %zu writes of registers and flags, %zu not needed (%zu when a failed access, a call and a return"
-            " do not show the flags), %zu PHIs; flags come in from a caller in %zu functions, from a callee in %zu\n",
-            puts, dead_strict, dead_relaxed, phis, from_entry, from_call);
+            "rc_guest: values: %zu writes of registers and flags, %zu not needed (%zu when every leave shows the flags), %zu"
+            " PHIs; %u rounds: %zu of %zu functions read flags as entered, %zu of %zu calls and the returns of %zu functions"
+            " show the flags\n",
+            puts, dead, dead_strict, phis, values.rounds, entry_flags, p.nfuncs, sites_show, sites, return_shows);
+    rc_values_destroy(&values);
 
     snprintf(name, sizeof name, "%s/program.txt", dir);
     FILE *text = fopen(name, "w");

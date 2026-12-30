@@ -1,0 +1,107 @@
+#include "values.h"
+
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+void rc_values_destroy(RcValues *v) {
+    for (size_t i = 0; v->funcs && i < v->p->nfuncs; ++i) {
+        RcFuncValues *f = &v->funcs[i];
+        rc_ssa_destroy(&f->ssa);
+        rc_slots_destroy(&f->slots);
+        free(f->entry_reads);
+        free(f->after_reads);
+        free(f->call_shows);
+    }
+    free(v->funcs);
+    memset(v, 0, sizeof *v);
+}
+
+static int reads_flag(const RcFuncValues *f, const uint64_t *bits) {
+    for (size_t t = 0; t < f->slots.n; ++t)
+        if (f->slots.slots[t].flag && (bits[t / 64] >> (t % 64) & 1)) return 1;
+    return 0;
+}
+
+int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
+    memset(v, 0, sizeof *v);
+    v->p = p;
+    v->flags_at_fault = flags_at_fault != 0;
+    v->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *v->funcs);
+    if (!v->funcs) return -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        RcFuncValues *f = &v->funcs[i];
+        const RcFunc *fn = p->funcs[i];
+        if (rc_slots_build(&f->slots, fn) || rc_ssa_build(&f->ssa, fn, &f->slots)) return rc_values_destroy(v), -1;
+        size_t words = rc_ssa_words(&f->ssa), calls = fn->ncalls ? fn->ncalls : 1;
+        f->entry_reads = calloc(words, sizeof *f->entry_reads);
+        f->after_reads = calloc(calls * words, sizeof *f->after_reads);
+        f->call_shows = calloc(calls, 1);
+        if (!f->entry_reads || !f->after_reads || !f->call_shows) return rc_values_destroy(v), -1;
+    }
+    // From nobody showing the flags, up.
+    int any_entry = 0, all_return = 0;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        v->rounds++;
+        for (size_t i = 0; i < p->nfuncs; ++i) {
+            RcFuncValues *f = &v->funcs[i];
+            RcSees sees = {v->flags_at_fault, f->return_shows, f->call_shows};
+            if (rc_ssa_live(&f->ssa, &sees) || rc_ssa_reads_outside(&f->ssa, f->entry_reads, f->after_reads))
+                return rc_values_destroy(v), -1;
+            f->entry_flags = (uint8_t)reads_flag(f, f->entry_reads);
+            any_entry |= f->entry_flags;
+        }
+        for (size_t i = 0; i < p->nfuncs; ++i) {
+            RcFuncValues *f = &v->funcs[i];
+            const RcFunc *fn = p->funcs[i];
+            size_t words = rc_ssa_words(&f->ssa);
+            uint32_t e = p->calls_of[i];
+            for (size_t site = 0; site < fn->ncalls; ++site) {
+                int after = reads_flag(f, f->after_reads + site * words), shows;
+                if (fn->calls[site].indirect) {
+                    shows = any_entry;
+                    if (after && !all_return) all_return = 1, changed = 1;
+                    while (e < p->calls_of[i + 1] && p->calls[e].site == site) ++e;
+                } else if (e < p->calls_of[i + 1] && p->calls[e].site == site) {
+                    RcFuncValues *callee = &v->funcs[p->calls[e++].callee];
+                    shows = callee->entry_flags;
+                    if (after && !callee->return_shows) callee->return_shows = 1, changed = 1;
+                } else {
+                    shows = 1; // to code that is no function of the program
+                }
+                if (shows && !f->call_shows[site]) f->call_shows[site] = 1, changed = 1;
+            }
+        }
+        for (size_t i = 0; all_return && i < p->nfuncs; ++i)
+            if (!v->funcs[i].return_shows) v->funcs[i].return_shows = 1, changed = 1;
+    }
+    return 0;
+}
+
+static void print_slots(const RcFuncValues *f, const uint64_t *bits, FILE *out) {
+    int any = 0;
+    for (size_t t = 0; t < f->slots.n; ++t)
+        if (bits[t / 64] >> (t % 64) & 1) fprintf(out, " %s", f->slots.slots[t].name + 2), any = 1;
+    if (!any) fputs(" nothing", out);
+}
+
+void rc_values_print(const RcValues *v, FILE *out) {
+    const RcProgram *p = v->p;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFuncValues *f = &v->funcs[i];
+        const RcFunc *fn = p->funcs[i];
+        size_t words = rc_ssa_words(&f->ssa);
+        fprintf(out, "function %" PRIx64 ":%s\n  reads as entered:", fn->entry, f->return_shows ? " its returns show the flags" : "");
+        print_slots(f, f->entry_reads, out);
+        for (size_t site = 0; site < fn->ncalls; ++site) {
+            const RcCall *c = &fn->calls[site];
+            fprintf(out, "\n  after the call at %" PRIx64, fn->blocks[c->block]->pc);
+            if (c->indirect) fputs(" (indirect)", out);
+            else fprintf(out, " to %" PRIx64, c->target);
+            fprintf(out, "%s reads:", f->call_shows[site] ? ", which shows the flags," : "");
+            print_slots(f, f->after_reads + site * words, out);
+        }
+        fputs("\n", out);
+    }
+}
