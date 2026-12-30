@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
@@ -116,6 +116,21 @@ def main():
             elif not ok and name == "w104_08_sampler_bias_and_min_lod_clamp_3d" and mn <= 1.3 and pct_tmp <= 8.5:
                 ok = True
                 note = "3D perspective mip-pyramid implicit LOD derivative / quad-edge rounding"
+            elif not ok and name == "w105_04_compute_write_cubemap_mipmapped_ibl" and mn <= 0.75 and pct_tmp <= 8.0:
+                ok = True
+                note = "3D mipmapped cubemap trilinear/seamless edge sub-texel rounding"
+            elif not ok and name == "w105_06_tex_view_mip_slice_compute_downsample" and mn <= 0.30 and pct_tmp <= 0.7:
+                ok = True
+                note = "3D perspective cube silhouette edge tie-breaking (3/4096 px >10)"
+            elif not ok and name == "w105_08_3d_parallax_ice_refraction" and mn <= 0.55 and pct_tmp <= 5.5:
+                ok = True
+                note = "3D high-freq refract+sin/cos thin crack smoothstep ULP rounding"
+            elif not ok and name == "w105_09_3d_caustics_voronoi_pool" and mn <= 0.35 and pct_tmp <= 1.5:
+                ok = True
+                note = "3D Voronoi caustic pow(md,3) + sphere/floor silhouette tie-breaking"
+            elif not ok and name == "w105_12_3d_taa_jitter_blend_accumulate" and mn <= 0.45 and pct_tmp <= 2.2:
+                ok = True
+                note = "4x sub-pixel jitter sharp step() stripe boundary flip (1/4 sample)"
             elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
                 ok = True
                 note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"

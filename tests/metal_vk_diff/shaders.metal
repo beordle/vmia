@@ -43110,3 +43110,252 @@ fragment float4 fs_w104_fire_billboard(W104FireOut in [[stage_in]]) {
     float3 c = mix(float3(0.95f, 0.18f, 0.02f), float3(1.0f, 0.88f, 0.32f), saturate(mask * 1.3f));
     return float4(c, saturate(mask * 0.55f));
 }
+
+// ============================================================================
+// Wave 105: Compute 3D/Cube/Array Storage Pipelines, Mipmap Compute, MSAA Depth & Procedural 3D
+// ============================================================================
+
+// 01: Compute Write into Mip 0 of Mipmapped Texture (VUID storage_view levelCount==1)
+kernel void cs_w105_write_mip0(texture2d<float, access::write> outTex [[texture(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    float2 uv = (float2(gid) + 0.5f) / 32.0f;
+    float chk = ((((gid.x >> 2u) + (gid.y >> 2u)) & 1u) == 0u) ? 0.92f : 0.22f;
+    outTex.write(float4(chk * (0.4f + 0.6f * uv.x), chk * (0.3f + 0.7f * uv.y), chk * 0.85f, 1.0f), gid);
+}
+
+// 02: Compute Write 16x16x16 3D SDF Volume + Raymarch
+kernel void cs_w105_write_sdf3d(texture3d<float, access::write> vol [[texture(0)]],
+                                uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 16u || gid.y >= 16u || gid.z >= 16u) return;
+    float3 p = ((float3(gid) + 0.5f) / 16.0f) * 2.0f - 1.0f;
+    // Torus SDF in [-1, 1]^3
+    float2 q = float2(length(p.xz) - 0.52f, p.y);
+    float d = length(q) - 0.24f;
+    vol.write(float4(saturate(d * 0.5f + 0.5f), 0.0f, 0.0f, 1.0f), gid);
+}
+
+fragment float4 fs_w105_raymarch_sdf3d(VOut in [[stage_in]],
+                                       texture3d<float> vol [[texture(0)]],
+                                       sampler s [[sampler(0)]]) {
+    float2 ndc = in.uv * 2.0f - 1.0f;
+    ndc.y = -ndc.y;
+    float3 ro = float3(0.0f, 1.15f, 2.05f);
+    float3 fwd = normalize(-ro);
+    float3 rgt = normalize(cross(fwd, float3(0, 1, 0)));
+    float3 up  = cross(rgt, fwd);
+    float3 rd  = normalize(fwd * 1.55f + rgt * ndc.x + up * ndc.y);
+    float3 bg = mix(float3(0.06f, 0.08f, 0.14f), float3(0.18f, 0.24f, 0.36f), saturate(in.uv.y));
+    float t = 0.4f;
+    for (int i = 0; i < 36; ++i) {
+        float3 p = ro + rd * t;
+        float3 uvw = p * 0.5f + 0.5f;
+        if (all(uvw >= 0.0f) && all(uvw <= 1.0f)) {
+            float d = (vol.sample(s, uvw).r - 0.5f) * 2.0f;
+            if (d < 0.015f) {
+                float e = 1.0f / 16.0f;
+                float nx = vol.sample(s, uvw + float3(e,0,0)).r - vol.sample(s, uvw - float3(e,0,0)).r;
+                float ny = vol.sample(s, uvw + float3(0,e,0)).r - vol.sample(s, uvw - float3(0,e,0)).r;
+                float nz = vol.sample(s, uvw + float3(0,0,e)).r - vol.sample(s, uvw - float3(0,0,e)).r;
+                float3 N = normalize(float3(nx, ny, nz) + 1e-5f);
+                float ndl = max(dot(N, normalize(float3(0.6f, 0.8f, 0.5f))), 0.0f);
+                float3 col = float3(0.95f, 0.52f, 0.24f) * (0.22f + 0.78f * ndl);
+                return float4(saturate(col), 1.0f);
+            }
+            t += max(d * 0.75f, 0.04f);
+        } else {
+            t += 0.08f;
+        }
+        if (t > 4.2f) break;
+    }
+    return float4(bg, 1.0f);
+}
+
+// 03: Compute Write 4-Layer 2D Array Terrain Splat Texture
+kernel void cs_w105_write_2da(texture2d_array<float, access::write> arr [[texture(0)]],
+                              uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 16u || gid.y >= 16u || gid.z >= 4u) return;
+    float2 uv = float2(gid.xy) / 16.0f;
+    float pat = 0.75f + 0.25f * sin(uv.x * 12.566f + float(gid.z)) * cos(uv.y * 12.566f);
+    float3 base = (gid.z == 0u) ? float3(0.20f, 0.65f, 0.24f) :
+                  (gid.z == 1u) ? float3(0.76f, 0.64f, 0.42f) :
+                  (gid.z == 2u) ? float3(0.48f, 0.46f, 0.50f) :
+                                  float3(0.92f, 0.95f, 0.98f);
+    arr.write(float4(base * pat, 1.0f), gid.xy, gid.z);
+}
+
+fragment float4 fs_w105_terrain_splat(W96VOut in [[stage_in]],
+                                      texture2d_array<float> arr [[texture(0)]],
+                                      sampler s [[sampler(0)]]) {
+    float h = saturate(in.world_pos.y * 0.65f + 0.5f);
+    float3 c0 = arr.sample(s, in.uv * 2.0f, 0u).rgb;
+    float3 c1 = arr.sample(s, in.uv * 2.0f, 1u).rgb;
+    float3 c2 = arr.sample(s, in.uv * 2.0f, 2u).rgb;
+    float3 c3 = arr.sample(s, in.uv * 2.0f, 3u).rgb;
+    float3 alb = mix(mix(c0, c1, smoothstep(0.15f, 0.40f, h)),
+                     mix(c2, c3, smoothstep(0.60f, 0.85f, h)),
+                     smoothstep(0.38f, 0.62f, h));
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.82f, 0.45f))), 0.0f);
+    return float4(saturate(alb * (0.24f + 0.76f * ndl)), 1.0f);
+}
+
+// 04: Compute Write Mipmapped CubeMap (6 Faces) -> GenerateMipmaps -> IBL
+kernel void cs_w105_write_cube(texturecube<float, access::write> cube [[texture(0)]],
+                               uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 16u || gid.y >= 16u || gid.z >= 6u) return;
+    float2 uv = (float2(gid.xy) + 0.5f) / 16.0f;
+    float3 fcol = (gid.z == 0u) ? float3(0.95f, 0.35f, 0.25f) :
+                  (gid.z == 1u) ? float3(0.25f, 0.55f, 0.95f) :
+                  (gid.z == 2u) ? float3(0.98f, 0.92f, 0.55f) :
+                  (gid.z == 3u) ? float3(0.22f, 0.28f, 0.38f) :
+                  (gid.z == 4u) ? float3(0.88f, 0.32f, 0.82f) :
+                                  float3(0.25f, 0.88f, 0.80f);
+    float ring = 0.60f + 0.40f * cos(length(uv * 2.0f - 1.0f) * 6.283f);
+    cube.write(float4(fcol * ring, 1.0f), gid.xy, gid.z);
+}
+
+// 05: 4x MSAA Depth Read Edge Detection (depth2d_ms<float>)
+fragment float4 fs_w105_msaa_depth_edge(VOut in [[stage_in]],
+                                        depth2d_ms<float> msDep [[texture(0)]]) {
+    uint2 xy = uint2(clamp(in.uv * 64.0f, 0.0f, 63.0f));
+    float d0 = msDep.read(xy, 0u);
+    float d1 = msDep.read(xy, 1u);
+    float d2 = msDep.read(xy, 2u);
+    float d3 = msDep.read(xy, 3u);
+    float dmin = min(min(d0, d1), min(d2, d3));
+    float dmax = max(max(d0, d1), max(d2, d3));
+    float avg  = 0.25f * (d0 + d1 + d2 + d3);
+    float spread = saturate((dmax - dmin) * 18.0f);
+    float3 base = mix(float3(0.10f, 0.14f, 0.22f), float3(0.25f, 0.72f, 0.85f), saturate((1.0f - avg) * 4.5f));
+    float3 col  = mix(base, float3(1.0f, 0.88f, 0.22f), spread);
+    return float4(saturate(col), 1.0f);
+}
+
+// 06: Compute Mip-Chain Box Downsample via Per-Mip Texture Views
+kernel void cs_w105_downsample(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    uint2 s = gid * 2u;
+    float4 c = 0.25f * (src.read(s) + src.read(s + uint2(1,0)) + src.read(s + uint2(0,1)) + src.read(s + uint2(1,1)));
+    dst.write(c, gid);
+}
+
+// 07: Procedural 3D Planet + Atmosphere + Night City Lights
+fragment float4 fs_w105_planet(W96VOut in [[stage_in]],
+                               constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 L = normalize(float3(0.75f, 0.35f, 0.55f));
+    float cont = sin(N.x * 5.2f) * cos(N.y * 4.8f) + 0.5f * sin(N.z * 9.5f + N.x * 4.0f);
+    float land = smoothstep(-0.05f, 0.18f, cont);
+    float3 sea  = float3(0.06f, 0.22f, 0.52f);
+    float3 grnd = mix(float3(0.16f, 0.48f, 0.18f), float3(0.72f, 0.65f, 0.45f), saturate(cont));
+    float3 alb  = mix(sea, grnd, land);
+    float ndl = dot(N, L);
+    float day = saturate(ndl);
+    float night = saturate(-ndl * 2.5f);
+    float city = land * smoothstep(0.55f, 0.85f, sin(N.x * 28.0f) * cos(N.y * 26.0f) * sin(N.z * 24.0f));
+    float rim = pow(1.0f - max(dot(N, V), 0.0f), 3.2f);
+    float3 col = alb * (0.06f + 0.94f * day) + float3(1.0f, 0.78f, 0.35f) * city * night * 0.85f
+               + float3(0.28f, 0.62f, 1.0f) * rim * (0.35f + 0.65f * saturate(ndl + 0.3f));
+    return float4(saturate(col), 1.0f);
+}
+
+// 08: 3D Parallax Ice Refraction + Internal Cracks
+fragment float4 fs_w105_ice_parallax(W96VOut in [[stage_in]],
+                                     constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 refr = refract(-V, N, 1.0f / 1.31f);
+    float cracks = 0.0f;
+    for (int i = 1; i <= 3; ++i) {
+        float3 p = in.world_pos + refr * (float(i) * 0.18f);
+        float c = abs(sin(p.x * 9.0f + p.z * 7.0f) + cos(p.y * 8.0f - p.x * 5.0f));
+        cracks += smoothstep(0.18f, 0.02f, c) * (0.45f / float(i));
+    }
+    float fres = 0.10f + 0.90f * pow(1.0f - max(dot(N, V), 0.0f), 4.0f);
+    float3 L = normalize(float3(0.6f, 0.8f, 0.5f));
+    float spec = pow(max(dot(N, normalize(L + V)), 0.0f), 64.0f);
+    float3 col = mix(float3(0.12f, 0.42f, 0.68f), float3(0.75f, 0.95f, 1.0f), saturate(cracks + fres * 0.65f))
+               + float3(1.0f) * spec * 0.85f;
+    return float4(saturate(col), 1.0f);
+}
+
+// 09: 3D Voronoi Underwater Pool Caustics
+fragment float4 fs_w105_voronoi_caustics(W96VOut in [[stage_in]]) {
+    float2 p = in.world_pos.xz * 2.4f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 cell = ip + float2(float(dx), float(dy));
+            float3 p3 = fract(float3(cell.x, cell.y, cell.x) * float3(0.1031f, 0.1030f, 0.0973f));
+            p3 += dot(p3, p3.yzx + 33.33f);
+            float2 rnd = fract((p3.xx + p3.yz) * p3.zy);
+            float2 off = float2(float(dx), float(dy)) + 0.5f + 0.4f * sin(rnd * 6.283f) - fp;
+            md = min(md, length(off));
+        }
+    }
+    float caust = pow(saturate(md), 3.0f) * 1.45f;
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.3f, 0.92f, 0.25f))), 0.0f);
+    float3 col = in.color.rgb * (0.28f + 0.62f * ndl) + float3(0.35f, 0.88f, 1.0f) * caust * max(N.y, 0.15f);
+    return float4(saturate(col), 1.0f);
+}
+
+// 10: 3D Subdivided Cloth Wave with Analytical Vertex Normals + Two-Sided [[front_facing]]
+vertex W96VOut vs_w105_cloth_wave(const device W96Vert *vb [[buffer(0)]],
+                                  constant W96MVP &u [[buffer(1)]],
+                                  uint vid [[vertex_id]]) {
+    W96Vert v = vb[vid];
+    float x = v.pos.x, z = v.pos.z;
+    float y = 0.26f * sin(x * 3.1f + 0.5f) * cos(z * 2.7f) + 0.12f * cos((x - z) * 4.2f);
+    float dydx = 0.26f * 3.1f * cos(x * 3.1f + 0.5f) * cos(z * 2.7f) - 0.12f * 4.2f * sin((x - z) * 4.2f);
+    float dydz = -0.26f * 2.7f * sin(x * 3.1f + 0.5f) * sin(z * 2.7f) + 0.12f * 4.2f * sin((x - z) * 4.2f);
+    float3 n = normalize(float3(-dydx, 1.0f, -dydz));
+    float4 wp = u.model * float4(x, y, z, 1.0f);
+    W96VOut o;
+    o.pos = u.mvp * float4(x, y, z, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(n, 0.0f)).xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = v.uv.xy;
+    o.color = u.color;
+    return o;
+}
+
+fragment float4 fs_w105_cloth_twosided(W96VOut in [[stage_in]], bool ff [[front_facing]]) {
+    float3 N = normalize(in.world_nrm) * (ff ? 1.0f : -1.0f);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.85f, 0.45f))), 0.0f);
+    float3 base = ff ? float3(0.88f, 0.24f, 0.30f) : float3(0.24f, 0.52f, 0.88f);
+    return float4(saturate(base * (0.24f + 0.76f * ndl)), 1.0f);
+}
+
+// 11: 2-Pass 3D Radial Volumetric Light Shafts (God Rays)
+fragment float4 fs_w105_godrays(VOut in [[stage_in]],
+                                texture2d<float> occTex [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float2 sunUV = float2(0.5f, 0.36f);
+    float2 delta = (in.uv - sunUV) / 16.0f * 0.85f;
+    float2 uv = in.uv;
+    float3 acc = occTex.sample(s, uv).rgb;
+    float decay = 1.0f;
+    for (int i = 0; i < 16; ++i) {
+        uv -= delta;
+        acc += occTex.sample(s, saturate(uv)).rgb * decay * 0.14f;
+        decay *= 0.90f;
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+// 12: High-Frequency Striped 3D Cube for 4-Frame Sub-Pixel TAA Jitter Accumulation
+fragment float4 fs_w105_striped_taa(W96VOut in [[stage_in]]) {
+    float st = step(0.5f, fract(in.uv.x * 8.0f + in.uv.y * 4.0f));
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    float3 alb = mix(float3(0.18f, 0.24f, 0.38f), float3(0.95f, 0.72f, 0.25f), st);
+    return float4(saturate(alb * (0.22f + 0.78f * ndl)), 0.25f);
+}
