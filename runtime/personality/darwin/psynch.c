@@ -494,35 +494,52 @@ int64_t darwin_cond_clrprepost(KernelTask *task, const uint64_t args[8]) {
     return 0;
 }
 
-int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expected) {
+static int ulock_owner_check(KernelTask *task, uint64_t address, uint32_t expected, int *changed) {
+    if (changed) *changed = 0;
     if (!expected) return 0;
     uint32_t word;
     kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     int bad = guest_copy_in(task->process->memory, address, &word, sizeof(word));
     kernel_lock_release(task);
     if (bad) return -LINUX_EFAULT;
-    if (word != expected) return 0;
+    if (word != expected) {
+        if (changed) *changed = 1;
+        return 0;
+    }
     // The low two bits of an unfair-lock word are user-space flags. Mach port
     // names use both bits, so reconstruct the owner with | 3 as XNU does.
     uint32_t owner = word | 3u;
     if (owner == UINT32_MAX) return -LINUX_ESRCH;
     DarwinAbiState *state = kernel_darwin_state(task->process);
-    int lock_abi = state->abi_lock_ready && !kernel_darwin_thread(task)->abi_lock_held;
-    if (lock_abi) kernel_darwin_abi_lock(task->process);
+    // Lock-free fast path: avoid process-wide abi_lock on contended os_unfair_lock waits.
+    uint32_t cache_slot = (owner >> 2) & 63u;
+    if (__atomic_load_n(&state->live_thread_cache[cache_slot], __ATOMIC_ACQUIRE) == owner)
+        return 0;
     if (owner == DARWIN_THREAD_SELF) {
         // The initial thread's reserved name is materialized as a port only
         // when mach_thread_self or task_threads first asks for a send right.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        int alive = 0;
         for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task) {
             if (thread->tid == task->process->pid && !thread->exiting) {
-                if (lock_abi) kernel_darwin_abi_unlock(task->process);
-                return 0;
+                alive = 1;
+                break;
             }
         }
+        kernel_lock_release(task);
+        if (alive) return 0;
     }
+    int lock_abi = state->abi_lock_ready && !kernel_darwin_thread(task)->abi_lock_held;
+    if (lock_abi) kernel_darwin_abi_lock(task->process);
     DarwinPort *port = darwin_port(state, owner);
     int dead = !port || port->kind != DARWIN_PORT_THREAD;
+    if (!dead) __atomic_store_n(&state->live_thread_cache[cache_slot], owner, __ATOMIC_RELEASE);
     if (lock_abi) kernel_darwin_abi_unlock(task->process);
     return dead ? -LINUX_EOWNERDEAD : 0;
+}
+
+int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expected) {
+    return ulock_owner_check(task, address, expected, NULL);
 }
 
 // __ulock_wait, __ulock_wake and __ulock_wait2, over the process's private futexes (core/event/futex.h):
@@ -534,9 +551,9 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     const uint64_t address = args[1];
     if (opcode != COMPARE_AND_WAIT && opcode != UNFAIR_LOCK) return -LINUX_EOPNOTSUPP;
     if (number == 516) {
-        // ulock_wait always returns 0 (no remaining-waiter count), so waking only one waiter of an
-        // unfair lock can strand the others without the contended bit.
-        const int all = opcode == UNFAIR_LOCK || (operation & (WAKE_ALL | WAKE_THREAD));
+        // ulock_wait returns the remaining waiter count for UNFAIR_LOCK, so wake a single waiter
+        // unless the caller asked for WAKE_ALL / WAKE_THREAD (avoiding thundering herd).
+        const int all = (operation & (WAKE_ALL | WAKE_THREAD)) != 0;
         const GuestSyscall wake = {.number = 98, .args = {address, KERNEL_FUTEX_WAKE | KERNEL_FUTEX_PRIVATE_FLAG,
                                                           all ? INT32_MAX : 1}};
         int64_t woken = kernel_darwin_linux_syscall(task, &wake).value;
@@ -544,7 +561,9 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     }
     const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
     if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     const uint32_t expected = (uint32_t)args[2];
+    const uint32_t bucket = (uint32_t)((address >> 2) & 63u);
     int64_t until = INT64_MAX;
     if (args[3]) {
         uint64_t timeout = number == 515 ? (uint64_t)(uint32_t)args[3] * 1000 : args[3];
@@ -554,15 +573,22 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     for (;;) {
         int64_t end = until;
         if (opcode == UNFAIR_LOCK) {
-            int error = darwin_ulock_owner_error(task, address, expected);
+            int changed = 0;
+            int error = ulock_owner_check(task, address, expected, &changed);
             if (error) return error;
+            if (changed) return (int64_t)__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_ACQUIRE);
             // A dead owner makes no ulock_wake: an untimed waiter that already slept when its owner's
             // thread ended looks again now and then.
             if (!args[3]) end = kernel_clock_monotonic_ns() + second;
         }
         const KernelTimespec deadline = {.sec = end / second, .nsec = end % second};
+        if (opcode == UNFAIR_LOCK) __atomic_fetch_add(&state->ulock_waiters[bucket], 1u, __ATOMIC_ACQ_REL);
         int64_t result = tasks->futex_wait_until(task, address, expected, end == INT64_MAX ? NULL : &deadline);
+        uint32_t rem = opcode == UNFAIR_LOCK
+                           ? (__atomic_fetch_sub(&state->ulock_waiters[bucket], 1u, __ATOMIC_ACQ_REL) - 1u)
+                           : 0u;
         if (result == -LINUX_ETIMEDOUT && !args[3]) continue;
-        return result == -LINUX_EAGAIN ? 0 : result;
+        if (result == 0 || result == -LINUX_EAGAIN) return (int64_t)rem;
+        return result;
     }
 }

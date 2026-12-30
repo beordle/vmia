@@ -278,6 +278,8 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
     state->notify_watch_count = 0;
     memset(state->ready_ports, 0, sizeof(state->ready_ports));
     memset(state->armed_timers, 0, sizeof(state->armed_timers));
+    memset(state->live_thread_cache, 0, sizeof(state->live_thread_cache));
+    memset(state->ulock_waiters, 0, sizeof(state->ulock_waiters));
     state->ready_port_count = 0;
     state->armed_timer_count = 0;
     for (uint32_t i = state->port_slots; i > 0; --i) {
@@ -298,6 +300,8 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
                 port->no_senders_notify)
                 ++state->notify_watch_count;
             if (port->members) darwin_port_link_set(state, port);
+            if (port->kind == DARWIN_PORT_THREAD)
+                __atomic_store_n(&state->live_thread_cache[(port->name >> 2) & 63u], port->name, __ATOMIC_RELEASE);
             uint16_t *head = darwin_port_kind_head(state, port->kind);
             if (head) {
                 port->kind_next = *head;
@@ -511,6 +515,7 @@ uint32_t kernel_darwin_thread_port(DarwinAbiState *state) {
     if (port) {
         port->kind = DARWIN_PORT_THREAD;
         port->send_refs = 1;
+        __atomic_store_n(&state->live_thread_cache[(name >> 2) & 63u], name, __ATOMIC_RELEASE);
     }
     return name;
 }
@@ -518,6 +523,9 @@ uint32_t kernel_darwin_thread_port(DarwinAbiState *state) {
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name) {
     DarwinPort *port = darwin_port(state, name);
     if (!port || port->kind != DARWIN_PORT_THREAD) return;
+    uint32_t slot = (name >> 2) & 63u;
+    if (__atomic_load_n(&state->live_thread_cache[slot], __ATOMIC_RELAXED) == name)
+        __atomic_store_n(&state->live_thread_cache[slot], 0, __ATOMIC_RELEASE);
     // The thread owns one reference. Outstanding copies in task_threads
     // replies remain deallocatable after the thread has terminated.
     uint32_t copies = port->send_refs ? port->send_refs - 1 : 0;
