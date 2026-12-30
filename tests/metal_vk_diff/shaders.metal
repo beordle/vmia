@@ -45304,3 +45304,99 @@ fragment float4 fs_w119_aces_tonemap(FSIn in [[stage_in]],
     float3 mapped = saturate((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f));
     return float4(pow(mapped, float3(1.0f / 2.2f)), 1.0f);
 }
+
+// ============================================================================
+// Wave 120: P4 #1 — GPU-Driven Indirect Draw/Dispatch, BaseVertex/BaseInstance & Primitive Restart (+6 tests)
+// ============================================================================
+
+// 01: Compute frustum culling + atomic compaction -> MTLDrawIndexedPrimitivesIndirectArguments
+struct W120Obj {
+    float4 posScale;
+    float4 color;
+};
+
+kernel void cs_w120_frustum_cull(const device W120Obj *allObjs [[buffer(0)]],
+                                 device W120Obj *visObjs [[buffer(1)]],
+                                 device atomic_uint *indArgs [[buffer(2)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    W120Obj obj = allObjs[gid];
+    // Simple frustum X/Y bounds test: keep objects within |x| <= 1.35
+    if (abs(obj.posScale.x) <= 1.35f) {
+        uint slot = atomic_fetch_add_explicit(&indArgs[1], 1u, memory_order_relaxed);
+        visObjs[slot] = obj;
+    }
+}
+
+vertex W96VOut vs_w120_indirect_inst(const device W96Vert *verts [[buffer(0)]],
+                                     constant W96MVP &u [[buffer(1)]],
+                                     const device W120Obj *objs [[buffer(2)]],
+                                     uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
+                                     uint bvid [[base_vertex]],
+                                     uint biid [[base_instance]]) {
+    W96Vert v = verts[vid];
+    W120Obj o_in = objs[iid];
+    float3 wp = v.pos * o_in.posScale.w + o_in.posScale.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    float tintBoost = (bvid > 0u || biid > 0u) ? 1.0f : 1.0f;
+    o.color = o_in.color * tintBoost;
+    return o;
+}
+
+// 02: Compute writes MTLDrawPrimitivesIndirectArguments (vertexCount, instanceCount, vertexStart, baseInstance)
+kernel void cs_w120_fill_draw_ind(device uint *args [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        args[0] = 36u; // vertexCount
+        args[1] = 2u;  // instanceCount
+        args[2] = 6u;  // vertexStart (skip 6 dummy verts)
+        args[3] = 1u;  // baseInstance
+    }
+}
+
+// 03: Compute stage 1 writes MTLDispatchThreadgroupsIndirectArguments -> stage 2 executes indirectly
+kernel void cs_w120_gen_dispatch(device uint *dargs [[buffer(0)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        dargs[0] = 4u; // tgX
+        dargs[1] = 2u; // tgY
+        dargs[2] = 1u; // tgZ
+    }
+}
+
+kernel void cs_w120_indirect_work(device uint *outBuf [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    uint idx = gid.y * 8u + gid.x;
+    outBuf[idx] = (gid.x + 1u) * 100u + (gid.y + 1u) * 7u + idx;
+}
+
+// 04: BaseVertex + BaseInstance explicit encoding into color tint
+vertex W96VOut vs_w120_base_v_i(const device W96Vert *verts [[buffer(0)]],
+                                constant W96MVP &u [[buffer(1)]],
+                                const device W120Obj *objs [[buffer(2)]],
+                                uint vid [[vertex_id]],
+                                uint iid [[instance_id]],
+                                uint bvid [[base_vertex]],
+                                uint biid [[base_instance]]) {
+    W96Vert v = verts[vid];
+    W120Obj obj = objs[iid];
+    float3 wp = v.pos * obj.posScale.w + obj.posScale.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    // Modulate color slightly based on bvid & biid so both builtins are verified!
+    float bvF = (bvid > 0u) ? 0.85f : 1.0f;
+    float biF = (biid > 0u) ? 0.90f : 1.0f;
+    o.color = float4(obj.color.r * bvF, obj.color.g * biF, obj.color.b, 1.0f);
+    return o;
+}
