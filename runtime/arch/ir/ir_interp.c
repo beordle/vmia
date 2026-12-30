@@ -398,7 +398,7 @@ static void leave_fault(const IrInterpCode *code, uint64_t *r, unsigned char *st
     memset(exit, 0, sizeof *exit);
     exit->kind = IR_EXIT_FAULT;
     exit->fault = (uint8_t)fault;
-    exit->write = (uint8_t)write;
+    exit->write = write || (op->aux & IR_MEM_UPDATE);
     exit->stack = (op->aux & IR_MEM_STACK) != 0;
     exit->insn = op->insn;
     exit->info = addr;
@@ -1451,6 +1451,7 @@ void ir_interp_abandon(const IrInterp *in, const IrBlock *b, void *state, int fa
     if (in->at < b->nops) {
         const IrOp *op = &b->ops[in->at];
         exit->stack = (op->aux & IR_MEM_STACK) != 0; // a memory operation's
+        exit->write |= (op->aux & IR_MEM_UPDATE) != 0;
     }
     exit->insn = insn;
     exit->info = addr;

@@ -66,10 +66,14 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 30,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 31,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_TLB = 512,           // IrWasmContext.tlb's entries, a power of two
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
+    IR_WASM_ACCESS_SPAN = 3 << 27, // there too, not 0: of a span of the stack, 1 + its IrWasmSpan (ir_wasm_span)
+    IR_WASM_ACCESS_SPAN_SHIFT = 27,
+    IR_WASM_SPAN_MAX = 512,      // the most bytes of a span
+    IR_WASM_SPAN_CLASSES = 3,    // of up to 32, 128 and IR_WASM_SPAN_MAX bytes
     IR_WASM_ACCESS_EXTENT = 1 << 29, // there too: how far around it may be accessed as well (ir_wasm_extent)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
     IR_WASM_CROSS_TAILS = -1, // IrWasmContext.cross_depth
@@ -100,6 +104,12 @@ typedef struct IrWasmExtent {
     uint32_t store; // whether they may be written
     uint32_t pad;
 } IrWasmExtent;
+
+// What a block does to the stack that it looks at once (IrWasmContext.span): by its stack pointer, and by
+// its frame pointer where it writes there and where it does not. A frame pointer may be a pointer to
+// anything, so that what it only reads need not be writable.
+typedef enum { IR_WASM_SPAN_STACK, IR_WASM_SPAN_FRAME, IR_WASM_SPAN_FRAME_READ, IR_WASM_SPANS } IrWasmSpan;
+static inline uint32_t ir_wasm_span_bytes(unsigned class) { return class ? class == 1 ? 128 : IR_WASM_SPAN_MAX : 32; }
 
 // What a block's context pointer points at, in the module's memory (the layout is wasm32's: an
 // address is 4 bytes). Written by who calls a block, but for `exit`, which the block writes as it
@@ -136,6 +146,15 @@ typedef struct IrWasmContext {
     // and a jump into that mode leaves. Such a jump swaps the two.
     uint32_t other_jumps;
     uint32_t other_mask;
+    // Of each kind of span, where the last one was: bytes next to each other for the guest and on the
+    // host, all of which it may read, and write in place (IR_WASM_SPAN_FRAME_READ: or not). What a block
+    // does to the stack is at fixed distances of what its stack pointer or its frame pointer held as it
+    // began, so that it looks once: the up to ir_wasm_span_bytes(c) bytes from g on are at the 32-bit sum
+    // of g and `delta` where g - low < reach[c]. It holds as long as `tlb` does, and is emptied with it.
+    struct {
+        uint64_t low, reach[IR_WASM_SPAN_CLASSES];
+        uint32_t delta, unused;
+    } span[IR_WASM_SPANS];
     IrWasmTlb tlb[IR_WASM_TLB]; // what is before it is near the context's address
     uint32_t extent_behind, extent_ahead; // the last answer's (ir_wasm_extent): bytes before and from its address on
     // Page and kind of access of a loop's addresses that had no extent, so that a loop entered over
@@ -146,7 +165,7 @@ typedef struct IrWasmContext {
     uint32_t unnamed_compat;
     uint32_t loop_count[4]; // IR_WASM_F_LOOP_CHECK: how often each IrWasmLoopCount
 } IrWasmContext;
-_Static_assert(offsetof(IrWasmContext, tlb) == 72 && sizeof(IrWasmContext) == 72 + 32 * IR_WASM_TLB + 288,
+_Static_assert(offsetof(IrWasmContext, tlb) == 192 && sizeof(IrWasmContext) == 192 + 32 * IR_WASM_TLB + 288,
                "the context's layout is the blocks'");
 
 // No page's bytes are known.
@@ -234,6 +253,11 @@ uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t
 // the context's extent_behind and extent_ahead; or 0. It changes nothing but what the context keeps
 // of its answers, which whoever changes the window's mappings, or moves its memory, makes it forget.
 uint32_t ir_wasm_extent(IrWasmContext *context, uint64_t address, uint32_t size);
+
+// The same import with an IR_WASM_ACCESS_SPAN: the host address of the `size` bytes from `address` on,
+// where they are in one piece and allow what its kind of span does, around which the context's `span`
+// then is; or 0. That is no fault: the block then does each of its accesses there by itself.
+uint32_t ir_wasm_span(IrWasmContext *context, uint64_t address, uint32_t size);
 
 // What IR_WASM_F_LOOP_CHECK counts of the loops that look at no address: entered, left because the
 // memory looked at was used up, not entered because an address had none or it lasts too few rounds;

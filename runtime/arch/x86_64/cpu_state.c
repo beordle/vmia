@@ -445,9 +445,8 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
         } else if (exit.fault == IR_FAULT_GENERAL || (uint64_t)((int64_t)(exit.info << 16) >> 16) != exit.info) {
             trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
         } else {
-            int prot = exit.fault == IR_FAULT_ACCERR;
-            trap(s, SIGSEGV_, prot ? SEGV_ACCERR_ : SEGV_MAPERR_, exit.info, TRAP_PF,
-                 (prot ? PF_PROT : 0) | (exit.write ? PF_WRITE : 0) | PF_USER);
+            trap(s, SIGSEGV_, exit.fault == IR_FAULT_MAPERR ? SEGV_MAPERR_ : SEGV_ACCERR_, exit.info, TRAP_PF,
+                 (exit.fault == IR_FAULT_ACCERR ? PF_PROT : 0) | (exit.write ? PF_WRITE : 0) | PF_USER);
         }
         break;
     case IR_EXIT_TRAP:

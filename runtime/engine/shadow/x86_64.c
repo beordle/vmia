@@ -3665,6 +3665,13 @@ void x86_shadow_fault_context(GuestContext *regs, const X86ShadowSignal *signal)
     if (regs->trapno != TRAP_DB && regs->trapno != TRAP_BP && regs->trapno != TRAP_OF) regs->rflags |= RFLAGS_RF;
 }
 
+X86ShadowSignal x86_shadow_page_fault(const GuestMemory *memory, uint64_t address, unsigned error) {
+    int access = guest_memory_access_at(memory, address); // -1: not mapped
+    return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                             .address = address, .has_trap = 1, .trapno = 14,
+                             .error = X86_PF_USER | error | (access > 0 ? X86_PF_PRESENT : 0)};
+}
+
 static X86ShadowSignal exception_signal(X86ShadowSpace *engine, const X86Exception *exception, uintptr_t pc) {
     switch (exception->kind) {
     case X86_EXCEPTION_DIVIDE:
@@ -3677,11 +3684,10 @@ static X86ShadowSignal exception_signal(X86ShadowSpace *engine, const X86Excepti
         if (exception->unbacked)
             return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRERR, .address = exception->address};
         if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
-        int mapped = guest_mapped(engine, exception->address);
+        X86ShadowSignal signal = x86_shadow_page_fault(engine->host.memory, exception->address,
+                                                       (exception->write ? X86_PF_WRITE : 0u) | (exception->fetch ? X86_PF_FETCH : 0u));
         if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
-        unsigned error = 4u | (mapped ? 1u : 0) | (exception->write ? 2u : 0) | (exception->fetch ? 16u : 0);
-        return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                                 .address = exception->address, .has_trap = 1, .trapno = 14, .error = error};
+        return signal;
     }
     case X86_EXCEPTION_ALIGNMENT:
         return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRALN, .address = exception->address};
@@ -4145,11 +4151,11 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
         return;
     }
     if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
-    int mapped = guest_mapped(engine, address);
+    X86ShadowSignal at = x86_shadow_page_fault(memory, address, signal->error & (X86_PF_WRITE | X86_PF_FETCH));
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     signal->address = address;
-    signal->code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR;
-    if (signal->has_trap && signal->trapno == 14) signal->error = (signal->error & ~1u) | (mapped ? 1u : 0u);
+    signal->code = at.code;
+    if (signal->has_trap && signal->trapno == 14) signal->error = at.error;
     else signal->has_trap = 0;
 }
 
