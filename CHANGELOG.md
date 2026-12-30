@@ -510,6 +510,7 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- In the browser page with `?gpu=webgl2`, drawing to one slice of a 3D texture arrives; it was lost.
 - WebAssembly code made ahead of time (`--aot`) reads and writes a program's segment registers where they
   are; it was off by four bytes. Images made before must be made again.
 - 32-bit Windows programs that start threads under Wine: `arch_prctl(ARCH_SET_FS)`, `ARCH_SET_GS` and a

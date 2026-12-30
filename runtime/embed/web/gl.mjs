@@ -18,6 +18,7 @@
 
 // GL's enums that WebGL2RenderingContext does not name.
 import {backBuffers} from './gl_buffers.mjs';
+import {textureContents} from './gl_contents.mjs';
 import {trackState} from './gl_state.mjs';
 
 const GL = {
@@ -114,6 +115,8 @@ export class WebGL2Gl {
   #error = 0; // an error of ours, before WebGL's
   #reported = new Set();
   #pristine; // the state of a new context
+  #gone = new WeakSet(); // the objects deleted
+  #deletions = 0;
   // virtio-gpu resource id -> [kind, name]: what a compositor shows of it. A 'renderbuffer' is the
   // GLES forwarding's, its first row the bottom one, as GL draws; a 'texture' is virglrenderer's,
   // its first row the top one, as Gallium lays out what it shares.
@@ -131,6 +134,7 @@ export class WebGL2Gl {
   #samplerMeta = new Map(); // id -> Map<pname, [isFloat, val]>
 
   #back = null; // backs a buffer with the module's memory (gl_buffers.mjs)
+  #contents = null; // what textures hold (gl_contents.mjs)
 
   constructor(canvas = new OffscreenCanvas(1, 1)) {
     this.#gl = canvas.getContext('webgl2', {alpha: false, depth: false, stencil: false, antialias: false,
@@ -138,6 +142,7 @@ export class WebGL2Gl {
     if (!this.#gl) return;
     trackState(this.#gl);
     this.#back = backBuffers(this.#gl, () => this.#memory());
+    this.#contents = textureContents(this.#gl);
     for (const [name, glName] of Object.entries(EXTENSIONS)) {
       const extension = this.#gl.getExtension(name);
       if (extension) this.#ext[name] = extension, this.#extensions.push(glName);
@@ -345,7 +350,7 @@ export class WebGL2Gl {
   #delete(kind, remove, count, at, meta = null) {
     for (const name of this.#names32(count, at)) {
       const object = this.#names[kind].remove(name);
-      if (object) remove(object);
+      if (object) { this.#gone.add(object); ++this.#deletions; remove(object); }
       if (meta) meta.delete(name);
     }
   }
@@ -798,7 +803,7 @@ export class WebGL2Gl {
     this.#current = meta.current || 0;
     const cur = this.#contexts.get(this.#current);
     if (cur) {
-      const state = cur.state ?? {...this.#pristine, values: {...this.#pristine.values, [gl.VERTEX_ARRAY_BINDING]: null}};
+      const state = cur.state ? this.#living(cur.state) : {...this.#pristine, values: {...this.#pristine.values, [gl.VERTEX_ARRAY_BINDING]: null}};
       this.#restore(state, cur.vertexArray);
     }
     gl.getError();
@@ -817,7 +822,7 @@ export class WebGL2Gl {
   #save() {
     const gl = this.#gl, get = name => gl.getParameter(name); // each answered by gl_state.mjs
     const state = {
-      values: {}, units: [], uniformBuffers: [],
+      values: {}, units: [], uniformBuffers: [], deletions: this.#deletions,
       active: get(gl.ACTIVE_TEXTURE),
     };
     for (const name of SAVED_VALUES(gl)) state.values[name] = get(name);
@@ -910,6 +915,45 @@ export class WebGL2Gl {
     if (active !== state.active) gl.activeTexture(state.active);
   }
 
+  // Runs `work` with WebGL in a new context's state, then puts back the state there was. 0, or -EIO
+  // when WebGL refused a command of it, or what `work` returns when that is an error.
+  #apart(work) {
+    const gl = this.#gl;
+    this.#keepError();
+    const was = this.#save();
+    this.#restore(this.#pristine, null, was);
+    let result;
+    try { result = work() ?? 0; } catch (error) { console.warn(String(error)); result = -5; }
+    if (gl.getError() !== gl.NO_ERROR) result ||= -5; // -EIO
+    this.#restore(was, null, this.#save());
+    return result;
+  }
+
+  // The texture bound to `target`.
+  #textureAt(target) {
+    const gl = this.#gl;
+    return gl.getParameter({[gl.TEXTURE_2D]: gl.TEXTURE_BINDING_2D, [gl.TEXTURE_3D]: gl.TEXTURE_BINDING_3D,
+                            [gl.TEXTURE_2D_ARRAY]: gl.TEXTURE_BINDING_2D_ARRAY}[target] ?? gl.TEXTURE_BINDING_CUBE_MAP);
+  }
+
+  // Compressed blocks WebGL was given, for textureContents: it does not give them back.
+  #keepBlocks(target, level, x, y, z, width, height, depth, size, at) {
+    const gl = this.#gl, face = target - gl.TEXTURE_CUBE_MAP_POSITIVE_X, cube = face >= 0 && face < 6;
+    this.#contents.compressed(this.#textureAt(target), level, x, y, cube ? face : z, width, height, depth,
+                              this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING) ? null : this.#bytes(at, size));
+  }
+
+  // `state`, a context's from before, without the objects deleted since. GL keeps one alive for the contexts
+  // that have it bound; WebGL, whose one context had it unbound by then, refuses to bind it again.
+  #living(state) {
+    if (state.deletions === this.#deletions) return state;
+    const alive = object => this.#gone.has(object) ? null : object;
+    for (const name in state.values) state.values[name] = alive(state.values[name]);
+    for (const bindings of state.units) bindings.forEach((object, i) => { bindings[i] = alive(object); });
+    for (const binding of state.uniformBuffers) binding[0] = alive(binding[0]);
+    return state;
+  }
+
   #contextCreate() {
     if (!this.#gl) return 0;
     const id = this.#nextContext++;
@@ -935,7 +979,7 @@ export class WebGL2Gl {
     const entering = this.#contexts.get(id);
     if (entering) {
       // A new context starts from GL's defaults, with its own vertex array bound.
-      const state = entering.state ?? {...this.#pristine, values: {...this.#pristine.values, [this.#gl.VERTEX_ARRAY_BINDING]: null}};
+      const state = entering.state ? this.#living(entering.state) : {...this.#pristine, values: {...this.#pristine.values, [this.#gl.VERTEX_ARRAY_BINDING]: null}};
       this.#restore(state, entering.vertexArray, leaving?.state);
     }
     return 0;
@@ -1142,6 +1186,17 @@ export class WebGL2Gl {
       glBufferData: bufferData,
       // Its store is written through a mapping while GL uses it; vmia_buffer_memory says where.
       glBufferStorage: (target, size, at) => bufferData(target, WORDS(size), at, gl.DYNAMIC_DRAW),
+      vmia_texture_read: (name, level, layer, at, size) => this.#apart(() => {
+        const texture = object('texture', name), bytes = texture && this.#contents.read(texture, level, layer);
+        if (!bytes) return -95; // -EOPNOTSUPP
+        if (bytes.length !== size) return -22; // -EINVAL
+        this.#bytes(at, size).set(bytes);
+      }),
+      vmia_texture_write_depth: (name, level, layer, at, size) => this.#apart(() => {
+        const texture = object('texture', name);
+        if (!texture) return -22;
+        this.#contents.writeDepth(texture, level, layer, this.#bytes(at, size).slice());
+      }),
       vmia_buffer_memory: (name, at, size) => {
         const buffer = object('buffer', name);
         if (buffer) this.#back(buffer, at >>> 0, WORDS(size));
@@ -1273,6 +1328,7 @@ export class WebGL2Gl {
       },
       glTexStorage2D: (target, levels, format, width, height) => {
         gl.texStorage2D(target, levels, format, width, height);
+        this.#contents.stored(this.#textureAt(target), target, levels, format, width, height, 1);
         if (target === gl.TEXTURE_2D) {
           const id = this.#boundId(gl.TEXTURE_BINDING_2D);
           if (id) {
@@ -1281,7 +1337,10 @@ export class WebGL2Gl {
           }
         }
       },
-      glTexStorage3D: (target, levels, format, width, height, depth) => gl.texStorage3D(target, levels, format, width, height, depth),
+      glTexStorage3D: (target, levels, format, width, height, depth) => {
+        gl.texStorage3D(target, levels, format, width, height, depth);
+        this.#contents.stored(this.#textureAt(target), target, levels, format, width, height, depth);
+      },
       glTexImage2D: (target, level, internal, width, height, border, format, type, at) => {
         if (this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)) gl.texImage2D(target, level, internal, width, height, border, format, type, at >>> 0);
         else gl.texImage2D(target, level, internal, width, height, border, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, 1, format, type)));
@@ -1302,12 +1361,16 @@ export class WebGL2Gl {
       glTexSubImage3D: (target, level, x, y, z, width, height, depth, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
         ? gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, at >>> 0)
         : gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, depth, format, type))),
-      glCompressedTexSubImage2D: (target, level, x, y, width, height, format, size, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.compressedTexSubImage2D(target, level, x, y, width, height, format, size, at)
-        : gl.compressedTexSubImage2D(target, level, x, y, width, height, format, this.#bytes(at, size)),
-      glCompressedTexSubImage3D: (target, level, x, y, z, width, height, depth, format, size, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, at)
-        : gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, this.#bytes(at, size)),
+      glCompressedTexSubImage2D: (target, level, x, y, width, height, format, size, at) => {
+        if (this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)) gl.compressedTexSubImage2D(target, level, x, y, width, height, format, size, at);
+        else gl.compressedTexSubImage2D(target, level, x, y, width, height, format, this.#bytes(at, size));
+        this.#keepBlocks(target, level, x, y, 0, width, height, 1, size, at);
+      },
+      glCompressedTexSubImage3D: (target, level, x, y, z, width, height, depth, format, size, at) => {
+        if (this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)) gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, size, at);
+        else gl.compressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, this.#bytes(at, size));
+        this.#keepBlocks(target, level, x, y, z, width, height, depth, size, at);
+      },
       glGenSamplers: (count, at) => this.#gen('sampler', () => gl.createSampler(), count, at),
       glDeleteSamplers: (count, at) => this.#delete('sampler', s => gl.deleteSampler(s), count, at, this.#samplerMeta),
       glBindSampler: (unit, name) => gl.bindSampler(unit, object('sampler', name)),
@@ -1340,6 +1403,9 @@ export class WebGL2Gl {
           else m.delete(attachment);
         }
       },
+      // A slice of a 3D texture, as GLES 2's extension names it.
+      glFramebufferTexture3DOES: (target, attachment, textarget, name, level, slice) =>
+        gl.framebufferTextureLayer(target, attachment, object('texture', name), level, slice),
       glFramebufferTextureLayer: (target, attachment, name, level, layer) => {
         gl.framebufferTextureLayer(target, attachment, object('texture', name), level, layer);
         const fid = this.#boundId(target === gl.READ_FRAMEBUFFER ? gl.READ_FRAMEBUFFER_BINDING : gl.DRAW_FRAMEBUFFER_BINDING);

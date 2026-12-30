@@ -924,6 +924,32 @@ static uint64_t gpu_retired(void *ctx) {
     return r;
 }
 
+// The images of the fallback's resources. What the forwarded commands name is their backing alone.
+
+static int64_t gpu_image_size(void *ctx, uint32_t resource, uint32_t level) {
+    HostGles *g = ctx;
+    const GlesResource *r = find_resource(g, resource);
+    if (!r) return -LINUX_EINVAL;
+    return r->in_fallback ? g->fallback.image_size(g->fallback.ctx, resource, level) : 0;
+}
+
+static int gpu_read(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, void *out, uint64_t size, uint64_t *place) {
+    HostGles *g = ctx;
+    return g->fallback.read(g->fallback.ctx, resource, level, layer, out, size, place);
+}
+
+static int gpu_write(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, const void *bytes, uint64_t size,
+                     uint64_t place) {
+    HostGles *g = ctx;
+    return g->fallback.write(g->fallback.ctx, resource, level, layer, bytes, size, place);
+}
+
+static int gpu_context_failed(void *ctx, uint32_t context) {
+    HostGles *g = ctx;
+    const GlesContext *c = find_context(g, context);
+    return !c || (!c->is_gles && g->fallback.context_failed(g->fallback.ctx, context));
+}
+
 HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback) {
     if (!api) return NULL;
     HostGles *g = calloc(1, sizeof(*g));
@@ -948,6 +974,10 @@ HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback) {
         .submit = gpu_submit,
         .retired = gpu_retired,
     };
+    if (fallback && fallback->read) {
+        g->gpu.image_size = gpu_image_size, g->gpu.read = gpu_read, g->gpu.write = gpu_write;
+        g->gpu.context_failed = gpu_context_failed;
+    }
     return g;
 }
 

@@ -251,6 +251,25 @@ static int transfer(void *ctx, uint32_t context, uint32_t resource, int to_host,
     return inner->transfer(inner->ctx, context, resource, to_host, level, box, offset, stride, layer_stride);
 }
 
+static int64_t image_size(void *ctx, uint32_t resource, uint32_t level) {
+    const HostGpu *inner = inner_of(ctx);
+    return inner->image_size(inner->ctx, resource, level);
+}
+static int read_image(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, void *out, uint64_t size,
+                      uint64_t *place) {
+    const HostGpu *inner = inner_of(ctx);
+    return inner->read(inner->ctx, resource, level, layer, out, size, place);
+}
+static int write_image(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, const void *bytes, uint64_t size,
+                       uint64_t place) {
+    const HostGpu *inner = inner_of(ctx);
+    return inner->write(inner->ctx, resource, level, layer, bytes, size, place);
+}
+static int context_failed(void *ctx, uint32_t context) {
+    const HostGpu *inner = inner_of(ctx);
+    return inner->context_failed(inner->ctx, context);
+}
+
 // ---- The table ------------------------------------------------------------------------------------
 
 HostGpuHome *host_gpu_home_new(const HostGpu *inner, const HostGpuHomeThread *thread) {
@@ -265,6 +284,10 @@ HostGpuHome *host_gpu_home_new(const HostGpu *inner, const HostGpuHomeThread *th
         .after = after, .context_attach = context_attach, .context_detach = context_detach, .transfer = transfer,
         .submit = submit, .retired = retired,
     };
+    if (inner->read) {
+        home->gpu.image_size = image_size, home->gpu.read = read_image, home->gpu.write = write_image;
+        home->gpu.context_failed = context_failed;
+    }
     kernel_mutex_init(&home->lock);
     return home;
 }

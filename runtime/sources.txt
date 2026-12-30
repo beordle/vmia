@@ -329,6 +329,14 @@ core/util/debug_options.c
 # test builds with [virglrenderer] and links to a GL of its own.
 core/gpu/virgl_ledger.c
 host/virgl/host_gpu_virgl.c
+host/virgl/virgl_contents.c
+
+[virgl-web-test]
+# tests/gpu/web.sh: the renderer's resources on a browser's WebGL2, built with [virglrenderer] and
+# [virglrenderer-wasi].
+host/virgl/host_gpu_virgl.c
+host/virgl/virgl_contents.c
+host/wasm/gl.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
@@ -959,6 +967,7 @@ cli/environment.c
 include third_party/virglrenderer/src
 include third_party/virglrenderer/vmia
 host/virgl/host_gpu_virgl.c
+host/virgl/virgl_contents.c
 host/gles/host_gles.c
 host/wasm/gl.c
 host/vulkan/host_vk.c

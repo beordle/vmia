@@ -474,6 +474,29 @@ static uint64_t vk_retired(void *ctx) {
     return r;
 }
 
+// The images of the fallback's resources. What Vulkan's commands name is their backing alone.
+
+static int64_t vk_image_size(void *ctx, uint32_t resource, uint32_t level) {
+    HostVk *vk = ctx;
+    return vk->fallback.image_size(vk->fallback.ctx, resource, level);
+}
+
+static int vk_read(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, void *out, uint64_t size, uint64_t *place) {
+    HostVk *vk = ctx;
+    return vk->fallback.read(vk->fallback.ctx, resource, level, layer, out, size, place);
+}
+
+static int vk_write(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, const void *bytes, uint64_t size,
+                    uint64_t place) {
+    HostVk *vk = ctx;
+    return vk->fallback.write(vk->fallback.ctx, resource, level, layer, bytes, size, place);
+}
+
+static int vk_context_failed(void *ctx, uint32_t context) {
+    HostVk *vk = ctx;
+    return !find_context(vk, context) && vk->fallback.context_failed(vk->fallback.ctx, context);
+}
+
 HostVk *host_vk_new(const HostVkApi *api, const HostGpu *fallback) {
     if (!api) return NULL;
     HostVk *vk = calloc(1, sizeof(*vk));
@@ -498,6 +521,10 @@ HostVk *host_vk_new(const HostVkApi *api, const HostGpu *fallback) {
         .submit = vk_submit,
         .retired = vk_retired,
     };
+    if (fallback && fallback->read) {
+        vk->gpu.image_size = vk_image_size, vk->gpu.read = vk_read, vk->gpu.write = vk_write;
+        vk->gpu.context_failed = vk_context_failed;
+    }
     return vk;
 }
 

@@ -29,6 +29,13 @@ typedef struct {
     // they hold when it is given, and finds what GL wrote there. NULL `bytes`: no more. NULL when the
     // host cannot, and the guest's driver is told so.
     void (*buffer_memory)(void *ctx, uint32_t buffer, void *bytes, uint64_t size);
+    // Layer `layer` (a cube's face, a 3D texture's slice) of level `level` of `texture` (GL's name): the
+    // `size` bytes glTexSubImage* or glCompressedTexSubImage* takes for it, rows packed. No context's state
+    // changes. Returns 0 or a negative errno, never bytes it is not sure of. NULL: textures are not read here.
+    int (*read_texture)(void *ctx, uint32_t texture, uint32_t level, uint32_t layer, void *out, uint64_t size);
+    // Fills such a layer of a GL_DEPTH32F_STENCIL8 texture, for a GLES that takes no bytes of it: a float and
+    // 32 bits with the stencil in the low 8, for each texel. NULL: glTexSubImage* does.
+    int (*write_depth)(void *ctx, uint32_t texture, uint32_t level, uint32_t layer, const void *bytes, uint64_t size);
 } HostGlContexts;
 
 // Starts virglrenderer on `gl`, which must stay valid until host_gpu_virgl_stop. Returns the GPU,

@@ -58,6 +58,8 @@ process.stdout.write(["chromium", "firefox", "webkit"].filter(name => existsSync
     "$playwright/index.mjs" 2>/dev/null || :)
 [ -n "$browsers" ] || skip "no browser for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
 
+zig=${ZIG:-zig}
+
 # The wisp.me homepage (website/; refactor/51-release.md, section 4.3), which needs no root file
 # system: built by website/build.py, served through its Worker, in Chromium.
 case ",$browsers," in
@@ -71,9 +73,13 @@ case ",$browsers," in
             # Buffers whose bytes are in the module's memory (runtime/embed/web/gl_buffers.mjs) paint what
             # buffers filled by hand do.
             SEED=$seed "$node" "$repo/tests/web/gl_buffers.mjs" "$playwright" || exit 1
+            # What a snapshot reads of a texture (runtime/embed/web/gl_contents.mjs) is what was uploaded.
+            SEED=$seed "$node" "$repo/tests/web/gl_contents.mjs" "$playwright" || exit 1
         done
+        # The same of virglrenderer's resources, through the C that a snapshot calls (runtime/host/virgl/virgl_contents.h).
+        ZIG=$zig NODE=$node sh "$repo/tests/gpu/web.sh" "$out/gpu" "$playwright" || exit 1
         ;;
-    *) printf '%s\n' 'web: home, gl_state, gl_buffers: skipped: chromium not installed' ;;
+    *) printf '%s\n' 'web: home, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
 esac
 
 root=${VMIA_TEST_ROOTFS:-}
@@ -89,7 +95,6 @@ root=${VMIA_TEST_ROOTFS:-}
 # What the deploy's sync sends, deletes, and keeps for the shared sessions (sync_r2.py).
 python3 "$repo/tests/web/sync_r2_unit.py" || exit 1
 
-zig=${ZIG:-zig}
 rm -rf "$out/root"
 cp -a "$root" "$out/root"
 mkdir -p "$out/root/usr/local/bin"

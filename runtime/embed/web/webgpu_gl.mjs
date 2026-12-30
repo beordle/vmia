@@ -2479,6 +2479,9 @@ export class WebGPUGl {
           this.#wake?.();
         });
       },
+      // virglrenderer's textures: it is not started here (vmia_context_create).
+      vmia_texture_read: () => -95,
+      vmia_texture_write_depth: () => -95, // -EOPNOTSUPP
       vmia_gpu_snapshot_supported: () => 1,
       vmia_gpu_snapshot_save_size: () => (this.#pendingSnapshot ? this.#pendingSnapshot.byteLength : 0),
       vmia_gpu_snapshot_save_copy: (dstPtr, cap) => {

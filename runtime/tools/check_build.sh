@@ -495,6 +495,8 @@ runtime/display/gui_win32.*         CS
 runtime/display/display_win32.*     CS
 runtime/display/display_wasm.*      BHV
 runtime/display/*                   BJ
+tests/gpu/web.*                     H
+tests/gpu/test_contents.c           H
 tests/gpu/*                         E
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX

@@ -45,6 +45,8 @@ GL_IMPORT(glDrawElementsInstanced) void gl_draw_elements_instanced(GLenum mode, 
 GL_IMPORT(vmia_string) int gl_string(GLenum name, int index, char *out, int capacity);
 // WebGL2's getBufferSubData, which GLES has not: `size` bytes of the buffer bound to `target`
 // from `offset`.
+GL_IMPORT(vmia_texture_read) int gl_texture_read(GLuint texture, uint32_t level, uint32_t layer, void *out, uint32_t size);
+GL_IMPORT(vmia_texture_write_depth) int gl_texture_write_depth(GLuint texture, uint32_t level, uint32_t layer, const void *bytes, uint32_t size);
 GL_IMPORT(vmia_buffer_memory) void gl_buffer_memory(GLuint buffer, void *bytes, uint32_t size);
 GL_IMPORT(glGetBufferSubData) void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
 
@@ -73,6 +75,16 @@ static void buffer_memory(void *ctx, uint32_t buffer, void *bytes, uint64_t size
     gl_buffer_memory(buffer, bytes, (uint32_t)size);
 }
 
+static int read_texture(void *ctx, uint32_t texture, uint32_t level, uint32_t layer, void *out, uint64_t size) {
+    (void)ctx;
+    return gl_texture_read(texture, level, layer, out, (uint32_t)size);
+}
+
+static int write_depth(void *ctx, uint32_t texture, uint32_t level, uint32_t layer, const void *bytes, uint64_t size) {
+    (void)ctx;
+    return gl_texture_write_depth(texture, level, layer, bytes, (uint32_t)size);
+}
+
 const HostGlContexts *wasm_gl_contexts(void) {
     static const HostGlContexts contexts = {
         .create = context_create,
@@ -80,6 +92,8 @@ const HostGlContexts *wasm_gl_contexts(void) {
         .make_current = make_current,
         .show_texture = show_texture,
         .buffer_memory = buffer_memory,
+        .read_texture = read_texture,
+        .write_depth = write_depth,
     };
     return &contexts;
 }

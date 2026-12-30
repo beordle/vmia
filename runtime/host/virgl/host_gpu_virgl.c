@@ -2,6 +2,7 @@
 // virglrenderer's API, as a virtual machine monitor makes it for virtio-gpu's 3D commands.
 
 #include "host/virgl/host_gpu_virgl.h"
+#include "host/virgl/virgl_contents.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/uio.h>
 
+#include "core/linux_errno.h"
 #include "virglrenderer.h"
 #include "virgl_hw.h" // struct virgl_box, VIRGL_BIND_*
 
@@ -30,10 +32,10 @@ static struct {
     int started;
 } state;
 
-// virglrenderer returns a positive errno, or -1, where core wants a negative one.
+// virglrenderer returns a positive errno of this host's C library, whose numbers need not be Linux's, or -1.
 static int linux_error(int result) {
-    if (result > 0) return -result;
-    return result < 0 ? -EINVAL : 0;
+    if (!result) return 0;
+    return result == ENOMEM ? -LINUX_ENOMEM : -LINUX_EINVAL;
 }
 
 // ---- virglrenderer's callbacks ------------------------------------------------------------------
@@ -80,7 +82,7 @@ static struct virgl_renderer_callbacks callbacks = {
 
 static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
     (void)ctx;
-    if (index >= sizeof(capsets) / sizeof(capsets[0])) return -EINVAL;
+    if (index >= sizeof(capsets) / sizeof(capsets[0])) return -LINUX_EINVAL;
     *id = capsets[index];
     virgl_renderer_get_cap_set(*id, version, size);
     return 0;
@@ -90,9 +92,9 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
     (void)ctx;
     uint32_t highest = 0, whole = 0;
     virgl_renderer_get_cap_set(id, &highest, &whole);
-    if (!whole || version > highest) return -EINVAL;
+    if (!whole || version > highest) return -LINUX_EINVAL;
     unsigned char *caps = calloc(1, whole);
-    if (!caps) return -ENOMEM;
+    if (!caps) return -LINUX_ENOMEM;
     virgl_renderer_fill_caps(id, version, caps);
     // virglrenderer offers these buffers where it knows how the GPU maps its memory; here the bytes
     // are the guest's own (HostGlContexts.buffer_memory).
@@ -118,7 +120,7 @@ static int resource_create(void *ctx, uint32_t resource, const HostGpuResource *
     (void)ctx;
     // virglrenderer keeps the vector, not a copy of it, until the backing is detached.
     struct iovec *vector = malloc(sizeof(*vector));
-    if (!vector) return -ENOMEM;
+    if (!vector) return -LINUX_ENOMEM;
     vector->iov_base = backing;
     vector->iov_len = (size_t)size;
     struct virgl_renderer_resource_create_args args = {
@@ -149,7 +151,7 @@ static int blob_create(void *ctx, uint32_t context, uint32_t resource, const voi
     int error = linux_error(virgl_renderer_submit_cmd((void *)commands, (int)context, (int)(commands_size / 4)));
     if (error) return error;
     Blob *made = calloc(1, sizeof(*made));
-    if (!made) return -ENOMEM;
+    if (!made) return -LINUX_ENOMEM;
     struct virgl_renderer_resource_create_blob_args args = {
         .res_handle = resource, .ctx_id = context, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
         .blob_flags = VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE, .blob_id = blob, .size = size,
@@ -163,7 +165,7 @@ static int blob_create(void *ctx, uint32_t context, uint32_t resource, const voi
     // Only buffers are made with bytes of the guest's (VIRGL_RESOURCE_FLAG_MAP_PERSISTENT), and
     // GL's are of the size asked for: the backing is that, in whole pages.
     error = linux_error(virgl_renderer_resource_get_info((int)resource, &info));
-    if (!error && (!info.tex_id || info.height != 1 || info.width > size)) error = -EINVAL;
+    if (!error && (!info.tex_id || info.height != 1 || info.width > size)) error = -LINUX_EINVAL;
     if (error) {
         virgl_renderer_resource_unref(resource);
         free(made);
@@ -231,6 +233,36 @@ static uint64_t retired(void *ctx) {
     return state.retired;
 }
 
+// ---- What resources hold ------------------------------------------------------------------------
+
+static int64_t image_size(void *ctx, uint32_t resource, uint32_t level) {
+    (void)ctx;
+    for (const Blob *blob = state.blobs; blob; blob = blob->next)
+        if (blob->resource == resource) return 0; // its bytes are the guest's memory
+    return virgl_image_size(state.gl, resource, level);
+}
+
+static int read_image(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, void *out, uint64_t size,
+                      uint64_t *place) {
+    (void)ctx;
+    return virgl_image_read(state.gl, resource, level, layer, out, size, place);
+}
+
+static int write_image(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, const void *bytes, uint64_t size,
+                       uint64_t place) {
+    (void)ctx;
+    return virgl_image_write(state.gl, resource, level, layer, bytes, size, place);
+}
+
+// The renderer refuses every submission of a context after an error of its commands: also an empty one. It
+// does not look when the context is the current one, so another is made that first.
+static int context_failed(void *ctx, uint32_t context) {
+    (void)ctx;
+    uint32_t nothing = 0;
+    virgl_renderer_force_ctx_0();
+    return virgl_renderer_submit_cmd(&nothing, (int)context, 1) != 0;
+}
+
 const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigned why_size) {
     if (state.started) {
         snprintf(why, why_size, "virglrenderer is already started");
@@ -259,6 +291,10 @@ const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigne
         .transfer = transfer,
         .submit = submit,
         .retired = retired,
+        .image_size = image_size,
+        .read = read_image,
+        .write = write_image,
+        .context_failed = context_failed,
     };
     return &state.gpu;
 }

@@ -88,7 +88,7 @@ from host/wasm: host/wasm host/nommu host/common/offline_net.h core abi host/vir
 from host/esp32: host/esp32 host/nommu core abi personality
 from embed/esp32: embed/esp32 worker/esp32_x86_64.h host/esp32/memory.h
 # The GPU on virglrenderer (refactor/41-gpu.md), for every host whose GPU is a GLES.
-from host/virgl: host/virgl core/host_gpu.h third_party/virglrenderer/src
+from host/virgl: host/virgl core/host_gpu.h core/linux_errno.h third_party/virglrenderer/src
 # Host-independent GLES 3.0 command-stream decoder (refactor/42-gles.md).
 from host/gles: host/gles core/host_gpu.h core/linux_errno.h
 # Host-independent Vulkan command-stream decoder (HOST_GPU_CAPSET_VULKAN).

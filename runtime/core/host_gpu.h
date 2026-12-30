@@ -25,6 +25,31 @@ typedef struct {
 // draws with. Its target tells nothing: Gallium's target 0 is a buffer, whose format is one.
 static inline int host_gpu_resource_is_blob(const HostGpuResource *info) { return !info->format; }
 
+// Gallium's targets (enum pipe_texture_target).
+enum {
+    HOST_GPU_TARGET_BUFFER = 0,
+    HOST_GPU_TARGET_1D = 1,
+    HOST_GPU_TARGET_2D = 2,
+    HOST_GPU_TARGET_3D = 3,
+    HOST_GPU_TARGET_CUBE = 4,
+    HOST_GPU_TARGET_RECT = 5,
+    HOST_GPU_TARGET_1D_ARRAY = 6,
+    HOST_GPU_TARGET_2D_ARRAY = 7,
+    HOST_GPU_TARGET_CUBE_ARRAY = 8,
+};
+
+// The images of `level` (HostGpu.read).
+static inline uint32_t host_gpu_resource_layers(const HostGpuResource *info, uint32_t level) {
+    switch (info->target) {
+    case HOST_GPU_TARGET_3D: return info->depth >> level ? info->depth >> level : 1;
+    case HOST_GPU_TARGET_CUBE: return 6;
+    case HOST_GPU_TARGET_1D_ARRAY:
+    case HOST_GPU_TARGET_2D_ARRAY:
+    case HOST_GPU_TARGET_CUBE_ARRAY: return info->array_size;
+    default: return 1;
+    }
+}
+
 // The capability sets of virgl, as virtio-gpu numbers them (include/uapi/drm/virtgpu_drm.h).
 enum {
     HOST_GPU_CAPSET_VIRGL = 1,
@@ -81,6 +106,21 @@ typedef struct HostGpu {
     int (*submit)(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence);
     // The highest fence retired, after it looked for what retired since it was last asked.
     uint64_t (*retired)(void *ctx);
+
+    // What a resource holds on the host, for a snapshot (refactor/63-gpu-snapshot.md, section 4), asked when
+    // all that was submitted has retired. It is images: a layer (a cube's face, a 3D texture's slice;
+    // host_gpu_resource_layers) of a level; a buffer is one. NULL, all four: it cannot be had, and
+    // a snapshot of a context that draws is refused.
+    // The bytes of an image of `level`: 0 when the resource holds nothing its backing does not, -EOPNOTSUPP
+    // when it is of a kind that cannot be read.
+    int64_t (*image_size)(void *ctx, uint32_t resource, uint32_t level);
+    // The image's bytes, all `size` of them, as a guest lays them out for a transfer with rows and layers
+    // packed: exact, or an error. `place` is the host's own, kept with the bytes and given back with them.
+    int (*read)(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, void *out, uint64_t size, uint64_t *place);
+    int (*write)(void *ctx, uint32_t resource, uint32_t level, uint32_t layer, const void *bytes, uint64_t size,
+                 uint64_t place);
+    // Whether `context` is past use after an error of its commands.
+    int (*context_failed)(void *ctx, uint32_t context);
 } HostGpu;
 
 #endif
