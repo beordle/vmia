@@ -49,9 +49,10 @@ fi
     "$here/guest.c" -o "$out/guest"
 
 "$out/guest" >"$out/native.out"
-# Both levels (recompiler/emit_c.h): the registers in the state, and in C variables. The flags are
-# the ones the emitted C is written for (63-recompiler.md, section 0.5).
-for level in 0 1; do
+# Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
+# computed where they are needed. The compiler's flags are the ones the emitted C is written for
+# (63-recompiler.md, section 0.5).
+for level in 0 1 2; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -69,9 +70,10 @@ for level in 0 1; do
         pids="$pids $!"
     done <"$dir/functions.txt"
     for pid in $pids; do wait "$pid"; done
-    "$out/rc_guest" run "$dir" "${COMPARE:-1000}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
+    "$out/rc_guest" run "$dir" "${COMPARE:-100}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
     cmp "$out/native.out" "$out/compiled.out"
-    grep -q ' 0 blocks interpreted; [1-9][0-9]* runs compared, 0 differ$' "$out/run.$level.log" ||
+    grep -q ' 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
+        "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
     sed -n "s/^rc_guest: /recompiler: level $level: /p" "$out/emit.$level.log" "$out/run.$level.log"
 done

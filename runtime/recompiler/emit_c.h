@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_RECOMPILER_EMIT_C_H
 #define ELF_RUNTIME_RECOMPILER_EMIT_C_H
 
-// The C of a function (refactor/63-recompiler.md, section 0.3), at one of two levels so far.
+// The C of a function (refactor/63-recompiler.md, section 0.3), at one of three levels so far.
 //
 // RC_LEVEL_STATE is the lowest: every operation of the IR one statement, the guest's registers
 // the bytes of its state. It is the interpreter with the function's code fixed: what each statement
@@ -15,6 +15,10 @@
 // statements and their order are the lowest level's, so the state is the same wherever the
 // function leaves, a failed memory access included; no assumption is made.
 //
+// RC_LEVEL_FLAGS, beyond that, computes the flags a block ends with only where they are read or
+// the state is needed whole (emit_c.c, "The flags"), by the plan arch/ir/ir_flags.h makes of the
+// function's blocks. The state is still the same wherever the function leaves.
+//
 // One file holds any number of functions and ends with their table:
 //
 //   rc_emit_c_begin(&e, out, level);
@@ -26,7 +30,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-typedef enum { RC_LEVEL_STATE, RC_LEVEL_LOCALS } RcLevel;
+typedef enum { RC_LEVEL_STATE, RC_LEVEL_LOCALS, RC_LEVEL_FLAGS } RcLevel;
 
 typedef struct RcEmitC {
     FILE *out;

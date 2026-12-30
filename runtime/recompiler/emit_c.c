@@ -1,5 +1,7 @@
 #include "emit_c.h"
 
+#include "../arch/ir/ir_flags.h"
+
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,7 +57,19 @@ typedef struct Ctx {
     const IrBlock *b;
     Slot *slots; // sorted by offset, then bytes; NULL at RC_LEVEL_STATE
     size_t nslots;
+    // RC_LEVEL_FLAGS ("The flags"): the function's plan or NULL, the block's part of it, the
+    // operation being written (nops: the terminator), and what is written before a leave there.
+    const IrFlagsPlan *plan;
+    const IrFlagsBlock *fb;
+    uint32_t at;
+    struct Prelude *pre;
 } Ctx;
+
+typedef struct Prelude {
+    char *text;
+    const IrBlock *b; // the block and the operation `text` is of; NULL: none
+    uint32_t at;
+} Prelude;
 
 static Slot *slot_find(const Ctx *c, uint32_t offset, uint32_t bytes) {
     for (size_t i = 0; i < c->nslots; ++i)
@@ -142,7 +156,6 @@ static void slots_declare(const Ctx *c) {
     fputs(" } while (0)\n    RC_IN();\n", out);
 }
 
-static const char *out_(const Ctx *c) { return c->slots ? "RC_OUT(); " : ""; }
 
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
@@ -285,10 +298,144 @@ static void define(const Ctx *c, uint32_t k) {
     fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", k);
 }
 
+static void operation(const Ctx *c, uint32_t k);
+
+// ---- The flags ----------------------------------------------------------------------------------
+//
+// At RC_LEVEL_FLAGS a block does not compute the flags it ends with where nothing may read them
+// before they are set again (arch/ir/ir_flags.h, whose plan of the function's blocks this follows):
+// the block hands on which function of which values they are, in the function's variables fl (a
+// recipe; 0: the flag variables hold the flags) and fl0, fl1 (its leaves). They are computed where
+// the guest's state is needed whole: where the function leaves, and before whatever reads the
+// state on its own.
+//
+// Where a block is, the flags are one of three things, known when the C is written:
+//   - as the block was entered with them (the block is entered pending and has not set one yet):
+//     fl says; rc_flags_ENTRY computes a recipe into the state;
+//   - the block's own, deferred: its operations marked IR_FLAGS_ONLY and its PUTs marked
+//     IR_FLAGS_PUT are not written in line, and are written where they are needed (flags_write);
+//   - in the flag variables.
+// A block is entered at the function's switch with fl 0: an indirect jump sets the flags first.
+
+static int flags_deferred(const Ctx *c, uint32_t i) {
+    return c->fb && c->fb->recipe && (c->fb->mark[i] & (IR_FLAGS_PUT | IR_FLAGS_ONLY)) != 0;
+}
+
+static int flags_from_entry(const Ctx *c, uint32_t i) { return c->fb && c->fb->pending_in && i <= c->fb->first_write; }
+
+// Whether the block's recipe gives the flags as they are at operation i: every deferred PUT is
+// behind, and the state holds what the recipe reads there, which is known of the block's end.
+static int flags_whole(const Ctx *c, uint32_t i) {
+    const IrFlagsBlock *fb = c->fb;
+    if (!fb || !fb->recipe || flags_from_entry(c, i)) return 0;
+    if (fb->held && i < c->b->nops) return 0;
+    for (uint32_t k = i; k < c->b->nops; ++k)
+        if (fb->mark[k] & IR_FLAGS_PUT) return 0;
+    return 1;
+}
+
+// The flags the block has set and deferred before operation i, into the flag variables.
+static void flags_write(const Ctx *c, uint32_t i, FILE *out) {
+    const IrFlagsBlock *fb = c->fb;
+    if (!fb || !fb->recipe || flags_from_entry(c, i)) return;
+    uint32_t last = i < c->b->nops ? i : c->b->nops;
+    while (last > 0 && !(fb->mark[last - 1] & IR_FLAGS_PUT)) --last;
+    Ctx in = *c;
+    in.out = out;
+    in.fb = NULL; // written whatever their marks
+    for (uint32_t k = 0; k < last; ++k)
+        if (fb->mark[k] & (IR_FLAGS_ONLY | IR_FLAGS_PUT)) operation(&in, k);
+}
+
+// What a leave at the operation being written starts with, inside its braces: the state whole.
+static const char *out_(const Ctx *c) {
+    if (!c->slots) return "";
+    if (!c->plan) return "RC_OUT(); ";
+    Prelude *p = c->pre;
+    if (p->b == c->b && p->at == c->at) return p->text;
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    if (!out) return "#error out of memory\n";
+    if (flags_from_entry(c, c->at)) {
+        fprintf(out, "RC_OUT(); if (fl) rc_flags_%" PRIx64 "(st, fl, fl0, fl1); ", c->f->entry);
+    } else {
+        fputs("\n", out);
+        flags_write(c, c->at, out);
+        fputs("    RC_OUT(); ", out);
+    }
+    if (fclose(out)) return "#error out of memory\n";
+    free(p->text);
+    p->text = text;
+    p->b = c->b;
+    p->at = c->at;
+    return text;
+}
+
+// Before an operation that reads or writes the state on its own, and after it.
+static void barrier_before(const Ctx *c) {
+    if (c->slots) fprintf(c->out, "    { %s%s}\n", out_(c), c->plan && flags_from_entry(c, c->at) ? "fl = 0; " : "");
+}
+
+static void barrier_after(const Ctx *c) {
+    if (c->slots) fputs("    RC_IN();\n", c->out);
+}
+
+// The function that computes a recipe's flags into the state (where the registers are by then).
+static void flags_function(const Ctx *c) {
+    FILE *out = c->out;
+    const IrFlagsPlan *plan = c->plan;
+    fprintf(out, "static inline void rc_flags_%" PRIx64 "(unsigned char *st, unsigned fl, uint64_t fl0, uint64_t fl1) {\n"
+                 "    (void)st, (void)fl0, (void)fl1;\n    switch (fl) {\n", c->f->entry);
+    for (uint32_t r = 0; r < plan->recipes; ++r) {
+        Ctx in = *c;
+        in.b = c->f->blocks[plan->recipe_block[r]];
+        in.slots = NULL; // the state itself
+        in.nslots = 0;
+        in.plan = NULL;
+        in.fb = NULL;
+        const IrFlagsBlock *at = &plan->blocks[plan->recipe_block[r]];
+        fprintf(out, "    case %" PRIu32 ": {\n", r + 1);
+        for (uint32_t k = 0; k < at->leaves; ++k)
+            fprintf(out, "    const uint64_t v%" PRIu32 " = fl%" PRIu32 " & ir_mask(%s);\n", at->leaf[k], k,
+                    type_id(ir_value_type(in.b, at->leaf[k])));
+        for (uint32_t k = 0; k < at->held; ++k)
+            fprintf(out, "    const uint64_t v%" PRIu32 " = rc_load(st + %" PRIu32 ", %u);\n", at->held_value[k], at->held_at[k],
+                    ir_type_bytes(ir_value_type(in.b, at->held_value[k])));
+        for (uint32_t i = 0; i < in.b->nops; ++i)
+            if (at->mark[i] & (IR_FLAGS_RECIPE | IR_FLAGS_PUT)) operation(&in, i);
+        fputs("    return;\n    }\n", out);
+    }
+    fputs("    default: return;\n    }\n}\n\n", out);
+}
+
+// The block goes on at operation i to the function's block at pc: the flags as that block takes them.
+static void flags_edge(const Ctx *c, uint32_t i, uint64_t pc) {
+    if (!c->plan) return;
+    size_t to = 0;
+    while (c->f->blocks[to]->pc != pc) to++;
+    int pending = c->plan->blocks[to].pending_in;
+    if (flags_from_entry(c, i)) return; // what entering pending means: the next block is entered so too
+    if (pending && flags_whole(c, i)) {
+        fprintf(c->out, "fl = %" PRIu32 "; ", c->fb->recipe);
+        for (uint32_t k = 0; k < c->fb->leaves && k < 2; ++k) {
+            fprintf(c->out, "fl%" PRIu32 " = ", k);
+            lo(c, c->fb->leaf[k]);
+            fputs("; ", c->out);
+        }
+        return;
+    }
+    fputs("\n", c->out);
+    flags_write(c, i, c->out);
+    fputs(pending ? "    fl = 0; " : "    ", c->out);
+}
+
 // The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
 static void go(const Ctx *c, uint64_t pc, unsigned hint) {
     if (rc_func_block(c->f, pc)) {
-        fprintf(c->out, "goto L_%" PRIx64 ";", pc);
+        fputs("{ ", c->out);
+        flags_edge(c, c->at, pc);
+        fprintf(c->out, "goto L_%" PRIx64 "; }", pc);
         return;
     }
     fprintf(c->out, "{ %s", out_(c));
@@ -296,8 +443,10 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
     fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }", pc);
 }
 
-// p = the host bytes of the access of operation k, or the function leaves with its fault.
-static void access(const Ctx *c, uint32_t k, unsigned bytes, int write) {
+// p = the host bytes of the access of operation k, or the function leaves with its fault: of the
+// alignment, a write's when `write`; of the window, when `write_outside` (a read-modify-write reads
+// first, and a fault of the read is a read's, as the interpreter has them).
+static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int write_outside) {
     const IrOp *op = &c->b->ops[k];
     uint64_t pc = c->b->insn_pc[op->insn];
     int stack = (op->aux & IR_MEM_STACK) != 0;
@@ -313,7 +462,7 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write) {
         fputs("); return; }\n", c->out);
     }
     fprintf(c->out, "    if (!p%" PRIu32 ") { %src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
-            out_(c), write, stack, pc);
+            out_(c), write_outside, stack, pc);
     lo(c, op->a);
     fputs("); return; }\n", c->out);
 }
@@ -358,7 +507,7 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_CALL: case IR_CALL_IF: {
         uint32_t id = helper_index(c->f->guest, (const IrHelper *)(uintptr_t)op->imm);
         IrType rty = ty == IR_VOID ? IR_I64 : ty;
-        if (c->slots) fputs("    RC_OUT();\n", out);
+        barrier_before(c);
         if (ty != IR_VOID) define(c, k);
         else fputs("    (void)", out);
         if (ty == IR_V128) fputs("(IrV128){", out);
@@ -381,7 +530,7 @@ static void operation(const Ctx *c, uint32_t k) {
         }
         fprintf(out, ") & ir_mask(%s)", type_id(rty));
         fputs(ty == IR_V128 ? ", 0};\n" : ";\n", out);
-        if (c->slots) fputs("    RC_IN();\n", out);
+        barrier_after(c);
         return;
     }
     case IR_EXIT_IF: {
@@ -398,13 +547,13 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     }
     case IR_LOAD:
-        access(c, k, ir_type_bytes(ty), 0);
+        access(c, k, ir_type_bytes(ty), 0, 0);
         define(c, k);
         if (ty == IR_V128) fprintf(out, "rc_load_v128(p%" PRIu32 ");\n", k);
         else fprintf(out, "rc_load(p%" PRIu32 ", %u);\n", k, ir_type_bytes(ty));
         return;
     case IR_STORE:
-        access(c, k, ir_type_bytes(sty), 1);
+        access(c, k, ir_type_bytes(sty), 1, 1);
         if (sty == IR_V128) {
             fprintf(out, "    rc_store_v128(p%" PRIu32 ", ", k);
             vec(c, op->b);
@@ -416,14 +565,14 @@ static void operation(const Ctx *c, uint32_t k) {
         }
         return;
     case IR_ATOMIC_RMW:
-        access(c, k, ir_type_bytes(ty), 1);
+        access(c, k, ir_type_bytes(ty), 1, 0);
         define(c, k);
         fprintf(out, "rc_atomic_rmw(p%" PRIu32 ", (IrRmw)%" PRIu64 ", ", k, op->imm);
         lo(c, op->b);
         fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
         return;
     case IR_CMPXCHG:
-        access(c, k, ir_type_bytes(ty), 1);
+        access(c, k, ir_type_bytes(ty), 1, 0);
         define(c, k);
         fprintf(out, "rc_cmpxchg(p%" PRIu32 ", ", k);
         lo(c, op->b);
@@ -432,14 +581,14 @@ static void operation(const Ctx *c, uint32_t k) {
         fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
         return;
     case IR_LOAD_STATE:
-        if (c->slots) fputs("    RC_OUT();\n", out);
-        access(c, k, ir_state_span_bytes(op->imm), 0);
+        barrier_before(c);
+        access(c, k, ir_state_span_bytes(op->imm), 0, 0);
         fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), k,
                 ir_state_span_bytes(op->imm));
-        if (c->slots) fputs("    RC_IN();\n", out);
+        barrier_after(c);
         return;
     case IR_STORE_STATE:
-        if (c->slots) fputs("    RC_OUT();\n", out);
+        barrier_before(c);
         if (op->b != IR_NONE) {
             fputs("    if (", out);
             lo(c, op->b);
@@ -447,7 +596,7 @@ static void operation(const Ctx *c, uint32_t k) {
         } else {
             fputs("    {\n", out);
         }
-        access(c, k, ir_state_span_bytes(op->imm), 1);
+        access(c, k, ir_state_span_bytes(op->imm), 1, 1);
         fprintf(out, "    memcpy(p%" PRIu32 ", st + %" PRIu32 ", %" PRIu32 ");\n    }\n", k, ir_state_span_offset(op->imm),
                 ir_state_span_bytes(op->imm));
         return;
@@ -482,6 +631,14 @@ static void terminator(const Ctx *c) {
         go(c, t->pc_false, 0);
         break;
     case IR_TERM_JUMP_IND:
+        // Any block may be next: the flags go into their variables first.
+        if (c->plan && flags_from_entry(c, c->at)) {
+            fprintf(out, "if (fl) { RC_OUT(); rc_flags_%" PRIx64 "(st, fl, fl0, fl1); fl = 0; RC_IN(); }\n    ", c->f->entry);
+        } else if (c->plan) {
+            fputs("{\n", out);
+            flags_write(c, c->at, out);
+            fputs("    fl = 0; }\n    ", out);
+        }
         fputs("pc = ", out);
         lo(c, t->target);
         fprintf(out, "; hint = %u; goto dispatch;", (unsigned)t->hint);
@@ -505,7 +662,9 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
     e->out = out;
     e->level = level;
     fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): %s.\n",
-            level == RC_LEVEL_LOCALS ? "registers in variables" : "registers in the state");
+            level == RC_LEVEL_FLAGS    ? "registers in variables, flags where they are needed"
+            : level == RC_LEVEL_LOCALS ? "registers in variables"
+                                       : "registers in the state");
     fputs(
           "#include \"recompiler/emitted.h\"\n\n"
           "static inline int rc_v128_eq(IrV128 a, IrV128 b) { return a.lo == b.lo && a.hi == b.hi; }\n"
@@ -536,26 +695,41 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
         e->cap = cap;
     }
     FILE *out = e->out;
-    Ctx c = {.out = out, .f = f};
-    if (e->level == RC_LEVEL_LOCALS && slots_build(&c)) {
+    Prelude pre = {NULL, NULL, 0};
+    IrFlagsPlan plan;
+    Ctx c = {.out = out, .f = f, .pre = &pre};
+    if (e->level >= RC_LEVEL_LOCALS && slots_build(&c)) {
         free(c.slots);
         e->failed = 1;
         snprintf(why, why_size, "out of memory");
         return -1;
     }
+    // The plan wants the blocks in the order of their addresses, which is the function's. Without
+    // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
+    uint32_t *order = e->level >= RC_LEVEL_FLAGS && f->guest->flags_size ? malloc(f->nblocks * sizeof *order) : NULL;
+    for (size_t i = 0; order && i < f->nblocks; ++i) order[i] = (uint32_t)i;
+    if (order && !ir_flags_plan(&plan, (const IrBlock *const *)f->blocks, order, f->nblocks)) {
+        if (plan.any_pending) c.plan = &plan;
+        else ir_flags_plan_destroy(&plan);
+    }
+    free(order);
+    if (c.plan) flags_function(&c);
     fprintf(out, "static const uint64_t rc_blocks_%" PRIx64 "[] = {", f->entry);
     for (size_t i = 0; i < f->nblocks; ++i) fprintf(out, "%sUINT64_C(0x%" PRIx64 ")", i ? ", " : "", f->blocks[i]->pc);
     fprintf(out, "};\n\nstatic void rc_fn_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", f->entry);
     // An indirect jump goes through the switch: to a block of the function, or out with its hint.
     fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
           "    memset(&env->exit, 0, sizeof env->exit);\n", out);
+    if (c.plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     if (c.slots) slots_declare(&c);
     fputs("dispatch:\n    switch (pc) {\n", out);
     for (size_t i = 0; i < f->nblocks; ++i)
         fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
-    fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n", out_(&c));
+    fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n",
+            c.slots ? "RC_OUT(); " : "");
     for (size_t i = 0; i < f->nblocks; ++i) {
         c.b = f->blocks[i];
+        c.fb = c.plan ? &c.plan->blocks[i] : NULL;
         fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
         uint32_t insn = UINT32_MAX;
         for (uint32_t k = 0; k < c.b->nops; ++k) {
@@ -563,12 +737,16 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
                 insn = c.b->ops[k].insn;
                 fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
             }
-            operation(&c, k);
+            c.at = k;
+            if (!flags_deferred(&c, k)) operation(&c, k);
         }
+        c.at = c.b->nops;
         terminator(&c);
         fputs("}\n", out);
     }
     fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
+    if (c.plan) ir_flags_plan_destroy(&plan);
+    free(pre.text);
     free(c.slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;
