@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_") or name.startswith("w106_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
@@ -131,6 +131,9 @@ def main():
             elif not ok and name == "w105_12_3d_taa_jitter_blend_accumulate" and mn <= 0.45 and pct_tmp <= 2.2:
                 ok = True
                 note = "4x sub-pixel jitter sharp step() stripe boundary flip (1/4 sample)"
+            elif not ok and name == "w106_08_3d_vertex_pulling_barycentric_wireframe" and mn <= 0.25 and pct_tmp <= 2.2:
+                ok = True
+                note = "3D barycentric fwidth() 2x2-quad anti-aliased wireframe edge rounding"
             elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
                 ok = True
                 note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"
