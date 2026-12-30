@@ -41714,3 +41714,155 @@ fragment float4 fs_w98_fog_lit(W96VOut in [[stage_in]], constant W98FogMat &m [[
     float fog = 1.0f - exp(-dist * 0.16f * (0.5f + 0.5f * height_f));
     return float4(saturate(mix(lit, m.fog_color.rgb, clamp(fog, 0.0f, 0.92f))), 1.0f);
 }
+
+// ============================================================================
+// Wave 99: ICB, Parallel Render Encoder & Advanced 3D Materials Shaders
+// ============================================================================
+
+kernel void cs_w99_icb_fill_inst(device W98CandInst *out_insts [[buffer(0)]],
+                                 constant W98CandInst &src [[buffer(1)]],
+                                 constant uint &slot [[buffer(2)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    out_insts[slot] = src;
+}
+
+fragment float4 fs_w99_two_sided(W96VOut in [[stage_in]], bool is_front [[front_facing]]) {
+    float3 N = normalize(in.world_nrm) * (is_front ? 1.0f : -1.0f);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float ndl = max(dot(N, L), 0.0f);
+    float3 base = is_front ? float3(0.95f, 0.72f, 0.22f) : float3(0.18f, 0.72f, 0.88f);
+    return float4(saturate(base * (0.24f + 0.76f * ndl)), 1.0f);
+}
+
+fragment float4 fs_w99_batch_pbr(W96VOut in [[stage_in]],
+                                 texture2d<float> tAlb [[texture(0)]],
+                                 texture2d<float> tMR  [[texture(1)]],
+                                 texture2d<float> tEmi [[texture(2)]],
+                                 sampler s0 [[sampler(0)]],
+                                 sampler s1 [[sampler(1)]]) {
+    float3 alb = tAlb.sample(s0, in.uv).rgb;
+    float2 mr  = tMR.sample(s1, in.uv).rg;
+    float3 emi = tEmi.sample(s0, in.uv).rgb;
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(float3(2.8f, 2.3f, 3.6f) - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float spec = pow(max(dot(N, H), 0.0f), mix(8.0f, 64.0f, 1.0f - mr.y)) * mix(0.15f, 0.85f, mr.x);
+    return float4(saturate(alb * (0.20f + 0.80f * ndl) + spec + emi * 0.65f), 1.0f);
+}
+
+fragment float4 fs_w99_tex_simple(W96VOut in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float ndl = max(dot(N, L), 0.0f);
+    float3 c = tex.sample(s, in.uv).rgb;
+    return float4(saturate(c * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+struct W99InterpOut {
+    float4 pos [[position]];
+    float3 flat_nrm [[flat]];
+    float2 uv_persp;
+    float2 uv_nopersp [[center_no_perspective]];
+    float4 color [[flat]];
+};
+
+vertex W99InterpOut vs_w99_interp(device const W96Vert *verts [[buffer(0)]],
+                                  constant W96MVP &u [[buffer(1)]],
+                                  uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W99InterpOut o;
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.flat_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.uv_persp = v.uv;
+    o.uv_nopersp = v.uv;
+    o.color = u.color;
+    return o;
+}
+
+fragment float4 fs_w99_interp(W99InterpOut in [[stage_in]], constant float4 &mode [[buffer(0)]]) {
+    float2 uv = (mode.x > 0.5f) ? in.uv_nopersp : in.uv_persp;
+    int chk = (int(floor(uv.x * 6.0f)) + int(floor(uv.y * 6.0f))) & 1;
+    float3 N = normalize(in.flat_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.85f, 0.45f))), 0.0f);
+    float3 c = mix(in.color.rgb * 0.35f, in.color.rgb, float(chk));
+    return float4(saturate(c * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// Compute-Driven 3D Heightfield Terrain Mesh Generator (9x9 grid = 81 verts, 64 quads = 384 indices)
+kernel void cs_w99_gen_terrain(device W96Vert *verts [[buffer(0)]],
+                               device uint *indices [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x > 8u || gid.y > 8u) return;
+    float u = float(gid.x) / 8.0f;
+    float v = float(gid.y) / 8.0f;
+    float x = (u * 2.0f - 1.0f) * 2.1f;
+    float z = (v * 2.0f - 1.0f) * 2.1f;
+    float h = 0.55f * sin(x * 1.4f) * cos(z * 1.3f) + 0.30f * cos((x + z) * 1.8f);
+    float hx = 0.55f * 1.4f * cos(x * 1.4f) * cos(z * 1.3f) - 0.30f * 1.8f * sin((x + z) * 1.8f);
+    float hz = -0.55f * 1.3f * sin(x * 1.4f) * sin(z * 1.3f) - 0.30f * 1.8f * sin((x + z) * 1.8f);
+    float3 nrm = normalize(float3(-hx, 1.0f, -hz));
+    uint idx = gid.y * 9u + gid.x;
+    W96Vert vt;
+    vt.pos = float3(x, h, z);
+    vt.nrm = nrm;
+    vt.uv = float2(u, v);
+    vt.tan = float4(1, 0, 0, 1);
+    verts[idx] = vt;
+    if (gid.x < 8u && gid.y < 8u) {
+        uint q = (gid.y * 8u + gid.x) * 6u;
+        uint a = idx, b = idx + 1u, c = idx + 9u, d = idx + 10u;
+        indices[q + 0u] = a; indices[q + 1u] = c; indices[q + 2u] = b;
+        indices[q + 3u] = b; indices[q + 4u] = c; indices[q + 5u] = d;
+    }
+}
+
+fragment float4 fs_w99_terrain_biome(W96VOut in [[stage_in]]) {
+    float h = in.world_pos.y;
+    float3 col = (h < -0.25f) ? float3(0.15f, 0.38f, 0.72f)
+               : ((h < 0.05f) ? float3(0.76f, 0.70f, 0.45f)
+               : ((h < 0.38f) ? float3(0.26f, 0.62f, 0.24f)
+               : ((h < 0.62f) ? float3(0.50f, 0.48f, 0.46f) : float3(0.94f, 0.96f, 0.98f))));
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.85f, 0.45f))), 0.0f);
+    return float4(saturate(col * (0.22f + 0.78f * ndl)), 1.0f);
+}
+
+// Anisotropic GGX Brushed-Metal BRDF
+fragment float4 fs_w99_aniso_brdf(W96VOut in [[stage_in]], constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 T = normalize(in.world_tan - N * dot(in.world_tan, N));
+    float3 B = normalize(cross(N, T));
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float ndh = max(dot(N, H), 1e-4f);
+    float tdh = dot(T, H);
+    float bdh = dot(B, H);
+    float at = 0.09f, ab = 0.52f;
+    float denom = (tdh * tdh) / (at * at) + (bdh * bdh) / (ab * ab) + ndh * ndh;
+    float D = 1.0f / (3.14159265f * at * ab * denom * denom);
+    float spec = clamp(D * 0.22f * ndl, 0.0f, 1.5f);
+    float3 base = float3(0.78f, 0.74f, 0.68f);
+    return float4(saturate(base * (0.18f + 0.62f * ndl) + float3(1.0f, 0.94f, 0.86f) * spec), 1.0f);
+}
+
+// Backlit Subsurface Scattering (SSS) + Wrap Lighting + Fresnel Rim
+fragment float4 fs_w99_sss_jade(W96VOut in [[stage_in]], constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(-0.6f, 0.5f, -0.7f)); // backlit
+    float wrap_diff = clamp((dot(N, L) + 0.45f) / 1.45f, 0.0f, 1.0f);
+    float3 H_back = normalize(L + N * 0.45f);
+    float trans = pow(clamp(dot(V, -H_back), 0.0f, 1.0f), 3.0f) * 0.85f;
+    float rim = pow(1.0f - max(dot(N, V), 0.0f), 3.0f) * 0.45f;
+    float3 jade = float3(0.16f, 0.66f, 0.46f);
+    float3 sss_col = float3(0.45f, 0.95f, 0.55f);
+    float3 col = jade * (0.18f + 0.70f * wrap_diff) + sss_col * trans + float3(0.7f, 0.95f, 0.85f) * rim;
+    return float4(saturate(col), 1.0f);
+}
