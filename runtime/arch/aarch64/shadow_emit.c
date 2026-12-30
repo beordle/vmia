@@ -239,10 +239,12 @@ typedef struct {
 } VregWrap;
 
 static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
+    enum { VREG_MASK = (1u << 18) | (1u << 26) | (1u << 27) | (1u << 28) };
     wrap->count = 0;
     wrap->used_mask = 0;
     for (unsigned i = 0; i < plan->count; ++i)
         wrap->used_mask |= 1u << plan->fields[i].reg;
+    if (!(wrap->used_mask & VREG_MASK)) return 0;
     for (unsigned i = 0; i < plan->count; ++i) {
         int slot = vreg_slot(plan->fields[i].reg);
         if (slot < 0) continue;
@@ -2221,26 +2223,25 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         return -1;
     size_t cap = FN_MAX_TRANSLATION_WORDS;
     if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
-    uint32_t *buf = malloc(FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t));
-    IntraFixup *intra = malloc(FN_CODE_WORDS * sizeof(IntraFixup));
-    CrossStub *cross = malloc(FN_MAX_STUBS * sizeof(CrossStub));
-    LowMemStub *low_mem = malloc(FN_CODE_WORDS * sizeof(LowMemStub));
-    // Each guest instruction has at most a low memory stub and a stub of its own (emit_site_stubs).
-    AArch64LowStubPC *stub_pcs_tmp = malloc(2 * FN_CODE_WORDS * sizeof(AArch64LowStubPC));
-    SiteStub *sites = malloc(FN_CODE_WORDS * sizeof(SiteStub));
-    uint32_t *misses = malloc(2 * FN_CODE_WORDS * sizeof(uint32_t));
-    if (!buf || !intra || !cross || !low_mem || !stub_pcs_tmp || !sites || !misses) {
-        free(buf); free(intra); free(cross); free(low_mem); free(stub_pcs_tmp); free(sites); free(misses);
-        return -1;
-    }
+    uint32_t *buf = malloc(cap * sizeof(uint32_t));
+    if (!buf) return -1;
+    // Temporary per-page translation buffers (~29 KiB) on the stack: zero heap churn per page.
+    struct {
+        IntraFixup intra[FN_CODE_WORDS];
+        CrossStub cross[FN_MAX_STUBS];
+        LowMemStub low_mem[FN_CODE_WORDS];
+        AArch64LowStubPC stub_pcs_tmp[2 * FN_CODE_WORDS];
+        SiteStub sites[FN_CODE_WORDS];
+        uint32_t misses[2 * FN_CODE_WORDS];
+    } scratch;
 
     EmitCtx ctx = {
         .out = buf, .len = 0, .cap = cap,
-        .sites = sites, .misses = misses,
-        .intra = intra, .intra_count = 0,
-        .cross = cross, .cross_count = 0,
-        .low_mem = low_mem, .low_mem_count = 0,
-        .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
+        .sites = scratch.sites, .misses = scratch.misses,
+        .intra = scratch.intra, .intra_count = 0,
+        .cross = scratch.cross, .cross_count = 0,
+        .low_mem = scratch.low_mem, .low_mem_count = 0,
+        .stub_pcs = scratch.stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base,
         .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
@@ -2273,24 +2274,18 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
             exits[i] = (AArch64DirectExit){.branch_offset = ctx.cross[i].hot_branch_idx * 4,
                                            .target_pc = ctx.cross[i].target_guest_pc};
     }
-    free(intra);
-    free(cross);
-    free(low_mem);
-    free(sites);
-    free(misses);
     if (ctx.overflow) {
-        free(buf); free(stub_pcs_tmp); free(exits);
+        free(buf); free(exits);
         return ctx.full && cap < FN_MAX_TRANSLATION_WORDS ? 1 : -1;
     }
 
     AArch64OffsetMap offsets = save_word_offsets(ctx.word_offsets);
     AArch64LowStubPC *stub_pcs = ctx.stub_pc_count ? malloc(ctx.stub_pc_count * sizeof(AArch64LowStubPC)) : NULL;
     if ((!offsets.compact && !offsets.words16 && !offsets.words32) || (ctx.stub_pc_count && !stub_pcs)) {
-        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(stub_pcs_tmp); free(exits);
+        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(exits);
         return -1;
     }
-    if (ctx.stub_pc_count) memcpy(stub_pcs, stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
-    free(stub_pcs_tmp);
+    if (ctx.stub_pc_count) memcpy(stub_pcs, scratch.stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
 
     *out = (AArch64TranslateResult){
         .code = buf, .code_bytes = ctx.len * 4, .main_code_bytes = main_code_bytes,

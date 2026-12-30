@@ -2271,9 +2271,21 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
                                 uint32_t head, AArch64TranslateResult *res, const unsigned char digest[32],
                                 AArch64ShadowPage **out) {
     size_t code_bytes = res->code_bytes, total = 0;
-    unsigned char *bytes = code_bytes <= UINT16_MAX ? aarch64_unit_bytes(res, digest, &total) : NULL;
+    unsigned char stack_buf[16384];
+    unsigned char *heap_buf = NULL;
+    const unsigned char *bytes = NULL;
+    if (code_bytes <= UINT16_MAX) {
+        total = aarch64_unit_bytes_into(res, digest, stack_buf, sizeof(stack_buf));
+        if (total) {
+            bytes = stack_buf;
+        } else {
+            heap_buf = aarch64_unit_bytes(res, digest, &total);
+            bytes = heap_buf;
+        }
+    }
     if (bytes && total > space->code_end - space->code) {
-        free(bytes);
+        free(heap_buf);
+        heap_buf = NULL;
         bytes = NULL;
     }
     free_translation(res);
@@ -2288,7 +2300,7 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
     };
     SharePlace place = {.engine = engine, .at = space->code, .bytes = bytes, .size = total};
     const ShadowShareEntry *found = shadow_share_publish_entry(&engine->share, unit, &entry, head, share_place, &place);
-    free(bytes);
+    free(heap_buf);
     if (!found) {
         share_quit_locked(engine);
         return 1;

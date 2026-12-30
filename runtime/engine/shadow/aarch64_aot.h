@@ -58,6 +58,10 @@ static inline AArch64OffsetMap aarch64_unit_offsets(uint32_t kind, void *table) 
 // The bytes of the unit `res` translated, whose guest bytes have SHA-256 `digest`, as it lies in a
 // bank (malloc'ed, *total of them); NULL without memory.
 unsigned char *aarch64_unit_bytes(const AArch64TranslateResult *res, const unsigned char digest[32], size_t *total);
+// Writes the unit bytes into `buf` when they fit in `cap` and returns the total size; returns 0
+// when `cap` is too small (caller falls back to aarch64_unit_bytes).
+size_t aarch64_unit_bytes_into(const AArch64TranslateResult *res, const unsigned char digest[32],
+                               unsigned char *buf, size_t cap);
 
 // ---- What the code depends on -------------------------------------------------------------------
 

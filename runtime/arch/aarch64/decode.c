@@ -212,7 +212,10 @@ static void decode_dp_register(uint32_t insn, AArch64Decoded *d) {
         plan_add(plan, 5, rn, RU_READ);
         plan_add(plan, 16, rm, RU_READ);
         // ADD, SUB (extended register): with SP, in a window
-        if ((insn & 0x1f200000u) == 0x0b200000u) return set(d, AARCH64_DECODED_DATA_SP);
+        if ((insn & 0x1f200000u) == 0x0b200000u) {
+            d->logical = 0;
+            return set(d, AARCH64_DECODED_DATA_SP);
+        }
     }
     set(d, AARCH64_DECODED_PLAIN);
 }
@@ -351,7 +354,7 @@ static void decode_load_store(uint32_t insn, uint64_t pc, AArch64Decoded *d) {
 
 void aarch64_decode(uint32_t insn, uint64_t pc, const GuestIsaPolicy *isa, const GuestCpuModel *cpu,
                     AArch64Decoded *d) {
-    memset(d, 0, sizeof(*d));
+    d->plan.count = 0;
     d->insn = insn;
     d->pc = pc;
     d->rd = insn & 31u;

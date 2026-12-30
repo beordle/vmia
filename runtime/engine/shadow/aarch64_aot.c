@@ -13,7 +13,8 @@ enum { AARCH64_SHARE_VERSION = 1, AARCH64_SHARE_CHUNKED_TBI_VERSION = 3 }; // Sh
 
 // ---- A unit in a bank ---------------------------------------------------------------------------
 
-unsigned char *aarch64_unit_bytes(const AArch64TranslateResult *res, const unsigned char digest[32], size_t *total) {
+static size_t unit_layout(const AArch64TranslateResult *res, size_t *padded_out, uint32_t *kind_out,
+                          const void **map_out, size_t *offset_bytes_out, size_t *stub_bytes_out) {
     size_t code_bytes = res->code_bytes, padded = (code_bytes + 15u) & ~(size_t)15u;
     uint32_t kind = res->offsets.compact   ? AARCH64_UNIT_COMPACT
                     : res->offsets.words16 ? AARCH64_UNIT_WORDS16
@@ -22,16 +23,52 @@ unsigned char *aarch64_unit_bytes(const AArch64TranslateResult *res, const unsig
                       : res->offsets.words16 ? (const void *)res->offsets.words16
                                              : (const void *)res->offsets.words32;
     size_t offset_bytes = aarch64_unit_offset_bytes(kind), stub_bytes = res->stub_pc_count * sizeof(AArch64LowStubPC);
-    size_t size = (padded + sizeof(AArch64UnitMeta) + offset_bytes + stub_bytes + 15u) & ~(size_t)15u;
-    unsigned char *bytes = calloc(1, size);
-    if (!bytes) return NULL;
+    *padded_out = padded;
+    *kind_out = kind;
+    *map_out = map;
+    *offset_bytes_out = offset_bytes;
+    *stub_bytes_out = stub_bytes;
+    return (padded + sizeof(AArch64UnitMeta) + offset_bytes + stub_bytes + 15u) & ~(size_t)15u;
+}
+
+static void unit_fill(unsigned char *bytes, size_t size, const AArch64TranslateResult *res,
+                      const unsigned char digest[32], size_t padded, uint32_t kind, const void *map,
+                      size_t offset_bytes, size_t stub_bytes) {
+    size_t code_bytes = res->code_bytes;
     AArch64UnitMeta meta = {.total_bytes = (uint32_t)size, .main_code_bytes = (uint32_t)res->main_code_bytes,
                             .stub_pc_count = (uint32_t)res->stub_pc_count, .offsets = kind};
     memcpy(meta.digest, digest, sizeof(meta.digest));
     memcpy(bytes, res->code, code_bytes);
+    if (padded > code_bytes) memset(bytes + code_bytes, 0, padded - code_bytes);
     memcpy(bytes + padded, &meta, sizeof(meta));
     memcpy(bytes + padded + sizeof(meta), map, offset_bytes);
-    if (stub_bytes) memcpy(bytes + padded + sizeof(meta) + offset_bytes, res->stub_pcs, stub_bytes);
+    size_t end = padded + sizeof(meta) + offset_bytes;
+    if (stub_bytes) {
+        memcpy(bytes + end, res->stub_pcs, stub_bytes);
+        end += stub_bytes;
+    }
+    if (size > end) memset(bytes + end, 0, size - end);
+}
+
+size_t aarch64_unit_bytes_into(const AArch64TranslateResult *res, const unsigned char digest[32],
+                               unsigned char *buf, size_t cap) {
+    size_t padded, offset_bytes, stub_bytes;
+    uint32_t kind;
+    const void *map;
+    size_t size = unit_layout(res, &padded, &kind, &map, &offset_bytes, &stub_bytes);
+    if (size > cap) return 0;
+    unit_fill(buf, size, res, digest, padded, kind, map, offset_bytes, stub_bytes);
+    return size;
+}
+
+unsigned char *aarch64_unit_bytes(const AArch64TranslateResult *res, const unsigned char digest[32], size_t *total) {
+    size_t padded, offset_bytes, stub_bytes;
+    uint32_t kind;
+    const void *map;
+    size_t size = unit_layout(res, &padded, &kind, &map, &offset_bytes, &stub_bytes);
+    unsigned char *bytes = malloc(size);
+    if (!bytes) return NULL;
+    unit_fill(bytes, size, res, digest, padded, kind, map, offset_bytes, stub_bytes);
     *total = size;
     return bytes;
 }
