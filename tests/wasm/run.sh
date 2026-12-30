@@ -50,6 +50,8 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'wasm: no Node (NODE): built vmia.wasm, ran nothing'
     exit 0
 fi
+# When a replaced chunk of guest memory is used again: the pool as vmia-mt.wasm has it.
+bounded "$native_limit" chunk_pool.sh env ZIG="${ZIG:-zig}" NODE="$node" sh "$repo/tests/wasm/chunk_pool.sh" "$out"
 bounded "$script_limit" image_tool.py python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
 bounded "$script_limit" native_wasm_guest.mjs \
     "$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"

@@ -7,6 +7,15 @@
 // thread that computes, and one whose system calls read it. A fourth thread takes chunks, writes other
 // bytes into them and gives them back: a replaced chunk used again too early has its bytes.
 // Prints "REPLACED_CHUNKS_OK", status 0, on Linux as well.
+//
+// What it catches: replaced chunks that are not used again (the pool grows by some thousands), and a
+// thread that goes on in a later slice with the address of one. What it does not: a chunk used again too
+// early, before the slices of then are over. Here mprotect replaces it, which holds the address space
+// for writing, and on x86-64 whoever reads guest memory holds it for reading and looks at the
+// generation after: no read is under way at that moment. Only a lazy restore replaces chunks under the
+// read lock, and when it does so beside a read is not for a guest to choose; tests/wasm/chunk_pool.c
+// has both on the pool itself, with the slice open. (AArch64's interpreter reads without the lock: there
+// such a moment may come here, by chance.)
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>

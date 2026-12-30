@@ -51,6 +51,8 @@ target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_
 target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 softfloat3 wasm-test-support
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
+# tests/wasm/chunk_pool.sh: the chunk pool of vmia-mt.wasm; the test includes host/wasm/memory.c itself.
+target wasm32-pool-tests: wasm-pool-test-support
 target linux-host-tests: core abi darwin-instance host-linux host-linux-services abi-x86_64 program-machine
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
@@ -288,6 +290,15 @@ core/mm/guest_paged_bands.c
 # What a test built for wasm32 needs beyond the sections it tests (tests/wasm/ir_diff.sh).
 [wasm-test-support]
 include host/wasm
+
+# What tests/wasm/chunk_pool.c needs beyond host/wasm/memory.c, which it includes.
+[wasm-pool-test-support]
+include host/nommu
+include host/wasm
+host/wasm/slices.c
+host/nommu/chunk_runs.c
+core/mm/guest_paged.c
+core/mm/guest_paged_apart.c
 
 # What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
 # what the engine calls, the test provides.
