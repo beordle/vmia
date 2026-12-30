@@ -51,6 +51,11 @@ typedef struct RcCell {
     // dead). A local of 1, 2, 4 or 8 bytes: every access of the function that touches it is a load
     // or a store of exactly the cell.
     uint8_t variable;
+    // A saved register's cell that is all a variable is, but for one thing: an address of the frame
+    // that left lies below it, so whoever has that address could reach it. That nobody writes a
+    // saved register through such an address is what `keeps` already rests on (stack.h); the code
+    // that runs does not rely on it here, the reading form does.
+    uint8_t kept;
     // Nothing but where calls the function makes leave their return address: every store to it is
     // of a constant at the place the stack pointer has when a call leaves, and it is never loaded.
     uint8_t link;

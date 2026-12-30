@@ -53,7 +53,7 @@ static int by_place(const void *a, const void *b) {
 }
 
 // A cell that is no part of an object: it is a variable, or a call's return address.
-static int apart(const RcCell *c) { return c->variable || c->link; }
+static int apart(const RcCell *c) { return c->variable || c->link || c->kept; }
 // A cell that is an object alone whatever addresses left below it: where a register is saved.
 static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_SAVED; }
 
@@ -248,9 +248,10 @@ static int frame(RcFrames *fr, size_t fi) {
     if (!cand || !state) return free(cand), free(state), -1;
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
-        int saved = c->kind == RC_CELL_SAVED && c->bytes == 8;
-        int local = c->kind == RC_CELL_LOCAL && (c->bytes == 1 || c->bytes == 2 || c->bytes == 4 || c->bytes == 8);
-        if ((saved || local) && !c->mixed && rc_cell_private(out, c) && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
+        // A saved register that an address which left below it reaches is followed too: `kept`.
+        int saved = c->kind == RC_CELL_SAVED && c->bytes == 8 && out->whole && !c->passed && !c->maybe_passed;
+        int local = c->kind == RC_CELL_LOCAL && (c->bytes == 1 || c->bytes == 2 || c->bytes == 4 || c->bytes == 8) && rc_cell_private(out, c);
+        if ((saved || local) && !c->mixed && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
     }
     uint64_t bad = 0, *in = state, *end = state + f->nblocks, *any = state + 2 * f->nblocks;
     for (int changed = 1; changed && ncand;) {
@@ -287,7 +288,11 @@ static int frame(RcFrames *fr, size_t fi) {
             if (end[i] != now || any[i] != all) end[i] = now, any[i] = all, changed = 1;
         }
     }
-    for (size_t k = 0; k < out->ncells; ++k) out->cells[k].variable = cand[k] && !(bad >> (cand[k] - 1) & 1);
+    for (size_t k = 0; k < out->ncells; ++k) {
+        RcCell *c = &out->cells[k];
+        c->kept = cand[k] && !(bad >> (cand[k] - 1) & 1) && c->kind == RC_CELL_SAVED;
+        c->variable = cand[k] && !(bad >> (cand[k] - 1) & 1) && rc_cell_private(out, c);
+    }
     free(cand);
     free(state);
     // Which cells are only where calls leave their return address.
@@ -375,7 +380,7 @@ void rc_frames_print(const RcFrames *fr, FILE *out) {
                 fprintf(out, " %s", p->guest->slot_name(c->saved));
             fprintf(out, "; %" PRIu32 " loads, %" PRIu32 " stores%s%s%s%s%s\n", c->loads, c->stores, c->mixed ? "; of several sizes" : "",
                     c->reachable ? "; reachable" : "", c->passed ? "; passed to a callee" : "",
-                    c->maybe_passed ? "; may be passed to a callee" : "", c->link ? "; a call's return address" : c->variable ? "; private, a variable" : rc_cell_private(f, c) ? "; private" : "");
+                    c->maybe_passed ? "; may be passed to a callee" : "", c->link ? "; a call's return address" : c->variable ? "; private, a variable" : c->kept ? "; kept" : rc_cell_private(f, c) ? "; private" : "");
         }
         for (size_t k = 0; k < f->nobjects; ++k)
             fprintf(out, "  object %+" PRId64 " %" PRIu32 " bytes%s%s\n", f->objects[k].at, f->objects[k].bytes, f->objects[k].scalar ? "; a scalar" : "",

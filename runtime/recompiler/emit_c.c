@@ -1,3 +1,4 @@
+#include "recompiler/tidy.h"
 #include "emit_c.h"
 
 #include "arch/ir/ir_ops.h"
@@ -80,6 +81,11 @@ typedef struct Ctx {
     int signatures;           // RC_LEVEL_SIGNATURES
     int cells;                // RC_LEVEL_CELLS: local cells in variables too
     int framed;               // the reading form of a frame known whole: no stack pointer, the frame's objects by name
+    const uint8_t *alias;     // framed: by slot, a register that is nothing but an address of the frame between its entry values
+    // The reading form: by value, what is not written because nobody reads it; by slot, whether the
+    // variable is read before the function assigns it.
+    const uint8_t *unread, *entry_read;
+    const uint8_t *reading_in; // while that is worked out: [block][slot] read from the block's start on
 } Ctx;
 
 typedef struct Prelude {
@@ -783,7 +789,9 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
 // the callee's code runs from the whole state, and the function goes on at `ret` when the callee
 // left for there.
 // The cells this copy of the function holds in variables, in the frame's order.
-static int usable(const Ctx *c, const RcCell *cell) { return cell->variable && (cell->kind == RC_CELL_SAVED || c->cells); }
+static int usable(const Ctx *c, const RcCell *cell) {
+    return (cell->variable && (cell->kind == RC_CELL_SAVED || c->cells)) || (cell->kept && c->framed);
+}
 
 static const RcCell *variable(const Ctx *c, unsigned n) {
     const RcFrame *fr = &c->frames->funcs[c->fi];
@@ -886,7 +894,7 @@ static const char *saved_name(const Ctx *c, uint32_t offset) {
 static int held(const Ctx *c, const IrOp *op, unsigned *bit) {
     if (!c->whole) return 0;
     RcSp at = c->own->of[c->values->ssa.base[c->bi] + op->a];
-    const RcCell *cell = rc_sp_frame(c->stack, at) ? rc_frame_variable(c->frames, c->fi, at.plus) : NULL;
+    const RcCell *cell = rc_sp_frame(c->stack, at) ? rc_frame_cell(c->frames, c->fi, at.plus) : NULL;
     if (!cell || !usable(c, cell)) return 0;
     for (*bit = 0;; ++*bit)
         if (variable(c, *bit)->at == at.plus) return 1 + (cell->kind == RC_CELL_LOCAL);
@@ -933,6 +941,7 @@ static void operation(const Ctx *c, uint32_t k) {
         switch ((IrOpcode)op->op) {
         case IR_PUT:
             if (op->imm == c->f->guest->stack_offsets[0]) return; // there is no stack pointer
+            if (c->alias && slot_local(c, op) && c->alias[slot_local(c, op) - c->slots]) return; // nor a register that points into the frame
             break;
         case IR_STORE: case IR_STORE_STATE: case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF: case IR_ATOMIC_RMW: case IR_CMPXCHG:
         case IR_LOAD_STATE: case IR_NOP: break;
@@ -1292,6 +1301,141 @@ static void cells_declare(const Ctx *c, unsigned nheld) {
     }
 }
 
+// ---- The reading form: what nobody reads -------------------------------------------------------
+//
+// The code that runs keeps every register as the guest has it wherever somebody else may look.
+// The reading form is C: a register is a variable, and an assignment nothing reads is not
+// written. Who reads: a later operation of the function that is itself written, and whoever the
+// function hands the register to where it leaves (stack.h's leaves: what a callee takes, hands on
+// or may use, what the function gives its callers; somebody unknown, all but what callees keep).
+// So a register that is saved, used and restored is a plain variable, and one that is only saved
+// and restored is not there. The same pass says which values are not written because all that
+// used them is not, and which variables are read before the function assigns them.
+
+static void used_by(uint8_t *used, IrValue v, uint32_t k) {
+    if (v != IR_NONE && v < k) used[v] = 1;
+}
+
+static void reading_handed(const Ctx *c, const RcLeave *leave, uint8_t *live) {
+    for (size_t q = 0; q < c->nslots; ++q) {
+        const Slot *s = &c->slots[q];
+        if (!s->local || s->flag) continue;
+        // What a callee may use is handed to it too, but not what it also keeps for its caller: of
+        // such a register the reading is that it is saved and restored, and no more.
+        const RcFuncStack *callee = leave->callee != RC_NO_FUNC ? &c->stack->funcs[leave->callee] : NULL;
+        int may = callee && s->bytes == 8 && !s->v128 && rc_stack_bit(callee->maybe, s->offset) && !rc_stack_bit(callee->keeps, s->offset) &&
+                  !rc_stack_bit(c->stack->guess_keeps, s->offset);
+        if (rc_stack_hands(c->stack, leave, s) || may) live[q] = 1;
+    }
+}
+
+// One block, backwards from what is read after it (live, by slot); with `unread`, says what is not written.
+static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_t *unread) {
+    const RcFunc *f = c->f;
+    const IrBlock *b = f->blocks[i];
+    uint32_t sp = f->guest->stack_offsets[0];
+    unsigned bit;
+    int64_t at;
+    c->b = b, c->bi = (uint32_t)i;
+    const IrFlagsBlock *fb = c->plan ? &c->plan->blocks[i] : NULL;
+    memset(used, 0, b->nops + 1);
+    if (b->term.kind == IR_TERM_BRANCH && b->term.cond != IR_NONE) used[b->term.cond] = 1;
+    if (b->term.kind == IR_TERM_JUMP_IND && b->term.target != IR_NONE) used[b->term.target] = 1;
+    for (uint32_t k = b->nops; k-- > 0;) {
+        const IrOp *op = &b->ops[k];
+        RcValue v = c->values->ssa.base[i] + k;
+        int gone = 0, marked = fb && fb->recipe && (fb->mark[k] & (IR_FLAGS_PUT | IR_FLAGS_ONLY));
+        const Slot *slot = op->op == IR_GET || op->op == IR_PUT ? slot_local(c, op) : NULL;
+        size_t q = slot ? (size_t)(slot - c->slots) : 0;
+        if (!c->values->ssa.live[v]) {
+            if (unread) unread[v] = 1;
+            continue;
+        }
+        switch ((IrOpcode)op->op) {
+        case IR_PUT:
+            if (!slot || marked || slot->flag) used_by(used, op->a, k);
+            else if (c->framed && (slot->offset == sp || (c->alias && c->alias[q]))) gone = 1;
+            else if (!live[q]) gone = 1;
+            else live[q] = 0, used_by(used, op->a, k);
+            break;
+        case IR_GET:
+            if (!slot) break;
+            if (marked || slot->flag) live[q] = 1;
+            else if (!used[k]) gone = 1;
+            else if (!frame_at(c, k, &at)) live[q] = 1;
+            break;
+        case IR_LOAD:
+            if (!used[k] && !marked) gone = 1;
+            else if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->ty))) used_by(used, op->a, k);
+            break;
+        case IR_STORE:
+            if (held(c, op, &bit) == 1) gone = 1;
+            else if (held(c, op, &bit) == 2 && !variable(c, bit)->loads) gone = 1; // a local the function never loads (a push to align)
+            else if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) gone = 1;
+            else {
+                if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->sty))) used_by(used, op->a, k);
+                used_by(used, op->b, k);
+            }
+            break;
+        case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE: // they see the state: every variable is written first
+            for (size_t x = 0; x < c->nslots; ++x) live[x] |= c->slots[x].local;
+            used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
+            break;
+        case IR_EXIT_IF: {
+            int inside = 0;
+            for (uint32_t e = f->out[i]; e < f->out[i + 1]; ++e)
+                if (f->edges[e].op == k && f->edges[e].kind == RC_EDGE_EXIT_IF) {
+                    inside = 1;
+                    for (size_t x = 0; x < c->nslots; ++x) live[x] |= c->reading_in[f->edges[e].to * c->nslots + x];
+                }
+            if (!inside) reading_handed(c, &(RcLeave){.callee = RC_NO_FUNC, .unknown = 1}, live);
+            used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
+            break;
+        }
+        case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_NOP:
+            used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
+            break;
+        default: // a value of its operands
+            if (!used[k] && !marked) gone = 1;
+            else if (!frame_at(c, k, &at)) used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
+        }
+        if (gone && unread) unread[v] = 1;
+    }
+}
+
+// unread[]: by value of the function (zeroed); entry_read[]: by slot. 0, or -1 without memory.
+static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t *entry_read) {
+    Ctx c = *c0;
+    const RcFunc *f = c.f;
+    size_t n = c.nslots ? c.nslots : 1, most = 0;
+    for (size_t i = 0; i < f->nblocks; ++i) most = f->blocks[i]->nops > most ? f->blocks[i]->nops : most;
+    uint8_t *in = calloc(f->nblocks + 1, n), *used = malloc(most + 1), *handed = calloc(f->nblocks + 1, n);
+    if (!in || !used || !handed) return free(in), free(used), free(handed), -1;
+    uint8_t *live = in + f->nblocks * n;
+    c.whole = nheld != 0, c.reading_in = in;
+    size_t site = 0;
+    for (size_t i = 0; i < f->nblocks; ++i) { // what each block's end hands over
+        RcLeave leave;
+        if (rc_stack_leave(c.stack, c.fi, i, &site, &leave)) reading_handed(&c, &leave, handed + i * n);
+    }
+    for (int more = 1, last = 0; more || !last;) { // to a fixed point, then once more to say what is not written
+        last = !more;
+        more = 0;
+        for (size_t i = f->nblocks; i-- > 0;) {
+            memcpy(live, handed + i * n, n);
+            for (uint32_t e = f->out[i]; e < f->out[i + 1]; ++e)
+                if (f->edges[e].op == f->blocks[i]->nops)
+                    for (size_t x = 0; x < c.nslots; ++x) live[x] |= in[f->edges[e].to * n + x];
+            reading_block(&c, i, live, used, last ? unread : NULL);
+            if (!last && memcmp(in + i * n, live, n)) memcpy(in + i * n, live, n), more = 1;
+        }
+        if (last) break;
+    }
+    memcpy(entry_read, in + rc_func_block_index(f, f->entry) * n, c.nslots);
+    free(in), free(used), free(handed);
+    return 0;
+}
+
 // The reading form's head: the signature, the function's other registers as variables (one read
 // as the function was entered with it says so), and the saved registers kept off the stack.
 static void reading_head(const Ctx *c, unsigned nheld) {
@@ -1299,53 +1443,18 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     signature(out, c->stack, c->fi);
     fputs(" {\n", out);
     if (c->plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
-    // Which variables may be read before the C assigns them: they start as the register was at entry.
-    // (ssa.h's entry reads are not this: there a call defines every register, here it assigns none.)
-    const RcFunc *f = c->f;
-    size_t n = c->nslots;
-    uint8_t *open = calloc((2 * f->nblocks + 1) * (n ? n : 1), 1); // [block][slot] unassigned at its start; then exposed; then wanted
-    uint8_t *exposed = open ? open + f->nblocks * n : NULL, *wanted = open ? exposed + f->nblocks * n : NULL;
-    uint32_t entry = rc_func_block_index(f, f->entry);
-    for (size_t q = 0; open && q < n; ++q) open[entry * n + q] = 1;
-    for (int more = 1; open && more;) {
-        more = 0;
-        size_t site = 0;
-        for (size_t i = 0; i < f->nblocks; ++i) {
-            const IrBlock *b = f->blocks[i];
-            uint8_t *now = exposed + i * n; // reused: 1 once assigned in the block, 2 when read before that
-            memset(now, 0, n);
-            for (uint32_t k = 0; k <= b->nops; ++k) {
-                for (size_t e = 0; e < f->nedges; ++e) { // what leaves here is still unassigned there
-                    if (f->edges[e].from != i || f->edges[e].op != k) continue;
-                    for (size_t q = 0; q < n; ++q)
-                        if (open[i * n + q] && !(now[q] & 1) && !open[f->edges[e].to * n + q]) open[f->edges[e].to * n + q] = 1, more = 1;
-                }
-                if (k == b->nops) break;
-                const Slot *s = b->ops[k].op == IR_GET || b->ops[k].op == IR_PUT ? rc_slots_of(&(RcSlots){(RcSlot *)c->slots, n}, &b->ops[k]) : NULL;
-                if (!s || !s->local) continue;
-                if (b->ops[k].op == IR_PUT) now[s - c->slots] |= 1;
-                else if (!(now[s - c->slots] & 1)) now[s - c->slots] |= 2;
-            }
-            RcLeave leave;
-            int leaves = rc_stack_leave(c->stack, c->fi, i, &site, &leave);
-            for (size_t q = 0; q < n; ++q) {
-                int read = now[q] & 2 || (leaves && !(now[q] & 1) && rc_stack_hands(c->stack, &leave, &c->slots[q]));
-                if (read && open[i * n + q]) wanted[q] = 1;
-            }
-        }
-    }
+    // A variable read before the C assigns it starts as the register was at entry (reading_live).
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
         if (!s->local || hidden(c, s)) continue;
         if ((s->bytes == 8 || s->v128) && rc_stack_bit(c->own->takes, s->offset)) continue; // a parameter
         fprintf(out, "    %s %s", s->v128 ? "IrV128" : "uint64_t", s->name);
-        if (!open || wanted[i]) {
+        if (!c->entry_read || c->entry_read[i]) {
             if (s->bytes == 8 || s->v128) fprintf(out, " = rc_entry%s(%s, %" PRIu32 ")", s->v128 ? "_vector" : "", register_name(c, s->offset), s->offset);
             else fprintf(out, " = rc_load(st + %" PRIu32 ", %" PRIu32 ")", s->offset, s->bytes);
         }
         fputs(";\n", out);
     }
-    free(open);
     slots_macros(c);
     cells_declare(c, nheld);
     for (size_t i = 0; c->framed && i < c->frames->funcs[c->fi].nobjects; ++i) {
@@ -1355,8 +1464,8 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     }
 }
 
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
-                       char *why, size_t why_size) {
+static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
+                    char *why, size_t why_size, uint8_t **alias, uint8_t **alias_room) {
     const char *no = refusal(f);
     if (no) {
         snprintf(why, why_size, "%s", no);
@@ -1402,6 +1511,41 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
                 c.framed = op->a != IR_NONE && rc_sp_frame_or_weak(stack, c.own->of[c.values->ssa.base[i] + op->a]);
             }
         e->framed += (size_t)c.framed;
+        // A register is an alias of the frame when every value the function gives it is a known
+        // place of the frame or what it was entered with, every read of it reads one of those, and
+        // nobody is handed it while it is the former (stack.h's leaves; a callee is taken not to
+        // read what callees keep, as there). Then it is written as the addresses it stands for.
+        if (c.framed && (*alias = calloc(c.nslots ? c.nslots : 1, 1)) != NULL) {
+            const RcSlots *vs = &values->slots;
+            for (size_t q = 0; q < c.nslots; ++q) {
+                const Slot *s = &c.slots[q];
+                size_t vq = 0;
+                while (vq < vs->n && vs->slots[vq].offset != s->offset) vq++;
+                if (!s->local || s->bytes != 8 || s->v128 || s->flag || s->offset == f->guest->stack_offsets[0] || vq == vs->n) continue;
+                int ok = 1, points = 0;
+                size_t site = 0;
+                for (size_t i = 0; ok && i < f->nblocks; ++i) {
+                    const IrBlock *b = f->blocks[i];
+                    for (uint32_t k = 0; ok && k < b->nops; ++k) {
+                        const IrOp *op = &b->ops[k];
+                        if ((op->op != IR_PUT && op->op != IR_GET) || rc_slots_of(vs, op) != &vs->slots[vq]) continue;
+                        if (op->op == IR_PUT && op->a == IR_NONE) ok = 0;
+                        if (!ok) break;
+                        RcSp x = c.own->of[values->ssa.base[i] + (op->op == IR_PUT ? op->a : k)];
+                        int frame = rc_sp_frame_or_weak(stack, x), entered = x.kind == RC_SP_PLUS && x.base == s->offset && !x.plus;
+                        ok = frame || entered;
+                        points |= op->op == IR_PUT && frame;
+                    }
+                    RcLeave leave;
+                    if (!ok || !rc_stack_leave(stack, c.fi, i, &site, &leave)) continue;
+                    RcValue w = c.own->pre[i * vs->n + vq];
+                    RcSp x = w == RC_NO_VALUE ? (RcSp){RC_SP_NOT, 0, 0} : c.own->of[w];
+                    if (!(x.kind == RC_SP_PLUS && x.base == s->offset && !x.plus) && rc_stack_hands(stack, &leave, &vs->slots[vq])) ok = 0;
+                }
+                (*alias)[q] = (uint8_t)(ok && points);
+            }
+            c.alias = *alias;
+        }
     }
 
     RcStructure structure = {0};
@@ -1457,6 +1601,13 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     }
     for (int copy = nheld ? 0 : 1; copy < 2; ++copy) {
         c.whole = copy == 0;
+        if (c.reading && c.values && c.own && !c.unread) {
+            size_t nvalues = 0;
+            for (size_t i = 0; i < f->nblocks; ++i) nvalues = c.values->ssa.base[i] + f->blocks[i]->nops > nvalues ? c.values->ssa.base[i] + f->blocks[i]->nops : nvalues;
+            uint8_t *room = calloc(nvalues + c.nslots + 1, 1);
+            if (room && !reading_live(&c, nheld, room, room + nvalues)) c.unread = room, c.entry_read = room + nvalues;
+            *alias_room = room;
+        }
         if (c.reading) reading_head(&c, nheld);
         else
         fprintf(out, "static void rc_%s_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", c.whole ? "whole" : "fn", f->entry);
@@ -1506,6 +1657,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
                 c.at = k;
                 if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
                 if (folded && folded[k]) continue;                                           // written where it is used
+                if (c.unread && c.unread[c.values->ssa.base[i] + k]) continue;                // nobody reads it
                 if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
                     insn = c.b->ops[k].insn;
                     fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
@@ -1548,6 +1700,31 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;
     return 0;
+}
+
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
+                       char *why, size_t why_size) {
+    uint8_t *alias = NULL, *room = NULL;
+    if (!e->reading) {
+        int r = function(e, f, values, stack, frames, why, why_size, &alias, &room);
+        free(alias), free(room);
+        return r;
+    }
+    // The reading form: written aside, then without what it declares and never uses (tidy.h).
+    FILE *out = e->out;
+    char *text = NULL;
+    size_t size = 0;
+    if (!(e->out = open_memstream(&text, &size))) {
+        e->out = out, e->failed = 1;
+        snprintf(why, why_size, "out of memory");
+        return -1;
+    }
+    int r = function(e, f, values, stack, frames, why, why_size, &alias, &room);
+    free(alias), free(room);
+    if (fclose(e->out) || !text || (!r && rc_tidy(text, out))) e->failed = 1;
+    e->out = out;
+    free(text);
+    return r;
 }
 
 int rc_emit_c_end(RcEmitC *e) {

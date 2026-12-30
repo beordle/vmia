@@ -113,6 +113,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             { echo "recompiler: level $level: the reading form still moves the stack pointer"; exit 1; }
         grep -q "; a call's return address\$" "$dir/frame.txt" && grep -q '^  object -[0-9]* [0-9]* bytes; its address leaves$' "$dir/frame.txt" ||
             { echo "recompiler: level $level: frame.txt has no call's return address or no object"; exit 1; }
+        # What nobody reads is not written: no register that only points into the frame, saved registers
+        # that are only saved and restored are not there, RC_IN and RC_OUT only where a helper sees the state.
+        if grep -q 'r_rbp = rc_frame(\|r_rbp = (\?addr(frame_' "$dir/reading.c"; then
+            echo "recompiler: level $level: the reading form assigns a register that only points into the frame"; exit 1
+        fi
+        [ "$(grep -c 'rc_entry(rbp\|rc_entry(rbx' "$dir/reading.c")" -le 2 ] && [ "$(grep -c '#define RC_OUT' "$dir/reading.c")" -le 8 ] ||
+            { echo "recompiler: level $level: the reading form keeps what nobody reads"; exit 1; }
         if grep -q 'rc_mem(\|rc_leave\|rc_check(\|rc_elided(' "$dir/reading.c"; then
             echo "recompiler: the reading form holds what is for running beside the interpreter" >&2; exit 1
         fi
