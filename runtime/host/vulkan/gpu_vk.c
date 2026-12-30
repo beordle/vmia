@@ -1146,6 +1146,7 @@ typedef struct {
     uint16_t fs_cube_read_mask;
     uint8_t fs_dref_smp_mask;
     uint8_t vs_dref_smp_mask;
+    uint8_t vs_has_vp_idx;
     VkSampler fs_inline_smps[4];
 } VkGpuPipeline;
 
@@ -4264,6 +4265,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 }
             }
             pso->vs_dref_smp_mask = vfn->has_spv ? vfn->spv.dref_sampler_mask : 0u;
+            pso->vs_has_vp_idx = vfn->has_spv ? vfn->spv.has_vp_idx_out : 0u;
             pso->na = d->vertex_attr_count;
             pso->nb = d->vertex_layout_count;
             VkShaderModule eff_fmod = ffn ? ffn->shader_module : 0;
@@ -5815,6 +5817,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         int in_rp = 0;
         uint32_t rp_draw_count = 0;
         uint32_t rp_load_action = 0;
+        VkViewport cur_vps[16];
+        uint32_t cur_vp_count = 0;
+        VkRect2D cur_scissors[16];
+        uint32_t cur_scissor_count = 0;
         int rp_mega_scaled = 0;
         uint32_t rp_mega_w = 0, rp_mega_h = 0;
         int desc_dirty[VMIA_VK_SET_COUNT] = {1, 1, 1};
@@ -6328,6 +6334,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                             memset(&pc, 0, sizeof(pc));
                             pc.rt_array_layer = active_layer;
+                            cur_vp_count = 0;
+                            cur_scissor_count = 0;
                             desc_dirty[VMIA_VK_SET_VERTEX] = 1;
                             desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             pc_dirty = 1;
@@ -6401,26 +6409,32 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             } else if (hdr.op == VMIA_GPU_CMD_SET_VIEWPORTS && hdr.size >= sizeof(VmiaGpuCmdViewports)) {
                 VmiaGpuCmdViewports vps;
                 memcpy(&vps, p, sizeof(vps));
-                if (cb && in_rp && c->cmd_set_vp && vps.count > 0u &&
-                    hdr.size >= sizeof(VmiaGpuCmdViewports) + sizeof(VmiaGpuViewportItem)) {
-                    VmiaGpuViewportItem item;
-                    memcpy(&item, p + sizeof(VmiaGpuCmdViewports), sizeof(item));
-                    VkViewport vp = {
-                        (float)item.origin_x, (float)(item.origin_y + item.height),
-                        (float)item.width, -(float)item.height,
-                        (float)item.znear, (float)item.zfar,
-                    };
-                    c->cmd_set_vp(cb, 0, 1, &vp);
+                uint32_t nv = vps.count < 16u ? vps.count : 16u;
+                if (nv > 0u && hdr.size >= sizeof(VmiaGpuCmdViewports) + nv * sizeof(VmiaGpuViewportItem)) {
+                    for (uint32_t vi = 0; vi < nv; ++vi) {
+                        VmiaGpuViewportItem item;
+                        memcpy(&item, p + sizeof(VmiaGpuCmdViewports) + vi * sizeof(VmiaGpuViewportItem), sizeof(item));
+                        cur_vps[vi] = (VkViewport){
+                            (float)item.origin_x, (float)(item.origin_y + item.height),
+                            (float)item.width, -(float)item.height,
+                            (float)item.znear, (float)item.zfar,
+                        };
+                    }
+                    cur_vp_count = nv;
+                    if (cb && in_rp && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
                 }
             } else if (hdr.op == VMIA_GPU_CMD_SET_SCISSOR_RECTS && hdr.size >= sizeof(VmiaGpuCmdScissorRects)) {
                 VmiaGpuCmdScissorRects scs;
                 memcpy(&scs, p, sizeof(scs));
-                if (cb && in_rp && c->cmd_set_scissor && scs.count > 0u &&
-                    hdr.size >= sizeof(VmiaGpuCmdScissorRects) + sizeof(VmiaGpuScissorItem)) {
-                    VmiaGpuScissorItem item;
-                    memcpy(&item, p + sizeof(VmiaGpuCmdScissorRects), sizeof(item));
-                    VkRect2D sc = {(int32_t)item.x, (int32_t)item.y, item.width, item.height};
-                    c->cmd_set_scissor(cb, 0, 1, &sc);
+                uint32_t ns = scs.count < 16u ? scs.count : 16u;
+                if (ns > 0u && hdr.size >= sizeof(VmiaGpuCmdScissorRects) + ns * sizeof(VmiaGpuScissorItem)) {
+                    for (uint32_t si = 0; si < ns; ++si) {
+                        VmiaGpuScissorItem item;
+                        memcpy(&item, p + sizeof(VmiaGpuCmdScissorRects) + si * sizeof(VmiaGpuScissorItem), sizeof(item));
+                        cur_scissors[si] = (VkRect2D){(int32_t)item.x, (int32_t)item.y, item.width, item.height};
+                    }
+                    cur_scissor_count = ns;
+                    if (cb && in_rp && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[0]);
                 }
             } else if (hdr.op == VMIA_GPU_CMD_SET_VISIBILITY_RESULT_MODE && hdr.size >= sizeof(VmiaGpuCmdVisibilityMode)) {
                 VmiaGpuCmdVisibilityMode vm;
@@ -6662,6 +6676,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 VkViewport vp = {(float)v.origin_x, (float)(v.origin_y + v.height), (float)v.width, -(float)v.height,
                                  (float)v.znear, (float)v.zfar};
+                cur_vps[0] = vp;
+                cur_vp_count = 1u;
                 c->cmd_set_vp(cb, 0, 1, &vp);
             } else if (hdr.op == VMIA_GPU_CMD_SET_SCISSOR && hdr.size >= sizeof(VmiaGpuCmdScissor) && cb && in_rp &&
                        c->cmd_set_scissor) {
@@ -6671,6 +6687,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     fprintf(stderr, "  [vk-sc] %u,%u %ux%u\n", s.x, s.y, s.width, s.height);
                 }
                 VkRect2D sc = {(int32_t)s.x, (int32_t)s.y, s.width, s.height};
+                cur_scissors[0] = sc;
+                cur_scissor_count = 1u;
                 c->cmd_set_scissor(cb, 0, 1, &sc);
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
                        cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && c->cmd_draw) {
@@ -6761,28 +6779,46 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].colorWriteMask : 0);
                 }
                 uint32_t inst_cnt = dr.instance_count ? dr.instance_count : 1u;
-                if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
-                    for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                         ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                         : 1u;
+                for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
+                    if (vp_passes > 1u) {
+                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
+                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
+                        pc.flags = vpi;
+                        if (c->cmd_push_constants && c->empty_layout)
+                            c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                    }
+                    if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
+                        for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                            for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                                uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                                uint32_t sr = cur_pso->vdivs[di_idx].divisor;
+                                if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
+                                    VkDeviceSize off = cur_vb_offs[bi] +
+                                                       (VkDeviceSize)(dr.base_instance + (ii / sr)) *
+                                                           (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
+                                    c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                                }
+                            }
+                            c->cmd_draw(cb, dr.vertex_count, 1u, dr.vertex_start, dr.base_instance + ii);
+                        }
                         for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
                             uint32_t bi = cur_pso->vdivs[di_idx].binding;
-                            uint32_t sr = cur_pso->vdivs[di_idx].divisor;
-                            if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
-                                VkDeviceSize off = cur_vb_offs[bi] +
-                                                   (VkDeviceSize)(dr.base_instance + (ii / sr)) *
-                                                       (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
-                                c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                            if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
+                                c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
                             }
                         }
-                        c->cmd_draw(cb, dr.vertex_count, 1u, dr.vertex_start, dr.base_instance + ii);
+                    } else {
+                        c->cmd_draw(cb, dr.vertex_count, inst_cnt, dr.vertex_start, dr.base_instance);
                     }
-                    for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
-                        uint32_t bi = cur_pso->vdivs[di_idx].binding;
-                        if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
-                            c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
-                        }
-                    }
-                } else {
-                    c->cmd_draw(cb, dr.vertex_count, inst_cnt, dr.vertex_start, dr.base_instance);
+                }
+                if (vp_passes > 1u) {
+                    if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
+                    if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[0]);
+                    pc.flags = 0u;
+                    pc_dirty = 1;
                 }
                 stat_draws++;
                 rp_draw_count++;
@@ -6902,28 +6938,46 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         scaled_this_draw = 1;
                     }
                     uint32_t inst_cnt = di.instance_count ? di.instance_count : 1u;
-                    if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
-                        for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                    uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                             ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                             : 1u;
+                    for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
+                        if (vp_passes > 1u) {
+                            if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
+                            if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
+                            pc.flags = vpi;
+                            if (c->cmd_push_constants && c->empty_layout)
+                                c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                        }
+                        if (!c->has_vtx_divisor && cur_pso && cur_pso->ndiv > 0 && c->cmd_bind_vbs) {
+                            for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
+                                for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
+                                    uint32_t bi = cur_pso->vdivs[di_idx].binding;
+                                    uint32_t sr = cur_pso->vdivs[di_idx].divisor;
+                                    if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
+                                        VkDeviceSize off = cur_vb_offs[bi] +
+                                                           (VkDeviceSize)(di.base_instance + (ii / sr)) *
+                                                               (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
+                                        c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                                    }
+                                }
+                                c->cmd_draw_indexed(cb, di.index_count, 1u, 0, di.base_vertex, di.base_instance + ii);
+                            }
                             for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
                                 uint32_t bi = cur_pso->vdivs[di_idx].binding;
-                                uint32_t sr = cur_pso->vdivs[di_idx].divisor;
-                                if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi] && sr > 0u) {
-                                    VkDeviceSize off = cur_vb_offs[bi] +
-                                                       (VkDeviceSize)(di.base_instance + (ii / sr)) *
-                                                           (VkDeviceSize)cur_pso->vdiv_strides[di_idx];
-                                    c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &off);
+                                if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
+                                    c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
                                 }
                             }
-                            c->cmd_draw_indexed(cb, di.index_count, 1u, 0, di.base_vertex, di.base_instance + ii);
+                        } else {
+                            c->cmd_draw_indexed(cb, di.index_count, inst_cnt, 0, di.base_vertex, di.base_instance);
                         }
-                        for (uint32_t di_idx = 0; di_idx < cur_pso->ndiv; ++di_idx) {
-                            uint32_t bi = cur_pso->vdivs[di_idx].binding;
-                            if (bi < VMIA_VK_MAX_BUFFERS && cur_vb_h[bi]) {
-                                c->cmd_bind_vbs(cb, bi, 1, &cur_vb_h[bi], &cur_vb_offs[bi]);
-                            }
-                        }
-                    } else {
-                        c->cmd_draw_indexed(cb, di.index_count, inst_cnt, 0, di.base_vertex, di.base_instance);
+                    }
+                    if (vp_passes > 1u) {
+                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
+                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[0]);
+                        pc.flags = 0u;
+                        pc_dirty = 1;
                     }
                     if (scaled_this_draw) {
                         VkViewport fvp = {0.0f, (float)cur_rt->height, (float)cur_rt->width, -(float)cur_rt->height, 0.0f, 1.0f};
@@ -7002,7 +7056,25 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         p += hdr.size;
                         continue;
                     }
-                    c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                    uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                             ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                             : 1u;
+                    for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
+                        if (vp_passes > 1u) {
+                            if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
+                            if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
+                            pc.flags = vpi;
+                            if (c->cmd_push_constants && c->empty_layout)
+                                c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                        }
+                        c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                    }
+                    if (vp_passes > 1u) {
+                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
+                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[0]);
+                        pc.flags = 0u;
+                        pc_dirty = 1;
+                    }
                     stat_draws++;
                     rp_draw_count++;
                 }
@@ -7073,7 +7145,25 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         continue;
                     }
                     c->cmd_bind_ib(cb, ib->buf, dii.index_offset, dii.index_type ? 1u : 0u);
-                    c->cmd_draw_indexed_indirect(cb, ind->buf, dii.indirect_offset, 1u, 20u);
+                    uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                             ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                             : 1u;
+                    for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
+                        if (vp_passes > 1u) {
+                            if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
+                            if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
+                            pc.flags = vpi;
+                            if (c->cmd_push_constants && c->empty_layout)
+                                c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                        }
+                        c->cmd_draw_indexed_indirect(cb, ind->buf, dii.indirect_offset, 1u, 20u);
+                    }
+                    if (vp_passes > 1u) {
+                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
+                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[0]);
+                        pc.flags = 0u;
+                        pc_dirty = 1;
+                    }
                     stat_indexed++;
                     rp_draw_count++;
                 }

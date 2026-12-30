@@ -42627,3 +42627,226 @@ fragment float4 fs_w102_dof_ca(VOut in [[stage_in]],
     float3 ca = float3(mix(blur.r, r, 0.45f), blur.g, mix(blur.b, b, 0.45f));
     return float4(saturate(ca), 1.0f);
 }
+
+// ============================================================================
+// Wave 103: Multi-Viewport ([[viewport_array_index]]), CubeArray, 1D/1DArray LUTs & Advanced PBR 3D
+// ============================================================================
+
+struct W103VpOut {
+    float4 position [[position]];
+    float3 world_pos;
+    float3 world_nrm;
+    float2 uv;
+    float4 color;
+    uint vp [[viewport_array_index]];
+};
+
+// 01/02: Multi-Viewport Instanced 3D Vertex Shader (Stereo VR / 4-View CAD)
+vertex W103VpOut vs_w103_multivp(const device W96Vert *vb [[buffer(0)]],
+                                 const device W96MVP *views [[buffer(1)]],
+                                 uint vid [[vertex_id]],
+                                 uint iid [[instance_id]]) {
+    W96Vert v = vb[vid];
+    W96MVP u = views[iid];
+    W103VpOut o;
+    float4 wp = u.model * float4(v.pos.xyz, 1.0f);
+    o.position = u.mvp * float4(v.pos.xyz, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(v.nrm.xyz, 0.0f)).xyz);
+    o.uv = v.uv.xy;
+    o.color = u.color;
+    o.vp = iid;
+    return o;
+}
+
+fragment float4 fs_w103_multivp(W103VpOut in [[stage_in]]) {
+    uint vp = in.vp;
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    float3 tint = (vp == 0u) ? float3(1.00f, 0.82f, 0.78f) :
+                  (vp == 1u) ? float3(0.78f, 0.92f, 1.00f) :
+                  (vp == 2u) ? float3(0.82f, 1.00f, 0.82f) :
+                               float3(1.00f, 0.95f, 0.72f);
+    float3 c = in.color.rgb * tint * (0.24f + 0.76f * ndl);
+    return float4(saturate(c), 1.0f);
+}
+
+// 03: CubeMap Array Multi-Probe IBL
+fragment float4 fs_w103_cubearray_ibl(W96VOut in [[stage_in]],
+                                      texturecube_array<float> probes [[texture(0)]],
+                                      sampler s [[sampler(0)]],
+                                      constant float4 &cam_probe [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_probe.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    uint slice = uint(cam_probe.w + 0.5f);
+    float3 env = probes.sample(s, R, slice).rgb;
+    float fres = 0.25f + 0.75f * pow(1.0f - max(dot(N, V), 0.0f), 3.0f);
+    return float4(saturate(env * (0.45f + 0.55f * fres)), 1.0f);
+}
+
+// 04: 1D Texture LUT Color Grading (Viridis / Thermal ramp)
+fragment float4 fs_w103_tex1d_lut(W96VOut in [[stage_in]],
+                                  texture1d<float> lut [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.6f, 0.75f, 0.45f));
+    float t = saturate(dot(N, L) * 0.5f + 0.5f);
+    float3 c = lut.sample(s, t).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 05: 1D Array Texture Multi-Ramp Palette
+fragment float4 fs_w103_tex1d_array(W96VOut in [[stage_in]],
+                                    texture1d_array<float> ramps [[texture(0)]],
+                                    sampler s [[sampler(0)]],
+                                    constant float4 &param [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float t = saturate(dot(N, normalize(float3(0.5f, 0.8f, 0.5f))) * 0.5f + 0.5f);
+    uint slice = uint(param.x + 0.5f);
+    float3 c = ramps.sample(s, t, slice).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 06: Anisotropic Brushed Metal (Ward/GGX)
+fragment float4 fs_w103_aniso_metal(W96VOut in [[stage_in]],
+                                    constant float4 &cam_aniso [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_aniso.xyz - in.world_pos);
+    float3 L = normalize(float3(0.6f, 0.8f, 0.5f));
+    float3 H = normalize(L + V);
+    float3 up = (abs(N.y) < 0.99f) ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 T = normalize(cross(up, N));
+    float3 B = cross(N, T);
+    float ax = (cam_aniso.w > 0.0f) ? 0.12f : 0.48f;
+    float ay = (cam_aniso.w > 0.0f) ? 0.48f : 0.12f;
+    float ndh = max(dot(N, H), 0.001f);
+    float tdh = dot(T, H) / ax;
+    float bdh = dot(B, H) / ay;
+    float spec = exp(-2.0f * (tdh * tdh + bdh * bdh) / (1.0f + ndh));
+    float ndl = max(dot(N, L), 0.0f);
+    float3 col = in.color.rgb * (0.18f + 0.45f * ndl) + float3(0.95f, 0.90f, 0.82f) * spec * ndl * 0.85f;
+    return float4(saturate(col), 1.0f);
+}
+
+// 07: Subsurface Scattering (Wrap Diffuse + Back-Light Translucency)
+fragment float4 fs_w103_sss(W96VOut in [[stage_in]],
+                            constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(-0.6f, 0.5f, -0.7f)); // strong back-rim light
+    float wrap = saturate((dot(N, L) + 0.55f) / 1.55f);
+    float3 H_back = normalize(L + N * 0.35f);
+    float back = pow(saturate(dot(V, -H_back)), 3.5f);
+    float3 L2 = normalize(float3(0.5f, 0.7f, 0.6f));
+    float key = max(dot(N, L2), 0.0f);
+    float3 col = in.color.rgb * (0.16f + 0.55f * key + 0.35f * wrap)
+               + float3(0.30f, 0.95f, 0.55f) * back * 0.78f;
+    return float4(saturate(col), 1.0f);
+}
+
+// 08: Dual-Lobe Clearcoat PBR Car Paint
+fragment float4 fs_w103_clearcoat(W96VOut in [[stage_in]],
+                                  constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float ndv = max(dot(N, V), 0.0f);
+    float ndh = max(dot(N, H), 0.0f);
+    float3 base_col = mix(float3(0.55f, 0.04f, 0.08f), float3(0.95f, 0.22f, 0.12f), pow(ndv, 1.5f));
+    float metal_spec = pow(ndh, 14.0f) * 0.55f;
+    float coat_spec  = pow(ndh, 96.0f) * 1.15f;
+    float coat_fres  = 0.04f + 0.96f * pow(1.0f - ndv, 5.0f);
+    float3 sky = mix(float3(0.15f, 0.22f, 0.35f), float3(0.85f, 0.90f, 0.98f), N.y * 0.5f + 0.5f);
+    float3 col = base_col * (0.22f + 0.78f * ndl) + float3(1.0f, 0.55f, 0.45f) * metal_spec
+               + float3(1.0f) * coat_spec + sky * coat_fres * 0.55f;
+    return float4(saturate(col), 1.0f);
+}
+
+// 09: Thin-Film Interference / Iridescence
+fragment float4 fs_w103_iridescence(W96VOut in [[stage_in]],
+                                    constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(0.5f, 0.8f, 0.6f));
+    float ndv = max(dot(N, V), 0.0f);
+    float opd = 2.0f * 1.38f * 420.0f * sqrt(max(1.0f - (1.0f - ndv * ndv) / (1.38f * 1.38f), 0.01f));
+    float3 phase = float3(opd / 650.0f, opd / 510.0f, opd / 440.0f) * 6.283185f;
+    float3 irid = 0.5f + 0.5f * cos(phase);
+    float ndl = max(dot(N, L), 0.0f);
+    float spec = pow(max(dot(N, normalize(L + V)), 0.0f), 40.0f);
+    float3 col = mix(float3(0.12f, 0.14f, 0.18f), irid, 0.78f) * (0.35f + 0.65f * ndl) + float3(1.0f) * spec * 0.55f;
+    return float4(saturate(col), 1.0f);
+}
+
+// 10: Volumetric Raymarched Cloud/Fog Box (16-step Beer-Lambert)
+fragment float4 fs_w103_volumetric_cloud(VOut in [[stage_in]]) {
+    float2 ndc = in.uv * 2.0f - 1.0f;
+    ndc.y = -ndc.y;
+    float3 ro = float3(0.0f, 0.0f, 2.8f);
+    float3 rd = normalize(float3(ndc * 0.85f, -1.6f));
+    // Intersect sphere of radius 1.15 at origin
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - 1.15f * 1.15f;
+    float disc = b * b - c;
+    float3 sky = mix(float3(0.12f, 0.20f, 0.36f), float3(0.55f, 0.75f, 0.95f), saturate(in.uv.y));
+    if (disc <= 0.0f) return float4(sky, 1.0f);
+    float t0 = max(-b - sqrt(disc), 0.0f);
+    float t1 = -b + sqrt(disc);
+    float dt = (t1 - t0) / 16.0f;
+    float trans = 1.0f;
+    float3 light_acc = float3(0.0f);
+    float3 sun = normalize(float3(0.6f, 0.8f, 0.4f));
+    for (int i = 0; i < 16; ++i) {
+        float3 p = ro + rd * (t0 + (float(i) + 0.5f) * dt);
+        float r = length(p);
+        float w = 0.5f + 0.5f * sin(p.x * 3.2f) * cos(p.y * 3.4f) * sin(p.z * 3.1f);
+        float dens = max(0.0f, (1.15f - r) * 1.4f + (w - 0.35f) * 0.6f);
+        if (dens > 0.001f) {
+            float shade = saturate(0.45f + 0.55f * dot(normalize(p), sun));
+            float3 col_s = mix(float3(0.45f, 0.52f, 0.65f), float3(1.0f, 0.95f, 0.86f), shade);
+            float a = 1.0f - exp(-dens * dt * 2.2f);
+            light_acc += trans * a * col_s;
+            trans *= (1.0f - a);
+        }
+    }
+    return float4(saturate(light_acc + trans * sky), 1.0f);
+}
+
+// 11: MRT Color + Linear Depth Output + 3x3 Sobel Outline Composite
+struct W103MrtOut {
+    float4 col [[color(0)]];
+    float4 dep [[color(1)]];
+};
+
+fragment W103MrtOut fs_w103_mrt_depth(W96VOut in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.5f))), 0.0f);
+    W103MrtOut o;
+    o.col = float4(saturate(in.color.rgb * (0.28f + 0.72f * ndl)), 1.0f);
+    float lin_d = saturate(in.pos.z);
+    o.dep = float4(lin_d, N.x * 0.5f + 0.5f, N.y * 0.5f + 0.5f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w103_sobel_outline(VOut in [[stage_in]],
+                                      texture2d<float> col_tex [[texture(0)]],
+                                      texture2d<float> dep_tex [[texture(1)]],
+                                      sampler s [[sampler(0)]]) {
+    float2 px = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    float tl = dep_tex.sample(s, in.uv + float2(-px.x, -px.y)).r;
+    float tc = dep_tex.sample(s, in.uv + float2( 0.0f, -px.y)).r;
+    float tr = dep_tex.sample(s, in.uv + float2( px.x, -px.y)).r;
+    float ml = dep_tex.sample(s, in.uv + float2(-px.x,  0.0f)).r;
+    float mr = dep_tex.sample(s, in.uv + float2( px.x,  0.0f)).r;
+    float bl = dep_tex.sample(s, in.uv + float2(-px.x,  px.y)).r;
+    float bc = dep_tex.sample(s, in.uv + float2( 0.0f,  px.y)).r;
+    float br = dep_tex.sample(s, in.uv + float2( px.x,  px.y)).r;
+    float gx = -tl - 2.0f * ml - bl + tr + 2.0f * mr + br;
+    float gy = -tl - 2.0f * tc - tr + bl + 2.0f * bc + br;
+    float edge = smoothstep(0.06f, 0.16f, sqrt(gx * gx + gy * gy));
+    float3 base = col_tex.sample(s, in.uv).rgb;
+    return float4(mix(base, float3(0.06f, 0.05f, 0.09f), edge), 1.0f);
+}

@@ -923,6 +923,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             if (has_next_u && next_u > 0 && next_u <= 8) desc.clip_count = (uint8_t)next_u;
         } else if (slen == 29 && memcmp(s, "air.render_target_array_index", 29) == 0) {
             desc.kind = AIR_BIND_RENDER_TARGET_ARRAY_INDEX; has_kind = 1;
+        } else if (slen == 24 && memcmp(s, "air.viewport_array_index", 24) == 0) {
+            desc.kind = AIR_BIND_VIEWPORT_ARRAY_INDEX; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.render_target", 17) == 0) {
             desc.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             has_kind = 1;
