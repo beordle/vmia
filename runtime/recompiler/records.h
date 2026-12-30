@@ -42,6 +42,7 @@ typedef struct RcRecord {
 
 typedef struct RcRecords {
     const RcStack *s;
+    uint8_t *framed;  // of each node: it is an address in its function's frame, and no record's
     uint32_t *first;  // of each function: its values are nodes first[i] and on; first[nfuncs] is their number
     uint32_t *parent; // union-find with distances: node = parent + delta
     int64_t *delta;

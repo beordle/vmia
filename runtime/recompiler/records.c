@@ -70,12 +70,15 @@ static RcValue origin(const RcSsa *s, RcValue v, int64_t *d) {
     return v;
 }
 
-static int is_stack(const RcSsa *s, RcValue v) {
+// Whether the value (one origin() ends at) is an address in the stack: the stack pointer itself, or
+// a register that was given such an address and kept it through what ran since (frames()).
+static int is_stack(const RcRecords *r, size_t fi, const RcSsa *s, RcValue v) {
     uint32_t nops = s->base[s->f->nblocks];
     const IrGuest *g = s->f->guest;
     if (v == RC_NO_VALUE || v < nops) return 0;
     const RcDef *d = &s->defs[v - nops];
-    return g->stack_offset_count && s->slots->slots[d->slot].offset == g->stack_offsets[0];
+    if (g->stack_offset_count && s->slots->slots[d->slot].offset == g->stack_offsets[0]) return 1;
+    return r->framed[r->first[fi] + v];
 }
 
 static int is_const(const RcSsa *s, RcValue v) {
@@ -92,7 +95,7 @@ static int address(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, ui
     if (op->op != IR_LOAD && op->op != IR_STORE) return 0;
     *d = 0;
     RcValue v = origin(s, s->base[block] + op->a, d);
-    if (v == RC_NO_VALUE || is_const(s, v) || is_stack(s, v)) return 0;
+    if (v == RC_NO_VALUE || is_const(s, v) || is_stack(r, fi, s, v)) return 0;
     *node = r->first[fi] + v;
     return 1;
 }
@@ -115,13 +118,14 @@ static int by_layout(const void *a, const void *b) {
 
 // The fields of a record that are its layout's: all of them, or where some overlap, those accessed
 // most that do not overlap one taken before (of two accessed as often, the lower, then the smaller).
+// A field before the address the places are counted from is never one.
 static size_t declare(RcRecord *rec) {
     size_t n = 0;
     for (;;) {
         RcField *best = NULL;
         for (size_t k = 0; k < rec->nfields; ++k) {
             RcField *f = &rec->fields[k];
-            int free_ = !f->declared;
+            int free_ = !f->declared && f->at >= 0; // what lies before the address is not the structure's
             for (size_t o = 0; free_ && o < rec->nfields; ++o)
                 free_ = !rec->fields[o].declared || f->at + f->bytes <= rec->fields[o].at || rec->fields[o].at + rec->fields[o].bytes <= f->at;
             if (free_ && (!best || f->loads + f->stores > best->loads + best->stores)) best = f;
@@ -133,7 +137,7 @@ static size_t declare(RcRecord *rec) {
 
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; r->records && i < r->nrecords + r->nstructs; ++i) free(r->records[i].fields);
-    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record);
+    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed);
     memset(r, 0, sizeof *r);
 }
 
@@ -193,13 +197,28 @@ static int by_size(const void *a, const void *b) { // the most fields first, the
     return x->from != y->from ? (x->from < y->from ? -1 : 1) : x->to != y->to ? (x->to < y->to ? -1 : 1) : 0;
 }
 
+// Whether two records may be one structure: no field of one lies across a different field of the
+// other, and they have RC_AGREE fields in common. Without the second a record of which little is
+// known (an address only handed on) agrees with every structure and joins them all.
+#define RC_AGREE 2
 static int agree(const Set *a, const Set *b) {
+    unsigned same = 0;
     for (size_t i = 0; i < a->n; ++i)
         for (size_t k = 0; k < b->n; ++k) {
             const RcField *x = &a->f[i], *y = &b->f[k];
-            if ((x->at != y->at || x->bytes != y->bytes) && x->at < y->at + y->bytes && y->at < x->at + x->bytes) return 0;
+            if (x->at == y->at && x->bytes == y->bytes) same++;
+            else if (x->at < y->at + y->bytes && y->at < x->at + x->bytes) return 0;
         }
-    return 1;
+    return same >= RC_AGREE;
+}
+
+// Whether no known path leads to the block: one would only if a callee that was never seen to return
+// did (stack.h, RC_SP_WEAK). After a call that does not return, what follows is other code, read with
+// the registers of code that never gets there: a call there hands nothing on and a read there reads
+// nothing. (Its own loads and stores still count: such a block may be reached after all.)
+static int unreached(const RcStack *st, size_t fi, uint32_t block) {
+    const RcFuncStack *fs = &st->funcs[fi];
+    return fs->in && (fs->in[block].kind == RC_SP_WEAK || fs->in[block].kind == RC_SP_UNSEEN);
 }
 
 #define RC_RECORD_FIELDS 512 // a class takes no more from its callees: something went round and round
@@ -221,7 +240,8 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     r->parent = malloc((n ? n : 1) * sizeof *r->parent);
     r->delta = calloc(n ? n : 1, sizeof *r->delta);
     r->record = malloc((n ? n : 1) * sizeof *r->record);
-    if (!r->parent || !r->delta || !r->record) return rc_records_destroy(r), -1;
+    r->framed = calloc(n ? n : 1, 1);
+    if (!r->parent || !r->delta || !r->record || !r->framed) return rc_records_destroy(r), -1;
     for (uint32_t x = 0; x < n; ++x) r->parent[x] = x, r->record[x] = UINT32_MAX;
 
     // Inside each function: every value with what it is a copy of or a sum with; a PHI with what
@@ -229,15 +249,124 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &st->v->funcs[i];
         const RcSsa *s = &fv->ssa;
+        // What a call, a helper or a jump keeps of a register holds after it what it held before
+        // (stack.h); where paths meet, a register that held an address in the frame on each still does.
+        RcValue *before = malloc((s->ndefs ? s->ndefs : 1) * sizeof *before);
+        if (!before) return rc_records_destroy(r), -1;
+        rc_ssa_before(s, before);
+        uint32_t ndefs0 = s->base[s->f->nblocks];
+        for (int more = 1; more;) {
+            more = 0;
+            for (size_t k = 0; k < s->ndefs; ++k) {
+                const RcDef *def = &s->defs[k];
+                const RcSp *of = &st->funcs[i].of[ndefs0 + k];
+                int64_t d = 0;
+                int is = (of->kind == RC_SP_PLUS || of->kind == RC_SP_WEAK) && s->f->guest->stack_offset_count && of->base == s->f->guest->stack_offsets[0];
+                if (r->framed[r->first[i] + ndefs0 + k] || fv->slots.slots[def->slot].bytes != 8) continue;
+                if (!is && def->kind == RC_DEF_AFTER && rc_stack_carried(st, i, def)) is = is_stack(r, i, s, origin(s, before[k], &d));
+                if (!is && def->kind == RC_DEF_PHI) {
+                    uint32_t n = 0;
+                    is = 1;
+                    for (uint32_t a = 0; a < def->nargs && is; ++a) {
+                        RcValue o = origin(s, s->phi_args[def->args + a], &d);
+                        if (o == ndefs0 + k) continue;
+                        is = is_stack(r, i, s, o), n++;
+                    }
+                    is = is && n;
+                }
+                if (is) r->framed[r->first[i] + ndefs0 + k] = 1, more = 1;
+            }
+        }
         uint32_t nops = s->base[s->f->nblocks];
         for (RcValue v = 0; v < nops; ++v) {
             int64_t d = 0;
             RcValue o = origin(s, v, &d);
             if (o != RC_NO_VALUE && o != v) join(r, r->first[i] + v, r->first[i] + o, d);
         }
+        // What comes together where paths meet is one thing only where somebody reads it there: a
+        // register that held one thing on one path and another on the other, and is dead, is not.
+        // read[k]: the function reads the definition k, hands it to a callee or returns it; or
+        // one that is read is it (where paths meet, or kept through a call).
+        const RcFuncStack *fs = &st->funcs[i];
+        const RcFunc *f = p->funcs[i];
+        uint8_t *read = calloc(s->ndefs + 1, 1);
+        if (!read) return free(before), rc_records_destroy(r), -1;
+        for (uint32_t bi = 0; bi < f->nblocks; ++bi)
+            for (RcValue v = s->base[bi]; !unreached(st, i, bi) && v < s->base[bi] + f->blocks[bi]->nops; ++v)
+                if (s->reach[v] != RC_NO_VALUE && s->reach[v] >= nops) read[s->reach[v] - nops] = 1;
+        for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e) {
+            const RcValue *pre = fs->pre + (size_t)f->calls[p->calls[e].site].block * fv->slots.n;
+            if (unreached(st, i, f->calls[p->calls[e].site].block)) continue;
+            for (size_t t = 0; t < fv->slots.n; ++t)
+                if (pre[t] != RC_NO_VALUE && pre[t] >= nops && rc_stack_bit(st->funcs[p->calls[e].callee].takes, fv->slots.slots[t].offset)) read[pre[t] - nops] = 1;
+        }
+        size_t at = 0;
+        for (uint32_t bi = 0; bi < f->nblocks; ++bi) {
+            RcLeave leave;
+            if (!rc_stack_leave(st, i, bi, &at, &leave) || !leave.callers) continue;
+            for (size_t t = 0; t < fv->slots.n; ++t) {
+                RcValue w = fs->pre[(size_t)bi * fv->slots.n + t];
+                if (w != RC_NO_VALUE && w >= nops && rc_stack_bit(fs->gives, fv->slots.slots[t].offset)) read[w - nops] = 1;
+            }
+        }
+        for (int more = 1; more;) {
+            more = 0;
+            for (size_t k = 0; k < s->ndefs; ++k) {
+                const RcDef *def = &s->defs[k];
+                if (!read[k]) continue;
+                for (uint32_t a = 0; def->kind == RC_DEF_PHI && a < def->nargs; ++a) {
+                    RcValue w = s->phi_args[def->args + a];
+                    if (w != RC_NO_VALUE && w >= nops && !read[w - nops]) read[w - nops] = 1, more = 1;
+                }
+                RcValue w = def->kind == RC_DEF_AFTER && rc_stack_carried(st, i, def) ? before[k] : RC_NO_VALUE;
+                if (w != RC_NO_VALUE && w >= nops && !read[w - nops]) read[w - nops] = 1, more = 1;
+            }
+        }
+        // A definition that is always one and the same value, whichever path leads to it: what is kept
+        // through a call, a helper or a jump is what was there before, and where paths meet with the
+        // same value on each it is that value. That is known, not read. is[k]: RC_NO_VALUE not yet
+        // known, the definition itself when paths bring different values, else the value.
+        RcValue *is = malloc((s->ndefs ? s->ndefs : 1) * sizeof *is);
+        if (!is) return free(before), free(read), rc_records_destroy(r), -1;
+        for (size_t k = 0; k < s->ndefs; ++k) is[k] = RC_NO_VALUE;
+        for (int more = 1; more;) {
+            more = 0;
+            for (size_t k = 0; k < s->ndefs; ++k) {
+                const RcDef *def = &s->defs[k];
+                RcValue x = RC_NO_VALUE, self = nops + (RcValue)k;
+                if (is[k] == self) continue;
+                int kept = def->kind == RC_DEF_AFTER && before[k] != RC_NO_VALUE && rc_stack_carried(st, i, def);
+                if (def->kind == RC_DEF_ENTRY || (def->kind == RC_DEF_AFTER && !kept)) x = self;
+                for (uint32_t a = 0; a < (kept ? 1u : def->kind == RC_DEF_PHI ? def->nargs : 0u); ++a) {
+                    int64_t d = 0;
+                    RcValue w = kept ? before[k] : s->phi_args[def->args + a], o = w == RC_NO_VALUE ? w : origin(s, w, &d), y;
+                    if (w == RC_NO_VALUE) continue;
+                    y = d || o == RC_NO_VALUE ? w : o >= nops ? is[o - nops] : o;
+                    if (y == RC_NO_VALUE || y == self) continue;
+                    if (x == RC_NO_VALUE) x = y;
+                    else if (x != y) { x = self; break; }
+                }
+                if (x != is[k]) is[k] = x, more = 1;
+            }
+        }
+        for (size_t k = 0; k < s->ndefs; ++k) {
+            RcValue self = nops + (RcValue)k;
+            if (is[k] == RC_NO_VALUE || is[k] == self || fv->slots.slots[s->defs[k].slot].bytes != 8 || fv->slots.slots[s->defs[k].slot].flag) continue;
+            if (!is_stack(r, i, s, self) && !is_const(s, is[k]) && !is_stack(r, i, s, is[k])) join(r, self + r->first[i], r->first[i] + is[k], 0);
+        }
+        free(before);
         for (size_t k = 0; k < s->ndefs; ++k) {
             const RcDef *def = &s->defs[k];
-            if (def->kind != RC_DEF_PHI || fv->slots.slots[def->slot].bytes != 8 || fv->slots.slots[def->slot].flag) continue;
+            if (def->kind != RC_DEF_PHI || !read[k] || fv->slots.slots[def->slot].bytes != 8 || fv->slots.slots[def->slot].flag) continue;
+            // Different values come together here. They are read as one thing where somebody reads it there;
+            // not where they come out of more than one jump by address: what the code those jumps go to
+            // reads of a register is not what each of them left in it.
+            unsigned jumps = 0;
+            for (uint32_t a = 0; a < def->nargs; ++a) {
+                RcValue w = s->phi_args[def->args + a];
+                jumps += w != RC_NO_VALUE && w >= nops && s->defs[w - nops].kind == RC_DEF_AFTER && s->defs[w - nops].after == RC_AFTER_JUMP;
+            }
+            if (is[k] != nops + (RcValue)k || jumps > 1) continue;
             for (uint32_t a = 0; a < def->nargs; ++a) {
                 int64_t d = 0;
                 RcValue o = origin(s, s->phi_args[def->args + a], &d);
@@ -245,6 +374,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (o != RC_NO_VALUE && !d) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
             }
         }
+        free(read), free(is);
     }
     // The accesses: each a field of its class, at its place from the class's root.
     for (size_t i = 0; i < p->nfuncs; ++i) {
@@ -287,8 +417,9 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 for (size_t t = 0; t < fv->slots.n; ++t) {
                     if (fv->slots.slots[t].offset != slot->offset || fv->slots.slots[t].bytes != 8 || !fv->slots.slots[t].local) continue;
                     int64_t d = 0, d1, d2;
+                    if (unreached(st, i, f->calls[site].block)) continue;
                     RcValue o = origin(s, st->funcs[i].pre[(size_t)f->calls[site].block * fv->slots.n + t], &d);
-                    if (o == RC_NO_VALUE || is_const(s, o) || is_stack(s, o) || d) continue;
+                    if (o == RC_NO_VALUE || is_const(s, o) || is_stack(r, i, s, o) || d) continue;
                     uint32_t to = set_of(r, &b, find(r, r->first[i] + o, &d1));
                     uint32_t from = set_of(r, &b, find(r, r->first[callee] + cnops + (uint32_t)k, &d2));
                     if (b.nhands == b.hands_cap) {
@@ -313,10 +444,10 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     if (slot->bytes != 8 || slot->v128 || !slot->local || !rc_stack_bit(st->funcs[callee].gives, slot->offset)) continue;
                     int64_t d = 0, d1, d2;
                     RcValue o = origin(cs, st->funcs[callee].pre[(size_t)cb * cv->slots.n + ct], &d);
-                    if (o == RC_NO_VALUE || is_const(cs, o) || is_stack(cs, o) || d) continue;
+                    if (o == RC_NO_VALUE || is_const(cs, o) || is_stack(r, callee, cs, o) || d) continue;
                     for (size_t k = 0; k < s->ndefs; ++k) {
                         const RcDef *def = &s->defs[k];
-                        if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_CALL || def->block != f->calls[site].block) continue;
+                        if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_CALL || def->block != f->calls[site].block || unreached(st, i, def->block)) continue;
                         if (fv->slots.slots[def->slot].offset != slot->offset || fv->slots.slots[def->slot].bytes != 8) continue;
                         uint32_t from = set_of(r, &b, find(r, r->first[callee] + o, &d2));
                         uint32_t to = set_of(r, &b, find(r, r->first[i] + s->base[f->nblocks] + (uint32_t)k, &d1));
@@ -339,6 +470,14 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
             const Set *from = &b.sets[b.hands[h].from];
             Set *to = &b.sets[b.hands[h].to];
             for (size_t k = 0; k < from->n && to->n < RC_RECORD_FIELDS; ++k) {
+                // What the caller's own code reads and writes there stands: a callee that takes the address as
+                // bytes (to copy, to clear) says nothing of the fields.
+                int64_t at = from->f[k].at + b.hands[h].shift;
+                int across = 0;
+                for (size_t q = 0; q < to->n && !across; ++q)
+                    across = to->f[q].loads + to->f[q].stores && (to->f[q].at != at || to->f[q].bytes != from->f[k].bytes) &&
+                             to->f[q].at < at + (int64_t)from->f[k].bytes && at < to->f[q].at + (int64_t)to->f[q].bytes;
+                if (across) continue;
                 int got = put(to, from->f[k].at + b.hands[h].shift, from->f[k].bytes, 0, 0);
                 if (got < 0) return build_free(&b), rc_records_destroy(r), -1;
                 changed |= got;
@@ -368,7 +507,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     // The fields of each record that are declared.
     for (size_t x = 0; x < r->nrecords; ++x) {
         r->records[x].layout = UINT32_MAX, r->records[x].as = (uint32_t)x;
-        if (r->records[x].nfields && r->records[x].fields[0].at >= 0) declare(&r->records[x]);
+        if (r->records[x].nfields) declare(&r->records[x]);
     }
     // The structures: the value a caller hands and the register its callee takes are addresses of
     // one structure where their declared fields agree (none of the one overlaps one of the other
@@ -460,7 +599,7 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
     const RcSsa *s = &r->s->v->funcs[fi].ssa;
     int64_t d = 0, dr;
     RcValue o = origin(s, v, &d);
-    if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(s, o)) return 0;
+    if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(r, fi, s, o)) return 0;
     uint32_t root = find(r, r->first[fi] + o, &dr);
     if (r->record[root] == UINT32_MAX) return 0;
     *layout = r->records[r->records[r->record[root]].as].layout;
