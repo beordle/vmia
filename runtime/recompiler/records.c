@@ -257,6 +257,35 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     if (from != to) b.hands[b.nhands++] = (Hand){from, to, d1 - d2};
                 }
             }
+            // And what the callee reaches through an address it returns, the caller's value of
+            // the register after the call has too.
+            size_t csite = 0;
+            for (uint32_t cb = 0; cb < cs->f->nblocks; ++cb) {
+                RcLeave leave;
+                if (!rc_stack_leave(st, callee, cb, &csite, &leave) || !leave.callers) continue;
+                for (size_t ct = 0; ct < cv->slots.n; ++ct) {
+                    const RcSlot *slot = &cv->slots.slots[ct];
+                    if (slot->bytes != 8 || slot->v128 || !slot->local || !rc_stack_bit(st->funcs[callee].gives, slot->offset)) continue;
+                    int64_t d = 0, d1, d2;
+                    RcValue o = origin(cs, st->funcs[callee].pre[(size_t)cb * cv->slots.n + ct], &d);
+                    if (o == RC_NO_VALUE || is_const(cs, o) || is_stack(cs, o) || d) continue;
+                    for (size_t k = 0; k < s->ndefs; ++k) {
+                        const RcDef *def = &s->defs[k];
+                        if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_CALL || def->block != f->calls[site].block) continue;
+                        if (fv->slots.slots[def->slot].offset != slot->offset || fv->slots.slots[def->slot].bytes != 8) continue;
+                        uint32_t from = set_of(r, &b, find(r, r->first[callee] + o, &d2));
+                        uint32_t to = set_of(r, &b, find(r, r->first[i] + s->base[f->nblocks] + (uint32_t)k, &d1));
+                        if (b.nhands == b.hands_cap) {
+                            size_t cap = b.hands_cap ? b.hands_cap * 2 : 1024;
+                            Hand *q = realloc(b.hands, cap * sizeof *q);
+                            if (!q) return build_free(&b), rc_records_destroy(r), -1;
+                            b.hands = q, b.hands_cap = cap;
+                        }
+                        if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
+                        if (from != to) b.hands[b.nhands++] = (Hand){from, to, d1 - d2};
+                    }
+                }
+            }
         }
     }
     for (int changed = 1; changed;) {

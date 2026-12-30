@@ -9,15 +9,16 @@
 // the other plus a constant and where both come together (a PHI): such values are one record, whose
 // fields are the places and sizes of the accesses through any of them. Across a call it goes one
 // way: what the callee reaches through a register it takes, the value the caller hands in that
-// register has too (the fields "a callee's"). Not the other way: a callee that takes every kind of
+// register has too (the fields "a callee's"), and so has the caller's value of a register after the
+// call what the callee reaches through the address it returns in it. Not the other way: a callee that takes every kind of
 // record through one parameter (a collector, memcpy) would make them all one.
 //
 // So a record here is what one function sees of what an address of its own points at, itself and
 // through its callees: the same kind of record in two functions is two records, which say the same
 // of it as far as each reaches. Which are the same is not said yet.
 //
-// This is a reading, by the code alone. Not handed on yet: what a function returns to what its
-// caller gets, and an address stored in a field to what is loaded from it.
+// This is a reading, by the code alone. Not handed on yet: an address stored in a field to what is
+// loaded from it, and anything across an indirect call.
 
 #include "stack.h"
 
