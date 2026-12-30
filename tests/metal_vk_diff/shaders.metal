@@ -40663,3 +40663,59 @@ fragment float4 fs_terrain_lit_w94(VOut in [[stage_in]], texture2d<float> hmap [
     float3 base = mix(float3(0.15f, 0.45f, 0.2f), float3(0.85f, 0.82f, 0.78f), smoothstep(0.35f, 0.75f, hm.a));
     return float4(saturate(base * (0.2f + 0.8f * ndl)), 1.0f);
 }
+
+// ---- Wave 95: Compressed Texture Formats (BC1-BC7, ETC2/EAC, ASTC) ----
+fragment float4 fs_w95_sample2d(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c = t.sample(s, in.uv);
+    return float4(saturate(c.rgb), saturate(c.a));
+}
+fragment float4 fs_w95_sample2d_snorm(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c = t.sample(s, in.uv);
+    // Map signed [-1, 1] channels into [0, 1] for RGBA8UNorm diff output; preserve .a
+    return float4(saturate(c.rgb * 0.5f + 0.5f), saturate(c.a));
+}
+fragment float4 fs_w95_sample2d_hdr(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 c = t.sample(s, in.uv);
+    // Signed/unsigned HDR tone mapping into [0, 1] that preserves negative & >1 values distinctly
+    float3 m = 0.5f + 0.5f * (c.rgb / (1.0f + abs(c.rgb)));
+    return float4(saturate(m), saturate(c.a));
+}
+fragment float4 fs_w95_sample2d_mip_grid(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    // 3x2 grid sampling mip levels 0..5 explicitly (including 2x2 and 1x1 tail mips)
+    uint col = min(uint(in.uv.x * 3.0f), 2u);
+    uint row = min(uint(in.uv.y * 2.0f), 1u);
+    float lod = float(row * 3u + col);
+    float2 sub_uv = fract(in.uv * float2(3.0f, 2.0f));
+    float4 c = t.sample(s, sub_uv, level(lod));
+    return float4(saturate(c.rgb), saturate(c.a));
+}
+fragment float4 fs_w95_sample2d_grad(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    // Isotropic gradient-driven mip selection with maxAnisotropy=8 sampler
+    float g = 0.04f + in.uv.x * 0.12f;
+    float4 c = t.sample(s, in.uv * 2.0f, gradient2d(float2(g, 0.0f), float2(0.0f, g)));
+    return float4(saturate(c.rgb), saturate(c.a));
+}
+fragment float4 fs_w95_sample2d_array(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    uint col = min(uint(in.uv.x * 2.0f), 1u);
+    uint row = min(uint(in.uv.y * 2.0f), 1u);
+    uint sl = row * 2u + col;
+    float2 sub_uv = fract(in.uv * 2.0f);
+    float4 c = t.sample(s, sub_uv, sl);
+    return float4(saturate(c.rgb), saturate(c.a));
+}
+fragment float4 fs_w95_sample_cube(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    // 3x2 grid sampling all 6 cube faces (+X, -X, +Y, -Y, +Z, -Z)
+    uint col = min(uint(in.uv.x * 3.0f), 2u);
+    uint row = min(uint(in.uv.y * 2.0f), 1u);
+    uint face = row * 3u + col;
+    float2 fuv = fract(in.uv * float2(3.0f, 2.0f)) * 2.0f - 1.0f;
+    float3 dir;
+    if (face == 0u)      dir = float3( 1.0f, -fuv.y, -fuv.x);
+    else if (face == 1u) dir = float3(-1.0f, -fuv.y,  fuv.x);
+    else if (face == 2u) dir = float3( fuv.x,  1.0f,  fuv.y);
+    else if (face == 3u) dir = float3( fuv.x, -1.0f, -fuv.y);
+    else if (face == 4u) dir = float3( fuv.x, -fuv.y,  1.0f);
+    else                 dir = float3(-fuv.x, -fuv.y, -1.0f);
+    float4 c = t.sample(s, dir);
+    return float4(saturate(c.rgb), saturate(c.a));
+}
