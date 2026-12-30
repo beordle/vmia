@@ -192,6 +192,12 @@ async function openShell(browser, url, name, context = null) {
 // came from, the images the page made, and how many blocks ran in each way.
 const aotState = page => page.evaluate(() => globalThis.vmiaAot);
 
+// Waits until the modules, which come while the shell already runs, are all compiled.
+async function taken(page) {
+  await waitForPage(page, () => globalThis.vmiaAot?.taken, null, {timeout: 60000});
+  return aotState(page);
+}
+
 // Waits until what the interpreter ran was handed to the translator and came back: no request out
 // for two of the worker's rounds (1 s each).
 async function settle(page) {
@@ -224,7 +230,58 @@ async function workload(page, name) {
 }
 
 const share = counts => counts.aot / Math.max(1, counts.aot + counts.interpreted);
+// What ran since `before`: the shell's own start is the interpreter's, the modules being on their way.
+const since = (counts, before) => ({aot: counts.aot - before.aot, interpreted: counts.interpreted - before.interpreted});
 const percent = x => `${(100 * x).toFixed(2)}%`;
+
+// What the first prompt waits for: the compressed root file system and not the plain one, and no module
+// made ahead of time. The modules are held back here until the shell has answered; then they are let
+// in, and the shell runs in them. And with no compressed pack to be had, rootfs.pack does.
+// Chromium's alone: Playwright's routes are known to see a worker's requests there.
+async function promptFirst(browser, url) {
+  const context = await browser.newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
+  try {
+    const asked = [];
+    let held = 0, release;
+    const released = new Promise(resolve => release = resolve);
+    await context.route(/\/rootfs\.(pack|gzpack)$/, route => {
+      asked.push(new URL(route.request().url()).pathname);
+      return route.continue();
+    });
+    await context.route(/\/rootfs\.aot\.d\//, async route => {
+      ++held;
+      await released;
+      await route.continue();
+    });
+    const shell = await openShell(browser, url, 'prompt first', context);
+    if (!shell) return;
+    if (asked.join() === '/rootfs.gzpack') ok('prompt first: the root file system came compressed');
+    else failed('prompt first: the root file system came compressed', asked.join() || 'nothing asked for');
+    await expectOutput(shell.page, 'prompt first: a command without the modules', 'echo $((6*7))', '42');
+    let state = await aotState(shell.page);
+    if (held > 0 && state.shipped > 0 && !state.taken && state.modules.fetched === 0)
+      ok(`prompt first: the shell runs while ${held} modules are on their way`);
+    else failed('prompt first: the shell runs before the modules', JSON.stringify({held, state}));
+    release();
+    state = await taken(shell.page);
+    const before = state.counts;
+    await workload(shell.page, 'prompt first: with the modules');
+    state = await settle(shell.page);
+    const ran = since(state.counts, before);
+    if (state.modules.fetched === state.shipped && !state.modules.failed && share(ran) > 0.95)
+      ok(`prompt first: then in the modules (${percent(share(ran))} of the blocks)`);
+    else failed('prompt first: then in the modules', JSON.stringify(state));
+    await shell.page.close();
+
+    await context.unroute(/\/rootfs\.(pack|gzpack)$/);
+    await context.route(/\/rootfs\.gzpack$/, route => route.fulfill({status: 404, body: ''}));
+    const plain = await openShell(browser, url, 'prompt first: no compressed pack', context);
+    if (plain) await expectOutput(plain.page, 'prompt first: rootfs.pack in its place', 'cat /etc/alpine-release',
+                                  readFileSync(join(ROOTFS, 'etc/alpine-release'), 'utf8').trim());
+  } finally {
+    await context.close();
+  }
+}
 
 // Two visits of the page in one browser (one context: one IndexedDB), and one with ?aot=off.
 async function aheadOfTime(browser, url) {
@@ -233,7 +290,7 @@ async function aheadOfTime(browser, url) {
     // The first: the shipped image's modules are fetched; what the interpreter runs is translated here.
     const first = await openShell(browser, url, 'aot: first visit', context);
     if (!first) return;
-    let state = await aotState(first.page);
+    let state = await taken(first.page);
     if (state.shipped > 0 && state.modules.fetched === state.shipped && state.modules.fromStore === 0 && !state.modules.failed)
       ok(`aot: first visit fetched the ${state.shipped} shipped modules (prompt after ${first.ms} ms)`);
     else failed('aot: first visit', `modules ${JSON.stringify(state.modules)} of ${state.shipped}`);
@@ -250,11 +307,12 @@ async function aheadOfTime(browser, url) {
     // The second: everything from the store, nothing fetched, nothing translated again.
     const second = await openShell(browser, url, 'aot: second visit', context);
     if (!second) return;
-    state = await aotState(second.page);
+    state = await taken(second.page);
     if (state.modules.fetched === 0 && state.modules.fromStore >= state.shipped && state.made.loaded > 0 && !state.modules.failed)
       ok(`aot: second visit took ${state.modules.fromStore} modules and ${state.made.loaded} images made here from the store, ` +
         `fetched none (prompt after ${second.ms} ms; the first: ${first.ms} ms)`);
     else failed('aot: second visit from the store', JSON.stringify(state));
+    const before = state.counts;
     const secondMs = await workload(second.page, 'aot: second visit');
     state = await settle(second.page);
     // A region's new blocks go to the translator four at a time (worker.mjs, translateMore), so fewer
@@ -262,9 +320,10 @@ async function aheadOfTime(browser, url) {
     const left = state.counts.recorded, regions = state.modules.fromStore;
     if (state.made.built === 0 && left < 4 * regions) ok(`aot: second visit translated nothing again (${left} blocks short of a batch)`);
     else failed('aot: second visit translated again', JSON.stringify({made: state.made, recorded: left, regions}));
-    if (share(state.counts) >= 0.999)
-      ok(`aot: second visit ahead of time: ${percent(share(state.counts))} of ${state.counts.aot + state.counts.interpreted} blocks`);
-    else failed('aot: second visit ahead of time', JSON.stringify(state.counts));
+    const ran = since(state.counts, before);
+    if (share(ran) >= 0.999)
+      ok(`aot: second visit ahead of time: ${percent(share(ran))} of ${ran.aot + ran.interpreted} blocks`);
+    else failed('aot: second visit ahead of time', JSON.stringify({before, after: state.counts}));
     await second.page.close();
 
     // Every block in the interpreter, to compare.
@@ -953,12 +1012,14 @@ try {
       const query = `?wisp=${encodeURIComponent(`${relay.url}?token=page`)}&dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
       const third = await openShell(browser, plain.url + query, 'wisp');
       if (third) {
+        const before = (await taken(third.page)).counts;
         await expectOutput(third.page, 'wisp: wget through the relay', `wget -q -O- http://web.test:${web.address().port}/page`,
                            'hello from /page');
         // The network and the code made ahead of time together: the page's default.
         const state = await settle(third.page);
-        if (state.counts.aot > state.counts.interpreted && !state.made.failed)
-          ok(`wisp: with code made ahead of time (${percent(share(state.counts))} of the blocks; ${state.made.built} images made here)`);
+        const ran = since(state.counts, before);
+        if (ran.aot > ran.interpreted && !state.made.failed)
+          ok(`wisp: with code made ahead of time (${percent(share(ran))} of the blocks; ${state.made.built} images made here)`);
         else failed('wisp: with code made ahead of time', JSON.stringify(state));
         await third.context.close();
       }
@@ -990,6 +1051,7 @@ try {
       web.close();
 
       // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
+      if (workloadWant && engine === 'chromium') await promptFirst(browser, plain.url);
       if (workloadWant) await aheadOfTime(browser, plain.url);
       else note('aot: no VMIA_TEST_ROOTFS: not tried');
     } finally {
