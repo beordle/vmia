@@ -76,7 +76,7 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
-import {RangeBlocks} from './blocks.mjs';
+import {RangeBlocks, rangeReader} from './blocks.mjs';
 
 // A lazy source over HTTP is read in blocks of 1 MiB (a request each, or fewer), of which the instance
 // keeps 128 MiB at most, whatever the number of its workers (blocks.mjs).
@@ -482,6 +482,7 @@ export class Vmia {
   #activeSteps = 0; // count of runnable CPU slices (next === 0n), for host idle/active detection
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #aheadWorker = null;  // reads the lazy sources ahead (readAhead)
   #asyncImage = null;   // non-blocking async range cache for rootfs.pack (per-thread kernel I/O park)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
   #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
@@ -2964,6 +2965,11 @@ export class Vmia {
     await Promise.all([...list, ...pool].map(w => w.terminate?.()));
   }
 
+  #stopReadAhead() {
+    this.#aheadWorker?.terminate();
+    this.#aheadWorker = null;
+  }
+
   #alloc(size) { return this.#exports.vmia_alloc(size) >>> 0; }
 
   // A copy of `bytes` in the module's memory, which the module keeps.
@@ -3013,13 +3019,38 @@ export class Vmia {
   // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again. The other
   // workers of vmia-mt.wasm read it from `url` themselves, or from `readUrl`, a place to read that no
   // snapshot is to refer to (a local file); with neither, what needs it runs on the first worker.
+  // Without `readRange` the first worker reads `url` as they do, with them through one cache.
   snapshotSource(size, readRange, options = {}) {
+    let blocks = null;
+    if (!readRange) {
+      blocks = RangeBlocks.create(Number(size), SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
+      readRange = rangeReader(options.url, blocks, options.etag);
+    }
     this.#snapshotSize = BigInt(size);
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
     const rangeUrl = options.readUrl || options.url || '';
-    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag);
+    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag, blocks);
+  }
+
+  // Before the sources of the instance are registered: their blocks are read ahead from now on, by a
+  // worker of its own, where one can be (shared memory, a browser). Nothing depends on it.
+  async readAhead() {
+    if (this.#aheadWorker || typeof SharedArrayBuffer === 'undefined' || typeof Worker !== 'function') return;
+    let worker;
+    try {
+      worker = new Worker(new URL('./read_ahead_worker.mjs', import.meta.url), {type: 'module'});
+    } catch {
+      return;
+    }
+    // It must run by the time the first worker sleeps for a block, whose event loop starts it.
+    const ready = await new Promise(resolve => {
+      worker.onmessage = () => resolve(true);
+      worker.onerror = event => { event.preventDefault?.(); resolve(false); };
+    });
+    if (ready) this.#aheadWorker = worker;
+    else worker.terminate();
   }
 
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
@@ -3209,6 +3240,7 @@ export class Vmia {
         bring([b], s.blocks.arrived(b).then(() => s.blocks.has(b) ? undefined : fetchBlocks([b])));
       else missing.push(b);
     }
+    if (missing.length && s.blocks instanceof RangeBlocks) for (const b of missing) s.blocks.use(b);
     if (missing.length) bring(missing, fetchBlocks(missing));
     const waits = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3341,9 +3373,12 @@ export class Vmia {
   // The helpers read the source at `url` themselves, all through one cache of its blocks (blocks.mjs):
   // the first worker's own, when it has one.
   #shareSource(type, url, size, etag = '', blocks = null) {
-    if (!url || !this.#workers.length) return;
-    if (!url.startsWith('file:')) blocks ??= RangeBlocks.create(size, SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
-    this.#tellHelpers({type, url, size, etag, blocks: blocks?.handle});
+    if (!url) return;
+    if (this.#workers.length) {
+      if (!url.startsWith('file:')) blocks ??= RangeBlocks.create(size, SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
+      this.#tellHelpers({type, url, size, etag, blocks: blocks?.handle});
+    }
+    if (blocks?.shared) this.#aheadWorker?.postMessage({url, etag, blocks: blocks.handle});
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
@@ -3367,8 +3402,11 @@ export class Vmia {
                                       {...options, blockSize: options.blockSize || SOURCE_BLOCK_BYTES});
     const {blockSize} = s;
     const slots = Math.max(options.maxBlocks || SOURCE_BLOCKS, Math.ceil(SOURCE_LEAST_BYTES / blockSize));
-    s.blocks = RangeBlocks.create(s.size, blockSize, slots, this.#workers.length > 0);
-    s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback : null;
+    const shared = this.#workers.length > 0 || Boolean(this.#aheadWorker);
+    s.blocks = RangeBlocks.create(s.size, blockSize, slots, shared);
+    // What vmia_main reads before the guest runs cannot wait for the event loop.
+    s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback
+      : options.url && typeof XMLHttpRequest === 'function' ? rangeReader(options.url, s.blocks, options.etag) : null;
     this.#asyncImage = s;
     // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
     await this.#fetchAsyncSourceBlocks(s, 0, 0);
@@ -4900,6 +4938,7 @@ export class Vmia {
       this.#jitCandidates = undefined;
       this.#jitRecording = undefined;
       this.#jitCache = undefined;
+      this.#stopReadAhead();
       if (this.#workers.length > 0 || this.#guestPool.length > 0) await this.#stopMtWorkers();
     }
   }

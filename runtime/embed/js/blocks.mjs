@@ -7,9 +7,10 @@
 const WAIT_MS = 10000; // for another worker's fetch, before one of its own
 
 // For each slot: the block in it, plus one (0: none); how many copy from it now, or BUSY while its
-// bytes change; when it was used last. The words of all come first.
-const CLOCK = 0, FETCHED = 1, CLAIMING = 2, HEADER = 3;
-const TAG = 0, HOLDERS = 1, USED = 2, WORDS = 3;
+// bytes change; when it was used last; whether it was read ahead and not used yet. The words of all
+// come first, after the header, which ends in the ring of the blocks used last (`used`).
+const CLOCK = 0, FETCHED = 1, CLAIMING = 2, USES = 3, RING = 4, RING_SIZE = 64, HEADER = RING + RING_SIZE;
+const TAG = 0, HOLDERS = 1, USED = 2, AHEAD = 3, WORDS = 4;
 const BUSY = -1;
 
 export class RangeBlocks {
@@ -43,6 +44,8 @@ export class RangeBlocks {
     }
   }
 
+  get shared() { return !(this.handle.buffer instanceof ArrayBuffer); }
+
   #at(slot, word) { return HEADER + slot * WORDS + word; }
 
   #busy(slot) { return Atomics.load(this.#words, this.#at(slot, HOLDERS)) === BUSY; }
@@ -70,6 +73,8 @@ export class RangeBlocks {
     }
     if (Atomics.load(this.#words, this.#at(slot, TAG)) === block + 1) {
       Atomics.store(this.#words, this.#at(slot, USED), Atomics.add(this.#words, CLOCK, 1));
+      const ahead = this.#at(slot, AHEAD);
+      if (Atomics.load(this.#words, ahead) && Atomics.exchange(this.#words, ahead, 0)) this.use(block);
       return slot;
     }
     this.#release(slot); // another block's since
@@ -147,8 +152,10 @@ export class RangeBlocks {
     Atomics.notify(this.#words, this.#at(slot, HOLDERS));
   }
 
-  fill(slot, bytes) {
+  // `ahead`: nobody asked for it yet.
+  fill(slot, bytes, ahead = false) {
     this.#data.set(bytes, slot * this.blockSize);
+    Atomics.store(this.#words, this.#at(slot, AHEAD), ahead ? 1 : 0);
     Atomics.store(this.#words, this.#at(slot, USED), Atomics.add(this.#words, CLOCK, 1));
     Atomics.add(this.#words, FETCHED, 1);
     this.#settle(slot);
@@ -157,6 +164,33 @@ export class RangeBlocks {
   abandon(slot) {
     Atomics.store(this.#words, this.#at(slot, TAG), 0);
     this.#settle(slot);
+  }
+
+  // A reader wants the block, which it has to fetch, or uses it, which was read ahead: for the worker
+  // that reads ahead (read_ahead.mjs), if there is one.
+  use(block) {
+    const at = Atomics.add(this.#words, USES, 1);
+    Atomics.store(this.#words, RING + (at >>> 0) % RING_SIZE, block);
+    Atomics.notify(this.#words, USES);
+  }
+
+  get uses() { return Atomics.load(this.#words, USES); }
+
+  // Calls `each` with the blocks used since `uses` was `seen`, once there are any, and gives the count
+  // to go on from. Of more than RING_SIZE only the last; one that is being noted now may be read wrong.
+  async used(seen, each) {
+    for (let now; (now = this.uses) === seen;) {
+      if (typeof Atomics.waitAsync === 'function') {
+        const {async, value} = Atomics.waitAsync(this.#words, USES, seen);
+        if (async) await value;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    }
+    const now = this.uses;
+    for (let left = Math.min(now - seen >>> 0, RING_SIZE); left > 0; --left)
+      each(Atomics.load(this.#words, RING + (now - left >>> 0) % RING_SIZE));
+    return now;
   }
 
   // As a Map's: keeps the block's bytes, a copy of them, when there is a slot for them. They are there
@@ -221,7 +255,9 @@ export function rangeReader(url, blocks, etag = '') {
       done += part.length;
       if (blocks.read(at, part)) continue;
       let slot = blocks.claim(block);
-      if (slot < 0) {
+      if (slot >= 0) {
+        blocks.use(block);
+      } else {
         blocks.waitFor(block);
         if (blocks.read(at, part)) continue;
         slot = blocks.claim(block);

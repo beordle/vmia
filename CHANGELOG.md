@@ -36,6 +36,10 @@ The first public development line. Everything below is new to users of this repo
   64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
   move whole pages at once, wherever source and destination are
   (`runtime/refactor/61-regions.md`, section 10.7).
+- In the browser page, a snapshot or a root file system that is loaded lazily (`?restore=`, `?lazyRoot=1`) is
+  read ahead, several blocks at once, where the page has shared memory: a 316 MB session's restore over the
+  Internet took 6 seconds instead of 125 (`runtime/refactor/43-lazy-snapshot-cos.md`, section 4.2). A restored
+  program is translated for the next visit as one that was started is.
 - In the browser page on several workers (`?mt=1`), a program that draws, plays sound or uses the network
   runs beside its own other threads: only the calls that need the page's objects go to the first worker,
   and what a program submits to the GPU is queued there while the program goes on

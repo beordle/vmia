@@ -338,7 +338,7 @@ self.onmessage = async ({ data }) => {
         f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
         f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
         f"const {{ nextTurn, WakeWord }} = (() => {{\n{turns_js}\nreturn {{ nextTurn, WakeWord }};\n}})();\n"
-        f"const {{ RangeBlocks }} = (() => {{\n{blocks_js}\nreturn {{ RangeBlocks }};\n}})();\n"
+        f"const {{ RangeBlocks, rangeReader }} = (() => {{\n{blocks_js}\nreturn {{ RangeBlocks, rangeReader }};\n}})();\n"
         f"const {{ audioImports }} = (() => {{\n{audio_js}\nreturn {{ audioImports }};\n}})();\n"
         f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
         f"const {{ instrumentNativeWasm }} = (() => {{\n{stream_instr_js}\nreturn {{ instrumentNativeWasm }};\n}})();\n"

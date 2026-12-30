@@ -5,7 +5,8 @@
 //
 // First the cache itself, with and without shared memory; then several threads that read the same
 // source through one, much smaller than the source: what each reads is the source's, and a block that
-// several want at once is fetched once. With a build and an Alpine root file system, a guest
+// several want at once is fetched once. Then the read-ahead (read_ahead.mjs): which blocks it asks for,
+// and that readers of a slow source wait for few of theirs with it. With a build and an Alpine root file system, a guest
 // reads its files through it, more than it holds: with vmia-mt.wasm from every worker.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -20,6 +21,7 @@ import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads'
 
 const js = new URL('../../runtime/embed/js/', import.meta.url);
 const {RangeBlocks, rangeReader} = await import(new URL('blocks.mjs', js));
+const {ReadAhead, readAhead} = await import(new URL('read_ahead.mjs', js));
 
 // An HTTP server as a synchronous request sees it: Node has no XMLHttpRequest. `respond` is given the
 // range and If-Match's value, and gives {status, etag, bytes}.
@@ -40,7 +42,7 @@ function serve(respond) {
   };
 }
 
-const BLOCK = 4096, SIZE = 40 * BLOCK + 123, CONTESTS = 40;
+const BLOCK = 4096, SIZE = 40 * BLOCK + 123, CONTESTS = 40, SLOW_MS = 30;
 const byteAt = i => (i * 31 + (i >>> 12) * 7) & 255;
 const part = (from, to) => Uint8Array.from({length: to - from}, (_, i) => byteAt(from + i));
 const same = (bytes, from) => bytes.every((byte, i) => byte === byteAt(from + i));
@@ -62,6 +64,22 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
     Atomics.wait(sleep, 0, 0, 20); // long enough for the first worker to want the block as well
     return {status: 206, etag: 'one', bytes: range(from, to)};
   });
+} else if (!isMainThread && workerData.slow) { // reads its part of a slow source, from one end to the other
+  const {handle, slow, from, to} = workerData;
+  const counts = new Int32Array(slow), sleep = new Int32Array(new SharedArrayBuffer(4));
+  serve((a, b) => {
+    Atomics.add(counts, 0, 1);
+    Atomics.wait(sleep, 0, 0, SLOW_MS);
+    return {status: 206, etag: 'one', bytes: part(a, b)};
+  });
+  const read = rangeReader('http://source/', new RangeBlocks(handle), 'one');
+  const dst = new Uint8Array(1000);
+  let wrong = 0;
+  for (let at = from; at < to; at += dst.length) {
+    const piece = dst.subarray(0, Math.min(dst.length, to - at));
+    if (read(BigInt(at), piece.length, piece) !== 0 || !same(piece, at)) ++wrong;
+  }
+  parentPort.postMessage(wrong);
 } else if (!isMainThread) {
   const {handle, requests, id, rounds} = workerData;
   const counts = new Int32Array(requests), sleep = new Int32Array(new SharedArrayBuffer(4));
@@ -231,6 +249,41 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
   for (let b = 0; b < 8; ++b) held.push(after.claim(100 + b)); // no slot was left held
   assert.deepEqual(held.sort(), [0, 1, 2, 3, 4, 5, 6, 7]);
   console.log(`range_blocks: ${threads} threads, ${threads * rounds} reads, ${counts[0]} requests ok`);
+
+  // What is read ahead: nothing for a use that follows no other, more the longer a reader goes on, never
+  // past the end or twice; two readers at once, and one that is a little out of order.
+  const ahead = new ReadAhead(100, 16);
+  const asked = (...uses) => uses.map(b => { const [a, z] = ahead.used(b); return z > a ? `${a}-${z - 1}` : ''; }).join(' ');
+  assert.equal(asked(10, 50, 7, 90), '   ');
+  assert.equal(asked(11, 51, 12, 13, 14, 15), '12-13 52-53 14-16  17-22 ');
+  assert.equal(asked(53, 52, 54), '54-57  ');
+  assert.equal(asked(91, 92, 93, 94, 95, 96, 97, 98, 99), '92-93 94-96  97-99     ');
+  assert.equal(asked(30, 30, 31, 31), '  32-33 ');
+
+  // Two readers of a slow source, each in its half: with the read-ahead, what it brings they do not
+  // ask for, and nothing is asked for twice; also when some of its requests fail.
+  for (const fails of [0, 3]) {
+    const slow = new SharedArrayBuffer(4), handle = RangeBlocks.create(SIZE, BLOCK, 41).handle;
+    const brought = [];
+    let failed = 0;
+    void readAhead(new RangeBlocks(handle), async (from, to) => {
+      const fail = brought.push(from / BLOCK) % fails === 0; // never with none to fail
+      await new Promise(resolve => setTimeout(resolve, SLOW_MS));
+      if (fail) throw new Error(`no network ${++failed}`);
+      return part(from, to);
+    }, {most: 8});
+    const began = performance.now(), half = 20 * BLOCK;
+    const wrong = await Promise.all([[0, half], [half, SIZE]].map(([from, to]) => new Promise((resolve, reject) => {
+      const worker = new Worker(new URL(import.meta.url), {workerData: {handle, slow, from, to}});
+      worker.once('message', resolve).once('error', reject);
+    })));
+    const own = Atomics.load(new Int32Array(slow), 0), ms = performance.now() - began;
+    assert.deepEqual(wrong, [0, 0]);
+    assert.equal(new Set(brought).size, brought.length, `twice: ${brought}`);
+    assert.equal(own + brought.length - failed, 41);
+    if (!fails) assert.ok(own <= 14, `${own} blocks were waited for`);
+    console.log(`range_blocks: read ahead ${brought.length - failed} of 41 blocks, ${failed} requests failed, ${ms.toFixed(0)} ms ok`);
+  }
 
   const [wasmPath, rootfs] = process.argv.slice(2);
   if (wasmPath) await guest(wasmPath, rootfs);

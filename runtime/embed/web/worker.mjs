@@ -225,11 +225,8 @@ function follow(lost, prefer) {
     }
   });
 }
-const rangeReaders = [];
 
-// Creates a synchronous HTTP 206 Range reader inside the Web Worker using synchronous
-// XMLHttpRequest (supported in Web Workers across Chrome, Safari, and Firefox without needing
-// nested Workers or SharedArrayBuffer/COOP/COEP).
+// A file on an HTTP server that is read in parts (Range), with no more of it than its size known yet.
 async function createCosRangeReader(rawUrl) {
   const url = new URL(rawUrl, import.meta.url).href;
   const head = await fetch(url, {method: 'HEAD', cache: 'no-store'});
@@ -238,29 +235,6 @@ async function createCosRangeReader(rawUrl) {
   const etag = head.headers.get('etag') || '';
   if (!size) throw new Error(`${rawUrl}: missing Content-Length`);
 
-  const stats = {reqs: 0, bytes: 0};
-  const readRangeSync = (offsetBig, length, dst) => {
-    try {
-      const xhr = new XMLHttpRequest();
-      xhr.open('GET', url, false);
-      xhr.responseType = 'arraybuffer';
-      xhr.setRequestHeader('Range', `bytes=${offsetBig}-${offsetBig + BigInt(length) - 1n}`);
-      if (etag) xhr.setRequestHeader('If-Match', etag);
-      xhr.send(null);
-      if (xhr.status === 206) {
-        const bytes = new Uint8Array(xhr.response);
-        if (bytes.length !== length) return -5;
-        dst.set(bytes);
-        stats.reqs++;
-        stats.bytes += length;
-        return 0;
-      }
-      if (xhr.status === 412) return -116; // -ESTALE
-      return -5;
-    } catch {
-      return -5;
-    }
-  };
   const readRangeAsync = async (offset, length) => {
     const headers = {Range: `bytes=${offset}-${offset + length - 1}`};
     if (etag) headers['If-Match'] = etag;
@@ -269,14 +243,9 @@ async function createCosRangeReader(rawUrl) {
       res.body?.cancel().catch(() => {});
       throw new Error(`${rawUrl}: HTTP ${res.status} for a range`);
     }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    stats.reqs++;
-    stats.bytes += bytes.length;
-    return bytes;
+    return new Uint8Array(await res.arrayBuffer());
   };
-  const reader = {url, size, etag, stats, readRangeSync, readRangeAsync, close: () => {}, lazy: true};
-  rangeReaders.push(reader);
-  return reader;
+  return {url, size, etag, readRangeAsync};
 }
 
 // `bytes` with a carriage return before each line feed that has none.
@@ -584,12 +553,12 @@ onmessage = async ({data}) => {
         })
       : null;
     trail('vmia.wasm instantiated');
+    if (useLazyRoot || data.restore) await vmia.readAhead();
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
       await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {
         url: rootReader.url,
         etag: rootReader.etag,
-        syncFallback: rootReader.readRangeSync,
       });
       trail(`lazy COS rootfs mounted (${rootfsPath}, async 1 MiB Range blocks)`);
     } else {
@@ -603,11 +572,17 @@ onmessage = async ({data}) => {
       else if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
-    const startAotSchedulers = () => {
+    // Starts the instance with vmia's arguments, however it starts (a program, a snapshot): what
+    // it runs from then on is translated on the side and counted.
+    const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
+    const start = (args, options) => {
+      const [verb, ...rest] = args;
+      const running = vmia.run([verb, ...aotFlag, ...rest], options);
       aot.startMs = performance.now() - began;
       if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
       setInterval(report, 500);
       report();
+      return running;
     };
     if (data.webrtcPort) {
       postMessage({type: 'status', text: 'Restoring via WebRTC P2P Post-copy…'});
@@ -628,7 +603,7 @@ onmessage = async ({data}) => {
       });
       vmia.snapshotSourceAsync(data.webrtcSize, readRange, {headBytes: data.webrtcHeadSize});
       const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
-      const running = vmia.run(restoreArgs, {stdin: true});
+      const running = start(restoreArgs, {stdin: true});
       const stopDrain = vmia.startBackgroundDrain(() => port.postMessage({type: 'finish'}));
       const ms = (performance.now() - began).toFixed(0);
       postMessage({
@@ -646,7 +621,7 @@ onmessage = async ({data}) => {
       const pc = await connectPostCopyWs(data.postcopy);
       vmia.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), {headBytes: pc.headSize});
       const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
-      const running = vmia.run(restoreArgs, {stdin: true});
+      const running = start(restoreArgs, {stdin: true});
       const stopDrain = vmia.startBackgroundDrain(() => pc.finish());
       const ms = (performance.now() - began).toFixed(0);
       postMessage({
@@ -668,8 +643,7 @@ onmessage = async ({data}) => {
       if (canSab) {
         const snapReader = await createCosRangeReader(data.restore);
         snapSize = snapReader.size;
-        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: snapReader.url});
-        reqLabel = `, ${snapReader.stats.reqs} Range reqs`;
+        vmia.snapshotSource(snapReader.size, null, {url: snapReader.url, etag: snapReader.etag});
       } else {
         const asyncReader = await createAsyncHttpRangeReader(data.restore);
         snapSize = asyncReader.size;
@@ -679,7 +653,7 @@ onmessage = async ({data}) => {
         });
         reqLabel = ' (async no-SAB)';
       }
-      const running = vmia.run(restoreArgs, isDesktop ? {} : {stdin: true});
+      const running = start(restoreArgs, isDesktop ? {} : {stdin: true});
       const ms = (performance.now() - began).toFixed(0);
       const mtLabel = vmia.workers > 1 ? `, ${vmia.workers} cores` : '';
       postMessage({
@@ -689,7 +663,6 @@ onmessage = async ({data}) => {
       postMessage({type: 'exit', status: await running});
       return;
     }
-    const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
     const instRes = installerReady ? await installerReady : null;
     appInstaller = instRes?.inst || await AppInstaller.open(vmia.translator());
     const warm = instRes ? instRes.warm : (!skipWarm && appInstaller.available ? await appInstaller.loadWarmSnapshot(currentAppKey) : null);
@@ -710,11 +683,10 @@ onmessage = async ({data}) => {
             new Uint8Array(await warm.file.slice(off, off + len).arrayBuffer()), {blockSize: 65536});
         }
         const restoreArgs = ['restore', '--lazy', '--gui', ...gpu, ...audio, ...egressOf(data),
-                             ...sourceOf(data), ...aotFlag, '--remap', '/', '--remap', '/tmp',
+                             ...sourceOf(data), '--remap', '/', '--remap', '/tmp',
                              '--root', 'rootfs', 'opfs://warm'];
         trail(`instant-booting from warm OPFS snapshot (${(warm.size / 1048576).toFixed(1)} MiB)`);
-        const running = vmia.run(restoreArgs);
-        startAotSchedulers();
+        const running = start(restoreArgs);
         const kind = screen?.kind ?? 'nothing yet';
         const bootMs = (performance.now() - began).toFixed(0);
         postMessage({
@@ -732,11 +704,10 @@ onmessage = async ({data}) => {
         postMessage({type: 'exit', status});
         return;
       }
-      const args = ['run', data.guiSettings ? `--gui=${data.guiSettings}` : '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
+      const args = ['run', data.guiSettings ? `--gui=${data.guiSettings}` : '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data),
                     '-w', '/root', 'rootfs', ...data.gui];
       trail('starting desktop');
-      const running = vmia.run(args);
-      startAotSchedulers();
+      const running = start(args);
       const kind = screen?.kind ?? 'nothing yet';
       postMessage({
         type: 'ready',
@@ -747,20 +718,18 @@ onmessage = async ({data}) => {
       return;
     }
     if (Array.isArray(data.command) && data.command.length) {
-      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
+      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data),
                     '-w', '/root', 'rootfs', ...data.command];
-      const running = vmia.run(args, {stdin: true});
-      startAotSchedulers();
+      const running = start(args, {stdin: true});
       postMessage({type: 'ready', text: `Running ${data.command[0]}${gpuBackend}`});
       postMessage({type: 'exit', status: await running});
       return;
     }
     const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data), ...sourceOf(data),
-                  ...aotFlag, '-w', '/root', 'rootfs', '/bin/sh', '-l'];
+                  '-w', '/root', 'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
-    const running = vmia.run(args, {terminal: size});
+    const running = start(args, {terminal: size});
     trail('shell started');
-    startAotSchedulers();
     // In plain words for the status line; how it runs (isolated, threads, the code made ahead of
     // time) for whoever opens the console.
     console.info(`vmia: ${data.isolated ? 'cross-origin isolated (vmia-mt.wasm)' : 'not cross-origin isolated (vmia.wasm)'}` +
