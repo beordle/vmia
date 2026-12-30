@@ -120,12 +120,14 @@ static void darwin_mach_discard_packet(DarwinAbiState *state, const DarwinHost *
 
 void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     if (port->receiver && darwin->service_receiver_close) darwin->service_receiver_close(port->receiver);
+    int need_reap = port->messages != NULL;
     while (port->messages) darwin_mach_discard_packet(state, darwin, port);
     if (port->channel_owner && state->channels && port->channel_owner == state->channels->table->self) {
+        need_reap = 1;
         darwin_mach_drain_channel_send_once(state, port->channel);
         kernel_channel_release(state->channels, port->channel, port->channel_owner);
     }
-    kernel_instance_reap_backings(state->memory_instance);
+    if (need_reap) kernel_instance_reap_backings(state->memory_instance);
     if (port->members) {
         for (size_t word = 0; word < DARWIN_PORT_WORDS; ++word)
             for (uint64_t members = port->members[word]; members; members &= members - 1)
@@ -150,7 +152,7 @@ void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPo
         wait->result = DARWIN_MACH_SEND_INVALID_DEST;
         kernel_blocker_signal(wait->blocker, 0);
     }
-    kernel_darwin_workqueue_mach_removed(state, port->name);
+    if (state->workqueue.event_high_water) kernel_darwin_workqueue_mach_removed(state, port->name);
     int had_kevent = 0;
     if (state->kevent_virtual_count) {
         uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(port->name)];

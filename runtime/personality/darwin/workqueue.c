@@ -1511,11 +1511,20 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         !guest_user_range((GuestAddress){changes}, count * sizeof(DarwinKevent)) ||
         !guest_user_range((GuestAddress){receipts}, capacity * sizeof(DarwinKevent)))
         return -LINUX_EINVAL;
-    int written = 0;
+    if (!count) return 0;
+    enum { BATCH_MAX = 16 };
+    DarwinKevent in_buf[BATCH_MAX], out_buf[BATCH_MAX];
+    const int batch_in = count <= BATCH_MAX;
+    if (batch_in && workqueue_copy_in(task, changes, in_buf, (size_t)count * sizeof(DarwinKevent)))
+        return kevent_fault(task, "change-read");
+    int written = 0, buffered = 0;
     for (uint64_t i = 0; i < count; ++i) {
         DarwinKevent event;
-        if (workqueue_copy_in(task, changes + i * sizeof(event), &event, sizeof(event)))
+        if (batch_in) {
+            event = in_buf[i];
+        } else if (workqueue_copy_in(task, changes + i * sizeof(event), &event, sizeof(event))) {
             return kevent_fault(task, "change-read");
+        }
         if (touched_non_sync) {
             uint32_t cmd = event.fflags & NOTE_WL_COMMANDS;
             int is_sync = event.filter == EVFILT_WORKLOOP && !(event.flags & EV_DELETE) &&
@@ -1526,13 +1535,23 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         int result = workqueue_event_change(task, darwin, workloop, &event, &fault);
         if (!result && !(event.flags & EV_RECEIPT)) continue;
         if ((uint64_t)written == capacity) {
+            if (buffered && workqueue_copy_out(task, receipts + (uint64_t)(written - buffered) * sizeof(event),
+                                               out_buf, (size_t)buffered * sizeof(event)))
+                return kevent_fault(task, "receipt-write");
             if (result == -LINUX_EFAULT) return kevent_fault(task, "apply-change");
             return result ? result : -LINUX_ENOMEM;
         }
         event.flags |= EV_ERROR;
         event.data = result ? darwin_abi_errno(-result) : 0;
-        if (workqueue_copy_out(task, receipts + (uint64_t)written * sizeof(event), &event, sizeof(event)))
-            return kevent_fault(task, "receipt-write");
+        if (buffered < BATCH_MAX) {
+            out_buf[buffered++] = event;
+        } else {
+            if (workqueue_copy_out(task, receipts + (uint64_t)(written - buffered) * sizeof(event),
+                                   out_buf, (size_t)buffered * sizeof(event)))
+                return kevent_fault(task, "receipt-write");
+            buffered = 0;
+            out_buf[buffered++] = event;
+        }
         if (result) {
             DarwinAbiThread *thread = kernel_darwin_thread(task);
             thread->receipt_filter = event.filter;
@@ -1551,6 +1570,9 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         }
         ++written;
     }
+    if (buffered && workqueue_copy_out(task, receipts + (uint64_t)(written - buffered) * sizeof(DarwinKevent),
+                                       out_buf, (size_t)buffered * sizeof(DarwinKevent)))
+        return kevent_fault(task, "receipt-write");
     return written;
 }
 
@@ -1773,7 +1795,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     if (polling || touched_non_sync) kernel_darwin_poll_mach(task, darwin);
     if (polling && !changes) {
         workloop_unsuppress(task->process, workloop);
-        int64_t now_mono = kernel_clock_monotonic_ns();
+        int64_t now_mono = 0;
         size_t max_w = (queue->event_high_water + 63) >> 6;
         if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
         for (size_t w = 0; w < max_w; ++w) {
@@ -1784,6 +1806,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                 refresh_process_watch(task->process, &queue->events[(w << 6) | bit]);
             }
             uint64_t tbits = queue->timer_bits[w];
+            if (tbits && !now_mono) now_mono = kernel_clock_monotonic_ns();
             while (tbits) {
                 unsigned bit = (unsigned)__builtin_ctzll(tbits);
                 tbits &= tbits - 1;

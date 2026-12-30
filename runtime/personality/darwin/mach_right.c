@@ -15,16 +15,13 @@
 
 int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
                                        uint32_t options, uint32_t limit, uint64_t guard, int kind) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) != sizeof(uint32_t))
-        return DARWIN_KERN_INVALID_ADDRESS;
     uint32_t name = darwin_receive_port(state, options, limit, guard);
     if (!name) return DARWIN_KERN_NO_SPACE;
-    DarwinPort *port = darwin_port(state, name);
     if (guest_copy_out(memory, address, &name, sizeof(name))) {
-        darwin_port_clear(state, port);
+        darwin_port_clear(state, darwin_port(state, name));
         return DARWIN_KERN_INVALID_ADDRESS;
     }
-    darwin_port_set_kind(state, port, kind);
+    if (kind != DARWIN_PORT_RECEIVE) darwin_port_set_kind(state, darwin_port(state, name), kind);
     return DARWIN_KERN_SUCCESS;
 }
 
