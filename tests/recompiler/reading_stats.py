@@ -13,5 +13,5 @@ print("reading: %d functions, %d lines (median %d, longest %d); %d goto to %d la
       " that are not parameters, %d of them the stack pointer; %d statements move the stack pointer; %d accesses of"
       " memory; %d calls and jumps by address" % (
           len(bodies), sum(lines), lines[len(lines) // 2] if lines else 0, lines[-1] if lines else 0,
-          count(r"\bgoto L_"), used, count(r"= rc_entry"), count(r"= rc_entry\(rsp,"), count(r"(?m)^\s*r_rsp = "),
+          count(r"\bgoto L_"), used, count(r"= rc_entry"), count(r"= rc_entry\(rsp,"), count(r"(?m)^\s*r_rsp(?:_\d+)? = "),
           count(r"\bmem(?:8|16|32|64|128)\("), count(r"\brc_(?:call|jump|jump_vector)\(")))

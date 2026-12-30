@@ -117,6 +117,30 @@ static RcValue slot_on(RcSsa *s, const RcEdge *e, uint32_t slot) {
     return slot_in(s, e->from, slot);
 }
 
+void rc_ssa_before(const RcSsa *s, RcValue *before) {
+    const RcSlots *slots = s->slots;
+    uint32_t nops = s->base[s->f->nblocks];
+    size_t n = slots->n, d = 0;
+    for (size_t k = 0; k < s->ndefs; ++k) before[k] = RC_NO_VALUE;
+    RcValue *now = malloc((n ? n : 1) * sizeof *now);
+    if (!now) return;
+    // The definitions after operations are in the order of their blocks and operations (rc_ssa_build).
+    for (uint32_t i = 0; i < s->f->nblocks; ++i) {
+        const IrBlock *b = s->f->blocks[i];
+        memcpy(now, s->in + (size_t)i * n, n * sizeof *now);
+        for (uint32_t k = 0; k <= b->nops; ++k) {
+            while (d < s->ndefs && (s->defs[d].kind != RC_DEF_AFTER || s->defs[d].block < i || (s->defs[d].block == i && s->defs[d].op < k))) ++d;
+            for (; d < s->ndefs && s->defs[d].kind == RC_DEF_AFTER && s->defs[d].block == i && s->defs[d].op == k; ++d) {
+                before[d] = now[s->defs[d].slot];
+                now[s->defs[d].slot] = nops + (RcValue)d;
+            }
+            const RcSlot *slot = k < b->nops && b->ops[k].op == IR_PUT ? rc_slots_of(slots, &b->ops[k]) : NULL;
+            if (slot) now[slot - slots->slots] = s->base[i] + k;
+        }
+    }
+    free(now);
+}
+
 RcValue rc_ssa_writer(const RcSsa *s, RcValue v) {
     uint32_t nops = s->base[s->f->nblocks];
     while (v != RC_NO_VALUE && v >= nops && s->defs[v - nops].kind == RC_DEF_PHI && s->defs[v - nops].same != RC_NO_VALUE)

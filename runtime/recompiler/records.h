@@ -84,6 +84,10 @@ int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, 
 // when it is the address the structure's places are counted from and the structure is declared.
 int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v, uint32_t *layout);
 
+// The same of a value of the function in its SSA numbering (ssa.h: an operation's result, or a
+// definition: a register as entered, after a call, where writers meet).
+int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout);
+
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's.
 void rc_records_declare(const RcRecords *r, FILE *out);

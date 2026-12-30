@@ -139,22 +139,22 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         grep -q ' objects: of [0-9]*, [1-9][0-9]* are records, [1-9][0-9]* arrays of elements of 2, 4 or 8 bytes and [1-9][0-9]* of bytes; ' "$out/emit.$level.log" ||
             { grep ' objects: of' "$out/emit.$level.log" >&2; echo "recompiler: level $level: no record, array or bytes among the frames' objects" >&2; exit 1; }
         grep -q '^uint32_t f_[0-9a-f]*(uint32_t [ar]_rdi, uint32_t [ar]_rsi, uint32_t [ar]_rdx, uint32_t [ar]_rcx, uint32_t [ar]_r8, uint32_t [ar]_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
-            grep -q ' = f_[0-9a-f]*(r_rdi, r_rsi, r_rdx, r_rcx, r_r8, r_r9, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
+            grep -q ' = f_[0-9a-f]*(r_rdi[_0-9]*, r_rsi[_0-9]*, r_rdx[_0-9]*, r_rcx[_0-9]*, r_r8[_0-9]*, r_r9[_0-9]*, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
             grep -q 'u32(stack_0)\|= stack_8;' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no arguments on the stack in a signature and at its call" >&2; exit 1; }
-        grep -q ' r_rax = rc_call([a-z_0-9]*, r_rdi);' "$dir/reading.c" ||
+        grep -q ' r_rax[_0-9]* = rc_call([a-z_0-9]*, r_rdi[_0-9]*);' "$dir/reading.c" ||
             { echo "recompiler: the reading form's call by address has no result and argument" >&2; exit 1; }
         # A frame known whole has no stack pointer in it: its objects by name, calls without their return address.
         grep -q '^    unsigned char frame_[0-9]*\[[0-9]*\];$' "$dir/reading.c" && grep -q 'addr(frame_[0-9]*)' "$dir/reading.c" ||
             { echo "recompiler: level $level: the reading form names no object of a frame"; exit 1; }
-        [ "$(grep -c 'r_rsp = ' "$dir/reading.c")" -lt 20 ] ||
+        [ "$(grep -c 'r_rsp[_0-9]* = ' "$dir/reading.c")" -lt 20 ] ||
             { echo "recompiler: level $level: the reading form still moves the stack pointer"; exit 1; }
         grep -q "; a call's return address\$" "$dir/frame.txt" && grep -q '^  object -[0-9]* [0-9]* bytes; an array of elements of 4 bytes; its address leaves$' "$dir/frame.txt" &&
             grep -q '^  object -[0-9]* [0-9]* bytes; a record; its address leaves$' "$dir/frame.txt" ||
             { echo "recompiler: level $level: frame.txt has no call's return address or no object"; exit 1; }
         # What nobody reads is not written: no register that only points into the frame, saved registers
         # that are only saved and restored are not there, and no RC_IN or RC_OUT: nothing of it runs.
-        if grep -q 'r_rbp = rc_frame(\|r_rbp = (\?addr(frame_' "$dir/reading.c"; then
+        if grep -q 'r_rbp[_0-9]* = rc_frame(\|r_rbp[_0-9]* = (\?addr(frame_' "$dir/reading.c"; then
             echo "recompiler: level $level: the reading form assigns a register that only points into the frame"; exit 1
         fi
         [ "$(grep -c 'rc_entry(rbp\|rc_entry(rbx' "$dir/reading.c")" -le 3 ] && ! grep -q 'RC_OUT\|RC_IN' "$dir/reading.c" || # lost() and _start read rbp
@@ -192,7 +192,12 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
                 { echo "recompiler: the reading form does not declare the tree's node" >&2; exit 1; }
             grep -q -- '->f_14 = ' "$dir/reading.c" && grep -q ' = .*->f_8' "$dir/reading.c" ||
                 { echo "recompiler: the reading form does not read and write the node's fields by name" >&2; exit 1; }
-            # A value that is a structure's address is declared as one, and its fields are read through it.
+                        # A register is a variable for each unrelated thing it holds; one that holds a structure's address, and a
+            # parameter that is one, are declared so and their fields read through them.
+            grep -q '^    uint64_t r_[a-z0-9]*_2[,;]' "$dir/reading.c" && grep -q '^[a-z_0-9]* f_[0-9a-f]*(struct s[0-9]* \*r_rdi' "$dir/reading.c" &&
+                grep -q '[ (]r_[a-z0-9_]*->f_[0-9a-f]*\|struct s[0-9]* \*const v[0-9]* = r_[a-z0-9_]*;' "$dir/reading.c" ||
+                { echo "recompiler: the reading form has no register split into variables, or no parameter declared a structure's address" >&2; exit 1; }
+# A value that is a structure's address is declared as one, and its fields are read through it.
             grep -q '^ *struct s[0-9]* \*const v[0-9]* = S[0-9]*(.*);$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no value as a structure's address" >&2; exit 1; }
             # A load or a store at a constant address is the variable there, at a constant plus a

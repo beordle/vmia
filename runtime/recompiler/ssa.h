@@ -90,6 +90,10 @@ int rc_ssa_live(RcSsa *s, const RcSees *sees);
 int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after);
 static inline size_t rc_ssa_words(const RcSsa *s) { return (s->slots->n + 63) / 64 + !s->slots->n; }
 
+// before[k], of each definition k made after an operation (RC_DEF_AFTER): the slot's writer just
+// before that operation; RC_NO_VALUE of the others. `before` has room for ndefs.
+void rc_ssa_before(const RcSsa *s, RcValue *before);
+
 // The writer a value stands for: itself, or what a PHI that is always one writer is.
 RcValue rc_ssa_writer(const RcSsa *s, RcValue v);
 

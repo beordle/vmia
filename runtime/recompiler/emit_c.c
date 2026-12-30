@@ -95,6 +95,11 @@ typedef struct Ctx {
     // The reading form: by value, what is not written because nobody reads it; by slot, whether the
     // variable is read before the function assigns it.
     const uint8_t *unread, *entry_read;
+    // The reading form: a register's variables (webs_build). web[] of a writer: 0 the one the register is
+    // entered with, else the variable; of each variable its structure or UINT32_MAX, its number in the
+    // text (0: not named yet) and its slot; of each slot how many are numbered.
+    uint32_t *web, *web_layout, *web_number, *web_slot, *web_count, nwebs;
+    uint8_t *web_entered; // of each variable: it is the one the function is entered with
     const uint8_t *reading_in; // while that is worked out: [block][slot] read from the block's start on
     const uint8_t *call_result; // reading: by block, a call by address there is read for its result
 } Ctx;
@@ -241,6 +246,210 @@ static uint32_t pointer(const Ctx *c, IrValue v) {
     default: return UINT32_MAX;
     }
     return rc_records_pointer(c->records, c->fi, c->bi, v, &layout) ? layout : UINT32_MAX;
+}
+
+static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, uint32_t offset);
+
+// The structure the function's parameter in the register at `offset` is declared an address of, or UINT32_MAX.
+static uint32_t param_layout(const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi, uint32_t offset) {
+    const RcSsa *ssa = &st->v->funcs[fi].ssa;
+    const RcSlots *sl = &st->v->funcs[fi].slots;
+    uint32_t layout;
+    if (!records || !rc_stack_bit(st->funcs[fi].takes, offset) || param_narrowed(st, types, fi, offset)) return UINT32_MAX;
+    for (size_t k = 0; k < ssa->ndefs; ++k) {
+        const RcSlot *slot = &sl->slots[ssa->defs[k].slot];
+        if (ssa->defs[k].kind != RC_DEF_ENTRY || slot->offset != offset || slot->bytes != 8 || slot->v128 || !slot->local) continue;
+        return rc_records_value(records, fi, ssa->base[ssa->f->nblocks] + (RcValue)k, &layout) ? layout : UINT32_MAX;
+    }
+    return UINT32_MAX;
+}
+
+// ---- The reading form: a register's variables ---------------------------------------------------
+//
+// A register is as many variables as it holds unrelated things: its writers (the PUTs, and the
+// definitions of ssa.h) that come together where paths meet are one variable, and so is what a
+// call, a helper or a jump keeps with what was there before it. The one the function is entered
+// with has the register's name (`r_rbx`), the others a number after it (`r_rbx_2`), in the order
+// the text first names them. One whose writers are all addresses of the same structure is
+// declared as that (`struct s71 *r_rbx_2`).
+
+static uint32_t web_find(uint32_t *parent, uint32_t x) {
+    while (parent[x] != x) x = parent[x] = parent[parent[x]];
+    return x;
+}
+
+// The function's slot (values.h) of the emitter's, or UINT32_MAX.
+static uint32_t value_slot(const Ctx *c, const Slot *s) {
+    const RcSlots *vs = &c->values->slots;
+    for (uint32_t t = 0; t < vs->n; ++t)
+        if (vs->slots[t].offset == s->offset && vs->slots[t].bytes == s->bytes) return t;
+    return UINT32_MAX;
+}
+
+static int web_register(const RcSlot *s) { return s->local && s->bytes == 8 && !s->v128 && !s->flag; }
+
+static void webs_destroy(Ctx *c) {
+    free(c->web), free(c->web_layout), free(c->web_number), free(c->web_slot), free(c->web_count), free(c->web_entered);
+    c->web_entered = NULL;
+    c->web = c->web_layout = c->web_number = c->web_slot = c->web_count = NULL;
+    c->nwebs = 0;
+}
+
+// 0, or -1 without memory (a register is then one variable).
+static int webs_build(Ctx *c) {
+    const RcSsa *ssa = &c->values->ssa;
+    const RcSlots *vs = &c->values->slots;
+    uint32_t nops = ssa->base[c->f->nblocks], n = nops + (uint32_t)ssa->ndefs;
+    uint32_t *parent = malloc((n + 1) * sizeof *parent), *id = calloc(n + 1, sizeof *id), *to = malloc((vs->n + 1) * sizeof *to);
+    RcValue *before = malloc((ssa->ndefs + 1) * sizeof *before);
+    uint8_t *state = calloc(n + 1, 1); // of a root: 1 it has the entry's definition; of a web's number: 2 its writers do not agree
+    c->web = calloc(n + 1, sizeof *c->web);
+    c->web_count = calloc(c->nslots + 1, sizeof *c->web_count);
+    int r = -1;
+    if (!parent || !id || !to || !before || !state || !c->web || !c->web_count) goto done;
+    for (uint32_t x = 0; x < n; ++x) parent[x] = x;
+    for (uint32_t t = 0; t < vs->n; ++t) {
+        to[t] = UINT32_MAX;
+        for (size_t i = 0; i < c->nslots; ++i)
+            if (c->slots[i].offset == vs->slots[t].offset && c->slots[i].bytes == vs->slots[t].bytes && web_register(&c->slots[i])) to[t] = (uint32_t)i;
+    }
+    rc_ssa_before(ssa, before);
+    for (size_t k = 0; k < ssa->ndefs; ++k) {
+        const RcDef *d = &ssa->defs[k];
+        if (d->kind == RC_DEF_ENTRY) state[web_find(parent, nops + (uint32_t)k)] = 1;
+    }
+    for (size_t k = 0; k < ssa->ndefs; ++k) {
+        const RcDef *d = &ssa->defs[k];
+        uint32_t x = web_find(parent, nops + (uint32_t)k), y = x;
+        for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) {
+            if (ssa->phi_args[d->args + a] == RC_NO_VALUE) continue;
+            y = web_find(parent, ssa->phi_args[d->args + a]);
+            state[x] |= state[y], parent[y] = x;
+        }
+        if (d->kind == RC_DEF_AFTER && before[k] != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d)) {
+            y = web_find(parent, before[k]);
+            state[x] |= state[y], parent[y] = x;
+        }
+    }
+    // The variables, in the order of their first writer.
+    uint32_t nwebs = 0;
+    for (uint32_t i = 0; i < c->f->nblocks; ++i)
+        for (uint32_t k = 0; k < c->f->blocks[i]->nops; ++k) {
+            const IrOp *op = &c->f->blocks[i]->ops[k];
+            const Slot *s = op->op == IR_PUT ? slot_local(c, op) : NULL;
+            uint32_t root = web_find(parent, ssa->base[i] + k);
+            if (s && web_register(s) && !id[root]) id[root] = ++nwebs;
+        }
+    for (size_t k = 0; k < ssa->ndefs; ++k) {
+        uint32_t root = web_find(parent, nops + (uint32_t)k);
+        if (to[ssa->defs[k].slot] != UINT32_MAX && !id[root]) id[root] = ++nwebs;
+    }
+    c->web_layout = malloc((nwebs + 1) * sizeof *c->web_layout);
+    c->web_number = calloc(nwebs + 1, sizeof *c->web_number);
+    c->web_slot = calloc(nwebs + 1, sizeof *c->web_slot);
+    c->web_entered = calloc(nwebs + 1, 1);
+    if (!c->web_layout || !c->web_number || !c->web_slot || !c->web_entered) goto done;
+    for (uint32_t x = 0; x < n; ++x)
+        if (parent[x] == x && state[x] && id[x]) c->web_entered[id[x]] = 1;
+    memset(state, 0, n + 1);
+    for (uint32_t w = 0; w <= nwebs; ++w) c->web_layout[w] = UINT32_MAX;
+    // A web's writers: its PUTs, and what an operation that does not keep the register leaves in it.
+    for (uint32_t i = 0; i < c->f->nblocks; ++i)
+        for (uint32_t k = 0; k < c->f->blocks[i]->nops; ++k) {
+            const IrOp *op = &c->f->blocks[i]->ops[k];
+            const Slot *s = op->op == IR_PUT ? slot_local(c, op) : NULL;
+            uint32_t w = s && web_register(s) ? id[web_find(parent, ssa->base[i] + k)] : 0, layout = UINT32_MAX;
+            c->web[ssa->base[i] + k] = w;
+            if (!w) continue;
+            c->web_slot[w] = (uint32_t)(s - c->slots);
+            if (c->web_entered[w]) continue;
+            if (!c->records || !rc_records_value(c->records, c->fi, ssa->base[i] + k, &layout)) state[w] = 2;
+            else if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
+            else c->web_layout[w] = layout;
+        }
+    for (size_t k = 0; k < ssa->ndefs; ++k) {
+        const RcDef *d = &ssa->defs[k];
+        uint32_t w = to[d->slot] == UINT32_MAX ? 0 : id[web_find(parent, nops + (uint32_t)k)], layout = UINT32_MAX;
+        c->web[nops + k] = w;
+        if (!w) continue;
+        c->web_slot[w] = to[d->slot];
+        if (c->web_entered[w] || d->kind != RC_DEF_AFTER || (before[k] != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d))) continue;
+        if (!c->records || !rc_records_value(c->records, c->fi, nops + (RcValue)k, &layout)) state[w] = 2;
+        else if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
+        else c->web_layout[w] = layout;
+    }
+    // The one a parameter is entered with is declared as the signature has it, whatever else is put in it.
+    for (uint32_t w = 1; w <= nwebs; ++w) {
+        if (state[w] == 2) c->web_layout[w] = UINT32_MAX;
+        if (c->web_entered[w]) c->web_layout[w] = param_layout(c->stack, c->types, c->records, c->fi, c->slots[c->web_slot[w]].offset);
+    }
+    c->nwebs = nwebs;
+    r = 0;
+done:
+    free(parent), free(id), free(to), free(before), free(state);
+    if (r) webs_destroy(c);
+    return r;
+}
+
+// The variable of register s that the writer w is.
+static void var(const Ctx *c, const Slot *s, RcValue w) {
+    uint32_t web = c->web && w != RC_NO_VALUE ? c->web[w] : 0;
+    fputs(s->name, c->out);
+    if (!web || c->web_entered[web]) return;
+    if (!c->web_number[web]) c->web_number[web] = ++c->web_count[c->web_slot[web]] + 1;
+    fprintf(c->out, "_%" PRIu32, c->web_number[web]);
+}
+static uint32_t var_layout(const Ctx *c, RcValue w) { return c->web && w != RC_NO_VALUE ? c->web_layout[c->web[w]] : UINT32_MAX; }
+// The same where a number is wanted.
+static void var_number(const Ctx *c, const Slot *s, RcValue w) {
+    if (var_layout(c, w) != UINT32_MAX) fputs("(uint64_t)", c->out);
+    var(c, s, w);
+}
+// The writer the GET v of the block reads, the one the block's end has in slot s, and the one
+// what the block ends with leaves in it.
+static RcValue read_of(const Ctx *c, IrValue v) { return c->web ? c->values->ssa.reach[c->values->ssa.base[c->bi] + v] : RC_NO_VALUE; }
+static RcValue end_of(const Ctx *c, const Slot *s) {
+    uint32_t t = c->web && c->own ? value_slot(c, s) : UINT32_MAX;
+    return t == UINT32_MAX ? RC_NO_VALUE : c->own->pre[(size_t)c->bi * c->values->slots.n + t];
+}
+static RcValue after_of(const Ctx *c, const Slot *s) {
+    const RcSsa *ssa = &c->values->ssa;
+    uint32_t t = c->web ? value_slot(c, s) : UINT32_MAX;
+    for (size_t d = 0; t != UINT32_MAX && d < ssa->ndefs; ++d)
+        if (ssa->defs[d].kind == RC_DEF_AFTER && ssa->defs[d].block == c->bi && ssa->defs[d].op == c->b->nops && ssa->defs[d].slot == t)
+            return ssa->base[c->f->nblocks] + (RcValue)d;
+    return RC_NO_VALUE;
+}
+
+// The variables the text named, declared: before the text. The numbers of a register in a line.
+static void webs_declare(const Ctx *c) {
+    for (size_t i = 0; c->web && i < c->nslots; ++i) {
+        int n = 0;
+        for (uint32_t number = 2; number <= c->web_count[i] + 1; ++number)
+            for (uint32_t w = 1; w <= c->nwebs; ++w)
+                if (c->web_slot[w] == i && c->web_number[w] == number && c->web_layout[w] == UINT32_MAX)
+                    fprintf(c->out, "%s%s_%" PRIu32, n++ ? ", " : "    uint64_t ", c->slots[i].name, number);
+        if (n) fputs(";\n", c->out);
+        for (uint32_t number = 2; number <= c->web_count[i] + 1; ++number)
+            for (uint32_t w = 1; w <= c->nwebs; ++w)
+                if (c->web_slot[w] == i && c->web_number[w] == number && c->web_layout[w] != UINT32_MAX)
+                    fprintf(c->out, "    struct s%" PRIu32 " *%s_%" PRIu32 ";\n", c->web_layout[w], c->slots[i].name, number);
+    }
+}
+
+static void lo(const Ctx *c, IrValue v);
+
+// The structure operand v is declared an address of, as a value or as the variable it only reads; or UINT32_MAX.
+static uint32_t address_layout(const Ctx *c, IrValue v) {
+    if (v == IR_NONE || ir_value_type(c->b, v) != IR_I64) return UINT32_MAX;
+    if (c->folded && c->folded[v] && c->b->ops[v].op == IR_GET && slot_local(c, &c->b->ops[v])) return var_layout(c, read_of(c, v));
+    return pointer(c, v);
+}
+// Operand v where an address is wanted: its own name when it is declared one.
+static void address(const Ctx *c, IrValue v) {
+    if (address_layout(c, v) == UINT32_MAX) lo(c, v);
+    else if (c->folded && c->folded[v]) var(c, slot_local(c, &c->b->ops[v]), read_of(c, v));
+    else fprintf(c->out, "v%" PRIu32, vn(c, v));
 }
 
 // Operand v as an integer (the low lane of a vector), and as a vector.
@@ -450,7 +659,7 @@ static void expression(const Ctx *c, IrValue v, int top) {
         return;
     }
     if (op->op == IR_GET && slot_local(c, op) && ty != IR_V128) {
-        fputs(slot_local(c, op)->name, out);
+        var_number(c, slot_local(c, op), read_of(c, v));
         return;
     }
     if (rc_is_zero(op)) {
@@ -592,7 +801,10 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
 static void define(const Ctx *c, uint32_t k) {
     uint32_t layout = pointer(c, k);
     if (layout != UINT32_MAX) { // tidy_reading() closes the bracket where the statement ends
-        fprintf(c->out, "    struct s%" PRIu32 " *const v%" PRIu32 " = S%" PRIu32 "(", layout, vn(c, k), layout);
+        const IrOp *op = &c->b->ops[k];
+        int same = op->op == IR_GET && slot_local(c, op) && var_layout(c, read_of(c, k)) == layout;
+        fprintf(c->out, "    struct s%" PRIu32 " *const v%" PRIu32 " = ", layout, vn(c, k));
+        if (!same) fprintf(c->out, "S%" PRIu32 "(", layout);
         return;
     }
     fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", vn(c, k));
@@ -832,7 +1044,7 @@ static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, ui
     return types && !vector_at(st, offset) && rc_types_takes(types, fi, offset).bits != 64 && !rc_types_takes(types, fi, offset).address && assigned(st, fi, offset);
 }
 
-static void signature(FILE *out, const RcStack *st, const RcTypes *types, size_t fi) {
+static void signature(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi) {
     const RcProgram *p = st->v->p;
     const RcFuncStack *fs = &st->funcs[fi];
     const RcSlots *sl = &st->v->funcs[fi].slots;
@@ -849,7 +1061,9 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, size_t
             if (sl->slots[k].local && sl->slots[k].offset == o && (sl->slots[k].bytes == 8 || sl->slots[k].v128)) name = sl->slots[k].name;
         const char *reg = p->guest->slot_name ? p->guest->slot_name(o) : NULL;
         const char *ty = vector_at(st, o) ? "IrV128" : types ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t";
-        if (name && param_narrowed(st, types, fi, o)) fprintf(out, "%s%s a_%s", n++ ? ", " : "", ty, reg ? reg : name);
+        uint32_t layout = name ? param_layout(st, types, records, fi, o) : UINT32_MAX;
+        if (layout != UINT32_MAX) fprintf(out, "%sstruct s%" PRIu32 " *%s", n++ ? ", " : "", layout, name);
+        else if (name && param_narrowed(st, types, fi, o)) fprintf(out, "%s%s a_%s", n++ ? ", " : "", ty, reg ? reg : name);
         else fprintf(out, "%s%s %s%s", n++ ? ", " : "", ty, name ? "" : "p_", name ? name : reg ? reg : "state");
     }
     for (unsigned k = 0; k < 64; ++k)
@@ -866,7 +1080,7 @@ void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *ty
     if (records) rc_records_declare(records, e->out);
     if (globals) rc_globals_declare(globals, e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
-        signature(e->out, stack, e->types, i);
+        signature(e->out, stack, e->types, e->records, i);
         fputs(";\n", e->out);
     }
     fputs("\n", e->out);
@@ -942,12 +1156,22 @@ static uint32_t program_result(const Ctx *c) {
     return UINT32_MAX;
 }
 
+// `x = ` for the register a call's result is left in. 1 when it opened a bracket for the call to close.
+static int call_into(const Ctx *c, const Slot *into) {
+    RcValue w = after_of(c, into);
+    var(c, into, w);
+    fputs(" = ", c->out);
+    if (var_layout(c, w) == UINT32_MAX) return 0;
+    fprintf(c->out, "S%" PRIu32 "(", var_layout(c, w));
+    return 1;
+}
+
 static void reading_call_by_address(const Ctx *c, IrValue target) {
     const RcStack *st = c->stack;
     FILE *out = c->out;
     uint32_t r = program_result(c);
     const Slot *into = r == UINT32_MAX || vector_at(st, r) ? NULL : slot_at(c, r);
-    if (into && c->call_result && c->call_result[c->bi]) fprintf(out, "%s = ", into->name);
+    int typed = into && c->call_result && c->call_result[c->bi] && call_into(c, into);
     fputs("rc_call(", out);
     lo(c, target);
     const RcSlots *vs = &c->values->slots;
@@ -956,9 +1180,10 @@ static void reading_call_by_address(const Ctx *c, IrValue target) {
         size_t vq = 0;
         while (vq < vs->n && vs->slots[vq].offset != st->order[i]) vq++;
         if (!s || vq == vs->n || !fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) break;
-        fprintf(out, ", %s", s->name);
+        fputs(", ", out);
+        var_number(c, s, end_of(c, s));
     }
-    fputs(");", out);
+    fputs(typed ? "));" : ");", out);
 }
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
@@ -973,17 +1198,27 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
     const RcFuncStack *fs = &c->stack->funcs[fi];
     uint32_t r = result_of(c, fs);
     const Slot *into = r == UINT32_MAX ? NULL : slot_at(c, r);
+    int typed = 0;
     if (tail) fputs(r == UINT32_MAX ? "" : "return ", out);
-    else if (into) fprintf(out, "%s = ", into->name);
+    else if (into) typed = call_into(c, into);
     fprintf(out, "f_%" PRIx64 "(", target);
     int n = 0;
     for (size_t at = 0; at < c->stack->norder; ++at) {
         uint32_t o = c->stack->order[at];
         if (!rc_stack_bit(fs->takes, o)) continue;
         const Slot *s = slot_at(c, o);
-        if (s) fprintf(out, "%s%s", n++ ? ", " : "", s->name);
-        else if (rc_stack_bit(c->own->takes, o)) fprintf(out, "%sp_%s", n++ ? ", " : "", register_name(c, o));
-        else fprintf(out, "%src_entry%s(%s, %" PRIu32 ")", n++ ? ", " : "", vector_at(c->stack, o) ? "_vector" : "", register_name(c, o), o);
+        uint32_t layout = param_layout(c->stack, c->types, c->records, fi, o); // as the callee declares it
+        fputs(n++ ? ", " : "", out);
+        if (s && layout != UINT32_MAX && var_layout(c, end_of(c, s)) == layout) {
+            var(c, s, end_of(c, s));
+            continue;
+        }
+        if (layout != UINT32_MAX) fprintf(out, "S%" PRIu32 "(", layout);
+        if (s && layout != UINT32_MAX) var(c, s, end_of(c, s));
+        else if (s) var_number(c, s, end_of(c, s));
+        else if (rc_stack_bit(c->own->takes, o)) fprintf(out, "p_%s", register_name(c, o));
+        else fprintf(out, "rc_entry%s(%s, %" PRIu32 ")", vector_at(c->stack, o) ? "_vector" : "", register_name(c, o), o);
+        if (layout != UINT32_MAX) fputs(")", out);
     }
     int64_t starts;
     for (unsigned k = 0; k < 64 && fs->returns.kind == RC_SP_PLUS; ++k) { // those on the stack: the words above where it returns to
@@ -992,7 +1227,7 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
         if (callee_starts(c, &starts)) frame_word(c, starts + fs->returns.plus + 8 * (int64_t)k);
         else fprintf(out, "rc_stack(%u)", k);
     }
-    fputs(tail && r == UINT32_MAX ? "); return;" : ");", out);
+    fputs(tail && r == UINT32_MAX ? "); return;" : typed ? "));" : ");", out);
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, fs->gives, r + 8); o != UINT32_MAX; o = next_register(c, fs->gives, o + 8))
         fprintf(out, " /* and gives %s */", register_name(c, o));
 }
@@ -1002,7 +1237,7 @@ static void reading_return(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
     const Slot *s = r == UINT32_MAX ? NULL : slot_at(c, r);
     if (r == UINT32_MAX) fputs("return;", c->out);
-    else if (s) fprintf(c->out, "return %s;", s->name);
+    else if (s) fputs("return ", c->out), var_number(c, s, end_of(c, s)), fputs(";", c->out);
     else fprintf(c->out, "return rc_entry%s(%s, %" PRIu32 ");", vector_at(c->stack, r) ? "_vector" : "", register_name(c, r), r);
 }
 
@@ -1197,8 +1432,13 @@ static int field_name(const Ctx *c, uint32_t k) {
         fprintf(c->out, "v%" PRIu32 "->f_%" PRIx64, vn(c, v), (uint64_t)at);
         return 1;
     }
+    if (c->b->ops[v].op == IR_GET && slot_local(c, &c->b->ops[v]) && var_layout(c, read_of(c, v)) == layout) {
+        var(c, slot_local(c, &c->b->ops[v]), read_of(c, v));
+        fprintf(c->out, "->f_%" PRIx64, (uint64_t)at);
+        return 1;
+    }
     fprintf(c->out, "S%" PRIu32 "(", layout);
-    lo(c, v);
+    address(c, v);
     fprintf(c->out, ")->f_%" PRIx64, (uint64_t)at);
     return 1;
 }
@@ -1283,7 +1523,9 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_GET:
         define(c, k);
         if (slot_local(c, op)) {
-            fprintf(out, "%s;\n", slot_local(c, op)->name);
+            if (pointer(c, k) != UINT32_MAX) var(c, slot_local(c, op), read_of(c, k)); // inside SN( ): any address will do
+            else var_number(c, slot_local(c, op), read_of(c, k));
+            fputs(";\n", out);
             return;
         }
         if (ty == IR_V128) fprintf(out, "rc_load_v128(st + %" PRIu64 ");\n", op->imm);
@@ -1291,7 +1533,18 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     case IR_PUT:
         if (slot_local(c, op)) {
-            fprintf(out, "    %s = ", slot_local(c, op)->name);
+            fputs("    ", out);
+            var(c, slot_local(c, op), c->web ? c->values->ssa.base[c->bi] + k : RC_NO_VALUE);
+            fputs(" = ", out);
+            uint32_t into = var_layout(c, c->web ? c->values->ssa.base[c->bi] + k : RC_NO_VALUE), from = sty == IR_I64 ? address_layout(c, op->a) : UINT32_MAX;
+            if (into != UINT32_MAX && from != UINT32_MAX) { // an address into an address
+                if (into != from) fprintf(out, "S%" PRIu32 "(", into);
+                address(c, op->a);
+                fputs(into != from ? ");\n" : ";\n", out);
+                return;
+            }
+            if (c->web && var_layout(c, c->values->ssa.base[c->bi] + k) != UINT32_MAX) // tidy_reading() closes the bracket
+                fprintf(out, "S%" PRIu32 "(", var_layout(c, c->values->ssa.base[c->bi] + k));
             if (sty == IR_V128) {
                 vec(c, op->a);
                 fputs(";\n", out);
@@ -1860,7 +2113,7 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
 // as the function was entered with it says so), and the saved registers kept off the stack.
 static void reading_head(const Ctx *c, unsigned nheld) {
     FILE *out = c->out;
-    signature(out, c->stack, c->types, c->fi);
+    signature(out, c->stack, c->types, c->records, c->fi);
     fputs(" {\n", out);
     if (c->plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     // A variable read before the C assigns it starts as the register was at entry (reading_live).
@@ -2030,6 +2283,9 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     c.reading = e->reading && c.own && c.values;
     if (e->reading && !c.reading) snprintf(why, why_size, "the reading form wants the stack's analysis");
     char *draft = NULL; // the reading form is written here first, then tidied
+    char *text = NULL;
+    size_t text_size = 0;
+    FILE *head_out = NULL, *body_out = NULL;
     size_t draft_size = 0;
     if (c.reading && (out = open_memstream(&draft, &draft_size)) == NULL) c.reading = 0, out = e->out, e->failed = 1;
     c.out = out;
@@ -2061,7 +2317,11 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
                 c.unread = room, c.entry_read = room + nvalues, c.call_result = room + nvalues + c.nslots;
             *alias_room = room;
         }
-        if (c.reading) reading_head(&c, nheld);
+        if (c.reading) { // the head, then (in `body`) the text, which says which variables there are
+            if (c.records && c.stack) webs_build(&c);
+            reading_head(&c, nheld);
+            if ((body_out = open_memstream(&text, &text_size)) != NULL) head_out = out, out = c.out = body_out;
+        }
         else
         fprintf(out, "static void rc_%s_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", c.whole ? "whole" : "fn", f->entry);
         if (!c.whole && nheld) fprintf(out, "    if (pc == UINT64_C(0x%" PRIx64 ")) { rc_whole_%" PRIx64 "(env, pc); return; }\n", f->entry, f->entry);
@@ -2135,6 +2395,14 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
         }
         if (c.reading) {
             fputs("}\n", out);
+            if (head_out) {
+                if (fclose(body_out) || !text) e->failed = 1;
+                out = c.out = head_out;
+                webs_declare(&c);
+                if (text) fputs(text, out);
+                free(text);
+            }
+            webs_destroy(&c);
             if (fclose(out) || tidy_reading(draft, e->out)) e->failed = 1;
             free(draft);
             out = c.out = e->out;
@@ -2209,8 +2477,11 @@ static int tidy_reading(const char *text, FILE *out) {
         if (*from == '}' && depth) depth--;
         if (*from != '#')
             for (int i = 0; i < 4 * (depth - (label && depth)); ++i) fputc(' ', out);
-        // A value declared as a structure's address (define()): its bracket closes where the statement ends.
-        int close = to - from > 9 && !strncmp(from, "struct s", 8) && to[-1] == ';' && memchr(from, '=', (size_t)(to - from)) != NULL;
+        // A value or a variable that is a structure's address is assigned `SN(...`: the bracket closes where the
+        // statement ends.
+        int close = 0;
+        for (const char *p = from; p < to; ++p) close += (*p == '(') - (*p == ')');
+        close = close == 1 && to[-1] == ';';
         for (const char *p = from; p < to; ++p) {
             if (close && p == to - 1) fputc(')', out);
             if ((*p == 'v' || *p == 'p') && (p == from || !word(p[-1])) && isdigit((unsigned char)p[1])) {

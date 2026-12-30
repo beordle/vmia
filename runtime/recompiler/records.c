@@ -453,9 +453,13 @@ int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, 
 }
 
 int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v, uint32_t *layout) {
+    return rc_records_value(r, fi, r->s->v->funcs[fi].ssa.base[block] + v, layout);
+}
+
+int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout) {
     const RcSsa *s = &r->s->v->funcs[fi].ssa;
     int64_t d = 0, dr;
-    RcValue o = origin(s, s->base[block] + v, &d);
+    RcValue o = origin(s, v, &d);
     if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(s, o)) return 0;
     uint32_t root = find(r, r->first[fi] + o, &dr);
     if (r->record[root] == UINT32_MAX) return 0;
