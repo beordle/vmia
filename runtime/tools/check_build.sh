@@ -59,7 +59,8 @@
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh);
-#    the descriptor table's test links from [fd-table-test] of sources.txt (tests/elf-runtime/suite.py)
+#    the descriptor table's test links from [fd-table-test] of sources.txt (tests/elf-runtime/suite.py);
+#    on Linux the state a virgl context's snapshot holds is compared with virglrenderer's (tests/gpu)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  the IR block cache: read-only reuse and the keys of links (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
@@ -448,6 +449,7 @@ runtime/embed/web/*                 H
 runtime/embed/wisp/cloudflare/*     V
 runtime/embed/*                     VH
 runtime/third_party/xterm/*         H
+runtime/third_party/virglrenderer/* DEGH
 runtime/tools/build_web.sh          H
 runtime/tools/build_html.py         VH
 runtime/tools/oci2html.py           V
@@ -493,6 +495,7 @@ runtime/display/gui_win32.*         CS
 runtime/display/display_win32.*     CS
 runtime/display/display_wasm.*      BHV
 runtime/display/*                   BJ
+tests/gpu/*                         E
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX
 tests/core/*                        EX
@@ -1048,10 +1051,20 @@ check_fd_table_section() {
     grep -q '^    1/1 passed' "$out/E/fd-table.log" || { cat "$out/E/fd-table.log"; return 1; }
 }
 
+# The renderer is built for the host here and nowhere else: no GPU, a GL that writes down its draws.
+check_virgl_ledger() {
+    if [ "$(uname -s)" != Linux ]; then
+        echo '    tests/gpu: skipped (Linux)'
+        return 0
+    fi
+    CC="$cc" sh "$runtime/../tests/gpu/run.sh" "$out/E/gpu" 1 300 >"$out/E/gpu.log" 2>&1 || { cat "$out/E/gpu.log"; return 1; }
+    sed 's/^/    /' "$out/E/gpu.log"
+}
+
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli" &&
-                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky" && check_fd_table_section; then
+                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky" && check_fd_table_section && check_virgl_ledger; then
             pass E
         else
             fail E "core and command line unit tests"

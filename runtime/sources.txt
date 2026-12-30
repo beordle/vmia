@@ -174,6 +174,7 @@ core/audio/card.c
 core/audio/pcm.c
 core/audio/pcm_params.c
 core/gpu/virtgpu.c
+core/gpu/virgl_ledger.c
 core/fs/sysfs.c
 core/fs/power.c
 core/fs/tmpfs.c
@@ -322,6 +323,12 @@ core/snapshot/lazy.c
 core/util/zstd_decompress.c
 third_party/zstd/zstd_decoder.c
 core/util/debug_options.c
+
+[virgl-ledger-test]
+# tests/gpu: what core keeps of a virgl context, and the renderer it is compared with, which the
+# test builds with [virglrenderer] and links to a GL of its own.
+core/gpu/virgl_ledger.c
+host/virgl/host_gpu_virgl.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
