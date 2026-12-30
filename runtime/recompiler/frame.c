@@ -177,7 +177,9 @@ static int frame(RcFrames *fr, size_t fi) {
     if (!cand || !state) return free(cand), free(state), -1;
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
-        if (c->kind == RC_CELL_SAVED && !c->mixed && c->bytes == 8 && rc_cell_private(out, c) && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
+        int saved = c->kind == RC_CELL_SAVED && c->bytes == 8;
+        int local = c->kind == RC_CELL_LOCAL && (c->bytes == 1 || c->bytes == 2 || c->bytes == 4 || c->bytes == 8);
+        if ((saved || local) && !c->mixed && rc_cell_private(out, c) && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
     }
     uint64_t bad = 0, *in = state, *end = state + f->nblocks, *any = state + 2 * f->nblocks;
     for (int changed = 1; changed && ncand;) {
@@ -195,9 +197,16 @@ static int frame(RcFrames *fr, size_t fi) {
                 if (!rc_sp_frame(s, x)) continue;
                 for (size_t q = 0; q < out->ncells; ++q) {
                     const RcCell *c = &out->cells[q];
-                    if (!cand[q] || x.plus < c->at || x.plus >= c->at + 8) continue;
+                    IrType ty = op->op == IR_STORE ? (IrType)op->sty : ir_value_type(b, k);
+                    int64_t wide = op->op == IR_LOAD || op->op == IR_STORE ? (int64_t)ir_type_bytes(ty) : 16;
+                    if (!cand[q] || x.plus + wide <= c->at || x.plus >= c->at + (int64_t)c->bytes) continue;
                     uint64_t m = UINT64_C(1) << (cand[q] - 1);
                     RcSp got = st->of[ssa->base[i] + k];
+                    // A local: every access a load or a store of the whole cell, no vector.
+                    if (c->kind == RC_CELL_LOCAL) {
+                        if ((op->op != IR_LOAD && op->op != IR_STORE) || x.plus != c->at || wide != (int64_t)c->bytes || ty == IR_V128) bad |= m;
+                        continue;
+                    }
                     if (op->op == IR_STORE) now &= ~m;
                     else if (op->op != IR_LOAD || now & m || got.kind != RC_SP_PLUS || got.base != c->saved || got.plus) bad |= m;
                     else now |= m;

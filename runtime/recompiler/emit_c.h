@@ -66,6 +66,11 @@
 // that reads more than is given, then runs differently from the guest. What differs when the
 // analysis is right is only what nobody reads, and that is what differs between two runs with two
 // poisons (emitted.h).
+// RC_LEVEL_CELLS is that with the function's local cells nobody else can see (frame.h) held in
+// variables too, in the copy entered at the entry: a store is to the variable (the access still
+// tested, the environment told), a load is the variable once it was stored in this run of the
+// function and the memory before. As the saved registers, they are written where that copy leaves
+// in its middle, and what differs is cells below the stack pointer once the function returned.
 typedef enum {
     RC_LEVEL_STATE,
     RC_LEVEL_LOCALS,
@@ -75,7 +80,8 @@ typedef enum {
     RC_LEVEL_STRUCTURE,
     RC_LEVEL_CHECKED,
     RC_LEVEL_FRAME,
-    RC_LEVEL_SIGNATURES
+    RC_LEVEL_SIGNATURES,
+    RC_LEVEL_CELLS
 } RcLevel;
 
 typedef struct RcEmitC {

@@ -77,25 +77,31 @@ static uint64_t n_direct;
 static uint64_t n_checks, n_checks_failed, check_failed_pc;
 // The stores to the stack compiled code did not make (RC_LEVEL_FRAME): how many, and, in a compared
 // run, where and what, the last of each address.
-#define ELIDED (1u << 16)
+#define ELIDED (1u << 20)
 static uint64_t n_elided, n_elided_seen;
 // RC_LEVEL_SIGNATURES: compared runs that gave some register the poison, and the bytes of state and
 // memory that then differed between two poisons (what nobody is said to read) and were not compared.
 static uint64_t n_poisoned_runs, n_poison_bytes;
 static uint64_t poison_now = RC_POISON;
 static struct { uint64_t addr, value; } *elided;
+static uint32_t *elided_used, n_elided_used; // the entries in use: a trial clears and reads only these
 static int elided_on, elided_full;
 
-static void elided_store(RcEnv *env, uint64_t addr, uint64_t value) {
+static void elided_store(RcEnv *env, uint64_t addr, uint64_t value, unsigned bytes) {
     (void)env;
     n_elided++;
     if (!elided_on) return;
-    for (uint32_t i = (uint32_t)(addr >> 3) & (ELIDED - 1), n = 0; n < ELIDED; i = (i + 1) & (ELIDED - 1), ++n) {
-        if (elided[i].addr && elided[i].addr != addr) continue;
-        elided[i].addr = addr, elided[i].value = value;
-        return;
+    for (unsigned b = 0; b < bytes; ++b) { // by the byte: cells of several sizes come and go at an address
+        uint64_t at = addr + b;
+        uint32_t i = (uint32_t)(at * 0x9e3779b1u) & (ELIDED - 1), n = 0;
+        for (; n < ELIDED && elided[i].addr && elided[i].addr != at; i = (i + 1) & (ELIDED - 1)) n++;
+        if (n == ELIDED) {
+            elided_full = 1;
+            return;
+        }
+        if (!elided[i].addr) elided_used[n_elided_used++] = i;
+        elided[i].addr = at, elided[i].value = (value >> (8 * b)) & 0xff;
     }
-    elided_full = 1;
 }
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
 static uint32_t *compared; // by address: comparisons that started there
@@ -244,7 +250,7 @@ static void guest_exit(int status) {
                 emitted_count, n_compiled, n_direct, n_interpreted, n_compared, n_faulted, n_unflagged, n_differ);
     if (emitted && n_elided)
         fprintf(stderr, "rc_guest: %" PRIu64 " stores to the stack not made; in the compared runs %" PRIu64
-                        " of them were all that differed where they would have been\n", n_elided, n_elided_seen);
+                        " bytes of them were all that differed where they would have been\n", n_elided, n_elided_seen);
     if (emitted && n_poisoned_runs)
         fprintf(stderr, "rc_guest: %" PRIu64 " compared runs gave registers nobody is said to read a value, and ran again with another: %"
                         PRIu64 " bytes differed between the two and were not compared\n", n_poisoned_runs, n_poison_bytes);
@@ -439,8 +445,8 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     X86CpuState cpu1;
     uint64_t pc = t->cpu0->rip;
     RcEnv env;
-    if (!elided && !(elided = calloc(ELIDED, sizeof *elided))) die("out of memory", 0);
-    memset(elided, 0, ELIDED * sizeof *elided);
+    if (!elided && (!(elided = calloc(ELIDED, sizeof *elided)) || !(elided_used = calloc(ELIDED, sizeof *elided_used)))) die("out of memory", 0);
+    while (n_elided_used) elided[elided_used[--n_elided_used]].addr = 0;
     elided_on = 1, elided_full = 0;
     copy_in(t->before, t->r, t->n);
     cpu = *t->cpu0;
@@ -529,15 +535,15 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
         // would have stored, that is the whole difference there.
         unsigned char *q = t->after;
         for (size_t i = 0; i < t->n; q += t->r[i].size, ++i)
-            for (uint32_t k = 0; k < ELIDED; ++k) {
+            for (uint32_t u = 0; u < n_elided_used; ++u) {
+                uint32_t k = elided_used[u];
                 uint64_t addr = elided[k].addr;
-                if (!addr || addr < t->r[i].at || addr + 8 > t->r[i].at + t->r[i].size) continue;
+                if (!addr || addr < t->r[i].at || addr >= t->r[i].at + t->r[i].size) continue;
                 // By the byte: a later store both runs made may lie over part of it.
-                const unsigned char *theirs = (const unsigned char *)(uintptr_t)addr, *would = (const unsigned char *)&elided[k].value;
+                const unsigned char *theirs = (const unsigned char *)(uintptr_t)addr;
                 unsigned char *ours = q + (addr - t->r[i].at);
-                int was = 0;
-                for (int n = 0; n < 8; ++n)
-                    if (ours[n] != theirs[n] && theirs[n] == would[n]) ours[n] = theirs[n], was = 1;
+                int was = *ours != *theirs && *theirs == (unsigned char)elided[k].value;
+                if (was) *ours = *theirs;
                 n_elided_seen += (uint64_t)was;
             }
         if (elided_full) what = "the stores it did not make: too many to hold";
@@ -965,7 +971,7 @@ static void emit_functions(const char *dir) {
             blocks_all, at_frame, accesses, guessed, checked, wrong);
     // The frames (recompiler/frame.h), and whether the run agrees: no call changed a cell of its
     // caller's frame that the analysis says nobody else can see.
-    size_t variables = 0, with_variables = 0;
+    size_t variables = 0, with_variables = 0, local_variables = 0, locals = 0;
     size_t whole = 0, quiet = 0, cells = 0, private = 0, saved = 0, saved_private = 0, reachable = 0, passed = 0, held = 0, changed_private = 0;
     for (size_t i = 0; i < p.nfuncs; ++i) {
         const RcFunc *f = p.funcs[i];
@@ -978,7 +984,8 @@ static void emit_functions(const char *dir) {
             if (c->kind == RC_CELL_ARGUMENT) continue;
             cells++, private += (size_t)rc_cell_private(fr, c), reachable += c->reachable, passed += c->passed || c->maybe_passed;
             saved += c->kind == RC_CELL_SAVED, saved_private += c->kind == RC_CELL_SAVED && rc_cell_private(fr, c);
-            variables += c->variable, any_variable |= c->variable;
+            variables += c->variable && c->kind == RC_CELL_SAVED, any_variable |= c->variable;
+            local_variables += c->variable && c->kind == RC_CELL_LOCAL, locals += c->kind == RC_CELL_LOCAL;
         }
         with_variables += (size_t)any_variable;
         for (size_t m = 0; m < moves.n; ++m) { // the calls that returned: what they could have changed
@@ -1004,9 +1011,10 @@ static void emit_functions(const char *dir) {
     fprintf(stderr,
             "rc_guest: frame: %zu of %zu functions have their frame known whole, %zu of them with no address of it leaving; of"
             " %zu cells %zu are private (%zu reachable through an address that left, %zu passed or maybe passed to a callee);"
-            " %zu of %zu saved registers are private, %zu of them in %zu functions may be variables; over the calls of the run"
+            " %zu of %zu saved registers are private, %zu of them and %zu of %zu locals, in %zu functions, may be variables; over the calls of the run"
             " %zu private cells were held, %zu changed\n",
-            whole, p.nfuncs, quiet, cells, private, reachable, passed, saved_private, saved, variables, with_variables, held,
+            whole, p.nfuncs, quiet, cells, private, reachable, passed, saved_private, saved, variables, local_variables, locals,
+            with_variables, held,
             changed_private);
     snprintf(name, sizeof name, "%s/frame.txt", dir);
     FILE *ftext = fopen(name, "w");
@@ -1032,7 +1040,7 @@ static void emit_functions(const char *dir) {
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '8' && !argv[2][1]) {
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '9' && !argv[2][1]) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
@@ -1043,7 +1051,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6|7|8 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6|7|8|9 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);

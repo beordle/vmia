@@ -78,6 +78,7 @@ typedef struct Ctx {
     int whole;
     int reading;              // RcEmitC.reading
     int signatures;           // RC_LEVEL_SIGNATURES
+    int cells;                // RC_LEVEL_CELLS: local cells in variables too
 } Ctx;
 
 typedef struct Prelude {
@@ -746,6 +747,16 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
 // The block ends with a direct call to `target`, which is not a block of the function (emitted.h):
 // the callee's code runs from the whole state, and the function goes on at `ret` when the callee
 // left for there.
+// The cells this copy of the function holds in variables, in the frame's order.
+static int usable(const Ctx *c, const RcCell *cell) { return cell->variable && (cell->kind == RC_CELL_SAVED || c->cells); }
+
+static const RcCell *variable(const Ctx *c, unsigned n) {
+    const RcFrame *fr = &c->frames->funcs[c->fi];
+    for (size_t i = 0; i < fr->ncells; ++i)
+        if (usable(c, &fr->cells[i]) && !n--) return &fr->cells[i];
+    return NULL;
+}
+
 static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     if (c->reading) {
         fputs("{ ", c->out);
@@ -758,8 +769,20 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
         return;
     }
     // The callee runs with the cells this copy holds still in its variables: they are written only
-    // if it does not come back here.
+    // if it does not come back here. But a held cell below the stack pointer the callee starts with
+    // (the frame was given up before a jump to another function; a push that was taken back) is
+    // where the callee's own frame goes: it is written before, and no longer held. Where the stack
+    // pointer there is not known, that is every cell.
     const char *frame_out = c->whole ? "RC_FRAME_OUT(); " : "";
+    if (c->whole) {
+        RcSp end = c->own->end[c->bi];
+        int known_end = end.kind == RC_SP_PLUS && end.base == c->f->guest->stack_offsets[0];
+        const RcCell *cell;
+        fputs("{ ", c->out);
+        for (unsigned n = 0; (cell = variable(c, n)) != NULL; ++n)
+            if (!known_end || cell->at < end.plus) fprintf(c->out, "RC_CELL_OUT_%u(); ", n);
+        fputs("}\n    ", c->out);
+    }
     fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
                     ")) : 0;\n", c->whole ? "RC_OUT(); " : out_(c), target, ret);
     uint32_t known = c->signatures ? rc_program_func(c->stack->v->p, target) : RC_NO_FUNC;
@@ -823,20 +846,15 @@ static const char *saved_name(const Ctx *c, uint32_t offset) {
 }
 
 // The cells of the function that are held in variables, in the order of their bits: the n-th.
-static const RcCell *variable(const Ctx *c, unsigned n) {
-    const RcFrame *fr = &c->frames->funcs[c->fi];
-    for (size_t i = 0; i < fr->ncells; ++i)
-        if (fr->cells[i].variable && !n--) return &fr->cells[i];
-    return NULL;
-}
-
-// Whether the access of `op` is of a cell this copy of the function holds in a variable, and its bit.
+// Whether the access of `op` is of a cell this copy of the function holds in a variable, and its
+// bit: 1 a saved register, 2 a local.
 static int held(const Ctx *c, const IrOp *op, unsigned *bit) {
     if (!c->whole) return 0;
     RcSp at = c->own->of[c->values->ssa.base[c->bi] + op->a];
-    if (!rc_sp_frame(c->stack, at) || !rc_frame_variable(c->frames, c->fi, at.plus)) return 0;
+    const RcCell *cell = rc_sp_frame(c->stack, at) ? rc_frame_variable(c->frames, c->fi, at.plus) : NULL;
+    if (!cell || !usable(c, cell)) return 0;
     for (*bit = 0;; ++*bit)
-        if (variable(c, *bit)->at == at.plus) return 1;
+        if (variable(c, *bit)->at == at.plus) return 1 + (cell->kind == RC_CELL_LOCAL);
 }
 
 // p = the host bytes of the access of operation k, or the function leaves with its fault: of the
@@ -958,6 +976,17 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     }
     case IR_LOAD:
+        if (held(c, op, &bit) == 2) { // a local: the variable once it was stored, the memory before
+            if (c->reading) {
+                define(c, k);
+                fprintf(out, "local_%u;\n", bit);
+                return;
+            }
+            access(c, k, ir_type_bytes(ty), 0, 0);
+            define(c, k);
+            fprintf(out, "held & UINT64_C(0x%" PRIx64 ") ? local_%u : rc_load(p%" PRIu32 ", %u);\n", UINT64_C(1) << bit, bit, k, ir_type_bytes(ty));
+            return;
+        }
         if (held(c, op, &bit)) { // the cell was stored in this run of the function: the variable has it
             define(c, k);
             if (c->reading) fprintf(out, "saved_%u;\n", bit);
@@ -977,6 +1006,12 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     case IR_STORE:
         access(c, k, ir_type_bytes(sty), 1, 1);
+        if (c->reading && held(c, op, &bit) == 2) {
+            fprintf(out, "    local_%u = ", bit);
+            lo(c, op->b);
+            fputs(";\n", out);
+            return;
+        }
         if (c->reading) {
             if (held(c, op, &bit)) return; // the register is kept in a variable, not here
             fprintf(out, "    mem%u(", 8 * ir_type_bytes(sty));
@@ -987,10 +1022,19 @@ static void operation(const Ctx *c, uint32_t k) {
             fputs(";\n", out);
             return;
         }
+        if (held(c, op, &bit) == 2) { // a local: the variable has it from here on
+            fprintf(out, "    (void)p%" PRIu32 "; local_%u = (", k, bit);
+            lo(c, op->b);
+            fprintf(out, ") & UINT64_C(0x%" PRIx64 "); held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ",
+                    ir_type_bytes(sty) == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (8 * ir_type_bytes(sty))) - 1, UINT64_C(1) << bit);
+            lo(c, op->a);
+            fprintf(out, ", local_%u, %u);\n", bit, ir_type_bytes(sty));
+            return;
+        }
         if (held(c, op, &bit)) { // the access is tested as the guest's would be; the store is not made
             fprintf(out, "    (void)p%" PRIu32 "; held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ", k, UINT64_C(1) << bit);
             lo(c, op->a);
-            fprintf(out, ", saved_%u);\n", bit);
+            fprintf(out, ", saved_%u, 8);\n", bit);
             return;
         }
         if (sty == IR_V128) {
@@ -1175,6 +1219,15 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
           out);
 }
 
+// The variables of the cells the function holds: a saved register's is what it was entered with.
+static void cells_declare(const Ctx *c, unsigned nheld) {
+    for (unsigned n = 0; n < nheld; ++n) {
+        const RcCell *cell = variable(c, n);
+        if (cell->kind == RC_CELL_LOCAL) fprintf(c->out, "    uint64_t local_%u = 0; // %u bytes at %" PRId64 "\n", n, (unsigned)cell->bytes, cell->at);
+        else fprintf(c->out, "    const uint64_t saved_%u = %s;\n", n, saved_name(c, cell->saved));
+    }
+}
+
 // The reading form's head: the signature, the function's other registers as variables (one read
 // as the function was entered with it says so), and the saved registers kept off the stack.
 static void reading_head(const Ctx *c, unsigned nheld) {
@@ -1230,7 +1283,7 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     }
     free(open);
     slots_macros(c);
-    for (unsigned n = 0; n < nheld; ++n) fprintf(out, "    const uint64_t saved_%u = %s;\n", n, saved_name(c, variable(c, n)->saved));
+    cells_declare(c, nheld);
 }
 
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
@@ -1269,6 +1322,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         uint32_t fi = rc_program_func(stack->v->p, f->entry);
         if (fi != RC_NO_FUNC) c.stack = stack, c.own = &stack->funcs[fi], c.fi = fi;
         c.signatures = e->level >= RC_LEVEL_SIGNATURES && c.own && !e->reading;
+        c.cells = e->level >= RC_LEVEL_CELLS;
     }
 
     RcStructure structure = {0};
@@ -1319,7 +1373,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         for (size_t i = 0; i < c.nslots; ++i)
             if (c.slots[i].local && c.slots[i].bytes == 8 && !c.slots[i].v128 && c.slots[i].offset == f->guest->stack_offsets[0])
                 sp_name = c.slots[i].name;
-        for (unsigned n = 0; n < nheld; ++n) nheld = saved_name(&c, variable(&c, n)->saved) ? nheld : 0;
+        for (unsigned n = 0; n < nheld; ++n) nheld = variable(&c, n)->kind == RC_CELL_LOCAL || saved_name(&c, variable(&c, n)->saved) ? nheld : 0;
         if (!sp_name) nheld = 0;
     }
     for (int copy = nheld ? 0 : 1; copy < 2; ++copy) {
@@ -1342,13 +1396,16 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
             }
             if (c.whole) {
                 fprintf(out, "    const uint64_t frame_sp = %s;\n    uint64_t held = 0;\n", sp_name);
-                for (unsigned n = 0; n < nheld; ++n)
-                    fprintf(out, "    const uint64_t saved_%u = %s;\n", n, saved_name(&c, variable(&c, n)->saved));
+                cells_declare(&c, nheld);
+                for (unsigned n = 0; n < nheld; ++n) {
+                    const RcCell *cell = variable(&c, n);
+                    fprintf(out, "#define RC_CELL_OUT_%u() do { if (held & UINT64_C(0x%" PRIx64 ")) { unsigned char *const q = rc_mem(env, frame_sp + UINT64_C(0x%"
+                                 PRIx64 "), %u); if (q) rc_store(q, %s_%u, %u); held &= ~UINT64_C(0x%" PRIx64 "); } } while (0)\n",
+                            n, UINT64_C(1) << n, (uint64_t)cell->at, (unsigned)cell->bytes, cell->kind == RC_CELL_LOCAL ? "local" : "saved", n,
+                            (unsigned)cell->bytes, UINT64_C(1) << n);
+                }
                 fputs("#define RC_FRAME_OUT() do {", out);
-                for (unsigned n = 0; n < nheld; ++n)
-                    fprintf(out, " if (held & UINT64_C(0x%" PRIx64 ")) { unsigned char *const q = rc_mem(env, frame_sp + UINT64_C(0x%" PRIx64
-                                 "), 8); if (q) rc_store(q, saved_%u, 8); }",
-                            UINT64_C(1) << n, (uint64_t)variable(&c, n)->at, n);
+                for (unsigned n = 0; n < nheld; ++n) fprintf(out, " RC_CELL_OUT_%u();", n);
                 fputs(" } while (0)\n", out);
             }
             fputs("dispatch:\n    switch (pc) {\n", out);
@@ -1397,7 +1454,10 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
             fputs("#undef RC_IN\n#undef RC_OUT\n}\n\n", out);
             break;
         }
-        if (c.whole) fputs("#undef RC_FRAME_OUT\n", out);
+        if (c.whole) {
+            fputs("#undef RC_FRAME_OUT\n", out);
+            for (unsigned n = 0; n < nheld; ++n) fprintf(out, "#undef RC_CELL_OUT_%u\n", n);
+        }
         fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     }
     if (c.plan) ir_flags_plan_destroy(&plan);

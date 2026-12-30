@@ -84,6 +84,20 @@ NI Node *insert(Node *n, u32 k) {
 
 NI u32 walk(const Node *n) { return n ? walk(n->l) * 3 + n->key * n->hits + walk(n->r) : 1; }
 
+// Locals the compiler has to keep in the frame, of three sizes, that nobody else can see: held
+// across a call, read back after it.
+NI u32 mix(u32 a, u32 b) {
+    volatile u32 x = a;
+    volatile u64 y = b;
+    volatile u8 z = (u8)a;
+    for (u32 i = 0; i < 8; i++) {
+        x = x * 31 + (u32)y;
+        y = y ^ ((u64)x << 7) ^ walk(0);
+        z = (u8)(z + x);
+    }
+    return x ^ (u32)(y >> 3) ^ z;
+}
+
 NI u32 round_(u8 *p, u64 n, u32 s) {
     fill(p, n, s);
     count(p, n);
@@ -91,7 +105,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255];
+    return h + walk(t) + tab[h & 255] + mix(h, s);
 }
 
 NI void print(u32 k, u32 v) {

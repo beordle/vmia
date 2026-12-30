@@ -46,7 +46,7 @@ struct RcEnv {
     uint64_t checks, checks_failed, check_failed_pc;
     // RC_LEVEL_FRAME: told of each store to the stack the code did not make, because it holds the
     // value in a variable and nobody else can see the cell (frame.h). NULL: nobody asks.
-    void (*elided)(RcEnv *env, uint64_t addr, uint64_t value);
+    void (*elided)(RcEnv *env, uint64_t addr, uint64_t value, unsigned bytes);
     uint64_t poison, poisoned; // RC_LEVEL_SIGNATURES: the value, and how many registers were given it
 };
 
@@ -112,8 +112,8 @@ static inline unsigned char *rc_mem(const RcEnv *env, uint64_t addr, uint64_t si
 }
 
 
-static inline void rc_elided(RcEnv *env, uint64_t addr, uint64_t value) {
-    if (env->elided) env->elided(env, addr, value);
+static inline void rc_elided(RcEnv *env, uint64_t addr, uint64_t value, unsigned bytes) {
+    if (env->elided) env->elided(env, addr, value, bytes);
 }
 
 static inline void rc_check(RcEnv *env, int holds, uint64_t pc) {
