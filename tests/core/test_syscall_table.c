@@ -136,7 +136,7 @@ static void check_classes(void) {
         CHECK_EQ(kernel_syscall_info(GUEST_X86_64, (uint64_t)path_calls[i]).lock, KSYS_LOCK_PATH);
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 56).lock, KSYS_LOCK_PATH); // openat
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 33).lock, KSYS_LOCK_FD);    // dup2
-    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 77).lock, KSYS_LOCK_FD);    // ftruncate
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 77).lock, KSYS_LOCK_FILE);  // ftruncate
     // exit, exit_group and munmap end a vfork child.
     CHECK(kernel_syscall_info(GUEST_X86_64, 60).flags & KSYS_ENDS_VFORK);
     CHECK(kernel_syscall_info(GUEST_X86_64, 231).flags & KSYS_ENDS_VFORK);
@@ -235,7 +235,7 @@ static void check_dispatch(void) {
     CHECK_EQ(dispatched(26, &task), KERNEL_HELD_MM_READ);                       // msync
     // mprotect only writes mm. mmap also reads the descriptor table.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);  // mprotect
-    CHECK_EQ(held_failing(73, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);                       // flock
+    CHECK_EQ(held_failing(73, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ);                 // flock
     // An anonymous mmap: one of a file asks the descriptor table first (kernel_files_map_check).
     const uint64_t anonymous[6] = {0, 4096, 3, LINUX_MAP_ANONYMOUS | MAP_PRIVATE, (uint64_t)-1, 0};
     CHECK_EQ(dispatched_with(9, anonymous, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES_READ); // mmap

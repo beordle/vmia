@@ -641,7 +641,7 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
     }
     KernelFsNode node = {0};
     int error = mount->ops->lookup(mount->fs, at->here.node, name, out, child ? &node : NULL);
-    if (!error && fresh) *fresh = 1;
+    if (fresh) *fresh = 1;
     int has_node = child && !error && is_dir(out);
     entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, error, out, node, has_node) : NULL;
     if (error || !has_node) {
@@ -1057,14 +1057,17 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
         if (at->lexical || !follow) {
             // For lstat/access on TRUST/IMMUTABLE mounts, check the dcache on the final
-            // component: a negative hit avoids a host stat, and a fresh lookup (or an
-            // immutable entry) already holds the authoritative stat without a second call.
+            // component: a fresh miss (or a cached negative hit on IMMUTABLE) avoids a
+            // second host stat, and a fresh lookup (or an immutable entry) already holds
+            // the authoritative stat. Never short-circuit a cached negative entry on a
+            // writable TRUST mount: the last component is always the host's to answer.
             if (leaf && last && !at->lexical && walks_nodes(at) && !at->sub[0] &&
                 at->policy >= KERNEL_FS_CACHE_TRUST) {
                 KernelStat status;
                 int fresh = 0;
                 error = lookup_entry(at, name, &status, NULL, &fresh);
-                if (error == -LINUX_ENOENT && !fallback_may_hold(at->mount, at->absolute) &&
+                if (error == -LINUX_ENOENT && (fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
+                    !fallback_may_hold(at->mount, at->absolute) &&
                     !leads_to_mount(at->files, at->absolute)) {
                     at->tree_miss = 1;
                     return 0;
@@ -1121,10 +1124,11 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             // Only a lower layer or a deeper mount can still make sense of the rest.
             if (!fallback_may_hold(at->mount, at->absolute) && !leads_to_mount(at->files, at->absolute)) return error;
             at->lexical = 1;
-        } else if (error == -LINUX_ENOENT && last && by_node && at->policy >= KERNEL_FS_CACHE_TRUST &&
+        } else if (error == -LINUX_ENOENT && last && by_node &&
+                   (fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
                    (leaf || (flags & (KERNEL_PATH_WHOLE | KERNEL_PATH_ACCESS))) &&
                    !fallback_may_hold(at->mount, at->absolute) && !leads_to_mount(at->files, at->absolute)) {
-            // Authoritative negative lookup (from dcache or a fresh miss) on a non-creating
+            // Authoritative negative lookup (fresh miss or immutable mount) on a non-creating
             // stat/open/access: skip the redundant host fs_stat/fs_open call.
             at->tree_miss = 1;
             return 0;

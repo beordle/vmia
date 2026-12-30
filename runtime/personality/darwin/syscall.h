@@ -650,12 +650,12 @@ typedef struct {
         unsigned char reply[256];
     } neg_lookups[32];
     uint32_t neg_lookup_next;
-    // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
-    struct KernelProcess *process; // whose state this is
-    // Cached own Darwin process version (immutable for a given pid; avoids global ptable lock
-    // on every Mach send and task_info(TASK_AUDIT_TOKEN)).
+    // Cached own Darwin process version (valid for the current image; cleared on exec/fork/restore
+    // since execve advances pid_version in the process table).
     int32_t cached_pid_version_pid;
     uint32_t cached_pid_version;
+    // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
+    struct KernelProcess *process; // whose state this is
     DarwinAuditInfo audit; // the guest audit session
     uint32_t task_qos[2];  // base latency and throughput policies of the task
     // While the process runs a Mach-O program that kernel_darwin_activate_process started,
