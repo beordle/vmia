@@ -1343,6 +1343,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = darwin_psynch_validate(task, darwin, number, args);
         if (result.value) return result;
     }
+    if (number == -47) {
+        int fast_ret = 0;
+        if (darwin_mach_rpc_try_fast(task, args, &fast_ret)) {
+            result.value = fast_ret;
+            if (stats_began >= 0)
+                darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
+            return result;
+        }
+    }
     int locked = darwin_syscall_needs_abi_lock(number);
     int psynch_locked = darwin_syscall_needs_psynch_lock(number);
     if (locked || psynch_locked) darwin_abi_lock_ensure(state);

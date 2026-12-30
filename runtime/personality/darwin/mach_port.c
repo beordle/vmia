@@ -123,6 +123,7 @@ static inline void darwin_port_unlink_kind(DarwinAbiState *state, DarwinPort *po
 
 void darwin_port_set_kind(DarwinAbiState *state, DarwinPort *port, uint32_t kind) {
     if (port->kind == kind) return;
+    darwin_port_cache_evict(state, port->name);
     darwin_port_unlink_kind(state, port);
     port->kind = kind;
     uint16_t *head = darwin_port_kind_head(state, kind);
@@ -219,6 +220,7 @@ void darwin_untrack_channel_port(DarwinAbiState *state, DarwinPort *port) {
 
 void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
     if (!port || !port->name) return;
+    darwin_port_cache_evict(state, port->name);
     if (port->semaphore_view) {
         host_memory_unmap(port->semaphore_view, port->semaphore_size);
         port->semaphore_view = NULL;
@@ -238,6 +240,7 @@ void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
 }
 
 void darwin_port_replace_keep_name(DarwinAbiState *state, DarwinPort *port, DarwinPort replacement) {
+    darwin_port_cache_evict(state, port->name);
     uint16_t saved_name_next = port->name_next;
     uint32_t old_channel = port->channel;
     uint16_t saved_channel_next = port->channel_next;
@@ -280,6 +283,8 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
     memset(state->armed_timers, 0, sizeof(state->armed_timers));
     memset(state->live_thread_cache, 0, sizeof(state->live_thread_cache));
     memset(state->ulock_waiters, 0, sizeof(state->ulock_waiters));
+    memset(state->sink_port_cache, 0, sizeof(state->sink_port_cache));
+    memset(state->receive_port_cache, 0, sizeof(state->receive_port_cache));
     state->ready_port_count = 0;
     state->armed_timer_count = 0;
     for (uint32_t i = state->port_slots; i > 0; --i) {

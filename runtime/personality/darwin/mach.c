@@ -19,7 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret) {
+static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret, int known_kind) {
     int64_t period = linux_syscall_stats_period();
     if (!period) return;
     enum { MSTATS_SLOTS = 24 };
@@ -50,10 +50,15 @@ static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int
     uint32_t dest = (options & MACH_SEND) ? (uint32_t)args[3] : (uint32_t)(args[5] >> 32);
     uint32_t id = (uint32_t)(args[4] >> 32);
     uint8_t opt = (uint8_t)(options & 3u);
-    DarwinAbiState *st = task && task->process ? kernel_darwin_state(task->process) : NULL;
-    const DarwinPort *p = st ? darwin_port(st, dest) : NULL;
-    uint8_t kind = p ? (uint8_t)p->kind : 0xffu;
-    uint32_t ch = p ? p->channel : 0u;
+    uint8_t kind = 0xffu;
+    uint32_t ch = 0u;
+    if (known_kind >= 0) {
+        kind = (uint8_t)known_kind;
+    } else {
+        DarwinAbiState *st = task && task->process ? kernel_darwin_state(task->process) : NULL;
+        const DarwinPort *p = st ? darwin_port(st, dest) : NULL;
+        if (p) { kind = (uint8_t)p->kind; ch = p->channel; }
+    }
     int16_t r16 = (ret > 32767) ? 32767 : (ret < -32768 ? -32768 : (int16_t)ret);
     unsigned slot = s.used;
     for (unsigned i = 0; i < s.used; ++i) {
@@ -106,9 +111,49 @@ static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int
 
 static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
 
+int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_ret) {
+    if (args[1] & UINT64_C(0x100000000)) return 0; // vector mach_msg2
+    const uint32_t options = (uint32_t)args[1];
+    const uint32_t destination = (uint32_t)args[3];
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    if (!state) return 0;
+    const DarwinAbiThread *dthread = kernel_darwin_thread(task);
+    if (dthread && dthread->mach_send_done) return 0;
+    // Fast path 1: simple one-way non-complex COPY_SEND to a cached DARWIN_SERVICE_FLAG_SINK port.
+    if ((options & 3u) == MACH_SEND) {
+        const uint32_t bits = (uint32_t)args[2] | ((uint32_t)args[5] ? 0x80000000u : 0u);
+        if (!(bits & 0x80000000u) && (bits & 255u) == MACH_COPY_SEND &&
+            __atomic_load_n(&state->sink_port_cache[(destination >> 2) & 31u], __ATOMIC_ACQUIRE) == destination) {
+            *out_ret = DARWIN_KERN_SUCCESS;
+            if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, *out_ret, DARWIN_PORT_SERVICE);
+            return 1;
+        }
+        return 0;
+    }
+    // Fast path 2: synchronous task_info(DARWIN_TASK_SELF, TASK_AUDIT_TOKEN / TASK_DYLD_INFO).
+    if ((options & 3u) == (MACH_SEND | MACH_RECEIVE) && destination == DARWIN_TASK_SELF) {
+        const uint32_t id = (uint32_t)(args[4] >> 32);
+        const uint32_t local = (uint32_t)(args[3] >> 32), receive = (uint32_t)(args[5] >> 32);
+        const uint32_t sent = (uint32_t)(args[2] >> 32), capacity = (uint32_t)args[6];
+        if (id == 3405 && local && local == receive && sent == sizeof(DarwinHostInfoRequest) &&
+            __atomic_load_n(&state->receive_port_cache[(local >> 2) & 31u], __ATOMIC_ACQUIRE) == local) {
+            unsigned held = task->locks_held;
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int ret = darwin_task_info(task, NULL, args[0], local, sent, capacity);
+            kernel_lock_narrow(task, held);
+            if (ret == DARWIN_KERN_SUCCESS) {
+                *out_ret = ret;
+                if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, 0xff);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     int ret = darwin_mach_rpc_impl(task, darwin, args);
-    if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret);
+    if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, -1);
     return ret;
 }
 
@@ -407,8 +452,12 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                     }
                 }
             }
-            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) --server->send_refs;
+            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) {
+                if (!--server->send_refs) darwin_port_cache_evict(state, destination);
+            }
             if ((bits & 255) == MACH_MOVE_SEND_ONCE && server->send_once_refs) --server->send_once_refs;
+            if (server->send_refs)
+                __atomic_store_n(&state->sink_port_cache[(destination >> 2) & 31u], destination, __ATOMIC_RELEASE);
             return DARWIN_KERN_SUCCESS;
         }
         if (local && (!reply || reply->kind != DARWIN_PORT_RECEIVE)) return MACH_SEND_INVALID_RIGHT;
@@ -883,8 +932,11 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         return darwin_register_ports(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3404)
         return darwin_lookup_registered_ports(memory, state, args[0], local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && id == 3405)
+    if (destination == DARWIN_TASK_SELF && id == 3405) {
+        if (reply && reply->kind == DARWIN_PORT_RECEIVE)
+            __atomic_store_n(&state->receive_port_cache[(local >> 2) & 31u], local, __ATOMIC_RELEASE);
         return darwin_task_info(task, NULL, args[0], local, sent, capacity);
+    }
     if (destination == DARWIN_TASK_SELF && id == 3409)
         return darwin_task_special_port(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3410)

@@ -541,6 +541,9 @@ typedef struct {
     // Lock-free cache of live DARWIN_PORT_THREAD names and per-bucket ulock waiter counts.
     uint32_t live_thread_cache[64];
     uint32_t ulock_waiters[64];
+    // Lock-free caches for hot Mach IPC fast paths (one-way sink sends, self task_info reply ports).
+    uint32_t sink_port_cache[32];
+    uint32_t receive_port_cache[32];
     uint32_t ready_port_count, armed_timer_count;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
