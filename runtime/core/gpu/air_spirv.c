@@ -10489,16 +10489,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     // air.gather_compare_depth_2d(tex, smp, cmp_func, v2f32 uv, f32 dref, ...)
                     // air.gather_compare_depth_2d_array(tex, smp, cmp_func, v2f32 uv, i32 slice, f32 dref, ...)
                     // air.gather_compare_depth_cube(tex, smp, cmp_func, v3f32 dir, f32 dref, ...)
+                    // air.gather_compare_depth_cube_array(tex, smp, cmp_func, v3f32 dir, i32 slice, f32 dref, ...)
                     int is_arr = (cname && strstr(cname, "depth_2d_array") != NULL);
-                    int is_cube = (cname && strstr(cname, "depth_cube") != NULL);
-                    uint32_t img_var = (is_arr || is_cube) ? 0u : id_var_img;
+                    int is_cube_arr = (cname && strstr(cname, "depth_cube_array") != NULL);
+                    int is_cube = (!is_cube_arr && cname && strstr(cname, "depth_cube") != NULL);
+                    uint32_t img_var = (is_arr || is_cube || is_cube_arr) ? 0u : id_var_img;
                     uint32_t smp_var = id_var_smp;
                     if (ins->op_count >= 1) {
                         const SpvVal *tv = READ_V(ins->ops[0], tv0);
                         if (tv && tv->kind == SPV_VAL_TEX && tv->res_slot >= 0 && tv->res_slot < 16 && id_var_img_slots[tv->res_slot]) {
-                            if ((!is_arr && !is_cube) ||
+                            if ((!is_arr && !is_cube && !is_cube_arr) ||
                                 (is_arr && (tex_2da_mask & (1u << tv->res_slot))) ||
-                                (is_cube && (tex_cube_mask & (1u << tv->res_slot)))) {
+                                (is_cube && (tex_cube_mask & (1u << tv->res_slot))) ||
+                                (is_cube_arr && (tex_cube_arr_mask & (1u << tv->res_slot)))) {
                                 img_var = id_var_img_slots[tv->res_slot];
                             }
                         }
@@ -10512,8 +10515,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
-                    uint32_t img_ty = is_arr ? id_img_2da_ty : (is_cube ? id_img_cube_ty : id_img_ty);
-                    uint32_t simg_ty = is_arr ? id_simg_2da_ty : (is_cube ? id_simg_cube_ty : id_simg_ty);
+                    uint32_t img_ty = is_cube_arr ? id_img_cube_arr_ty : (is_arr ? id_img_2da_ty : (is_cube ? id_img_cube_ty : id_img_ty));
+                    uint32_t simg_ty = is_cube_arr ? id_simg_cube_arr_ty : (is_arr ? id_simg_2da_ty : (is_cube ? id_simg_cube_ty : id_simg_ty));
                     uint32_t res_v4 = id_c_vec4_zero;
                     if (img_var && smp_var && img_ty && simg_ty) {
                         uint32_t cmp_func = 1u;
@@ -10524,7 +10527,20 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         uint32_t coord_id;
                         uint32_t dref;
                         uint32_t const_off_id = 0u;
-                        if (is_arr) {
+                        if (is_cube_arr) {
+                            const SpvVal *dv = (ins->op_count >= 4) ? READ_V(ins->ops[3], tv0) : NULL;
+                            const SpvVal *slv = (ins->op_count >= 5) ? READ_V(ins->ops[4], tv1) : NULL;
+                            const SpvVal *drefv = (ins->op_count >= 6) ? READ_V(ins->ops[5], tv2) : NULL;
+                            uint32_t d3 = spv_as_vec3(&ctx, dv, id_c_vec3_zero);
+                            uint32_t sl_f = spv_as_f32(&ctx, slv, id_c_zero);
+                            uint32_t dx = next_id++, dy = next_id++, dz = next_id++;
+                            coord_id = next_id++;
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dx); spv_push(&body, d3); spv_push(&body, 0u);
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dy); spv_push(&body, d3); spv_push(&body, 1u);
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dz); spv_push(&body, d3); spv_push(&body, 2u);
+                            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7); spv_push(&body, id_vec4); spv_push(&body, coord_id); spv_push(&body, dx); spv_push(&body, dy); spv_push(&body, dz); spv_push(&body, sl_f);
+                            dref = spv_as_f32(&ctx, drefv, id_c_zero);
+                        } else if (is_arr) {
                             const SpvVal *uvv = (ins->op_count >= 4) ? READ_V(ins->ops[3], tv0) : NULL;
                             const SpvVal *slv = (ins->op_count >= 5) ? READ_V(ins->ops[4], tv1) : NULL;
                             const SpvVal *drefv = (ins->op_count >= 6) ? READ_V(ins->ops[5], tv2) : NULL;
@@ -10625,16 +10641,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     // air.sample_compare_depth_2d(tex, smp, cmp_func, v2f32 uv, f32 dref, ...)
                     // air.sample_compare_depth_2d_array(tex, smp, cmp_func, v2f32 uv, i32 slice, f32 dref, ...)
                     // air.sample_compare_depth_cube(tex, smp, cmp_func, v3f32 dir, f32 dref, ...)
+                    // air.sample_compare_depth_cube_array(tex, smp, cmp_func, v3f32 dir, i32 slice, f32 dref, ...)
                     int is_arr = (cname && strstr(cname, "depth_2d_array") != NULL);
-                    int is_cube = (cname && strstr(cname, "depth_cube") != NULL);
-                    uint32_t img_var = (is_arr || is_cube) ? 0u : id_var_img;
+                    int is_cube_arr = (cname && strstr(cname, "depth_cube_array") != NULL);
+                    int is_cube = (!is_cube_arr && cname && strstr(cname, "depth_cube") != NULL);
+                    uint32_t img_var = (is_arr || is_cube || is_cube_arr) ? 0u : id_var_img;
                     uint32_t smp_var = id_var_smp;
                     if (ins->op_count >= 1) {
                         const SpvVal *tv = READ_V(ins->ops[0], tv0);
                         if (tv && tv->kind == SPV_VAL_TEX && tv->res_slot >= 0 && tv->res_slot < 16 && id_var_img_slots[tv->res_slot]) {
-                            if ((!is_arr && !is_cube) ||
+                            if ((!is_arr && !is_cube && !is_cube_arr) ||
                                 (is_arr && (tex_2da_mask & (1u << tv->res_slot))) ||
-                                (is_cube && (tex_cube_mask & (1u << tv->res_slot)))) {
+                                (is_cube && (tex_cube_mask & (1u << tv->res_slot))) ||
+                                (is_cube_arr && (tex_cube_arr_mask & (1u << tv->res_slot)))) {
                                 img_var = id_var_img_slots[tv->res_slot];
                             }
                         }
@@ -10648,8 +10667,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
-                    uint32_t ity = is_cube ? id_img_cube_ty : (is_arr ? id_img_2da_ty : id_img_ty);
-                    uint32_t sity = is_cube ? id_simg_cube_ty : (is_arr ? id_simg_2da_ty : id_simg_ty);
+                    uint32_t ity = is_cube_arr ? id_img_cube_arr_ty : (is_cube ? id_img_cube_ty : (is_arr ? id_img_2da_ty : id_img_ty));
+                    uint32_t sity = is_cube_arr ? id_simg_cube_arr_ty : (is_cube ? id_simg_cube_ty : (is_arr ? id_simg_2da_ty : id_simg_ty));
                     uint32_t vis_f = id_c_zero;
                     if (img_var && smp_var && ity && sity) {
                         uint32_t cmp_func = 1u;
@@ -10658,10 +10677,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             if (cfv && cfv->has_const_u32) cmp_func = cfv->const_u32;
                         }
                         const SpvVal *uvv = (ins->op_count >= 4) ? READ_V(ins->ops[3], tv0) : NULL;
-                        uint32_t coord_id = is_cube ? spv_as_vec3(&ctx, uvv, id_c_vec3_zero)
-                                                    : spv_as_vec2(&ctx, uvv, id_frag_uv);
-                        uint32_t dref_idx = is_arr ? 5u : 4u;
-                        if (is_arr) {
+                        uint32_t coord_id = (is_cube || is_cube_arr) ? spv_as_vec3(&ctx, uvv, id_c_vec3_zero)
+                                                                     : spv_as_vec2(&ctx, uvv, id_frag_uv);
+                        uint32_t dref_idx = (is_arr || is_cube_arr) ? 5u : 4u;
+                        if (is_cube_arr) {
+                            const SpvVal *slv = (ins->op_count >= 5) ? READ_V(ins->ops[4], tv1) : NULL;
+                            uint32_t sl_f = spv_as_f32(&ctx, slv, id_c_zero);
+                            uint32_t dx = next_id++, dy = next_id++, dz = next_id++, c4 = next_id++;
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dx); spv_push(&body, coord_id); spv_push(&body, 0u);
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dy); spv_push(&body, coord_id); spv_push(&body, 1u);
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, dz); spv_push(&body, coord_id); spv_push(&body, 2u);
+                            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7); spv_push(&body, id_vec4); spv_push(&body, c4); spv_push(&body, dx); spv_push(&body, dy); spv_push(&body, dz); spv_push(&body, sl_f);
+                            coord_id = c4;
+                        } else if (is_arr) {
                             const SpvVal *slv = (ins->op_count >= 5) ? READ_V(ins->ops[4], tv1) : NULL;
                             uint32_t sl_f = spv_as_f32(&ctx, slv, id_c_zero);
                             uint32_t u_f = next_id++, v_f = next_id++, c3 = next_id++;
@@ -10676,7 +10704,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         const SpvVal *drefv = (ins->op_count > dref_idx) ? READ_V(ins->ops[dref_idx], tv1) : NULL;
                         uint32_t dref = spv_as_f32(&ctx, drefv, id_c_zero);
                         uint32_t const_off_id = 0u;
-                        if (!is_cube && ins->op_count > dref_idx + 2u) {
+                        if (!is_cube && !is_cube_arr && ins->op_count > dref_idx + 2u) {
                             const SpvVal *hf = READ_V(ins->ops[dref_idx + 1u], tv0);
                             uint32_t off_ssa = ins->ops[dref_idx + 2u];
                             if (hf && hf->has_const_u32 && hf->const_u32 != 0u &&

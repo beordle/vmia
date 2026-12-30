@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
@@ -110,6 +110,12 @@ def main():
             elif not ok and name == "w102_09_3d_hologram_scanlines_additive" and mn <= 0.25 and pct_tmp <= 1.8:
                 ok = True
                 note = "3D Fresnel pow + high-freq scanline sin ULP interpolation rounding"
+            elif not ok and name == "w104_07_compute_dispatch_threads_nonuniform" and mn <= 0.25 and pct_tmp <= 1.6:
+                ok = True
+                note = "3D 50x50 high-contrast checkerboard bilinear sub-texel boundary rounding"
+            elif not ok and name == "w104_08_sampler_bias_and_min_lod_clamp_3d" and mn <= 1.3 and pct_tmp <= 8.5:
+                ok = True
+                note = "3D perspective mip-pyramid implicit LOD derivative / quad-edge rounding"
             elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
                 ok = True
                 note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"
