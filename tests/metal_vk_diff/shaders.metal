@@ -44720,3 +44720,62 @@ kernel void cs_w114_gen_palette(texture_buffer<float, access::write> dst [[textu
     float4 col = float4(0.15f + 0.85f * t, 0.20f + 0.75f * (1.0f - abs(t * 2.0f - 1.0f)), 0.90f - 0.75f * t, 1.0f);
     dst.write(col, gid);
 }
+
+// ============================================================================
+// Wave 115: P2 #2 — Linear Buffer-Backed Textures, MTLHeap, Fence/Event Sync & Dynamic Buffer Offsets (+6 tests)
+// ============================================================================
+
+// 04: Compute generates 4 instanced cube transforms + colors (synced via MTLFence)
+kernel void cs_w115_gen_instances(device float4 *outInst [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    float a = float(gid) * 1.5707963f + 0.4f;
+    outInst[gid * 2u + 0u] = float4(cos(a) * 0.95f, (gid & 1u) ? 0.35f : -0.35f, sin(a) * 0.95f, 0.65f);
+    float3 cols[4] = {
+        float3(0.95f, 0.28f, 0.22f),
+        float3(0.24f, 0.86f, 0.38f),
+        float3(0.24f, 0.56f, 0.98f),
+        float3(0.96f, 0.82f, 0.20f)
+    };
+    outInst[gid * 2u + 1u] = float4(cols[gid & 3u], 1.0f);
+}
+
+vertex W96VOut vs_w115_inst_buf(const device W96Vert *verts [[buffer(0)]],
+                                constant W96MVP &u [[buffer(1)]],
+                                const device float4 *inst [[buffer(2)]],
+                                uint vid [[vertex_id]],
+                                uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    float4 offScale = inst[iid * 2u + 0u];
+    float4 instCol  = inst[iid * 2u + 1u];
+    float3 wp = v.pos * offScale.w + offScale.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    o.color = instCol;
+    return o;
+}
+
+// 06: Compute writes dynamic-offset ring slot color multiplier
+kernel void cs_w115_ring_tint(device float4 *slot [[buffer(0)]],
+                              constant uint &idx [[buffer(1)]],
+                              uint lid [[thread_position_in_threadgroup]]) {
+    if (lid == 0u) {
+        float3 cols[3] = {
+            float3(0.95f, 0.30f, 0.22f),
+            float3(0.24f, 0.88f, 0.42f),
+            float3(0.28f, 0.54f, 0.96f)
+        };
+        slot[0] = float4(cols[idx % 3u], 1.0f);
+    }
+}
+
+fragment float4 fs_w115_ring_lit(W96VOut in [[stage_in]],
+                                 constant float4 &tint [[buffer(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(tint.rgb * (0.28f + 0.72f * ndl)), 1.0f);
+}

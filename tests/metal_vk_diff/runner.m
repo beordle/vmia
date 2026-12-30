@@ -214,6 +214,7 @@ static void fill_pattern_rgba8(uint8_t *p, uint32_t w, uint32_t h, uint32_t seed
 #include "wave112.m"
 #include "wave113.m"
 #include "wave114.m"
+#include "wave115.m"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -2370,7 +2371,7 @@ int main(int argc, char **argv) {
         RUN_WAVE(80); RUN_WAVE(81); RUN_WAVE(82); RUN_WAVE(83); RUN_WAVE(84);
         RUN_WAVE(85); RUN_WAVE(86); RUN_WAVE(87); RUN_WAVE(88); RUN_WAVE(89);
         RUN_WAVE(90); RUN_WAVE(91); RUN_WAVE(92); RUN_WAVE(93); RUN_WAVE(94);
-        RUN_WAVE(95); RUN_WAVE(96); RUN_WAVE(97); RUN_WAVE(98); RUN_WAVE(99); RUN_WAVE(100); RUN_WAVE(101); RUN_WAVE(102); RUN_WAVE(103); RUN_WAVE(104); RUN_WAVE(105); RUN_WAVE(106); RUN_WAVE(107); RUN_WAVE(108); RUN_WAVE(109); RUN_WAVE(110); RUN_WAVE(111); RUN_WAVE(112); RUN_WAVE(113); RUN_WAVE(114);
+        RUN_WAVE(95); RUN_WAVE(96); RUN_WAVE(97); RUN_WAVE(98); RUN_WAVE(99); RUN_WAVE(100); RUN_WAVE(101); RUN_WAVE(102); RUN_WAVE(103); RUN_WAVE(104); RUN_WAVE(105); RUN_WAVE(106); RUN_WAVE(107); RUN_WAVE(108); RUN_WAVE(109); RUN_WAVE(110); RUN_WAVE(111); RUN_WAVE(112); RUN_WAVE(113); RUN_WAVE(114); RUN_WAVE(115);
         #undef RUN_WAVE
 
         fprintf(stderr, "[metal_vk_diff] all tests finished -> %s\n", out_dir);

@@ -5897,6 +5897,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         uint32_t occ_bool_fixup_n = 0;
         VkGpuBuffer *blit_out_bufs[16] = {0};
         uint32_t blit_out_n = 0;
+        struct { void *obj; uint64_t value; } sig_evs[32];
+        uint32_t sig_ev_n = 0;
         VkGpuBuffer *cur_vbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkBuffer cur_vb_h[VMIA_VK_MAX_BUFFERS] = {0};
         VkDeviceSize cur_vb_offs[VMIA_VK_MAX_BUFFERS] = {0};
@@ -7999,6 +8001,32 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         vk_rendered = 1;
                     }
                 }
+            } else if (hdr.op == VMIA_GPU_CMD_SIGNAL_EVENT && hdr.size >= sizeof(VmiaGpuCmdEventOp) && gctx) {
+                VmiaGpuCmdEventOp ev;
+                memcpy(&ev, p, sizeof(ev));
+                void *eobj = kernel_gpu_lookup(gctx, ev.event, VMIA_GPU_OBJ_EVENT);
+                if (eobj && sig_ev_n < 32u) {
+                    sig_evs[sig_ev_n].obj = eobj;
+                    sig_evs[sig_ev_n].value = ev.value;
+                    sig_ev_n++;
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_WAIT_EVENT && hdr.size >= sizeof(VmiaGpuCmdEventOp) && gctx) {
+                VmiaGpuCmdEventOp ev;
+                memcpy(&ev, p, sizeof(ev));
+                void *eobj = kernel_gpu_lookup(gctx, ev.event, VMIA_GPU_OBJ_EVENT);
+                if (eobj) {
+                    (void)vk_event_op(c, eobj, 2u, ev.value, 5000u, NULL);
+                }
+                if (cb && !in_rp && c->cmd_barrier) {
+                    VkMemoryBarrier mb = {
+                        .sType = 46u,
+                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    };
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 1, &mb, 0, NULL, 0, NULL);
+                }
             } else if (hdr.op == VMIA_GPU_CMD_BEGIN_COMPUTE || hdr.op == VMIA_GPU_CMD_END_COMPUTE) {
                 // Compute encoder lifecycle markers (command buffer allocated lazily on dispatch)
             } else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
@@ -8341,6 +8369,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
             }
             if (cb && c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+            for (uint32_t ei = 0; ei < sig_ev_n; ++ei) {
+                if (sig_evs[ei].obj) (void)vk_event_op(c, sig_evs[ei].obj, 1u, sig_evs[ei].value, 0, NULL);
+            }
             if (tmp_fbs) {
                 if (c->destroy_fb) {
                     for (uint32_t fi = 0; fi < tmp_fb_count; ++fi) c->destroy_fb(c->device, tmp_fbs[fi], NULL);

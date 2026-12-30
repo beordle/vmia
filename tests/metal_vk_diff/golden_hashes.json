@@ -8565,6 +8565,16 @@
       "stage": "comp",
       "words": 643
     },
+    "cs_w115_gen_instances": {
+      "sha256": "2362ec0ae3f66b7e8e0417cef2c20f25e4e52bca32a6a05f4885d2ade2af8fea",
+      "stage": "comp",
+      "words": 997
+    },
+    "cs_w115_ring_tint": {
+      "sha256": "164f955b8bd845a2fcdb32b3308651d79b8ea59b20bd9f86547df476b2a48e40",
+      "stage": "comp",
+      "words": 645
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19190,6 +19200,11 @@
       "stage": "frag",
       "words": 772
     },
+    "fs_w115_ring_lit": {
+      "sha256": "93a0c9a4f096ebe9bf0259b9bd5a2f1cd688815581e0fae5edef523a2d0a39fb",
+      "stage": "frag",
+      "words": 893
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -21234,6 +21249,11 @@
       "sha256": "137b508d28c9070b796ced1db3e3cc3fd4fb60cda89ff25d04ba9af2f4ac8d82",
       "stage": "vert",
       "words": 1745
+    },
+    "vs_w115_inst_buf": {
+      "sha256": "0ab7bf49b491fa86a04fdcc158434060375d4cc07e25ddddb92cc03d60e36010",
+      "stage": "vert",
+      "words": 1837
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",
