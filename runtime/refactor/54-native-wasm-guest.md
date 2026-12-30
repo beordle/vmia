@@ -96,6 +96,8 @@ SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.m
 
 **常见的等和叫醒不出 wasm。** 每次系统调用的参数在 JavaScript 里都是对象（BigInt），而 WebKit 把共享内存算进每个线程的堆，内存有 1 GB 时要攒下几百 MB 垃圾才回收：线程抢一把忙锁，网页进程就涨到几 GB。所以带线程的 libc（`vmia_musl_bridge.c` 的 `vmia_futex`）对进程私有的 futex 直接用 `memory.atomic.wait32` 和 `memory.atomic.notify`，与 `Atomics.wait` 共用一份等待者名单。仍归 JavaScript 的：带超时的等待；等过 20 毫秒的，由它看程序是否已结束、是否要停下；以及一个 worker 里轮流跑的线程，它们的等待者只在 core 里，所以一次 `notify` 真的叫醒过人之后才在 wasm 里等。2026-12-30，Linux x86-64，4 核，Node 22：一个网格计算任务的主线程从每秒最多 4.5 万次 futex 调用降到几乎没有，`thread_alloc` 四线程从 1693 毫秒到 965 毫秒。检查：`tests/wasm/native_wasm_thread_futex.mjs`。
 
+**让出处理器也不出 wasm。** 空闲的线程池会不停调用 `sched_yield`。专门 worker 里的线程由宿主调度，让出对它没有意义，所以 `vmia_yield` 直接返回；每 1024 次才真正进一次内核，好让信号和进程退出送达。
+
 **这些 worker 由谁建。** 浏览器启动一个 worker 要用建它的那个线程的事件循环。guest 的线程建了另一个线程，接着在 `Atomics.wait` 里等它，事件循环就停了：在 WebKit 里新 worker 永远起不来，两边一直互等。所以 worker 只由 `thread_spawner.mjs` 建，它自己也是一个 worker，不跑 guest 的代码，也从不等待；要线程的一方（主线程，或另一个线程）发一条消息就可以立刻睡下。线程因此没有数量上限，也不用预先建好；每个 worker 的内核栈和 TLS 归它管，线程结束后留给下一个。`Vmia.load` 在 guest 开始之前等它就绪。
 
 **怎么停。** WebKit 停不掉无限期睡在 `Atomics.wait` 里的 worker，它建的 worker 也跟着留下，所以 futex 的等待分段（没有快照机制时每段 100 毫秒）。
