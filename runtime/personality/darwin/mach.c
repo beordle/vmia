@@ -973,8 +973,13 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         return darwin_task_identity_token_rpc(task, NULL, args[0], local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4811)
         return darwin_memory_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && id == 4813)
-        return darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 4813) {
+        int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
+        if (relock) kernel_darwin_abi_unlock(task->process);
+        int remap_ret = darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
+        if (relock) kernel_darwin_abi_lock(task->process);
+        return remap_ret;
+    }
     if (destination == DARWIN_TASK_SELF && id == 4817)
         return darwin_make_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && darwin_is_mach_vm_rpc_id(id)) {
