@@ -865,26 +865,40 @@ void kernel_transport_disown(KernelTransport *view, uint32_t ref) {
 
 void kernel_transport_sweep_owners(KernelTransport *view) {
     if (!view || !view->area || !view->objects) return;
+    if (!__atomic_load_n(&view->area->endpoints_used, __ATOMIC_ACQUIRE)) return;
     // Liveness is asked with the area's lock let go: the objects' lock is not taken inside it.
-    for (uint32_t index = 0; index < KERNEL_UNIX_ENDPOINTS; ++index) {
+    // Snapshot owned endpoints in batches so we do not lock/unlock once per endpoint.
+    enum { SWEEP_BATCH = 64 };
+    struct {
+        uint32_t ref;
+        KernelObjectId owner;
+    } batch[SWEEP_BATCH];
+    for (uint32_t cursor = 0; cursor < KERNEL_UNIX_ENDPOINTS;) {
+        uint32_t count = 0;
         kernel_ptable_lock_word(view->table, &view->area->lock);
-        if (index >= view->area->endpoints_used) {
-            kernel_ptable_unlock_word(&view->area->lock);
-            break;
+        uint32_t used = view->area->endpoints_used;
+        while (cursor < used && count < SWEEP_BATCH) {
+            const KernelTransportEndpoint *endpoint = &view->area->endpoints[cursor];
+            if (endpoint->type && endpoint->state != KERNEL_TRANSPORT_CLOSED && endpoint->owner.generation) {
+                batch[count].ref = ((uint32_t)endpoint->generation << 16) | (cursor + 1u);
+                batch[count].owner = endpoint->owner;
+                ++count;
+            }
+            ++cursor;
         }
-        const KernelTransportEndpoint *endpoint = &view->area->endpoints[index];
-        KernelObjectId owner = endpoint->owner;
-        uint32_t ref = (uint32_t)endpoint->generation << 16 | (index + 1);
-        int owned = endpoint->type && endpoint->state != KERNEL_TRANSPORT_CLOSED && owner.generation;
+        int done = cursor >= used;
         kernel_ptable_unlock_word(&view->area->lock);
-        if (!owned || kernel_object_live(view->objects, owner)) continue;
-        KernelTransportOp op;
-        kernel_transport_begin(&op, view);
-        KernelTransportEndpoint *gone = kernel_transport_open(&op, ref);
-        if (gone && kernel_object_same(gone->owner, owner)) {
-            gone->owner = (KernelObjectId){0, 0};
-            kernel_transport_drop_hold(&op, gone, KERNEL_TRANSPORT_OWNER_PID, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (kernel_object_live(view->objects, batch[i].owner)) continue;
+            KernelTransportOp op;
+            kernel_transport_begin(&op, view);
+            KernelTransportEndpoint *gone = kernel_transport_open(&op, batch[i].ref);
+            if (gone && kernel_object_same(gone->owner, batch[i].owner)) {
+                gone->owner = (KernelObjectId){0, 0};
+                kernel_transport_drop_hold(&op, gone, KERNEL_TRANSPORT_OWNER_PID, 0);
+            }
+            kernel_transport_end(&op);
         }
-        kernel_transport_end(&op);
+        if (done) break;
     }
 }
