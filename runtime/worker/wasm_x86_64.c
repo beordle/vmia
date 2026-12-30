@@ -144,9 +144,7 @@ enum {
     // cap) while they come faster.
     NATIVE_WASM_CLOCK_NS = 1000 * 1000,
     NATIVE_WASM_CLOCK_STRIDE_MAX = 256,
-    CACHE_BITS = 15,       // the module keeps 2^15 blocks, by guest address
-    HELPER_CACHE_BITS = 13,
-    HELPER_CACHE_BUDGET = 4 << 20,
+    CACHE_BITS = 15,       // a worker keeps 2^15 blocks, by guest address
     AOT_TABLE_SLOTS = 1 << 12,      // of a process's first table of images' blocks (AotTable): a short fork's child fills it
     AOT_TABLE_SLOTS_MAX = 1 << 18,  // and of its largest
     USER_CS = 0x33,
@@ -358,7 +356,7 @@ static struct {
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
     IrCache cache;
-    WasmCachePressure cache_pressure;
+    WasmCachePressure cache_pressure[MAX_WASM_WORKERS]; // of each worker's cache
     IrCache helper_caches[MAX_WASM_WORKERS];
     int helper_cache_ready[MAX_WASM_WORKERS];
     KernelMutex gone_lock;
@@ -3550,8 +3548,11 @@ static IrCache *thread_cache(void) {
 // workers run them (any worker takes any runnable thread, core/sched/sched.h).
 static int helper_ready(uint32_t id) {
     if (!worker.helper_cache_ready[id] &&
-        ir_cache_init(&worker.helper_caches[id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
+        ir_cache_init(&worker.helper_caches[id], CACHE_BITS, WASM_HELPER_CACHE_MIN) == 0) {
+        worker.cache_pressure[id].least = WASM_HELPER_CACHE_MIN;
+        worker.cache_pressure[id].most = WASM_HELPER_CACHE_MAX;
         worker.helper_cache_ready[id] = 1;
+    }
     return worker.helper_cache_ready[id];
 }
 #endif
@@ -3573,11 +3574,11 @@ static const IrInterpCode *block_at(WasmProcess *self, IrCache *c, uint64_t pc, 
     };
     uint64_t before = c->lifts;
     const IrInterpCode *code = ir_cache_block(c, &host, pc);
-    if (tls_worker_id == 0 && code && c->aged && c->lifts != before) {
+    if (code && c->aged && c->lifts != before) {
         // Leave half a GiB of address space for guest mappings, stacks and
         // the translator. Reclaim excess generations on subsequent misses.
         int low_memory = __builtin_wasm_memory_size(0) >= 57344;
-        c->budget = wasm_cache_budget(&worker.cache_pressure, c->budget, host.owner, pc, low_memory);
+        c->budget = wasm_cache_budget(&worker.cache_pressure[tls_worker_id], c->budget, host.owner, pc, low_memory);
     }
     return code;
 }
@@ -6833,6 +6834,8 @@ int instance_start(const RunSpec *spec) {
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
     if (ir_cache_init(&worker.cache, CACHE_BITS, WASM_CACHE_MIN)) return fail("no memory for the block cache");
+    worker.cache_pressure[0].least = WASM_CACHE_MIN;
+    worker.cache_pressure[0].most = WASM_CACHE_MAX;
     if (spec->gpu != RUN_GPU_OFF) {
         int want_force = spec->gpu == RUN_GPU_ON;
         if (want_force || wasm_gl_available() || wasm_vk_available()) {

@@ -35,7 +35,7 @@ static void check_decode(void) {
     assert(ir_code_fetch(&copy, 8192, bytes, 1) == 0); // no room: as code that is not there
     assert(ir_code_fetch(&copy, 32, bytes, 15) == 15 && !memcmp(bytes, code + 32, 15));
 
-    WasmCachePressure pressure = {0};
+    WasmCachePressure pressure = {.least = WASM_CACHE_MIN, .most = WASM_CACHE_MAX};
     size_t budget = WASM_CACHE_MIN;
     for (unsigned i = 0; i < 8192; ++i)
         budget = wasm_cache_budget(&pressure, budget, 1, i * 16, 0);
@@ -44,6 +44,11 @@ static void check_decode(void) {
         budget = wasm_cache_budget(&pressure, budget, 1, (i % 1024) * 16, 0);
     assert(budget == WASM_CACHE_MAX);
     assert(wasm_cache_budget(&pressure, budget, 1, 0, 1) == WASM_CACHE_MIN);
+    WasmCachePressure helper = {.least = WASM_HELPER_CACHE_MIN, .most = WASM_HELPER_CACHE_MAX};
+    budget = WASM_HELPER_CACHE_MIN;
+    for (unsigned i = 0; i < 65536; ++i) budget = wasm_cache_budget(&helper, budget, 1, (i % 1024) * 16, 0);
+    assert(budget == WASM_HELPER_CACHE_MAX); // a helper's grows as the first worker's, in its own bounds
+    assert(wasm_cache_budget(&helper, budget, 1, 0, 1) == WASM_HELPER_CACHE_MIN);
 }
 
 int main(void) {

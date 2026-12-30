@@ -73,16 +73,23 @@ enum {
 // Only cache misses reach this estimator. Repeated lifts of the same PCs
 // after eviction justify more space. A tag collision can only affect size,
 // never which translation executes. The budget does not reserve memory.
-enum { WASM_CACHE_MIN = 16 << 20, WASM_CACHE_MAX = 96 << 20, WASM_CACHE_SAMPLE = 2048 };
+// One for each worker's cache: the first worker's holds from WASM_CACHE_MIN to WASM_CACHE_MAX, a
+// helper's from WASM_HELPER_CACHE_MIN to WASM_HELPER_CACHE_MAX, as there are several.
+enum {
+    WASM_CACHE_MIN = 16 << 20, WASM_CACHE_MAX = 96 << 20,
+    WASM_HELPER_CACHE_MIN = 4 << 20, WASM_HELPER_CACHE_MAX = 48 << 20,
+    WASM_CACHE_SAMPLE = 2048,
+};
 typedef struct WasmCachePressure {
+    size_t least, most; // the budget's bounds
     uint32_t tags[8192];
     unsigned misses, repeats;
 } WasmCachePressure;
 
 static inline size_t wasm_cache_budget(WasmCachePressure *p, size_t budget, uint64_t owner, uint64_t pc,
                                        int low_memory) {
-    if (low_memory) return WASM_CACHE_MIN;
-    if (budget >= WASM_CACHE_MAX) return WASM_CACHE_MAX;
+    if (low_memory) return p->least;
+    if (budget >= p->most) return p->most;
     uint64_t hash = (pc ^ (owner * UINT64_C(0x85ebca6b))) * UINT64_C(0x9e3779b97f4a7c15);
     uint32_t tag = (uint32_t)(hash >> 32) | 1u;
     uint32_t *slot = &p->tags[tag >> 19];
@@ -92,7 +99,7 @@ static inline size_t wasm_cache_budget(WasmCachePressure *p, size_t budget, uint
         if (p->repeats >= WASM_CACHE_SAMPLE / 16) budget *= 2;
         p->misses = p->repeats = 0;
     }
-    return budget > WASM_CACHE_MAX ? WASM_CACHE_MAX : budget;
+    return budget > p->most ? p->most : budget;
 }
 
 typedef struct WasmJitDeps {
