@@ -43,6 +43,16 @@ typedef struct RcFuncStack {
     RcSp returns;  // the stack pointer when the function returns (RC_SP_UNSEEN: it is not seen to return)
     uint64_t *keeps; // bits by state offset / 8: the 8 bytes there are at a return what they were at entry
     uint32_t guessed; // calls of which the callee's results are a guess
+    // What passes between the function and its callers (rc_stack_build's last step), as bits by
+    // state offset / 8:
+    //   takes: a register whose value at entry the function uses for more than saving it, handing
+    //     it back or keeping it where it is, or hands in it to a callee that takes it;
+    //   gives: a register a caller reads after a call of the function, that the function does not keep.
+    // Neither holds what no function writes, nor, by a callee's taking alone, what the program's
+    // functions keep for their callers (a guess: RcStack.guess_keeps). What an indirect callee
+    // takes is not known, and is not counted; a read after a call on one path of several counts.
+    uint64_t *takes, *gives;
+    uint64_t stack_takes; // bit n: it loads the 8 bytes n * 8 above where the stack pointer is when it returns
 } RcFuncStack;
 
 typedef struct RcStack {
@@ -51,8 +61,12 @@ typedef struct RcStack {
     size_t words;       // of a `keeps`
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
+    uint64_t *ambient;  // what no function of the program writes: it passes between none of them
     unsigned rounds;
 } RcStack;
+
+// As text, a function a line: what it returns with, keeps, takes and gives.
+void rc_stack_print(const RcStack *s, FILE *out);
 
 // Whether x is the stack pointer the function was entered with, plus x.plus.
 static inline int rc_sp_frame(const RcStack *s, RcSp x) {

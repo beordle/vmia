@@ -92,8 +92,12 @@ for level in 0 1 2 3 4 5; do
     # the run moved it between blocks by what the analysis says.
     grep -q ' stack: 9 of 10 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
-    grep -q '^function [0-9a-f]*: returns with the stack pointer +8; keeps .* rbx rbp ' "$dir/stack.txt" ||
-        { echo "recompiler: level $level: stack.txt has no function that keeps rbx and rbp" >&2; exit 1; }
+    grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
+        { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
+    # What passes between functions: hash(p, n) takes its two arguments and gives its result,
+    # insert() a third in a vector register.
+    grep -q '; takes rsi rdi; gives rax; ' "$dir/stack.txt" && grep -q '; takes rsi rdi xmm0; gives rax; ' "$dir/stack.txt" ||
+        { echo "recompiler: level $level: stack.txt lacks the arguments and result of hash() or insert()" >&2; cat "$dir/stack.txt" >&2; exit 1; }
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
     # once a call and a return show the flags only where the other side reads them.
     grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 0 functions show the flags$' \

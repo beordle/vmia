@@ -21,6 +21,12 @@
 
 #include "slots.h"
 
+// An operation whose value is 0 whatever its operand holds: x ^ x and x - x, the way a register is
+// cleared. It does not read its operand: nothing is needed for it, and it is no use of a value.
+static inline int rc_is_zero(const IrOp *op) {
+    return (op->op == IR_XOR || op->op == IR_SUB) && op->a != IR_NONE && op->a == op->b && op->ty >= IR_I8 && op->ty <= IR_I64;
+}
+
 typedef uint32_t RcValue;
 #define RC_NO_VALUE UINT32_MAX
 

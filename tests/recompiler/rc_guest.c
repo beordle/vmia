@@ -827,27 +827,7 @@ static void emit_functions(const char *dir) {
     snprintf(name, sizeof name, "%s/stack.txt", dir);
     FILE *stext = fopen(name, "w");
     if (!stext) die("cannot write the stack", 0);
-    for (size_t i = 0; i < p.nfuncs; ++i) {
-        const RcFunc *f = p.funcs[i];
-        const RcFuncStack *st = &stack.funcs[i];
-        fprintf(stext, "function %" PRIx64 ": returns with the stack pointer ", f->entry);
-        if (st->returns.kind == RC_SP_PLUS) fprintf(stext, "%+" PRId64, st->returns.plus);
-        else fputs(st->returns.kind == RC_SP_NOT ? "unknown" : "never", stext);
-        fputs("; keeps", stext);
-        for (uint32_t o = 0; o < 16 * 8; o += 8) // the general registers
-            if (st->keeps[o / 8 / 64] >> (o / 8 % 64) & 1 && x86_ir_guest.slot_name(X86_SLOT_GPR(0) + o))
-                fprintf(stext, " %s", x86_ir_guest.slot_name(X86_SLOT_GPR(0) + o));
-        for (size_t b = 0; b < f->nblocks; ++b) {
-            if (st->in[b].kind == RC_SP_PLUS && st->end[b].kind == RC_SP_NOT)
-                fprintf(stext, "; lost in %" PRIx64, f->blocks[b]->pc);
-            if (st->in[b].kind == RC_SP_NOT && b == rc_func_block_index(f, f->entry)) fputs("; unknown at the entry", stext);
-            const RcEdge *e = NULL;
-            for (size_t k = 0; k < f->nedges && st->in[b].kind == RC_SP_NOT; ++k)
-                if (f->edges[k].to == b && st->end[f->edges[k].from].kind == RC_SP_PLUS) e = &f->edges[k];
-            if (e) fprintf(stext, "; lost at %" PRIx64 " (from %" PRIx64 ", edge %u)", f->blocks[b]->pc, f->blocks[e->from]->pc, e->kind);
-        }
-        fputs("\n", stext);
-    }
+    rc_stack_print(&stack, stext);
     if (fclose(stext)) die("cannot write the stack", 0);
     fputs("rc_guest: stack: an unknown callee is taken to keep", stderr);
     for (uint32_t o = 0; o < x86_ir_guest.state_size; o += 8)

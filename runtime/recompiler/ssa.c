@@ -306,6 +306,7 @@ int rc_ssa_live(RcSsa *s, const RcSees *sees) {
             else hi = mid;
         }
         const IrOp *op = &f->blocks[lo]->ops[v - s->base[lo]];
+        if (rc_is_zero(op)) continue;
         if (op->a != IR_NONE) need(&m, s->base[lo] + op->a);
         if (op->b != IR_NONE) need(&m, s->base[lo] + op->b);
         if (op->c != IR_NONE) need(&m, s->base[lo] + op->c);
