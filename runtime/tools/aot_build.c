@@ -68,7 +68,7 @@ static unsigned arch_named(const char *name) {
 
 static void usage(void) {
     fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... "
-                    "[--elf FILE[@HEXBASE]]... [--shard-blocks N] [--jobs N] [--cpu BASELINE] [--window MODE] "
+                    "[--elf FILE[@HEXBASE]]... [--keep-all] [--shard-blocks N] [--jobs N] [--cpu BASELINE] [--window MODE] "
                     "[--opt default|aggressive|max] [--wasm-opt PATH] [--root DIR | FILE...]\n");
     exit(2);
 }
@@ -843,7 +843,8 @@ int main(int argc, char **argv) {
             if (add_elf_units(spec, 1)) return 1;
             if (elfs < 64) elf_files[elfs] = spec;
             ++elfs;
-        } else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
+        } else if (!strcmp(arg, "--keep-all")) options.keep_all = 1;
+        else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
         else if (!strcmp(arg, "--shard-blocks") && i + 1 < argc) options.shard_blocks = (size_t)strtoull(argv[++i], NULL, 0);
         else if (!strcmp(arg, "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
@@ -947,6 +948,7 @@ int main(int argc, char **argv) {
            out, translator->name, found, region_count, files_matched, stats.units, stats.translated, stats.refused,
            stats.missing, stats.linked, stats.exits, stats.code_bytes, made.image_size);
     if (made.module_count) printf(", %zu modules in %s.d", made.module_count, out);
+    if (stats.left_out) printf("; %zu units left out past the budget (--keep-all takes them)", stats.left_out);
     if (wasm_opt_ctx.modules) {
         printf(" (wasm-opt -O3: %zu -> %zu bytes)", wasm_opt_ctx.bytes_before, wasm_opt_ctx.bytes_after);
     }

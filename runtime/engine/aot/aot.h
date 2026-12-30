@@ -36,7 +36,7 @@ typedef struct {
     const char *cpu;
     const char *window;
     int aggressive;   // opt-in offline aggressive optimization (--opt=aggressive|max)
-    int keep_all;     // do not truncate past MAX_HOT_SUPER_MODULES when combining -p with --elf
+    int keep_all;     // every unit of the profiles: no MAX_HOT_SUPER_MODULES (--keep-all, --elf)
     int discover_cfg; // statically follow intra-function direct branches into the same module (--elf)
     size_t shard_blocks; // optional per-module block cap (0 = translator default, e.g. 4096)
     // Optional host-supplied post-emitter module optimizer (e.g. Binaryen wasm-opt -O3
@@ -72,6 +72,7 @@ typedef struct {
     size_t units;      // distinct units of the profile in the regions given
     size_t missing;    // units of the profile of no region given (another file, or a changed one)
     size_t translated; // units in the image
+    size_t left_out;   // units past the budget of modules (AotOptions.keep_all: none)
     size_t refused;    // units the translator could not translate, or too large for an entry
     size_t exits, linked; // direct branches out of a unit, and those linked within the image
     size_t code_bytes;    // of the code (in an image of modules: of its modules)

@@ -566,8 +566,10 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
         if (seed_cursor >= distinct) break;
         if (has_hot_seeds && out->module_count > 0 &&
-            out->module_count >= MAX_HOT_SUPER_MODULES)
+            out->module_count >= MAX_HOT_SUPER_MODULES) {
+            for (size_t i = seed_cursor; i < distinct; ++i) stats->left_out += !queued[i];
             break;
+        }
         size_t held = 0, mod_region_count = 0;
         uint8_t held_compat = wanted[seed_cursor].compat;
         size_t qhead = 0, qtail = 0, scan = seed_cursor;

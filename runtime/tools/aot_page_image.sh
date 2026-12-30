@@ -39,5 +39,5 @@ done
 set --
 for profile in "$work"/*.profile; do set -- "$@" -p "$profile"; done
 rm -rf "${index:?}" "$index.d" "$index.json"
-"$work/vmia-aot-build" -o "$index" --target wasm32 --guest x86_64 --root "$work/regions" "$@"
+"$work/vmia-aot-build" -o "$index" --target wasm32 --guest x86_64 --keep-all --root "$work/regions" "$@"
 python3 "$runtime/tools/aot_manifest.py" "$index"
